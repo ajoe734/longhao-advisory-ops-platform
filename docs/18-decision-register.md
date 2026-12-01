@@ -54,6 +54,18 @@ Python3.12、FastAPI、React/TypeScript、PostgreSQL16、私有加密object stor
 
 integration coordinator 必須在任何下一次 generator invocation 前，於 machine-truth board 建立並指派一個 API schema steward follow-up，暫稱 `GAP-API-CONTRACT-GENERATOR-RECONCILIATION`。其範圍是把上述六個 GAP PR 與 M14 的 operation/schema/event-registry 變更收斂回 generator inputs，重生產並逐項比較所有受寫入檔案，再移除本段暫時相容例外；該後續工作不是 M14 parent 的阻塞前提。
 
+### ENG-CONTRACT-02｜API 契約產生器對帳完成，解除 ENG-CONTRACT-01 暫時例外（2026-12-01）
+
+`GAP-API-CONTRACT-GENERATOR-RECONCILIATION` 已把 `f61ba27`（GAP-M02-CONTRACT-SERVICES）、`04bfafc`（GAP-M03-SUITABILITY-READ）、`bc570e2`（GAP-M07-M08-VERSION-LINK）、`28b67e7`（GAP-M11-POOL-POLICY-API）、`dbc5332`（GAP-M01-READ-APIS）、`91cb423`（GAP-M13-CASE-TIMELINE）及 M14（`2964c4b`、`09a550d`，GAP-M14-FINANCE-READS）直接手改 `api/openapi.yaml`／`events/registry.json` 的全部新增 operation 與 schema，逐項收斂回 `api/build_contracts.py` 的 `OPS`／`S`／`evt()` 輸入：14 個新 operation（`list_applications`、`list_suitability_assessments`、`get_suitability_assessment`、`get_report`、`list_report_versions`、`create_company_pool_policy`、`approve_company_pool_policy`、`get_current_company_pool_policy`、`list_case_interactions`、`list_case_responses`、`list_revenue_runs`、`list_refunds`、`list_accounting_exports`、`list_period_closes`）、20 個新／改 schema（含 `ContractServiceRead`、`SuitabilityAssessmentList`、`ReportVersionPage`、`CompanyPoolPolicyVersion*`、`ApplicationPage`、`CaseInteractionTimeline*`、`CaseResponseTimeline*`、`InvoiceLine`、`PeriodClose`、四個 M14 Page schema），以及 5 個事件的 `M01` consumer 新增。
+
+在暫存複本重新執行 `api/build_contracts.py` 後，逐項比較所有受寫入檔案：`api/openapi.yaml` 語意零差異（舊有 142 operations／190 schemas 不變、新增 14 operations／20 schemas 不丟失，唯一先前差異是 `list_suitability_assessments` 多出不應有的 `ETag` header，已修正）；`api/operation-catalog.json`、`api/schema-index.json`、`mocks/fixtures.json`、`events/registry.json`、`events/schemas/*`、`events/examples/*` 對既有 142 operation／190 schema 零改動，僅新增對應 14 operation／20 schema 項目。因此 `InvoiceLine.invoice_line_id` 與 `AccountingExport.period_start`／`period_end` 的暫時 non-required 例外已解除：三欄恢復列入 `required`，`api/openapi.yaml`、`api/build_contracts.py` 與重生產後的 `mocks/fixtures.json` 同步更新；M14 runtime 本就一律輸出並驗證三欄，此變更只是讓契約追上既有保證。
+
+新增可重跑檢查 `scripts/check_contract_generator_parity.py`：在暫存複本執行 generator 並比較 `api/openapi.yaml`／`api/operation-catalog.json`／`api/schema-index.json`／`events/registry.json`／`mocks/fixtures.json`，任何未來 operation／schema／event／fixture 遺失或 `openapi.yaml` 語意變動都會 fail 並列出項目；往後任何人要再次真正執行 `api/build_contracts.py` 前，應先跑此檢查。
+
+此次對帳同時發現 `scripts/validate_docs.py` 的 UAT 覆蓋與 `config/rbac-matrix.csv` 同步檢查，先前因 `api/operation-catalog.json` 一直是舊 142-operation 版本而從未真正檢查過這 14 個已合併 operation；`config/rbac-matrix.csv` 已依 OpenAPI 的 `x-allowed-roles`／`x-resource-ownership` 機械補上 14 筆。`qa/test-catalog.json` 補上 6 筆 `status: NOT_RUN` 的規劃級 UAT acceptance case（`UAT-M01-013`、`UAT-M03-013`、`UAT-M07-013`、`UAT-M11-013`、`UAT-M13-013`、`UAT-M14-013`），僅依契約已核准的角色／tenant／狀態機行為撰寫 given/when/expected，不代表已執行驗收；實際執行與補齊證據仍屬原 GAP 模組 owner／reviewer 的後續工作。
+
+驗證：`python3 scripts/check_contract_generator_parity.py`、`python3 scripts/validate_contracts.py`（156 operations、210 schemas、47 event contracts）、`python3 scripts/validate_docs.py`（156 operations traced、188 acceptance cases）、`python3 scripts/validate_sql.py` 皆 exit 0；`python3 -m pytest` 對全部 14 個 `tests/modules/*` 目錄逐一執行（finance_control、customer_identity_application、kyc_suitability、report_signature、ownership_pool、service_cases、contracts_entitlements、agora_review、aml_cft、commissions、crm、legendflow_delivery、pantheon_intake、publication）皆 exit 0、zero failure。
+
 ## 4. 變更紀錄方式
 
 新決策包含request、理由、owner、影響module/API/schema/UAT、舊新行為與生效日期。已簽/已送/已關帳歷史依原版本保存。業務政策變更不能混在一般bugfix默默改既有計算；外部project修改永遠不在本任務範圍。

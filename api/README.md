@@ -13,7 +13,10 @@
 
 共享契約維護人修改[build_contracts.py](build_contracts.py)後，重新產生OpenAPI、catalog、事件schema/示例與API fixtures；同一PR一起提交。產生器只讀寫本repo，不呼叫供應商。業務文字、mapping與port文件有語意變動時一併更新。
 
+在實際執行`build_contracts.py`覆寫本repo前，先跑`scripts/check_contract_generator_parity.py`：它在暫存複本重新產生契約並與目前已提交的`api/openapi.yaml`、`api/operation-catalog.json`、`api/schema-index.json`、`events/registry.json`、`mocks/fixtures.json`逐項比較，任何operation、schema、event或fixture會被regeneration丟棄，或`openapi.yaml`會有語意變動，都會直接fail並列出項目；唯一容許通過的情況是`build_contracts.py`的輸入（`OPS`/`S`/`evt()`）已經與目前已merge的契約（包含未經產生器、直接手改`api/openapi.yaml`的PR）收斂一致。背景見[決策紀錄ENG-CONTRACT-01](../docs/18-decision-register.md)。
+
 ```bash
+python scripts/check_contract_generator_parity.py
 python api/build_contracts.py
 python scripts/validate_contracts.py
 python mocks/test_server.py
@@ -23,22 +26,22 @@ python mocks/test_server.py
 
 |模組|API操作數|
 |---|---:|
-|M01|13|
+|M01|14|
 |M02|12|
-|M03|8|
+|M03|10|
 |M04|8|
 |M05|5|
 |M06|7|
-|M07|8|
+|M07|10|
 |M08|6|
 |M09|8|
 |M10|10|
-|M11|7|
+|M11|10|
 |M12|12|
-|M13|14|
-|M14|24|
+|M13|16|
+|M14|28|
 
-共142個HTTP操作；數量來自catalog，不能將操作數當成功能完成率。每模組真實domain/DB/授權/整合測試仍由對應工作包負責。
+共156個HTTP操作；數量來自catalog，不能將操作數當成功能完成率。每模組真實domain/DB/授權/整合測試仍由對應工作包負責。
 
 ## 重要固定規則
 

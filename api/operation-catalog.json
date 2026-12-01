@@ -2317,5 +2317,241 @@
     "status": 200,
     "compare_and_set": true,
     "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/applications/{application_id}/suitability-assessments",
+    "operation_id": "list_suitability_assessments",
+    "request": null,
+    "response": "SuitabilityAssessmentList",
+    "summary": "依申請列出適合度評估歷史",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/suitability-assessments/{assessment_id}",
+    "operation_id": "get_suitability_assessment",
+    "request": null,
+    "response": "SuitabilityAssessment",
+    "summary": "取得單筆適合度評估",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/reports/{report_id}",
+    "operation_id": "get_report",
+    "request": null,
+    "response": "AdvisoryReport",
+    "summary": "取得正式投顧報告與目前狀態",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/reports/{report_id}/versions",
+    "operation_id": "list_report_versions",
+    "request": null,
+    "response": "ReportVersionPage",
+    "summary": "列出報告的不可覆寫版本",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "post",
+    "path": "/ownership/company-pool-policies",
+    "operation_id": "create_company_pool_policy",
+    "request": "CompanyPoolPolicyVersionCreate",
+    "response": "CompanyPoolPolicyVersion",
+    "summary": "建立公司Pool中斷規則政策版本",
+    "roles": [
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "post",
+    "path": "/ownership/company-pool-policies/{policy_id}/approval",
+    "operation_id": "approve_company_pool_policy",
+    "request": "CompanyPoolPolicyVersionApproval",
+    "response": "CompanyPoolPolicyVersion",
+    "summary": "異位業務主管核准公司Pool政策版本",
+    "roles": [
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "get",
+    "path": "/ownership/company-pool-policies/current",
+    "operation_id": "get_current_company_pool_policy",
+    "request": null,
+    "response": "CompanyPoolPolicyVersion",
+    "summary": "讀取目前生效的公司Pool政策",
+    "roles": [
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "get",
+    "path": "/applications",
+    "operation_id": "list_applications",
+    "request": null,
+    "response": "ApplicationPage",
+    "summary": "依申辦狀態與客戶篩選申請佇列",
+    "roles": [
+      "cms_operator"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/interactions",
+    "operation_id": "list_case_interactions",
+    "request": null,
+    "response": "CaseInteractionTimelinePage",
+    "summary": "讀取案件跨通路互動時間軸",
+    "roles": [
+      "member",
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/responses",
+    "operation_id": "list_case_responses",
+    "request": null,
+    "response": "CaseResponseTimelinePage",
+    "summary": "讀取案件草稿、核准與回覆送達時間軸",
+    "roles": [
+      "member",
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/revenue-runs",
+    "operation_id": "list_revenue_runs",
+    "request": null,
+    "response": "RevenueRunPage",
+    "summary": "依狀態與期間列出收入認列批次",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/refunds",
+    "operation_id": "list_refunds",
+    "request": null,
+    "response": "RefundPage",
+    "summary": "依狀態與建立期間列出退款",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/accounting-exports",
+    "operation_id": "list_accounting_exports",
+    "request": null,
+    "response": "AccountingExportPage",
+    "summary": "依狀態與會計期間列出總帳匯出",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/period-closes",
+    "operation_id": "list_period_closes",
+    "request": null,
+    "response": "PeriodClosePage",
+    "summary": "列出期間關帳的只讀就緒狀態",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
   }
 ]
