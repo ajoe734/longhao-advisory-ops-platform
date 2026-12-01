@@ -15644,6 +15644,7 @@ components:
           type: string
           maxLength: 80
       required:
+      - invoice_line_id
       - contract_service_id
       - service_code
       - service_period_start
@@ -16388,6 +16389,8 @@ components:
       - export_asset_id
       - export_sha256
       - acknowledgement_ref
+      - period_start
+      - period_end
     ExportAckRequest:
       type: object
       additionalProperties: false

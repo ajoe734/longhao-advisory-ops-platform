@@ -2921,6 +2921,7 @@
       },
       "lines": [
         {
+          "invoice_line_id": "875966d5-8247-574f-b9a5-bbaa3ba02711",
           "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
           "service_code": "synthetic_service_code",
           "service_period_start": "2026-11-22",
@@ -3346,7 +3347,9 @@
       "entry_count": 0,
       "export_asset_id": null,
       "export_sha256": null,
-      "acknowledgement_ref": null
+      "acknowledgement_ref": null,
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22"
     }
   },
   "acknowledge_accounting_export": {
@@ -3382,7 +3385,9 @@
       "entry_count": 0,
       "export_asset_id": null,
       "export_sha256": null,
-      "acknowledgement_ref": null
+      "acknowledgement_ref": null,
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22"
     }
   },
   "list_audit_events": {
@@ -3824,7 +3829,9 @@
       "entry_count": 0,
       "export_asset_id": null,
       "export_sha256": null,
-      "acknowledgement_ref": null
+      "acknowledgement_ref": null,
+      "period_start": "2026-11-22",
+      "period_end": "2026-11-22"
     }
   },
   "get_evidence_export": {
@@ -4035,6 +4042,216 @@
       "display_name": "synthetic_display_name",
       "masked_email": null,
       "masked_phone": null
+    }
+  },
+  "list_suitability_assessments": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": []
+    }
+  },
+  "get_suitability_assessment": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "kyc_submission_id": "1b3e2fed-9e9a-594d-bb60-1112322019b4",
+      "questionnaire_version": "synthetic_questionnaire_version",
+      "rule_version": "synthetic_rule_version",
+      "state": "pending",
+      "conditions": [],
+      "assessed_by": "2bbf27f8-4a21-5a6c-9fff-22cc31c46199",
+      "assessed_at": "2026-11-22T00:00:00Z",
+      "next_review_due_at": "2026-12-22T00:00:00Z"
+    }
+  },
+  "get_report": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "title": "synthetic_title",
+      "instrument_refs": [
+        {
+          "market": "synthetic_market",
+          "instrument_code": "synthetic_instrument_code",
+          "instrument_type": "equity"
+        }
+      ],
+      "report_type": "initial",
+      "current_version_id": null,
+      "state": "draft"
+    }
+  },
+  "list_report_versions": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z",
+      "total_estimate": null
+    }
+  },
+  "create_company_pool_policy": {
+    "module": "M11",
+    "request": {
+      "lapse_days": 1,
+      "departure_immediate": false
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "policy_code": "company_pool_lapse",
+      "policy_version": "synthetic_policy_version",
+      "approval_status": "draft",
+      "lapse_basis": "proposed_all_paid_services_ended",
+      "lapse_days": 1,
+      "departure_immediate": false,
+      "proposed_by": "7c52fd65-8977-5fb8-8456-1eae2c847b0a",
+      "approved_by": null,
+      "approved_at": null
+    }
+  },
+  "approve_company_pool_policy": {
+    "module": "M11",
+    "request": {
+      "decision": "approve"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "policy_code": "company_pool_lapse",
+      "policy_version": "synthetic_policy_version",
+      "approval_status": "draft",
+      "lapse_basis": "proposed_all_paid_services_ended",
+      "lapse_days": 1,
+      "departure_immediate": false,
+      "proposed_by": "7c52fd65-8977-5fb8-8456-1eae2c847b0a",
+      "approved_by": null,
+      "approved_at": null
+    }
+  },
+  "get_current_company_pool_policy": {
+    "module": "M11",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "policy_code": "company_pool_lapse",
+      "policy_version": "synthetic_policy_version",
+      "approval_status": "draft",
+      "lapse_basis": "proposed_all_paid_services_ended",
+      "lapse_days": 1,
+      "departure_immediate": false,
+      "proposed_by": "7c52fd65-8977-5fb8-8456-1eae2c847b0a",
+      "approved_by": null,
+      "approved_at": null
+    }
+  },
+  "list_applications": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_case_interactions": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z",
+      "total_estimate": 0
+    }
+  },
+  "list_case_responses": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z",
+      "total_estimate": 0
+    }
+  },
+  "list_revenue_runs": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_refunds": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_accounting_exports": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_period_closes": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
     }
   }
 }
