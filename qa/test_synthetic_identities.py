@@ -128,8 +128,27 @@ def test_production_never_falls_back_to_synthetic_identities():
 
 
 def test_each_module_list_endpoint_is_reachable_by_some_identity():
-    app = create_app(PlatformRuntime.bootstrap())
+    runtime = PlatformRuntime.bootstrap()
+    app = create_app(runtime)
     client = TestClient(app)
+    # GAP-M11-POOL-POLICY-API (#37) added a current-policy read with no seed data on a
+    # fresh runtime; approve one so the route is reachable rather than 404 for everyone.
+    from longhao_platform.synthetic_world import existing_world
+    from modules.ownership_pool.domain import ActorContext as M11ActorContext
+
+    world = existing_world(runtime)
+    if world is not None:
+        pool = world.service("M11", "service")
+        proposer = PERSONAS_BY_KEY["sales-supervisor"]
+        approver = PERSONAS_BY_KEY["sales-supervisor-2"]
+        proposed = pool.propose_policy_version(
+            M11ActorContext(str(proposer.principal().tenant_id), str(proposer.id), proposer.roles, principal_type="staff"),
+            lapse_days=7,
+        )
+        pool.approve_policy_version(
+            M11ActorContext(str(approver.principal().tenant_id), str(approver.id), approver.roles, principal_type="staff"),
+            proposed.data["id"], expected_version=1,
+        )
     unreachable = []
     for path, item in app.openapi()["paths"].items():
         operation = item.get("get")

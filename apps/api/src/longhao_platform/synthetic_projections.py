@@ -204,13 +204,8 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
     )
     for version in versions:
         bundles.register(world.tenant_id, report_version_id, version.id,
-                         content_sha256=version.content_sha256, report_content_sha256=payload["report_content_sha256"])
-        # M08's fake derives its own manifest digest; the signed manifest is the one M07 actually
-        # signed (carried by report.signature_verified), so that is what the bundle must present.
-        bundles._manifests[(world.tenant_id, report_version_id)] = {
-            "report_content_sha256": payload["report_content_sha256"],
-            "bundle_manifest_sha256": payload["bundle_manifest_sha256"],
-        }
+                         content_sha256=version.content_sha256, report_content_sha256=payload["report_content_sha256"],
+                         bundle_manifest_sha256=payload["bundle_manifest_sha256"])
         instrument_ref = series[version.series_id].instrument_ref
         audiences.set_candidates(world.tenant_id, instrument_ref, candidates)
 

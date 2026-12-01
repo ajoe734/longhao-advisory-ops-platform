@@ -184,7 +184,7 @@ def test_suitability_read_routes_reject_an_unauthenticated_request(m03):
             principal_type="staff",
         )
 
-    app.include_router(create_fastapi_router(m03["service"], resolve_context))
+    app.include_router(create_fastapi_router(m03["service"], resolve_context), prefix="/api/v1")
     client = TestClient(app)
     unauthenticated = client.get(f"/api/v1/applications/{APPLICATION_A}/suitability-assessments")
     authenticated = client.get(

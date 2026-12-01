@@ -220,7 +220,10 @@ def onboard_customer(s: Seeder, config: dict[str, Any], member: str, display_nam
         "verification_evidence_ids": [document_id], "reason_code": "evidence_confirmed",
         "next_review_due_at": iso(s.now + timedelta(days=365)),
     }, etag=submitted.etag)
-    current = s.call("cms-operator", "GET", f"/applications/{application}")
+    # M02/M03 only re-sync their cached application snapshot on application.created/
+    # customer_signed/company_decided, so `current.etag` from signing time (not a fresh
+    # GET, which now reflects M01's own kyc.decision_recorded/suitability.assessed/
+    # business_clearance.changed self-projection version bumps) is what they expect here.
     assessment = s.call("suitability-reviewer", "POST", f"/applications/{application}/suitability-assessments", {
         "kyc_submission_id": kyc_id, "questionnaire_version": "m03-suitability-questionnaire-v1",
         "rule_version": "m03-suitability-rule-v1", "service_codes": [SERVICE_CODE], "decision": "suitable",
@@ -255,8 +258,8 @@ def onboard_customer(s: Seeder, config: dict[str, Any], member: str, display_nam
     }, headers=s.webhook_headers("integration-adapter-001", epoch=True))
     clearance = latest_event(s.world, "business_clearance.changed", application_id=application)["payload"]["clearance_id"]
 
-    # company acceptance creates the contract
-    current = s.call("cms-operator", "GET", f"/applications/{application}")
+    # company acceptance creates the contract (same stale-cache reasoning as above: M02's
+    # cached application snapshot is also unchanged since signing, not re-GET here)
     accepted = s.call("company-acceptor", "POST", f"/applications/{application}/company-acceptance", {
         "decision": "accept", "package_version_id": config["package_id"], "customer_signature_id": signature_id,
         "reason_code": "all_gates_passed", "kyc_submission_id": kyc_id, "suitability_assessment_id": assessment,
