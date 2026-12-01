@@ -71,21 +71,89 @@ def project_customer_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> 
     customers.register(world.tenant_id, customer_id, getattr(customer, "version", 1))
 
 
+def _application_id_for_kyc_refresh(world: SyntheticWorld, payload: dict[str, Any]) -> str | None:
+    """kyc.refresh_required carries customer_id + submission_id, not application_id."""
+    customer_id = payload.get("customer_id")
+    submission_id = payload.get("submission_id")
+    if not customer_id or not submission_id:
+        return None
+
+    def reader(state: Any) -> str | None:
+        return next(
+            (app.id for (tenant, _), app in state.applications.items()
+             if tenant == world.tenant_id and app.customer_id == customer_id and app.kyc_submission_id == submission_id),
+            None,
+        )
+
+    return _read(world, "M01", reader)
+
+
 def project_signed_application_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """M03 starts KYC only for an application the customer has signed."""
+    """M03 starts/continues KYC only for an application the customer has signed.
+
+    Reads the signature off M01's live application record rather than the
+    envelope payload, so gate events that carry no signature fields (KYC
+    decision/refresh, suitability, business clearance) can also re-sync the
+    cached version M03 uses for ETag CAS.
+    """
     payload = envelope["payload"]
     applications = world.service("M03", "applications")
-    application = _m01_application(world, payload["application_id"])
-    if applications is None or application is None:
+    application_id = payload.get("application_id")
+    if application_id is None and envelope["event_type"] == "kyc.refresh_required":
+        application_id = _application_id_for_kyc_refresh(world, payload)
+    if applications is None or not application_id:
+        return
+    application = _m01_application(world, application_id)
+    if application is None or not application.customer_signature_id or application.customer_signed_at is None:
         return
     applications.register(
         world.tenant_id,
-        payload["application_id"],
+        application_id,
         application.customer_id,
-        payload["customer_signature_id"],
-        _parse(payload["customer_signed_at"]),
+        application.customer_signature_id,
+        application.customer_signed_at,
         version=application.version,
     )
+
+
+def project_m01_application_version_to_m02_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """M01 bumps application.version when it consumes a KYC/suitability/clearance
+    gate event; M02's cached application snapshot and M03's cached signed
+    application must pick up that live version or their next CAS write sees a
+    stale ETag.
+    """
+    payload = envelope["payload"]
+    application_id = payload.get("application_id")
+    if application_id is None and envelope["event_type"] == "kyc.refresh_required":
+        application_id = _application_id_for_kyc_refresh(world, payload)
+    if not application_id:
+        return
+    synthetic_envelope = {"payload": {"application_id": application_id}}
+    project_application_to_m02(world, synthetic_envelope)
+    project_signed_application_to_m03(world, synthetic_envelope)
+
+
+def project_company_decision_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """Accepting a signed application also bumps customer.version in M01
+    (prospect/applicant -> active); M03's cached customer version must follow.
+    """
+    application_id = envelope["payload"].get("application_id")
+    application = _m01_application(world, application_id) if application_id else None
+    if application is None or not application.customer_id:
+        return
+    project_customer_to_m03(world, {"payload": {"customer_id": application.customer_id}})
+
+
+def project_employee_departure_to_m03(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """ownership.employee_departed clears the maintenance owner on every M01
+    customer that had it, but the payload does not name which customers
+    changed; refresh every customer M03 already knows about.
+    """
+    customers = world.service("M03", "customers")
+    if customers is None:
+        return
+    for customer_id in customers.known_customer_ids(world.tenant_id):
+        project_customer_to_m03(world, {"payload": {"customer_id": customer_id}})
 
 
 def project_consent_as_evidence(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
@@ -355,13 +423,16 @@ PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], None], .
     "research.candidate_validated": (project_validated_candidate_to_m07,),
     "entitlement.changed": (project_entitlement_to_m09,),
     "finance.payment_confirmed": (project_payment_condition,),
-    "kyc.decision_recorded": (project_kyc_gate,),
-    "suitability.assessed": (project_suitability_gate,),
-    "business_clearance.changed": (project_clearance_gate,),
-    "customer.consent_changed": (project_consent_as_evidence,),
+    "kyc.decision_recorded": (project_kyc_gate, project_m01_application_version_to_m02_m03),
+    "kyc.refresh_required": (project_m01_application_version_to_m02_m03,),
+    "suitability.assessed": (project_suitability_gate, project_m01_application_version_to_m02_m03),
+    "business_clearance.changed": (project_clearance_gate, project_m01_application_version_to_m02_m03),
+    "customer.consent_changed": (project_consent_as_evidence, project_customer_to_m03),
     "application.created": (project_application_to_m02, project_application_to_m04),
     "application.customer_signed": (project_application_to_m02, project_signed_application_to_m03),
-    "application.company_decided": (project_application_to_m02,),
+    "application.company_decided": (project_application_to_m02, project_company_decision_to_m03),
+    "ownership.assignment_changed": (project_customer_to_m03,),
+    "ownership.employee_departed": (project_employee_departure_to_m03,),
     "customer.created": (project_customer_to_m03,),
     "customer.profile_updated": (project_customer_to_m03,),
 }

@@ -7,9 +7,12 @@ from fastapi.testclient import TestClient
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
+from datetime import timedelta
+from uuid import uuid4
+
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
-from longhao_platform.synthetic_seed import seed_app
-from longhao_platform.synthetic_world import existing_world, world_for
+from longhao_platform.synthetic_seed import SERVICE_CODE, Seeder, _consent, iso, seed_app
+from longhao_platform.synthetic_world import existing_world, latest_event, world_for
 
 
 @pytest.fixture(scope="module")
@@ -190,3 +193,86 @@ def test_finance_queues_have_work_and_nothing_was_paid_out(seeded):
     member_a = summary["customers"][0]
     entitlements = client.get(f"/api/v1/customers/{member_a['customer_id']}/entitlements", headers=auth("contract-operator")).json()
     assert [row["state"] for row in entitlements["items"]] == ["active"]
+
+
+def test_live_application_and_customer_etags_authorize_m02_m03_writes(seeded):
+    """Regression: M01 bumps application.version on kyc.decision_recorded/
+    suitability.assessed/business_clearance.changed, and customer.version on
+    application.company_decided(accept); M02's cached application snapshot and
+    M03's cached signed application/customer version must follow, or a fresh
+    GET ETag is rejected by the very write it is meant to authorize.
+
+    member-b is seeded only up to "kyc_submitted" (see onboard_customer's
+    stop_after="kyc"); this test drives it the rest of the way through the
+    real API, always re-fetching the ETag immediately before each write.
+    """
+    runtime, app, summary = seeded
+    member_b = summary["customers"][1]
+    assert member_b["stage"] == "kyc_submitted"
+    s = Seeder(client=TestClient(app), world=existing_world(runtime))
+    customer = member_b["customer_id"]
+    application = member_b["application_id"]
+    signature_id = member_b["signature_id"]
+    kyc_id = member_b["kyc_submission_id"]
+
+    submission = s.call("kyc-reviewer", "GET", f"/kyc-submissions/{kyc_id}")
+    s.call("kyc-reviewer", "POST", f"/kyc-submissions/{kyc_id}/decision", {
+        "decision": "approve", "identity_verification_method": "manual_document_review",
+        "verification_evidence_ids": submission.body["document_ids"], "reason_code": "evidence_confirmed",
+        "next_review_due_at": iso(s.now + timedelta(days=365)),
+    }, etag=submission.etag)
+
+    # kyc.decision_recorded bumped application.version in M01; a stale M03
+    # cache rejects this fresh-GET ETag unless the projection re-synced it.
+    current = s.call("cms-operator", "GET", f"/applications/{application}")
+    assessment = s.call("suitability-reviewer", "POST", f"/applications/{application}/suitability-assessments", {
+        "kyc_submission_id": kyc_id, "questionnaire_version": "m03-suitability-questionnaire-v1",
+        "rule_version": "m03-suitability-rule-v1", "service_codes": [SERVICE_CODE], "decision": "suitable",
+        "answers": [{"question_id": "risk_tolerance", "answer_type": "choice", "choice_codes": ["medium"]},
+                    {"question_id": "investment_experience_years", "answer_type": "number", "number_value": "5"}],
+        "conditions": [], "reason_code": "rule_pass", "next_review_due_at": iso(s.now + timedelta(days=180)),
+    }, etag=current.etag).body["id"]
+
+    aml_consent = _consent(s, customer, "aml_declaration", "aml declaration")
+    answers = s.asset("member-b aml answers", content="synthetic aml answers member-b", customer_id=customer,
+                      classification="aml_restricted")
+    identity = s.asset("member-b identity document", content="synthetic identity document member-b",
+                       customer_id=customer, classification="customer_confidential")
+    s.call("member-b", "POST", f"/applications/{application}/aml-declarations", {
+        "form_version": "aml-decl-v1", "declaration_consent_id": aml_consent, "restricted_answer_asset_id": answers.asset_id,
+        "restricted_document_ids": [identity.asset_id], "customer_signature_id": signature_id,
+    })
+    screening = s.call("aml-officer", "POST", "/aml/screenings", {
+        "application_id": application, "customer_id": customer, "kyc_submission_id": kyc_id,
+        "screening_policy_version": "policy-v1", "scope": ["sanctions", "pep"],
+        "restricted_identity_asset_id": identity.asset_id, "reason_code": "application_intake",
+    }).body["id"]
+    s.world.tick()  # the dispatch worker hands the request to the screening provider
+    result = s.asset(f"screening result {screening}", content=f"synthetic clear result {screening}", classification="aml_restricted")
+    s.call("aml-adapter", "POST", "/webhooks/aml-screenings", {
+        "event_id": str(uuid4()), "screening_id": screening, "provider_ref": "synthetic-watchlist:sanctions",
+        "list_version": "list-2026.11", "screened_at": iso(s.now), "result": "clear",
+        "restricted_result_asset_id": result.asset_id, "result_sha256": result.sha256,
+    }, headers=s.webhook_headers("integration-adapter-001", epoch=True))
+    clearance = latest_event(s.world, "business_clearance.changed", application_id=application)["payload"]["clearance_id"]
+
+    # business_clearance.changed bumped application.version again; same stale-M02-cache risk.
+    current = s.call("cms-operator", "GET", f"/applications/{application}")
+    accepted = s.call("company-acceptor", "POST", f"/applications/{application}/company-acceptance", {
+        "decision": "accept", "package_version_id": current.body["package_version_id"], "customer_signature_id": signature_id,
+        "reason_code": "all_gates_passed", "kyc_submission_id": kyc_id, "suitability_assessment_id": assessment,
+        "business_clearance_id": clearance, "intended_effective_at": iso(s.now),
+        "payment_condition_version": "payment-terms-2026.11",
+    }, etag=current.etag)
+    assert accepted.body["contract_id"]
+    assert s.call("cms-operator", "GET", f"/customers/{customer}").body["status"] == "active"
+
+    # application.company_decided(accept) bumped customer.version in M01 (prospect/
+    # applicant -> active); M03's cached customer version must follow or this
+    # fresh-GET ETag is rejected by the due-diligence-refresh it is meant to authorize.
+    current_customer = s.call("cms-operator", "GET", f"/customers/{customer}")
+    refresh = s.call("kyc-reviewer", "POST", f"/customers/{customer}/due-diligence-refreshes", {
+        "trigger": "scheduled", "reason_code": "periodic_review", "due_at": iso(s.now + timedelta(days=90)),
+        "form_version": "m03-kyc-form-v1",
+    }, etag=current_customer.etag)
+    assert refresh.status == 201
