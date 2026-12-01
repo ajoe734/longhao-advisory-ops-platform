@@ -4,12 +4,10 @@
 本模組的 domain + in-memory adapter 可獨立測試；`http.py` 提供
 framework-neutral controller 及可由 shared app 掛載的 FastAPI router
 （`create_fastapi_router`，不帶 `/api/v1` 前綴，交由
-`longhao_platform.http.create_app()` 統一掛載）。跟 M01 一致，本模組目前不
-提供 `plugin.py`／`PlatformRuntime.discover_modules()` 註冊入口：platform
-manifest 尚未有任何模組登記為 `loaded`，整合者接上
-`core.object_asset`／shared repository／FastAPI auth context resolver 後再補
-`register(runtime)`，而非讓本模組單獨先行掛載並改變
-`qa/test_platform_runtime.py` 既有「全部模組 `missing`」的啟動期望。
+`longhao_platform.http.create_app()` 統一掛載）。`plugin.py`（`MODULE_ID = "M10"`、`register(runtime)`）以本模組的
+`InMemoryRepository` 與 synthetic evidence adapter 組裝 `CrmService` 並掛上
+router；production 因尚無真實 `core.object_asset` adapter，`CrmService` 的
+生產環境防呆會讓註冊失敗並回報 `broken`。shared repository 與跨模組 port 仍待整合。
 
 ## 模組結構
 
@@ -25,6 +23,7 @@ manifest 尚未有任何模組登記為 `loaded`，整合者接上
   `sweep_worklists`（REQ-M10-001/005/012 的定時名單計算入口）、各
   `record_*`／`reverse_conversion_for_refund` 上游事件投影方法，以及
   `_upsert_work_item`（UAT-M10-012 的待辦去重/回收邏輯）。
+  規則產生的待辦在成因解除後由 `_close_work_item`／`_complete_work_item` 標為完成：公司已決定（`pending_review`）、付款確認（`unpaid`）、商機成交（該商機的待辦）、指派維護業務（`company_pool`）；已開始處理（in_progress）的待辦保留原狀。
 - `automation.py`：`daily_contact_draft`（唯一核准 LLM 能力）——只整理待辦為
   非決策性聯絡草稿，不可自行指派owner、改名單資格或核准任何歸因/計獎。
 - `http.py`：framework-neutral controller；`create_fastapi_router` 延遲匯入
@@ -54,9 +53,6 @@ manifest 尚未有任何模組登記為 `loaded`，整合者接上
 - Pantheon／Agora／LegendFlow／金流／簽章均非本模組依賴；本模組僅消費
   M01/M02/M03/M09/M11/M13/M14 已發布事件的本平台 projection，不直接呼叫對方
   API；真實事件來源接線前標記 `NOT_CONNECTED`。
-- `longhao_platform`目前的 `SyntheticAuthenticator` 僅提供
-  `platform_admin`/`internal_auditor`/`platform_worker` 角色，尚未提供
-  `sales`/`sales_supervisor`/`marketing`/`service_agent` 等本模組角色的測試
-  principal；本模組測試改用 `ActorContext` 直接呼叫 `CrmService`，覆蓋同一
-  授權邏輯，端到端走 HTTP 需等共用平台補上對應 principal 與本模組的
-  `register(runtime)` 入口。
+- 本模組單元測試以 `ActorContext` 直接呼叫 `CrmService`；端到端 HTTP 可用共用平台的合成身分
+  （`synthetic-sales`、`synthetic-sales-2`、`synthetic-sales-supervisor`、`synthetic-marketing`、
+  `synthetic-service-agent`），經 `plugin.py` 掛載的 router 走完整授權路徑。

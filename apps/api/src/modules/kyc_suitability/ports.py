@@ -43,6 +43,9 @@ class FakeCustomerGateway:
     def register(self, tenant_id: str, customer_id: str, version: int = 1) -> None:
         self._versions[(tenant_id, customer_id)] = version
 
+    def known_customer_ids(self, tenant_id: str) -> tuple[str, ...]:
+        return tuple(customer_id for (tenant, customer_id) in self._versions if tenant == tenant_id)
+
     def get_customer_version(self, tenant_id: str, customer_id: str) -> int:
         version = self._versions.get((tenant_id, customer_id))
         if version is None:

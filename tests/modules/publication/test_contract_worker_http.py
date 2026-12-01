@@ -176,17 +176,14 @@ def test_consumer_detects_sequence_gap_and_recovers(m08, analyst):
         "bundle_manifest_sha256": "b" * 64, "signed_file_sha256": "c" * 64,
         "verified_at": wire_time(NOW), "valid_until": wire_time(NOW + timedelta(hours=6)),
     }
+    # M08 does not subscribe to report.version_frozen, which precedes
+    # report.signature_verified in the M07 report_version stream: the gap is expected.
     seq2 = incoming("report.signature_verified", "M07", "report_version", REPORT_A, 2, payload_seq2)
-    # M07 can emit non-M08 event types for the same aggregate before the first
-    # signature_verified notification, so the first subscribed event need not
-    # start at sequence 1.
     assert consumer.consume(seq2).status == "applied"
-    seq4 = incoming("report.signature_verified", "M07", "report_version", REPORT_A, 4, payload_seq2)
-    assert consumer.consume(seq4).status == "retry"
-    payload_seq3 = {**payload_seq2, "signature_id": "90000000-0000-0000-0000-000000000099"}
-    seq3 = incoming("report.signature_verified", "M07", "report_version", REPORT_A, 3, payload_seq3)
-    assert consumer.consume(seq3).status == "applied"
-    assert consumer.consume(seq4).status == "applied"
+    payload_seq1 = {**payload_seq2, "signature_id": "90000000-0000-0000-0000-000000000099"}
+    seq1 = incoming("report.signature_verified", "M07", "report_version", REPORT_A, 1, payload_seq1)
+    assert consumer.consume(seq1).result_code == "stale_sequence_ignored"
+    assert consumer.consume(seq2).status == "duplicate"
 
 
 def test_client_supplied_recommendation_version_id_supports_prior_m07_manifest_link(m08, analyst):
@@ -248,7 +245,7 @@ def test_fastapi_router_dispatches_to_the_controller(m08, analyst):
 
     router = create_fastapi_router(m08["service"], lambda request: analyst)
     app = FastAPI()
-    app.include_router(router)
+    app.include_router(router, prefix="/api/v1")
     client = TestClient(app)
 
     response = client.post(

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from longhao_platform.event_ordering import is_sequence_gap
+
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -134,7 +136,7 @@ class M01EventConsumer:
                 if envelope["aggregate_version"] <= last_aggregate_version:
                     state.inbox[key] = self._receipt(envelope, "applied", "stale_aggregate_version_ignored", utc_now())
                     return ConsumeResult("applied", "stale_aggregate_version_ignored")
-            elif envelope["sequence_no"] > last_sequence + 1:
+            elif is_sequence_gap("M01", envelope, last_sequence):
                 state.inbox[key] = self._receipt(envelope, "retry", "sequence_gap", None)
                 return ConsumeResult("retry", "sequence_gap")
             if envelope["event_type"] not in _PARTIAL_VERSIONED_EVENTS and envelope["sequence_no"] <= last_sequence:
@@ -208,6 +210,15 @@ class M01EventConsumer:
             app.contract_id = payload["contract_id"] if decision == "accept" else None
             app.version += 1
             app.updated_at = utc_now()
+            if decision == "accept":
+                # The company accepting a signed application is the authoritative
+                # applicant -> established fact M01 receives (customer.status
+                # "active"); restricted/merged/inactive customers keep their status.
+                customer = state.customers.get((tenant_id, app.customer_id))
+                if customer is not None and customer.status in {"prospect", "applicant"}:
+                    customer.status = "active"
+                    customer.version += 1
+                    customer.updated_at = utc_now()
             return "company_decision_applied"
         if event_type == "kyc.decision_recorded":
             app = self._application(state, tenant_id, payload["application_id"])

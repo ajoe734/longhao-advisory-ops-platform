@@ -8,7 +8,8 @@ from fastapi import Depends, FastAPI, Request as FastAPIRequest
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from longhao_platform.app import PlatformRuntime
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
 
 
@@ -27,6 +28,10 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         correlation_id = str(uuid4())
         request.state.correlation_id = correlation_id
         response = await call_next(request)
+        world = existing_world(runtime)
+        if world is not None and request.method not in {"GET", "HEAD", "OPTIONS"}:
+            # Development only: deliver the events this request produced to subscribed modules.
+            world.tick()
         response.headers["X-Correlation-Id"] = correlation_id
         response.headers["Cache-Control"] = "no-store"
         return response
@@ -64,6 +69,32 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
     async def ready():
         status, body = runtime.readiness(disclose_modules=runtime.config.environment != "production")
         return JSONResponse(status_code=status, content=body)
+
+    if runtime.config.environment != "production" and isinstance(runtime.authenticator, SyntheticAuthenticator):
+        # Local/development only: the fixed synthetic markers the admin shell can act as.
+        @app.get("/internal/platform/dev-identities", include_in_schema=False)
+        async def dev_identities():
+            return {"tenant_id": str(runtime.authenticator.tenant_id()), "items": runtime.authenticator.personas()}
+
+    if existing_world(runtime) is not None:
+        @app.get("/internal/platform/world", include_in_schema=False)
+        async def world_status(_principal: Principal = Depends(operations_reader)):
+            return existing_world(runtime).status()
+
+        @app.post("/internal/platform/world/assets", include_in_schema=False)
+        async def register_synthetic_asset(request: FastAPIRequest, principal: Principal = Depends(current_principal)):
+            """Development only: stand-in for an upload to the object store, so a signed-in
+            operator can attach synthetic evidence to an action from the admin shell."""
+            body = await request.json()
+            label = str(body.get("label") or "admin shell evidence")[:160]
+            classification = str(body.get("classification") or "internal")
+            if classification not in {"internal", "customer_confidential", "aml_restricted", "research_confidential"}:
+                raise PlatformError(422, "ASSET_CLASSIFICATION_INVALID")
+            record = existing_world(runtime).register_asset(
+                f"{label} by {principal.subject} {uuid4()}", classification=classification,
+                customer_id=body.get("customer_id"), content=body.get("content"),
+            )
+            return JSONResponse(status_code=201, content=record.public_view())
 
     @app.get("/internal/platform/modules", include_in_schema=False)
     async def modules(_principal: Principal = Depends(operations_reader)):
