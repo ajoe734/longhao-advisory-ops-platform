@@ -5031,6 +5031,175 @@
       ]
     },
     {
+      "id": "UAT-M01-013",
+      "requirement_id": "REQ-M01-013",
+      "module": "M01",
+      "title": "申請佇列僅限同tenant且state為既定列舉",
+      "given": "cms_operator 於同 tenant 建立多筆不同 state 與 customer_id 的申請案件；platform_admin 僅持平台角色",
+      "when": "cms_operator 以 state、customer_id 篩選並以 cursor 分頁呼叫 list_applications；platform_admin 以平台角色呼叫同一端點；另以不存在列舉值呼叫 state",
+      "expected": "僅回傳同 tenant 符合篩選條件的申請；platform_admin 不因全域角色取得讀取權，回 403；非既定 state 列舉值回 400/422",
+      "operation_ids": [
+        "list_applications"
+      ],
+      "tables": [
+        "customer.application"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M03-013",
+      "requirement_id": "REQ-M03-013",
+      "module": "M03",
+      "title": "適合度評估讀取不洩漏跨tenant存在性",
+      "given": "同一 application 已有多筆歷史適合度評估版本",
+      "when": "suitability_reviewer 呼叫 list_suitability_assessments 取得歷史、以單筆 assessment_id 呼叫 get_suitability_assessment；另以其他 tenant 的 assessment_id 呼叫 get_suitability_assessment",
+      "expected": "list 僅回傳該 application 的不可變評估歷史且不含原問卷/規則計算細節；get 僅限適合度審查角色讀取；跨 tenant 的 assessment_id 回 404 而非揭露存在性",
+      "operation_ids": [
+        "list_suitability_assessments",
+        "get_suitability_assessment"
+      ],
+      "tables": [
+        "kyc.suitability_assessment"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M07-013",
+      "requirement_id": "REQ-M07-013",
+      "module": "M07",
+      "title": "報告讀取僅限呼叫者租戶且版本依序分頁",
+      "given": "同一 report 已建立多個不可覆寫版本",
+      "when": "analyst_reviewer 呼叫 get_report 取得目前狀態、呼叫 list_report_versions 以 cursor 分頁取得版本；platform_admin 以平台角色呼叫同一端點",
+      "expected": "get_report 僅回傳呼叫者租戶內的報告；list_report_versions 依版號遞增排序且 cursor 僅可指向同一租戶同一報告的既有版本；platform_admin 不因平台角色取得此研究資料讀取權，回 403",
+      "operation_ids": [
+        "get_report",
+        "list_report_versions"
+      ],
+      "tables": [
+        "report.report",
+        "report.report_version"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M11-013",
+      "requirement_id": "REQ-M11-013",
+      "module": "M11",
+      "title": "公司Pool政策草稿與核准由異人完成且draft不遮蔽生效版",
+      "given": "sales_supervisor 建立公司Pool中斷規則政策草稿版次",
+      "when": "製作者本人嘗試核准該草稿；改由另一位 sales_supervisor 以強ETag做compare-and-set核准；核准前後皆呼叫 get_current_company_pool_policy",
+      "expected": "製作者自行核准遭拒；核准使用正確版本的ETag成功，過時ETag回412；get_current_company_pool_policy 於核准前回既有生效版本（draft不遮蔽），核准後回新生效版本",
+      "operation_ids": [
+        "create_company_pool_policy",
+        "approve_company_pool_policy",
+        "get_current_company_pool_policy"
+      ],
+      "tables": [
+        "ownership.policy_version"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M13-013",
+      "requirement_id": "REQ-M13-013",
+      "module": "M13",
+      "title": "案件時間軸依身分投影且客戶不可見內部內容",
+      "given": "同一 service_case 已有 inbound/outbound/internal 互動與 draft/approval/response 回覆記錄",
+      "when": "member（本人）與 service_agent 分別呼叫 list_case_interactions 與 list_case_responses",
+      "expected": "member 僅取得本人案件的 inbound/outbound 互動摘要與已由 provider 確認 sent/delivered 的精確回覆文字，不含 internal 互動、草稿、核准、hash 或 provider 證據；service_agent 可讀全部時間軸含草稿與核准狀態；兩端點皆依時間升冪游標分頁",
+      "operation_ids": [
+        "list_case_interactions",
+        "list_case_responses"
+      ],
+      "tables": [
+        "support.interaction",
+        "support.response_dispatch"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M14-013",
+      "requirement_id": "REQ-M14-013",
+      "module": "M14",
+      "title": "財會唯讀清單依半開期間與狀態篩選且僅限財會角色",
+      "given": "同 tenant 已有跨期間、跨狀態的收入認列批次、退款與會計匯出，且既有批次與匯出投影出可關帳與未就緒的期間",
+      "when": "finance_operator 以 period_start/period_end 半開區間與 state 篩選分別呼叫 list_revenue_runs、list_refunds、list_accounting_exports、list_period_closes；service_agent 或 platform_admin 嘗試呼叫同一組端點",
+      "expected": "四端點僅回傳同 tenant 落在半開區間 [period_start, period_end) 內、且符合既定 state 列舉的唯讀快照並以 cursor 分頁；list_period_closes 僅依既有收入批次、GL 匯出與未解對帳投影就緒狀態，不執行或宣告不可逆關帳；非財會角色呼叫回 403",
+      "operation_ids": [
+        "list_revenue_runs",
+        "list_refunds",
+        "list_accounting_exports",
+        "list_period_closes"
+      ],
+      "tables": [
+        "finance.revenue_run",
+        "finance.refund",
+        "finance.accounting_export",
+        "finance.reconciliation_item"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "request/response與actor scope",
+        "受影響資料列及版本前後",
+        "audit/correlation id",
+        "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
       "id": "UAT-E2E-014",
       "requirement_id": "REQ-E2E-014",
       "module": "E2E",

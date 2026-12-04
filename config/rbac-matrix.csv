@@ -141,3 +141,17 @@ M13,send_service_response,POST,/service-cases/{case_id}/responses,service_agent|
 M13,get_service_response,GET,/service-responses/{response_id},service_agent|service_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,receive_service_response_receipt,POST,/webhooks/service-response-receipts,service_messaging_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,approve_service_response_draft,POST,/service-response-drafts/{draft_id}/approval,service_agent|service_supervisor|service_response_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,list_applications,GET,/applications,cms_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M03,list_suitability_assessments,GET,/applications/{application_id}/suitability-assessments,suitability_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M03,get_suitability_assessment,GET,/suitability-assessments/{assessment_id},suitability_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M07,get_report,GET,/reports/{report_id},analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M07,list_report_versions,GET,/reports/{report_id}/versions,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M11,create_company_pool_policy,POST,/ownership/company-pool-policies,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M11,approve_company_pool_policy,POST,/ownership/company-pool-policies/{policy_id}/approval,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M11,get_current_company_pool_policy,GET,/ownership/company-pool-policies/current,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M13,list_case_interactions,GET,/service-cases/{case_id}/interactions,member|service_agent|service_supervisor,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
+M13,list_case_responses,GET,/service-cases/{case_id}/responses,member|service_agent|service_supervisor,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
+M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker

@@ -4,8 +4,8 @@ from pathlib import Path
 import json, yaml, re, uuid
 ROOT=Path(__file__).resolve().parents[1]
 OPS=[]
-def op(module,method,path,oid,req,res,summary,roles,auth='staff',status=200,cas=False,event=None):
-    OPS.append(dict(module=module,method=method,path=path,operation_id=oid,request=req,response=res,summary=summary,roles=roles.split(','),auth=auth,status=status,compare_and_set=cas,emits=event))
+def op(module,method,path,oid,req,res,summary,roles,auth='staff',status=200,cas=False,event=None,extra_params=None,codes=None,skip_auto_page=False,etag=True,description=None,success_description=None):
+    OPS.append(dict(module=module,method=method,path=path,operation_id=oid,request=req,response=res,summary=summary,roles=roles.split(','),auth=auth,status=status,compare_and_set=cas,emits=event,extra_params=extra_params or [],codes=codes,skip_auto_page=skip_auto_page,etag=etag,description=description,success_description=success_description))
 # M01
 op('M01','post','/customers','create_customer','CustomerCreate','Customer','建立或解析單一客戶主檔','cms_operator','customer',201)
 op('M01','get','/customers','list_customers',None,'CustomerPage','依授權範圍查詢客戶','cms_operator,sales,service_agent')
@@ -377,7 +377,9 @@ S['CustomerUpdate']['minProperties']=1
 S['RecommendationVersionCreate']['properties']['source_candidate_id']=U
 S['RecommendationVersionCreate']['properties']['supporting_report_version_ids']['minItems']=0
 S['RecommendationVersionCreate']['required'].append('source_candidate_id')
-S['RecommendationVersionCreate']['description']='草稿可先引用候選並保留空report版本集合；建立報告版本時原子綁定，freeze以前必須有完整投顧報告依據。'
+# GAP-M07-M08-VERSION-LINK: caller-stable version id so M07's manifest can reference the M08 version before it exists.
+S['RecommendationVersionCreate']['properties']['client_version_id']=nullable(U)
+S['RecommendationVersionCreate']['description']='支援循環建立時，呼叫端可先提供 client_version_id（UUID）給 M07 manifest 引用；M08 會以該 UUID 建立版本，重複使用在同一 tenant 回 409。正式建立仍必須帶至少一個 supporting_report_version_id，且該 M07 版本的 immutable manifest 必須列出同一 UUID。'
 # Reject/request-information decisions may occur before all due diligence exists.
 S['CompanyAcceptanceRequest']['required']=['decision','package_version_id','customer_signature_id','reason_code']
 S['CompanyAcceptanceRequest']['allOf']=[{'if':{'properties':{'decision':{'const':'accept'}},'required':['decision']},'then':{'required':['kyc_submission_id','suitability_assessment_id','business_clearance_id','intended_effective_at','payment_condition_version']}}]
@@ -397,6 +399,106 @@ for name, discriminator, success in [('CustomerSignatureCallback','result','sign
   if field in S[name]['required']: S[name]['required'].remove(field)
  needed=[f for f in ['signed_asset_id','signed_file_sha256','provider_signed_at','signed_at','verification_evidence_asset_id','signer_subject_ref'] if f in S[name]['properties']]
  S[name]['allOf']=[{'if':{'properties':{discriminator:{'const':success}},'required':[discriminator]},'then':{'required':needed}}]
+# GAP-API-CONTRACT-GENERATOR-RECONCILIATION: converge GAP-M02-CONTRACT-SERVICES, GAP-M03-SUITABILITY-READ,
+# GAP-M07-M08-VERSION-LINK, GAP-M11-POOL-POLICY-API, GAP-M01-READ-APIS, GAP-M13-CASE-TIMELINE and
+# GAP-M14-FINANCE-READS operation/schema additions back into generator inputs so regeneration does not
+# discard the read APIs those tasks already merged into api/openapi.yaml.
+# GAP-M02-CONTRACT-SERVICES
+add('ContractServiceRead',{'contract_service_id':U,'service_code':string(maxlen=80),'service_period_start':T,'service_period_end':T,'untaxed_service_amount':ref('Money'),'status':enum('locked','eligible','active','suspended','expired','revoked')},d='M02 contract.contract_service 的可開立發票讀取投影；status 為相應 entitlement 的目前安全狀態。')
+S['Contract']['properties']['services']={'type':'array','description':'此契約下所有服務期；`contract_service_id` 可直接用於 M14 InvoiceLineCreate。','items':ref('ContractServiceRead'),'minItems':1,'maxItems':200}
+# GAP-M03-SUITABILITY-READ
+add('SuitabilityAssessmentList',{'items':{'type':'array','items':ref('SuitabilityAssessment')}})
+op('M03','get','/applications/{application_id}/suitability-assessments','list_suitability_assessments',None,'SuitabilityAssessmentList','依申請列出適合度評估歷史','suitability_reviewer',
+   etag=False,
+   description='僅回傳已驗證 tenant 內的不可變評估歷史；輸出採既有資料分級投影，不包含原問卷、規則計算細節或人工例外證據。')
+op('M03','get','/suitability-assessments/{assessment_id}','get_suitability_assessment',None,'SuitabilityAssessment','取得單筆適合度評估','suitability_reviewer',
+   description='僅限適合度審查角色讀取；不同 tenant 的 assessment id 不揭露存在性。')
+# GAP-M07-M08-VERSION-LINK
+add('ReportVersionPage',{'items':arr(ref('ReportVersion'),0,200),'next_cursor':nullable(U),'as_of':T,'total_estimate':nullable({'type':'integer','minimum':0})})
+S['ReportVersion']['properties']['recommendation_version_ids']=arr(U,1,50)
+op('M07','get','/reports/{report_id}','get_report',None,'AdvisoryReport','取得正式投顧報告與目前狀態','analyst,analyst_reviewer,compliance_reviewer',
+   codes=[400,401,403,404,422],
+   description='僅回傳呼叫者租戶內的報告；platform_admin 不因平台角色取得此研究資料讀取權。')
+op('M07','get','/reports/{report_id}/versions','list_report_versions',None,'ReportVersionPage','列出報告的不可覆寫版本','analyst,analyst_reviewer,compliance_reviewer',
+   codes=[400,401,403,404,422],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
+   description='依版號遞增排序；cursor 只可指向同一租戶、同一報告的既有版本。platform_admin 不可讀取。')
+# GAP-M11-POOL-POLICY-API
+add('CompanyPoolPolicyVersionCreate',{'lapse_days':{'type':'integer','minimum':1},'departure_immediate':B})
+add('CompanyPoolPolicyVersionApproval',{'decision':{'type':'string','const':'approve'}})
+resource('CompanyPoolPolicyVersion',{'policy_code':{'type':'string','const':'company_pool_lapse'},'policy_version':string(maxlen=80),'approval_status':enum('draft','approved'),'lapse_basis':{'type':'string','const':'proposed_all_paid_services_ended'},'lapse_days':{'type':'integer','minimum':1},'departure_immediate':B,'proposed_by':U,'approved_by':nullable(U),'approved_at':nullable(T)})
+op('M11','post','/ownership/company-pool-policies','create_company_pool_policy','CompanyPoolPolicyVersionCreate','CompanyPoolPolicyVersion','建立公司Pool中斷規則政策版本','sales_supervisor',status=201,
+   description='建立草稿版次；僅異位業務主管可核准，草稿不會成為生效政策或開啟自動回Pool。')
+op('M11','post','/ownership/company-pool-policies/{policy_id}/approval','approve_company_pool_policy','CompanyPoolPolicyVersionApproval','CompanyPoolPolicyVersion','異位業務主管核准公司Pool政策版本','sales_supervisor',cas=True,
+   description='製作者不得自行核准；以政策版本強ETag作compare-and-set，核准後才成為可讀取的目前生效政策。')
+op('M11','get','/ownership/company-pool-policies/current','get_current_company_pool_policy',None,'CompanyPoolPolicyVersion','讀取目前生效的公司Pool政策','sales_supervisor',
+   description='僅回傳同tenant中版本最高且已核准的公司Pool政策；draft不會遮蔽既有生效版本。')
+# GAP-M01-READ-APIS
+op('M01','get','/applications','list_applications',None,'ApplicationPage','依申辦狀態與客戶篩選申請佇列','cms_operator',
+   codes=[400,401,403,422,429,503],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},
+     {'in':'query','name':'state','required':False,'schema':enum('draft','customer_signed','due_diligence_pending','review_in_progress','accepted','rejected','withdrawn'),'description':'只允許申請狀態列舉，不允許任意查詢語法。'},
+     {'in':'query','name':'customer_id','required':False,'schema':U}],
+   description='後台申請佇列；僅回傳目前 tenant，platform_admin 不因全域角色而取得讀取權。')
+for f in ('customer_signature_id','kyc_submission_id','suitability_assessment_id','business_clearance_id'):
+ S['Application']['properties'][f]=nullable(U)
+# GAP-M13-CASE-TIMELINE
+add('CustomerCaseInteraction',{'id':U,'case_id':U,'channel':enum('web','line','email','phone','onsite'),'direction':enum('inbound','outbound'),'occurred_at':T,'summary':string(maxlen=4000)},d='本人案件可公開的互動摘要；絕不包含原始內容資產、員工身分或內部／研究參照。')
+S['CaseInteractionTimelineItem']={'oneOf':[ref('CaseInteraction'),ref('CustomerCaseInteraction')]}
+S['CaseResponseTimelineItem']={'type':'object','additionalProperties':False,'description':'內部案件回覆流程事件；每筆只承載 draft、approval 或 response 其中一種。',
+ 'properties':{'id':U,'record_type':enum('draft','approval','response'),'occurred_at':T,
+  'channel':nullable(enum('web','line','sms','email')),'draft':nullable(ref('ResponseDraft')),'approval':nullable(ref('ServiceResponseApproval')),'response':nullable(ref('ServiceResponse'))},
+ 'required':['id','record_type','occurred_at','channel','draft','approval','response'],
+ 'allOf':[
+  {'if':{'properties':{'record_type':{'const':'draft'}},'required':['record_type']},'then':{'properties':{'draft':ref('ResponseDraft'),'approval':{'type':'null'},'response':{'type':'null'}}}},
+  {'if':{'properties':{'record_type':{'const':'approval'}},'required':['record_type']},'then':{'properties':{'draft':{'type':'null'},'approval':ref('ServiceResponseApproval'),'response':{'type':'null'}}}},
+  {'if':{'properties':{'record_type':{'const':'response'}},'required':['record_type']},'then':{'properties':{'draft':{'type':'null'},'approval':{'type':'null'},'response':ref('ServiceResponse')}}},
+ ]}
+add('CustomerCaseResponseTimelineItem',{'id':U,'case_id':U,'occurred_at':T,'channel':enum('web','line','sms','email'),'state':enum('sent','delivered'),'text':string(maxlen=12000),'sent_at':nullable(T),'delivered_at':nullable(T)},d='本人已確認對外送出的精確回覆；不包含草稿／核准／雜湊／provider 證據。')
+S['CaseResponseTimelineItemView']={'oneOf':[ref('CaseResponseTimelineItem'),ref('CustomerCaseResponseTimelineItem')]}
+add('CaseInteractionTimelinePage',{'items':arr(ref('CaseInteractionTimelineItem'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T,'total_estimate':{'type':'integer','minimum':0}})
+add('CaseResponseTimelinePage',{'items':arr(ref('CaseResponseTimelineItemView'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T,'total_estimate':{'type':'integer','minimum':0}})
+op('M13','get','/service-cases/{case_id}/interactions','list_case_interactions',None,'CaseInteractionTimelinePage','讀取案件跨通路互動時間軸','member,service_agent,service_supervisor','customer',
+   codes=[400,401,403,404,422,429,503],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}],
+   description='客戶僅能讀取本人案件的 inbound/outbound 摘要；internal 互動及原始內容、員工身分與研究參照不會回傳。',
+   success_description='依互動實際時間升冪的游標分頁；續頁沿用首頁 as_of。')
+op('M13','get','/service-cases/{case_id}/responses','list_case_responses',None,'CaseResponseTimelinePage','讀取案件草稿、核准與回覆送達時間軸','member,service_agent,service_supervisor','customer',
+   codes=[400,401,403,404,422,429,503],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}],
+   description='員工可讀草稿、核准與 dispatch 狀態；客戶只可讀本人已由 provider 確認 sent/delivered 的精確回覆文字、通路與送達時間，不會看到草稿、核准、hash 或 provider 證據。',
+   success_description='依草稿建立、核准或 dispatch 建立時間升冪的游標分頁；客戶回覆依 provider 確認寄送時間排序。')
+# GAP-M14-FINANCE-READS
+# ENG-CONTRACT-01's temporary non-required cut on these three response properties is resolved now
+# that this reconciliation keeps mocks/fixtures.json regenerated in lockstep with api/openapi.yaml;
+# M14 runtime and its module tests already always emit all three, so making them required only
+# tightens the documented contract to match the guarantee that already exists.
+add('InvoiceLine',{'invoice_line_id':U,'contract_service_id':U,'service_code':string(maxlen=80),'service_period_start':D,'service_period_end':D,'quantity':{'type':'integer','minimum':1},'untaxed_service_amount':ref('Money'),'tax_amount':ref('Money'),'tax_code':string(maxlen=40),'tax_mapping_version':string(maxlen=80)})
+S['Invoice']['properties']['lines']['items']=ref('InvoiceLine')
+S['AccountingExport']['properties']['period_start']=D
+S['AccountingExport']['properties']['period_end']=D
+S['AccountingExport']['required']+=['period_start','period_end']
+add('PeriodClose',{'close_key':{'type':'string','minLength':21,'maxLength':21,'pattern':r'^\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$'},'period_start':D,'period_end':D,'state':enum('blocked','revenue_pending','ready_for_export','export_pending','closed'),'revenue_run_ids':arr(U,0,10000),'accounting_export_ids':arr(U,0,10000),'unresolved_reconciliation_count':{'type':'integer','minimum':0}})
+op('M14','get','/finance/revenue-runs','list_revenue_runs',None,'RevenueRunPage','依狀態與期間列出收入認列批次','finance_operator,finance_checker',
+   codes=[400,401,403,422,429,503],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
+     {'in':'query','name':'state','required':False,'schema':enum('queued','calculated','review_pending','approved','posted','failed')}],
+   description='期間使用半開區間 [period_start, period_end)，回傳只讀快照並以 cursor 分頁。')
+op('M14','get','/finance/refunds','list_refunds',None,'RefundPage','依狀態與建立期間列出退款','finance_operator,finance_checker',
+   codes=[400,401,403,422,429,503],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
+     {'in':'query','name':'state','required':False,'schema':enum('requested','calculated','approval_pending','approved','submitted','confirmed','failed','reconciliation_required','accounting_adjusted','closed','rejected')}],
+   description='期間篩選以退款建立日的半開區間 [period_start, period_end) 計算；平台管理角色不因管理身分取得此讀取權限。')
+op('M14','get','/finance/accounting-exports','list_accounting_exports',None,'AccountingExportPage','依狀態與會計期間列出總帳匯出','finance_operator,finance_checker',
+   codes=[400,401,403,422,429,503],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
+     {'in':'query','name':'state','required':False,'schema':enum('prepared','approved','exported','partially_acknowledged','acknowledged','failed')}],
+   description='期間使用匯出資料的半開會計期間 [period_start, period_end)，回傳只讀快照並以 cursor 分頁。')
+op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePage','列出期間關帳的只讀就緒狀態','finance_operator,finance_checker',
+   codes=[400,401,403,422,429,503],etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
+     {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
+   description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
 # All named list responses use stable cursor pagination.
 for row in OPS:
  if row['response'].endswith('Page') and row['response'] not in S:
@@ -412,6 +514,8 @@ parameters={
  'Cursor':{'in':'query','name':'cursor','required':False,'schema':{'type':'string','maxLength':1024}},
  'Limit':{'in':'query','name':'limit','required':False,'schema':{'type':'integer','minimum':1,'maximum':200,'default':50}},
  'AsOf':{'in':'query','name':'as_of','required':False,'schema':T,'description':'首次query建立snapshot time；續頁游標綁定，不可偷偷換filter/tenant。'},
+ 'PeriodStart':{'in':'query','name':'period_start','required':False,'schema':{'type':'string','format':'date','pattern':r'^\d{4}-\d{2}-\d{2}$'},'description':'半開財務期間的起點（inclusive）。'},
+ 'PeriodEnd':{'in':'query','name':'period_end','required':False,'schema':{'type':'string','format':'date','pattern':r'^\d{4}-\d{2}-\d{2}$'},'description':'半開財務期間的終點（exclusive），提供時必須晚於 period_start。'},
  'WebhookTimestamp':{'in':'header','name':'X-Webhook-Timestamp','required':True,'schema':{'type':'string','pattern':'^[0-9]{10}$'},'description':'簽署的Unix seconds；允許±300秒，可調但版本留痕。'},
  'WebhookNonce':{'in':'header','name':'X-Webhook-Nonce','required':True,'schema':{'type':'string','minLength':16,'maxLength':128}},
  'IntegrationKeyId':{'in':'header','name':'X-Integration-Key-Id','required':True,'schema':{'type':'string','minLength':8,'maxLength':128}}
@@ -428,9 +532,10 @@ for row in OPS:
  for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':U})
  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
  if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
- if row['response'].endswith('Page'):
+ if row['response'].endswith('Page') and not row['skip_auto_page']:
   params += [{'$ref':'#/components/parameters/'+p} for p in ['Cursor','Limit','AsOf']]
   params.append({'in':'query','name':'state','required':False,'schema':string(maxlen=80),'description':'只允許該資源已定義state；不允許任意SQL語法。'})
+ params += row['extra_params']
  if auth=='integration':
   params += [{'$ref':'#/components/parameters/'+p} for p in ['WebhookTimestamp','WebhookNonce','IntegrationKeyId']]
   security=[{'integrationSignature':[]}]
@@ -438,11 +543,15 @@ for row in OPS:
  elif auth=='staff_or_service': security=[{'staffBearer':[]},{'serviceBearer':[]}]
  elif auth=='customer': security=[{'customerBearer':[]}]+([] if row['roles']==['member'] else [{'staffBearer':[]}])
  else: security=[{'staffBearer':[]}]
+ codes=row['codes'] if row['codes'] is not None else list(error_descriptions)
+ success_headers={'X-Correlation-Id':{'schema':U}}
+ if row['etag']: success_headers['ETag']={'schema':{'type':'string','pattern':'^"[1-9][0-9]*"$'}}
+ success_description=row['success_description'] if row['success_description'] is not None else ('成功（202僅表示已持久接收，需讀取資源／事件確認完成）' if row['status']==202 else '成功')
  d={'operationId':oid,'summary':row['summary'],'tags':[row['module']],'security':security,'parameters':params,
     'x-module':row['module'],'x-allowed-roles':row['roles'],'x-resource-ownership':('self_or_authorized_staff' if auth=='customer' and row['roles']!=['member'] else 'self' if auth=='customer' else 'tenant_and_scope'),
     'x-audit-action':row['module'].lower()+'.'+oid,'x-idempotency-required':mutation,
-    'description':'本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。'+(' 此命令以路徑主aggregate版本進行compare-and-set。' if row['compare_and_set'] else '')+(' 非人工操作，服務身分必須持有明確scope與因果事件引用。' if auth=='service' else ''),
-    'responses':{str(row['status']):{'description':'成功（202僅表示已持久接收，需讀取資源／事件確認完成）' if row['status']==202 else '成功','headers':{'X-Correlation-Id':{'schema':U},'ETag':{'schema':{'type':'string','pattern':'^"[1-9][0-9]*"$'}}},'content':{'application/json':{'schema':ref(row['response'])}}},**{str(k):{'$ref':'#/components/responses/Error'+str(k)} for k in error_descriptions}}}
+    'description':row['description'] if row['description'] is not None else '本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。'+(' 此命令以路徑主aggregate版本進行compare-and-set。' if row['compare_and_set'] else '')+(' 非人工操作，服務身分必須持有明確scope與因果事件引用。' if auth=='service' else ''),
+    'responses':{str(row['status']):{'description':success_description,'headers':success_headers,'content':{'application/json':{'schema':ref(row['response'])}}},**{str(k):{'$ref':'#/components/responses/Error'+str(k)} for k in codes}}}
  if mutation:
   d['requestBody']={'required':True,'content':{'application/json':{'schema':ref(row['request'])}}}
   d['responses'][str(row['status'])]['headers']['Idempotency-Replayed']={'schema':B}
@@ -452,7 +561,8 @@ for row in OPS:
   if row[key] and row[key] not in S: raise ValueError((row['operation_id'],row[key]))
 spec={'openapi':'3.1.0','jsonSchemaDialect':'https://json-schema.org/draft/2020-12/schema','info':{'title':'龍好智慧投顧營運平台 — 14 模組完整 API 契約','version':'1.0.0','description':'完整範圍平行開發之契約基準。此版本為設計契約與離線mock，尚非生產功能；無MVP縮減。正式上線須14模組、外部adapter與控制完整通過驗收。'},'servers':[{'url':'https://ops.example.invalid/api/v1','description':'正式網域待部署設定；example.invalid不得當真實服務'},{'url':'http://127.0.0.1:8765/api/v1','description':'離線合約mock；不是營運後端'}],'tags':[{'name':f'M{i:02}','description':n} for i,n in enumerate(['客戶與身分／申辦','契約與服務權限','KYC與適合度','AML/CFT','Pantheon候選接收','Agora/Servant審查協作','研究報告與簽章','簽章後自動發布','LegendFlow與訊息投遞','CRM行銷漏斗與業務','維護歸屬與公司池','獎金計算與結算','線上線下客服','財會與內控稽核'],1)],'paths':paths,'components':{'securitySchemes':{'staffBearer':{'type':'http','scheme':'bearer','bearerFormat':'JWT','description':'OIDC aud=longgood-ops，MFA、sub、tenant及role scopes由可信issuer提供。'},'customerBearer':{'type':'http','scheme':'bearer','bearerFormat':'JWT','description':'LegendFlow BFF驗證之customer subject；server端映射customer_id，不能相信body任意id。'},'serviceBearer':{'type':'http','scheme':'bearer','bearerFormat':'JWT','description':'短效workload identity token；每服務獨立aud/scope，禁止共用staff token。'},'integrationSignature':{'type':'apiKey','in':'header','name':'X-Webhook-Signature','description':'HMAC-SHA256(key, timestamp+newline+nonce+newline+METHOD+newline+path+newline+SHA256(raw_body))；hex編碼constant-time compare。供應商原生簽章由專屬adapter驗證後轉標準內部信封。'}},'parameters':parameters,'responses':responses,'schemas':S}}
 (ROOT/'api/openapi.yaml').write_text(yaml.safe_dump(spec,allow_unicode=True,sort_keys=False,width=120))
-(ROOT/'api/operation-catalog.json').write_text(json.dumps(OPS,ensure_ascii=False,indent=2)+'\n')
+_catalog_fields=['module','method','path','operation_id','request','response','summary','roles','auth','status','compare_and_set','emits']
+(ROOT/'api/operation-catalog.json').write_text(json.dumps([{k:row[k] for k in _catalog_fields} for row in OPS],ensure_ascii=False,indent=2)+'\n')
 (ROOT/'api/schema-index.json').write_text(json.dumps({'openapi_version':'3.1.0','contract_version':'1.0.0','schema_count':len(S),'schemas':sorted(S)},ensure_ascii=False,indent=2)+'\n')
 print('schemas',len(S),'paths',len(paths),'operations',len(OPS))
 # Complete versioned event contracts. Payloads contain references, never names/documents/AML narratives.
@@ -467,10 +577,10 @@ evt('application.company_decided','M02','M01,M10,M14','application',{'applicatio
 evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')
 evt('contract.terminated','M02','M09,M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'terminated_at':T,'refund_evaluation_required':B},'customer_confidential')
 evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,'customer_id':U,'contract_id':U,'state':enum('locked','eligible','active','suspended','expired','revoked'),'decision_id':U,'valid_until':T},'customer_confidential')
-evt('kyc.decision_recorded','M03','M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
-evt('suitability.assessed','M03','M02','suitability_assessment',{'assessment_id':U,'application_id':U,'state':enum('suitable','conditional','not_suitable'),'rule_version':string(maxlen=80)},'customer_confidential')
+evt('kyc.decision_recorded','M03','M01,M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
+evt('suitability.assessed','M03','M01,M02','suitability_assessment',{'assessment_id':U,'application_id':U,'state':enum('suitable','conditional','not_suitable'),'rule_version':string(maxlen=80)},'customer_confidential')
 evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；一般CRM不見case存在與內容。')
-evt('business_clearance.changed','M04','M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
+evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
 evt('research.candidate_validated','M05','M06','research_candidate',{'candidate_id':U,'review_case_id':U,'artifact_content_sha256':SHA,'validation_result':enum('accepted','quarantined','rejected')},'research_confidential')
 evt('review.revision_requested','M06','M06','review_case',{'review_case_id':U,'revision_id':U,'conversation_id':U,'base_content_sha256':SHA},'research_confidential')
@@ -485,7 +595,7 @@ evt('delivery.status_changed','M09','M08,M13','delivery',{'delivery_id':U,'publi
 evt('crm.opportunity_changed','M10','M10','opportunity',{'opportunity_id':U,'customer_id':U,'state':enum('open','qualified','proposal','awaiting_customer','converted','lost','suppressed'),'owner_id':U},'customer_confidential')
 evt('crm.conversion_decided','M10','M12','conversion',{'conversion_id':U,'contract_id':U,'decision':enum('approved','rejected','disputed','reversed'),'approved_salesperson_id':nullable(U),'evidence_snapshot_id':U},'customer_confidential')
 evt('crm.suppression_changed','M10','M09,M10','suppression',{'suppression_id':U,'customer_id':U,'scope':enum('marketing_contact','sales_contact','all_nonessential_contact'),'active':B},'customer_confidential')
-evt('ownership.assignment_changed','M11','M10,M12,M13','maintenance_assignment',{'assignment_id':U,'customer_id':U,'salesperson_id':nullable(U),'effective_at':T,'state':enum('active','released','departure','superseded')},'customer_confidential')
+evt('ownership.assignment_changed','M11','M01,M10,M12,M13','maintenance_assignment',{'assignment_id':U,'customer_id':U,'salesperson_id':nullable(U),'effective_at':T,'state':enum('active','released','departure','superseded')},'customer_confidential')
 evt('ownership.pool_entered','M11','M10','pool_entry',{'pool_entry_id':U,'customer_id':U,'entry_reason':enum('unassigned_web','employee_departure','paid_service_lapse','manual_release'),'policy_version':string(maxlen=80)},'customer_confidential')
 evt('ownership.employee_departed','M11','M01,M10,M11','employee',{'employee_id':U,'departure_id':U,'effective_at':T},'internal')
 evt('commission.run_calculated','M12','M12','commission_run',{'run_id':U,'policy_id':U,'entry_count':{'type':'integer','minimum':0},'calculation_manifest_sha256':SHA},'internal')
@@ -503,7 +613,7 @@ evt('support.response_status_changed','M13','M13','service_response',{'response_
 evt('customer.profile_updated','M01','M03,M04','customer',{'customer_id':U,'changed_field_codes':arr(enum('display_name','contact_channel','identity_evidence','residency','beneficial_owner'),1,5),'profile_evidence_ref':U},'customer_confidential','僅欄位代碼，不攜直接個資；必要時觸發重評。')
 evt('customer.consent_changed','M01','M09,M10','customer',{'customer_id':U,'consent_id':U,'purpose':enum('privacy','electronic_signing','marketing','service_notification','aml_declaration','suitability_declaration'),'granted':B},'customer_confidential')
 evt('research.candidate_superseded','M05','M06,M07','research_candidate',{'candidate_id':U,'replacement_candidate_id':U,'previous_artifact_sha256':SHA,'replacement_artifact_sha256':SHA},'research_confidential','舊review標記stale，不可自動覆寫或沿用簽章。')
-evt('kyc.refresh_required','M03','M02,M10','kyc_submission',{'customer_id':U,'submission_id':U,'refresh_case_id':U,'due_at':T},'customer_confidential')
+evt('kyc.refresh_required','M03','M01,M02,M10','kyc_submission',{'customer_id':U,'submission_id':U,'refresh_case_id':U,'due_at':T},'customer_confidential')
 evt('finance.payment_failed','M14','M10','payment',{'payment_id':U,'application_id':U,'customer_id':U,'retry_allowed':B,'customer_safe_reason_code':enum('payment_incomplete','payment_not_authorized','payment_provider_unavailable')},'customer_confidential')
 evt('contract.service_ended','M02','M11,M10,M14','contract_service',{'contract_service_id':U,'contract_id':U,'customer_id':U,'ended_at':T},'customer_confidential','單一服務終止；M11需重新查全部付費服務，不能據此直接判定全部中斷。')
 envelope={

@@ -2,24 +2,24 @@
 
 ## 驗收範圍與當前狀態
 
-範圍包含十四模組全部功能，共 **168個模組案例 + 14個跨模組E2E = 182個驗收案例**。此文件描述預期行為；目前應用程式尚未因此被宣稱完成，所有業務案例都是 **NOT_RUN**。資料契約／SQL自動驗證是另一類技術檢核，不得冒充業務UAT通過。
+範圍包含十四模組全部功能，共 **174個模組案例 + 14個跨模組E2E = 188個驗收案例**。此文件描述預期行為；目前應用程式尚未因此被宣稱完成，所有業務案例都是 **NOT_RUN**。資料契約／SQL自動驗證是另一類技術檢核，不得冒充業務UAT通過。M01、M03、M07、M11、M13、M14各多1案例，對應`GAP-API-CONTRACT-GENERATOR-RECONCILIATION`為已合併的GAP讀取API（`list_applications`、`list_suitability_assessments`/`get_suitability_assessment`、`get_report`/`list_report_versions`、公司Pool政策三端點、`list_case_interactions`/`list_case_responses`、M14四個財會清單）補上的規劃級acceptance case；詳見`qa/test-catalog.json`與[決策紀錄ENG-CONTRACT-02](../docs/18-decision-register.md)。
 
 | 模組 | 範圍 | 案例數 | 詳細Given/When/Then | 實測狀態 |
 | --- | --- | --- | --- | --- |
-| M01 | 客戶、身分與申辦核心 | 12 | [M01逐案規格](../docs/modules/M01-customer_identity_application.md) | NOT_RUN |
+| M01 | 客戶、身分與申辦核心 | 13 | [M01逐案規格](../docs/modules/M01-customer_identity_application.md) | NOT_RUN |
 | M02 | 線上契約、公司接受與服務權限 | 12 | [M02逐案規格](../docs/modules/M02-contracts_entitlements.md) | NOT_RUN |
-| M03 | 線上 KYC、客戶資料與適合度 | 12 | [M03逐案規格](../docs/modules/M03-kyc_suitability.md) | NOT_RUN |
+| M03 | 線上 KYC、客戶資料與適合度 | 13 | [M03逐案規格](../docs/modules/M03-kyc_suitability.md) | NOT_RUN |
 | M04 | AML/CFT 查核、風險與受限案件 | 12 | [M04逐案規格](../docs/modules/M04-aml_cft.md) | NOT_RUN |
 | M05 | Pantheon 候選研究接收與證據驗證 | 12 | [M05逐案規格](../docs/modules/M05-pantheon_intake.md) | NOT_RUN |
 | M06 | 研究覆核工作台與 Agora／Servant 協作 | 12 | [M06逐案規格](../docs/modules/M06-agora_review.md) | NOT_RUN |
-| M07 | 正式研究報告、覆核與分析師簽章 | 12 | [M07逐案規格](../docs/modules/M07-report_signature.md) | NOT_RUN |
+| M07 | 正式研究報告、覆核與分析師簽章 | 13 | [M07逐案規格](../docs/modules/M07-report_signature.md) | NOT_RUN |
 | M08 | 建議序列、簽章驅動發布與更正 | 12 | [M08逐案規格](../docs/modules/M08-publication.md) | NOT_RUN |
 | M09 | LegendFlow、會員服務與即時通路投遞 | 12 | [M09逐案規格](../docs/modules/M09-legendflow_delivery.md) | NOT_RUN |
 | M10 | 客戶漏斗、業務維護與轉換歸因 | 12 | [M10逐案規格](../docs/modules/M10-crm.md) | NOT_RUN |
-| M11 | 維護歸屬、離職移交與公司 Pool | 12 | [M11逐案規格](../docs/modules/M11-ownership_pool.md) | NOT_RUN |
+| M11 | 維護歸屬、離職移交與公司 Pool | 13 | [M11逐案規格](../docs/modules/M11-ownership_pool.md) | NOT_RUN |
 | M12 | 獎金政策、計算、調整與結算 | 12 | [M12逐案規格](../docs/modules/M12-commissions.md) | NOT_RUN |
-| M13 | 線上線下客服、申訴與跨部門案件 | 12 | [M13逐案規格](../docs/modules/M13-service_cases.md) | NOT_RUN |
-| M14 | 帳務、對帳、退款與內控證據 | 12 | [M14逐案規格](../docs/modules/M14-finance_control.md) | NOT_RUN |
+| M13 | 線上線下客服、申訴與跨部門案件 | 13 | [M13逐案規格](../docs/modules/M13-service_cases.md) | NOT_RUN |
+| M14 | 帳務、對帳、退款與內控證據 | 13 | [M14逐案規格](../docs/modules/M14-finance_control.md) | NOT_RUN |
 
 ## 外部系統的硬邊界
 
