@@ -8,23 +8,21 @@
 
 [開啟 UX v4 Figma 原型](https://www.figma.com/design/GSwi3e3SsSYtPKmw8ISYVe)
 
-目前已建立 8 個桌面高擬真畫面，並完成 9 條主要點擊導覽：
-1. 我的工作／營運總覽
-2. 模型投資組合 Portfolio Catalog
-3. 會員投資屬性與 Portfolio Matching
-4. Pantheon Decision Event Inbox
-5. 分析師研究工作頁與簽署
-6. 業務機會中心（S01–S07）
-7. 同來源業務成功率與篩選規則成效
-8. 財會收款與對帳工作台
+已建立 **21 個桌面高擬真畫面**，分為三個 Figma pages：
+1. UX v4｜核心操作流程：01–08，營運總覽、Portfolio Catalog、Portfolio Matching、Decision Event、分析師研究、業務機會、業務績效、財會。
+2. UX v4｜Use Cases 09–15：服務方案、訂閱申辦、發布交付、會員專屬 Portfolio、客戶 360、服務與客服、退款。
+3. UX v4｜Use Cases 16–21：AML/CFT、法遵制度、內部稽核、人員資格與權限、系統異常、經營分析。
 
-原型使用合成資料展示畫面和流程，不連接正式客戶資料、Pantheon、LegendFlow、付款或 AML 生產環境。這是第一批核心工作區原型；其餘 Use Case、例外狀態、角色視圖及完整頁面仍依本文件逐批補齊。
+已建立 152 條導覽互動（核心頁 9、第二頁 77、第三頁 66）。此數字是導覽互動數，不代表 21 個 Use Case 的完整表單、例外、恢復及跨頁 E2E 互動均已驗收。詳細畫面與 UC 對照、端到端畫面鏈、已完成／待補互動及驗收條件見 [05-prototype-map-and-coverage.md](05-prototype-map-and-coverage.md)。
+
+原型使用合成資料，不連接正式客戶資料、Pantheon、LegendFlow、付款或 AML 生產環境。示例價格、KPI、績效與案件資料不是正式政策或生產數據。
 
 ## 文件
 1. [產品模型與系統邊界](01-product-model.md)
 2. [端到端 Use Cases 與操作流程](02-use-cases-and-flows.md)
 3. [頁面、互動與角色 UX 規格](03-screen-and-interaction-spec.md)
 4. [規則、KPI、法遵與驗收](04-rules-kpi-compliance-acceptance.md)
+5. [Figma 原型索引、UC 覆蓋與互動驗收](05-prototype-map-and-coverage.md)
 
 ## 核心產品決策
 - **低階線上訂閱**：會員在 LegendFlow 選擇符合其投資屬性的既有 Pantheon 模型投資組合，訂閱後接收該投資組合的變動訊號及相應正式研究報告。
