@@ -117,3 +117,25 @@ LegendFlow實作既有網站頁面，平台提供API與狀態：signup/session l
 ## 7. UI驗收交付
 
 各module交付可操作screen及元件測試，QA針對34個screen列出角色與狀態截圖/錄影；共用UI steward檢查keyboard、label、時間/金額格式、避免越權預載與無障礙。資料來自合成fixtures，不能將正式客戶錄影提交public PR。UI以 `allowed actions + version` 作資料契約，仍由API最終授權。
+
+
+---
+
+# UX v4 產品模式覆寫說明（2026-12-11）
+
+**本節及 `docs/ux-v4/` 是目前產品 UX 的最新權威基線。** 本文件前述舊畫面表仍可作既有工程路由／模組參考；凡與 v4 產品模式衝突者，依 v4 修正，不可再沿用「每位會員都由AI生成個人投資組合」的設計。
+
+- 線上訂閱：會員依初始投資屬性與適合度，從既有 Pantheon Model Portfolio Catalog 選擇一個或多個標準模型組合，訂閱後接收該組合變動訊號及共用正式研究報告。
+- 標準會員：依 v25 中度互動服務定位，提供定期研究說明、風控討論及投資方法回顧；不為每位標準會員建立獨立 Agent／Portfolio。
+- 親帶／高階會員：有會員專屬 Portfolio，Pantheon 產生專屬決策訊號；龍好分析師檢視相應研究報告並簽署；會員本人自行決定是否採納並自行下單。沒有代客下單或保管會員資金的 UI。
+- 共用研究報告不作為會員等級付費牆。個別訊號連到確切、適用的正式研究版本。
+- KYC、適合度及 AML 正常檢核以系統狀態及結果呈現；只有例外才建立人工工作，不做每位客戶都要員工手動點通過的重複管理頁。
+- 業務機會依來源分開篩選、派發及考核；同來源同cohort比較業務成功率，另行評估系統篩選規則品質。升級失敗保留原有效服務。
+- 固定服務方案及價格由公司核定，業務推薦方案，不個別議價、不依客戶投資損益計費。
+
+完整產品模型、UC、流程圖、逐頁互動、KPI及驗收見：
+- [UX v4總目錄](ux-v4/README.md)
+- [產品模型](ux-v4/01-product-model.md)
+- [Use Cases與流程](ux-v4/02-use-cases-and-flows.md)
+- [頁面與互動規格](ux-v4/03-screen-and-interaction-spec.md)
+- [規則、KPI、法遵及驗收](ux-v4/04-rules-kpi-compliance-acceptance.md)

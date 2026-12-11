@@ -2,8 +2,12 @@
 
 版本：2.0；基準日期：2026-11-22（Asia/Taipei）。這份交付用於十四模組**同時開發、全範圍完成**，不縮減為MVP。
 
-## 如何交給HerdR
+## 最新產品與UX基線（2026-12-11）
+- **[UX v4 完整產品與操作流程](ux-v4/README.md)**：最新產品模型、兩種Portfolio管理模式、會員初始評估與Portfolio Matching、31+端到端流程的修訂基線、頁面互動、KPI、法遵及驗收。產品與UX設計以此為準；如舊UI描述與v4衝突，依v4修正，但API/schema/DB仍須走契約變更流程。
+- UX v4 明確區分：Pantheon標準模型投資組合（投資公司資金池）與會員專屬投資組合；會員本人自行決定及自行下單。不得把模型pool績效當成會員績效。
+- v4 的新增服務流程與營業計畫書v25有差異的部分，需由公司法遵確認並同步修訂正式營業計畫、內控及契約；UX文件不等於監理核准。
 
+## 如何交給HerdR
 讀[根AGENTS](../AGENTS.md)、[平行開發計畫](../agents/PARALLEL_DEVELOPMENT.md)、[HerdR手冊](../agents/HERDR_RUNBOOK.md)，再將[協調者提示詞](../agents/COORDINATOR_PROMPT.md)交給協調agent。十四工作流清單在[module-manifest](../project/module-manifest.json)，每個模組有獨立規格、任務包與Issue。
 
 ## 一、總體SA/SD與營運設計
@@ -19,7 +23,7 @@
 | [07-finance-compliance-control.md](07-finance-compliance-control.md) | 財會與內控 | 收款/對帳/預收/收入/退款/GL/AML |
 | [08-data-model.md](08-data-model.md) | 資料模型ERD | 模組schema、關聯、資料責任與migration |
 | [09-api-events.md](09-api-events.md) | API與事件設計 | 版本、idempotency、安全、消息與測試 |
-| [10-ui-ux.md](10-ui-ux.md) | UI/UX | 34個管理畫面與欄位/互動/錯誤狀態 |
+| [10-ui-ux.md](10-ui-ux.md) | UI/UX | 原始34個管理畫面及互動基線；與UX v4衝突處以v4為準 |
 | [11-security-rbac.md](11-security-rbac.md) | 權限與資安 | 角色、ABAC、職責分離與威脅案例 |
 | [12-llm-automation.md](12-llm-automation.md) | LLM庶務 | 允許任務、草稿契約、成本、回退與評估 |
 | [13-evidence-retention.md](13-evidence-retention.md) | 證據與保存 | 簽章/交付/計獎證據鏈、留存及匯出 |
