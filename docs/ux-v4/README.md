@@ -4,6 +4,22 @@
 
 本目錄取代先前只以 CRM、個人化配置及一般會員升級為主的 UX 草案。v4 以使用者最新確認的實際服務模式為準，並與既有十四模組工程架構相容。
 
+## Figma 高擬真原型
+
+[開啟 UX v4 Figma 原型](https://www.figma.com/design/GSwi3e3SsSYtPKmw8ISYVe)
+
+目前已建立 8 個桌面高擬真畫面，並完成 9 條主要點擊導覽：
+1. 我的工作／營運總覽
+2. 模型投資組合 Portfolio Catalog
+3. 會員投資屬性與 Portfolio Matching
+4. Pantheon Decision Event Inbox
+5. 分析師研究工作頁與簽署
+6. 業務機會中心（S01–S07）
+7. 同來源業務成功率與篩選規則成效
+8. 財會收款與對帳工作台
+
+原型使用合成資料展示畫面和流程，不連接正式客戶資料、Pantheon、LegendFlow、付款或 AML 生產環境。這是第一批核心工作區原型；其餘 Use Case、例外狀態、角色視圖及完整頁面仍依本文件逐批補齊。
+
 ## 文件
 1. [產品模型與系統邊界](01-product-model.md)
 2. [端到端 Use Cases 與操作流程](02-use-cases-and-flows.md)
