@@ -143,6 +143,21 @@ resources:
       source_available_at: lineage及evidence.available_time
       evidence_bundle_refs: candidate_evidence.evidence_ref
       review_case_id: M06從candidate驗證事件建立後的關聯
+  PortfolioCatalogRecord:
+    owner: M05
+    authority: [catalog.portfolio_snapshot, catalog.portfolio_listing_review, core.inbox, core.outbox, core.audit_event]
+    mappings:
+      portfolio_ref: Pantheon portfolio external_id；不是會員專屬投組或券商帳戶
+      pool_ref: Pantheon investment-company pool external_id
+      pool_legal_entity_name: 已驗證的法人來源快照
+      snapshot_version: 同一 Pantheon portfolio 的遞增不可變快照版次
+      published_listing_version: 最新仍為 approved 的快照版次；新來源版本待覆核時不覆寫既有已核准版
+      source_snapshot_sha256: 收件時的標準化 Pantheon 快照雜湊
+      source_refs: 各法人／Pool／Agent／Portfolio／風險／績效的 Pantheon 來源引用
+      reviews: 產品、研究、法遵覆核及退修／暫停的 append-only 證據
+    invariant: >-
+      未驗證績效或缺少任何必要 Pantheon 來源引用一律quarantined；會員端只投影approved。
+      pool.capital_owner必須為pantheon_investment_company且member_assets_included=false，禁止把模型資金映射成會員資金。
   ReviewCase:
     owner: M06
     authority: [review.case_file, review.conversation, review.revision_request, review.revision_result]

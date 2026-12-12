@@ -230,10 +230,12 @@ class PortfolioCatalogService:
         agent = self._entity(body["agent"], "agent", ("external_id",))
         portfolio = self._entity(body["portfolio"], "portfolio", ("external_id", "display_name", "strategy_category", "market", "portfolio_kind"))
         risk = self._entity(body["risk_snapshot"], "risk_snapshot", ("as_of", "risk_level"))
-        performance = self._entity(body["performance_snapshot"], "performance_snapshot", ("as_of", "period_start", "period_end", "verified"))
+        performance = self._entity(body["performance_snapshot"], "performance_snapshot", ("as_of", "period_start", "period_end", "return_bps", "verified"))
         description = self._entity(body["client_description"], "client_description", ("version", "risk_disclosure_version", "text"))
         for name, value in (("risk_snapshot.as_of", risk["as_of"]), ("performance_snapshot.as_of", performance["as_of"]), ("performance_snapshot.period_start", performance["period_start"]), ("performance_snapshot.period_end", performance["period_end"])):
             self._parse_time(value, name)
+        if not isinstance(performance["return_bps"], int):
+            raise ValidationError("performance_snapshot.return_bps must be an integer", field_name="performance_snapshot.return_bps")
         if portfolio["portfolio_kind"] != "model":
             raise ValidationError("catalogue accepts model portfolios only; member portfolios use the member workspace", code="portfolio_kind_not_model", field_name="portfolio.portfolio_kind")
         return {

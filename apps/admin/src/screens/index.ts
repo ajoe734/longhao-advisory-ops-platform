@@ -8,6 +8,7 @@ import {
   CandidateDetailScreen, CandidateQueueScreen, DeliveriesScreen, PublicationScreen, ReportVersionsScreen,
   ReviewQueueScreen, ReviewWorkspaceScreen, SignScreen,
 } from "./research";
+import { PortfolioCatalogScreen } from "./catalog";
 import {
   AccessScreen, AuditEvidenceScreen, CloseScreen, CommissionEntryScreen, CommissionsScreen, CompanyPoolScreen,
   FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen, ReconciliationScreen, RefundScreen,
@@ -51,4 +52,5 @@ export const SCREENS: Record<string, Screen> = {
   "UI-32": AuditEvidenceScreen,
   "UI-33": AccessScreen,
   "UI-34": OperationsScreen,
+  "UX4-02": PortfolioCatalogScreen,
 };

@@ -43,6 +43,12 @@ M05,list_research_candidates,GET,/research-candidates,analyst|analyst_reviewer,t
 M05,get_research_candidate,GET,/research-candidates/{candidate_id},analyst|analyst_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M05,validate_research_candidate,POST,/research-candidates/{candidate_id}/validation,research_intake_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M05,reject_research_candidate,POST,/research-candidates/{candidate_id}/rejection,analyst_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M05,ingest_portfolio_catalog_snapshot,POST,/catalog/intake,pantheon_adapter,tenant_and_scope,verified integration signature + immutable source snapshot + model-only fund boundary
+M05,list_portfolio_catalog,GET,/catalog/portfolios,product_operator|research_supervisor|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + effective_role + catalogue state; quarantined records stay internal
+M05,get_portfolio_catalog,GET,/catalog/portfolios/{portfolio_id},product_operator|research_supervisor|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + effective_role + catalogue state
+M05,get_portfolio_catalog_history,GET,/catalog/portfolios/{portfolio_id}/history,product_operator|research_supervisor|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + immutable snapshot lineage
+M05,review_portfolio_catalog,POST,/catalog/portfolios/{portfolio_id}/reviews,product_operator|research_supervisor|compliance_reviewer|compliance_supervisor,tenant_and_scope,CAS + ordered product/research/compliance review + evidence required
+M05,list_member_portfolio_catalog,GET,/member/catalog/portfolios,member,self,customer principal + approved listing only
 M06,list_review_cases,GET,/review-cases,analyst|analyst_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M06,get_review_case,GET,/review-cases/{review_case_id},analyst|analyst_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M06,assign_review_case,POST,/review-cases/{review_case_id}/assignment,research_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
