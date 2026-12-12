@@ -102,6 +102,28 @@ def test_normal_worklist_matches_crm_research_service_and_finance_sources(seeded
     assert "team_summary" not in read(client, "sales")
 
 
+def test_workbench_includes_every_authorized_crm_page_once():
+    runtime = PlatformRuntime.bootstrap()
+    for _ in range(51):
+        seed_company_pool(runtime, SYNTHETIC_TENANT_ID, uuid4())
+    seed_company_pool(runtime, uuid4(), uuid4())
+    client = TestClient(create_app(runtime))
+    path = "/api/v1/crm/worklists"
+    first_page = read(client, "sales", path)
+    assert len(first_page["items"]) == 50 and first_page["next_cursor"]
+    second = client.get(path, headers=auth("sales"), params={
+        "cursor": first_page["next_cursor"], "as_of": first_page["as_of"],
+    })
+    assert second.status_code == 200, second.text
+    last_page = second.json()
+    assert len(last_page["items"]) == 1 and last_page["next_cursor"] is None
+    aggregate = read(client, "sales")
+    actual = [item["work_item_id"] for item in aggregate["items"] if item["work_item_id"].startswith("crm:")]
+    expected = {f"crm:{item['id']}" for item in first_page["items"] + last_page["items"]}
+    assert len(actual) == len(set(actual)) == 51
+    assert set(actual) == expected
+
+
 def test_unknown_delivery_retains_original_id_and_role_specific_recovery(seeded_workbench):
     client, _summary = seeded_workbench
     delivery, = [row for row in read(client, "delivery-operator", "/api/v1/deliveries")["items"] if row["state"] == "unknown"]

@@ -241,6 +241,47 @@ DEFAULT_SOURCES = {
     "M09": WorkItemSource("deliveries", "/api/v1/deliveries", _delivery_items),
 }
 
+_MAX_SOURCE_PAGES = 40
+
+
+async def _read_source_pages(
+    client: httpx.AsyncClient, source: WorkItemSource, headers: dict[str, str],
+) -> Iterable[WorkItem]:
+    params: dict[str, str] = {}
+    items: list[WorkItem] = []
+    seen_cursors: set[str] = set()
+    for page_number in range(_MAX_SOURCE_PAGES):
+        response = await client.get(source.endpoint, headers=headers, params=params or None)
+        # Source-owned ACLs decide eligibility. A revoked permission during a
+        # multi-page scan makes the whole source unavailable to this request.
+        if response.status_code == 403:
+            return ()
+        if not response.is_success:
+            raise PlatformError(503, "WORK_ITEM_SOURCE_UNAVAILABLE", "有工作清單來源暫時無法取得，請重新載入。", retryable=True)
+        try:
+            page = response.json()
+            if not isinstance(page, dict):
+                raise ValueError("source response was not an object")
+            items.extend(source.project(page))
+            cursor = page.get("next_cursor")
+            if cursor is None:
+                return items
+            as_of = page.get("as_of")
+            if (
+                not isinstance(cursor, str) or not cursor or cursor in seen_cursors
+                or not isinstance(as_of, str) or not as_of
+                or (page_number > 0 and as_of != params["as_of"])
+            ):
+                raise ValueError("source pagination did not advance within one snapshot")
+        except (TypeError, ValueError) as exc:
+            raise PlatformError(503, "WORK_ITEM_SOURCE_INVALID", "有工作清單來源回傳格式無效，請重新載入。", retryable=True) from exc
+        seen_cursors.add(cursor)
+        params = {"cursor": cursor, "as_of": as_of}
+    raise PlatformError(
+        503, "WORK_ITEM_SOURCE_LIMIT", "待辦超過工作台掃描上限，請開啟對應工作區的分頁清單。",
+    )
+
+
 async def list_work_items(
     runtime: RuntimeWithWorkItemSources,
     app: Any,
@@ -255,24 +296,16 @@ async def list_work_items(
     headers = {"Accept": "application/json"}
     if authorization:
         headers["Authorization"] = authorization
-    items: list[WorkItem] = []
+    by_id: dict[str, WorkItem] = {}
+    tenant_id = str(principal.tenant_id)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://longhao.internal") as client:
         for source in runtime.work_item_sources:
-            response = await client.get(source.endpoint, headers=headers)
-            # Each module deliberately answers forbidden when this role may not
-            # use its worklist. It is not an error in the aggregate home.
-            if response.status_code == 403:
-                continue
-            if not response.is_success:
-                raise PlatformError(503, "WORK_ITEM_SOURCE_UNAVAILABLE", "有工作清單來源暫時無法取得，請重新載入。", retryable=True)
-            try:
-                projected = tuple(source.project(response.json()))
-            except (TypeError, ValueError) as exc:
-                raise PlatformError(503, "WORK_ITEM_SOURCE_INVALID", "有工作清單來源回傳格式無效，請重新載入。", retryable=True) from exc
-            items.extend(item for item in projected if item.tenant_id == str(principal.tenant_id))
+            for item in await _read_source_pages(client, source, headers):
+                if item.tenant_id == tenant_id:
+                    by_id.setdefault(item.work_item_id, item)
 
-    items.sort(key=lambda item: (item.due_at is None, item.due_at or "", item.work_item_id))
+    items = sorted(by_id.values(), key=lambda item: (item.due_at is None, item.due_at or "", item.work_item_id))
     result: dict[str, object] = {"items": [item.public_view() for item in items]}
     if principal.roles & SUMMARY_ROLES:
         result["team_summary"] = {
