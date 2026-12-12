@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -27,6 +29,9 @@ STAFF_ROLES = frozenset({
     "commission_approver", "payroll_operator", "finance_operator", "finance_checker",
     "service_agent", "service_supervisor",
 })
+
+
+SUMMARY_ROLES = frozenset({"sales_supervisor", "service_supervisor", "finance_operator", "internal_auditor"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +90,10 @@ class RuntimeWithWorkItemSources(Protocol):
 def register_work_item_source(runtime: RuntimeWithWorkItemSources, source: WorkItemSource) -> None:
     """Register a module-owned list adapter without changing the shell API."""
 
+    endpoint = urlsplit(source.endpoint)
+    if (endpoint.scheme or endpoint.netloc or not endpoint.path.startswith("/api/v1/")
+            or endpoint.path.rstrip("/") == "/api/v1/work-items"):
+        raise ValueError(f"invalid work-item source endpoint: {source.endpoint}")
     if any(existing.name == source.name for existing in runtime.work_item_sources):
         raise ValueError(f"duplicate work-item source: {source.name}")
     runtime.work_item_sources.append(source)
@@ -108,25 +117,32 @@ def _optional_text(row: Mapping[str, object], key: str) -> str | None:
 
 
 def _priority(value: object, fallback: str = "normal") -> str:
-    return value if value in {"low", "normal", "high", "urgent"} else fallback
+    return value if isinstance(value, str) and value in {"low", "normal", "high", "urgent"} else fallback
 
 
 def _crm_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
     for row in _page_items(body):
         state = _text(row, "state")
         opportunity_id = _optional_text(row, "opportunity_id")
+        kind = _text(row, "worklist")
+        if opportunity_id:
+            open_path = f"/crm/opportunities/{opportunity_id}"
+        elif kind == "company_pool":
+            open_path = "/ownership/pool"
+        else:
+            open_path = "/crm/worklists"
         reasons = row.get("reason_codes")
         reason = "、".join(value for value in reasons if isinstance(value, str)) if isinstance(reasons, list) else "待辦規則"
         yield WorkItem(
             tenant_id=_text(row, "tenant_id"), work_item_id=f"crm:{_text(row, 'id')}",
-            workspace="業務機會與績效", work_type=_text(row, "worklist"),
+            workspace="業務機會與績效", work_type=kind,
             title=f"CRM 待辦：{_text(row, 'action_type')}", source=f"CRM {_text(row, 'suggestion_origin', '工作清單')}",
             subject=f"客戶：{_text(row, 'customer_id')}", reason=reason,
             assignee=_text(row, "owner_id", "尚未指派"), due_at=_optional_text(row, "due_at"),
             priority="high" if state in {"open", "assigned"} else "normal",
-            status="completed" if state == "completed" else "in_progress",
+            status={"completed": "completed", "suppressed": "blocked", "cancelled": "completed"}.get(state, "in_progress"),
             next_step=_text(row, "action_type"),
-            open_path=f"/crm/opportunities/{opportunity_id}" if opportunity_id else "/crm/worklists",
+            open_path=open_path,
         )
 
 
@@ -170,9 +186,9 @@ def _aml_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             tenant_id=_text(row, "tenant_id"), work_item_id=f"aml:{_text(row, 'id')}",
             workspace="法遵與AML", work_type="受限例外", title="處理 AML 受限案件",
             source="AML/CFT 篩檢", subject=f"受限案件：{_text(row, 'id')}",
-            reason="需要授權專責人員檢視", assignee="AML 授權工作區",
-            due_at=_optional_text(row, "updated_at"), priority="urgent",
-            status="completed" if state in {"closed", "resolved"} else "ready_for_decision",
+            reason="需要授權專責人員檢視", assignee=_text(row, "assignee_id", "AML 授權工作區"),
+            due_at=_optional_text(row, "next_review_due_at"), priority="urgent",
+            status="completed" if state in {"closed", "cleared", "rejected"} else "ready_for_decision",
             next_step="開啟 AML 受限工作區", open_path=f"/aml/cases/{_text(row, 'id')}",
         )
 
@@ -199,28 +215,31 @@ def _delivery_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
         if state not in {"queued", "failed", "unknown"}:
             continue
         unknown = state == "unknown"
+        delivery_id = _text(row, "id")
+        actions = row.get("allowed_actions")
+        can_reconcile = isinstance(actions, list) and "reconcile_delivery" in actions
         yield WorkItem(
-            tenant_id=_text(row, "tenant_id"), work_item_id=f"delivery:{_text(row, 'id')}",
+            tenant_id=_text(row, "tenant_id"), work_item_id=f"delivery:{delivery_id}",
             workspace="發布與交付", work_type="交付回執",
             title="確認訊號交付結果", source="LegendFlow delivery receipt",
-            subject=f"交付：{_text(row, 'id')}", reason=f"交付狀態：{state}",
+            subject=f"交付：{delivery_id}", reason=f"交付狀態：{state}",
             assignee="交付作業員", due_at=_optional_text(row, "expires_at"), priority="urgent" if unknown else "high",
             status="unknown_external_result" if unknown else "waiting_external" if state == "queued" else "blocked",
             next_step="查詢原交付，確認後再決定是否安全重試" if unknown else "開啟交付工作台確認結果",
-            open_path="/deliveries", correlation_reference=_optional_text(row, "provider_message_ref") if unknown else None,
-            safe_recovery="查詢原交付" if unknown else None,
+            open_path=f"/deliveries?delivery={delivery_id}",
+            correlation_reference=_text(row, "provider_message_ref", delivery_id) if unknown else None,
+            safe_recovery=("查詢原交付" if can_reconcile else "轉交有權限的交付人員查詢原筆") if unknown else None,
         )
 
 
-DEFAULT_SOURCES: tuple[WorkItemSource, ...] = (
-    WorkItemSource("crm", "/api/v1/crm/worklists", _crm_items),
-    WorkItemSource("service_cases", "/api/v1/service-cases", _service_case_items),
-    WorkItemSource("finance_reconciliation", "/api/v1/finance/reconciliation-items", _finance_reconciliation_items),
-    WorkItemSource("aml", "/api/v1/aml/cases", _aml_items),
-    WorkItemSource("research_candidates", "/api/v1/research-candidates", _research_candidate_items),
-    WorkItemSource("deliveries", "/api/v1/deliveries", _delivery_items),
-)
-
+DEFAULT_SOURCES = {
+    "M10": WorkItemSource("crm", "/api/v1/crm/worklists", _crm_items),
+    "M13": WorkItemSource("service_cases", "/api/v1/service-cases", _service_case_items),
+    "M14": WorkItemSource("finance_reconciliation", "/api/v1/finance/reconciliation-items", _finance_reconciliation_items),
+    "M04": WorkItemSource("aml", "/api/v1/aml/cases", _aml_items),
+    "M05": WorkItemSource("research_candidates", "/api/v1/research-candidates", _research_candidate_items),
+    "M09": WorkItemSource("deliveries", "/api/v1/deliveries", _delivery_items),
+}
 
 async def list_work_items(
     runtime: RuntimeWithWorkItemSources,
@@ -230,29 +249,36 @@ async def list_work_items(
 ) -> dict[str, object]:
     """Collect permitted module work through their normal, authenticated APIs."""
 
-    if principal.actor_type != "human" or principal.roles.isdisjoint(STAFF_ROLES):
+    if not principal.enabled or principal.actor_type != "human" or principal.roles.isdisjoint(STAFF_ROLES):
         raise PlatformError(403, "WORKSPACE_ACCESS_DENIED", "此身分沒有內部工作台存取權。")
 
     headers = {"Accept": "application/json"}
     if authorization:
         headers["Authorization"] = authorization
     items: list[WorkItem] = []
-    sources = (*DEFAULT_SOURCES, *runtime.work_item_sources)
-    transport = httpx.ASGITransport(app=app)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://longhao.internal") as client:
-        for source in sources:
+        for source in runtime.work_item_sources:
             response = await client.get(source.endpoint, headers=headers)
             # Each module deliberately answers forbidden when this role may not
             # use its worklist. It is not an error in the aggregate home.
-            if response.status_code in {403, 404}:
+            if response.status_code == 403:
                 continue
             if not response.is_success:
-                raise PlatformError(503, "WORK_ITEM_SOURCE_UNAVAILABLE", f"工作清單來源 {source.name} 無法取得。")
+                raise PlatformError(503, "WORK_ITEM_SOURCE_UNAVAILABLE", "有工作清單來源暫時無法取得，請重新載入。", retryable=True)
             try:
                 projected = tuple(source.project(response.json()))
             except (TypeError, ValueError) as exc:
-                raise PlatformError(503, "WORK_ITEM_SOURCE_INVALID", f"工作清單來源 {source.name} 回傳格式無效。") from exc
+                raise PlatformError(503, "WORK_ITEM_SOURCE_INVALID", "有工作清單來源回傳格式無效，請重新載入。", retryable=True) from exc
             items.extend(item for item in projected if item.tenant_id == str(principal.tenant_id))
 
     items.sort(key=lambda item: (item.due_at is None, item.due_at or "", item.work_item_id))
-    return {"items": [item.public_view() for item in items]}
+    result: dict[str, object] = {"items": [item.public_view() for item in items]}
+    if principal.roles & SUMMARY_ROLES:
+        result["team_summary"] = {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "scope": "本次載入、目前身分可見的工作",
+            "open_count": sum(item.status != "completed" for item in items),
+            "unknown_external_count": sum(item.status == "unknown_external_result" for item in items),
+        }
+    return result

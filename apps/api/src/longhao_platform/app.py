@@ -12,6 +12,7 @@ from longhao_platform.bus import CommandBus, EventDispatcher
 from longhao_platform.contracts import EventCatalog, PlatformConfig, ROOT
 from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import PlatformError, Principal, Request
+from longhao_platform.work_items import DEFAULT_SOURCES, WorkItemSource, register_work_item_source
 
 
 from longhao_platform.synthetic_identities import (  # constants re-exported for existing callers
@@ -71,7 +72,7 @@ class PlatformRuntime:
         self.routers: list[Any] = []
         # Feature modules may register their own authorized read adapter for
         # UI-01 without making the shared shell own their data or policy.
-        self.work_item_sources: list[Any] = []
+        self.work_item_sources: list[WorkItemSource] = []
 
     @classmethod
     def bootstrap(
@@ -96,8 +97,8 @@ class PlatformRuntime:
             raise PlatformError(500, "DUPLICATE_ROUTER")
         self.routers.append(router)
 
-    def register_work_item_source(self, source: Any) -> None:
-        self.work_item_sources.append(source)
+    def register_work_item_source(self, source: WorkItemSource) -> None:
+        register_work_item_source(self, source)
 
     def discover_modules(self) -> None:
         try:
@@ -140,6 +141,11 @@ class PlatformRuntime:
             except Exception:
                 statuses.append(ModuleStatus(module_id, slug, title, "broken", "MODULE_REGISTRATION_FAILED"))
         self.module_statuses = statuses
+        for status in statuses:
+            source = DEFAULT_SOURCES.get(status.module_id)
+            if (status.status == "loaded" and source is not None
+                    and all(existing.name != source.name for existing in self.work_item_sources)):
+                self.register_work_item_source(source)
 
     def readiness(self, *, disclose_modules: bool = True) -> tuple[int, Mapping[str, object]]:
         loaded = sum(row.status == "loaded" for row in self.module_statuses)

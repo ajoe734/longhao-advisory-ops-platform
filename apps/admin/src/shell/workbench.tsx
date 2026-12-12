@@ -49,7 +49,7 @@ const WORKLIST_CONTEXT_KEY = "longhao.admin.worklist-context";
 export const WORKSPACE_NAVIGATION: readonly WorkspaceLink[] = [
   { key: "work", label: "我的工作", path: "/work", requiredRoles: [] },
   { key: "customer", label: "客戶與申辦", path: "/customers", requiredRoles: ["cms_operator", "cms_supervisor", "contract_operator", "contract_supervisor", "company_acceptor", "kyc_reviewer", "suitability_reviewer"] },
-  { key: "portfolio", label: "投資組合與訂閱", path: null, requiredRoles: ["research_supervisor", "analyst", "compliance_reviewer"], unavailableReason: "模型 Portfolio 型錄尚待工作區掛載；公司 Pool 不是可替代入口。" },
+  { key: "portfolio", label: "投資組合與訂閱", path: "/catalog", requiredRoles: ["research_supervisor", "analyst", "compliance_reviewer"], unavailableReason: "模型 Portfolio 型錄尚待工作區掛載。" },
   { key: "research", label: "研究與決策", path: "/research/candidates", requiredRoles: ["analyst", "analyst_reviewer", "analyst_signer", "research_supervisor"] },
   { key: "delivery", label: "發布與交付", path: "/deliveries", requiredRoles: ["delivery_operator", "delivery_supervisor", "analyst_signer"] },
   { key: "crm", label: "業務機會與績效", path: "/crm/worklists", requiredRoles: ["sales", "sales_supervisor", "marketing"] },
@@ -68,9 +68,9 @@ interface WorklistContext {
   focusId: string | null;
 }
 
-function loadContext(): WorklistContext {
+function loadContext(identityKey: string): WorklistContext {
   try {
-    const parsed = JSON.parse(window.sessionStorage.getItem(WORKLIST_CONTEXT_KEY) ?? "{}") as Partial<WorklistContext>;
+    const parsed = JSON.parse(window.sessionStorage.getItem(`${WORKLIST_CONTEXT_KEY}:${identityKey}`) ?? "{}") as Partial<WorklistContext>;
     return {
       filter: isFilter(parsed.filter) ? parsed.filter : "all",
       scrollY: Number.isFinite(parsed.scrollY) ? Number(parsed.scrollY) : 0,
@@ -86,10 +86,10 @@ function isFilter(value: unknown): value is Filter {
 }
 
 /** Public shell API for feature screens to retain list context before deep-linking. */
-export function preserveWorkListContext(filter: Filter, focusId: string | null): void {
+export function preserveWorkListContext(identityKey: string, filter: Filter, focusId: string | null): void {
   try {
     const next: WorklistContext = { filter, focusId, scrollY: window.scrollY };
-    window.sessionStorage.setItem(WORKLIST_CONTEXT_KEY, JSON.stringify(next));
+    window.sessionStorage.setItem(`${WORKLIST_CONTEXT_KEY}:${identityKey}`, JSON.stringify(next));
   } catch {
     // The route still works when storage is unavailable; only enhanced restoration is lost.
   }
@@ -100,14 +100,21 @@ export function returnToWorkList(): void {
   navigate("/work");
 }
 
-export function hasWorkListContext(): boolean {
-  return loadContext().focusId !== null;
+export function hasWorkListContext(identityKey: string): boolean {
+  return loadContext(identityKey).focusId !== null;
 }
 
-export function workspaceNavigation(identity: DevIdentity | null): readonly WorkspaceLink[] {
+export function hasAmlRole(identity: DevIdentity | null): boolean {
+  return identity?.roles.some((role) => role === "aml_officer" || role === "aml_supervisor") ?? false;
+}
+
+export function workspaceNavigation(identity: DevIdentity | null, isMounted: (path: string) => boolean): readonly WorkspaceLink[] {
   if (!identity) return WORKSPACE_NAVIGATION.filter((entry) => entry.key === "work");
-  if (identity.roles.includes("platform_admin")) return WORKSPACE_NAVIGATION;
-  return WORKSPACE_NAVIGATION.filter((entry) => entry.requiredRoles.length === 0 || entry.requiredRoles.some((role) => identity.roles.includes(role)));
+  const admin = identity.roles.includes("platform_admin");
+  return WORKSPACE_NAVIGATION
+    .filter((entry) => entry.key === "aml" ? hasAmlRole(identity)
+      : admin || entry.requiredRoles.length === 0 || entry.requiredRoles.some((role) => identity.roles.includes(role)))
+    .map((entry) => entry.path && !isMounted(entry.path) ? { ...entry, path: null } : entry);
 }
 
 function statusLabel(status: WorkItem["status"]): string {
@@ -132,7 +139,7 @@ function dueAt(value: string | null): string {
 async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promise<WorklistResponse> {
   const response = await fetcher("/api/v1/work-items", { headers: { Accept: "application/json" }, signal });
   const body = await response.json().catch(() => ({})) as WorklistResponse & { code?: string; correlation_id?: string };
-  if (response.status === 403) throw new WorklistLoadError("denied", body.correlation_id ?? body.code ?? "WORKSPACE_ACCESS_DENIED");
+  if (response.status === 401 || response.status === 403) throw new WorklistLoadError("denied", body.correlation_id ?? body.code ?? "WORKSPACE_ACCESS_DENIED");
   if (!response.ok) throw new WorklistLoadError("failed", body.correlation_id ?? body.code ?? `WORKLIST_HTTP_${response.status}`);
   if (!Array.isArray(body.items)) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
   return body;
@@ -149,7 +156,8 @@ export function ReturnToWorkListButton() {
 }
 
 export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identity: DevIdentity | null }) {
-  const initialContext = useMemo(loadContext, []);
+  const identityKey = identity?.key ?? "anonymous";
+  const initialContext = useMemo(() => loadContext(identityKey), [identityKey]);
   const [filter, setFilter] = useState<Filter>(initialContext.filter);
   const [state, setState] = useState<ViewState>({ kind: "loading" });
   const [request, setRequest] = useState(0);
@@ -160,7 +168,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     const controller = new AbortController();
     setState({ kind: "loading" });
     readWorkItems(fetcher, controller.signal)
-      .then((value) => setState({ kind: "ready", value }))
+      .then((value) => { if (!controller.signal.aborted) setState({ kind: "ready", value }); })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (error instanceof WorklistLoadError) setState({ kind: error.kind, reference: error.reference });
@@ -173,18 +181,19 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     if (state.kind !== "ready" || restored.current || !initialContext.focusId) return;
     restored.current = true;
     const focusId = initialContext.focusId;
-    window.setTimeout(() => {
-      document.getElementById(focusId)?.focus();
+    const timer = window.setTimeout(() => {
+      document.getElementById(focusId)?.focus({ preventScroll: true });
       window.scrollTo({ top: initialContext.scrollY, behavior: "auto" });
     });
+    return () => window.clearTimeout(timer);
   }, [initialContext, state]);
 
   const updateFilter = (next: Filter) => {
     setFilter(next);
-    preserveWorkListContext(next, null);
+    preserveWorkListContext(identityKey, next, null);
   };
   const open = (item: WorkItem) => {
-    preserveWorkListContext(filter, item.work_item_id);
+    preserveWorkListContext(identityKey, filter, item.work_item_id);
     navigate(item.open_path);
   };
 

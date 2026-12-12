@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { currentPath, fetchReadiness, matchScreen, screens, type Readiness } from "./platform";
 import { SCREENS } from "./screens";
 import { authorizedFetch, fetchDevIdentities, storeIdentityKey, storedIdentityKey, type DevIdentity } from "./shell/runtime";
-import { hasWorkListContext, ReturnToWorkListButton, Workbench, workspaceNavigation } from "./shell/workbench";
+import { hasAmlRole, hasWorkListContext, ReturnToWorkListButton, Workbench, workspaceNavigation } from "./shell/workbench";
 import "./styles.css";
 
 type LoadState =
@@ -38,14 +38,21 @@ function useDevIdentity(): [DevIdentity[] | null, DevIdentity | null, (key: stri
   return [identities, selected, choose];
 }
 
+function isWorkspaceMounted(path: string): boolean {
+  return path === "/work" || screens.some((screen) => String(screen.path) === path && Boolean(SCREENS[screen.id]));
+}
+
 export function App() {
-  const path = useHashPath();
+  const location = useHashPath();
+  const [path = "/work", search] = location.split("?", 2);
   const [loadState, setLoadState] = useState<LoadState>({kind: "loading"});
   const [identities, identity, chooseIdentity] = useDevIdentity();
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
   const selected = matchScreen(path);
-  const groups = useMemo(() => [...new Set(screens.map((screen) => screen.group))], []);
-  const workspaces = useMemo(() => workspaceNavigation(identity), [identity]);
+  const canSeeAml = hasAmlRole(identity);
+  const legacyScreens = useMemo(() => screens.filter((screen) => screen.moduleId !== "M04" || canSeeAml), [canSeeAml]);
+  const groups = useMemo(() => [...new Set(legacyScreens.map((screen) => screen.group))], [legacyScreens]);
+  const workspaces = useMemo(() => workspaceNavigation(identity, isWorkspaceMounted), [identity]);
   const isWorkHome = path === "/work";
   const canBrowseLegacyEntries = identity?.roles.includes("platform_admin") ?? false;
 
@@ -70,7 +77,10 @@ export function App() {
 
   return (
     <>
-      <a className="skip-link" href="#main">跳到主要內容</a>
+      <a className="skip-link" href="#main" onClick={(event) => {
+        event.preventDefault();
+        document.getElementById("main")?.focus();
+      }}>跳到主要內容</a>
       <div className="app-shell">
         <header className="topbar">
           <div>
@@ -124,7 +134,7 @@ export function App() {
                 {groups.map((group) => (
                   <section className="nav-group" key={group}>
                     <h2>{group}</h2>
-                    {screens.filter((screen) => screen.group === group).map((screen) => (
+                    {legacyScreens.filter((screen) => screen.group === group).map((screen) => (
                       <a
                         href={`#${screen.path.replace(":id", "synthetic-id")}`}
                         aria-current={screen.id === selected?.id ? "page" : undefined}
@@ -150,7 +160,7 @@ export function App() {
               <p>請從工作區選擇畫面，或使用仍可用的既有深連結。</p>
             </section>
           )}
-          {isWorkHome && <Workbench fetcher={fetcher} identity={identity} />}
+          {isWorkHome && <Workbench key={identity?.key} fetcher={fetcher} identity={identity} />}
           {selected && loadState.kind === "loading" && (
             <section className="panel" aria-busy="true"><h3>模組狀態</h3><p>載入中…</p></section>
           )}
@@ -173,9 +183,9 @@ export function App() {
           )}
           {selected && ScreenView && loadState.kind === "loaded" && moduleReady && (
             <>
-              {hasWorkListContext() && <ReturnToWorkListButton />}
-              <div className="screen" key={`${identity?.key ?? "anonymous"}:${path}`}>
-                <ScreenView path={path} template={selected.path} fetcher={fetcher} identity={identity} />
+              {identity && hasWorkListContext(identity.key) && <ReturnToWorkListButton />}
+              <div className="screen" key={`${identity?.key ?? "anonymous"}:${location}`}>
+                <ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} />
               </div>
             </>
           )}
