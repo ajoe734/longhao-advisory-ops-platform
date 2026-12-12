@@ -41,6 +41,17 @@ CREATE INDEX ix_report_report_version_supersedes_version_id ON report.report_ver
 ALTER TABLE report.report_version ADD COLUMN required_review_ids uuid[] NULL;
 COMMENT ON COLUMN report.report_version.required_review_ids IS '凍結時綁定的 report.review_decision id 清單；frozen_at 設定後與其他凍結欄位一樣不可變（見 report.guard_frozen_version）。';
 
+-- UX4-RESEARCH：決策來源的事件／Portfolio 不是可事後換掉的 UI
+-- metadata；它與對客文字、受眾規則一起被 bundle_manifest_sha256 簽署。
+-- 使用 jsonb 保留 M05 adapter 的 scoped snapshot，避免 M07 直接跨 schema
+-- 外鍵讀取 Decision aggregate；完整欄位和雜湊格式由 M07 API 驗證。
+ALTER TABLE report.report_version ADD COLUMN decision_scope jsonb NULL;
+ALTER TABLE report.report_version ADD CONSTRAINT report_version_decision_scope_object_check
+  CHECK (decision_scope IS NULL OR jsonb_typeof(decision_scope) = 'object');
+ALTER TABLE report.report_version ADD CONSTRAINT report_version_decision_scope_bundle_check
+  CHECK (decision_scope IS NULL OR bundle_manifest @> jsonb_build_object('decision_scope', decision_scope));
+COMMENT ON COLUMN report.report_version.decision_scope IS '可選的決策簽章範圍快照：decision_case_id、event_id、event_sha256、portfolio、instrument 與資料／決策時點；其相同內容必須存在於 bundle_manifest。';
+
 -- 3. report.review_decision：補 reason_code（OpenAPI ReportReviewRequest 必填，
 --    baseline 尚未儲存）；checklist_result_asset_id（即既有 evidence_asset_id）
 --    在本模組的每個 review 都是必填證據，baseline 允許 NULL 過寬，分階段收斂。
@@ -81,7 +92,8 @@ BEGIN
     NEW.bundle_sha256 IS DISTINCT FROM OLD.bundle_sha256 OR NEW.bundle_manifest_asset_id IS DISTINCT FROM OLD.bundle_manifest_asset_id OR NEW.bundle_manifest IS DISTINCT FROM OLD.bundle_manifest OR
     NEW.review_policy_version IS DISTINCT FROM OLD.review_policy_version OR NEW.requires_compliance_review IS DISTINCT FROM OLD.requires_compliance_review OR
     NEW.valid_from IS DISTINCT FROM OLD.valid_from OR NEW.valid_until IS DISTINCT FROM OLD.valid_until OR NEW.frozen_at IS DISTINCT FROM OLD.frozen_at OR
-    NEW.supersedes_version_id IS DISTINCT FROM OLD.supersedes_version_id OR NEW.required_review_ids IS DISTINCT FROM OLD.required_review_ids
+    NEW.supersedes_version_id IS DISTINCT FROM OLD.supersedes_version_id OR NEW.required_review_ids IS DISTINCT FROM OLD.required_review_ids OR
+    NEW.decision_scope IS DISTINCT FROM OLD.decision_scope
   ) THEN
     RAISE EXCEPTION 'frozen report content requires a new report version' USING ERRCODE='23514';
   END IF;

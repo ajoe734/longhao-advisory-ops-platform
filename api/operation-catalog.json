@@ -3440,5 +3440,90 @@
     "status": 200,
     "compare_and_set": true,
     "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/review-cases/{review_case_id}/research-workbench",
+    "operation_id": "get_research_case_workbench",
+    "request": null,
+    "response": "ResearchWorkbench",
+    "summary": "讀取研究來源、文件、版本及差異",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/review-cases/{review_case_id}/research-artifacts/{asset_id}",
+    "operation_id": "download_research_artifact",
+    "request": null,
+    "response": "ResearchFileContent",
+    "summary": "下載授權範圍內的原研究或不可變版次",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions",
+    "operation_id": "upload_research_version",
+    "request": "ResearchWorkbenchUpload",
+    "response": "ResearchWorkbench",
+    "summary": "上傳外部編修文件及建立新 M07 草案版次",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions/{report_version_id}/review",
+    "operation_id": "review_research_workbench_version",
+    "request": "ResearchWorkbenchReview",
+    "response": "ResearchWorkbench",
+    "summary": "異人對確切版次確認、補證、退回或不予確認",
+    "roles": [
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope",
+    "operation_id": "set_research_publication_scope",
+    "request": "ResearchPublicationScope",
+    "response": "ResearchWorkbench",
+    "summary": "以決策事件、Portfolio、對客訊號和受眾規則建立待重新覆核的正式簽章包",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
   }
 ]
