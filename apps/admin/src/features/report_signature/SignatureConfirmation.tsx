@@ -42,6 +42,10 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
       <dt>內容雜湊</dt><dd>{version.report_content_sha256}</dd>
       <dt>訊息包雜湊</dt><dd>{version.bundle_manifest_sha256}</dd>
       <dt>有效期限</dt><dd>{version.valid_from} — {version.valid_until}</dd>
+      {version.decision_scope && <>
+        <dt>已簽決策事件</dt><dd>{version.decision_scope.event_id} · {version.decision_scope.event_sha256}</dd>
+        <dt>已簽 Portfolio</dt><dd>{version.decision_scope.portfolio_kind} · {version.decision_scope.portfolio_ref}</dd>
+      </>}
       <dt>簽署者</dt><dd>{signer.signerDisplayName}</dd>
       <dt>有效資格</dt><dd>{signer.credentialId}（{signer.qualificationStatus === "qualified" ? "資格有效" : "資格未確認"}）</dd>
     </dl>

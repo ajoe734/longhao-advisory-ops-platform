@@ -157,6 +157,9 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
     world = existing_world(runtime)
     if world is not None:
         app.include_router(create_recovery_router(runtime, world), prefix="/api/v1")
+        from modules.research.http import create_router as create_research_router
+
+        app.include_router(create_research_router(runtime, world), prefix="/api/v1")
 
     admin_dist = runtime.config.admin_root
     if admin_dist.is_dir() and (admin_dist / "index.html").is_file():
