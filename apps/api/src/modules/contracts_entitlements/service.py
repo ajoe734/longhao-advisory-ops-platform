@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Callable, Iterable
@@ -706,20 +706,26 @@ class ContractsEntitlementsService:
         snapshot_at = as_of or self._clock()
 
         def query(state: StoreState) -> ServiceResponse:
-            visible = {}
+            permissions: dict[tuple[str, Permission], bool] = {}
+
+            def permitted(feature_code: str, permission: Permission) -> bool:
+                key = (feature_code, permission)
+                if key not in permissions:
+                    permissions[key] = self._capabilities_available(context.tenant_id, (feature_code,), permission)
+                return permissions[key]
+
             rows = []
             for (tenant, _), row in state.entitlements.items():
-                if (tenant != context.tenant_id or row.customer_id != customer_id or row.created_at > snapshot_at
-                    or (state_filter and row.status != state_filter) or (cursor and row.id <= cursor)):
+                if tenant != context.tenant_id or row.customer_id != customer_id or row.created_at > snapshot_at or (cursor and row.id <= cursor):
                     continue
-                if context.principal_type == "customer":
-                    if row.feature_code not in visible:
-                        visible[row.feature_code] = self._capabilities_available(
-                            context.tenant_id, (row.feature_code,), CUSTOMER_DISPLAY,
-                        )
-                    if not visible[row.feature_code]:
-                        continue
-                rows.append(row)
+                if context.principal_type == "customer" and not permitted(row.feature_code, CUSTOMER_DISPLAY):
+                    continue
+                if row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
+                    # Project the current company gate for reads. The evaluation
+                    # command owns durable state transitions and outbox events.
+                    row = replace(row, status="locked")
+                if not state_filter or row.status == state_filter:
+                    rows.append(row)
             rows.sort(key=lambda row: row.id)
             page = rows[:limit]
             self._audit(state, context, "list_customer_entitlements", "entitlement", None, None, correlation_id, "succeeded")

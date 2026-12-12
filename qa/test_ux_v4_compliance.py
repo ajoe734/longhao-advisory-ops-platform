@@ -448,6 +448,11 @@ def test_subscription_entitlement_entry_requires_company_approval(monkeypatch, s
         ).validate(granted)
         assert granted["condition_snapshots"][0]["company_capability"]["approval_id"] == str(proof.id)
         assert granted["condition_snapshots"][0]["company_capability"]["evidence_sha256"] == proof.evidence_sha256
+        authority.approve(capability, CUSTOMER_DISPLAY)
+        stale_active = demo.call("member-a", "GET", entitlements + "?state=active").body["items"]
+        assert stale_active == [], "Read still exposes an active entitlement after company activation permission was removed."
+        assert demo.call("member-a", "GET", entitlements).body["items"][0]["state"] == "locked"
+        authority.approve(capability, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
         assert demo.call("member-a", "GET", entitlements).body["items"][0]["state"] == "active"
         demo.call("member-a", "GET", package)
 
