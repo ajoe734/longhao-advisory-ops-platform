@@ -187,6 +187,7 @@ class ReportVersion:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    research_intake_only: bool = False
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {

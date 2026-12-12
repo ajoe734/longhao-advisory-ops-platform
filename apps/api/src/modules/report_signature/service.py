@@ -160,6 +160,7 @@ class ReportSignatureService:
         expected_version: int | None,
         idempotency_key: str,
         correlation_id: str | None = None,
+        research_intake_only: bool = False,
     ) -> ServiceResponse:
         report_id = require_uuid(report_id, "report_id")
         self._authorize_staff(context, {"analyst"})
@@ -230,7 +231,7 @@ class ReportSignatureService:
                 superseded = state.versions.get((context.tenant_id, supersedes_version_id))
                 if not superseded or superseded.report_id != report_id:
                     raise ValidationError("supersedes_version_id does not belong to this report", code="resource_not_found", field_name="supersedes_version_id")
-                if superseded.status == "signed":
+                if superseded.status == "signed" and not research_intake_only:
                     superseded.status = "superseded"
                     superseded.version += 1
                     superseded.updated_at = now
@@ -244,6 +245,7 @@ class ReportSignatureService:
                 recommendation_version_ids=sorted(set(recommendation_ids)), evidence_snapshot_asset_ids=sorted(set(evidence_ids)),
                 valid_from=valid_from, valid_until=valid_until, created_by=context.actor_id,
                 supersedes_version_id=supersedes_version_id, created_at=now, updated_at=now,
+                research_intake_only=research_intake_only,
             )
             state.versions[(context.tenant_id, version.id)] = version
             report.current_version_id = version.id
@@ -251,7 +253,10 @@ class ReportSignatureService:
             report.updated_at = now
             return self._version_outcome(version, context, 201)
 
-        return self._run_command(context, "create_report_version", idempotency_key, {"report_id": report_id, **body}, correlation_id, mutate)
+        request = {"report_id": report_id, **body}
+        if research_intake_only:
+            request["research_intake_only"] = True
+        return self._run_command(context, "create_report_version", idempotency_key, request, correlation_id, mutate)
 
     def record_report_review(
         self,
@@ -345,6 +350,9 @@ class ReportSignatureService:
         def mutate(state: StoreState) -> _Outcome:
             version = self._stored_version(state, context.tenant_id, report_version_id)
             self._cas(version.version, expected_version)
+            if version.research_intake_only:
+                raise ConflictError("decision and audience publication scope has not been verified",
+                                    code="research_publication_scope_pending")
             if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
                 raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
             if version.status != "in_review":
@@ -1124,7 +1132,7 @@ class ReportSignatureService:
         actions: list[str] = []
         if version.status in {"draft", "in_review", "changes_requested"} and self._staff(context, {"analyst_reviewer", "compliance_reviewer"}):
             actions.append("record_report_review")
-        if version.status == "in_review" and self._staff(context, {"analyst"}):
+        if version.status == "in_review" and not version.research_intake_only and self._staff(context, {"analyst"}):
             actions.append("freeze_report_version")
         if version.status == "ready_to_sign" and self._staff(context, {"analyst_signer"}):
             actions.append("request_analyst_signature")
