@@ -1,0 +1,127 @@
+"""Deterministic synthetic UC03 rules. Production policy values require approval."""
+from collections import Counter
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
+import json
+from datetime import datetime, timedelta
+
+from .domain import Inputs, Listing, Offer
+
+RULE_VERSION = "synthetic-match-v1"
+RISK_ORDER = {"low": 0, "moderate": 1, "high": 2, "very_high": 3}
+RISK_MAX_AGE = timedelta(days=30)
+
+
+@dataclass(frozen=True)
+class Candidate:
+    listing: Listing
+    state: str
+    reason: str
+    offer: Offer | None = None
+
+    def to_api(self):
+        listing = self.listing
+        return {
+            "portfolio_ref": listing.portfolio_ref, "listing_version": listing.listing_version,
+            "name": listing.name, "market": listing.market, "risk_level": listing.risk_level,
+            "risk_as_of": listing.risk_as_of.isoformat().replace("+00:00", "Z"),
+            "description_version": listing.description_version, "description": listing.description,
+            "state": self.state, "reason": self.reason,
+            "offer": None if self.offer is None else {
+                "offer_version": self.offer.offer_version, "billing_interval": self.offer.billing_interval,
+                "service_name": self.offer.service_name, "term_months": self.offer.term_months,
+                "amount": self.offer.amount, "currency": self.offer.currency,
+            },
+        }
+
+
+@dataclass(frozen=True)
+class Decision:
+    state: str
+    reason: str
+    assessment_ref: str | None
+    profile_version: str | None
+    candidates: tuple[Candidate, ...]
+    rule_version: str = RULE_VERSION
+    valid_evaluation: bool = False
+    source_digest: str = ""
+
+    @property
+    def eligible(self):
+        return {row.listing.portfolio_ref: row for row in self.candidates if row.state == "eligible"}
+
+
+def _canonical_input(value):
+    if isinstance(value, frozenset):
+        return sorted(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Unsupported matching input type {type(value).__name__}")
+
+
+def evaluate(inputs: Inputs, now: datetime) -> Decision:
+    payload = asdict(inputs)
+    for field in ("listings", "offers"):
+        if payload[field] is not None:
+            payload[field] = sorted(
+                json.dumps(row, default=_canonical_input, sort_keys=True) for row in payload[field]
+            )
+    canonical = json.dumps(payload, default=_canonical_input, sort_keys=True)
+    stamp = sha256(canonical.encode()).hexdigest()
+    return replace(_evaluate(inputs, now), source_digest=stamp)
+
+
+def _evaluate(inputs: Inputs, now: datetime) -> Decision:
+    profile = inputs.profile
+    assessment_ref = profile.reference if profile else None
+    version = profile.version if profile else None
+    if profile and profile.state in {"not_suitable", "kyc_denied"}:
+        valid_denial = profile.state == "not_suitable" and profile.valid_until is not None and profile.valid_until > now
+        return Decision("no_match", "suitability_denied", assessment_ref, version, (), valid_evaluation=valid_denial)
+    if profile is None or profile.state != "suitable":
+        return Decision("needs_review", "profile_incomplete", assessment_ref, version, ())
+    if profile.valid_until is None or profile.valid_until <= now or not profile.allowed_risks:
+        return Decision("needs_review", "profile_expired_or_incomplete", assessment_ref, version, ())
+    if inputs.listings is None or inputs.offers is None:
+        return Decision("needs_review", "source_unavailable", assessment_ref, version, ())
+    if any(count != 1 for count in Counter(row.portfolio_ref for row in inputs.listings).values()):
+        return Decision("needs_review", "ambiguous_listing", assessment_ref, version, ())
+
+    offers = {}
+    for row in inputs.offers:
+        offers.setdefault((row.portfolio_ref, row.listing_version), []).append(row)
+
+    candidates = []
+    for listing in inputs.listings:
+        if listing.state != "approved":
+            candidates.append(Candidate(listing, "excluded", "listing_unavailable"))
+        elif listing.risk_level not in RISK_ORDER or not now - RISK_MAX_AGE <= listing.risk_as_of <= now:
+            candidates.append(Candidate(listing, "needs_review", "risk_snapshot_unavailable"))
+        elif listing.market in profile.restricted_markets:
+            candidates.append(Candidate(listing, "excluded", "market_restricted"))
+        elif listing.risk_level not in profile.allowed_risks:
+            candidates.append(Candidate(listing, "excluded", "risk_outside_profile"))
+        else:
+            active = [
+                offer for offer in offers.get((listing.portfolio_ref, listing.listing_version), ())
+                if offer.valid_from <= now < offer.valid_until
+            ]
+            if len(active) != 1:
+                candidates.append(Candidate(listing, "needs_review", "fixed_offer_unavailable"))
+            elif active[0].service_code not in profile.assessed_services:
+                candidates.append(Candidate(listing, "needs_review", "service_not_assessed"))
+            elif not active[0].qualifications <= profile.qualifications:
+                candidates.append(Candidate(listing, "excluded", "qualification_required"))
+            else:
+                candidates.append(Candidate(listing, "eligible", "meets_versioned_rules", active[0]))
+
+    order = {"eligible": 0, "needs_review": 1, "excluded": 2}
+    candidates.sort(key=lambda row: (
+        order[row.state], RISK_ORDER.get(row.listing.risk_level, len(RISK_ORDER)), row.listing.portfolio_ref,
+    ))
+    states = {row.state for row in candidates}
+    if "eligible" in states:
+        return Decision("eligible", "eligible_listings", assessment_ref, version, tuple(candidates), valid_evaluation=True)
+    if "needs_review" in states:
+        return Decision("needs_review", "clarification_required", assessment_ref, version, tuple(candidates))
+    return Decision("no_match", "no_eligible_listing", assessment_ref, version, tuple(candidates), valid_evaluation=True)

@@ -3107,6 +3107,86 @@
     "emits": "audit.plan_changed"
   },
   {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching",
+    "operation_id": "get_portfolio_matching",
+    "request": null,
+    "response": "PortfolioMatchingStaffView",
+    "summary": "讀取目前或指定歷史版匹配與釐清狀態",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "post",
+    "path": "/customers/{customer_id}/portfolio-matching/evaluations",
+    "operation_id": "evaluate_portfolio_matching",
+    "request": "PortfolioMatchingEvaluationRequest",
+    "response": "PortfolioMatchingStaffView",
+    "summary": "用權威資料重算匹配或開啟當前版釐清",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/member/portfolio-matching",
+    "operation_id": "get_member_portfolio_matching",
+    "request": null,
+    "response": "PortfolioMatchingMemberView",
+    "summary": "本人讀取目前可比較的模型組合與核定固定方案",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "post",
+    "path": "/member/portfolio-matching/selection",
+    "operation_id": "choose_member_portfolio_matching",
+    "request": "PortfolioMatchingSelectionRequest",
+    "response": "PortfolioMatchingMemberView",
+    "summary": "本人選擇、放棄或重新開啟一次匹配交接",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/portfolio-matching/metrics",
+    "operation_id": "get_portfolio_matching_metrics",
+    "request": null,
+    "response": "PortfolioMatchingMetrics",
+    "summary": "讀取同期間及規則版本的匹配與推薦接受率",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
     "module": "M05",
     "method": "post",
     "path": "/decision-events",

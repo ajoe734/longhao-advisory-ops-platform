@@ -5620,6 +5620,51 @@
         "受權與拒絕的 HTTP 操作、ETag、證據 SHA-256、audit/outbox、工時與報告索引",
         "任務候選 SHA 與獨立瀏覽器操作驗收"
       ]
+    },
+    {
+      "id": "UAT-M03-014",
+      "requirement_id": "UX4-MATCH",
+      "module": "M03",
+      "title": "以同一規則評估模型組合並保留歷史",
+      "given": "有效適合度、受限制市場、版本化型錄及固定方案",
+      "when": "比較結果、釐清缺件、替換來源版本並重讀歷史",
+      "expected": "未授權不得覆寫；補齊後重算，同一輸入保持相同版次",
+      "operation_ids": [
+        "get_portfolio_matching",
+        "evaluate_portfolio_matching",
+        "get_member_portfolio_matching"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 TestClient、OpenAPI 回應驗證與負向權限查核"
+      ]
+    },
+    {
+      "id": "UAT-M03-015",
+      "requirement_id": "UX4-MATCH",
+      "module": "M03",
+      "title": "本人放棄或交接固定方案並核對分母",
+      "given": "既有候選中只有部分符合條件",
+      "when": "本人選擇或放棄並重送，合成下游回報已訂閱",
+      "expected": "只交接有效版，選擇未計為訂閱，去重計算分母，失效後拒絕交接",
+      "operation_ids": [
+        "choose_member_portfolio_matching",
+        "get_portfolio_matching_metrics"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 TestClient、OpenAPI 回應驗證與負向權限查核"
+      ]
     }
   ]
 }
