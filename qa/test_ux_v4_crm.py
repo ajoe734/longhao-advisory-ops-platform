@@ -1,0 +1,340 @@
+"""UC-11/12/13 through the composed FastAPI app and synthetic upstream ports."""
+from collections import Counter
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_seed import (
+    Seeder, iso, onboard_customer, seed_app, seed_configuration,
+)
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import Principal
+from modules.crm.synthetic_sources import OFFERS, synthetic_id
+from modules.customer_identity_application.ports import VerifiedIdentity
+
+
+@pytest.fixture
+def crm():
+    runtime = PlatformRuntime.bootstrap()
+    app = create_app(runtime)
+    world = existing_world(runtime)
+    return runtime, app, Seeder(TestClient(app), world), world.service("M10", "service")
+
+
+def call(s, actor, method, path, body=None, etag=None, expect=(200, 201), key=None):
+    return s.call(actor, method, path, body, etag=etag, expect=expect,
+                  headers={"Idempotency-Key": key} if key else None)
+
+
+def generate(s, source, actor="sales-supervisor", key=None):
+    path = f"/crm/sources/{source}"
+    data = call(s, actor, "GET", path).body
+    rule = next(row for row in data["rules"] if row["number"] == data["active_rule"])
+    return call(s, actor, "POST", path + "/generations", {"number": rule["number"]},
+                f'"{rule["revision"]}"', key=key)
+
+
+def case_path(row):
+    return f"/crm/opportunities/{row['opportunity_id']}/source-case"
+
+
+def actor_for(s, row):
+    owner = call(s, "sales-supervisor", "GET", case_path(row)).body["opportunity"]["owner_id"]
+    return "sales" if owner == s.actor("sales") else "sales-2"
+
+
+def test_source_scopes_consent_and_duplicate_fair_assignment(crm):
+    runtime, _app, s, m10 = crm
+    source = "/crm/sources/S01"
+    assert s.client.get(f"/api/v1{source}").status_code == 401
+    for persona in ("service-agent", "aml-officer", "platform-admin", "member-a"):
+        call(s, persona, "GET", source, expect=(403,))
+    call(s, "sales", "POST", source + "/generations", {"number": 1}, '"1"', expect=(403,))
+    call(s, "sales-supervisor", "POST", source + "/generations", {"number": 1}, expect=(428,))
+    preview = call(s, "sales-supervisor", "GET", source).body
+    assert preview["policy_state"] == "TBD" and preview["configuration"] == "synthetic"
+    assert len(preview["preview"]) == 6 and not preview["decisions"]
+    assert m10.repository.snapshot().opportunities == {}
+
+    run = generate(s, "S01", key="ux4-batch-1")
+    replay = generate(s, "S01", key="ux4-batch-1")
+    assert replay.body == run.body and replay.etag == run.etag == '"1"'
+    assert generate(s, "S01").body["decisions"] == []
+    decisions = run.body["decisions"]
+    assignments = Counter(actor_for(s, row) for row in decisions)
+    assert assignments == {"sales": 3, "sales-2": 3}
+    for persona in assignments:
+        own = call(s, persona, "GET", source).body
+        assert own["preview"] == [] and own["allowed_actions"] == []
+        assert len(own["decisions"]) == 3
+
+    s02 = generate(s, "S02").body["decisions"]
+    assert Counter(row["reason"] for row in s02) == {
+        "assigned": 1, "duplicate_open_opportunity": 1, "contact_consent_required": 1,
+    }
+    s07 = generate(s, "S07").body["decisions"]
+    assert Counter(row["reason"] for row in s07) == {"assigned": 2, "source_condition_missing": 1}
+    denied_owner = "sales-2" if actor_for(s, decisions[0]) == "sales" else "sales"
+    call(s, denied_owner, "GET", case_path(decisions[0]), expect=(403,))
+    call(s, denied_owner, "POST", case_path(decisions[0]), {"action": "recommend"}, '"1"', expect=(403,))
+    other = Principal(uuid4(), uuid4(), "other-tenant@synthetic.invalid", frozenset({"sales_supervisor"}))
+    original = runtime.authenticator
+
+    class OtherTenant:
+        def authenticate(self, request):
+            return other if request.headers.get("authorization") == "Bearer other-synthetic-tenant" else original.authenticate(request)
+
+    runtime.authenticator = OtherTenant()
+    assert s.client.get("/api/v1" + case_path(decisions[0]), headers={"Authorization": "Bearer other-synthetic-tenant"}).status_code == 404
+    state = m10.repository.snapshot()
+    assert not state.conversions
+    assert len(state.outbox) == len(state.opportunities) == 9
+    assert any(row.action == "m10.generate_crm_source" and row.result == "succeeded" for row in state.audit_events)
+
+
+def test_rule_simulation_independent_approval_and_historic_cohorts(crm):
+    _runtime, _app, s, m10 = crm
+    now = datetime.now(timezone.utc)
+    m10._clock = lambda: now
+    first = generate(s, "S01").body["decisions"][0]
+    source = "/crm/sources/S01"
+    rules = source + "/rules"
+    first_kpi = call(s, "sales-supervisor", "GET", source + "/cohorts").body["cohorts"][0]
+    assert first_kpi["assigned"] == 6 and first_kpi["immature"] == 6
+    assert first_kpi["denominator"] == 0 and first_kpi["success_rate"] is None
+    settings = {"maturity_days": 10, "minimum_signals": 2, "minimum_sample": 2}
+    draft = call(s, "sales-supervisor", "POST", rules,
+                 {"action": "draft", "number": 2, "settings": settings, "effective_from": iso(now + timedelta(days=1))}, '"1"')
+    no_sim = call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, draft.etag, expect=(409,))
+    assert no_sim.body["code"] == "simulation_required"
+    simulation = call(s, "sales-supervisor", "POST", rules, {"action": "simulate", "number": 2}, draft.etag)
+    assert simulation.body["simulation"]["sample"] == 6
+    assert simulation.body["simulation"]["draft"] == [{"reason": "threshold_not_met", "count": 6}]
+    same_maker = call(s, "sales-supervisor", "POST", rules, {"action": "approve", "number": 2}, simulation.etag, expect=(403,))
+    assert same_maker.body["code"] == "maker_checker_violation"
+    call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, draft.etag, expect=(412,))
+    call(s, "sales-supervisor-2", "POST", rules, {"action": "approve", "number": 2}, simulation.etag)
+    assert call(s, "sales-supervisor", "GET", source).body["active_rule"] == 1
+
+    old = next(iter(m10.source_inputs.signal_records.values()))
+    for name, occurred_at, signals in [
+        ("late-old", now + timedelta(hours=1), 1),
+        ("excluded-new", now + timedelta(days=1, minutes=1), 1),
+        ("accepted-new", now + timedelta(days=1, minutes=2), 2),
+    ]:
+        identifier = synthetic_id(f"test/{name}")
+        m10.source_inputs.signal_records[identifier] = replace(
+            old, id=identifier, customer_id=synthetic_id(f"tests/customer/{name}"), occurred_at=occurred_at, signals=signals,
+        )
+    now += timedelta(days=2)
+    call(s, "sales-supervisor", "POST", source + "/generations", {"number": 1}, '"1"', expect=(409,))
+    rows = generate(s, "S01").body["decisions"]
+    assert [(row["rule_number"], row["reason"]) for row in rows] == [
+        (1, "assigned"), (2, "threshold_not_met"), (2, "assigned"),
+    ]
+    assert call(s, "sales-supervisor", "GET", case_path(first)).body["rule_number"] == 1
+    now += timedelta(days=10)
+    report = call(s, "sales-supervisor", "GET", source + "/cohorts").body
+    assert [(r["rule_number"], r["denominator"], r["success_rate"]) for r in report["cohorts"]] == [(1, 7, 0), (2, 1, None)]
+    assert any(r["rule_number"] == 2 and r["exclusion_rate"] == 0.5 for r in report["screening"])
+    marketing = call(s, "marketing", "GET", source + "/cohorts").body
+    assert all(r["opportunity_ids"] == r["salespeople"] == [] for r in marketing["cohorts"])
+    call(s, "marketing", "GET", source, expect=(403,))
+
+
+def test_failed_upgrade_preserves_original_contract_and_entitlement(crm):
+    runtime, app, s, m10 = crm
+    summary = seed_app(app, runtime)
+    assert not summary["failures"]
+    original = summary["customers"][0]
+    account = original["customer_id"]
+    contract_path = f"/contracts/{original['contract_id']}"
+    entitlements = f"/customers/{account}/entitlements"
+    contract = call(s, "contract-operator", "GET", contract_path).body
+    before = call(s, "contract-operator", "GET", entitlements).body["items"]
+    assert contract["state"] == "effective" and [row["state"] for row in before] == ["active"]
+    decisions = generate(s, "S03").body["decisions"]
+    row = next(row for row in decisions if row["customer_id"] == account and row["reason"] == "assigned")
+    seller = actor_for(s, row)
+    path = case_path(row)
+    detail = call(s, seller, "GET", path)
+    assert detail.body["original_service_active"] is True
+    assert detail.body["offer"]["amount"] == "24000.00"
+    call(s, seller, "POST", path, {"action": "recommend", "amount": "1.00"}, detail.etag, expect=(422,))
+    recommended = call(s, seller, "POST", path, {"action": "recommend"}, detail.etag, key="ux4-recommend")
+    assert recommended.body["recommended_at"] and recommended.body["commission_recipient_id"] is None
+    assert call(s, seller, "POST", path, {"action": "recommend"}, detail.etag, key="ux4-recommend").etag == recommended.etag
+    contacted = call(s, seller, "POST", path, {"action": "record_outcome", "outcome": "applying", "next_step": "查付款結果"}, recommended.etag)
+    assert contacted.body["outcome"] == "applying" and contacted.body["next_step"] == "查付款結果"
+    activity = call(s, seller, "POST", path.removesuffix("/source-case") + "/activities", {
+        "activity_type": "meeting", "occurred_at": iso(datetime.now(timezone.utc)),
+        "activity_evidence_asset_id": s.asset("Upgrade meeting").asset_id,
+        "customer_response_evidence_id": s.asset("Upgrade reply").asset_id, "needs_summary": "合成升級需求",
+        "next_action": "確認申辦結果", "next_action_due_at": iso(s.now + timedelta(days=1)), "outcome": "proposal_requested",
+    }, contacted.etag)
+    # A failed *new* upgrade application and payment are driven through their public contracts.
+    offer = OFFERS["standard"]
+    evidence = s.asset("synthetic upgrade package")
+    new_package = call(s, "contract-operator", "POST", "/contract-packages", {
+        "package_code": "SYNTHETIC-STANDARD", "version_label": "ux4-test",
+        "effective_from": iso(s.now - timedelta(days=1)), "acceptance_terms_version": "synthetic-ux4",
+        "service_codes": [offer.service_code],
+        "documents": [{"asset_id": evidence.asset_id, "sha256": evidence.sha256, "media_type": "application/pdf",
+                       "classification": "internal", "scan_status": "clean"}],
+    })
+    package = call(s, "compliance-reviewer", "POST", f"/contract-packages/{new_package.body['id']}/approval",
+                   {"decision": "approve", "reason_code": "synthetic_terms_verified"}, new_package.etag)
+    application = call(s, "member-a", "POST", "/applications", {
+        "customer_id": account, "package_version_id": package.body["id"], "intent": "upgrade",
+        "preceding_contract_id": original["contract_id"],
+        "service_selections": [{"service_code": offer.service_code, "offer_version": offer.version,
+                                "quantity": 1, "billing_interval": offer.billing_interval,
+                                "quoted_price": {"amount": offer.amount, "currency": offer.currency},
+                                "tax_mapping_version": "tax-2026"}],
+    })
+    amount = {"amount": offer.amount, "currency": offer.currency}
+    intent = call(s, "finance-operator", "POST", "/finance/payment-intents", {
+        "application_id": application.body["id"], "amount": amount, "method": "card", "return_route": "application_progress",
+    })
+    s.call("payment-adapter", "POST", "/webhooks/payments", {
+        "event_id": str(uuid4()), "provider_transaction_ref": f"failed-{intent.body['id']}", "payment_intent_id": intent.body["id"],
+        "status": "failed", "amount": amount, "provider_occurred_at": iso(datetime.now(timezone.utc)),
+        "evidence_asset_id": s.asset("synthetic failed upgrade payment").asset_id,
+    }, headers=s.webhook_headers("payment-provider-01"))
+    call(s, seller, "POST", path, {"action": "close_failed", "outcome": "application_failed"}, detail.etag, expect=(412,))
+    claim_request = {
+        "application_id": application.body["id"], "contract_id": original["contract_service_id"],
+        "finance_transaction_ref": intent.body["id"], "sales_activity_ids": [activity.body["id"]],
+        "conversion_type": "upgrade", "claimed_salesperson_id": s.actor(seller), "reason_code": "synthetic_failed_payment",
+    }
+    claim_path = path.removesuffix("/source-case") + "/conversion-claims"
+    original_line = call(s, seller, "POST", claim_path, claim_request, activity.etag, expect=(409,))
+    assert original_line.body["code"] == "conversion_lineage_mismatch"
+    claim = call(s, seller, "POST", claim_path, {**claim_request, "contract_id": str(uuid4())}, activity.etag)
+    review_path = f"/crm/conversions/{claim.body['id']}/decision"
+    review_body = {"reason_code": "synthetic_transaction_check", "approved_salesperson_id": s.actor(seller),
+                   "causality_evidence_asset_id": s.asset("Failed transaction verification").asset_id}
+    denied = call(s, "sales-supervisor", "POST", review_path, {"decision": "approve", **review_body}, claim.etag, expect=(409,))
+    assert denied.body["code"] == "source_conversion_not_effective"
+    fresh = call(s, seller, "GET", path)
+    assert fresh.body["conversion_progress"] == {"accepted": False, "paid": False, "active": False}
+    call(s, seller, "POST", path, {"action": "close_failed", "outcome": "application_failed"}, fresh.etag, expect=(409,))
+    call(s, "sales-supervisor", "POST", review_path, {"decision": "reject", **review_body}, claim.etag)
+    closed = call(s, seller, "POST", path, {"action": "close_failed", "outcome": "application_failed"}, fresh.etag)
+    assert closed.body["opportunity"]["state"] == "lost" and closed.body["original_service_active"] is True
+    assert closed.body["facilitator_id"] is closed.body["commission_recipient_id"] is None
+    assert call(s, "contract-operator", "GET", contract_path).body == contract
+    assert call(s, "contract-operator", "GET", entitlements).body["items"] == before
+    conversion = m10.repository.snapshot().conversions[(s.world.tenant_id, claim.body["id"])]
+    assert conversion.decision_status == "rejected" and conversion.sales_actor_id is None
+    assert not any(stage["stage"] == "churn" and stage["count"] for stage in call(s, "marketing", "GET", "/crm/funnel-metrics").body["items"])
+
+
+def test_verified_conversion_uses_the_fixed_offer_and_existing_m10_m12_path(crm):
+    _runtime, _app, s, m10 = crm
+    config = seed_configuration(s)
+    member = "member-a"
+    display = "合成 CRM 會員"
+    proof = s.asset("CRM synthetic identity")
+    s.service("M01", "identity_provider").register(proof.asset_id, VerifiedIdentity(
+        "legendflow", f"synthetic:{member}", "https://legendflow.example.invalid", "longhao-ops",
+        s.now, s.now + timedelta(days=30), "aal2", display, "member-a@example.invalid", None,
+    ))
+    customer = call(s, "cms-operator", "POST", "/customers", {
+        "external_system": "legendflow", "verified_identity_proof_ref": proof.asset_id, "display_name": display,
+    }).body["id"]
+    signal = next(iter(m10.source_inputs.signal_records.values()))
+    m10.source_inputs.signal_records[signal.id] = replace(signal, customer_id=customer)
+    decision = next(row for row in generate(s, "S01").body["decisions"] if row["customer_id"] == customer)
+    seller = actor_for(s, decision)
+    path = case_path(decision)
+    opportunity = path.removesuffix("/source-case")
+    before = call(s, seller, "GET", path)
+    recommended = call(s, seller, "POST", path, {"action": "recommend"}, before.etag)
+    now = datetime.now(timezone.utc)
+    activity = call(s, seller, "POST", opportunity + "/activities", {
+        "activity_type": "meeting", "occurred_at": iso(now), "activity_evidence_asset_id": s.asset("CRM meeting").asset_id,
+        "customer_response_evidence_id": s.asset("CRM reply").asset_id, "needs_summary": "合成研究訂閱需求",
+        "next_action": "客戶自行申辦", "next_action_due_at": iso(now + timedelta(days=1)), "outcome": "proposal_requested",
+    }, recommended.etag)
+    s.now = datetime.now(timezone.utc)
+    converted = onboard_customer(s, config, member, display, "0900000001", annual_fee=OFFERS["online"].amount)
+    assert converted["customer_id"] == customer
+    claim = call(s, seller, "POST", opportunity + "/conversion-claims", {
+        "application_id": converted["application_id"], "contract_id": converted["contract_service_id"],
+        "finance_transaction_ref": converted["payment_id"], "sales_activity_ids": [activity.body["id"]],
+        "conversion_type": "new_subscription", "claimed_salesperson_id": s.actor(seller), "reason_code": "synthetic_converted",
+    }, activity.etag)
+    review = call(s, "sales-supervisor", "POST", f"/crm/conversions/{claim.body['id']}/decision", {
+        "decision": "approve", "reason_code": "verified_fixed_offer", "approved_salesperson_id": s.actor(seller),
+        "causality_evidence_asset_id": s.asset("CRM causality").asset_id,
+    }, claim.etag)
+    assert review.body["state"] == "approved"
+    case = call(s, "sales-supervisor", "GET", path).body
+    assert case["conversion_progress"] == {"accepted": True, "paid": True, "active": True}
+    assert case["facilitator_id"] == s.actor(seller)
+    assert case["maintenance_owner_id"] is None and case["commission_recipient_id"] is None
+    assert any(row.event_type == "crm.conversion_decided" and row.payload["decision"] == "approved"
+               for row in m10.repository.snapshot().outbox.values())
+    m10._clock = lambda: datetime.now(timezone.utc) + timedelta(days=8)
+    cohort = call(s, "sales-supervisor", "GET", "/crm/sources/S01/cohorts").body["cohorts"][0]
+    assert (cohort["sample"], cohort["successes"], cohort["valid_demand"], cohort["success_rate"]) == (6, 1, 1, 1 / 6)
+
+
+def test_standard_upgrade_renewal_and_annual_review_apply_separate_source_rules(crm, monkeypatch):
+    from longhao_platform import synthetic_seed
+    from modules.crm.source_policy import SOURCE_CONDITIONS
+
+    _runtime, _app, s, m10 = crm
+    monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", OFFERS["standard"].service_code)
+    config = seed_configuration(s)
+    original = onboard_customer(s, config, "member-a", "合成標準會員", "0900000002", annual_fee="24000.00")
+    assert original["stage"] == "effective"
+    customer = original["customer_id"]
+    initial = call(s, "contract-operator", "GET", f"/customers/{customer}/entitlements").body["items"][0]
+    ends = datetime.fromisoformat(initial["valid_until"].replace("Z", "+00:00"))
+
+    for source, (condition, _, purpose) in SOURCE_CONDITIONS.items():
+        active = call(s, "sales-supervisor", "GET", f"/crm/sources/{source}").body["rules"][0]
+        assert active["condition"] == condition and active["consent_purpose"] == purpose
+        assert active["settings"]["maturity_days"] > 0
+    assert not generate(s, "S05").body["decisions"]
+    assert not generate(s, "S06").body["decisions"]
+    guided = generate(s, "S04").body["decisions"][0]
+    assert guided["reason"] == "assigned" and guided["offer"]["code"] == "guided"
+
+    m10._clock = lambda: ends - timedelta(days=40)
+    renewal = generate(s, "S05").body["decisions"][0]
+    assert renewal["reason"] == "assigned" and renewal["offer"]["code"] == "standard"
+    m10._clock = lambda: ends - timedelta(days=20)
+    annual = generate(s, "S06").body["decisions"][0]
+    assert annual["reason"] == "duplicate_open_opportunity"
+    assert annual["consent_evidence_id"] != renewal["consent_evidence_id"]
+    seller = actor_for(s, renewal)
+    current = call(s, seller, "GET", case_path(renewal))
+    assert current.body["current_service"] == "standard"
+
+
+def test_revoked_consent_blocks_outreach_on_existing_assignment(crm):
+    runtime, app, s, _m10 = crm
+    original = seed_app(app, runtime)["customers"][0]
+    account = original["customer_id"]
+    row = next(row for row in generate(s, "S03").body["decisions"] if row["customer_id"] == account)
+    seller = actor_for(s, row)
+    current = call(s, seller, "GET", case_path(row))
+    assert "recommend" in current.body["allowed_actions"]
+    customer = call(s, "cms-operator", "GET", f"/customers/{account}")
+    proof = s.asset("synthetic opt-out", customer_id=account)
+    call(s, "member-a", "POST", f"/customers/{account}/consents", {
+        "purpose": "marketing", "document_version": "synthetic-opt-out", "document_sha256": proof.sha256,
+        "evidence_asset_id": proof.asset_id, "granted": False,
+    }, customer.etag)
+    denied = call(s, seller, "POST", case_path(row), {"action": "recommend"}, current.etag, expect=(409,))
+    assert denied.body["code"] == "outreach_suppressed"
+    refreshed = call(s, seller, "GET", case_path(row))
+    assert refreshed.body["allowed_actions"] == ["close_failed"]

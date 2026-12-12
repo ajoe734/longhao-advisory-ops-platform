@@ -81,3 +81,40 @@
   outline: 3px solid #1570ef;
   outline-offset: 2px;
 }
+
+.m10-source-tabs, .m10-source-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .7rem;
+  align-items: end;
+}
+
+.m10-source-tabs [aria-pressed="true"] {
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: .25em;
+}
+
+.m10-source-form label {
+  display: grid;
+  gap: .3rem;
+}
+
+.m10-table-scroll {
+  overflow-x: auto;
+}
+
+.m10-source-facts {
+  display: grid;
+  grid-template-columns: minmax(7rem, auto) 1fr;
+  gap: .5rem 1rem;
+}
+
+.m10-source-facts dt {
+  font-weight: 600;
+}
+
+.m10-source-facts dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}

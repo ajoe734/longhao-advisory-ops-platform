@@ -653,3 +653,4 @@ class IdempotencyReceipt:
     response_value: Any
     error: DomainError | None
     completed_at: datetime
+    aggregate_version: int | None = None

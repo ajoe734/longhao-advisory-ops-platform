@@ -1,6 +1,11 @@
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
+import { SourceWorkbench, SourceError } from "../features/crm/SourceWorkbench";
+import { SourcePerformance } from "../features/crm/SourcePerformance";
+import { SourceCasePanel } from "../features/crm/SourceCasePanel";
+import { useSourceQuery, type SourceCase } from "../features/crm/sourceApi";
+import { M10ApiError } from "../features/crm/api";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { MaintenanceAssignment, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
@@ -32,37 +37,72 @@ export function WorklistScreen({ fetcher, identity }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); throw failure; }
   };
-  return <><ActionError error={error} /><SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={reload} onAssign={assign} /></>;
+  const showSource = identity?.roles.some((role) => role === "sales" || role === "sales_supervisor");
+  return <>{showSource && <SourceWorkbench fetcher={fetcher} actorId={identity?.actor_id ?? ""} />}
+    <ActionError error={error} /><SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={reload} onAssign={assign} /></>;
 }
 
 export function OpportunityScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
+  if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從業務機會中心開啟。" />;
+  return <OpportunityRoute id={id} fetcher={fetcher} />;
+}
+
+function OpportunityRoute({ id, fetcher }: { id: string; fetcher: typeof fetch }) {
+  const path = `/crm/opportunities/${encodeURIComponent(id)}/source-case`;
+  const { result, reload } = useSourceQuery<SourceCase>(fetcher, path);
+  if (result.state === "loading") return <p role="status">載入業務機會中…</p>;
+  if (result.state === "error") {
+    if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms id={id} fetcher={fetcher} />;
+    return <SourceError error={result.error} reload={reload} />;
+  }
+  return <><SourceCasePanel entry={result.data} fetcher={fetcher} reload={reload} />
+    <OpportunityForms id={id} fetcher={fetcher} source={result.data} refreshSource={reload} /></>;
+}
+
+function OpportunityForms({ id, fetcher, source, refreshSource }: {
+  id: string; fetcher: typeof fetch; source?: SourceCase; refreshSource?: () => void;
+}) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
+  const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M10View<Opportunity>>(
-    () => id ? api.getOpportunity(id).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m10Failed<Opportunity>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [api, id],
+    () => source ? Promise.resolve({ kind: "ready", value: source.opportunity })
+      : api.getOpportunity(id).then((result) => ({ kind: "ready" as const, value: result.value }))
+        .catch((failure) => m10Failed<Opportunity>(failure)),
+    { kind: "loading" }, [api, id, source],
   );
-  if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從 CRM 工作清單開啟。" />;
-  const withEtag = async (run: (etag: string) => Promise<unknown>) => {
-    const current = await api.getOpportunity(id);
-    await run(current.etag);
-    reload();
-  };
-  return <OpportunityDetail state={state} conversion={null} onReload={reload}
+  async function submit(run: () => Promise<unknown>) {
+    try {
+      await run();
+      setError(null);
+      (refreshSource ?? reload)();
+    } catch (failure) { setError(describe(failure)); }
+  }
+  const withEtag = (run: (etag: string) => Promise<unknown>) => submit(async () => {
+    const etag = source ? etagOf(source.opportunity) : (await api.getOpportunity(id)).etag;
+    await run(etag);
+  });
+  return <><ActionError error={error} /><OpportunityDetail state={state} conversion={source?.conversion ?? null}
+    closeLabel={source ? "本次商機已結束" : undefined} onReload={refreshSource ?? reload}
     onRecordActivity={(body) => withEtag((etag) => api.recordSalesActivity(id, etag, body, idempotencyKey("record_sales_activity")))}
     onSetNextAction={(body) => withEtag((etag) => api.setNextAction(id, etag, body, idempotencyKey("set_next_action")))}
     onClaimConversion={(body) => withEtag((etag) => api.claimConversion(id, etag, body, idempotencyKey("claim_conversion")))}
-    onDecideConversion={async () => undefined} />;
+    onDecideConversion={async (body) => {
+      const conversion = source?.conversion;
+      if (conversion) await submit(() => api.decideConversion(conversion.id, etagOf(conversion), body, idempotencyKey("decide_conversion")));
+    }} /></>;
 }
 
-export function FunnelScreen({ fetcher }: ScreenProps) {
+export function FunnelScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [state, reload] = useViewState<M10View<FunnelMetrics>>(
     () => api.getFunnelMetrics().then((value) => ({ kind: "ready" as const, value })).catch((failure) => m10Failed<FunnelMetrics>(failure)),
     { kind: "loading" }, [api],
   );
-  return <FunnelDashboard state={state} onReload={reload} />;
+  const canDrill = Boolean(identity?.roles.includes("sales_supervisor"));
+  const showSource = canDrill || identity?.roles.includes("marketing");
+  return <>{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} />}
+    <FunnelDashboard state={state} onReload={reload} /></>;
 }
 
 // ------------------------------------------------------------------- M11
