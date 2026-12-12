@@ -30,9 +30,14 @@ CREATE TABLE IF NOT EXISTS catalog.portfolio_snapshot (
   CONSTRAINT ux_catalog_source_event UNIQUE (tenant_id, external_event_id),
   CONSTRAINT ux_catalog_portfolio_snapshot_version UNIQUE (tenant_id, external_portfolio_id, snapshot_version),
   CONSTRAINT catalog_model_pool_only CHECK (
-    pool_snapshot ->> 'capital_owner' = 'pantheon_investment_company'
-    AND (pool_snapshot -> 'member_assets_included') = 'false'::jsonb
-    AND portfolio_snapshot ->> 'portfolio_kind' = 'model'
+    CASE WHEN listing_state = 'quarantined' THEN integrity_codes <> '[]'::jsonb
+    ELSE integrity_codes = '[]'::jsonb AND COALESCE(
+      pool_snapshot ->> 'capital_owner' = 'pantheon_investment_company'
+      AND (pool_snapshot -> 'member_assets_included') = 'false'::jsonb
+      AND portfolio_snapshot ->> 'portfolio_kind' = 'model',
+      false
+    )
+    END
   )
 );
 
