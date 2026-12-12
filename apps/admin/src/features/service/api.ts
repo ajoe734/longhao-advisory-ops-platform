@@ -31,7 +31,7 @@ type StaffWorkflowEntry =
   | { id: string; record_type: "approval"; approval: ServiceResponseApproval }
   | { id: string; record_type: "response"; response: ServiceResponse };
 type PublishedResponse = { id: string; state: "sent" | "delivered"; text: string; channel: string };
-type CaseChannelEntry = Pick<CaseInteraction, "id" | "channel" | "direction" | "occurred_at">;
+type CaseChannelEntry = Pick<CaseInteraction, "id" | "channel" | "direction" | "occurred_at" | "summary">;
 
 export interface PagePosition { cursor?: string; asOf?: string }
 

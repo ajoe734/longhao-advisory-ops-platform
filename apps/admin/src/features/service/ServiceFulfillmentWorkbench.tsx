@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { addDays, idempotencyKey } from "../../shell/runtime";
 import { M13ApiError } from "../service_cases/api";
-import type { CaseState, ServiceResponse } from "../service_cases/types";
+import type { CaseState, InteractionDirection, ServiceResponse } from "../service_cases/types";
 import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } from "./api";
 import { CHANNELS, SERVICE_ORIGINS } from "./CaseIntake";
 
@@ -26,6 +26,10 @@ const OUTCOME = {
 const CASE_STATE: Record<CaseState, string> = {
   new: "新受理", triaged: "已分流", assigned: "已指派", waiting_customer: "待客戶回覆",
   waiting_internal: "待內部處理", resolved: "已結案", closed: "已關閉", reopened: "已重開",
+};
+
+const DIRECTION: Record<InteractionDirection, string> = {
+  inbound: "客戶來訊", outbound: "對客發送", internal: "內部筆記",
 };
 
 const DELIVERY = {
@@ -139,7 +143,10 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
       <section className="panel ux-service-stack">
         <h3>跨通路受理</h3>
         {contacts.items.length > 0 ? <ul className="ux-service-channels">
-          {contacts.items.map((row) => <li key={row.id}>{CHANNELS[row.channel]}・{row.occurred_at}</li>)}
+          {contacts.items.map((row) => <li key={row.id}>
+            <strong>{DIRECTION[row.direction]}</strong>・{CHANNELS[row.channel]}・{row.occurred_at}
+            <p>{row.summary}</p>
+          </li>)}
         </ul> : <p>目前沒有附加互動。</p>}
         <TimelinePaging label="互動分頁" next={contacts.next_cursor} asOf={contacts.as_of} pager={contactPager} />
         {item.allowed_actions.includes("add_case_interaction") && <InteractionForm submit={(body) => run((key) => api.cases.addInteraction(caseId, caseRow.etag, body, key))} />}
