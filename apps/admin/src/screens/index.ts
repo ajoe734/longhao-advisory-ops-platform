@@ -4,8 +4,9 @@ import { AuditEvidenceWorkspace } from "./audit";
 import { ComplianceScreen } from "./compliance";
 import {
   AcceptanceScreen, AmlCaseScreen, AmlQueueScreen, ApplicationScreen, ContractScreen, Customer360Screen,
-  CustomerSearchScreen, EntitlementsScreen, KycScreen, SuitabilityScreen,
+  CustomerSearchScreen, EntitlementsScreen, KycScreen,
 } from "./onboarding";
+import { SuitabilityMatchingScreen } from "./suitabilityMatching";
 import {
   CandidateDetailScreen, CandidateQueueScreen, DeliveriesScreen, PublicationScreen, ReportVersionsScreen,
   ReviewQueueScreen, ReviewWorkspaceScreen, SignScreen,
@@ -27,7 +28,7 @@ export const SCREENS: Record<string, Screen> = {
   "UI-05": ContractScreen,
   "UI-06": EntitlementsScreen,
   "UI-07": KycScreen,
-  "UI-08": SuitabilityScreen,
+  "UI-08": SuitabilityMatchingScreen,
   "UI-09": AmlQueueScreen,
   "UI-10": AmlCaseScreen,
   "UI-11": CandidateQueueScreen,

@@ -656,6 +656,27 @@ resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_
     'approval':nullable(ref('AuditPlanApproval')),'samples':audit_entries('AuditSample'),'workpapers':audit_entries('AuditWorkpaper'),
     'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),
     'policy_status':enum('TBD')})
+# UC03 matching operations
+op('M03','get','/customers/{customer_id}/portfolio-matching','get_portfolio_matching',None,'PortfolioMatchingStaffView','讀取目前或指定歷史版匹配與釐清狀態','suitability_reviewer',extra_params=[{'in':'query','name':'evaluation_version','required':False,'schema':{'type':'integer','minimum':1}}])
+op('M03','post','/customers/{customer_id}/portfolio-matching/evaluations','evaluate_portfolio_matching','PortfolioMatchingEvaluationRequest','PortfolioMatchingStaffView','用權威資料重算匹配或開啟當前版釐清','suitability_reviewer',cas=True)
+op('M03','get','/member/portfolio-matching','get_member_portfolio_matching',None,'PortfolioMatchingMemberView','本人讀取目前可比較的模型組合與核定固定方案','member','customer')
+op('M03','post','/member/portfolio-matching/selection','choose_member_portfolio_matching','PortfolioMatchingSelectionRequest','PortfolioMatchingMemberView','本人選擇、放棄或重新開啟一次匹配交接','member','customer',cas=True)
+op('M03','get','/portfolio-matching/metrics','get_portfolio_matching_metrics',None,'PortfolioMatchingMetrics','讀取同期間及規則版本的匹配與推薦接受率','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':'cohort','required':False,'schema':{'type':'string','pattern':r'^[0-9]{4}-(?:0[1-9]|1[0-2])/[a-z0-9-]{1,80}$'}}])
+# UC03 matching schemas
+matching_states=enum('eligible','needs_review','no_match')
+matching_rates=nullable({'type':'number','minimum':0,'maximum':1})
+matching_count={'type':'integer','minimum':0}
+add('PortfolioMatchingOffer',{'offer_version':string(maxlen=40),'service_name':string(maxlen=240),'term_months':POS,'billing_interval':enum('month','year','one_time'),'amount':DEC,'currency':{'type':'string','pattern':'^[A-Z]{3}$'}})
+add('PortfolioMatchingCandidate',{'portfolio_ref':string(maxlen=256),'listing_version':POS,'name':string(maxlen=240),'market':string(maxlen=120),'risk_level':string(maxlen=80),'risk_as_of':T,'description_version':string(maxlen=80),'description':string(maxlen=12000),'state':enum('eligible','needs_review','excluded'),'reason':string(maxlen=80),'offer':nullable(ref('PortfolioMatchingOffer'))})
+add('PortfolioMatchingRun',{'evaluation_version':POS,'evaluated_at':T,'state':matching_states,'rule_version':string(maxlen=80)})
+matching_view={'version':POS,'evaluation_version':nullable(POS),'evaluated_at':nullable(T),'rule_version':nullable(string(maxlen=80)),'state':matching_states,'reason':string(maxlen=80),'declined':B,'handoff_id':nullable(U),'candidates':arr(ref('PortfolioMatchingCandidate'),0,5000)}
+add('PortfolioMatchingMemberView',matching_view)
+add('PortfolioMatchingStaffView',{**matching_view,'assessment_ref':nullable(U),'profile_version':nullable(string(maxlen=160)),'cohort':nullable(string(maxlen=100)),'stale':B,'clarification_requested':B,'history':arr(ref('PortfolioMatchingRun'),0,20)})
+add('PortfolioMatchingEvaluationRequest',{'action':enum('evaluate','request_clarification')})
+matching_selection_refs=arr({'type':'string','minLength':1,'maxLength':256},0,10)|{'uniqueItems':True}
+add('PortfolioMatchingSelectionRequest',{'action':enum('decline','select','resume'),'portfolio_refs':matching_selection_refs})
+S['PortfolioMatchingSelectionRequest']['allOf']=[{'if':{'properties':{'action':{'const':'select'}}},'then':{'properties':{'portfolio_refs':{'minItems':1}}},'else':{'properties':{'portfolio_refs':{'maxItems':0}}}}]
+add('PortfolioMatchingMetrics',{'cohort':string(maxlen=100),'as_of':T,'evaluated_members':matching_count,'matched_members':matching_count,'recommended_portfolios':matching_count,'subscribed_portfolios':matching_count,'match_rate':matching_rates,'acceptance_rate':matching_rates})
 # UX4-COMPLIANCE: M14's operational control surface, separate from AML.
 compliance_readers = 'marketing,compliance_reviewer,compliance_supervisor,internal_auditor'
 compliance_material_event = 'compliance.material_changed'
@@ -734,7 +755,6 @@ S['GateSnapshot']['properties']['company_capability'] = ref('CompanyCapabilityEv
 add('ComplianceServiceGates',{'items':arr(ref('ComplianceServiceGate'),2,2)})
 add('CompliancePolicyBoard',{'version':POS,'lines':compliance_history('CompliancePolicyLine'),
     'service_gates':ref('ComplianceServiceGates'),'allowed_actions':arr(string(maxlen=100),0,2)})
-
 # All named list responses use stable cursor pagination.
 for row in OPS:
  if row['response'].endswith('Page') and row['response'] not in S:
