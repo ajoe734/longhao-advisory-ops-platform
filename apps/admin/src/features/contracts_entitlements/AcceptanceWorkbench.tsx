@@ -7,9 +7,17 @@ export interface GateSummary {
   suitability: "pending" | "suitable" | "conditional" | "not_suitable";
   clearance: "pending" | "approved" | "denied" | "expired";
   payment: "not_required" | "pending" | "authorized" | "paid" | "refunded" | "disputed";
+  references: {
+    customerSignatureId: string | null;
+    kycSubmissionId: string | null;
+    suitabilityAssessmentId: string | null;
+    businessClearanceId: string | null;
+  };
 }
 
-const GATE_LABELS: Record<keyof GateSummary, string> = { kyc: "KYC", suitability: "適合度", clearance: "AML 審查", payment: "付款條件" };
+const GATE_LABELS: Record<Exclude<keyof GateSummary, "references">, string> = {
+  kyc: "KYC", suitability: "適合度", clearance: "AML 審查", payment: "付款條件",
+};
 const PASSING = new Set(["approved", "suitable", "conditional", "authorized", "paid"]);
 
 export function AcceptanceWorkbench({
@@ -48,6 +56,12 @@ export function AcceptanceWorkbench({
           ))}
         </tbody>
       </table>
+      <dl>
+        <dt>客戶簽署紀錄</dt><dd>{gates.references.customerSignatureId ?? "尚未建立"}</dd>
+        <dt>KYC 送件紀錄</dt><dd>{gates.references.kycSubmissionId ?? "尚未建立"}</dd>
+        <dt>適合度評估紀錄</dt><dd>{gates.references.suitabilityAssessmentId ?? "尚未建立"}</dd>
+        <dt>業務放行紀錄</dt><dd>{gates.references.businessClearanceId ?? "尚未建立"}</dd>
+      </dl>
       <form>
         <label>
           理由代碼

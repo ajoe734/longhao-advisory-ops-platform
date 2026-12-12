@@ -1,10 +1,11 @@
 import React from "react";
-import type { CaseInteraction, ServiceCase, ViewState } from "./types";
+import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 export interface CaseDetailModel {
   case: ServiceCase;
-  interactions: CaseInteraction[];
+  interactions: CaseInteractionTimelineItem[];
+  responses: CaseResponseTimelineItem[];
 }
 
 export function CaseDetail({
@@ -47,13 +48,30 @@ export function CaseDetail({
       <h2 id="timeline">跨通路時間軸</h2>
       <ol className="m13-timeline">
         {model.interactions.map(interaction => (
-          <li key={interaction.id} data-direction={interaction.direction}>
-            <span role="status">{interaction.channel} · {interaction.direction} · {interaction.occurred_at}</span>
-            <p>{interaction.direction === "internal" ? `內部筆記：${interaction.summary}` : interaction.summary}</p>
+          <li key={interaction.id} data-direction={"direction" in interaction ? interaction.direction : "customer-visible"}>
+            <span role="status">{interaction.channel} · {"direction" in interaction ? interaction.direction : "客戶可見"} · {interaction.occurred_at}</span>
+            <p>{"direction" in interaction && interaction.direction === "internal" ? `內部筆記：${interaction.summary}` : interaction.summary}</p>
           </li>
         ))}
       </ol>
       {model.interactions.length === 0 && <p role="status">尚無互動紀錄。</p>}
     </section>
+    <section aria-labelledby="response-timeline" className="m13-panel">
+      <h2 id="response-timeline">回覆與送達時間軸</h2>
+      <ol className="m13-timeline">
+        {model.responses.map((entry) => <ResponseTimelineEntry key={entry.id} entry={entry} />)}
+      </ol>
+      {model.responses.length === 0 && <p role="status">尚無回覆流程紀錄。</p>}
+    </section>
   </main>;
+}
+
+function ResponseTimelineEntry({ entry }: { entry: CaseResponseTimelineItem }) {
+  if ("record_type" in entry) {
+    if (entry.record_type === "draft" && entry.draft) return <li><span role="status">{entry.occurred_at} · 回覆草稿</span><p>狀態：{entry.draft.state}</p></li>;
+    if (entry.record_type === "approval" && entry.approval) return <li><span role="status">{entry.occurred_at} · 草稿核定</span><p>{entry.approval.decision} · {entry.approval.approval_mode}</p></li>;
+    if (entry.response) return <li><span role="status">{entry.occurred_at} · {entry.response.channel} 回覆</span><p>送達狀態：{entry.response.state}{entry.response.sent_at ? `；已送出 ${entry.response.sent_at}` : ""}{entry.response.delivered_at ? `；已送達 ${entry.response.delivered_at}` : ""}</p></li>;
+    return <li><span role="status">{entry.occurred_at} · 回覆流程紀錄</span></li>;
+  }
+  return <li><span role="status">{entry.occurred_at} · {entry.channel} 回覆 {entry.state}</span><p>{entry.text}</p></li>;
 }

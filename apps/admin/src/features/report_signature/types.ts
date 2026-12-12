@@ -130,6 +130,13 @@ export interface ReportWorkbench {
   versions: (ReportVersion & { reviews: ReviewDecision[] })[];
 }
 
+export interface Page<T> {
+  items: T[];
+  next_cursor: string | null;
+  as_of: string;
+  total_estimate?: number | null;
+}
+
 export interface ApiProblem {
   status: number;
   code: string;

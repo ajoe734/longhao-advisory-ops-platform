@@ -4,15 +4,15 @@ import { CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Faile
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
 import { FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
 import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
-import { FetchM07Api, SignatureConfirmation, failedState as m07Failed } from "../features/report_signature";
-import type { ReportVersion, ViewState as M07View } from "../features/report_signature/types";
+import { FetchM07Api, ReportWorkbenchView, SignatureConfirmation, failedState as m07Failed } from "../features/report_signature";
+import type { ReportVersion, ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
 import type { SigningCredential } from "../features/report_signature/SignatureConfirmation";
 import { CorrectionWorkspace, FetchM08Api, PublicationMonitor, failedState as m08Failed } from "../features/publication";
 import type { Page as M08Page, Publication, ViewState as M08View } from "../features/publication/types";
 import { DeliveryMonitor, FetchM09Api, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
 import type { Delivery, Page as M09Page, ViewState as M09View } from "../features/legendflow_delivery/types";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../shell/runtime";
-import { ActionError, ApiGap, IdLookup, describe, type ScreenProps } from "./common";
+import { ActionError, IdLookup, describe, type ScreenProps } from "./common";
 
 // ------------------------------------------------------------------- M05
 export function CandidateQueueScreen({ fetcher }: ScreenProps) {
@@ -104,15 +104,34 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
 }
 
 // ------------------------------------------------------------------- M07
-export function ReportVersionsScreen({ path, template }: ScreenProps) {
+export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
-  return (
-    <>
-      <ApiGap>M07 沒有讀取報告或列出報告版本的 API，只能依報告版本 ID 開啟。</ApiGap>
-      {id && <p>報告 ID：{id}</p>}
-      <IdLookup label="報告版本 ID" base="/report-versions" hint="開啟後可在「簽章並自動發布」檢視版本與簽章。" />
-    </>
+  const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
+  const [error, setError] = useState<string | null>(null);
+  const [state, reload] = useViewState<M07View<ReportWorkbenchModel>>(
+    () => id ? Promise.all([api.getReport(id), api.listReportVersions(id, { limit: 50 })])
+      .then(([report, versions]) => ({
+        kind: "ready" as const,
+        value: { report: report.value, versions: versions.items.map((version) => ({ ...version, reviews: [] })) },
+      }))
+      .catch((failure) => m07Failed<ReportWorkbenchModel>(failure))
+      : Promise.resolve({ kind: "empty" as const, message: "請從研究案件或既有深連結開啟報告版本。" }),
+    { kind: "loading" }, [api, id],
   );
+  const freeze = async (versionId: string) => {
+    try {
+      const current = await api.getReportVersion(versionId);
+      await api.freezeReportVersion(versionId, current.etag, {
+        report_content_sha256: current.value.report_content_sha256,
+        bundle_manifest_sha256: current.value.bundle_manifest_sha256,
+        required_review_ids: current.value.required_review_ids,
+        canonicalization: "RFC8785",
+      }, idempotencyKey("freeze_report_version"));
+      setError(null);
+      reload();
+    } catch (failure) { setError(describe(failure)); }
+  };
+  return <><ActionError error={error} /><ReportWorkbenchView state={state} onReload={reload} onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)} onFreeze={freeze} /></>;
 }
 
 export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {

@@ -3,14 +3,14 @@ import { useEffect, useMemo, useState } from "react";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
-import type { MaintenanceAssignment, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
+import type { CompanyPoolPolicyVersion, MaintenanceAssignment, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
 import { AppealRefundPanel, CaseDetail, FetchM13Api, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
-import type { Page as M13Page, ServiceCase, ViewState as M13View } from "../features/service_cases/types";
-import { AuditEvidenceWorkbench, FetchM14Api, FinanceWorkbench, RefundApproval, failedState as m14Failed } from "../features/finance_control";
-import type { AuditEventRow, EvidenceExport, Page as M14Page, ReconciliationItem, Refund, ViewState as M14View } from "../features/finance_control/types";
+import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
+import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
+import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
 import { addDays, attachSyntheticEvidence, fetchDevIdentities, idempotencyKey, navigate, routeParam, useViewState, type DevIdentity } from "../shell/runtime";
-import { ActionError, ApiGap, IdLookup, describe, type ScreenProps } from "./common";
+import { ActionError, IdLookup, describe, type ScreenProps } from "./common";
 
 const etagOf = (row: unknown) => `"${(row as { version?: number }).version ?? 1}"`;
 
@@ -70,6 +70,11 @@ export function CompanyPoolScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [preview, setPreview] = useState<M11View<PoolEvaluationResult>>({ kind: "empty", message: "選擇政策版本與基準時間後試算。" });
+  const [policy] = useViewState<M11View<CompanyPoolPolicyVersion>>(
+    () => api.getCurrentCompanyPoolPolicy().then((result) => ({ kind: "ready" as const, value: result.value }))
+      .catch((failure) => m11Failed<CompanyPoolPolicyVersion>(failure)),
+    { kind: "loading" }, [api],
+  );
   const [state, reload] = useViewState<M11View<PoolEntry[]>>(
     () => api.listCompanyPool({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
       : { kind: "empty" as const, message: "公司 Pool 目前沒有客戶。" }).catch((failure) => m11Failed<PoolEntry[]>(failure)),
@@ -88,17 +93,22 @@ export function CompanyPoolScreen({ fetcher, identity }: ScreenProps) {
       setPreview({ kind: "ready", value: result.value });
     } catch (failure) { setPreview(m11Failed<PoolEvaluationResult>(failure)); }
   };
-  return <><ActionError error={error} /><CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} /><PolicyPreview state={preview} onPreview={runPreview} /></>;
+  return <><ActionError error={error} /><CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} /><PolicyPreview policyState={policy} state={preview} onPreview={runPreview} /></>;
 }
 
 export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
-  const [customerId, setCustomerId] = useState("");
+  const [customerId, setCustomerId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [pool, reloadPool] = useViewState<M11View<PoolEntry[]>>(
+    () => api.listCompanyPool({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
+      : { kind: "empty" as const, message: "目前公司 Pool 沒有可選客戶。" }).catch((failure) => m11Failed<PoolEntry[]>(failure)),
+    { kind: "loading" }, [api],
+  );
   const [state, reload] = useViewState<M11View<MaintenanceAssignment[]>>(
     () => customerId ? api.getOwnershipHistory(customerId).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
       : { kind: "empty" as const, message: "此客戶沒有維護歸屬紀錄。" }).catch((failure) => m11Failed<MaintenanceAssignment[]>(failure))
-      : Promise.resolve({ kind: "empty", message: "輸入客戶 ID 以檢視歸屬與交接。" }),
+      : Promise.resolve({ kind: "empty", message: "從公司 Pool 選擇客戶以檢視維護歸屬與交接。" }),
     { kind: "loading" }, [api, customerId],
   );
   const release = async (assignmentId: string, etag: string) => {
@@ -110,9 +120,13 @@ export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
   };
   return (
     <>
-      <form className="lookup" onSubmit={(event) => { event.preventDefault(); setCustomerId(String(new FormData(event.currentTarget).get("customer") ?? "").trim()); }}>
-        <label>客戶 ID<input name="customer" placeholder="UUID" /></label><button type="submit">查詢</button>
-      </form>
+      <section className="panel"><h3>公司 Pool 客戶</h3>
+        {pool.kind === "loading" && <p role="status">正在載入可交接客戶…</p>}
+        {pool.kind === "denied" && <p role="alert">沒有權限讀取公司 Pool。</p>}
+        {pool.kind === "error" && <p role="alert">{pool.problem.code}（{pool.problem.correlation_id}）<button onClick={reloadPool}>重試</button></p>}
+        {pool.kind === "empty" && <p>{pool.message}</p>}
+        {(pool.kind === "ready" || pool.kind === "stale" || pool.kind === "conflict") && <ul>{pool.value.map((entry) => <li key={entry.id}><button onClick={() => setCustomerId(entry.customer_id)}>{entry.customer_id}</button> · {entry.entry_reason} · {entry.claimed_by ?? "尚無維護人"}</li>)}</ul>}
+      </section>
       <ActionError error={error} />
       <MaintenanceTimeline state={state} onRelease={release} onReload={reload} />
     </>
@@ -147,7 +161,8 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM13Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M13View<CaseDetailModel>>(
-    () => id ? api.getCase(id).then((result) => ({ kind: "ready" as const, value: { case: result.value, interactions: [] } as CaseDetailModel }))
+    () => id ? Promise.all([api.getCase(id), api.listCaseInteractions(id, { limit: 50 }), api.listCaseResponses(id, { limit: 50 })])
+      .then(([current, interactions, responses]) => ({ kind: "ready" as const, value: { case: current.value, interactions: interactions.items, responses: responses.items } }))
       .catch((failure) => m13Failed<CaseDetailModel>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
@@ -163,8 +178,28 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const escalate = () => act(async (etag) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, idempotencyKey("escalate_service_case")));
   const resolve = () => act(async (etag) => api.resolveCase(id, etag, { resolution_code: "answered", resolution_summary: "已回覆客戶並確認處理完畢。", customer_notice_evidence_id: await attachSyntheticEvidence(fetcher, `resolution notice ${id}`) }, idempotencyKey("resolve_service_case")));
   const draft = () => act((etag) => api.draftResponse(id, etag, { knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional", model_policy_version: "local-drafting-v1" }, idempotencyKey("draft_service_response")));
-  const panel: M13View<AppealRefundModel> = state.kind === "ready" ? { kind: "ready", value: { case: state.value.case, draft: null, response: null } } : { kind: "loading" };
+  const panel: M13View<AppealRefundModel> = state.kind === "ready" ? {
+    kind: "ready", value: {
+      case: state.value.case,
+      draft: latestDraft(state.value.responses),
+      response: latestResponse(state.value.responses),
+    },
+  } : { kind: "loading" };
   return <><ActionError error={error} /><CaseDetail state={state} onReload={reload} onEscalate={escalate} onResolve={resolve} onDraftResponse={draft} /><AppealRefundPanel state={panel} onReload={reload} onApproveDraft={() => setError("請在草稿產生後由不同客服人員核准。")} onSendResponse={() => setError("回覆需引用已核准的草稿。")} /></>;
+}
+
+function latestDraft(entries: CaseResponseTimelineItem[]): ResponseDraft | null {
+  for (const entry of [...entries].reverse()) {
+    if ("record_type" in entry && entry.draft) return entry.draft;
+  }
+  return null;
+}
+
+function latestResponse(entries: CaseResponseTimelineItem[]): ServiceResponse | null {
+  for (const entry of [...entries].reverse()) {
+    if ("record_type" in entry && entry.response) return entry.response;
+  }
+  return null;
 }
 
 // ------------------------------------------------------------------- M14
@@ -191,12 +226,16 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const [list, reloadList] = useViewState<M14View<M14Page<Refund>>>(
+    () => api.listRefunds({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+      : { kind: "empty" as const, message: "目前沒有退款案件。" }).catch((failure) => m14Failed<M14Page<Refund>>(failure)),
+    { kind: "loading" }, [api],
+  );
   const [state, reload] = useViewState<M14View<Refund>>(
     () => id ? api.getRefund(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m14Failed<Refund>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
-  if (!id) return <IdLookup label="退款 ID" base="/finance/refunds" />;
   const decide = async (decision: "approve" | "reject" | "request_changes", reasonCode: string) => {
     try {
       const current = await api.getRefund(id);
@@ -205,40 +244,32 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><RefundApproval state={state} onDecision={decide} onReload={reload} /></>;
-}
-
-function JsonRecord({ title, value }: { title: string; value: unknown }) {
-  return <section className="panel"><h3>{title}</h3><pre className="json">{JSON.stringify(value, null, 2)}</pre></section>;
+  return <><ActionError error={error} /><RefundList state={list} onOpen={(refundId) => navigate(`/finance/refunds/${refundId}`)} onReload={reloadList} />{id && <RefundApproval state={state} onDecision={decide} onReload={reload} />}</>;
 }
 
 export function RevenueScreen({ fetcher }: ScreenProps) {
-  return <FinanceRecordScreen fetcher={fetcher} label="收入認列批次 ID" gap="M14 沒有列出收入認列批次的 API，只能依批次 ID 查詢。" load={(api, id) => api.getRevenueRun(id)} />;
+  const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
+  const [state, reload] = useViewState<M14View<M14Page<RevenueRun>>>(
+    () => api.listRevenueRuns({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+      : { kind: "empty" as const, message: "目前沒有收入認列批次。" }).catch((failure) => m14Failed<M14Page<RevenueRun>>(failure)),
+    { kind: "loading" }, [api],
+  );
+  return <RevenueRunList state={state} onReload={reload} />;
 }
 
 export function CloseScreen({ fetcher }: ScreenProps) {
-  return <FinanceRecordScreen fetcher={fetcher} label="會計匯出 ID" gap="M14 沒有關帳流程或匯出列表 API，只能依會計匯出 ID 查詢。" load={(api, id) => api.getAccountingExport(id)} />;
-}
-
-function FinanceRecordScreen({ fetcher, label, gap, load }: { fetcher: typeof fetch; label: string; gap: string; load: (api: FetchM14Api, id: string) => Promise<{ value: unknown }> }) {
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
-  const [id, setId] = useState("");
-  const [record, setRecord] = useState<unknown>(null);
-  const [error, setError] = useState<string | null>(null);
-  const open = async (value: string) => {
-    setId(value);
-    try { setRecord((await load(api, value)).value); setError(null); } catch (failure) { setRecord(null); setError(describe(failure)); }
-  };
-  return (
-    <>
-      <ApiGap>{gap}</ApiGap>
-      <form className="lookup" onSubmit={(event) => { event.preventDefault(); void open(String(new FormData(event.currentTarget).get("id") ?? "").trim()); }}>
-        <label>{label}<input name="id" placeholder="UUID" defaultValue={id} /></label><button type="submit">查詢</button>
-      </form>
-      <ActionError error={error} />
-      {record !== null && <JsonRecord title={label} value={record} />}
-    </>
+  const [exportsState, reloadExports] = useViewState<M14View<M14Page<AccountingExport>>>(
+    () => api.listAccountingExports({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+      : { kind: "empty" as const, message: "目前沒有會計匯出。" }).catch((failure) => m14Failed<M14Page<AccountingExport>>(failure)),
+    { kind: "loading" }, [api],
   );
+  const [closesState, reloadCloses] = useViewState<M14View<M14Page<PeriodClose>>>(
+    () => api.listPeriodCloses({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+      : { kind: "empty" as const, message: "尚無可計算的關帳期間。" }).catch((failure) => m14Failed<M14Page<PeriodClose>>(failure)),
+    { kind: "loading" }, [api],
+  );
+  return <CloseReadinessList exportsState={exportsState} closesState={closesState} onReload={() => { reloadExports(); reloadCloses(); }} />;
 }
 
 export function AuditEvidenceScreen({ fetcher }: ScreenProps) {
