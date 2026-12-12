@@ -29,7 +29,11 @@
         "用正常 HTTP 入口重跑完整 demo；比對真實生成的雙向 ID，驗證簽章後發布、有效會員收到、無權會員被擋及事件失敗數為零。"
       ],
       "use_cases": [],
-      "prototype_frames": []
+      "prototype_frames": [],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
+      ]
     },
     {
       "id": "UX4-GAP-ADMIN",
@@ -70,7 +74,11 @@
         "在有資料、空資料及無權三種身份狀態驗證；以合成案件從清單開到詳情，時間軸顯示已送出的回覆，留下 UI 測試與建置證據。"
       ],
       "use_cases": [],
-      "prototype_frames": []
+      "prototype_frames": [],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
+      ]
     },
     {
       "id": "UX4-SHELL",
@@ -109,6 +117,10 @@
       ],
       "prototype_frames": [
         "01"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -194,6 +206,10 @@
       ],
       "prototype_frames": [
         "02"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -290,6 +306,10 @@
       "prototype_frames": [
         "03",
         "13"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -378,6 +398,10 @@
       ],
       "prototype_frames": [
         "03"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -467,6 +491,10 @@
       "prototype_frames": [
         "09",
         "10"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -562,6 +590,10 @@
       ],
       "prototype_frames": [
         "04"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -670,6 +702,10 @@
       ],
       "prototype_frames": [
         "05"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -766,6 +802,10 @@
       ],
       "prototype_frames": [
         "12"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -867,6 +907,10 @@
       ],
       "prototype_frames": [
         "11"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -967,6 +1011,10 @@
       "prototype_frames": [
         "06",
         "07"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1052,6 +1100,10 @@
       ],
       "prototype_frames": [
         "14"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1149,6 +1201,10 @@
       "prototype_frames": [
         "08",
         "15"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1234,6 +1290,10 @@
       ],
       "prototype_frames": [
         "16"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1309,6 +1369,10 @@
       ],
       "prototype_frames": [
         "17"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1385,6 +1449,10 @@
       ],
       "prototype_frames": [
         "19"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1460,6 +1528,10 @@
       ],
       "prototype_frames": [
         "18"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1535,6 +1607,10 @@
       ],
       "prototype_frames": [
         "20"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1616,6 +1692,10 @@
       ],
       "prototype_frames": [
         "21"
+      ],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
       ]
     },
     {
@@ -1676,7 +1756,12 @@
         "附 API／schema／RBAC／adapter／E2E／admin build 的實際指令及結果；原型互動逐項記實測與待補，任何失敗交回對應任務。將真實外部接線、法遵核定與合成驗收分列。"
       ],
       "use_cases": [],
-      "prototype_frames": []
+      "prototype_frames": [],
+      "required_acceptance": [
+        "operational_acceptance_sha",
+        "ux_v4_acceptance_report"
+      ]
     }
-  ]
+  ],
+  "prototype_revision": "0931ca7e4a5a62f2fe278617810eb6d373ec976d"
 }

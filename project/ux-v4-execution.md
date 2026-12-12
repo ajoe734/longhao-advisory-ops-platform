@@ -39,6 +39,10 @@
 - 功能先用隔離分支及正常的 PR 審查流程交付到 dev。PR 列出實作路徑、候選 SHA、可重現測試、負向案例及截圖或查詢證據；版面或文件完成度與可操作流程分別記錄。每個任務保留獨立 reviewer。
 - Pantheon、LegendFlow、Agora／Servant、簽署、支付及 AML 的整合限本庫 ports、adapter 和合成 provider。外部正式接線與核定留給相應責任人。所有未核定政策標示 TBD，保留來源分類 SRC、USER、DESIGN、TBD。正式營運前由公司法遵確認 v25、契約與內控差異。
 
+新版原型的 21 組正常、例外、退回及恢復狀態以 [PR #53](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/53) 為準。工程驗收仍需操作實際頁面、API 與合成 provider。
+
+每項 PR 在合併前附實作與測試結果。合併後在該 PR 或連結的報告記錄實際驗收指令與結果。Supervisor 看板以 `operational_acceptance_sha` 記錄該任務的 merge SHA，以 `ux_v4_acceptance_report` 連到對應驗收結果。
+
 ## 各任務驗收條件
 
 ### UX4-GAP-SEED 示範流程改用已合併的公開契約
