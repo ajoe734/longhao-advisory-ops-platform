@@ -97,6 +97,10 @@ function formFor(page, submitName) {
   return page.locator("form").filter({ has: page.getByRole("button", { name: submitName, exact: true }) });
 }
 
+function workbenchNotice(page, text) {
+  return page.locator('p[role="status"]').filter({ hasText: text });
+}
+
 async function openPlan(page, title) {
   await page.getByRole("button", { name: new RegExp(title), exact: false }).click();
   await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
@@ -117,14 +121,14 @@ async function createApprovedSampledPlan(page, prefix) {
   await create.locator('select[name="type-1"]').selectOption("control_exception");
   await create.locator('input[name="id-1"]').fill(exception.id);
   await create.getByRole("button", { name: "建立計畫並送核定", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText(`已保存 ${title}`);
+  await expect(workbenchNotice(page, `已保存 ${title}`)).toBeVisible();
 
   await switchIdentity(page, "audit-reviewer");
   await openPlan(page, title);
   const approval = formFor(page, "核定期間與主體");
   await approval.getByLabel("核定依據").fill(`${prefix} independent scope approval`);
   await approval.getByRole("button", { name: "核定期間與主體", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText(`已保存 ${title}`);
+  await expect(workbenchNotice(page, `已保存 ${title}`)).toBeVisible();
 
   await switchIdentity(page, "internal-auditor");
   await openPlan(page, title);
@@ -134,7 +138,7 @@ async function createApprovedSampledPlan(page, prefix) {
   await sample.getByLabel("選樣依據").fill(`${prefix} selected source event`);
   await sample.getByLabel("實際取證工時（分鐘）").fill("32");
   await sample.getByRole("button", { name: "選樣並保存取證工時", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText(`已保存 ${title}`);
+  await expect(workbenchNotice(page, `已保存 ${title}`)).toBeVisible();
   return { title, source };
 }
 
@@ -197,7 +201,7 @@ test("UAT-UX4-AUDIT-02: assigned remediation is returned, resubmitted, and indep
   await remediation.getByLabel("改善說明").fill("first browser remediation submission");
   await remediation.getByLabel("合成改善證據").fill("first browser evidence");
   await remediation.getByRole("button", { name: "提交改善證據", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText("已提交改善證據");
+  await expect(workbenchNotice(page, "已提交改善證據")).toBeVisible();
 
   await switchIdentity(page, "audit-reviewer");
   await openPlan(page, title);
@@ -216,7 +220,7 @@ test("UAT-UX4-AUDIT-02: assigned remediation is returned, resubmitted, and indep
   await resubmit.getByLabel("改善說明").fill("second browser remediation submission");
   await resubmit.getByLabel("合成改善證據").fill("independent correction evidence");
   await resubmit.getByRole("button", { name: "重新提送補正", exact: true }).click();
-  await expect(page.getByRole("status")).toContainText("已提交改善證據");
+  await expect(workbenchNotice(page, "已提交改善證據")).toBeVisible();
 
   await switchIdentity(page, "audit-reviewer");
   await openPlan(page, title);
