@@ -25,7 +25,10 @@ def auth(persona: str) -> dict[str, str]:
 
 
 @pytest.fixture
-def platform():
+def platform(monkeypatch):
+    # The Decision Inbox adapter is durable outside tests; keeping its state in
+    # memory makes this UC-06 handoff probe independent of previous runs.
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
     with TestClient(create_app(runtime)) as client:
         assert runtime.readiness()[1]["broken_modules"] == []
@@ -110,6 +113,39 @@ def decision_mock(world, case_id, candidate_id):
 
     world.modules["M05"].services["decision_research_read"] = DecisionCaseRead()
     return port_view
+
+
+def decision_handoff(client):
+    cases = client.get(f"{API}/decision-cases", params={"portfolio_kind": "model"}, headers=auth("analyst"))
+    assert cases.status_code == 200
+    case_id = cases.json()["items"][0]["id"]
+    record = client.get(f"{API}/decision-cases/{case_id}", headers=auth("analyst"))
+    assert record.status_code == 200
+
+    def act(current, action, actor, key, **fields):
+        response = client.post(f"{API}/decision-cases/{case_id}/actions", headers={
+            **auth(actor), "If-Match": current.headers["etag"], "Idempotency-Key": key,
+        }, json={"action": action, "reason": "UC-06 Decision handoff", **fields})
+        assert response.status_code == 200, response.json()
+        return response
+
+    taken = act(record, "take", "analyst", "research-workbench-take")
+    handed = act(taken, "supplement", "analyst", "research-workbench-supplement")
+    assigned = act(
+        handed, "assign_research", "research-supervisor", "research-workbench-assign",
+        analyst_id=str(PERSONAS_BY_KEY["analyst"].id),
+    )
+    return assigned.json()
+
+
+def test_frame05_reads_the_actual_decision_handoff(platform):
+    client, _world = platform
+    decision = decision_handoff(client)
+    response = workspace(client, f"{API}/review-cases/{decision['review_case_id']}")
+    assert response.status_code == 200, response.json()
+    assert response.json()["candidate_id"] == decision["candidate_id"]
+    assert response.json()["decision"]["id"] == decision["id"]
+    assert response.json()["decision"]["event_id"] == decision["event"]["event_id"]
 
 
 def test_frame05_download_edit_compare_and_independent_reviews(platform):

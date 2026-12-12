@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID
@@ -53,6 +54,42 @@ class Review(StrictModel):
     note: ShortText
 
 
+class SyntheticDecisionReadPort:
+    """Narrow M05 read adapter for the local Decision Inbox composition.
+
+    This adapter exposes only the immutable decision context needed to bind an
+    already-created M06 review case.  It is installed only when ``SyntheticWorld``
+    is active; normal provider wiring continues to supply the same named M05
+    port.  The workbench still verifies the M06/M05 candidate tuple before it
+    displays any content.
+    """
+
+    def __init__(self, inbox) -> None:
+        self._inbox = inbox
+
+    def get_case_for_review(self, tenant_id: str, review_case_id: str) -> dict | None:
+        def read(store):
+            case = next((row for row in store.cases.values()
+                         if row.source.tenant_id == tenant_id
+                         and row.review_case_id == review_case_id
+                         and row.state == "handed_off"
+                         and row.candidate_id is not None), None)
+            if case is None:
+                return None
+            return {
+                "id": case.id,
+                "tenant_id": case.source.tenant_id,
+                "review_case_id": case.review_case_id,
+                "candidate_id": case.candidate_id,
+                "state": case.state,
+                "conflict_pending": case.conflict_pending,
+                "linked_research": case.linked_research,
+                "event": case.event,
+            }
+
+        return deepcopy(self._inbox.repository.read(read))
+
+
 def _uuid(value: str | None) -> str | None:
     if value is None:
         return None
@@ -90,6 +127,12 @@ def _versioned(value: dict, version: int, replay: bool | None = None, status: in
 
 def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     router = APIRouter(prefix="/review-cases/{review_case_id}", tags=["M07"])
+    # The M05 Decision Inbox is attached during synthetic M05 composition.  A
+    # provider-backed deployment supplies this named port directly instead.
+    binding = world.modules.get("M05")
+    inbox = getattr(runtime, "decision_inbox", None)
+    if binding is not None and inbox is not None:
+        binding.services.setdefault("decision_research_read", SyntheticDecisionReadPort(inbox))
     service = ResearchWorkbench(world)
 
     def principal(request: Request):
