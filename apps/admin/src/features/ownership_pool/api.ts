@@ -1,4 +1,4 @@
-import type { ApiProblem, DepartureReceipt, MaintenanceAssignment, Page, PoolEntry, PoolEvaluationResult } from "./types";
+import type { ApiProblem, CompanyPoolPolicyVersion, DepartureReceipt, MaintenanceAssignment, Page, PoolEntry, PoolEvaluationResult } from "./types";
 
 export class M11ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -13,6 +13,7 @@ export interface Versioned<T> {
 }
 
 export interface M11Api {
+  getCurrentCompanyPoolPolicy(): Promise<Versioned<CompanyPoolPolicyVersion>>;
   listCompanyPool(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<PoolEntry>>;
   getOwnershipHistory(customerId: string, params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<MaintenanceAssignment>>;
   assignMaintenanceOwner(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<MaintenanceAssignment>>;
@@ -25,6 +26,7 @@ export interface M11Api {
 export class FetchM11Api implements M11Api {
   constructor(private readonly baseUrl = "/api/v1", private readonly fetcher: typeof fetch = fetch) {}
 
+  getCurrentCompanyPoolPolicy() { return this.versioned<CompanyPoolPolicyVersion>("/ownership/company-pool-policies/current"); }
   listCompanyPool(params: { state?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<PoolEntry>>("/ownership/company-pool", params);
   }
@@ -63,6 +65,11 @@ export class FetchM11Api implements M11Api {
       etag: response.headers.get("ETag") ?? "",
       replayed: response.headers.get("Idempotency-Replayed") === "true",
     };
+  }
+
+  private async versioned<T>(path: string): Promise<Versioned<T>> {
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin" });
+    return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 
   private async read<T>(response: Response): Promise<T> {

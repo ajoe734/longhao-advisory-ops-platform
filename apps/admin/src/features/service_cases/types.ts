@@ -49,6 +49,15 @@ export interface CaseInteraction {
   publication_reference_ids: string[];
 }
 
+/** Customer-safe interaction projections omit internal direction, staff, and evidence fields. */
+export type CaseInteractionTimelineItem = CaseInteraction | {
+  id: string;
+  case_id: string;
+  channel: IntakeChannel;
+  occurred_at: string;
+  summary: string;
+};
+
 export interface ResponseDraft {
   id: string;
   tenant_id: string;
@@ -108,6 +117,26 @@ export interface ServiceResponseApproval {
   approved_at: string;
   valid_until: string;
 }
+
+/** One internal response timeline item contains a draft, approval, or dispatch; customer projections contain only confirmed dispatches. */
+export type CaseResponseTimelineItem = {
+  id: string;
+  record_type: "draft" | "approval" | "response";
+  occurred_at: string;
+  channel: "web" | "line" | "email" | "sms" | null;
+  draft: ResponseDraft | null;
+  approval: ServiceResponseApproval | null;
+  response: ServiceResponse | null;
+} | {
+  id: string;
+  case_id: string;
+  occurred_at: string;
+  channel: "web" | "line" | "email" | "sms";
+  state: "sent" | "delivered";
+  text: string;
+  sent_at: string | null;
+  delivered_at: string | null;
+};
 
 export interface Page<T> {
   items: T[];
