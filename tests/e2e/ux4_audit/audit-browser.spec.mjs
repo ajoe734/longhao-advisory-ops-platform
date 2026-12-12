@@ -150,7 +150,7 @@ async function addWorkpaper(page, prefix) {
   await form.getByLabel("查核結論").fill(`${prefix} conclusion`);
   await form.locator('select[name="sample"]').selectOption({ index: 0 });
   await form.getByRole("button", { name: "新增底稿", exact: true }).click();
-  await expect(page.getByText(title, { exact: true })).toBeVisible();
+  await expect(page.locator('details[id^="audit-paper-"] summary').filter({ hasText: title })).toBeVisible();
   return title;
 }
 
