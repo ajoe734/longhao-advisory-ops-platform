@@ -7,9 +7,8 @@ import type { CompanyAcceptance, Contract, Entitlement, ViewState as M02View } f
 import type { GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
 import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed } from "../features/kyc_suitability";
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
-import { AmlCaseDetail, AmlCaseList, FetchM04Api, failedState as m04Failed } from "../features/aml_cft";
-import type { AmlCase, Page as M04Page, ViewState as M04View } from "../features/aml_cft/types";
 import { MemberPortfolioScreen } from "../features/member_portfolio/MemberPortfolioScreen";
+export { AmlQueueScreen, AmlCaseScreen } from "../features/aml_cft/Screens";
 import { addDays, attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../shell/runtime";
 import { ActionError, ApiGap, IdLookup, describe, type ScreenProps } from "./common";
 
@@ -245,42 +244,4 @@ export function SuitabilityScreen({ path, template }: ScreenProps) {
   if (!id) return <IdLookup label="適合度評估 ID" base="/suitability/assessments" />;
   const state: M03View<SuitabilityAssessment> = { kind: "empty", message: "M03 沒有提供依 ID 讀取適合度評估的 API。" };
   return <><ApiGap>M03 只有建立適合度評估的 API，沒有讀取既有評估的 API。</ApiGap><SuitabilityDetail state={state} onReload={() => undefined} onReassess={() => undefined} /></>;
-}
-
-// ------------------------------------------------------------------- M04
-export function AmlQueueScreen({ fetcher }: ScreenProps) {
-  const api = useMemo(() => new FetchM04Api("/api/v1", fetcher), [fetcher]);
-  const [state, reload] = useViewState<M04View<M04Page<AmlCase>>>(
-    () => api.listCases({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
-      : { kind: "empty" as const, message: "目前沒有受限 AML 案件（篩檢結果為 clear 時不會開案）。" })
-      .catch((failure) => m04Failed<M04Page<AmlCase>>(failure)),
-    { kind: "loading" }, [api],
-  );
-  return <AmlCaseList state={state} onSelect={(id) => navigate(`/aml/cases/${id}`)} onReload={reload} />;
-}
-
-export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
-  const id = routeParam(path, template);
-  const api = useMemo(() => new FetchM04Api("/api/v1", fetcher), [fetcher]);
-  const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M04View<AmlCase>>(
-    () => id ? api.getCase(id).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m04Failed<AmlCase>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [api, id],
-  );
-  if (!id) return <IdLookup label="AML 案件 ID" base="/aml/cases" />;
-  const act = async (kind: "edd" | "approve" | "deny", reasonCode: string) => {
-    try {
-      const current = await api.getCase(id);
-      const note = await attachSyntheticEvidence(fetcher, `aml ${kind} ${id}`, "aml_restricted");
-      if (kind === "edd") {
-        await api.addCaseAction(id, current.etag, { action: "request_edd", reason_code: reasonCode, restricted_note_asset_id: note }, idempotencyKey("add_aml_case_action"));
-      } else {
-        await api.decideCase(id, current.etag, { decision: kind, risk_level: kind === "approve" ? "standard" : "high", reason_code: reasonCode, restricted_evidence_ids: [note] }, idempotencyKey("decide_aml_case"));
-      }
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
-  };
-  return <><ActionError error={error} /><AmlCaseDetail state={state} onRequestEdd={(code) => act("edd", code)} onApprove={(code) => act("approve", code)} onDeny={(code) => act("deny", code)} onReload={reload} /></>;
 }

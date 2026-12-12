@@ -953,6 +953,26 @@
       "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295"
     }
   },
+  "list_aml_check_statuses": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "allowed_actions": []
+    }
+  },
+  "refer_third_party_payment": {
+    "module": "M04",
+    "request": {
+      "original_payment_id": "8f1f9901-19f7-5607-807d-e634ed83ab9f"
+    },
+    "response_status": 202,
+    "response": {
+      "status": "received"
+    }
+  },
   "list_aml_cases": {
     "module": "M04",
     "request": null,
@@ -976,9 +996,7 @@
       "allowed_actions": [],
       "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
       "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
-      "screening_ids": [
-        "c88b9be9-c041-5aaf-933b-04f2e4f3a9a7"
-      ],
+      "screening_ids": [],
       "state": "open",
       "risk_level": "low",
       "assignee_id": null,
@@ -1004,9 +1022,7 @@
       "allowed_actions": [],
       "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
       "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
-      "screening_ids": [
-        "c88b9be9-c041-5aaf-933b-04f2e4f3a9a7"
-      ],
+      "screening_ids": [],
       "state": "open",
       "risk_level": "low",
       "assignee_id": null,
