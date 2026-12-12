@@ -1,0 +1,323 @@
+"""UC-18 via the real platform HTTP composition and synthetic evidence boundary."""
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from uuid import UUID, uuid4
+
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
+
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+from longhao_platform.contracts import ROOT, PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+from longhao_platform.types import Principal
+
+PREFIX = "/api/v1/compliance"
+MARKETING = "marketing"
+REVIEWER = "compliance-reviewer"
+SUPERVISOR = "compliance-supervisor"
+AUDITOR = "internal-auditor"
+
+
+class TestAuthenticator(SyntheticAuthenticator):
+    def authenticate(self, request) -> Principal:
+        marker = request.headers.get("authorization")
+        if marker == "Bearer synthetic-dual-role":
+            return Principal(UUID(int=50), SYNTHETIC_TENANT_ID, "dual", frozenset({"marketing", "compliance_reviewer", "compliance_supervisor"}))
+        if marker == "Bearer synthetic-other-tenant":
+            return Principal(UUID(int=51), UUID(int=52), "other", frozenset({"marketing", "compliance_supervisor"}))
+        if marker == "Bearer synthetic-nonhuman-reviewer":
+            return Principal(UUID(int=53), SYNTHETIC_TENANT_ID, "service", frozenset({"compliance_supervisor"}), actor_type="service")
+        principal = super().authenticate(request)
+        return replace(principal, enabled=False) if marker == "Bearer synthetic-sales-2" else principal
+
+
+@pytest.fixture(scope="module")
+def schemas():
+    return yaml.safe_load((ROOT / "api/openapi.yaml").read_text())["components"]
+
+
+@pytest.fixture
+def platform():
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TestAuthenticator())
+    with TestClient(create_app(runtime)) as client:
+        yield client, runtime
+
+
+def read(client, path, actor=MARKETING, **kwargs):
+    return client.get(PREFIX + path, headers={"Authorization": f"Bearer synthetic-{actor}"}, **kwargs)
+
+
+def write(client, path, body, actor=MARKETING, *, version=None, key=None):
+    headers = {"Authorization": f"Bearer synthetic-{actor}", "Idempotency-Key": key or str(uuid4())}
+    if version is not None:
+        headers["If-Match"] = f'"{version}"'
+    return client.post(PREFIX + path, headers=headers, json=body)
+
+
+def asset(client, text, actor=MARKETING, **kwargs):
+    response = client.post(
+        "/internal/platform/world/assets", headers={"Authorization": f"Bearer synthetic-{actor}"},
+        json={"label": "合成證據", "content": text, **kwargs},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def draft(client, content="合成活動初稿", scope="existing_services", actor=MARKETING):
+    return {
+        "title": "合成活動", "content_asset_id": asset(client, content, actor)["asset_id"],
+        "purpose": "event", "audience": "prospects", "channel": "event",
+        "service_scope": scope, "source_ref": "campaign:synthetic-ux18",
+    }
+
+
+def target(row):
+    return {field: row[field] for field in ("revision", "revision_sha256")}
+
+
+def use(client, row, **overrides):
+    evidence = asset(client, f"合成場次回執 {uuid4()}")
+    return {
+        **target(row), "purpose": row["purpose"], "audience": row["audience"], "channel": row["channel"],
+        "evidence_asset_id": evidence["asset_id"], "placement_ref": "synthetic-event-01",
+        "cost_twd_cents": 2400, "opportunities": 8, "conversions": 2, **overrides,
+    }
+
+
+def decision(client, path, row, version, decision, actor=REVIEWER, **scope):
+    return write(client, path, {
+        **target(row), **scope, "decision": decision, "reason": "合成覆核決定",
+        "evidence_asset_id": asset(client, f"合成覆核依據 {decision}", actor)["asset_id"],
+    }, actor, version=version)
+
+
+def checked(response, status, schemas, schema=None):
+    assert response.status_code == status, response.text
+    body = response.json()
+    if schema:
+        Draft202012Validator(
+            {"$ref": f"#/components/schemas/{schema}", "components": schemas},
+            format_checker=FormatChecker(),
+        ).validate(body)
+    if response.is_success and "version" in body:
+        assert response.headers["ETag"] == f'"{body["version"]}"'
+    return body
+
+
+def problem(response, status, code):
+    assert response.status_code == status, response.text
+    assert response.json()["code"] == code
+    assert response.headers["X-Correlation-Id"] == response.json()["correlation_id"]
+
+
+def test_material_lifecycle_and_source_evidence(platform, schemas):
+    client, runtime = platform
+    assert checked(read(client, "/materials"), 200, schemas, "ComplianceMaterialQueue") == {"items": [], "next_cursor": None}
+    create = draft(client)
+    problem(write(client, "/materials", {**create, "company_approved": True}), 422, "COMPLIANCE_INVALID_REQUEST")
+    key = str(uuid4())
+    initial = checked(write(client, "/materials", create, key=key), 201, schemas, "ComplianceMaterial")
+    path = f"/materials/{initial['id']}"
+    row = initial["versions"][0]
+    replay = write(client, "/materials", create, key=key)
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == initial
+    problem(write(client, "/materials", {**create, "title": "衝突"}, key=key), 409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+
+    observed = use(client, row)
+    problem(write(client, path + "/uses", observed, version=1), 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+    problem(write(client, path + "/submissions", target(row)), 428, "COMPLIANCE_IF_MATCH_REQUIRED")
+    problem(write(client, path + "/submissions", {**target(row), "revision_sha256": "0" * 64}, version=1),
+            409, "COMPLIANCE_REVISION_DIGEST_MISMATCH")
+    pending = checked(write(client, path + "/submissions", target(row), version=1), 200, schemas, "ComplianceMaterial")
+    assert pending["versions"][0]["state"] == "submitted"
+    queue = checked(read(client, "/materials", REVIEWER), 200, schemas, "ComplianceMaterialQueue")
+    assert queue["items"][0]["state"] == "submitted"
+    assert "decide_compliance_material" in read(client, path, REVIEWER).json()["allowed_actions"]
+    problem(write(client, path + "/versions", create, version=2), 409, "COMPLIANCE_REVIEW_IN_PROGRESS")
+    returned = checked(decision(client, path + "/decisions", row, 2, "return"), 200, schemas, "ComplianceMaterial")
+    assert returned["versions"][0]["decisions"][0]["reason"] == "合成覆核決定"
+    problem(write(client, path + "/submissions", target(row), version=3), 409, "COMPLIANCE_DRAFT_REQUIRED")
+    problem(write(client, path + "/uses", observed, version=3), 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+
+    revised = checked(write(client, path + "/versions", {**draft(client, "合成補正稿"), "channel": "website"}, version=3),
+                      201, schemas, "ComplianceMaterial")
+    next_row = revised["versions"][1]
+    assert next_row["revision"] == 2
+    assert next_row["revision_sha256"] != row["revision_sha256"]
+    assert revised["versions"][0] == returned["versions"][0]
+    problem(write(client, path + "/submissions", target(next_row), version=3), 412, "STALE_AGGREGATE_VERSION")
+    checked(write(client, path + "/submissions", target(next_row), version=4), 200, schemas, "ComplianceMaterial")
+    approved = checked(decision(client, path + "/decisions", next_row, 5, "approve"), 200, schemas, "ComplianceMaterial")
+    assert approved["effective_revision"] == 2
+    assert approved["versions"][1]["effective_at"]
+    problem(write(client, path + "/uses", observed, version=6), 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+    for field, wrong in (("purpose", "advertisement"), ("audience", "members"), ("channel", "email")):
+        problem(write(client, path + "/uses", use(client, next_row, **{field: wrong}), version=6),
+                422, "COMPLIANCE_USE_OUTSIDE_APPROVED_SCOPE")
+    problem(write(client, path + "/uses", use(client, next_row, conversions=9), version=6),
+            422, "COMPLIANCE_CONVERSION_COUNT_INVALID")
+    usage = use(client, next_row)
+    key = str(uuid4())
+    used = checked(write(client, path + "/uses", usage, version=6, key=key), 201, schemas, "ComplianceMaterial")
+    replay = write(client, path + "/uses", usage, version=6, key=key)
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == used
+    problem(write(client, path + "/uses", usage, version=7), 409, "COMPLIANCE_USE_EVIDENCE_REUSED")
+    evidence = used["uses"][0]
+    assert evidence["evidence"]["asset_id"] == usage["evidence_asset_id"]
+    assert evidence["revision_sha256"] == next_row["revision_sha256"]
+    assert evidence["approval_evidence"] == approved["versions"][1]["decisions"][0]["evidence"]
+    assert evidence["used_at"] >= approved["versions"][1]["effective_at"]
+    assert evidence["mode"] == "synthetic"
+    summary = used["metrics_by_source"][0]
+    assert (summary["source_ref"], summary["cost_twd_cents"], summary["opportunities"], summary["conversions"]) == (create["source_ref"], 2400, 8, 2)
+    assert (summary["conversion_rate_bps"], summary["cost_per_conversion_twd_cents"]) == (2500, 1200)
+
+    # New draft retains the prior active approval until an independent replacement.
+    third = checked(write(client, path + "/versions", {**draft(client, "合成新版"), "source_ref": "campaign:synthetic-next"}, version=7),
+                    201, schemas, "ComplianceMaterial")
+    assert third["effective_revision"] == 2
+    row3 = third["versions"][2]
+    checked(write(client, path + "/submissions", target(row3), version=8), 200, schemas, "ComplianceMaterial")
+    replaced = checked(decision(client, path + "/decisions", row3, 9, "approve"), 200, schemas, "ComplianceMaterial")
+    assert replaced["versions"][1]["state"] == "superseded"
+    problem(write(client, path + "/uses", use(client, next_row), version=10), 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+    used3 = checked(write(client, path + "/uses", use(client, row3, opportunities=0, conversions=0), version=10), 201, schemas)
+    assert [metrics["source_ref"] for metrics in used3["metrics_by_source"]] == [create["source_ref"], "campaign:synthetic-next"]
+    assert used3["metrics_by_source"][1]["conversion_rate_bps"] is None
+    withdraw = checked(decision(client, path + "/decisions", row3, 11, "withdraw", SUPERVISOR), 200, schemas, "ComplianceMaterial")
+    assert withdraw["effective_revision"] is None and withdraw["uses"][0] == evidence
+    problem(write(client, path + "/uses", use(client, row3), version=12), 409, "COMPLIANCE_EFFECTIVE_VERSION_REQUIRED")
+    assert checked(read(client, path, AUDITOR), 200, schemas, "ComplianceMaterial")["allowed_actions"] == []
+    events = [event for event in runtime.store.outbox() if event.producer == "M14"]
+    audits = [item for item in runtime.store.audits() if item.resource_type == "compliance_material" and item.outcome == "success"]
+    assert len(events) == len(audits) == 12
+    assert [event.aggregate_version for event in events] == list(range(1, 13))
+    assert [event.payload["use_id"] for event in events if event.payload["action"] == "use"] == [row["id"] for row in withdraw["uses"]]
+
+
+def test_authorization_tenant_pagination_and_evidence_classification(platform, schemas):
+    client, runtime = platform
+    assert client.get("/health/ready").json()["loaded_modules"] == 14
+    assert client.get(PREFIX + "/materials").status_code == 401
+    for actor in ("sales", "sales-2", "member-a", "aml-officer", "worker", "nonhuman-reviewer"):
+        assert read(client, "/materials", actor).status_code == 403
+    bad = asset(client, "合成隔離資料", classification="aml_restricted")
+    problem(write(client, "/materials", {**draft(client), "content_asset_id": bad["asset_id"]}),
+            422, "COMPLIANCE_EVIDENCE_UNAVAILABLE")
+    maker = "dual-role"
+    first = checked(write(client, "/materials", draft(client, actor=maker), maker), 201, schemas)
+    second = checked(write(client, "/materials", draft(client, "第二筆")), 201, schemas)
+    page = checked(read(client, "/materials", params={"limit": 1}), 200, schemas, "ComplianceMaterialQueue")
+    assert [row["id"] for row in page["items"]] == [first["id"]]
+    next_page = checked(read(client, "/materials", params={"limit": 1, "cursor": page["next_cursor"]}), 200, schemas)
+    assert next_page["next_cursor"] is None and next_page["items"][0]["id"] == second["id"]
+    other_page = checked(read(client, "/materials", "other-tenant"), 200, schemas)
+    assert other_page["items"] == []
+    problem(read(client, "/materials", "other-tenant", params={"cursor": page["next_cursor"]}),
+            422, "COMPLIANCE_CURSOR_INVALID")
+    path = f"/materials/{first['id']}"
+    row = first["versions"][0]
+    problem(read(client, path, "other-tenant"), 404, "COMPLIANCE_MATERIAL_NOT_FOUND")
+    problem(write(client, path + "/submissions", target(row), "other-tenant", version=1),
+            404, "COMPLIANCE_MATERIAL_NOT_FOUND")
+    problem(write(client, path + "/versions", draft(client), version=1), 403, "COMPLIANCE_MATERIAL_OWNER_REQUIRED")
+    checked(write(client, path + "/submissions", target(row), maker, version=1), 200, schemas)
+    problem(decision(client, path + "/decisions", row, 2, "approve", maker),
+            403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
+    problem(decision(client, path + "/decisions", row, 2, "approve", AUDITOR), 403, "AUTHORIZATION_DENIED")
+    checked(decision(client, path + "/decisions", row, 2, "approve"), 200, schemas)
+    problem(decision(client, path + "/decisions", row, 3, "withdraw"), 403, "AUTHORIZATION_DENIED")
+    assert len([event for event in runtime.store.outbox() if event.aggregate_id == UUID(first["id"])]) == 3
+
+
+def test_policy_versions_and_fail_closed_service_gates(platform, schemas):
+    client, _ = platform
+    scope = "model_signal_subscription"
+    board = checked(read(client, "/policies", REVIEWER), 200, schemas, "CompliancePolicyBoard")
+    assert len(board["lines"]) == 8
+    assert all(line["baseline_source"] and line["gap"] and line["responsible_role"] for line in board["lines"])
+    gates = checked(read(client, "/service-gates", "entitlement-service"), 200, schemas, "ComplianceServiceGates")
+    assert all(item["company_status"] == "TBD" and not item["customer_display_allowed"] and not item["service_activation_allowed"]
+               for item in gates["items"])
+    problem(read(client, "/service-gates", "member-a"), 403, "AUTHORIZATION_DENIED")
+    problem(read(client, "/policies", "member-a"), 403, "AUTHORIZATION_DENIED")
+
+    material = checked(write(client, "/materials", draft(client, scope=scope)), 201, schemas)
+    path = f"/materials/{material['id']}"
+    row = material["versions"][0]
+    checked(write(client, path + "/submissions", target(row), version=1), 200, schemas)
+    checked(decision(client, path + "/decisions", row, 2, "approve"), 200, schemas)
+    problem(write(client, path + "/uses", use(client, row), version=3), 409, "COMPLIANCE_POLICY_REVIEW_REQUIRED")
+
+    documents = [line["document"] for line in board["lines"] if line["service_scope"] == scope]
+    for index, document in enumerate(documents):
+        selector = {"service_scope": scope, "document": document}
+        proposal = {
+            **selector, "change_summary": "比較並修訂合成條文", "applicability": "適用合成受眾",
+            "system_impact": "驗證流程與留存", "filing_note": "合成送件記錄",
+            "document_asset_id": asset(client, f"{document} 合成版本", REVIEWER)["asset_id"],
+            "training_asset_id": asset(client, f"{document} 合成訓練", REVIEWER)["asset_id"],
+            "filing_receipt_asset_id": asset(client, f"{document} 合成送件回執", REVIEWER)["asset_id"],
+        }
+        def latest(result):
+            return next(line["versions"][-1] for line in result["lines"]
+                        if line["document"] == document and line["service_scope"] == scope)
+
+        maker = "dual-role" if index == 0 else REVIEWER
+        board = checked(write(client, "/policies/versions", proposal, maker, version=board["version"]),
+                        201, schemas, "CompliancePolicyBoard")
+        proposed = latest(board)
+        assert proposed["training_evidence"] and proposed["filing_receipt"] and proposed["state"] == "submitted"
+        if index == 0:
+            problem(decision(client, "/policies/decisions", proposed, board["version"], "approve", maker, **selector),
+                    403, "COMPLIANCE_INDEPENDENT_REVIEW_REQUIRED")
+            old_version = board["version"]
+            board = checked(decision(client, "/policies/decisions", proposed, board["version"], "return", SUPERVISOR, **selector),
+                            200, schemas, "CompliancePolicyBoard")
+            assert latest(board)["state"] == "returned"
+            problem(write(client, "/policies/versions", proposal, maker, version=old_version), 412, "STALE_AGGREGATE_VERSION")
+            board = checked(write(client, "/policies/versions", {**proposal, "change_summary": "補正合成控制"}, maker, version=board["version"]),
+                            201, schemas, "CompliancePolicyBoard")
+            proposed = latest(board)
+            assert proposed["revision"] == 2
+        board = checked(decision(client, "/policies/decisions", proposed, board["version"], "approve", SUPERVISOR, **selector),
+                        200, schemas, "CompliancePolicyBoard")
+        assert latest(board)["state"] == "approved" and latest(board)["decision"]["evidence"]
+        assert board["service_gates"] == gates
+    used = checked(write(client, path + "/uses", use(client, row), version=3), 201, schemas, "ComplianceMaterial")
+    refs = used["uses"][0]["policy_versions"]
+    assert [(ref["document"], ref["revision"]) for ref in refs] == [(document, 2 if i == 0 else 1) for i, document in enumerate(documents)]
+    assert read(client, "/service-gates", "entitlement-service").json() == gates
+    other_board = checked(read(client, "/policies", "other-tenant"), 200, schemas, "CompliancePolicyBoard")
+    assert other_board["version"] == 1 and not any(line["versions"] for line in other_board["lines"])
+
+
+def test_without_synthetic_providers_keeps_gate_locked(schemas):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=False), authenticator=TestAuthenticator())
+    with TestClient(create_app(runtime)) as client:
+        result = checked(read(client, "/service-gates", "entitlement-service"), 200, schemas, "ComplianceServiceGates")
+        assert all(not item["customer_display_allowed"] and not item["service_activation_allowed"] for item in result["items"])
+        problem(write(client, "/materials", {}), 503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
+
+
+def test_compliance_admin_entry_and_uat_catalog():
+    screens = json.loads((ROOT / "apps/admin/src/registry.json").read_text())
+    assert len(screens) == 34
+    assert any(screen["id"] == "UI-21" and screen["path"] == "/crm/funnel" and "法遵" in screen["title"] for screen in screens)
+    if (ROOT / "apps/admin/dist/index.html").exists():
+        with TestClient(create_app()) as client:
+            shell = client.get("/admin/")
+            assert shell.status_code == 200 and 'id="root"' in shell.text
+            script = shell.text.split('src="', 1)[1].split('"', 1)[0]
+            assert "素材與使用證據" in client.get(script).text
+    catalog = json.loads((ROOT / "api/operation-catalog.json").read_text())
+    expected = {row["operation_id"] for row in catalog if row["path"].startswith("/compliance/")}
+    cases = json.loads((ROOT / "qa/test-catalog.json").read_text())["tests"]
+    assert expected == {op for row in cases if row["id"].startswith("UAT-UX4-COMPLIANCE-") for op in row["operation_ids"]}

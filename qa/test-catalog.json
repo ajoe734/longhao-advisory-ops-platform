@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 168,
+  "module_case_count": 177,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -5252,6 +5252,77 @@
         "adapter mock receipts及重試記錄；未驗證真外部者明示mock",
         "資料庫／財務／發布守恆對帳",
         "操作者／核定者與決策依據"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-01",
+      "requirement_id": "UX4-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "素材版次、事前覆核與退修復原",
+      "given": "使用合成公司、行銷、法遵及稽核身分與證據。",
+      "when": "行銷送交精確版次，獨立法遵退修，原製作者另立新版本再送",
+      "expected": "只有核准版本生效；舊版、退修理由、SHA-256 與稽核可追溯",
+      "operation_ids": [
+        "list_compliance_materials",
+        "create_compliance_material",
+        "get_compliance_material",
+        "revise_compliance_material",
+        "submit_compliance_material",
+        "decide_compliance_material"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-02",
+      "requirement_id": "UX4-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "合成使用回執、來源轉換與費用",
+      "given": "使用合成公司、行銷、法遵及稽核身分與證據。",
+      "when": "行銷依核准版及同用途／受眾／通路提交使用證據，模擬重送、錯誤範圍與使用被取代版本",
+      "expected": "保存回執、核准雜湊、活動來源、費用及轉換；拒絕未核准／過時／越權／重複，重放回原回執",
+      "operation_ids": [
+        "record_compliance_material_use"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-03",
+      "requirement_id": "UX4-COMPLIANCE-UC-18",
+      "module": "M14",
+      "title": "制度版本差異、異人覆核與正式上線邊界",
+      "given": "使用合成公司、行銷、法遵及稽核身分與證據。",
+      "when": "法遵提出 v25、內控、契約及揭露修訂，主管退回與覆核，權益服務查核對客及啟用閘門",
+      "expected": "保留責任職務、提案人、版本及訓練／送件／核准證據；TBD 或合成核准皆保持關閉",
+      "operation_ids": [
+        "get_compliance_policies",
+        "propose_compliance_policy",
+        "decide_compliance_policy",
+        "get_compliance_service_gates"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
       ]
     }
   ]

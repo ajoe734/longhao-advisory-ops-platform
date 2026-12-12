@@ -19,7 +19,7 @@
   {"id":"UI-18","moduleId":"M09","group":"研究與交付","path":"/deliveries","title":"通路交付"},
   {"id":"UI-19","moduleId":"M10","group":"營運與財會","path":"/crm/worklists","title":"CRM 工作清單"},
   {"id":"UI-20","moduleId":"M10","group":"營運與財會","path":"/crm/opportunities/:id","title":"業務機會"},
-  {"id":"UI-21","moduleId":"M10","group":"營運與財會","path":"/crm/funnel","title":"漏斗分析"},
+  {"id":"UI-21","moduleId":"M10","group":"營運與財會","path":"/crm/funnel","title":"漏斗分析與法遵"},
   {"id":"UI-22","moduleId":"M11","group":"營運與財會","path":"/ownership/pool","title":"公司 Pool"},
   {"id":"UI-23","moduleId":"M11","group":"營運與財會","path":"/ownership/transfers","title":"歸屬交接"},
   {"id":"UI-24","moduleId":"M12","group":"營運與財會","path":"/commissions","title":"獎金試算與結算"},

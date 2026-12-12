@@ -86,6 +86,11 @@ class PlatformRuntime:
         runtime = cls(config, EventCatalog.load(config.event_registry_path), authenticator)
         if discover_modules:
             runtime.discover_modules()
+            from modules.compliance.http import register as register_compliance
+
+            # UC-18 is a control surface within M14. The safe service gate is
+            # available even when production adapters are not configured.
+            register_compliance(runtime)
         return runtime
 
     def include_router(self, router: Any) -> None:

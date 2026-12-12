@@ -9618,6 +9618,698 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /compliance/materials:
+    get:
+      operationId: list_compliance_materials
+      summary: 列出廣告／活動素材與目前版本
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      x-module: M14
+      x-allowed-roles:
+      - marketing
+      - compliance_reviewer
+      - compliance_supervisor
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_compliance_materials
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMaterialQueue'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+    post:
+      operationId: create_compliance_material
+      summary: 建立首版素材
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M14
+      x-allowed-roles:
+      - marketing
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_compliance_material
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMaterial'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComplianceMaterialDraft'
+  /compliance/materials/{material_id}:
+    get:
+      operationId: get_compliance_material
+      summary: 查看版次、覆核歷程、使用證據與來源成本
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: material_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M14
+      x-allowed-roles:
+      - marketing
+      - compliance_reviewer
+      - compliance_supervisor
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_compliance_material
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMaterial'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /compliance/materials/{material_id}/versions:
+    post:
+      operationId: revise_compliance_material
+      summary: 另立不可覆寫版本
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: material_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - marketing
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.revise_compliance_material
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMaterial'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComplianceMaterialDraft'
+  /compliance/materials/{material_id}/submissions:
+    post:
+      operationId: submit_compliance_material
+      summary: 按版次及雜湊送法遵覆核
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: material_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - marketing
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.submit_compliance_material
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMaterial'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComplianceMaterialTarget'
+  /compliance/materials/{material_id}/decisions:
+    post:
+      operationId: decide_compliance_material
+      summary: 獨立法遵退修、核准或主管撤回
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: material_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.decide_compliance_material
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMaterial'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComplianceMaterialDecision'
+  /compliance/materials/{material_id}/uses:
+    post:
+      operationId: record_compliance_material_use
+      summary: 只允許依核准範圍使用的合成回執；關聯來源與成本
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: material_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - marketing
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.record_compliance_material_use
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceMaterial'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ComplianceMaterialUseRequest'
+  /compliance/policies:
+    get:
+      operationId: get_compliance_policies
+      summary: 查看 v25、內控、契約與揭露差異、責任人及版本證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      x-module: M14
+      x-allowed-roles:
+      - marketing
+      - compliance_reviewer
+      - compliance_supervisor
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_compliance_policies
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompliancePolicyBoard'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /compliance/policies/versions:
+    post:
+      operationId: propose_compliance_policy
+      summary: 另立制度版本並送獨立覆核
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - compliance_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.propose_compliance_policy
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompliancePolicyBoard'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompliancePolicyProposal'
+  /compliance/policies/decisions:
+    post:
+      operationId: decide_compliance_policy
+      summary: 記錄合成制度覆核與補正要求
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.decide_compliance_policy
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompliancePolicyBoard'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompliancePolicyDecision'
+  /compliance/service-gates:
+    get:
+      operationId: get_compliance_service_gates
+      summary: 對客顯示與服務啟用的最小安全投影，未公司核定時均關閉
+      tags:
+      - M14
+      security:
+      - serviceBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      x-module: M14
+      x-allowed-roles:
+      - entitlement_service
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_compliance_service_gates
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 非人工操作，服務身分必須持有明確scope與因果事件引用。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceServiceGates'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
 components:
   securitySchemes:
     staffBearer:
@@ -9834,6 +10526,872 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
   schemas:
+    ComplianceEvidence:
+      type: object
+      additionalProperties: false
+      properties:
+        asset_id:
+          type: string
+          format: uuid
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        label:
+          type: string
+          maxLength: 160
+          minLength: 1
+      required:
+      - asset_id
+      - sha256
+      - label
+    ComplianceMaterialDraft:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        purpose:
+          type: string
+          enum:
+          - advertisement
+          - event
+        audience:
+          type: string
+          enum:
+          - public
+          - prospects
+          - members
+        channel:
+          type: string
+          enum:
+          - website
+          - email
+          - social
+          - event
+          - print
+        service_scope:
+          type: string
+          enum:
+          - existing_services
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        source_ref:
+          type: string
+          maxLength: 160
+          minLength: 1
+        content_asset_id:
+          type: string
+          format: uuid
+      required:
+      - title
+      - purpose
+      - audience
+      - channel
+      - service_scope
+      - source_ref
+      - content_asset_id
+    ComplianceMaterialTarget:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+      - revision
+      - revision_sha256
+    ComplianceMaterialDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        decision:
+          type: string
+          enum:
+          - approve
+          - return
+          - withdraw
+        reason:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        evidence_asset_id:
+          type: string
+          format: uuid
+      required:
+      - revision
+      - revision_sha256
+      - decision
+      - reason
+      - evidence_asset_id
+    ComplianceMaterialUseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        purpose:
+          type: string
+          enum:
+          - advertisement
+          - event
+        audience:
+          type: string
+          enum:
+          - public
+          - prospects
+          - members
+        channel:
+          type: string
+          enum:
+          - website
+          - email
+          - social
+          - event
+          - print
+        placement_ref:
+          type: string
+          maxLength: 160
+          minLength: 1
+        evidence_asset_id:
+          type: string
+          format: uuid
+        cost_twd_cents:
+          type: integer
+          minimum: 0
+          maximum: 1000000000
+        opportunities:
+          type: integer
+          minimum: 0
+          maximum: 1000000000
+        conversions:
+          type: integer
+          minimum: 0
+          maximum: 1000000000
+      required:
+      - revision
+      - revision_sha256
+      - purpose
+      - audience
+      - channel
+      - placement_ref
+      - evidence_asset_id
+      - cost_twd_cents
+      - opportunities
+      - conversions
+    ComplianceDecisionEvidence:
+      type: object
+      additionalProperties: false
+      properties:
+        decision:
+          type: string
+          enum:
+          - approve
+          - return
+          - withdraw
+        actor_id:
+          type: string
+          format: uuid
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        reason:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        evidence:
+          $ref: '#/components/schemas/ComplianceEvidence'
+      required:
+      - decision
+      - actor_id
+      - at
+      - reason
+      - evidence
+    ComplianceMaterialVersion:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        purpose:
+          type: string
+          enum:
+          - advertisement
+          - event
+        audience:
+          type: string
+          enum:
+          - public
+          - prospects
+          - members
+        channel:
+          type: string
+          enum:
+          - website
+          - email
+          - social
+          - event
+          - print
+        service_scope:
+          type: string
+          enum:
+          - existing_services
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        source_ref:
+          type: string
+          maxLength: 160
+          minLength: 1
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        state:
+          type: string
+          enum:
+          - draft
+          - submitted
+          - returned
+          - approved
+          - superseded
+          - withdrawn
+        created_by:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        content:
+          type: string
+          maxLength: 12000
+          minLength: 1
+        content_evidence:
+          $ref: '#/components/schemas/ComplianceEvidence'
+        submitted_at:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        effective_at:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        decisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComplianceDecisionEvidence'
+      required:
+      - title
+      - purpose
+      - audience
+      - channel
+      - service_scope
+      - source_ref
+      - revision
+      - revision_sha256
+      - state
+      - created_by
+      - created_at
+      - content
+      - content_evidence
+      - submitted_at
+      - effective_at
+      - decisions
+    CompliancePolicyUseReference:
+      type: object
+      additionalProperties: false
+      properties:
+        document:
+          type: string
+          enum:
+          - business_plan_v25
+          - internal_control
+          - contract
+          - disclosure
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+      - document
+      - revision
+      - revision_sha256
+    ComplianceMaterialUse:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        purpose:
+          type: string
+          enum:
+          - advertisement
+          - event
+        audience:
+          type: string
+          enum:
+          - public
+          - prospects
+          - members
+        channel:
+          type: string
+          enum:
+          - website
+          - email
+          - social
+          - event
+          - print
+        source_ref:
+          type: string
+          maxLength: 160
+          minLength: 1
+        placement_ref:
+          type: string
+          maxLength: 160
+          minLength: 1
+        evidence:
+          $ref: '#/components/schemas/ComplianceEvidence'
+        approval_evidence:
+          $ref: '#/components/schemas/ComplianceEvidence'
+        policy_versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/CompliancePolicyUseReference'
+          minItems: 0
+          maxItems: 4
+        cost_twd_cents:
+          type: integer
+          minimum: 0
+          maximum: 1000000000
+        opportunities:
+          type: integer
+          minimum: 0
+          maximum: 1000000000
+        conversions:
+          type: integer
+          minimum: 0
+          maximum: 1000000000
+        used_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        actor_id:
+          type: string
+          format: uuid
+        mode:
+          type: string
+          enum:
+          - synthetic
+      required:
+      - id
+      - revision
+      - revision_sha256
+      - purpose
+      - audience
+      - channel
+      - source_ref
+      - placement_ref
+      - evidence
+      - approval_evidence
+      - policy_versions
+      - cost_twd_cents
+      - opportunities
+      - conversions
+      - used_at
+      - actor_id
+      - mode
+    ComplianceSourceMetrics:
+      type: object
+      additionalProperties: false
+      properties:
+        source_ref:
+          type: string
+          maxLength: 160
+          minLength: 1
+        uses:
+          type: integer
+          minimum: 1
+        first_used_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        last_used_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        cost_twd_cents:
+          type: integer
+          minimum: 0
+        opportunities:
+          type: integer
+          minimum: 0
+        conversions:
+          type: integer
+          minimum: 0
+        conversion_rate_bps:
+          anyOf:
+          - type: integer
+            minimum: 0
+            maximum: 10000
+          - type: 'null'
+        cost_per_conversion_twd_cents:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - source_ref
+      - uses
+      - first_used_at
+      - last_used_at
+      - cost_twd_cents
+      - opportunities
+      - conversions
+      - conversion_rate_bps
+      - cost_per_conversion_twd_cents
+    ComplianceMaterialSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        latest_revision:
+          type: integer
+          minimum: 1
+        effective_revision:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - draft
+          - submitted
+          - returned
+          - approved
+          - superseded
+          - withdrawn
+      required:
+      - id
+      - title
+      - latest_revision
+      - effective_revision
+      - state
+    ComplianceMaterialQueue:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComplianceMaterialSummary'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+    ComplianceMaterial:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        updated_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        created_by:
+          type: string
+          format: uuid
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComplianceMaterialVersion'
+        effective_revision:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        uses:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComplianceMaterialUse'
+        metrics_by_source:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComplianceSourceMetrics'
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - created_by
+      - versions
+      - effective_revision
+      - uses
+      - metrics_by_source
+    CompliancePolicyProposal:
+      type: object
+      additionalProperties: false
+      properties:
+        service_scope:
+          type: string
+          enum:
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        document:
+          type: string
+          enum:
+          - business_plan_v25
+          - internal_control
+          - contract
+          - disclosure
+        change_summary:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        applicability:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        system_impact:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        filing_note:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        document_asset_id:
+          type: string
+          format: uuid
+        training_asset_id:
+          type: string
+          format: uuid
+        filing_receipt_asset_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - service_scope
+      - document
+      - change_summary
+      - applicability
+      - system_impact
+      - filing_note
+      - document_asset_id
+      - training_asset_id
+      - filing_receipt_asset_id
+    CompliancePolicyDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        service_scope:
+          type: string
+          enum:
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        document:
+          type: string
+          enum:
+          - business_plan_v25
+          - internal_control
+          - contract
+          - disclosure
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        decision:
+          type: string
+          enum:
+          - approve
+          - return
+        reason:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        evidence_asset_id:
+          type: string
+          format: uuid
+      required:
+      - service_scope
+      - document
+      - revision
+      - revision_sha256
+      - decision
+      - reason
+      - evidence_asset_id
+    CompliancePolicyVersion:
+      type: object
+      additionalProperties: false
+      properties:
+        service_scope:
+          type: string
+          enum:
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        document:
+          type: string
+          enum:
+          - business_plan_v25
+          - internal_control
+          - contract
+          - disclosure
+        change_summary:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        applicability:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        system_impact:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        filing_note:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        revision:
+          type: integer
+          minimum: 1
+        revision_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        state:
+          type: string
+          enum:
+          - submitted
+          - returned
+          - approved
+          - superseded
+        created_by:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        effective_at:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        document_evidence:
+          $ref: '#/components/schemas/ComplianceEvidence'
+        training_evidence:
+          $ref: '#/components/schemas/ComplianceEvidence'
+        filing_receipt:
+          anyOf:
+          - $ref: '#/components/schemas/ComplianceEvidence'
+          - type: 'null'
+        decision:
+          anyOf:
+          - $ref: '#/components/schemas/ComplianceDecisionEvidence'
+          - type: 'null'
+      required:
+      - service_scope
+      - document
+      - change_summary
+      - applicability
+      - system_impact
+      - filing_note
+      - revision
+      - revision_sha256
+      - state
+      - created_by
+      - created_at
+      - effective_at
+      - document_evidence
+      - training_evidence
+      - filing_receipt
+      - decision
+    CompliancePolicyLine:
+      type: object
+      additionalProperties: false
+      properties:
+        service_scope:
+          type: string
+          enum:
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        document:
+          type: string
+          enum:
+          - business_plan_v25
+          - internal_control
+          - contract
+          - disclosure
+        baseline_source:
+          type: string
+          maxLength: 200
+          minLength: 1
+        gap:
+          type: string
+          maxLength: 500
+          minLength: 1
+        responsible_role:
+          type: string
+          maxLength: 100
+          minLength: 1
+        company_status:
+          type: string
+          enum:
+          - TBD
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/CompliancePolicyVersion'
+      required:
+      - service_scope
+      - document
+      - baseline_source
+      - gap
+      - responsible_role
+      - company_status
+      - versions
+    ComplianceServiceGate:
+      type: object
+      additionalProperties: false
+      properties:
+        service_scope:
+          type: string
+          enum:
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        company_status:
+          type: string
+          enum:
+          - TBD
+        customer_display_allowed:
+          type: boolean
+          const: false
+        service_activation_allowed:
+          type: boolean
+          const: false
+      required:
+      - service_scope
+      - company_status
+      - customer_display_allowed
+      - service_activation_allowed
+    ComplianceServiceGates:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ComplianceServiceGate'
+          minItems: 2
+          maxItems: 2
+      required:
+      - items
+    CompliancePolicyBoard:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/CompliancePolicyLine'
+        service_gates:
+          $ref: '#/components/schemas/ComplianceServiceGates'
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+          minItems: 0
+          maxItems: 2
+      required:
+      - version
+      - lines
+      - service_gates
+      - allowed_actions
     Money:
       type: object
       additionalProperties: false

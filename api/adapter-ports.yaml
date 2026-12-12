@@ -12,6 +12,20 @@ rules:
   credentials: secret_manager_references_only
   mock_is_production: false
 ports:
+  compliance_synthetic_use:
+    owner: M14
+    operations: [record_compliance_material_use]
+    outbound: synthetic_receipt_bound_to_revision_digest_placement_and_evidence
+    output_event: compliance.material_changed
+    authentication: tenant_staff_marketing_and_effective_approval
+    staging_evidence: [exact_version_and_scope, audited_source_cost_and_conversion, replay_and_stale_version]
+  compliance_service_gate:
+    owner: M14
+    operations: [get_compliance_service_gates]
+    outbound: customer_display_allowed_and_service_activation_allowed_for_each_new_service
+    authentication: entitlement_service_workload_identity
+    on_missing_or_unavailable: deny
+    staging_evidence: [TBD_blocks_display_and_activation, simulation_never_grants_company_approval]
   legendflow_identity:
     owner: M01
     operations: [create_customer, link_external_identity, update_customer]
