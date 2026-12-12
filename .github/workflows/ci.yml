@@ -23,7 +23,8 @@ jobs:
       - run: python scripts/validate_docs.py
       - run: python scripts/validate_contracts.py
       - run: python scripts/validate_sql.py
-      - run: python -m pytest -q mocks/test_server.py qa
+      - run: python -m pytest -q mocks/test_server.py
+      - run: python -m pytest -q qa
       - name: Module test suites (each directory separately; test file names repeat across modules)
         run: |
           status=0
