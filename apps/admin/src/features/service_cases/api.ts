@@ -1,4 +1,4 @@
-import type { ApiProblem, CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ResponseDraft, ServiceCase, ServiceResponse, ServiceResponseApproval } from "./types";
+import type { ApiProblem, CaseInteraction, CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ResponseDraft, ServiceCase, ServiceResponse, ServiceResponseApproval } from "./types";
 
 export class M13ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {

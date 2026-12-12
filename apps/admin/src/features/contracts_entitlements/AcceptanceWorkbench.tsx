@@ -18,6 +18,7 @@ export interface GateSummary {
 const GATE_LABELS: Record<Exclude<keyof GateSummary, "references">, string> = {
   kyc: "KYC", suitability: "適合度", clearance: "AML 審查", payment: "付款條件",
 };
+const GATE_KEYS = ["kyc", "suitability", "clearance", "payment"] as const;
 const PASSING = new Set(["approved", "suitable", "conditional", "authorized", "paid"]);
 
 export function AcceptanceWorkbench({
@@ -34,7 +35,7 @@ export function AcceptanceWorkbench({
   if (state.kind === "error") return <p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p>;
   if (state.kind === "empty") return <p>{state.message}</p>;
 
-  const allGatesPass = (Object.keys(gates) as Array<keyof GateSummary>).every((key) => key === "payment" ? true : PASSING.has(gates[key]));
+  const allGatesPass = GATE_KEYS.every((key) => key === "payment" ? true : PASSING.has(gates[key]));
   const acceptance = state.kind === "conflict" || state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
   const canDecide = acceptance ? isAllowed(acceptance.allowed_actions, "decide_company_acceptance") : true;
   const submit = (decision: "accept" | "reject" | "request_changes") => (event: React.FormEvent) => {
@@ -51,7 +52,7 @@ export function AcceptanceWorkbench({
         <caption>四項審核狀態（全部通過才可接受；付款不是必要前提，拒絕可在收款後發生）</caption>
         <thead><tr><th scope="col">項目</th><th scope="col">狀態</th></tr></thead>
         <tbody>
-          {(Object.keys(gates) as Array<keyof GateSummary>).map((key) => (
+          {GATE_KEYS.map((key) => (
             <tr key={key}><th scope="row">{GATE_LABELS[key]}</th><td>{gates[key]}{key !== "payment" && !PASSING.has(gates[key]) ? "（未通過）" : ""}</td></tr>
           ))}
         </tbody>

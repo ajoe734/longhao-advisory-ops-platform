@@ -36,3 +36,49 @@ def test_admin_css_uses_the_published_design_tokens():
     }
     assert f'--focus-color: {tokens["focus_ring"]["color"]}' in css
     assert f'--focus-width: {tokens["focus_ring"]["width_px"]}px' in css
+
+
+def test_ux4_gap_admin_read_adapters_use_published_collection_endpoints():
+    """The replacement screens must use real collection reads, not a pasted-id gap notice."""
+    m01_api = (ROOT / "apps/admin/src/features/customer_identity_application/api.ts").read_text(encoding="utf-8")
+    m07_api = (ROOT / "apps/admin/src/features/report_signature/api.ts").read_text(encoding="utf-8")
+    m11_api = (ROOT / "apps/admin/src/features/ownership_pool/api.ts").read_text(encoding="utf-8")
+    m13_api = (ROOT / "apps/admin/src/features/service_cases/api.ts").read_text(encoding="utf-8")
+    m14_api = (ROOT / "apps/admin/src/features/finance_control/api.ts").read_text(encoding="utf-8")
+
+    assert 'listApplications' in m01_api and '"/applications"' in m01_api
+    assert 'getReport' in m07_api and 'listReportVersions' in m07_api
+    assert '"/ownership/company-pool-policies/current"' in m11_api
+    assert '}/interactions`' in m13_api and '}/responses`' in m13_api
+    for endpoint in ("/finance/refunds", "/finance/revenue-runs", "/finance/accounting-exports", "/finance/period-closes"):
+        assert f'"{endpoint}"' in m14_api
+
+
+def test_ux4_gap_admin_screens_keep_deep_links_and_authorization_states():
+    onboarding = (ROOT / "apps/admin/src/screens/onboarding.tsx").read_text(encoding="utf-8")
+    research = (ROOT / "apps/admin/src/screens/research.tsx").read_text(encoding="utf-8")
+    operations = (ROOT / "apps/admin/src/screens/operations.tsx").read_text(encoding="utf-8")
+    queue = (ROOT / "apps/admin/src/features/customer_identity_application/ApplicationQueue.tsx").read_text(encoding="utf-8")
+    finance = (ROOT / "apps/admin/src/features/finance_control/FinanceReadLists.tsx").read_text(encoding="utf-8")
+
+    for source in (onboarding, research, operations):
+        assert "ApiGap" not in source
+    assert 'navigate(`/applications/${id}`)' in onboarding
+    assert 'navigate(`/suitability/assessments/${assessment.id}`)' in onboarding
+    assert 'navigate(`/report-versions/${versionId}/sign`)' in research
+    assert 'navigate(`/finance/refunds/${refundId}`)' in operations
+    for state in ('state.kind === "loading"', 'state.kind === "empty"', 'state.kind === "denied"'):
+        assert state in queue
+    assert 'state.kind === "denied"' in finance
+    assert 'state.kind === "empty"' in finance
+
+
+def test_ux4_gap_admin_support_timeline_uses_server_filtered_sent_responses():
+    screen = (ROOT / "apps/admin/src/screens/operations.tsx").read_text(encoding="utf-8")
+    detail = (ROOT / "apps/admin/src/features/service_cases/CaseDetail.tsx").read_text(encoding="utf-8")
+    timeline_types = (ROOT / "apps/admin/src/features/service_cases/types.ts").read_text(encoding="utf-8")
+
+    assert "api.listCaseInteractions(id, { limit: 50 })" in screen
+    assert "api.listCaseResponses(id, { limit: 50 })" in screen
+    assert "已送出" in detail and "entry.response.sent_at" in detail
+    assert "Customer-safe interaction projections omit internal" in timeline_types

@@ -90,7 +90,7 @@ export class FetchM14Api implements M14Api {
     return this.command<ControlException>("POST", `/audit/control-exceptions/${encodeURIComponent(exceptionId)}/actions`, body, key, etag);
   }
 
-  private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
+  private async query<T>(path: string, values: object): Promise<T> {
     const query = new URLSearchParams();
     Object.entries(values).forEach(([name, value]) => {
       if (value === undefined) return;

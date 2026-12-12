@@ -237,6 +237,7 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
     { kind: "loading" }, [api, id],
   );
   const decide = async (decision: "approve" | "reject" | "request_changes", reasonCode: string) => {
+    if (!id) return;
     try {
       const current = await api.getRefund(id);
       await api.approveRefund(id, current.etag, { decision, reason_code: reasonCode }, idempotencyKey("approve_refund"));

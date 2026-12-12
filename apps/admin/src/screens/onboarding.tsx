@@ -148,7 +148,7 @@ function SuitabilityHistory({ state, onReload }: { state: M03View<SuitabilityAss
   return <section className="panel"><h3>適合度評估紀錄</h3>
     {(state.kind === "stale" || state.kind === "conflict") && <p role={state.kind === "conflict" ? "alert" : "status"}>{state.message}<button onClick={onReload}>重新整理</button></p>}
     <table><thead><tr><th>評估時間</th><th>結果</th><th>規則版本</th><th>開啟</th></tr></thead><tbody>{state.value.map((assessment) => (
-      <tr key={assessment.id}><td>{assessment.assessed_at}</td><td>{assessment.outcome}</td><td>{assessment.rule_version}</td><td><button onClick={() => navigate(`/suitability/assessments/${assessment.id}`)}>查看評估</button></td></tr>
+      <tr key={assessment.id}><td>{assessment.assessed_at ?? "尚未完成"}</td><td>{assessment.state}</td><td>{assessment.rule_version}</td><td><button onClick={() => navigate(`/suitability/assessments/${assessment.id}`)}>查看評估</button></td></tr>
     ))}</tbody></table>
   </section>;
 }
