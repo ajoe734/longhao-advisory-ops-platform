@@ -5318,6 +5318,102 @@
         "資料庫／財務／發布守恆對帳",
         "操作者／核定者與決策依據"
       ]
+    },
+    {
+      "id": "UAT-UX4-FINANCE-01",
+      "requirement_id": "REQ-UX4-FINANCE-01",
+      "module": "M14",
+      "title": "UC-15 契約應收、銀行差異、認列與月結",
+      "given": "M14 已有合成收款、清算原檔、銀行未配對行及收入批次",
+      "when": "依付款或差異下鑽並由覆核者處置差異後重查月結",
+      "expected": "同租戶可逐筆回查原發票、銀行行、費用、預收與原期認列；錯配及越權拒絕，未解差異阻擋月結",
+      "operation_ids": [
+        "get_payment_trace",
+        "get_reconciliation_source",
+        "resolve_reconciliation_item",
+        "list_period_closes",
+        "list_revenue_runs",
+        "list_accounting_exports"
+      ],
+      "tables": [
+        "finance.payment",
+        "finance.settlement",
+        "finance.reconciliation_item",
+        "finance.revenue_recognition"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "正式 API request/response 與 actor scope",
+        "原始資料 ID、版本與查詢回執",
+        "合成 provider 呼叫次數、會計或權益前後"
+      ]
+    },
+    {
+      "id": "UAT-UX4-FINANCE-02",
+      "requirement_id": "REQ-UX4-FINANCE-02",
+      "module": "M14",
+      "title": "UC-16 試算及獨立核准、查原退款與確認後唯一調帳",
+      "given": "有原款、原發票及履約認列，合成 PSP 送出逾時",
+      "when": "試算後送覆核，再由服務執行、查原單及重送相同回執",
+      "expected": "摘要變更要求重試算；覆核或逾時無調帳，確認後原憑證、回執、分配與平衡分錄可回查且只入帳一次",
+      "operation_ids": [
+        "preview_refund",
+        "request_refund",
+        "approve_refund",
+        "get_refund",
+        "execute_refund",
+        "receive_refund_webhook",
+        "get_refund_impact"
+      ],
+      "tables": [
+        "finance.refund",
+        "finance.refund_allocation",
+        "finance.journal"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "正式 API request/response 與 actor scope",
+        "原始資料 ID、版本與查詢回執",
+        "合成 provider 呼叫次數、會計或權益前後"
+      ]
+    },
+    {
+      "id": "UAT-UX4-FINANCE-03",
+      "requirement_id": "REQ-UX4-FINANCE-03",
+      "module": "M12",
+      "title": "UC-16 外退後回查實際權益與原獎金調整",
+      "given": "M14 原款有 M02 權益，M12 已核准原認列對應的獎金",
+      "when": "分別確認部分已認列退款及尚未認列的全退，並重送獎金調整",
+      "expected": "部分退款保有原權益，合成全退撤除原款條件；只按原認列、批次、受領人及原計算比例建立一次調整",
+      "operation_ids": [
+        "get_refund_impact",
+        "get_refund_commission_trace",
+        "create_commission_adjustment",
+        "list_customer_entitlements"
+      ],
+      "tables": [
+        "contract.entitlement",
+        "commission.entry",
+        "commission.adjustment"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "正式 API request/response 與 actor scope",
+        "原始資料 ID、版本與查詢回執",
+        "合成 provider 呼叫次數、會計或權益前後"
+      ]
     }
   ]
 }

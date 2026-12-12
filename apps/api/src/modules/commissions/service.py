@@ -33,6 +33,7 @@ from .domain import (
     PreconditionRequiredError,
     StaleVersionError,
     ValidationError,
+    apply_rounding,
     canonical_hash,
     decimal_str,
     money,
@@ -44,7 +45,7 @@ from .domain import (
     utc_now,
     wire_time,
 )
-from .ports import EvidencePort, OwnershipCohortPort, RevenueBasisPort, SalesConversionPort
+from .ports import ConfirmedRefundBasis, EvidencePort, OwnershipCohortPort, RevenueBasisPort, SalesConversionPort
 from .repository import InMemoryRepository, StoreState
 
 
@@ -86,6 +87,7 @@ class CommissionService:
         *,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
+        require_confirmed_refund: bool = False,
     ) -> None:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False) for adapter in (repository, revenue, conversions, ownership, evidence)
@@ -97,6 +99,7 @@ class CommissionService:
         self.ownership = ownership
         self.evidence = evidence
         self._clock = clock
+        self.require_confirmed_refund = require_confirmed_refund or environment == "production"
 
     # ---- policy -----------------------------------------------------------
 
@@ -421,6 +424,58 @@ class CommissionService:
 
     # ---- adjustment ---------------------------------------------------------
 
+    def _refund_offset(self, state: StoreState, entry: CommissionEntry, reversal: Decimal) -> Decimal:
+        run = state.runs[(entry.tenant_id, entry.run_id)]
+        policy = state.policies[(entry.tenant_id, run.policy_id)]
+        if entry.eligible_untaxed_amount <= 0:
+            return Decimal("0")
+        target = apply_rounding(entry.award_amount * min(reversal / entry.eligible_untaxed_amount, Decimal("1")),
+                                policy.rounding_mode, policy.rounding_scale)
+        previously_adjusted = sum(
+            (-row.amount for (tenant, _), row in state.adjustments.items()
+             if tenant == entry.tenant_id and row.original_entry_id == entry.id and row.amount < 0),
+            Decimal("0"),
+        )
+        return -min(target, max(entry.award_amount - previously_adjusted, Decimal("0")))
+
+    def _confirmed_refund_basis(self, tenant_id: str, refund_id: str) -> ConfirmedRefundBasis | None:
+        lookup = getattr(self.revenue, "confirmed_refund", None)
+        return lookup(tenant_id, refund_id) if lookup is not None else None
+
+    def get_refund_commission_trace(self, context: ActorContext, refund_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize(context, {"finance_operator", "finance_checker", "commission_operator", "commission_approver"})
+        refund_id = require_uuid(refund_id, "refund_id")
+        correlation_id = self._correlation(correlation_id)
+        basis = self._confirmed_refund_basis(context.tenant_id, refund_id)
+        if basis is None:
+            raise NotFoundError("confirmed refund evidence was not found")
+
+        def query(state: StoreState) -> ServiceResponse:
+            tenant = context.tenant_id
+            actual = {row.original_entry_id: row for (owner, _), row in state.adjustments.items()
+                      if owner == tenant and row.refund_id == refund_id}
+            drafts = {row.original_entry_id for (owner, _), row in state.pending_adjustment_drafts.items()
+                      if owner == tenant and row.refund_id == refund_id}
+            reversals = dict(basis.earned_reversals)
+            items = []
+            for entry_id in sorted(drafts | actual.keys()):
+                entry = self._stored_entry(state, tenant, entry_id)
+                adjustment = actual.get(entry_id)
+                reversal = reversals.get(entry.recognition_id, Decimal("0"))
+                proposed = adjustment.amount if adjustment else self._refund_offset(state, entry, reversal)
+                items.append({
+                    "original_entry_id": entry.id, "original_run_id": entry.run_id, "recognition_id": entry.recognition_id,
+                    "original_recipient_id": entry.beneficiary_actor_id,
+                    "refund_earned_reversal": money(reversal, entry.currency),
+                    "proposed_adjustment": money(proposed, entry.currency),
+                    "adjustment": adjustment.to_api([]) if adjustment else None,
+                })
+            self._audit(state, context, "get_refund_commission_trace", "refund", refund_id, None, correlation_id, "succeeded")
+            return ServiceResponse({"refund_id": refund_id, "allocation_snapshot_id": basis.allocation_snapshot_id,
+                                    "items": items, "affected_recognition_ids": sorted(reversals)})
+
+        return self.repository.atomic(query)
+
     def create_commission_adjustment(
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
     ) -> ServiceResponse:
@@ -460,6 +515,16 @@ class CommissionService:
                     field_name="attributable_recognition_id",
                 )
             draft = state.pending_adjustment_drafts.get((context.tenant_id, dedupe_key))
+            basis = self._confirmed_refund_basis(context.tenant_id, refund_id)
+            if self.require_confirmed_refund or basis is not None:
+                if basis is None or draft is None or draft.prepared_by == context.actor_id:
+                    raise ConflictError("the confirmed finance allocation and its maker draft are required",
+                                        code="confirmed_refund_allocation_required")
+                reversal = dict(basis.earned_reversals).get(original.recognition_id, Decimal("0"))
+                if (currency != basis.currency or currency != original.currency or amount >= 0
+                        or amount != self._refund_offset(state, original, reversal)):
+                    raise ValidationError("adjustment amount does not match the original awarded proportion",
+                                          code="refund_commission_amount_mismatch", field_name="adjustment_amount")
             if draft is not None and draft.prepared_by != context.actor_id:
                 prepared_by, approved_by = draft.prepared_by, context.actor_id
             else:

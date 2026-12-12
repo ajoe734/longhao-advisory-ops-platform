@@ -71,11 +71,11 @@ ports:
     owner: M14
     operations: [create_payment_intent, receive_payment_webhook, execute_refund, receive_refund_webhook]
     provider_selection: pending_payment_agreement
-    staging_evidence: [currency_amount_match, replay, refund_approval, provider_lookup, partial_refund]
+    staging_evidence: [currency_amount_match, replay, refund_approval, provider_lookup, partial_refund, original_payment_trace, confirmed_receipt_once]
   bank_settlement:
     owner: M14
     operations: [import_settlement, list_reconciliation_items, resolve_reconciliation_item]
-    staging_evidence: [gross_fee_net, control_count, duplicate_file, unmatched_transaction]
+    staging_evidence: [gross_fee_net, control_count, duplicate_file, unmatched_transaction, statement_line_and_review_evidence]
   accounting_provider:
     owner: M14
     operations: [create_accounting_export, acknowledge_accounting_export]

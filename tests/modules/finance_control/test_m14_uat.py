@@ -301,7 +301,7 @@ def test_uat_m14_005_refund_maker_checker_executor_separation_of_duties(m14, ope
         operator,
         {
             "customer_id": customer_id,
-            "contract_id": str(uuid4()),
+            "contract_id": payment_id,
             "original_payment_id": payment_id,
             "reason_code": "service_cancelled",
             "requested_amount": money("500"),
@@ -354,7 +354,7 @@ def test_uat_m14_005b_refund_amount_cannot_exceed_original_payment_and_unapprove
         service.request_refund(
             operator,
             {
-                "customer_id": customer_id, "contract_id": str(uuid4()), "original_payment_id": payment_id, "reason_code": "service_cancelled",
+                "customer_id": customer_id, "contract_id": payment_id, "original_payment_id": payment_id, "reason_code": "service_cancelled",
                 "requested_amount": money("9999"),
                 "allocations": [{"invoice_line_ref": payment_id, "recognition_id": None, "unearned_amount": money("9999"), "earned_reversal_amount": money("0"), "tax_adjustment_amount": money("0")}],
                 "calculation_policy_version": "v1", "customer_request_evidence_id": EV5,
@@ -366,7 +366,7 @@ def test_uat_m14_005b_refund_amount_cannot_exceed_original_payment_and_unapprove
     refund = service.request_refund(
         operator,
         {
-            "customer_id": customer_id, "contract_id": str(uuid4()), "original_payment_id": payment_id, "reason_code": "service_cancelled",
+            "customer_id": customer_id, "contract_id": payment_id, "original_payment_id": payment_id, "reason_code": "service_cancelled",
             "requested_amount": money("100"),
             "allocations": [{"invoice_line_ref": payment_id, "recognition_id": None, "unearned_amount": money("100"), "earned_reversal_amount": money("0"), "tax_adjustment_amount": money("0")}],
             "calculation_policy_version": "v1", "customer_request_evidence_id": EV5,
@@ -401,7 +401,7 @@ def test_uat_m14_006_refund_timeout_queries_before_resubmitting(m14, operator, c
         operator,
         {
             "customer_id": customer_id,
-            "contract_id": str(uuid4()),
+            "contract_id": payment_id,
             "original_payment_id": payment_id,
             "reason_code": "service_cancelled",
             "requested_amount": money("250"),
@@ -441,7 +441,7 @@ def test_uat_m14_006b_refund_timeout_retry_with_a_new_provider_key_is_rejected(m
         operator,
         {
             "customer_id": customer_id,
-            "contract_id": str(uuid4()),
+            "contract_id": payment_id,
             "original_payment_id": payment_id,
             "reason_code": "service_cancelled",
             "requested_amount": money("300"),
@@ -484,7 +484,7 @@ def test_execute_refund_does_not_double_finalize_when_webhook_confirms_during_pr
     refund = service.request_refund(
         operator,
         {
-            "customer_id": customer_id, "contract_id": str(uuid4()), "original_payment_id": payment_id, "reason_code": "service_cancelled",
+            "customer_id": customer_id, "contract_id": payment_id, "original_payment_id": payment_id, "reason_code": "service_cancelled",
             "requested_amount": money("400"),
             "allocations": [{"invoice_line_ref": payment_id, "recognition_id": None, "unearned_amount": money("400"), "earned_reversal_amount": money("0"), "tax_adjustment_amount": money("0")}],
             "calculation_policy_version": "v1", "customer_request_evidence_id": EV3,
@@ -531,13 +531,13 @@ def test_uat_m14_007_refund_splits_unearned_and_earned_reversal(m14, operator):
     _evidence(m14["evidence"], EV2)
     customer_id, payment_id, recognition_id = str(uuid4()), str(uuid4()), str(uuid4())
     seed_paid_payment(m14["repository"], tenant=TENANT, payment_id=payment_id, customer_id=customer_id, amount=Decimal("1200"), provider_transaction_id="ptx-uat-007")
-    seed_recognition(m14["repository"], tenant=TENANT, recognition_id=recognition_id, untaxed_amount=Decimal("600"))
+    seed_recognition(m14["repository"], tenant=TENANT, recognition_id=recognition_id, untaxed_amount=Decimal("600"), payment_id=payment_id)
 
     refund = service.request_refund(
         operator,
         {
             "customer_id": customer_id,
-            "contract_id": str(uuid4()),
+            "contract_id": payment_id,
             "original_payment_id": payment_id,
             "reason_code": "partial_service_cancel",
             "requested_amount": money("900"),
@@ -560,7 +560,7 @@ def test_uat_m14_007_refund_splits_unearned_and_earned_reversal(m14, operator):
             operator,
             {
                 "customer_id": customer_id,
-                "contract_id": str(uuid4()),
+                "contract_id": payment_id,
                 "original_payment_id": payment_id,
                 "reason_code": "partial_service_cancel",
                 "requested_amount": money("50"),
@@ -659,7 +659,7 @@ def test_uat_m14_010_evidence_export_manifest_traces_audit_chain(m14, operator, 
         operator,
         {
             "customer_id": customer_id,
-            "contract_id": str(uuid4()),
+            "contract_id": payment_id,
             "original_payment_id": payment_id,
             "reason_code": "service_cancelled",
             "requested_amount": money("300"),

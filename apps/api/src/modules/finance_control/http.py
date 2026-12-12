@@ -27,6 +27,7 @@ _IDEMPOTENT_REPLAY_OPS = {
     "run_revenue_recognition",
     "approve_revenue_run",
     "request_refund",
+    "preview_refund",
     "approve_refund",
     "execute_refund",
     "receive_refund_webhook",
@@ -127,6 +128,10 @@ class M14Controller:
                 as_of=self._as_of(query.get("as_of")),
                 correlation_id=correlation_id,
             )
+        if operation_id == "get_payment_trace":
+            return service.get_payment_trace(context, path["payment_id"], correlation_id=correlation_id)
+        if operation_id == "get_reconciliation_source":
+            return service.get_reconciliation_source(context, path["item_id"], correlation_id=correlation_id)
         if operation_id == "resolve_reconciliation_item":
             return service.resolve_reconciliation_item(context, path["item_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "run_revenue_recognition":
@@ -146,6 +151,10 @@ class M14Controller:
             return service.get_revenue_run(context, path["run_id"], correlation_id=correlation_id)
         if operation_id == "approve_revenue_run":
             return service.approve_revenue_run(context, path["run_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "preview_refund":
+            return service.preview_refund(context, body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "get_refund_impact":
+            return service.get_refund_impact(context, path["refund_id"], correlation_id=correlation_id)
         if operation_id == "request_refund":
             return service.request_refund(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "list_refunds":
@@ -265,6 +274,10 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/finance/refunds", "request_refund"),
     ("GET", "/finance/refunds", "list_refunds"),
     ("GET", "/finance/refunds/{refund_id}", "get_refund"),
+    ("GET", "/finance/payments/{payment_id}/trace", "get_payment_trace"),
+    ("GET", "/finance/reconciliation-items/{item_id}/source", "get_reconciliation_source"),
+    ("POST", "/finance/refunds/preview", "preview_refund"),
+    ("GET", "/finance/refunds/{refund_id}/impact", "get_refund_impact"),
     ("POST", "/finance/refunds/{refund_id}/approval", "approve_refund"),
     ("POST", "/finance/refunds/{refund_id}/execution", "execute_refund"),
     ("POST", "/webhooks/refunds", "receive_refund_webhook"),
