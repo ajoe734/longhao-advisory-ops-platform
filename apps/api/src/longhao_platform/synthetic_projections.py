@@ -11,9 +11,12 @@ facts visible to the next module.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from longhao_platform.synthetic_world import SyntheticWorld
+
+if TYPE_CHECKING:
+    from modules.aml_cft.ports import OriginalPayment
 
 
 def _parse(value: str | None) -> datetime | None:
@@ -216,6 +219,23 @@ def project_clearance_gate(world: SyntheticWorld, envelope: dict[str, Any]) -> N
         version=_version_of(world, "M04", "clearances", payload["clearance_id"]),
         expires_at=_parse(payload.get("expires_at")),
     ))
+
+
+class SyntheticOriginalPaymentAccess:
+    """Read the original confirmed M14 transaction through the synthetic world."""
+
+    is_fake = True
+
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.world = world
+
+    def confirmed_payment(self, tenant_id: str, payment_id: str) -> OriginalPayment | None:
+        from modules.aml_cft.ports import OriginalPayment
+
+        payment = _read(self.world, "M14", lambda state: state.payments.get((tenant_id, payment_id)))
+        if payment is None or payment.paid_at is None or payment.application_id is None:
+            return None
+        return OriginalPayment(application_id=payment.application_id, customer_id=payment.customer_id)
 
 
 def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -> None:

@@ -25,6 +25,7 @@ class StoreState:
     screenings: dict[tuple[str, str], AmlScreening] = field(default_factory=dict)
     screening_request_index: dict[tuple[str, str, str], str] = field(default_factory=dict)
     cases: dict[tuple[str, str], AmlCaseFile] = field(default_factory=dict)
+    case_id_by_payment: dict[tuple[str, str], str] = field(default_factory=dict)
     case_actions: dict[tuple[str, str], AmlCaseAction] = field(default_factory=dict)
     declarations: dict[tuple[str, str], AmlDeclaration] = field(default_factory=dict)
     declaration_by_application: dict[tuple[str, str], str] = field(default_factory=dict)

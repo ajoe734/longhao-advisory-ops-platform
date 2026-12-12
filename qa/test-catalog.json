@@ -1282,46 +1282,59 @@
       ]
     },
     {
-      "id": "UAT-UX4-DECISION-001",
-      "requirement_id": "UC-05",
-      "module": "M05",
-      "title": "模型及會員專屬來源驗證、事件去重與隔離",
-      "given": "合成 Pantheon 已註冊來源與各自歸屬的持倉及證據",
-      "when": "送入簽署事件及相同／相異 hash，並以研究角色查詢 Inbox",
-      "expected": "維持單一原始事件；可信歸屬、權重、時點與證據通過驗證，衝突隔離且會員資料依授權範圍呈現",
+      "id": "UAT-M04-013",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "一般職務查詢、搜尋與匯出中性檢核狀態",
+      "given": "同租戶有合成正常、待處理和已覆核的申請",
+      "when": "業務、客服、研究及一般管理員讀取清單、依申請查詢或匯出，並嘗試讀取受限案件或其他租戶資料",
+      "expected": "狀態資料只包含申請 ID 及中性狀態；案件、附件與其他租戶資料不會出現在回應",
       "operation_ids": [
-        "ingest_decision_event",
-        "list_decision_cases",
-        "get_decision_case"
+        "list_aml_check_statuses",
+        "list_aml_cases",
+        "get_aml_case"
       ],
-      "tables": [],
+      "tables": [
+        "customer.application",
+        "aml.business_clearance",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "business_clearance.changed"
+      ],
       "level": "module_integration",
       "status": "NOT_RUN",
       "actual_result": null,
       "executed_at": null,
       "evidence_refs": [],
       "required_evidence": [
-        "TestClient request/response 與 RBAC",
-        "M05/M06 交接與操作時間線",
-        "Inbox 04 真實瀏覽器驗收"
+        "合成 HTTP 場景、角色及跨租戶負向回應",
+        "中性匯出欄位檢查"
       ]
     },
     {
-      "id": "UAT-UX4-DECISION-002",
-      "requirement_id": "UC-05",
-      "module": "M05",
-      "title": "從 Inbox 交接正式研究或補研",
-      "given": "已收件模型與會員專屬事件，並有簽署且有效發布的共用研究",
-      "when": "從 Inbox 接手、查詢正式版本、關聯正式研究或送補研，含退回、恢復與版本衝突",
-      "expected": "分列各來源時點、記錄交接人與角色，M06 實際收到候選；會員案例保留單一會員範圍",
+      "id": "UAT-M04-014",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "財會以原付款轉介及 AML 主管覆核",
+      "given": "財會持有已確認且連到既有申請的合成付款",
+      "when": "財會以原交易 ID 轉介並重送，AML 專責調查後交獨立主管覆核",
+      "expected": "同一原付款只建立一筆關聯；轉介人只取得中性收件狀態；受限詳情保留原交易、TBD 政策版次及核決軌跡",
       "operation_ids": [
-        "get_decision_case",
-        "act_on_decision_case",
-        "get_review_case"
+        "refer_third_party_payment",
+        "get_aml_case",
+        "add_aml_case_action",
+        "decide_aml_case"
       ],
       "tables": [
-        "research.candidate",
-        "review.case_file"
+        "finance.payment",
+        "aml.case_file",
+        "aml.case_action",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "aml.case_changed",
+        "business_clearance.changed"
       ],
       "level": "module_integration",
       "status": "NOT_RUN",
@@ -1329,9 +1342,8 @@
       "executed_at": null,
       "evidence_refs": [],
       "required_evidence": [
-        "TestClient request/response 與 RBAC",
-        "M05/M06 交接與操作時間線",
-        "Inbox 04 真實瀏覽器驗收"
+        "合成付款及轉介 TestClient 場景、錯誤原交易和跨租戶負向回應",
+        "原付款關聯、去重和事件權限查核"
       ]
     },
     {
@@ -4513,6 +4525,59 @@
         "受影響資料列及版本前後",
         "audit/correlation id",
         "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-UX4-DECISION-001",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "模型及會員專屬來源驗證、事件去重與隔離",
+      "given": "合成 Pantheon 已註冊來源與各自歸屬的持倉及證據",
+      "when": "送入簽署事件及相同／相異 hash，並以研究角色查詢 Inbox",
+      "expected": "維持單一原始事件；可信歸屬、權重、時點與證據通過驗證，衝突隔離且會員資料依授權範圍呈現",
+      "operation_ids": [
+        "ingest_decision_event",
+        "list_decision_cases",
+        "get_decision_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "TestClient request/response 與 RBAC",
+        "M05/M06 交接與操作時間線",
+        "Inbox 04 真實瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-DECISION-002",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "從 Inbox 交接正式研究或補研",
+      "given": "已收件模型與會員專屬事件，並有簽署且有效發布的共用研究",
+      "when": "從 Inbox 接手、查詢正式版本、關聯正式研究或送補研，含退回、恢復與版本衝突",
+      "expected": "分列各來源時點、記錄交接人與角色，M06 實際收到候選；會員案例保留單一會員範圍",
+      "operation_ids": [
+        "get_decision_case",
+        "act_on_decision_case",
+        "get_review_case"
+      ],
+      "tables": [
+        "research.candidate",
+        "review.case_file"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "TestClient request/response 與 RBAC",
+        "M05/M06 交接與操作時間線",
+        "Inbox 04 真實瀏覽器驗收"
       ]
     },
     {

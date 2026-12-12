@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from threading import RLock
 from typing import Protocol
 
 from .domain import DependencyUnavailableError
@@ -24,11 +25,28 @@ class EvidencePort(Protocol):
 
     def exists(self, tenant_id: str, asset_id: str) -> bool: ...
 
+    def restricted_preview(self, tenant_id: str, asset_id: str) -> str | None: ...
+
 
 class ApplicationAccessPort(Protocol):
     is_fake: bool
 
     def customer_for(self, tenant_id: str, application_id: str) -> str | None: ...
+
+
+    def application_ids(self, tenant_id: str) -> tuple[str, ...]: ...
+
+
+@dataclass(frozen=True)
+class OriginalPayment:
+    application_id: str
+    customer_id: str
+
+
+class OriginalPaymentPort(Protocol):
+    is_fake: bool
+
+    def confirmed_payment(self, tenant_id: str, payment_id: str) -> OriginalPayment | None: ...
 
 
 class FakeScreeningProvider:
@@ -59,13 +77,16 @@ class FakeEvidenceStore:
     is_fake = True
 
     def __init__(self) -> None:
-        self._assets: set[tuple[str, str]] = set()
+        self._assets: dict[tuple[str, str], str | None] = {}
 
-    def add(self, tenant_id: str, asset_id: str) -> None:
-        self._assets.add((tenant_id, asset_id))
+    def add(self, tenant_id: str, asset_id: str, *, restricted_preview: str | None = None) -> None:
+        self._assets[(tenant_id, asset_id)] = restricted_preview[:4000] if restricted_preview is not None else None
 
     def exists(self, tenant_id: str, asset_id: str) -> bool:
         return (tenant_id, asset_id) in self._assets
+
+    def restricted_preview(self, tenant_id: str, asset_id: str) -> str | None:
+        return self._assets.get((tenant_id, asset_id))
 
 
 class FakeApplicationAccess:
@@ -73,9 +94,16 @@ class FakeApplicationAccess:
 
     def __init__(self) -> None:
         self._owners: dict[tuple[str, str], str] = {}
+        self._lock = RLock()
 
     def register(self, tenant_id: str, application_id: str, customer_id: str) -> None:
-        self._owners[(tenant_id, application_id)] = customer_id
+        with self._lock:
+            self._owners[(tenant_id, application_id)] = customer_id
 
     def customer_for(self, tenant_id: str, application_id: str) -> str | None:
-        return self._owners.get((tenant_id, application_id))
+        with self._lock:
+            return self._owners.get((tenant_id, application_id))
+
+    def application_ids(self, tenant_id: str) -> tuple[str, ...]:
+        with self._lock:
+            return tuple(application_id for tenant, application_id in self._owners if tenant == tenant_id)
