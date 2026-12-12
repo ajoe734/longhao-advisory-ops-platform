@@ -85,7 +85,15 @@ def register(runtime: Any) -> None:
 
     world = world_for(runtime)
     if world is not None:
+        from modules.member_portfolio.http import create_router as create_member_portfolio_router
+        from modules.member_portfolio.ports import MemberPortfolioBindingReader
+        from modules.member_portfolio.service import MemberPortfolioService
+        from modules.member_portfolio.synthetic import SyntheticMemberEligibility, SyntheticMemberInputs
         from workers.tasks.contracts_entitlements.consumer import M02EventConsumer
+
+        member_inputs = SyntheticMemberInputs()
+        member_portfolios = MemberPortfolioService(runtime, SyntheticMemberEligibility(world), member_inputs)
+        runtime.include_router(create_member_portfolio_router(runtime, member_portfolios))
 
         world.bind(
             MODULE_ID,
@@ -97,6 +105,8 @@ def register(runtime: Any) -> None:
             gates=gates,
             payments=payments,
             webhook=webhook,
+            member_portfolio_binding=MemberPortfolioBindingReader(member_portfolios.lookup_binding),
+            member_portfolio_inputs=member_inputs,
         )
         from workers.tasks.contracts_entitlements.tasks import EntitlementRecheckWorker
 
