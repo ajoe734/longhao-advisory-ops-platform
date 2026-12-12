@@ -33,10 +33,11 @@ from conftest import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_all_8_openapi_operations_have_http_routes():
+def test_all_m04_openapi_operations_have_http_routes():
     assert {operation for _, _, operation in ROUTES} == {
         "submit_aml_declaration", "start_aml_screening", "receive_aml_screening", "list_aml_cases",
         "get_aml_case", "add_aml_case_action", "decide_aml_case", "get_business_clearance",
+        "list_aml_check_statuses", "refer_third_party_payment",
     }
 
 

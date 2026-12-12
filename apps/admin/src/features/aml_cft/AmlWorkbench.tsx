@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import type { AmlCase, Page, ViewState } from "./types";
+import type { AmlCase, AmlCaseInvestigation, InvestigationAction, Page, ReviewAction, ScreeningState, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 const CASE_STATE_LABEL: Record<AmlCase["state"], string> = {
@@ -17,7 +17,7 @@ const CASE_STATE_LABEL: Record<AmlCase["state"], string> = {
 export function AmlCaseList({ state, onSelect, onReload }: { state: ViewState<Page<AmlCase>>; onSelect: (caseId: string) => void; onReload: () => void }) {
   if (state.kind === "loading") return <p role="status">受限案件佇列載入中…</p>;
   if (state.kind === "denied") return <p role="alert">無權限檢視 AML 受限案件；本畫面禁止全平台搜尋索引。</p>;
-  if (state.kind === "error") return <p role="alert">{state.problem.code}（correlation：{state.problem.correlation_id}）</p>;
+  if (state.kind === "error") return <div role="alert"><p>讀取失敗（參考：{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></div>;
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "processing") return <p role="status">處理中，收據：{state.receiptId}</p>;
   const page = state.value;
@@ -45,98 +45,116 @@ export function AmlCaseList({ state, onSelect, onReload }: { state: ViewState<Pa
   );
 }
 
+const SCREENING_LABEL: Record<ScreeningState, string> = {
+  pending: "待檢核", clear: "已通過", possible_match: "可能命中", confirmed_match: "確認命中",
+  identity_conflict: "資料矛盾", edd_required: "需加強審查", error: "檢核發生異常",
+};
+
+const ACTION_LABEL: Record<string, string> = {
+  request_edd: "要求加強審查", request_information: "要求補件", record_investigation: "記錄調查",
+  escalate: "移交主管", decision_request_information: "主管退回補正", decision_approve: "核定解除",
+  decision_deny: "核定限制", record_filing_reference: "登錄歷史申報引用",
+};
+
 export function AmlCaseDetail({
   state,
-  onRequestEdd,
-  onApprove,
-  onDeny,
+  busy,
+  onInvestigate,
+  onReview,
   onReload,
 }: {
-  state: ViewState<AmlCase>;
-  onRequestEdd: (reasonCode: string) => void;
-  onApprove: (reasonCode: string) => void;
-  onDeny: (reasonCode: string) => void;
+  state: ViewState<AmlCaseInvestigation>;
+  busy: boolean;
+  onInvestigate: (kind: InvestigationAction, reasonCode: string) => void;
+  onReview: (kind: ReviewAction, reasonCode: string) => void;
   onReload: () => void;
 }) {
-  const [eddReason, setEddReason] = useState("");
+  const [investigation, setInvestigation] = useState<InvestigationAction>("record_investigation");
+  const [reason, setReason] = useState("");
   const [decisionReason, setDecisionReason] = useState("");
 
   if (state.kind === "loading") return <p role="status">案件載入中…</p>;
-  if (state.kind === "denied") return <p role="alert">無權限檢視此案件，或案件不存在；本次存取已記錄 audit。</p>;
-  if (state.kind === "error") return <p role="alert">{state.problem.code}（correlation：{state.problem.correlation_id}）</p>;
+  if (state.kind === "denied") return <p role="alert">無權限檢視此資料，或資料不存在。</p>;
+  if (state.kind === "error") return <div role="alert"><p>讀取失敗（參考：{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></div>;
   if (state.kind === "empty") return <p>{state.message}</p>;
-  if (state.kind === "processing") return <p role="status">決策處理中，收據：{state.receiptId}</p>;
+  if (state.kind === "processing") return <p role="status">處理中，收據：{state.receiptId}</p>;
   const item = state.value;
-  const canAct = isAllowed(item.allowed_actions, "add_aml_case_action");
-  const canDecide = isAllowed(item.allowed_actions, "decide_aml_case");
-  const trimmedEddReason = eddReason.trim();
-  const trimmedDecisionReason = decisionReason.trim();
-  const submitEdd = () => {
-    if (!trimmedEddReason) return;
-    onRequestEdd(trimmedEddReason);
-    setEddReason("");
-  };
+  const canAct = state.kind === "ready" && isAllowed(item.allowed_actions, "add_aml_case_action");
+  const canDecide = state.kind === "ready" && isAllowed(item.allowed_actions, "decide_aml_case");
+  const next = { open: "AML 專責調查", under_review: "AML 專責補正或移交覆核", escalated: "AML 主管覆核",
+    cleared: "已恢復一般作業", rejected: "限制已核定", closed: "已結案" }[item.state];
+
   return (
-    <section className="m04-panel" aria-labelledby="aml-case-detail-title">
+    <section className="m04-panel m04-stack" aria-labelledby="aml-case-detail-title">
       <h1 id="aml-case-detail-title">案件 {item.id}</h1>
       <p role="status">目前階段：{CASE_STATE_LABEL[item.state]}（版本 {item.version}）</p>
-      {state.kind === "stale" && (
-        <p role="alert">{state.message}{state.lastSuccessAt ? `（最後成功：${state.lastSuccessAt}）` : ""}</p>
-      )}
-      {state.kind === "conflict" && (
-        <div role="alert">
-          <p>{state.message}（目前版本：{state.currentVersion}）</p>
-          <button onClick={onReload}>重載並檢視差異</button>
-        </div>
-      )}
-      <dl>
-        <dt>風險等級</dt><dd>{item.risk_level}</dd>
-        <dt>比對次數</dt><dd>{item.screening_ids.length}</dd>
-        <dt>受限證據件數</dt><dd>{item.restricted_evidence_ids.length}</dd>
-        <dt>下次覆核</dt><dd>{item.next_review_due_at ?? "未排定"}</dd>
+      <dl className="m04-summary">
+        <div><dt>下一步</dt><dd>{next}</dd></div>
+        <div><dt>申請 ID</dt><dd>{item.application_id}</dd></div>
+        <div><dt>風險等級</dt><dd>{{ low: "低", standard: "一般", high: "高" }[item.risk_level]}</dd></div>
+        <div><dt>下次覆核</dt><dd>{item.next_review_due_at ?? "未排定"}</dd></div>
+        <div><dt>正式政策及申報</dt><dd>待核定（{item.policy_status}）</dd></div>
       </dl>
-      <p className="m04-restricted-banner">受限工作台：命中解除與核定須雙人；不可同一人完成受限例外製作與核定。</p>
-      <div className="m04-decision-grid">
-        <label>
-          補件理由
-          <input
-            disabled={!canAct}
-            title={!canAct ? "目前狀態或角色不可要求補件" : undefined}
-            aria-label="補件理由"
-            aria-describedby={!canAct ? "aml-case-action-disabled-reason" : undefined}
-            value={eddReason}
-            onChange={(event) => setEddReason(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                submitEdd();
-              }
-            }}
-          />
+      {state.kind === "stale" && <p role="alert">{state.message}</p>}
+      {state.kind === "conflict" && <div role="alert">
+        <p>{state.message}（目前版本：{state.currentVersion}）</p>
+        <button onClick={onReload}>重載並檢視差異</button>
+      </div>}
+      <section aria-label="調查來源" className="m04-stack">
+        <h2>調查來源</h2>
+        {item.screenings.map((row) => <div key={row.id}>
+          <strong>{SCREENING_LABEL[row.result]}</strong>
+          <p>{row.provider || "合成篩檢"}・名單 {row.list_version ?? "未提供"}・政策 {row.policy_version}・{row.screened_at}</p>
+          {row.result_asset_id && <p>比對證據 {row.result_asset_id}</p>}
+        </div>)}
+        {item.third_party_payments.map((row) => <div key={row.original_payment_id}>
+          <strong>第三人付款</strong>
+          <p>原付款 {row.original_payment_id}・政策 {row.policy_version}</p>
+        </div>)}
+      </section>
+      <section aria-label="處理紀錄" className="m04-stack">
+        <h2>處理紀錄</h2>
+        {item.actions.length ? <ol className="m04-timeline">
+          {item.actions.map((row) => <li key={row.id}>
+            <strong>{ACTION_LABEL[row.action] ?? row.action}</strong>・{row.occurred_at}
+            <p>{row.reason_code}</p>
+            <small>處理人 {row.actor_id}・證據 {row.note_asset_id}</small>
+          </li>)}
+        </ol> : <p>目前沒有調查或核決紀錄。</p>}
+      </section>
+      {item.restricted_evidence_ids.length > 0 && <details>
+        <summary>受限證據引用（{item.restricted_evidence_ids.length}）</summary>
+        <ul>{item.restricted_evidence_ids.map((ref) => {
+          const preview = item.evidence_previews.find(({ asset_id }) => asset_id === ref);
+          return <li key={ref}>
+            {ref}
+            {preview && <pre className="m04-evidence-preview">{preview.text}</pre>}
+          </li>;
+        })}</ul>
+      </details>}
+      {(canAct || canDecide) && <p className="m04-restricted-banner">不可同一人完成受限例外製作與核定。</p>}
+      {canAct && <form className="m04-decision-grid" onSubmit={(event) => {
+        event.preventDefault();
+        onInvestigate(investigation, reason.trim());
+      }}>
+        <label>調查動作
+          <select disabled={busy} value={investigation} onChange={(event) => setInvestigation(event.target.value as InvestigationAction)}>
+            <option value="record_investigation">記錄調查</option>
+            <option value="request_edd">要求加強審查</option>
+            <option value="escalate">移交主管</option>
+          </select>
         </label>
-        <button disabled={!canAct || !trimmedEddReason} onClick={submitEdd}>
-          送出補件要求
-        </button>
-        {!canAct && <p id="aml-case-action-disabled-reason" role="note">目前狀態或角色不可要求補件</p>}
-        <label>
-          核定理由
-          <input
-            disabled={!canDecide}
-            title={!canDecide ? "目前狀態、角色或 maker-checker 規則不可核定" : undefined}
-            aria-label="核定理由"
-            aria-describedby={!canDecide ? "aml-case-decision-disabled-reason" : undefined}
-            value={decisionReason}
-            onChange={(event) => setDecisionReason(event.target.value)}
-          />
-        </label>
-        <button disabled={!canDecide || !trimmedDecisionReason} onClick={() => onApprove(trimmedDecisionReason)}>
-          核定解除
-        </button>
-        <button disabled={!canDecide || !trimmedDecisionReason} onClick={() => onDeny(trimmedDecisionReason)}>
-          核定限制
-        </button>
-        {!canDecide && <p id="aml-case-decision-disabled-reason" role="note">目前狀態、角色或 maker-checker 規則不可核定</p>}
-      </div>
+        <label>調查或處置理由<input disabled={busy} maxLength={80} value={reason} onChange={(event) => setReason(event.target.value)} required /></label>
+        <button type="submit" disabled={busy || !reason.trim()}>送出調查作業</button>
+      </form>}
+      {canDecide && <div className="m04-stack">
+        <label>核定或退回理由<input disabled={busy} maxLength={80} value={decisionReason} onChange={(event) => setDecisionReason(event.target.value)} /></label>
+        <div className="m04-buttons">
+          <button disabled={busy || !decisionReason.trim()} onClick={() => onReview("request_information", decisionReason.trim())}>退回補正</button>
+          <button disabled={busy || !decisionReason.trim()} onClick={() => onReview("approve", decisionReason.trim())}>核定解除</button>
+          <button disabled={busy || !decisionReason.trim()} onClick={() => onReview("deny", decisionReason.trim())}>核定限制</button>
+        </div>
+      </div>}
     </section>
   );
 }

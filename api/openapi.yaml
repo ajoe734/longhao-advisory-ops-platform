@@ -1924,56 +1924,6 @@ paths:
             schema:
               $ref: '#/components/schemas/KycDecisionRequest'
   /applications/{application_id}/suitability-assessments:
-    get:
-      operationId: list_suitability_assessments
-      summary: 依申請列出適合度評估歷史
-      tags:
-      - M03
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: application_id
-        required: true
-        schema: *id001
-      x-module: M03
-      x-allowed-roles:
-      - suitability_reviewer
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m03.list_suitability_assessments
-      x-idempotency-required: false
-      description: 僅回傳已驗證 tenant 內的不可變評估歷史；輸出採既有資料分級投影，不包含原問卷、規則計算細節或人工例外證據。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/SuitabilityAssessmentList'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
     post:
       operationId: assess_suitability
       summary: 適合度評估使用固定問卷與規則版本
@@ -2038,10 +1988,9 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/SuitabilityRequest'
-  /suitability-assessments/{assessment_id}:
     get:
-      operationId: get_suitability_assessment
-      summary: 取得單筆適合度評估
+      operationId: list_suitability_assessments
+      summary: 依申請列出適合度評估歷史
       tags:
       - M03
       security:
@@ -2049,30 +1998,26 @@ paths:
       parameters:
       - $ref: '#/components/parameters/CorrelationId'
       - in: path
-        name: assessment_id
+        name: application_id
         required: true
         schema: *id001
       x-module: M03
       x-allowed-roles:
       - suitability_reviewer
       x-resource-ownership: tenant_and_scope
-      x-audit-action: m03.get_suitability_assessment
+      x-audit-action: m03.list_suitability_assessments
       x-idempotency-required: false
-      description: 僅限適合度審查角色讀取；不同 tenant 的 assessment id 不揭露存在性。
+      description: 僅回傳已驗證 tenant 內的不可變評估歷史；輸出採既有資料分級投影，不包含原問卷、規則計算細節或人工例外證據。
       responses:
         '200':
           description: 成功
           headers:
             X-Correlation-Id:
               schema: *id001
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/SuitabilityAssessment'
+                $ref: '#/components/schemas/SuitabilityAssessmentList'
         '400':
           $ref: '#/components/responses/Error400'
         '401':
@@ -2347,6 +2292,141 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ScreeningCallback'
+  /aml/check-statuses:
+    get:
+      operationId: list_aml_check_statuses
+      summary: 查詢或依申請 ID 篩選中性檢核狀態
+      tags:
+      - M04
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - in: query
+        name: application_id
+        required: false
+        schema:
+          type: string
+          format: uuid
+      x-module: M04
+      x-allowed-roles:
+      - aml_officer
+      - aml_supervisor
+      - finance_operator
+      - finance_checker
+      - sales
+      - sales_supervisor
+      - cms_operator
+      - cms_supervisor
+      - service_agent
+      - service_supervisor
+      - analyst
+      - analyst_reviewer
+      - analyst_signer
+      - research_supervisor
+      - platform_admin
+      - internal_auditor
+      - contract_operator
+      - contract_supervisor
+      - company_acceptor
+      - kyc_reviewer
+      - suitability_reviewer
+      - suitability_authorizer
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m04.list_aml_check_statuses
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AmlCheckStatusList'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /aml/payment-referrals:
+    post:
+      operationId: refer_third_party_payment
+      summary: 財會以原交易引用提出受限轉介，僅回中性收件狀態
+      tags:
+      - M04
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M04
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m04.refer_third_party_payment
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AmlPaymentReferralReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AmlPaymentReferralRequest'
   /aml/cases:
     get:
       operationId: list_aml_cases
@@ -2367,6 +2447,13 @@ paths:
           type: string
           maxLength: 80
         description: 只允許該資源已定義state；不允許任意SQL語法。
+      - in: query
+        name: reference
+        required: false
+        schema:
+          type: string
+          format: uuid
+        description: 受限案件、申請或原付款 ID
       x-module: M04
       x-allowed-roles:
       - aml_officer
@@ -3396,98 +3483,7 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ReportCreate'
-  /reports/{report_id}:
-    get:
-      operationId: get_report
-      summary: 取得正式投顧報告與目前狀態
-      tags:
-      - M07
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: report_id
-        required: true
-        schema: *id001
-      x-module: M07
-      x-allowed-roles:
-      - analyst
-      - analyst_reviewer
-      - compliance_reviewer
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m07.get_report
-      x-idempotency-required: false
-      description: 僅回傳呼叫者租戶內的報告；platform_admin 不因平台角色取得此研究資料讀取權。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AdvisoryReport'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '422':
-          $ref: '#/components/responses/Error422'
   /reports/{report_id}/versions:
-    get:
-      operationId: list_report_versions
-      summary: 列出報告的不可覆寫版本
-      tags:
-      - M07
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: report_id
-        required: true
-        schema: *id001
-      - $ref: '#/components/parameters/Cursor'
-      - $ref: '#/components/parameters/Limit'
-      x-module: M07
-      x-allowed-roles:
-      - analyst
-      - analyst_reviewer
-      - compliance_reviewer
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m07.list_report_versions
-      x-idempotency-required: false
-      description: 依版號遞增排序；cursor 只可指向同一租戶、同一報告的既有版本。platform_admin 不可讀取。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ReportVersionPage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '422':
-          $ref: '#/components/responses/Error422'
     post:
       operationId: create_report_version
       summary: 建立不可覆寫的報告／訊息／受眾規則版本
@@ -3552,6 +3548,50 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ReportVersionCreate'
+    get:
+      operationId: list_report_versions
+      summary: 列出報告的不可覆寫版本
+      tags:
+      - M07
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: report_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      x-module: M07
+      x-allowed-roles:
+      - analyst
+      - analyst_reviewer
+      - compliance_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m07.list_report_versions
+      x-idempotency-required: false
+      description: 依版號遞增排序；cursor 只可指向同一租戶、同一報告的既有版本。platform_admin 不可讀取。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportVersionPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
   /report-versions/{report_version_id}:
     get:
       operationId: get_report_version
@@ -5358,182 +5398,6 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
-  /ownership/company-pool-policies:
-    post:
-      operationId: create_company_pool_policy
-      summary: 建立公司Pool中斷規則政策版本
-      tags:
-      - M11
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - $ref: '#/components/parameters/IdempotencyKey'
-      x-module: M11
-      x-allowed-roles:
-      - sales_supervisor
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m11.create_company_pool_policy
-      x-idempotency-required: true
-      description: 建立草稿版次；僅異位業務主管可核准，草稿不會成為生效政策或開啟自動回Pool。
-      responses:
-        '201':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-            Idempotency-Replayed:
-              schema: *id002
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CompanyPoolPolicyVersion'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CompanyPoolPolicyVersionCreate'
-  /ownership/company-pool-policies/{policy_id}/approval:
-    post:
-      operationId: approve_company_pool_policy
-      summary: 異位業務主管核准公司Pool政策版本
-      tags:
-      - M11
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: policy_id
-        required: true
-        schema: *id001
-      - $ref: '#/components/parameters/IdempotencyKey'
-      - $ref: '#/components/parameters/IfMatch'
-      x-module: M11
-      x-allowed-roles:
-      - sales_supervisor
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m11.approve_company_pool_policy
-      x-idempotency-required: true
-      description: 製作者不得自行核准；以政策版本強ETag作compare-and-set，核准後才成為可讀取的目前生效政策。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-            Idempotency-Replayed:
-              schema: *id002
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CompanyPoolPolicyVersion'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/CompanyPoolPolicyVersionApproval'
-  /ownership/company-pool-policies/current:
-    get:
-      operationId: get_current_company_pool_policy
-      summary: 讀取目前生效的公司Pool政策
-      tags:
-      - M11
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      x-module: M11
-      x-allowed-roles:
-      - sales_supervisor
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m11.get_current_company_pool_policy
-      x-idempotency-required: false
-      description: 僅回傳同tenant中版本最高且已核准的公司Pool政策；draft不會遮蔽既有生效版本。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CompanyPoolPolicyVersion'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
   /ownership/company-pool:
     get:
       operationId: list_company_pool
@@ -6638,56 +6502,6 @@ paths:
         '503':
           $ref: '#/components/responses/Error503'
   /service-cases/{case_id}/interactions:
-    get:
-      operationId: list_case_interactions
-      summary: 讀取案件跨通路互動時間軸
-      tags:
-      - M13
-      security:
-      - customerBearer: []
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: case_id
-        required: true
-        schema: *id001
-      - $ref: '#/components/parameters/Cursor'
-      - $ref: '#/components/parameters/Limit'
-      - $ref: '#/components/parameters/AsOf'
-      x-module: M13
-      x-allowed-roles:
-      - member
-      - service_agent
-      - service_supervisor
-      x-resource-ownership: self_or_authorized_staff
-      x-audit-action: m13.list_case_interactions
-      x-idempotency-required: false
-      description: 客戶僅能讀取本人案件的 inbound/outbound 摘要；internal 互動及原始內容、員工身分與研究參照不會回傳。
-      responses:
-        '200':
-          description: 依互動實際時間升冪的游標分頁；續頁沿用首頁 as_of。
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CaseInteractionTimelinePage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
     post:
       operationId: add_case_interaction
       summary: 記錄跨渠道互動與原始內容證據
@@ -6753,6 +6567,56 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CaseInteractionCreate'
+    get:
+      operationId: list_case_interactions
+      summary: 讀取案件跨通路互動時間軸
+      tags:
+      - M13
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: case_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      x-module: M13
+      x-allowed-roles:
+      - member
+      - service_agent
+      - service_supervisor
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m13.list_case_interactions
+      x-idempotency-required: false
+      description: 客戶僅能讀取本人案件的 inbound/outbound 摘要；internal 互動及原始內容、員工身分與研究參照不會回傳。
+      responses:
+        '200':
+          description: 依互動實際時間升冪的游標分頁；續頁沿用首頁 as_of。
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseInteractionTimelinePage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
   /service-cases/{case_id}/assignment:
     post:
       operationId: assign_service_case
@@ -7449,246 +7313,6 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ReconciliationResolution'
-  /operations/recovery:
-    get:
-      operationId: list_provider_recovery_cases
-      summary: 分域查詢原簽章、投遞及退款的外部狀態
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - name: kind
-        in: query
-        required: false
-        schema:
-          type: string
-          enum:
-          - signature
-          - delivery
-          - refund
-      - name: state
-        in: query
-        schema:
-          type: string
-          enum:
-          - waiting
-          - unknown
-          - failed
-          - succeeded
-          - closed
-      - name: q
-        in: query
-        schema:
-          type: string
-          maxLength: 160
-      - name: after
-        in: query
-        schema:
-          type: string
-          maxLength: 70
-      - $ref: '#/components/parameters/Limit'
-      x-module: M14
-      x-allowed-roles:
-      - analyst_signer
-      - analyst_reviewer
-      - compliance_reviewer
-      - delivery_operator
-      - finance_operator
-      - finance_checker
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.list_provider_recovery_cases
-      x-idempotency-required: false
-      description: 依原業務角色與租戶讀取已送出的原物件；各域權限互不傳遞。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RecoveryInboxPage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /operations/recovery/{original_id}:
-    get:
-      operationId: get_provider_recovery_case
-      summary: 查詢原業務狀態、回執及異常處理紀錄
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: original_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - name: kind
-        in: query
-        required: true
-        schema:
-          type: string
-          enum:
-          - signature
-          - delivery
-          - refund
-      x-module: M14
-      x-allowed-roles:
-      - analyst_signer
-      - analyst_reviewer
-      - compliance_reviewer
-      - delivery_operator
-      - finance_operator
-      - finance_checker
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.get_provider_recovery_case
-      x-idempotency-required: false
-      description: 只回傳原物件與最小必要證據，無連線憑證、目的地或原始 payload。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RecoveryCase'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /operations/recovery/{original_id}/actions:
-    post:
-      operationId: act_on_provider_recovery_case
-      summary: 查詢原筆 provider 結果或交接人工核對
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: original_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - $ref: '#/components/parameters/IdempotencyKey'
-      - $ref: '#/components/parameters/IfMatch'
-      - name: kind
-        in: query
-        required: true
-        schema:
-          type: string
-          enum:
-          - signature
-          - delivery
-          - refund
-      x-module: M14
-      x-allowed-roles:
-      - analyst_signer
-      - compliance_reviewer
-      - delivery_operator
-      - finance_operator
-      - finance_checker
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.act_on_provider_recovery_case
-      x-idempotency-required: true
-      description: 只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-            Idempotency-Replayed:
-              schema:
-                type: boolean
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/RecoveryCase'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RecoveryAction'
   /finance/revenue-runs:
     post:
       operationId: run_revenue_recognition
@@ -8224,62 +7848,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/AccountingExportPage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /finance/period-closes:
-    get:
-      operationId: list_period_closes
-      summary: 列出期間關帳的只讀就緒狀態
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - $ref: '#/components/parameters/Cursor'
-      - $ref: '#/components/parameters/Limit'
-      - $ref: '#/components/parameters/AsOf'
-      - $ref: '#/components/parameters/PeriodStart'
-      - $ref: '#/components/parameters/PeriodEnd'
-      - in: query
-        name: state
-        required: false
-        schema:
-          type: string
-          enum:
-          - blocked
-          - revenue_pending
-          - ready_for_export
-          - export_pending
-          - closed
-      x-module: M14
-      x-allowed-roles:
-      - finance_operator
-      - finance_checker
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.list_period_closes
-      x-idempotency-required: false
-      description: 此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PeriodClosePage'
         '400':
           $ref: '#/components/responses/Error400'
         '401':
@@ -9554,56 +9122,6 @@ paths:
             schema:
               $ref: '#/components/schemas/ControlExceptionActionRequest'
   /service-cases/{case_id}/responses:
-    get:
-      operationId: list_case_responses
-      summary: 讀取案件草稿、核准與回覆送達時間軸
-      tags:
-      - M13
-      security:
-      - customerBearer: []
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: case_id
-        required: true
-        schema: *id001
-      - $ref: '#/components/parameters/Cursor'
-      - $ref: '#/components/parameters/Limit'
-      - $ref: '#/components/parameters/AsOf'
-      x-module: M13
-      x-allowed-roles:
-      - member
-      - service_agent
-      - service_supervisor
-      x-resource-ownership: self_or_authorized_staff
-      x-audit-action: m13.list_case_responses
-      x-idempotency-required: false
-      description: 員工可讀草稿、核准與 dispatch 狀態；客戶只可讀本人已由 provider 確認 sent/delivered 的精確回覆文字、通路與送達時間，不會看到草稿、核准、hash 或 provider 證據。
-      responses:
-        '200':
-          description: 依草稿建立、核准或 dispatch 建立時間升冪的游標分頁；客戶回覆依 provider 確認寄送時間排序。
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CaseResponseTimelinePage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
     post:
       operationId: send_service_response
       summary: 核定精確草稿或低風險固定模板後由本平台送出客服回覆
@@ -9671,6 +9189,56 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseRequest'
+    get:
+      operationId: list_case_responses
+      summary: 讀取案件草稿、核准與回覆送達時間軸
+      tags:
+      - M13
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: case_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      x-module: M13
+      x-allowed-roles:
+      - member
+      - service_agent
+      - service_supervisor
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m13.list_case_responses
+      x-idempotency-required: false
+      description: 員工可讀草稿、核准與 dispatch 狀態；客戶只可讀本人已由 provider 確認 sent/delivered 的精確回覆文字、通路與送達時間，不會看到草稿、核准、hash 或 provider 證據。
+      responses:
+        '200':
+          description: 依草稿建立、核准或 dispatch 建立時間升冪的游標分頁；客戶回覆依 provider 確認寄送時間排序。
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseResponseTimelinePage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
   /service-responses/{response_id}:
     get:
       operationId: get_service_response
@@ -9858,6 +9426,557 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /suitability-assessments/{assessment_id}:
+    get:
+      operationId: get_suitability_assessment
+      summary: 取得單筆適合度評估
+      tags:
+      - M03
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: assessment_id
+        required: true
+        schema: *id001
+      x-module: M03
+      x-allowed-roles:
+      - suitability_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m03.get_suitability_assessment
+      x-idempotency-required: false
+      description: 僅限適合度審查角色讀取；不同 tenant 的 assessment id 不揭露存在性。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuitabilityAssessment'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /reports/{report_id}:
+    get:
+      operationId: get_report
+      summary: 取得正式投顧報告與目前狀態
+      tags:
+      - M07
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: report_id
+        required: true
+        schema: *id001
+      x-module: M07
+      x-allowed-roles:
+      - analyst
+      - analyst_reviewer
+      - compliance_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m07.get_report
+      x-idempotency-required: false
+      description: 僅回傳呼叫者租戶內的報告；platform_admin 不因平台角色取得此研究資料讀取權。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdvisoryReport'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+  /ownership/company-pool-policies:
+    post:
+      operationId: create_company_pool_policy
+      summary: 建立公司Pool中斷規則政策版本
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M11
+      x-allowed-roles:
+      - sales_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.create_company_pool_policy
+      x-idempotency-required: true
+      description: 建立草稿版次；僅異位業務主管可核准，草稿不會成為生效政策或開啟自動回Pool。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanyPoolPolicyVersion'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompanyPoolPolicyVersionCreate'
+  /ownership/company-pool-policies/{policy_id}/approval:
+    post:
+      operationId: approve_company_pool_policy
+      summary: 異位業務主管核准公司Pool政策版本
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: policy_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M11
+      x-allowed-roles:
+      - sales_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.approve_company_pool_policy
+      x-idempotency-required: true
+      description: 製作者不得自行核准；以政策版本強ETag作compare-and-set，核准後才成為可讀取的目前生效政策。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanyPoolPolicyVersion'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompanyPoolPolicyVersionApproval'
+  /ownership/company-pool-policies/current:
+    get:
+      operationId: get_current_company_pool_policy
+      summary: 讀取目前生效的公司Pool政策
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      x-module: M11
+      x-allowed-roles:
+      - sales_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.get_current_company_pool_policy
+      x-idempotency-required: false
+      description: 僅回傳同tenant中版本最高且已核准的公司Pool政策；draft不會遮蔽既有生效版本。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CompanyPoolPolicyVersion'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /finance/period-closes:
+    get:
+      operationId: list_period_closes
+      summary: 列出期間關帳的只讀就緒狀態
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - $ref: '#/components/parameters/PeriodStart'
+      - $ref: '#/components/parameters/PeriodEnd'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          enum:
+          - blocked
+          - revenue_pending
+          - ready_for_export
+          - export_pending
+          - closed
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_period_closes
+      x-idempotency-required: false
+      description: 此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeriodClosePage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /operations/recovery:
+    get:
+      operationId: list_provider_recovery_cases
+      summary: 分域查詢原簽章、投遞及退款的外部狀態
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - name: kind
+        in: query
+        required: false
+        schema: &id003
+          type: string
+          enum:
+          - signature
+          - delivery
+          - refund
+      - name: state
+        in: query
+        schema: &id010
+          type: string
+          enum:
+          - waiting
+          - unknown
+          - failed
+          - succeeded
+          - closed
+      - name: q
+        in: query
+        schema:
+          type: string
+          maxLength: 160
+      - name: after
+        in: query
+        schema:
+          type: string
+          maxLength: 70
+      - $ref: '#/components/parameters/Limit'
+      x-module: M14
+      x-allowed-roles:
+      - analyst_signer
+      - analyst_reviewer
+      - compliance_reviewer
+      - delivery_operator
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_provider_recovery_cases
+      x-idempotency-required: false
+      description: 依原業務角色與租戶讀取已送出的原物件；各域權限互不傳遞。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryInboxPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /operations/recovery/{original_id}:
+    get:
+      operationId: get_provider_recovery_case
+      summary: 查詢原業務狀態、回執及異常處理紀錄
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: original_id
+        required: true
+        schema: *id001
+      - &id004
+        name: kind
+        in: query
+        required: true
+        schema: *id003
+      x-module: M14
+      x-allowed-roles:
+      - analyst_signer
+      - analyst_reviewer
+      - compliance_reviewer
+      - delivery_operator
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_provider_recovery_case
+      x-idempotency-required: false
+      description: 只回傳原物件與最小必要證據，無連線憑證、目的地或原始 payload。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /operations/recovery/{original_id}/actions:
+    post:
+      operationId: act_on_provider_recovery_case
+      summary: 查詢原筆 provider 結果或交接人工核對
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: original_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      - *id004
+      x-module: M14
+      x-allowed-roles:
+      - analyst_signer
+      - compliance_reviewer
+      - delivery_operator
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.act_on_provider_recovery_case
+      x-idempotency-required: true
+      description: 只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryAction'
 components:
   securitySchemes:
     staffBearer:
@@ -9926,7 +10045,7 @@ components:
       in: query
       name: as_of
       required: false
-      schema: &id003
+      schema: &id005
         type: string
         format: date-time
         pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
@@ -10078,7 +10197,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        amount: &id006
+        amount: &id008
           type: string
           pattern: ^-?(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$
           description: 十進位字串，最多6位小數；禁止binary float算帳。
@@ -10113,7 +10232,7 @@ components:
         version:
           type: string
           maxLength: 128
-        checksum_sha256: &id004
+        checksum_sha256: &id006
           type: string
           pattern: ^[a-f0-9]{64}$
       required:
@@ -10169,7 +10288,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        effective_at: *id003
+        effective_at: *id005
       required:
       - assignee_id
       - reason_code
@@ -10185,7 +10304,7 @@ components:
           - accepted
           - duplicate
           - quarantined
-        received_at: *id003
+        received_at: *id005
         correlation_id: *id001
       required:
       - receipt_id
@@ -10198,7 +10317,7 @@ components:
       additionalProperties: false
       properties:
         asset_id: *id001
-        sha256: *id004
+        sha256: *id006
         media_type:
           type: string
           enum:
@@ -10253,11 +10372,11 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: &id005
+        version: &id007
           type: integer
           minimum: 1
-        created_at: *id003
-        updated_at: *id003
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10323,7 +10442,7 @@ components:
           - email
           - phone
         verified_proof_ref: *id001
-        proof_expires_at: *id003
+        proof_expires_at: *id005
       required:
       - provider
       - verified_proof_ref
@@ -10333,9 +10452,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10352,8 +10471,8 @@ components:
           - line
           - email
           - phone
-        subject_hash: *id004
-        verified_at: *id003
+        subject_hash: *id006
+        verified_at: *id005
         status:
           type: string
           enum:
@@ -10396,9 +10515,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10504,9 +10623,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10529,27 +10648,11 @@ components:
           - withdrawn
         customer_signed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         company_accepted_at:
           anyOf:
-          - *id003
-          - type: 'null'
-        customer_signature_id:
-          anyOf:
-          - *id001
-          - type: 'null'
-        kyc_submission_id:
-          anyOf:
-          - *id001
-          - type: 'null'
-        suitability_assessment_id:
-          anyOf:
-          - *id001
-          - type: 'null'
-        business_clearance_id:
-          anyOf:
-          - *id001
+          - *id005
           - type: 'null'
         kyc_status:
           type: string
@@ -10586,6 +10689,22 @@ components:
           anyOf:
           - *id001
           - type: 'null'
+        customer_signature_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        kyc_submission_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        suitability_assessment_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        business_clearance_id:
+          anyOf:
+          - *id001
+          - type: 'null'
       required:
       - id
       - tenant_id
@@ -10618,7 +10737,7 @@ components:
         document_version:
           type: string
           maxLength: 80
-        document_sha256: *id004
+        document_sha256: *id006
         granted: *id002
         evidence_asset_id: *id001
       required:
@@ -10633,9 +10752,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10651,9 +10770,9 @@ components:
         document_version:
           type: string
           maxLength: 80
-        document_sha256: *id004
+        document_sha256: *id006
         granted: *id002
-        recorded_at: *id003
+        recorded_at: *id005
         evidence_asset_id: *id001
       required:
       - id
@@ -10692,7 +10811,7 @@ components:
             maxLength: 80
           minItems: 1
           maxItems: 20
-        effective_from: *id003
+        effective_from: *id005
         acceptance_terms_version:
           type: string
           maxLength: 80
@@ -10710,9 +10829,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10743,7 +10862,7 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        effective_from: *id003
+        effective_from: *id005
         acceptance_terms_version:
           type: string
           maxLength: 80
@@ -10766,7 +10885,7 @@ components:
       additionalProperties: false
       properties:
         package_version_id: *id001
-        package_sha256: *id004
+        package_sha256: *id006
         electronic_signing_consent_id: *id001
         return_route:
           type: string
@@ -10784,9 +10903,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10808,7 +10927,7 @@ components:
           type: string
           format: uri
           pattern: ^https://
-        expires_at: *id003
+        expires_at: *id005
         status:
           type: string
           enum:
@@ -10839,10 +10958,10 @@ components:
           maxLength: 160
         application_id: *id001
         package_version_id: *id001
-        document_sha256: *id004
+        document_sha256: *id006
         signed_asset_id: *id001
-        signed_file_sha256: *id004
-        provider_signed_at: *id003
+        signed_file_sha256: *id006
+        provider_signed_at: *id005
         verification_evidence_asset_id: *id001
         result:
           type: string
@@ -10885,7 +11004,7 @@ components:
         business_clearance_id: *id001
         package_version_id: *id001
         customer_signature_id: *id001
-        intended_effective_at: *id003
+        intended_effective_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -10922,9 +11041,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10941,7 +11060,7 @@ components:
           - reject
           - request_changes
         actor_id: *id001
-        decided_at: *id003
+        decided_at: *id005
         decision_evidence_ids:
           type: array
           items: *id001
@@ -10949,7 +11068,7 @@ components:
           maxItems: 30
         intended_effective_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         contract_id:
           anyOf:
@@ -10975,9 +11094,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10998,26 +11117,26 @@ components:
           - suspended
           - expired
           - terminated
-        customer_signed_at: *id003
+        customer_signed_at: *id005
         company_accepted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         effective_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         service_starts_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         service_ends_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         terminated_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         service_selections:
           type: array
@@ -11055,35 +11174,6 @@ components:
       - terminated_at
       - service_selections
       - preceding_contract_id
-    ContractServiceRead:
-      type: object
-      additionalProperties: false
-      description: M02 contract.contract_service 的可開立發票讀取投影；status 為相應 entitlement 的目前安全狀態。
-      properties:
-        contract_service_id: *id001
-        service_code:
-          type: string
-          maxLength: 80
-        service_period_start: *id003
-        service_period_end: *id003
-        untaxed_service_amount:
-          $ref: '#/components/schemas/Money'
-        status:
-          type: string
-          enum:
-          - locked
-          - eligible
-          - active
-          - suspended
-          - expired
-          - revoked
-      required:
-      - contract_service_id
-      - service_code
-      - service_period_start
-      - service_period_end
-      - untaxed_service_amount
-      - status
     AmendmentRequest:
       type: object
       additionalProperties: false
@@ -11101,7 +11191,7 @@ components:
             $ref: '#/components/schemas/ServiceSelection'
           minItems: 1
           maxItems: 10
-        effective_at: *id003
+        effective_at: *id005
         opportunity_id:
           anyOf:
           - *id001
@@ -11115,8 +11205,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        requested_at: *id003
-        effective_at: *id003
+        requested_at: *id005
+        effective_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -11134,9 +11224,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11159,8 +11249,8 @@ components:
           - suspended
           - expired
           - revoked
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         last_decision_id: *id001
         restriction_codes:
           type: array
@@ -11192,7 +11282,7 @@ components:
         policy_version:
           type: string
           maxLength: 80
-        evaluation_at: *id003
+        evaluation_at: *id005
       required:
       - cause_event_id
       - policy_version
@@ -11202,9 +11292,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11237,7 +11327,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        decided_at: *id003
+        decided_at: *id005
       required:
       - id
       - tenant_id
@@ -11277,8 +11367,8 @@ components:
           - fail
           - expired
         record_id: *id001
-        record_version: *id005
-        evaluated_at: *id003
+        record_version: *id007
+        evaluated_at: *id005
       required:
       - gate
       - result
@@ -11295,7 +11385,7 @@ components:
         evidence_ref: *id001
         until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         customer_notice_template_version:
           type: string
@@ -11382,7 +11472,7 @@ components:
           answer_type:
             const: number
             type: string
-          number_value: *id006
+          number_value: *id008
         required:
         - question_id
         - answer_type
@@ -11410,7 +11500,7 @@ components:
           answer_type:
             const: date
             type: string
-          date_value: &id007
+          date_value: &id009
             type: string
             format: date
         required:
@@ -11424,9 +11514,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11457,7 +11547,7 @@ components:
           - type: 'null'
         answer_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         document_ids:
           type: array
@@ -11466,7 +11556,7 @@ components:
           maxItems: 30
         submitted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         reviewer_id:
           anyOf:
@@ -11474,11 +11564,11 @@ components:
           - type: 'null'
         reviewed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         next_review_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         missing_field_codes:
           type: array
@@ -11537,7 +11627,7 @@ components:
           type: integer
           minimum: 1
           maximum: 20971520
-        sha256: *id004
+        sha256: *id006
       required:
       - document_type
       - filename_extension
@@ -11553,7 +11643,7 @@ components:
           type: string
           format: uri
           pattern: ^https://
-        expires_at: *id003
+        expires_at: *id005
         max_size_bytes:
           type: integer
           maximum: 20971520
@@ -11630,7 +11720,7 @@ components:
           maxLength: 80
         next_review_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - decision
@@ -11677,7 +11767,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        next_review_due_at: *id003
+        next_review_due_at: *id005
       required:
       - kyc_submission_id
       - questionnaire_version
@@ -11694,9 +11784,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11730,8 +11820,8 @@ components:
           minItems: 0
           maxItems: 20
         assessed_by: *id001
-        assessed_at: *id003
-        next_review_due_at: *id003
+        assessed_at: *id005
+        next_review_due_at: *id005
       required:
       - id
       - tenant_id
@@ -11749,16 +11839,6 @@ components:
       - assessed_by
       - assessed_at
       - next_review_due_at
-    SuitabilityAssessmentList:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/SuitabilityAssessment'
-      required:
-      - items
     RefreshRequest:
       type: object
       additionalProperties: false
@@ -11774,7 +11854,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        due_at: *id003
+        due_at: *id005
         form_version:
           type: string
           maxLength: 80
@@ -11810,9 +11890,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11822,7 +11902,7 @@ components:
           minItems: 0
           maxItems: 40
         application_id: *id001
-        received_at: *id003
+        received_at: *id005
         state:
           type: string
           enum:
@@ -11881,9 +11961,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11913,17 +11993,19 @@ components:
           - possible_match
           - confirmed_match
           - error
+          - identity_conflict
+          - edd_required
         result_asset_id:
           anyOf:
           - *id001
           - type: 'null'
         screened_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         case_id:
           anyOf:
@@ -11958,7 +12040,7 @@ components:
         list_version:
           type: string
           maxLength: 160
-        screened_at: *id003
+        screened_at: *id005
         result:
           type: string
           enum:
@@ -11966,8 +12048,10 @@ components:
           - possible_match
           - confirmed_match
           - error
+          - identity_conflict
+          - edd_required
         restricted_result_asset_id: *id001
-        result_sha256: *id004
+        result_sha256: *id006
       required:
       - event_id
       - screening_id
@@ -11983,9 +12067,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11999,7 +12083,7 @@ components:
         screening_ids:
           type: array
           items: *id001
-          minItems: 1
+          minItems: 0
           maxItems: 50
         state:
           type: string
@@ -12025,11 +12109,31 @@ components:
           items: *id001
           minItems: 0
           maxItems: 100
-        opened_at: *id003
+        opened_at: *id005
         next_review_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        evidence_previews:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCaseEvidencePreview'
+        screenings:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCaseScreening'
+        third_party_payments:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlThirdPartyPaymentReference'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCaseActionEntry'
       required:
       - id
       - tenant_id
@@ -12046,6 +12150,142 @@ components:
       - restricted_evidence_ids
       - opened_at
       - next_review_due_at
+    AmlCaseScreening:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        provider:
+          type: string
+          maxLength: 160
+        list_version:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        result:
+          type: string
+          enum:
+          - possible_match
+          - confirmed_match
+          - identity_conflict
+          - edd_required
+        policy_version:
+          type: string
+          maxLength: 80
+        screened_at: *id005
+        result_asset_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - id
+      - provider
+      - list_version
+      - result
+      - policy_version
+      - screened_at
+      - result_asset_id
+    AmlCaseEvidencePreview:
+      type: object
+      additionalProperties: false
+      properties:
+        asset_id: *id001
+        text:
+          type: string
+          maxLength: 4000
+      required:
+      - asset_id
+      - text
+    AmlCaseActionEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        actor_id: *id001
+        action:
+          type: string
+          maxLength: 80
+        reason_code:
+          type: string
+          maxLength: 80
+        occurred_at: *id005
+        note_asset_id: *id001
+      required:
+      - id
+      - actor_id
+      - action
+      - reason_code
+      - occurred_at
+      - note_asset_id
+    AmlThirdPartyPaymentReference:
+      type: object
+      additionalProperties: false
+      properties:
+        original_payment_id: *id001
+        policy_version:
+          type: string
+          maxLength: 80
+      required:
+      - original_payment_id
+      - policy_version
+    AmlCheckStatus:
+      type: object
+      additionalProperties: false
+      properties:
+        application_id: *id001
+        status:
+          type: string
+          enum:
+          - pending
+          - approved
+          - denied
+      required:
+      - application_id
+      - status
+    AmlCheckStatusList:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCheckStatus'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - *id001
+          - type: 'null'
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            enum:
+            - refer_third_party_payment
+          minItems: 0
+          maxItems: 1
+      required:
+      - items
+      - next_cursor
+      - allowed_actions
+    AmlPaymentReferralRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        original_payment_id: *id001
+      required:
+      - original_payment_id
+    AmlPaymentReferralReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+          - received
+      required:
+      - status
     AmlActionRequest:
       type: object
       additionalProperties: false
@@ -12069,7 +12309,7 @@ components:
           maxItems: 30
         due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - action
@@ -12105,7 +12345,7 @@ components:
           - type: 'null'
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - decision
@@ -12118,9 +12358,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12140,11 +12380,11 @@ components:
           - expired
         decided_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         policy_version:
           type: string
@@ -12190,18 +12430,18 @@ components:
           - type: 'null'
         artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
-        artifact_content_sha256: *id004
+        artifact_content_sha256: *id006
         evidence_bundle_refs:
           type: array
           items:
             $ref: '#/components/schemas/ExternalRef'
           minItems: 1
           maxItems: 100
-        source_created_at: *id003
-        source_available_at: *id003
+        source_created_at: *id005
+        source_available_at: *id005
         source_committed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         data_scope:
           type: string
@@ -12228,9 +12468,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12247,7 +12487,7 @@ components:
           - analyst_initiated
         artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
-        artifact_content_sha256: *id004
+        artifact_content_sha256: *id006
         evidence_bundle_refs:
           type: array
           items:
@@ -12262,9 +12502,9 @@ components:
           - accepted
           - quarantined
           - rejected
-        source_created_at: *id003
-        source_available_at: *id003
-        received_at: *id003
+        source_created_at: *id005
+        source_available_at: *id005
+        received_at: *id005
         review_case_id:
           anyOf:
           - *id001
@@ -12298,7 +12538,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        observed_content_sha256: *id004
+        observed_content_sha256: *id006
         evidence_access_confirmed: *id002
         license_scope_confirmed: *id002
         source_snapshot_asset_id: *id001
@@ -12313,9 +12553,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12409,9 +12649,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12455,7 +12695,7 @@ components:
         conversation_id: *id001
         base_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
-        base_content_sha256: *id004
+        base_content_sha256: *id006
         instructions:
           type: string
           maxLength: 12000
@@ -12485,9 +12725,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12515,12 +12755,12 @@ components:
           - type: 'null'
         result_content_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         requested_by: *id001
         completed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -12553,14 +12793,14 @@ components:
           - type: 'null'
         result_content_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         status:
           type: string
           enum:
           - completed
           - failed
-        completed_at: *id003
+        completed_at: *id005
         transcript_snapshot_asset_id: *id001
       required:
       - event_id
@@ -12629,9 +12869,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12700,7 +12940,7 @@ components:
         body:
           type: string
           maxLength: 12000
-        body_sha256: *id004
+        body_sha256: *id006
         template_version:
           type: string
           maxLength: 80
@@ -12738,7 +12978,7 @@ components:
         restriction_policy_version:
           type: string
           maxLength: 80
-        audience_policy_sha256: *id004
+        audience_policy_sha256: *id006
       required:
       - policy_id
       - policy_version
@@ -12754,7 +12994,7 @@ components:
         source_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
         report_asset_id: *id001
-        report_content_sha256: *id004
+        report_content_sha256: *id006
         evidence_snapshot_asset_ids:
           type: array
           items: *id001
@@ -12773,8 +13013,8 @@ components:
           maxItems: 8
         audience_policy:
           $ref: '#/components/schemas/AudiencePolicy'
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         supersedes_version_id:
           anyOf:
           - *id001
@@ -12796,9 +13036,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12808,23 +13048,23 @@ components:
           minItems: 0
           maxItems: 40
         report_id: *id001
-        version_number: *id005
+        version_number: *id007
         source_candidate_id: *id001
         source_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
         report_asset_id: *id001
-        report_content_sha256: *id004
+        report_content_sha256: *id006
         bundle_manifest_asset_id:
           anyOf:
           - *id001
           - type: 'null'
         bundle_manifest_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         signed_file_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         state:
           type: string
@@ -12845,20 +13085,15 @@ components:
           maxItems: 8
         audience_policy:
           $ref: '#/components/schemas/AudiencePolicy'
-        recommendation_version_ids:
-          type: array
-          items: *id001
-          minItems: 1
-          maxItems: 50
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         frozen_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         signed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         signature_id:
           anyOf:
@@ -12869,6 +13104,11 @@ components:
           items: *id001
           minItems: 0
           maxItems: 10
+        recommendation_version_ids:
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 50
       required:
       - id
       - tenant_id
@@ -12894,32 +13134,6 @@ components:
       - signed_at
       - signature_id
       - required_review_ids
-    ReportVersionPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/ReportVersion'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-      - total_estimate
     ReportReviewRequest:
       type: object
       additionalProperties: false
@@ -12935,8 +13149,8 @@ components:
           - approve
           - request_changes
           - reject
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         review_policy_version:
           type: string
           maxLength: 80
@@ -12958,9 +13172,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12982,9 +13196,9 @@ components:
           - request_changes
           - reject
         reviewer_id: *id001
-        reviewed_at: *id003
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        reviewed_at: *id005
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         checklist_result_asset_id: *id001
       required:
       - id
@@ -13005,8 +13219,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         required_review_ids:
           type: array
           items: *id001
@@ -13024,8 +13238,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         credential_id: *id001
         required_review_ids:
           type: array
@@ -13051,14 +13265,14 @@ components:
           type: string
           maxLength: 160
         report_version_id: *id001
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         signed_asset_id: *id001
-        signed_file_sha256: *id004
+        signed_file_sha256: *id006
         signer_subject_ref:
           type: string
           maxLength: 256
-        signed_at: *id003
+        signed_at: *id005
         verification_evidence_asset_id: *id001
         verification_result:
           type: string
@@ -13103,7 +13317,7 @@ components:
           type: string
           maxLength: 80
         evidence_asset_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         notify_recipients: *id002
       required:
       - reason_code
@@ -13116,9 +13330,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13132,7 +13346,7 @@ components:
           type: string
           maxLength: 80
         evidence_asset_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         revoked_by: *id001
         publication_withdrawal_event_id: *id001
       required:
@@ -13169,9 +13383,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13226,8 +13440,8 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         supersedes_version_id:
           anyOf:
           - *id001
@@ -13244,16 +13458,17 @@ components:
       - valid_from
       - valid_until
       - source_candidate_id
-      description: 支援循環建立時，呼叫端可先提供 client_version_id（UUID）給 M07 manifest 引用；M08 會以該 UUID 建立版本，重複使用在同一 tenant 回 409。正式建立仍必須帶至少一個 supporting_report_version_id，且該 M07 版本的 immutable manifest 必須列出同一 UUID。
+      description: 支援循環建立時，呼叫端可先提供 client_version_id（UUID）給 M07 manifest 引用；M08 會以該 UUID 建立版本，重複使用在同一 tenant 回 409。正式建立仍必須帶至少一個
+        supporting_report_version_id，且該 M07 版本的 immutable manifest 必須列出同一 UUID。
     RecommendationVersion:
       type: object
       additionalProperties: false
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13263,7 +13478,7 @@ components:
           minItems: 0
           maxItems: 40
         series_id: *id001
-        version_number: *id005
+        version_number: *id007
         action:
           type: string
           enum:
@@ -13286,8 +13501,8 @@ components:
           - signed
           - expired
           - withdrawn
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         supersedes_version_id:
           anyOf:
           - *id001
@@ -13314,9 +13529,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13332,7 +13547,7 @@ components:
           items: *id001
           minItems: 1
           maxItems: 50
-        bundle_manifest_sha256: *id004
+        bundle_manifest_sha256: *id006
         state:
           type: string
           enum:
@@ -13350,9 +13565,9 @@ components:
           minimum: 0
         published_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
-        valid_until: *id003
+        valid_until: *id005
         correction_publication_id:
           anyOf:
           - *id001
@@ -13429,14 +13644,14 @@ components:
         approved_text:
           type: string
           maxLength: 12000
-        body_sha256: *id004
+        body_sha256: *id006
         report_version_ids:
           type: array
           items: *id001
           minItems: 1
           maxItems: 20
-        published_at: *id003
-        valid_until: *id003
+        published_at: *id005
+        valid_until: *id005
         state:
           type: string
           enum:
@@ -13468,8 +13683,8 @@ components:
           type: string
           format: uri
           pattern: ^https://
-        expires_at: *id003
-        content_sha256: *id004
+        expires_at: *id005
+        content_sha256: *id006
         audit_access_id: *id001
       required:
       - report_version_id
@@ -13501,9 +13716,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13573,9 +13788,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13618,9 +13833,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13638,7 +13853,7 @@ components:
           - line
           - sms
           - email
-        content_sha256: *id004
+        content_sha256: *id006
         state:
           type: string
           enum:
@@ -13660,19 +13875,19 @@ components:
           minimum: 0
         accepted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         sent_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         delivered_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         read_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         read_capability:
           type: string
@@ -13732,7 +13947,7 @@ components:
           - delivered
           - failed
           - read
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         provider_receipt_asset_id: *id001
       required:
       - event_id
@@ -13800,7 +14015,7 @@ components:
           type: string
           maxLength: 80
         owner_id: *id001
-        due_at: *id003
+        due_at: *id005
       required:
       - customer_id
       - type
@@ -13814,9 +14029,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13852,10 +14067,10 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        due_at: *id003
+        due_at: *id005
         converted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -13885,7 +14100,7 @@ components:
           - needs_resolution
           - proposal
           - follow_up
-        occurred_at: *id003
+        occurred_at: *id005
         customer_response_evidence_id:
           anyOf:
           - *id001
@@ -13897,7 +14112,7 @@ components:
         next_action:
           type: string
           maxLength: 500
-        next_action_due_at: *id003
+        next_action_due_at: *id005
         outcome:
           type: string
           enum:
@@ -13921,9 +14136,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13944,7 +14159,7 @@ components:
           - needs_resolution
           - proposal
           - follow_up
-        occurred_at: *id003
+        occurred_at: *id005
         evidence_asset_id: *id001
         qualifies_for_attribution: *id002
         attribution_review_reason:
@@ -13982,7 +14197,7 @@ components:
           - renewal_offer
           - upgrade_assessment
           - resolve_issue
-        due_at: *id003
+        due_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -14000,9 +14215,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14034,7 +14249,7 @@ components:
         action_type:
           type: string
           maxLength: 80
-        due_at: *id003
+        due_at: *id005
         state:
           type: string
           enum:
@@ -14117,9 +14332,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14159,7 +14374,7 @@ components:
           maxItems: 50
         decision_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         finance_transaction_ref: *id001
       required:
@@ -14228,7 +14443,7 @@ components:
         reason_ref: *id001
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - customer_id
@@ -14242,9 +14457,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14271,7 +14486,7 @@ components:
         active: *id002
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -14311,8 +14526,8 @@ components:
         service_code:
           type: string
           maxLength: 80
-        period_start: *id007
-        period_end: *id007
+        period_start: *id009
+        period_end: *id009
       required:
       - stage
       - count
@@ -14330,104 +14545,22 @@ components:
             $ref: '#/components/schemas/FunnelMetric'
           minItems: 0
           maxItems: 500
-        as_of: *id003
+        as_of: *id005
         attribution_policy_version:
           type: string
           maxLength: 80
-        data_complete_through: *id003
+        data_complete_through: *id005
       required:
       - items
       - as_of
       - attribution_policy_version
       - data_complete_through
-    CompanyPoolPolicyVersionCreate:
-      type: object
-      additionalProperties: false
-      properties:
-        lapse_days:
-          type: integer
-          minimum: 1
-        departure_immediate:
-          type: boolean
-      required:
-      - lapse_days
-      - departure_immediate
-    CompanyPoolPolicyVersionApproval:
-      type: object
-      additionalProperties: false
-      properties:
-        decision:
-          type: string
-          const: approve
-      required:
-      - decision
-    CompanyPoolPolicyVersion:
-      type: object
-      additionalProperties: false
-      properties:
-        id: *id001
-        tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
-        allowed_actions:
-          type: array
-          items:
-            type: string
-            maxLength: 100
-            description: 後端依角色、狀態、資格與SoD計算的operation_id
-          minItems: 0
-          maxItems: 40
-        policy_code:
-          type: string
-          const: company_pool_lapse
-        policy_version:
-          type: string
-          maxLength: 80
-        approval_status:
-          type: string
-          enum:
-          - draft
-          - approved
-        lapse_basis:
-          type: string
-          const: proposed_all_paid_services_ended
-        lapse_days:
-          type: integer
-          minimum: 1
-        departure_immediate:
-          type: boolean
-        proposed_by: *id001
-        approved_by:
-          anyOf:
-          - *id001
-          - type: 'null'
-        approved_at:
-          anyOf:
-          - *id003
-          - type: 'null'
-      required:
-      - id
-      - tenant_id
-      - version
-      - created_at
-      - updated_at
-      - allowed_actions
-      - policy_code
-      - policy_version
-      - approval_status
-      - lapse_basis
-      - lapse_days
-      - departure_immediate
-      - proposed_by
-      - approved_by
-      - approved_at
     MaintenanceAssignmentRequest:
       type: object
       additionalProperties: false
       properties:
         salesperson_id: *id001
-        effective_from: *id003
+        effective_from: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -14449,9 +14582,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14462,10 +14595,10 @@ components:
           maxItems: 40
         customer_id: *id001
         salesperson_id: *id001
-        valid_from: *id003
+        valid_from: *id005
         valid_until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         reason_code:
           type: string
@@ -14505,9 +14638,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14517,7 +14650,7 @@ components:
           minItems: 0
           maxItems: 40
         customer_id: *id001
-        entered_at: *id003
+        entered_at: *id005
         entry_reason:
           type: string
           enum:
@@ -14527,7 +14660,7 @@ components:
           - manual_release
         paid_service_lapse_started_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         state:
           type: string
@@ -14561,7 +14694,7 @@ components:
       additionalProperties: false
       properties:
         salesperson_id: *id001
-        first_contact_due_at: *id003
+        first_contact_due_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -14574,7 +14707,7 @@ components:
       additionalProperties: false
       properties:
         employee_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         hr_evidence_asset_id: *id001
         reason_code:
           type: string
@@ -14590,7 +14723,7 @@ components:
       properties:
         departure_id: *id001
         employee_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         assignments_closed:
           type: integer
           minimum: 0
@@ -14609,7 +14742,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        as_of: *id003
+        as_of: *id005
         policy_version:
           type: string
           maxLength: 80
@@ -14663,10 +14796,10 @@ components:
         policy_code:
           type: string
           maxLength: 80
-        effective_from: *id003
+        effective_from: *id005
         effective_until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         base_pool_rate:
           anyOf:
@@ -14752,9 +14885,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14773,10 +14906,10 @@ components:
           - proposed
           - approved
           - retired
-        effective_from: *id003
+        effective_from: *id005
         effective_until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         base_pool_rate:
           anyOf:
@@ -14807,14 +14940,14 @@ components:
           - zero_unless_continuous_auto
           - approved_custom_rule
         full_policy_asset_id: *id001
-        policy_sha256: *id004
+        policy_sha256: *id006
         approved_by:
           anyOf:
           - *id001
           - type: 'null'
         approved_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         unresolved_parameters:
           type: array
@@ -14853,12 +14986,12 @@ components:
           enum:
           - approve
           - reject
-        policy_sha256: *id004
+        policy_sha256: *id006
         approved_base_pool_rate:
           type: string
           pattern: ^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$
         parameter_decision_evidence_asset_id: *id001
-        effective_from: *id003
+        effective_from: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -14874,9 +15007,9 @@ components:
       additionalProperties: false
       properties:
         policy_id: *id001
-        period_start: *id007
-        period_end: *id007
-        revenue_cutoff_at: *id003
+        period_start: *id009
+        period_end: *id009
+        revenue_cutoff_at: *id005
         recognition_ids:
           type: array
           items: *id001
@@ -14900,12 +15033,12 @@ components:
         customer_id: *id001
         basis:
           $ref: '#/components/schemas/Money'
-        base_pool_rate: *id006
+        base_pool_rate: *id008
         base_pool:
           $ref: '#/components/schemas/Money'
-        marketing_share: *id006
-        marketing_age_coefficient: *id006
-        sales_share: *id006
+        marketing_share: *id008
+        marketing_age_coefficient: *id008
+        sales_share: *id008
         marketing_award:
           $ref: '#/components/schemas/Money'
         sales_award:
@@ -14988,9 +15121,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15000,9 +15133,9 @@ components:
           minItems: 0
           maxItems: 40
         policy_id: *id001
-        period_start: *id007
-        period_end: *id007
-        revenue_cutoff_at: *id003
+        period_start: *id009
+        period_end: *id009
+        revenue_cutoff_at: *id005
         state:
           type: string
           enum:
@@ -15062,9 +15195,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15139,9 +15272,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15208,9 +15341,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15242,7 +15375,7 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        control_sha256: *id004
+        control_sha256: *id006
       required:
       - id
       - tenant_id
@@ -15324,9 +15457,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15387,8 +15520,8 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        first_response_due_at: *id003
-        resolution_due_at: *id003
+        first_response_due_at: *id005
+        resolution_due_at: *id005
         sla_paused_reason:
           anyOf:
           - type: string
@@ -15445,7 +15578,7 @@ components:
           - inbound
           - outbound
           - internal
-        occurred_at: *id003
+        occurred_at: *id005
         content_asset_id: *id001
         summary:
           type: string
@@ -15471,9 +15604,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15497,7 +15630,7 @@ components:
           - inbound
           - outbound
           - internal
-        occurred_at: *id003
+        occurred_at: *id005
         recorded_by: *id001
         content_asset_id: *id001
         summary:
@@ -15523,170 +15656,6 @@ components:
       - content_asset_id
       - summary
       - publication_reference_ids
-    CustomerCaseInteraction:
-      type: object
-      additionalProperties: false
-      description: 本人案件可公開的互動摘要；絕不包含原始內容資產、員工身分或內部／研究參照。
-      properties:
-        id: *id001
-        case_id: *id001
-        channel:
-          type: string
-          enum:
-          - web
-          - line
-          - email
-          - phone
-          - onsite
-        direction:
-          type: string
-          enum:
-          - inbound
-          - outbound
-        occurred_at: *id003
-        summary:
-          type: string
-          maxLength: 4000
-      required:
-      - id
-      - case_id
-      - channel
-      - direction
-      - occurred_at
-      - summary
-    CaseInteractionTimelineItem:
-      oneOf:
-      - $ref: '#/components/schemas/CaseInteraction'
-      - $ref: '#/components/schemas/CustomerCaseInteraction'
-    CaseResponseTimelineItem:
-      type: object
-      additionalProperties: false
-      description: 內部案件回覆流程事件；每筆只承載 draft、approval 或 response 其中一種。
-      properties:
-        id: *id001
-        record_type:
-          type: string
-          enum:
-          - draft
-          - approval
-          - response
-        occurred_at: *id003
-        channel:
-          anyOf:
-          - type: string
-            enum:
-            - web
-            - line
-            - sms
-            - email
-          - type: 'null'
-        draft:
-          anyOf:
-          - $ref: '#/components/schemas/ResponseDraft'
-          - type: 'null'
-        approval:
-          anyOf:
-          - $ref: '#/components/schemas/ServiceResponseApproval'
-          - type: 'null'
-        response:
-          anyOf:
-          - $ref: '#/components/schemas/ServiceResponse'
-          - type: 'null'
-      required:
-      - id
-      - record_type
-      - occurred_at
-      - channel
-      - draft
-      - approval
-      - response
-      allOf:
-      - if:
-          properties:
-            record_type:
-              const: draft
-          required:
-          - record_type
-        then:
-          properties:
-            draft:
-              $ref: '#/components/schemas/ResponseDraft'
-            approval:
-              type: 'null'
-            response:
-              type: 'null'
-      - if:
-          properties:
-            record_type:
-              const: approval
-          required:
-          - record_type
-        then:
-          properties:
-            draft:
-              type: 'null'
-            approval:
-              $ref: '#/components/schemas/ServiceResponseApproval'
-            response:
-              type: 'null'
-      - if:
-          properties:
-            record_type:
-              const: response
-          required:
-          - record_type
-        then:
-          properties:
-            draft:
-              type: 'null'
-            approval:
-              type: 'null'
-            response:
-              $ref: '#/components/schemas/ServiceResponse'
-    CustomerCaseResponseTimelineItem:
-      type: object
-      additionalProperties: false
-      description: 本人已確認對外送出的精確回覆；不包含草稿／核准／雜湊／provider 證據。
-      properties:
-        id: *id001
-        case_id: *id001
-        occurred_at: *id003
-        channel:
-          type: string
-          enum:
-          - web
-          - line
-          - sms
-          - email
-        state:
-          type: string
-          enum:
-          - sent
-          - delivered
-        text:
-          type: string
-          maxLength: 12000
-        sent_at:
-          anyOf:
-          - *id003
-          - type: 'null'
-        delivered_at:
-          anyOf:
-          - *id003
-          - type: 'null'
-      required:
-      - id
-      - case_id
-      - occurred_at
-      - channel
-      - state
-      - text
-      - sent_at
-      - delivered_at
-    CaseResponseTimelineItemView:
-      oneOf:
-      - $ref: '#/components/schemas/CaseResponseTimelineItem'
-      - $ref: '#/components/schemas/CustomerCaseResponseTimelineItem'
     CaseEscalationRequest:
       type: object
       additionalProperties: false
@@ -15702,7 +15671,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        due_at: *id003
+        due_at: *id005
         minimum_necessary_context_asset_id: *id001
       required:
       - target_queue
@@ -15748,9 +15717,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15820,7 +15789,7 @@ components:
           - type: 'null'
         follow_up_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - resolution_code
@@ -15834,8 +15803,8 @@ components:
         service_code:
           type: string
           maxLength: 80
-        service_period_start: *id007
-        service_period_end: *id007
+        service_period_start: *id009
+        service_period_end: *id009
         quantity:
           type: integer
           minimum: 1
@@ -15850,41 +15819,6 @@ components:
           type: string
           maxLength: 80
       required:
-      - contract_service_id
-      - service_code
-      - service_period_start
-      - service_period_end
-      - quantity
-      - untaxed_service_amount
-      - tax_amount
-      - tax_code
-      - tax_mapping_version
-    InvoiceLine:
-      type: object
-      additionalProperties: false
-      properties:
-        invoice_line_id: *id001
-        contract_service_id: *id001
-        service_code:
-          type: string
-          maxLength: 80
-        service_period_start: *id007
-        service_period_end: *id007
-        quantity:
-          type: integer
-          minimum: 1
-        untaxed_service_amount:
-          $ref: '#/components/schemas/Money'
-        tax_amount:
-          $ref: '#/components/schemas/Money'
-        tax_code:
-          type: string
-          maxLength: 40
-        tax_mapping_version:
-          type: string
-          maxLength: 80
-      required:
-      - invoice_line_id
       - contract_service_id
       - service_code
       - service_period_start
@@ -15900,8 +15834,8 @@ components:
       properties:
         customer_id: *id001
         contract_id: *id001
-        invoice_date: *id007
-        due_date: *id007
+        invoice_date: *id009
+        due_date: *id009
         lines:
           type: array
           items:
@@ -15927,9 +15861,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15940,8 +15874,8 @@ components:
           maxItems: 40
         customer_id: *id001
         contract_id: *id001
-        invoice_date: *id007
-        due_date: *id007
+        invoice_date: *id009
+        due_date: *id009
         state:
           type: string
           enum:
@@ -16012,9 +15946,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16041,7 +15975,7 @@ components:
           pattern: ^https://
         amount:
           $ref: '#/components/schemas/Money'
-        expires_at: *id003
+        expires_at: *id005
       required:
       - id
       - tenant_id
@@ -16073,7 +16007,7 @@ components:
           - disputed
         amount:
           $ref: '#/components/schemas/Money'
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         evidence_asset_id: *id001
       required:
       - event_id
@@ -16093,9 +16027,9 @@ components:
         batch_ref:
           type: string
           maxLength: 160
-        settlement_date: *id007
+        settlement_date: *id009
         statement_asset_id: *id001
-        statement_sha256: *id004
+        statement_sha256: *id006
         declared_gross:
           $ref: '#/components/schemas/Money'
         declared_fee:
@@ -16125,9 +16059,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16150,7 +16084,7 @@ components:
           - matched
           - exceptions
           - rejected
-        settlement_date: *id007
+        settlement_date: *id009
         matched_count:
           type: integer
           minimum: 0
@@ -16185,9 +16119,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16272,12 +16206,12 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period_start: *id007
-        period_end: *id007
+        period_start: *id009
+        period_end: *id009
         recognition_policy_version:
           type: string
           maxLength: 80
-        cutoff_at: *id003
+        cutoff_at: *id005
         dry_run: *id002
       required:
       - period_start
@@ -16291,9 +16225,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16302,8 +16236,8 @@ components:
             description: 後端依角色、狀態、資格與SoD計算的operation_id
           minItems: 0
           maxItems: 40
-        period_start: *id007
-        period_end: *id007
+        period_start: *id009
+        period_end: *id009
         recognition_policy_version:
           type: string
           maxLength: 80
@@ -16331,7 +16265,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 10000
-        calculation_manifest_sha256: *id004
+        calculation_manifest_sha256: *id006
       required:
       - id
       - tenant_id
@@ -16412,9 +16346,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16464,7 +16398,7 @@ components:
           - type: 'null'
         confirmed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -16520,7 +16454,7 @@ components:
           - pending
         amount:
           $ref: '#/components/schemas/Money'
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         evidence_asset_id: *id001
       required:
       - event_id
@@ -16534,8 +16468,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period_start: *id007
-        period_end: *id007
+        period_start: *id009
+        period_end: *id009
         journal_ids:
           type: array
           items: *id001
@@ -16565,9 +16499,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16585,8 +16519,6 @@ components:
           - partially_acknowledged
           - acknowledged
           - failed
-        period_start: *id007
-        period_end: *id007
         account_mapping_version:
           type: string
           maxLength: 80
@@ -16606,13 +16538,15 @@ components:
           - type: 'null'
         export_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         acknowledgement_ref:
           anyOf:
           - type: string
             maxLength: 160
           - type: 'null'
+        period_start: *id009
+        period_end: *id009
       required:
       - id
       - tenant_id
@@ -16639,7 +16573,7 @@ components:
         external_batch_ref:
           type: string
           maxLength: 160
-        export_sha256: *id004
+        export_sha256: *id006
         status:
           type: string
           enum:
@@ -16674,9 +16608,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16702,7 +16636,7 @@ components:
           type: string
           maxLength: 80
         aggregate_id: *id001
-        occurred_at: *id003
+        occurred_at: *id005
         correlation_id: *id001
         outcome:
           type: string
@@ -16717,11 +16651,11 @@ components:
           maxItems: 50
         before_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         after_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         classification:
           type: string
@@ -16772,7 +16706,7 @@ components:
           - litigation
         include_restricted_aml: *id002
         approval_record_id: *id001
-        expires_at: *id003
+        expires_at: *id005
       required:
       - scope
       - subject_id
@@ -16786,9 +16720,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16819,9 +16753,9 @@ components:
           - type: 'null'
         manifest_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
-        expires_at: *id003
+        expires_at: *id005
         requester_id: *id001
       required:
       - id
@@ -16860,7 +16794,7 @@ components:
           type: string
           maxLength: 80
         authority_evidence_asset_id: *id001
-        review_due_at: *id003
+        review_due_at: *id005
       required:
       - scope
       - subject_ids
@@ -16873,9 +16807,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16902,7 +16836,7 @@ components:
           maxLength: 80
         authority_evidence_asset_id: *id001
         created_by: *id001
-        review_due_at: *id003
+        review_due_at: *id005
       required:
       - id
       - tenant_id
@@ -16940,7 +16874,7 @@ components:
           minItems: 1
           maxItems: 50
         remediation_owner_id: *id001
-        due_at: *id003
+        due_at: *id005
       required:
       - control_code
       - severity
@@ -16954,9 +16888,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16984,7 +16918,7 @@ components:
           - closed
           - reopened
         remediation_owner_id: *id001
-        due_at: *id003
+        due_at: *id005
         closed_by:
           anyOf:
           - *id001
@@ -17029,7 +16963,7 @@ components:
           - type: 'null'
         scanned_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         classification:
           type: string
@@ -17052,7 +16986,7 @@ components:
         external_batch_ref:
           type: string
           maxLength: 160
-        control_sha256: *id004
+        control_sha256: *id006
         status:
           type: string
           enum:
@@ -17087,7 +17021,7 @@ components:
           enum:
           - approve
           - reject
-        calculation_manifest_sha256: *id004
+        calculation_manifest_sha256: *id006
         reason_code:
           type: string
           maxLength: 80
@@ -17106,7 +17040,7 @@ components:
           maxLength: 80
         release_authority_evidence_id: *id001
         independent_approver_id: *id001
-        effective_at: *id003
+        effective_at: *id005
       required:
       - reason_code
       - release_authority_evidence_id
@@ -17144,7 +17078,7 @@ components:
       additionalProperties: false
       properties:
         draft_id: *id001
-        draft_content_sha256: *id004
+        draft_content_sha256: *id006
         channel_binding_id: *id001
         channel:
           type: string
@@ -17167,7 +17101,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        valid_until: *id003
+        valid_until: *id005
       required:
       - draft_id
       - draft_content_sha256
@@ -17184,9 +17118,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17197,7 +17131,7 @@ components:
           maxItems: 40
         case_id: *id001
         draft_id: *id001
-        content_sha256: *id004
+        content_sha256: *id006
         channel_binding_id: *id001
         channel:
           type: string
@@ -17230,21 +17164,21 @@ components:
           - type: 'null'
         accepted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         sent_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         delivered_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         read_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
-        valid_until: *id003
+        valid_until: *id005
         outbound_interaction_id:
           anyOf:
           - *id001
@@ -17288,7 +17222,7 @@ components:
           - delivered
           - failed
           - read
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         provider_receipt_asset_id: *id001
       required:
       - event_id
@@ -17301,7 +17235,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        draft_content_sha256: *id004
+        draft_content_sha256: *id006
         decision:
           type: string
           enum:
@@ -17326,7 +17260,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        valid_until: *id003
+        valid_until: *id005
       required:
       - draft_content_sha256
       - decision
@@ -17342,9 +17276,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17354,7 +17288,7 @@ components:
           minItems: 0
           maxItems: 40
         draft_id: *id001
-        draft_content_sha256: *id004
+        draft_content_sha256: *id006
         decision:
           type: string
           enum:
@@ -17373,8 +17307,8 @@ components:
           type: string
           maxLength: 80
         evidence_asset_id: *id001
-        approved_at: *id003
-        valid_until: *id003
+        approved_at: *id005
+        valid_until: *id005
       required:
       - id
       - tenant_id
@@ -17407,22 +17341,60 @@ components:
         contact_update_proof_ref: *id001
       required: []
       minProperties: 1
-    CustomerPage:
+    ContractServiceRead:
+      type: object
+      additionalProperties: false
+      properties:
+        contract_service_id: *id001
+        service_code:
+          type: string
+          maxLength: 80
+        service_period_start: *id005
+        service_period_end: *id005
+        untaxed_service_amount:
+          $ref: '#/components/schemas/Money'
+        status:
+          type: string
+          enum:
+          - locked
+          - eligible
+          - active
+          - suspended
+          - expired
+          - revoked
+      required:
+      - contract_service_id
+      - service_code
+      - service_period_start
+      - service_period_end
+      - untaxed_service_amount
+      - status
+      description: M02 contract.contract_service 的可開立發票讀取投影；status 為相應 entitlement 的目前安全狀態。
+    SuitabilityAssessmentList:
       type: object
       additionalProperties: false
       properties:
         items:
           type: array
           items:
-            $ref: '#/components/schemas/Customer'
+            $ref: '#/components/schemas/SuitabilityAssessment'
+      required:
+      - items
+    ReportVersionPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReportVersion'
           minItems: 0
           maxItems: 200
         next_cursor:
           anyOf:
-          - type: string
-            maxLength: 1024
+          - *id001
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -17432,306 +17404,251 @@ components:
       - items
       - next_cursor
       - as_of
-    ApplicationPage:
+      - total_estimate
+    CompanyPoolPolicyVersionCreate:
       type: object
       additionalProperties: false
       properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Application'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
+        lapse_days:
+          type: integer
+          minimum: 1
+        departure_immediate: *id002
       required:
-      - items
-      - next_cursor
-      - as_of
-    EntitlementPage:
+      - lapse_days
+      - departure_immediate
+    CompanyPoolPolicyVersionApproval:
       type: object
       additionalProperties: false
       properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Entitlement'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
+        decision:
+          type: string
+          const: approve
       required:
-      - items
-      - next_cursor
-      - as_of
-    AmlCasePage:
+      - decision
+    CompanyPoolPolicyVersion:
       type: object
       additionalProperties: false
       properties:
-        items:
+        id: *id001
+        tenant_id: *id001
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
+        allowed_actions:
           type: array
           items:
-            $ref: '#/components/schemas/AmlCase'
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
           minItems: 0
-          maxItems: 200
-        next_cursor:
+          maxItems: 40
+        policy_code:
+          type: string
+          const: company_pool_lapse
+        policy_version:
+          type: string
+          maxLength: 80
+        approval_status:
+          type: string
+          enum:
+          - draft
+          - approved
+        lapse_basis:
+          type: string
+          const: proposed_all_paid_services_ended
+        lapse_days:
+          type: integer
+          minimum: 1
+        departure_immediate: *id002
+        proposed_by: *id001
+        approved_by:
           anyOf:
-          - type: string
-            maxLength: 1024
+          - *id001
           - type: 'null'
-        as_of: *id003
-        total_estimate:
+        approved_at:
           anyOf:
-          - type: integer
-            minimum: 0
+          - *id005
           - type: 'null'
       required:
-      - items
-      - next_cursor
-      - as_of
-    ResearchCandidatePage:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - policy_code
+      - policy_version
+      - approval_status
+      - lapse_basis
+      - lapse_days
+      - departure_immediate
+      - proposed_by
+      - approved_by
+      - approved_at
+    CustomerCaseInteraction:
       type: object
       additionalProperties: false
       properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/ResearchCandidate'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
+        id: *id001
+        case_id: *id001
+        channel:
+          type: string
+          enum:
+          - web
+          - line
+          - email
+          - phone
+          - onsite
+        direction:
+          type: string
+          enum:
+          - inbound
+          - outbound
+        occurred_at: *id005
+        summary:
+          type: string
+          maxLength: 4000
+      required:
+      - id
+      - case_id
+      - channel
+      - direction
+      - occurred_at
+      - summary
+      description: 本人案件可公開的互動摘要；絕不包含原始內容資產、員工身分或內部／研究參照。
+    CaseInteractionTimelineItem:
+      oneOf:
+      - $ref: '#/components/schemas/CaseInteraction'
+      - $ref: '#/components/schemas/CustomerCaseInteraction'
+    CaseResponseTimelineItem:
+      type: object
+      additionalProperties: false
+      description: 內部案件回覆流程事件；每筆只承載 draft、approval 或 response 其中一種。
+      properties:
+        id: *id001
+        record_type:
+          type: string
+          enum:
+          - draft
+          - approval
+          - response
+        occurred_at: *id005
+        channel:
           anyOf:
           - type: string
-            maxLength: 1024
+            enum:
+            - web
+            - line
+            - sms
+            - email
           - type: 'null'
-        as_of: *id003
-        total_estimate:
+        draft:
           anyOf:
-          - type: integer
-            minimum: 0
+          - $ref: '#/components/schemas/ResponseDraft'
+          - type: 'null'
+        approval:
+          anyOf:
+          - $ref: '#/components/schemas/ServiceResponseApproval'
+          - type: 'null'
+        response:
+          anyOf:
+          - $ref: '#/components/schemas/ServiceResponse'
           - type: 'null'
       required:
-      - items
-      - next_cursor
-      - as_of
-    ReviewCasePage:
+      - id
+      - record_type
+      - occurred_at
+      - channel
+      - draft
+      - approval
+      - response
+      allOf:
+      - if:
+          properties:
+            record_type:
+              const: draft
+          required:
+          - record_type
+        then:
+          properties:
+            draft:
+              $ref: '#/components/schemas/ResponseDraft'
+            approval:
+              type: 'null'
+            response:
+              type: 'null'
+      - if:
+          properties:
+            record_type:
+              const: approval
+          required:
+          - record_type
+        then:
+          properties:
+            draft:
+              type: 'null'
+            approval:
+              $ref: '#/components/schemas/ServiceResponseApproval'
+            response:
+              type: 'null'
+      - if:
+          properties:
+            record_type:
+              const: response
+          required:
+          - record_type
+        then:
+          properties:
+            draft:
+              type: 'null'
+            approval:
+              type: 'null'
+            response:
+              $ref: '#/components/schemas/ServiceResponse'
+    CustomerCaseResponseTimelineItem:
       type: object
       additionalProperties: false
       properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/ReviewCase'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
+        id: *id001
+        case_id: *id001
+        occurred_at: *id005
+        channel:
+          type: string
+          enum:
+          - web
+          - line
+          - sms
+          - email
+        state:
+          type: string
+          enum:
+          - sent
+          - delivered
+        text:
+          type: string
+          maxLength: 12000
+        sent_at:
           anyOf:
-          - type: string
-            maxLength: 1024
+          - *id005
           - type: 'null'
-        as_of: *id003
-        total_estimate:
+        delivered_at:
           anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    PublicationPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Publication'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
+          - *id005
           - type: 'null'
       required:
-      - items
-      - next_cursor
-      - as_of
-    MemberFeedPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/MemberFeedItem'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    DeliveryPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Delivery'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    CrmWorkItemPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/CrmWorkItem'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    PoolEntryPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/PoolEntry'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    CommissionEntryPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/CommissionEntry'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    ServiceCasePage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/ServiceCase'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
+      - id
+      - case_id
+      - occurred_at
+      - channel
+      - state
+      - text
+      - sent_at
+      - delivered_at
+      description: 本人已確認對外送出的精確回覆；不包含草稿／核准／雜湊／provider 證據。
+    CaseResponseTimelineItemView:
+      oneOf:
+      - $ref: '#/components/schemas/CaseResponseTimelineItem'
+      - $ref: '#/components/schemas/CustomerCaseResponseTimelineItem'
     CaseInteractionTimelinePage:
       type: object
       additionalProperties: false
@@ -17747,7 +17664,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           type: integer
           minimum: 0
@@ -17771,7 +17688,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           type: integer
           minimum: 0
@@ -17780,106 +17697,41 @@ components:
       - next_cursor
       - as_of
       - total_estimate
-    ReconciliationItemPage:
+    InvoiceLine:
       type: object
       additionalProperties: false
       properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/ReconciliationItem'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
+        invoice_line_id: *id001
+        contract_service_id: *id001
+        service_code:
+          type: string
+          maxLength: 80
+        service_period_start: *id009
+        service_period_end: *id009
+        quantity:
+          type: integer
+          minimum: 1
+        untaxed_service_amount:
+          $ref: '#/components/schemas/Money'
+        tax_amount:
+          $ref: '#/components/schemas/Money'
+        tax_code:
+          type: string
+          maxLength: 40
+        tax_mapping_version:
+          type: string
+          maxLength: 80
       required:
-      - items
-      - next_cursor
-      - as_of
-    RevenueRunPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/RevenueRun'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    RefundPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/Refund'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
-    AccountingExportPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/AccountingExport'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            maxLength: 1024
-          - type: 'null'
-        as_of: *id003
-        total_estimate:
-          anyOf:
-          - type: integer
-            minimum: 0
-          - type: 'null'
-      required:
-      - items
-      - next_cursor
-      - as_of
+      - invoice_line_id
+      - contract_service_id
+      - service_code
+      - service_period_start
+      - service_period_end
+      - quantity
+      - untaxed_service_amount
+      - tax_amount
+      - tax_code
+      - tax_mapping_version
     PeriodClose:
       type: object
       additionalProperties: false
@@ -17889,8 +17741,8 @@ components:
           minLength: 21
           maxLength: 21
           pattern: ^\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$
-        period_start: *id007
-        period_end: *id007
+        period_start: *id009
+        period_end: *id009
         state:
           type: string
           enum:
@@ -17920,14 +17772,14 @@ components:
       - revenue_run_ids
       - accounting_export_ids
       - unresolved_reconciliation_count
-    PeriodClosePage:
+    CustomerPage:
       type: object
       additionalProperties: false
       properties:
         items:
           type: array
           items:
-            $ref: '#/components/schemas/PeriodClose'
+            $ref: '#/components/schemas/Customer'
           minItems: 0
           maxItems: 200
         next_cursor:
@@ -17935,7 +17787,307 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    EntitlementPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Entitlement'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    AmlCasePage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCase'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    ResearchCandidatePage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ResearchCandidate'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    ReviewCasePage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReviewCase'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    PublicationPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Publication'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    MemberFeedPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberFeedItem'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    DeliveryPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Delivery'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    CrmWorkItemPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CrmWorkItem'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    PoolEntryPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PoolEntry'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    CommissionEntryPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CommissionEntry'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    ServiceCasePage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceCase'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    ReconciliationItemPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReconciliationItem'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -17960,7 +18112,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -17985,7 +18137,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18010,7 +18162,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18035,7 +18187,132 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    ApplicationPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Application'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    RevenueRunPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RevenueRun'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    RefundPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Refund'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    AccountingExportPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AccountingExport'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    PeriodClosePage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeriodClose'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18078,7 +18355,7 @@ components:
           maxItems: 100
         current_version:
           anyOf:
-          - *id005
+          - *id007
           - type: 'null'
       required:
       - type
@@ -18119,11 +18396,7 @@ components:
         state:
           type: string
           maxLength: 80
-        at:
-          type: string
-          format: date-time
-          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
-          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        at: *id005
       required:
       - kind
       - ref
@@ -18133,29 +18406,15 @@ components:
       type: object
       additionalProperties: false
       properties:
-        state:
-          type: string
-          enum:
-          - waiting
-          - unknown
-          - failed
-          - succeeded
-          - closed
+        state: *id010
         provider_ref:
           anyOf:
           - type: string
             maxLength: 160
           - type: 'null'
-        unavailable:
-          type: boolean
-        at:
-          type: string
-          format: date-time
-          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
-          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
-        correlation_id:
-          type: string
-          format: uuid
+        unavailable: *id002
+        at: *id005
+        correlation_id: *id001
       required:
       - state
       - provider_ref
@@ -18166,18 +18425,14 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id:
-          type: string
-          format: uuid
-        action:
+        id: *id001
+        action: &id012
           type: string
           enum:
           - query_original
           - handoff
-        actor_id:
-          type: string
-          format: uuid
-        actor_role:
+        actor_id: *id001
+        actor_role: &id011
           type: string
           enum:
           - analyst_signer
@@ -18187,39 +18442,22 @@ components:
           - finance_checker
         assigned_role:
           anyOf:
-          - type: string
-            enum:
-            - analyst_signer
-            - compliance_reviewer
-            - delivery_operator
-            - finance_operator
-            - finance_checker
+          - *id011
           - type: 'null'
         reason:
           anyOf:
-          - type: string
+          - &id023
+            type: string
             enum:
             - callback_evidence_required
             - provider_confirmation_required
             - domain_follow_up
           - type: 'null'
-        at:
-          type: string
-          format: date-time
-          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
-          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
-        correlation_id:
-          type: string
-          format: uuid
+        at: *id005
+        correlation_id: *id001
         observation:
           anyOf:
-          - type: string
-            enum:
-            - waiting
-            - unknown
-            - failed
-            - succeeded
-            - closed
+          - *id010
           - type: 'null'
       required:
       - id
@@ -18235,85 +18473,51 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id:
-          type: string
-          format: uuid
-        kind:
-          type: string
-          enum:
-          - signature
-          - delivery
-          - refund
-        related_id:
-          type: string
-          format: uuid
-        state:
-          type: string
-          enum:
-          - waiting
-          - unknown
-          - failed
-          - succeeded
-          - closed
-        domain_state:
+        id: *id001
+        kind: *id003
+        related_id: *id001
+        state: *id010
+        domain_state: &id013
           type: string
           maxLength: 80
-        version:
-          type: integer
-          minimum: 1
-        provider:
+        version: *id007
+        provider: &id014
           anyOf:
           - type: string
             maxLength: 160
           - type: 'null'
-        provider_ref:
+        provider_ref: &id015
           anyOf:
           - type: string
             maxLength: 160
           - type: 'null'
-        lookup_key_sha256:
+        lookup_key_sha256: &id016
           anyOf:
-          - type: string
-            pattern: ^[a-f0-9]{64}$
+          - *id006
           - type: 'null'
-        correlation_id:
+        correlation_id: &id017
           anyOf:
-          - type: string
-            format: uuid
+          - *id001
           - type: 'null'
-        started_at:
-          type: string
-          format: date-time
-          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
-          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
-        wait_seconds:
+        started_at: *id005
+        wait_seconds: &id018
           type: integer
           minimum: 0
-        last_receipt:
+        last_receipt: &id019
           anyOf:
           - $ref: '#/components/schemas/RecoveryReceipt'
           - type: 'null'
-        last_lookup:
+        last_lookup: &id020
           anyOf:
           - $ref: '#/components/schemas/RecoveryLookup'
           - type: 'null'
-        responsible_role:
+        responsible_role: &id021
           anyOf:
-          - type: string
-            enum:
-            - analyst_signer
-            - compliance_reviewer
-            - delivery_operator
-            - finance_operator
-            - finance_checker
+          - *id011
           - type: 'null'
-        allowed_actions:
+        allowed_actions: &id022
           type: array
-          items:
-            type: string
-            enum:
-            - query_original
-            - handoff
+          items: *id012
           minItems: 0
           maxItems: 2
       required:
@@ -18337,87 +18541,22 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id:
-          type: string
-          format: uuid
-        kind:
-          type: string
-          enum:
-          - signature
-          - delivery
-          - refund
-        related_id:
-          type: string
-          format: uuid
-        state:
-          type: string
-          enum:
-          - waiting
-          - unknown
-          - failed
-          - succeeded
-          - closed
-        domain_state:
-          type: string
-          maxLength: 80
-        version:
-          type: integer
-          minimum: 1
-        provider:
-          anyOf:
-          - type: string
-            maxLength: 160
-          - type: 'null'
-        provider_ref:
-          anyOf:
-          - type: string
-            maxLength: 160
-          - type: 'null'
-        lookup_key_sha256:
-          anyOf:
-          - type: string
-            pattern: ^[a-f0-9]{64}$
-          - type: 'null'
-        correlation_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        started_at:
-          type: string
-          format: date-time
-          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
-          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
-        wait_seconds:
-          type: integer
-          minimum: 0
-        last_receipt:
-          anyOf:
-          - $ref: '#/components/schemas/RecoveryReceipt'
-          - type: 'null'
-        last_lookup:
-          anyOf:
-          - $ref: '#/components/schemas/RecoveryLookup'
-          - type: 'null'
-        responsible_role:
-          anyOf:
-          - type: string
-            enum:
-            - analyst_signer
-            - compliance_reviewer
-            - delivery_operator
-            - finance_operator
-            - finance_checker
-          - type: 'null'
-        allowed_actions:
-          type: array
-          items:
-            type: string
-            enum:
-            - query_original
-            - handoff
-          minItems: 0
-          maxItems: 2
+        id: *id001
+        kind: *id003
+        related_id: *id001
+        state: *id010
+        domain_state: *id013
+        version: *id007
+        provider: *id014
+        provider_ref: *id015
+        lookup_key_sha256: *id016
+        correlation_id: *id017
+        started_at: *id005
+        wait_seconds: *id018
+        last_receipt: *id019
+        last_lookup: *id020
+        responsible_role: *id021
+        allowed_actions: *id022
         timeline:
           type: array
           items:
@@ -18488,18 +18627,10 @@ components:
       type: object
       additionalProperties: false
       properties:
-        action:
-          type: string
-          enum:
-          - query_original
-          - handoff
+        action: *id012
         reason:
           anyOf:
-          - type: string
-            enum:
-            - callback_evidence_required
-            - provider_confirmation_required
-            - domain_follow_up
+          - *id023
           - type: 'null'
       required:
       - action
