@@ -246,10 +246,14 @@ test("UAT-UX4-AUDIT-03: sealed evidence hours and board report trace back to sam
   const report = formFor(page, "留存董事會報告");
   await report.getByLabel("查核摘要").fill("browser board report trace");
   await report.getByRole("button", { name: "留存董事會報告", exact: true }).click();
-  await expect(page.getByText("報告 SHA-256", { exact: true })).toBeVisible();
-  await expect(page.getByText(/工時 32 分鐘/)).toBeVisible();
+  // The report hash label and hash value share one <p>, so exact text matching
+  // the label alone is intentionally not valid after the UI renders the hash.
+  const boardReport = page.locator("section").filter({
+    has: page.locator("p").filter({ hasText: /^報告 SHA-256 / }),
+  }).last();
+  await expect(boardReport.locator("p").filter({ hasText: /^報告 SHA-256 / })).toBeVisible();
+  await expect(boardReport.getByText(/工時 32 分鐘/)).toBeVisible();
 
-  const boardReport = page.locator("section").filter({ hasText: "報告 SHA-256" }).last();
   const traceLinks = boardReport.getByRole("button");
   await expect(traceLinks).toHaveCount(2);
   const sample = page.locator('details[id^="audit-sample-"]');
