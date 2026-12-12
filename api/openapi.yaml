@@ -3356,6 +3356,388 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ReasonRequest'
+  /catalog/intake:
+    post:
+      operationId: ingest_portfolio_catalog_snapshot
+      summary: 接收 Pantheon 法人、Pool、Agent、Portfolio 與風險／績效快照
+      tags:
+      - M05
+      security:
+      - integrationSignature: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/WebhookTimestamp'
+      - $ref: '#/components/parameters/WebhookNonce'
+      - $ref: '#/components/parameters/IntegrationKeyId'
+      x-module: M05
+      x-allowed-roles:
+      - pantheon_adapter
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.ingest_portfolio_catalog_snapshot
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioCatalogRecord'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioCatalogIntake'
+  /catalog/portfolios:
+    get:
+      operationId: list_portfolio_catalog
+      summary: 依產品、研究與法遵權限檢視型錄與隔離狀態
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.list_portfolio_catalog
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioCatalogPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /catalog/portfolios/{portfolio_id}:
+    get:
+      operationId: get_portfolio_catalog
+      summary: 取得單一型錄快照、來源與上架覆核紀錄
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.get_portfolio_catalog
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioCatalogRecord'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /catalog/portfolios/{portfolio_id}/history:
+    get:
+      operationId: get_portfolio_catalog_history
+      summary: 取得同一 Pantheon Portfolio 的歷史快照與上架版本
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.get_portfolio_catalog_history
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioCatalogPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /catalog/portfolios/{portfolio_id}/reviews:
+    post:
+      operationId: review_portfolio_catalog
+      summary: 產品、研究與法遵依序核對、退修、核准或暫停上架
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: portfolio_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M05
+      x-allowed-roles:
+      - product_operator
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.review_portfolio_catalog
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioCatalogRecord'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioCatalogReviewRequest'
+  /member/catalog/portfolios:
+    get:
+      operationId: list_member_portfolio_catalog
+      summary: 會員端只讀取仍在上架的已核准模型 Portfolio 版本
+      tags:
+      - M05
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: state
+        required: false
+        schema:
+          type: string
+          maxLength: 80
+        description: 只允許該資源已定義state；不允許任意SQL語法。
+      x-module: M05
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m05.list_member_portfolio_catalog
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPortfolioCatalogPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
   /review-cases:
     get:
       operationId: list_review_cases
@@ -14099,6 +14481,531 @@ components:
       - evidence_access_confirmed
       - license_scope_confirmed
       - source_snapshot_asset_id
+    CatalogLegalEntity:
+      type: object
+      additionalProperties: false
+      properties:
+        external_id:
+          type: string
+          maxLength: 256
+        legal_name:
+          type: string
+          maxLength: 240
+        jurisdiction:
+          type: string
+          maxLength: 80
+        source_ref:
+          $ref: '#/components/schemas/ExternalRef'
+      required:
+      - external_id
+      - legal_name
+      - jurisdiction
+      - source_ref
+    CatalogPool:
+      type: object
+      additionalProperties: false
+      properties:
+        external_id:
+          type: string
+          maxLength: 256
+        capital_owner:
+          type: string
+          const: pantheon_investment_company
+        member_assets_included:
+          type: boolean
+          const: false
+        source_ref:
+          $ref: '#/components/schemas/ExternalRef'
+      required:
+      - external_id
+      - capital_owner
+      - member_assets_included
+      - source_ref
+    CatalogAgent:
+      type: object
+      additionalProperties: false
+      properties:
+        external_id:
+          type: string
+          maxLength: 256
+        source_ref:
+          $ref: '#/components/schemas/ExternalRef'
+      required:
+      - external_id
+      - source_ref
+    CatalogPortfolio:
+      type: object
+      additionalProperties: false
+      properties:
+        external_id:
+          type: string
+          maxLength: 256
+        display_name:
+          type: string
+          maxLength: 240
+        strategy_category:
+          type: string
+          maxLength: 120
+        market:
+          type: string
+          maxLength: 120
+        portfolio_kind:
+          type: string
+          const: model
+        source_ref:
+          $ref: '#/components/schemas/ExternalRef'
+      required:
+      - external_id
+      - display_name
+      - strategy_category
+      - market
+      - portfolio_kind
+      - source_ref
+    CatalogRiskSnapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        as_of: *id005
+        risk_level:
+          type: string
+          enum:
+          - low
+          - moderate
+          - high
+          - very_high
+        source_ref:
+          $ref: '#/components/schemas/ExternalRef'
+      required:
+      - as_of
+      - risk_level
+      - source_ref
+    CatalogPerformanceSnapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        as_of: *id005
+        period_start: *id005
+        period_end: *id005
+        return_bps:
+          type: integer
+          minimum: -1000000
+          maximum: 1000000
+        verified: *id002
+        source_ref:
+          $ref: '#/components/schemas/ExternalRef'
+      required:
+      - as_of
+      - period_start
+      - period_end
+      - return_bps
+      - verified
+      - source_ref
+    CatalogClientDescription:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: string
+          maxLength: 80
+        risk_disclosure_version:
+          type: string
+          maxLength: 80
+        text:
+          type: string
+          maxLength: 12000
+      required:
+      - version
+      - risk_disclosure_version
+      - text
+    PortfolioCatalogIntake:
+      type: object
+      additionalProperties: false
+      properties:
+        external_event_id: *id001
+        external_version: *id007
+        source_occurred_at: *id005
+        legal_entity:
+          $ref: '#/components/schemas/CatalogLegalEntity'
+        pool:
+          $ref: '#/components/schemas/CatalogPool'
+        agent:
+          $ref: '#/components/schemas/CatalogAgent'
+        portfolio:
+          $ref: '#/components/schemas/CatalogPortfolio'
+        risk_snapshot:
+          $ref: '#/components/schemas/CatalogRiskSnapshot'
+        performance_snapshot:
+          $ref: '#/components/schemas/CatalogPerformanceSnapshot'
+        client_description:
+          $ref: '#/components/schemas/CatalogClientDescription'
+      required:
+      - external_event_id
+      - external_version
+      - source_occurred_at
+      - legal_entity
+      - pool
+      - agent
+      - portfolio
+      - risk_snapshot
+      - performance_snapshot
+      - client_description
+    CatalogReviewRecord:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        actor_id: *id001
+        role:
+          type: string
+          enum:
+          - product_operator
+          - research_supervisor
+          - compliance_reviewer
+          - compliance_supervisor
+        action:
+          type: string
+          enum:
+          - product_verified
+          - research_verified
+          - compliance_approved
+          - request_changes
+          - pause
+        reason_code:
+          type: string
+          maxLength: 80
+        evidence_ref:
+          type: string
+          maxLength: 500
+        decided_at: *id005
+        note:
+          anyOf:
+          - type: string
+            maxLength: 4000
+          - type: 'null'
+      required:
+      - id
+      - actor_id
+      - role
+      - action
+      - reason_code
+      - evidence_ref
+      - decided_at
+      - note
+    PortfolioCatalogRecord:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        tenant_id: *id001
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        portfolio_ref:
+          type: string
+          maxLength: 256
+        portfolio_name:
+          type: string
+          maxLength: 240
+        strategy_category:
+          type: string
+          maxLength: 120
+        market:
+          type: string
+          maxLength: 120
+        agent_ref:
+          type: string
+          maxLength: 256
+        pool_ref:
+          type: string
+          maxLength: 256
+        pool_legal_entity_name:
+          type: string
+          maxLength: 240
+        snapshot_version: *id007
+        listing_state:
+          type: string
+          enum:
+          - pending_product
+          - pending_research
+          - pending_compliance
+          - approved
+          - changes_requested
+          - paused
+          - quarantined
+        integrity_codes:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+          minItems: 0
+          maxItems: 30
+        source_occurred_at: *id005
+        risk_as_of: *id005
+        risk_level:
+          type: string
+          enum:
+          - low
+          - moderate
+          - high
+          - very_high
+        performance_period_start: *id005
+        performance_period_end: *id005
+        performance_as_of: *id005
+        performance_return_bps:
+          type: integer
+          minimum: -1000000
+          maximum: 1000000
+        performance_verified: *id002
+        description_version:
+          type: string
+          maxLength: 80
+        risk_disclosure_version:
+          type: string
+          maxLength: 80
+        published_listing_version:
+          anyOf:
+          - *id007
+          - type: 'null'
+        source_snapshot_sha256: *id006
+        client_description:
+          type: string
+          maxLength: 12000
+        source_refs:
+          type: object
+          additionalProperties: false
+          properties:
+            legal_entity:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            pool:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            agent:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            portfolio:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            risk_snapshot:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+            performance_snapshot:
+              anyOf:
+              - $ref: '#/components/schemas/ExternalRef'
+              - type: 'null'
+          required:
+          - legal_entity
+          - pool
+          - agent
+          - portfolio
+          - risk_snapshot
+          - performance_snapshot
+        reviews:
+          type: array
+          items:
+            $ref: '#/components/schemas/CatalogReviewRecord'
+          minItems: 0
+          maxItems: 100
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - portfolio_ref
+      - portfolio_name
+      - strategy_category
+      - market
+      - agent_ref
+      - pool_ref
+      - pool_legal_entity_name
+      - snapshot_version
+      - listing_state
+      - integrity_codes
+      - source_occurred_at
+      - risk_as_of
+      - risk_level
+      - performance_period_start
+      - performance_period_end
+      - performance_as_of
+      - performance_return_bps
+      - performance_verified
+      - description_version
+      - risk_disclosure_version
+      - published_listing_version
+      - source_snapshot_sha256
+      - client_description
+      - source_refs
+      - reviews
+    PortfolioCatalogPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PortfolioCatalogRecord'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
+    PortfolioCatalogReviewRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - product_verified
+          - research_verified
+          - compliance_approved
+          - request_changes
+          - pause
+        reason_code:
+          type: string
+          maxLength: 80
+        evidence_ref:
+          type: string
+          maxLength: 500
+        note:
+          anyOf:
+          - type: string
+            maxLength: 4000
+          - type: 'null'
+      required:
+      - action
+      - reason_code
+      - evidence_ref
+    MemberPortfolioCatalogEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        portfolio_ref:
+          type: string
+          maxLength: 256
+        portfolio_name:
+          type: string
+          maxLength: 240
+        strategy_category:
+          type: string
+          maxLength: 120
+        market:
+          type: string
+          maxLength: 120
+        agent_ref:
+          type: string
+          maxLength: 256
+        pool_ref:
+          type: string
+          maxLength: 256
+        pool_legal_entity_name:
+          type: string
+          maxLength: 240
+        snapshot_version: *id007
+        listing_version: *id007
+        source_occurred_at: *id005
+        risk_as_of: *id005
+        risk_level:
+          type: string
+          enum:
+          - low
+          - moderate
+          - high
+          - very_high
+        performance_period_start: *id005
+        performance_period_end: *id005
+        performance_as_of: *id005
+        performance_return_bps:
+          type: integer
+          minimum: -1000000
+          maximum: 1000000
+        performance_verified:
+          type: boolean
+          const: true
+        description_version:
+          type: string
+          maxLength: 80
+        risk_disclosure_version:
+          type: string
+          maxLength: 80
+        client_description:
+          type: string
+          maxLength: 12000
+      required:
+      - id
+      - portfolio_ref
+      - portfolio_name
+      - strategy_category
+      - market
+      - agent_ref
+      - pool_ref
+      - pool_legal_entity_name
+      - snapshot_version
+      - listing_version
+      - source_occurred_at
+      - risk_as_of
+      - risk_level
+      - performance_period_start
+      - performance_period_end
+      - performance_as_of
+      - performance_return_bps
+      - performance_verified
+      - description_version
+      - risk_disclosure_version
+      - client_description
+    MemberPortfolioCatalogPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPortfolioCatalogEntry'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of: *id005
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of
     ReviewCase:
       type: object
       additionalProperties: false
