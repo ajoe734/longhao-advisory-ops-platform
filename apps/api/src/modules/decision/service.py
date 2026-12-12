@@ -98,16 +98,24 @@ class DecisionInbox:
                 raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他事件。")
             now = self._clock()
             quarantine_key = (tenant, event_id, digest)
-            try:
-                source = self.intake.verify_source(tenant, actor, event, now)
-            except MemberSourceQuarantined as exc:
-                self._source_quarantine.setdefault(quarantine_key, {
-                    "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
-                    "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
-                })
-                self._ingest_keys.setdefault(request_key, (event_id, digest))
-                raise
+            self.intake.verify_payload_hash(event)
             case = self._events.get((tenant, event_id))
+            if case is not None and case.event["payload_sha256"] == digest:
+                # An authenticated replay returns the original receipt even
+                # after the member's live entitlement or authorization ends.
+                source = case.source
+                if actor != source.integration_actor_id:
+                    raise PlatformError(403, "DECISION_SOURCE_SCOPE", "整合身分與原始事件來源不符。")
+            else:
+                try:
+                    source = self.intake.verify_source(tenant, actor, event, now)
+                except MemberSourceQuarantined as exc:
+                    self._source_quarantine.setdefault(quarantine_key, {
+                        "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
+                        "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
+                    })
+                    self._ingest_keys.setdefault(request_key, (event_id, digest))
+                    raise
             if case is not None and case.event["payload_sha256"] != digest:
                 if digest not in case.conflicts:
                     case.conflicts[digest] = {

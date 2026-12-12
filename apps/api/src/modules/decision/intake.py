@@ -58,10 +58,13 @@ class DecisionIntake:
         self._member_integration_actor = member_integration_actor
         self._member_research_grants = member_research_grants
 
-    def verify_source(self, tenant: str, actor: str, event: dict[str, Any], now: datetime) -> PortfolioSource:
+    @staticmethod
+    def verify_payload_hash(event: dict[str, Any]) -> None:
         material = {key: value for key, value in event.items() if key != "payload_sha256"}
         if canonical_hash(material) != event["payload_sha256"]:
             raise PlatformError(422, "DECISION_HASH_MISMATCH", "事件內容與提供的 SHA-256 不符。")
+
+    def verify_source(self, tenant: str, actor: str, event: dict[str, Any], now: datetime) -> PortfolioSource:
         claimed = event["portfolio"]
         if claimed["kind"] == "member" and actor == self._member_integration_actor:
             return self._verify_member(tenant, actor, claimed, datetime.fromisoformat(event["decided_at"]), now)

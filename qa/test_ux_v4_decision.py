@@ -109,6 +109,35 @@ def test_verified_intake_and_dedup(platform, kind):
         assert detail["member_binding"] is None
 
 
+def test_already_accepted_member_replay_preserves_original_receipt_after_entitlement_change(platform, monkeypatch):
+    client, _ = platform
+    event = event_from(client, "member")
+    accepted = post_event(client, event, key="member-acceptance-receipt")
+    assert accepted.status_code == 202, accepted.text
+    receipt = accepted.json()
+    case_url = f"{CASES}/{receipt['decision_case_id']}"
+    original = client.get(case_url, headers=identity()).json()
+    original_lookup = SyntheticMemberPortfolioLookup.lookup
+
+    def inactive(self, tenant_id, portfolio_ref):
+        return replace(original_lookup(self, tenant_id, portfolio_ref), entitlement_active=False)
+
+    monkeypatch.setattr(SyntheticMemberPortfolioLookup, "lookup", inactive)
+    repeated = post_event(client, event, key="member-replay-new-key")
+    assert repeated.status_code == 202, repeated.text
+    assert repeated.json() == {**receipt, "status": "duplicate"}
+    assert repeated.headers["idempotency-replayed"] == "true"
+    assert client.get(case_url, headers=identity()).json() == original
+    assert post_event(client, event, signed=False).status_code == 401
+
+    invalid = post_event(client, {
+        **event, "rationale": "不同內容", "payload_sha256": receipt["payload_sha256"],
+    }, rehash=False)
+    assert invalid.status_code == 422 and invalid.json()["code"] == "DECISION_HASH_MISMATCH"
+    new_event = post_event(client, {**event, "event_id": str(uuid4())})
+    assert new_event.status_code == 409 and new_event.json()["code"] == "DECISION_MEMBER_BINDING_INACTIVE"
+
+
 def test_conflicting_hash_quarantines_only_changed_content_and_requires_supervisor(platform):
     client, world = platform
     event = event_from(client, "model")
