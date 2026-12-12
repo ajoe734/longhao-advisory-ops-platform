@@ -512,6 +512,34 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
      {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
    description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
+# UC04/13 projects the existing application, contract and payment lifecycle.
+op('M02','get','/subscriptions/plans','list_subscription_plans',None,'SubscriptionPlans','列出固定服務方案、契約包及對客核定狀態','contract_operator,company_acceptor,cms_operator,sales','customer',etag=False)
+op('M02','post','/subscriptions/applications','create_subscription_application','SubscriptionApplicationCreate','SubscriptionProgress','由會員本人依固定方案或匹配交接建立 M01 申辦','member','customer',201,etag=False)
+op('M02','get','/subscriptions/applications/{application_id}','get_subscription_progress',None,'SubscriptionProgress','查客簽、業務檢核、公司承接、生效、收款、權益及合成回執','contract_operator,company_acceptor,cms_operator','customer',etag=False)
+subscription_plan = enum('model_signal','standard_member','dedicated_member')
+subscription_check = enum('pending','passed','failed')
+add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
+add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxlen=120)),'service_scope':nullable(string(maxlen=300)),
+    'fixed_price':nullable(ref('Money')),'billing_interval':nullable(enum('month','year','one_time')),'capacity':nullable(POS),'package_version_id':nullable(U),
+    'shared_model_ref':nullable(string(maxlen=160)),'policy_status':enum('TBD'),'pricing_mode':enum('fixed'),'simulation':B,
+    'customer_display_allowed':B,'service_activation_allowed':B,'available':B})
+add('SubscriptionPlans',{'items':arr(ref('SubscriptionPlan'),3,3)})
+add('SubscriptionSelectedPortfolio',{'portfolio_ref':string(maxlen=160),'listing_version':POS,'description_version':string(maxlen=160),'offer_version':string(maxlen=80)})
+add('SubscriptionLegendFlowReceipt',{'application_id':U,'receipt_ref':string(maxlen=160),'entitlement_ids':arr(U,1,10),'received_at':T,'adapter':enum('synthetic')})
+add('SubscriptionProgress',{
+    'application_id':U,'state':string(maxlen=80),'application_version':POS,'plan_id':subscription_plan,'policy_status':enum('TBD'),
+    'package_version_id':U,'fixed_total':nullable(ref('Money')),'portfolios':arr(ref('SubscriptionSelectedPortfolio'),0,10),
+    'shared_model_ref':nullable(string(maxlen=160)),'preceding_contract_id':nullable(U),'handoff_id':nullable(U),'evaluation_version':nullable(POS),
+    'customer_signature':obj({'state':enum('pending','verified'),'id':nullable(U),'at':nullable(T)}),
+    'checks':obj({'kyc':subscription_check,'suitability':subscription_check,'business_clearance':subscription_check}),
+    'company_acceptance':enum('pending','changes_requested','accepted','rejected'),'contract_id':nullable(U),
+    'contract_state':nullable(string(maxlen=80)),'effective_at':nullable(T),
+    'payment':obj({'state':enum('pending','confirmed'),'id':nullable(U)}),
+    'entitlement':obj({'state':enum('locked','active','closed'),'active_ids':arr(U,0,10)}),
+    'legendflow':obj({'state':enum('pending','unknown','acknowledged'),'receipt':nullable(ref('SubscriptionLegendFlowReceipt'))}),
+    'can_withdraw':B,
+})
+
 # All named list responses use stable cursor pagination.
 for row in OPS:
  if row['response'].endswith('Page') and row['response'] not in S:

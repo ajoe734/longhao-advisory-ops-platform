@@ -110,6 +110,7 @@ class ContractsEntitlementsService:
         self.signature_provider = signature_provider
         self.evidence = evidence
         self._clock = clock
+        self.subscription_terms_guard: Callable[[Any, str, str], bool] | None = None
 
     # ---- contract packages ------------------------------------------------
 
@@ -214,6 +215,8 @@ class ContractsEntitlementsService:
             raise NotFoundError("contract package was not found")
         if package.state != "approved":
             raise ValidationError("only an approved package may be signed", code="package_not_approved")
+        if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "customer_display"):
+            raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
         if package.package_sha256 != package_sha256:
             raise ValidationError("package_sha256 does not match the approved package", code="package_hash_mismatch", field_name="package_sha256")
         if not self.evidence.exists(context.tenant_id, consent_id):
@@ -380,6 +383,8 @@ class ContractsEntitlementsService:
                 )
                 return _Outcome(decision.to_api([]), 200, "acceptance_decision", decision.id, 1)
 
+            if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "service_activation"):
+                raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
             if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
                 raise ConflictError("a contract already exists for this application", code="contract_already_exists")
             intended_effective_at = self._parse_time(body["intended_effective_at"], "intended_effective_at")

@@ -1,0 +1,348 @@
+"""UC04/13 composition for fixed terms and the existing M01/M02 application."""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass
+from decimal import Decimal
+from hashlib import sha256
+from threading import RLock
+from typing import Protocol
+
+from longhao_platform.types import PlatformError, utc_now
+from modules.contracts_entitlements.domain import wire_time
+from modules.customer_identity_application.domain import ActorContext
+
+
+@dataclass(frozen=True)
+class Plan:
+    id: str
+    title: str
+    scope: str
+    service_code: str
+    amount: str
+    interval: str
+    capacity: int
+    capability: str | None = None
+    shared_model_ref: str | None = None
+
+    def selection(self) -> dict:
+        return {
+            "service_code": self.service_code, "offer_version": f"ux4-fixed-{self.id}-1", "quantity": 1,
+            "billing_interval": self.interval, "quoted_price": {"amount": self.amount, "currency": "TWD"},
+            "tax_mapping_version": "tax-2026",
+        }
+
+
+# Explicit demo offer terms. Company v25 product scope and price approval remain TBD.
+PLANS = {
+    row.id: row for row in (
+        Plan("model_signal", "模型訊號訂閱", "按所選合資格模型提供訊號", "model_signal_subscription",
+             "1200.00", "month", 10, "model_signal_subscription"),
+        Plan("standard_member", "標準會員", "共用模型訊號與標準會員服務", "RESEARCH_ACCESS",
+             "36000.00", "year", 1, shared_model_ref="synthetic-shared-model"),
+        Plan("dedicated_member", "親帶會員", "依契約建立會員專屬組合", "dedicated_member_portfolio",
+             "72000.00", "year", 1, "dedicated_member_portfolio"),
+    )
+}
+RESTRICTED_CODES = {plan.capability for plan in PLANS.values() if plan.capability}
+
+
+class MatchingPort(Protocol):
+    def subscription_input(self, tenant_id: str, customer_id: str, handoff_id: str) -> dict | None: ...
+
+
+@dataclass(frozen=True)
+class Selection:
+    tenant_id: str
+    customer_id: str
+    application_id: str
+    plan_id: str
+    package_version_id: str
+    selections: tuple[dict, ...]
+    portfolios: tuple[dict, ...]
+    handoff_id: str | None
+    evaluation_version: int | None
+    preceding_contract_id: str | None
+
+    @property
+    def total(self) -> Decimal:
+        return sum((Decimal(row["quoted_price"]["amount"]) * row["quantity"] for row in self.selections), Decimal(0))
+
+
+class SyntheticLegendFlow:
+    """Idempotent fake. An unknown send can later be found by its original key."""
+
+    def __init__(self) -> None:
+        self.receipts: dict[tuple[str, str], dict] = {}
+        self.submissions: list[tuple[str, str]] = []
+        self.mode = "acknowledged"
+
+    def lookup(self, tenant_id: str, application_id: str) -> dict | None:
+        return self.receipts.get((tenant_id, application_id))
+
+    def submit(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...]) -> dict | None:
+        key = (tenant_id, application_id)
+        if key not in self.submissions:
+            self.submissions.append(key)
+            if self.mode == "acknowledged":
+                self.acknowledge(tenant_id, application_id, entitlement_ids)
+        return self.lookup(*key)
+
+    def acknowledge(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...]) -> None:
+        self.receipts.setdefault((tenant_id, application_id), {
+            "application_id": application_id, "receipt_ref": f"synthetic-legendflow:{application_id}",
+            "entitlement_ids": list(entitlement_ids), "received_at": wire_time(utc_now()), "adapter": "synthetic",
+        })
+
+
+class Subscriptions:
+    def __init__(self, world, runtime, legendflow: SyntheticLegendFlow) -> None:
+        self.world = world
+        self.runtime = runtime
+        self.legendflow = legendflow
+        self.matching: MatchingPort | None = None
+        self.records: dict[tuple[str, str], Selection] = {}
+        self.requests: dict[tuple[str, str, str], tuple[tuple, str]] = {}
+        self.handoffs: dict[tuple[str, str, str], str] = {}
+        self.sync: dict[tuple[str, str], dict] = {}
+        self._lock = RLock()
+
+    def _read(self, module: str, read):
+        binding = self.world.modules.get(module)
+        return binding.repository.read(read) if binding else None
+
+    def _permits(self, tenant: str, plan: Plan, permission: str) -> bool:
+        if plan.capability is None:
+            return True
+        gate = getattr(self.runtime, "service_capabilities", None)
+        try:
+            return gate is not None and gate.permits(tenant, plan.capability, permission) is True
+        except Exception:
+            return False
+
+    def package(self, tenant: str, plan: Plan, identifier: str | None = None):
+        now = utc_now()
+        def find(state):
+            eligible = [row for (owner, _), row in state.packages.items()
+                        if owner == tenant and row.state == "approved" and plan.service_code in row.service_codes
+                        and row.effective_from <= now and (identifier is None or row.id == identifier)]
+            return max(eligible, key=lambda row: (row.effective_from, row.created_at, row.id), default=None)
+        return self._read("M02", find)
+
+    def catalog(self, tenant: str, *, staff: bool) -> dict:
+        items = []
+        for plan in PLANS.values():
+            visible = self._permits(tenant, plan, "customer_display")
+            enabled = self._permits(tenant, plan, "service_activation")
+            package = self.package(tenant, plan) if visible or staff else None
+            items.append({
+                "plan_id": plan.id, "title": plan.title if visible or staff else None,
+                "service_scope": plan.scope if visible or staff else None, "fixed_price": plan.selection()["quoted_price"] if visible or staff else None,
+                "billing_interval": plan.interval if visible or staff else None, "capacity": plan.capacity if visible or staff else None,
+                "package_version_id": package.id if package else None, "shared_model_ref": plan.shared_model_ref if visible else None,
+                "policy_status": "TBD", "pricing_mode": "fixed", "simulation": True,
+                "customer_display_allowed": visible, "service_activation_allowed": enabled,
+                "available": visible and enabled and package is not None,
+            })
+        return {"items": items}
+
+    def _terms(self, tenant: str, customer: str, plan: Plan, handoff: str | None):
+        if not self._permits(tenant, plan, "customer_display") or not self._permits(tenant, plan, "service_activation"):
+            raise PlatformError(409, "company_capability_not_approved", "此服務尚未獲得對客顯示與啟用核定。")
+        if plan.id != "model_signal":
+            if handoff:
+                raise PlatformError(422, "unexpected_match_handoff", "該方案不使用模型匹配交接。")
+            package = self.package(tenant, plan)
+            if package is None:
+                raise PlatformError(409, "subscription_package_unavailable", "無可用的核准契約包。")
+            return package.id, (plan.selection(),), (), None
+
+        if handoff is None:
+            raise PlatformError(422, "match_handoff_required", "請先在模型匹配畫面確認一個或多個模型。")
+        matching = self.matching or self.world.service("M03", "matching")
+        match = matching.subscription_input(tenant, customer, handoff) if matching else None
+        if not match or match["handoff_id"] != handoff or match["customer_id"] != customer:
+            raise PlatformError(409, "match_handoff_unavailable", "模型選擇已變更、失效或尚未同步。")
+        portfolios, selections = match["portfolios"], match["service_selections"]
+        refs = {row["portfolio_ref"] for row in portfolios}
+        if not (1 <= len(refs) == len(portfolios) == len(selections) <= plan.capacity
+                and self.package(tenant, plan, match["package_version_id"])):
+            raise PlatformError(409, "match_terms_unavailable", "模型容量或契約包與目前核准方案不符。")
+        fixed = plan.selection()
+        for model, selection in zip(portfolios, selections, strict=True):
+            if (selection["offer_version"] != model["offer_version"]
+                    or any(selection.get(field) != fixed[field] for field in ("service_code", "quantity", "billing_interval", "tax_mapping_version"))
+                    or selection["quoted_price"]["currency"] != fixed["quoted_price"]["currency"]
+                    or Decimal(selection["quoted_price"]["amount"]) != Decimal(plan.amount)):
+                raise PlatformError(409, "match_terms_unavailable", "模型交接的固定方案版本或價格不一致。")
+        return match["package_version_id"], tuple(selections), tuple(portfolios), match["evaluation_version"]
+
+    def create(self, tenant: str, customer: str, actor: str, *, plan_id: str, handoff: str | None,
+               preceding: str | None, key: str, correlation: str) -> tuple[str, bool]:
+        fingerprint = (plan_id, handoff, preceding)
+        request_key = (tenant, actor, key)
+        with self._lock:
+            previous = self.requests.get(request_key)
+            if previous:
+                if previous[0] != fingerprint:
+                    raise PlatformError(409, "idempotency_conflict", "此重送識別碼已用於不同的申辦。")
+                return previous[1], True
+            if handoff and (tenant, customer, handoff) in self.handoffs:
+                app_id = self.handoffs[(tenant, customer, handoff)]
+                record = self.records[(tenant, app_id)]
+                if (record.plan_id, record.preceding_contract_id) != (plan_id, preceding):
+                    raise PlatformError(409, "match_handoff_already_used", "此模型選擇已用於另一項申辦。")
+                self.requests[request_key] = (fingerprint, app_id)
+                return app_id, True
+            if preceding:
+                contract = self._read("M02", lambda state: state.contracts.get((tenant, preceding)))
+                if contract is None or contract.customer_id != customer or contract.status != "effective":
+                    raise PlatformError(404, "preceding_contract_unavailable", "找不到可升級的現有契約。")
+            package, selections, portfolios, evaluation = self._terms(tenant, customer, PLANS[plan_id], handoff)
+            stable_key = "subscription:" + sha256(repr((tenant, customer, fingerprint, key)).encode()).hexdigest()
+            m01 = self.world.service("M01", "service")
+            result = m01.create_application(
+                ActorContext(tenant, actor, frozenset(), principal_type="customer", customer_id=customer), {
+                    "customer_id": customer, "package_version_id": package, "service_selections": list(selections),
+                    "intent": "upgrade" if preceding else "new", "preceding_contract_id": preceding,
+                }, idempotency_key=stable_key, correlation_id=correlation,
+            )
+            app_id = result.data["id"]
+            bound = self.records.get((tenant, app_id))
+            if bound:
+                if (bound.plan_id, bound.handoff_id, bound.preceding_contract_id) != fingerprint:
+                    raise PlatformError(409, "subscription_draft_in_progress", "請先結束既有草稿，再建立其他申辦。")
+            else:
+                application = self._read("M01", lambda state: state.applications[(tenant, app_id)])
+                if tuple(application.service_selections) != selections or application.preceding_contract_id != preceding:
+                    raise PlatformError(409, "subscription_draft_in_progress", "請先結束既有草稿，再建立其他申辦。")
+                bound = Selection(tenant, customer, app_id, plan_id, package, deepcopy(selections),
+                                  deepcopy(portfolios), handoff, evaluation, preceding)
+                self.records[(tenant, app_id)] = bound
+            self.requests[request_key] = (fingerprint, app_id)
+            if handoff:
+                self.handoffs[(tenant, customer, handoff)] = app_id
+            return app_id, False
+
+    def guard_terms(self, app, package_id: str, permission: str) -> bool:
+        """Used by the existing M02 signing and company acceptance handlers."""
+        record = self.records.get((app.tenant_id, app.id))
+        if record is None:
+            return all(row["service_code"].strip().lower() not in RESTRICTED_CODES
+                       and not row["offer_version"].startswith("ux4-fixed-") for row in app.service_selections)
+        plan = PLANS[record.plan_id]
+        return (record.package_version_id == package_id == app.package_version_id and record.customer_id == app.customer_id
+                and record.selections == app.service_selections and app.state not in {"withdrawn", "rejected"}
+                and self._permits(app.tenant_id, plan, permission))
+
+    def progress(self, tenant: str, application_id: str, *, customer: str | None = None) -> dict:
+        record = self.records.get((tenant, application_id))
+        if record is None or (customer is not None and record.customer_id != customer):
+            raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
+        app = self._read("M01", lambda state: state.applications.get((tenant, application_id)))
+        if app is None:
+            raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
+        contract, entitlements = self._contract_status(record)
+        m02 = self.world.service("M02", "service")
+        now = utc_now()
+        current_payment = m02.payments.condition_ref(tenant, application_id)
+        active = self._active_ids(record, contract, entitlements, current_payment)
+        sync = self.sync.get((tenant, application_id), {})
+        plan = PLANS[record.plan_id]
+        can_display = customer is None or self._permits(tenant, plan, "customer_display")
+        return {
+            "application_id": app.id, "state": app.state, "application_version": app.version,
+            "plan_id": plan.id, "policy_status": "TBD", "package_version_id": record.package_version_id,
+            "fixed_total": {"amount": format(record.total, "f"), "currency": "TWD"} if can_display else None,
+            "portfolios": list(record.portfolios) if can_display else [],
+            "shared_model_ref": plan.shared_model_ref if can_display else None,
+            "preceding_contract_id": record.preceding_contract_id, "handoff_id": record.handoff_id,
+            "evaluation_version": record.evaluation_version,
+            "customer_signature": {"state": "verified" if app.customer_signature_id else "pending",
+                                   "id": app.customer_signature_id, "at": wire_time(app.customer_signed_at) if app.customer_signed_at else None},
+            "checks": {
+                "kyc": self._check(m02.kyc.current(tenant, application_id), "decision", {"approved"}),
+                "suitability": self._check(m02.suitability.current(tenant, application_id), "state", {"suitable", "conditional"}),
+                "business_clearance": self._check(m02.clearance.current(tenant, application_id), "decision", {"approved"}, now=now),
+            },
+            "company_acceptance": "accepted" if contract else "rejected" if app.state == "rejected" else
+                                  "changes_requested" if app.state == "needs_information" else "pending",
+            "contract_id": contract.id if contract else None, "contract_state": contract.status if contract else None,
+            "effective_at": wire_time(contract.effective_at) if contract and contract.effective_at else None,
+            "payment": {"state": "confirmed" if current_payment else "pending", "id": current_payment},
+            "entitlement": {"state": "active" if active else "closed" if app.state in {"withdrawn", "rejected"} else "locked",
+                            "active_ids": list(active)},
+            "legendflow": {"state": sync.get("state", "pending"), "receipt": sync.get("receipt")},
+            "can_withdraw": customer is not None and app.state not in {"accepted", "withdrawn", "rejected"},
+        }
+
+    @staticmethod
+    def _check(row, field: str, passed: set[str], *, now=None) -> str:
+        if row is None:
+            return "pending"
+        value = getattr(row, field)
+        if now is not None and row.expires_at and row.expires_at <= now:
+            return "failed"
+        if value in passed:
+            return "passed"
+        return "failed" if value in {"rejected", "not_suitable", "declined", "denied", "blocked", "restricted"} else "pending"
+
+    def _contract_status(self, record: Selection):
+        def query(state):
+            tenant = record.tenant_id
+            contract_id = state.contract_by_application.get((tenant, record.application_id))
+            if not contract_id:
+                return None, ()
+            rows = tuple(value for (owner, _), value in state.entitlements.items()
+                         if owner == tenant and value.contract_id == contract_id)
+            return state.contracts[(tenant, contract_id)], rows
+        return self._read("M02", query)
+
+    def _active_ids(self, record: Selection, contract, entitlements, payment) -> tuple[str, ...]:
+        now = utc_now()
+        if (not contract or contract.status != "effective" or not payment
+                or not self._permits(record.tenant_id, PLANS[record.plan_id], "service_activation")
+                or not self.world.service("M02", "service")._gates_satisfied(record.tenant_id, record.application_id, now)):
+            return ()
+        active = tuple(sorted(row.id for row in entitlements if row.status == "active"
+                              and row.payment_condition_ref == payment and row.valid_from <= now < row.valid_until))
+        return active if len(active) == len(record.selections) else ()
+
+    def sync_active(self) -> None:
+        with self._lock:
+            for key, record in tuple(self.records.items()):
+                tenant, app_id = key
+                previous = self.sync.get(key, {})
+                if previous.get("state") == "acknowledged":
+                    continue
+                payment = self.world.service("M02", "payments").condition_ref(tenant, app_id)
+                contract, entitlements = self._contract_status(record)
+                active = self._active_ids(record, contract, entitlements, payment)
+                if not active:
+                    continue
+                receipt = self.legendflow.lookup(tenant, app_id)
+                if receipt is None and previous.get("state") != "unknown":
+                    self.sync[key] = {"state": "unknown"}
+                    receipt = self.legendflow.submit(tenant, app_id, active)
+                if receipt and (receipt["application_id"], tuple(receipt["entitlement_ids"])) == (app_id, active):
+                    self.sync[key] = {"state": "acknowledged", "receipt": receipt}
+                    match_inputs = self.world.service("M03", "matching_inputs")
+                    if match_inputs and record.handoff_id:
+                        match_inputs.set_confirmed_subscription(record.handoff_id, [row["portfolio_ref"] for row in record.portfolios])
+
+    def matches_payment(self, tenant: str, app_id: str, payment_id: str) -> bool:
+        record = self.records.get((tenant, app_id))
+        if record is None:
+            return True
+        contract, entitlements = self._contract_status(record)
+        if contract is None:
+            return False
+        def query(state):
+            payment = state.payments.get((tenant, payment_id))
+            if not payment or payment.status != "paid" or payment.currency != "TWD" or payment.amount != record.total:
+                return False
+            invoice = state.invoices.get((tenant, payment.invoice_id))
+            return (payment.application_id == app_id and payment.customer_id == record.customer_id
+                    and invoice is not None and invoice.contract_id == contract.id and invoice.total_amount == record.total
+                    and {row.contract_service_id for row in invoice.lines} == {row.contract_service_id for row in entitlements})
+        return self._read("M14", query) is True
