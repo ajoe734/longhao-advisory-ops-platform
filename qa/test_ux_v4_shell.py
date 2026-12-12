@@ -214,6 +214,7 @@ def test_normal_empty_response_and_unauthorized_staff_boundary():
     assert no_modules.work_item_sources == []
     assert {source.name for source in runtime.work_item_sources} == {
         "aml", "research_candidates", "deliveries", "crm", "service_cases", "finance_reconciliation",
+        "people-signing",
     }
 
 
