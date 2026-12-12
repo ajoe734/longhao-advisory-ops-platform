@@ -1,0 +1,335 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { idempotencyKey } from "../../shell/runtime";
+import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
+import type { AdoptionStatus, DecisionReference, Purpose, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
+import "./styles.css";
+
+const ANALYSIS: Purpose = "member_portfolio_analysis";
+const REPORTING: Purpose = "member_execution_reporting";
+
+const STATE: Record<WorkspaceState, string> = {
+  service_inactive: "親帶權益未生效或已停止",
+  authorization_required: "待會員確認資料用途",
+  source_required: "待主管關聯來源與 Agent",
+  source_stale: "來源已到期，待更新",
+  active: "專屬投組可使用",
+};
+
+const ADOPTION = { unknown: "尚無採納回報", adopted: "已採納", not_adopted: "未採納" };
+const EXECUTION = { unknown: "執行狀態未知", member_reported: "會員已回報執行" };
+
+const ERROR_TEXT: Record<string, string> = {
+  MEMBER_POLICY_STALE: "授權條款已變更，請重讀後確認。",
+  MEMBER_SERVICE_INACTIVE: "親帶服務目前未生效，或有效權益已終止。",
+  MEMBER_AUTHORIZATION_REQUIRED: "需要會員授權目前的 Profile 版本。",
+  MEMBER_ADVISOR_NOT_AUTHORIZED: "指定人員沒有親帶顧問權限。",
+  MEMBER_SOURCE_NOT_FOUND: "找不到屬於本會員的已驗證資料來源。",
+  MEMBER_SOURCE_STALE_OR_UNVERIFIED: "來源、Profile 版本或資料時點需要重新確認。",
+  MEMBER_SOURCE_OUT_OF_ORDER: "新來源早於已關聯的資料時點，請確認最新資料。",
+  MEMBER_REPORTING_NOT_AUTHORIZED: "目前沒有有效的回報授權。",
+  MEMBER_EXECUTION_TIME_INVALID: "執行時間需在專屬決策發布後，且早於目前時間。",
+};
+
+type View<T> = { kind: "loading" } | { kind: "ready"; data: T } | { kind: "failed"; error: unknown };
+
+function useMemberResource<T>(load: () => Promise<T>) {
+  const [view, setView] = useState<View<T>>({ kind: "loading" });
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    let active = true;
+    setView({ kind: "loading" });
+    load().then(
+      (data) => { if (active) setView({ kind: "ready", data }); },
+      (error: unknown) => { if (active) setView({ kind: "failed", error }); },
+    );
+    return () => { active = false; };
+  }, [load, reload]);
+  return [view, () => setReload((value) => value + 1)] as const;
+}
+
+function loadError(error: unknown) {
+  if (error instanceof MemberWorkspaceError && (error.status === 403 || error.status === 404)) {
+    return "無法檢視此工作區。請確認使用身分及契約。";
+  }
+  return "讀取失敗，請重試。";
+}
+
+export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: typeof fetch; showWithdrawal: boolean }) {
+  const api = useMemo(() => new MemberPortfolioApi(fetcher), [fetcher]);
+  const [contract, setContract] = useState<string | null>(null);
+  const [cursor, setCursor] = useState<string>();
+  const read = useMemo(() => () => api.list(cursor), [api, cursor]);
+  const [page, refreshPage] = useMemberResource(read);
+  const focusedContract = useRef<string | null>(null);
+  const table = useRef<HTMLTableElement>(null);
+
+  useEffect(() => {
+    if (!contract && page.kind === "ready" && focusedContract.current) {
+      const button = Array.from(table.current?.querySelectorAll("button") ?? [])
+        .find((candidate) => candidate.dataset.contract === focusedContract.current);
+      button?.focus();
+    }
+  }, [contract, page]);
+
+  return <section className="member-workspace" id="ux4-12" aria-labelledby="member-workspace-heading">
+    <h1 id="member-workspace-heading">會員專屬 Portfolio</h1>
+    {contract
+      ? <WorkspaceDetail key={contract} api={api} contract={contract} onBack={() => { setContract(null); refreshPage(); }} />
+      : <>
+        {showWithdrawal && <WithdrawalPanel api={api} onWithdrawn={refreshPage} />}
+        {page.kind === "loading" && <p role="status">載入親帶契約…</p>}
+        {page.kind === "failed" && <p role="alert">{loadError(page.error)} <button onClick={refreshPage}>重試</button></p>}
+        {page.kind === "ready" && <>
+          {page.data.items.length === 0 ? <p>目前沒有可檢視的親帶契約。</p> : <div className="member-table">
+            <table ref={table}>
+              <thead><tr><th scope="col">親帶契約</th><th scope="col">工作區狀態</th></tr></thead>
+              <tbody>{page.data.items.map((row: WorkspaceSummary) => <tr key={row.contract_id}>
+                <td><button data-contract={row.contract_id} onClick={() => {
+                  focusedContract.current = row.contract_id; setContract(row.contract_id);
+                }}>{row.contract_id}</button></td>
+                <td>{STATE[row.status]}</td>
+              </tr>)}</tbody>
+            </table>
+          </div>}
+          <div className="member-actions">
+            {cursor && <button onClick={() => setCursor(undefined)}>回第一頁</button>}
+            {page.data.next_cursor && <button onClick={() => setCursor(page.data.next_cursor ?? undefined)}>下一頁</button>}
+          </div>
+        </>}
+      </>}
+  </section>;
+}
+
+function WithdrawalPanel({ api, onWithdrawn }: { api: MemberPortfolioApi; onWithdrawn: () => void }) {
+  type Withdrawal = { row: WithdrawableAuthorization; page: WithdrawalPage; key: string };
+  const [cursor, setCursor] = useState<string>();
+  const [withdrawal, setWithdrawal] = useState<Withdrawal>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ error: boolean; text: string }>();
+  const load = useMemo(() => () => api.listWithdrawable(cursor), [api, cursor]);
+  const [view, refresh] = useMemberResource(load);
+
+  async function submit(attempt: Withdrawal) {
+    setBusy(true);
+    setMessage(undefined);
+    try {
+      await api.withdraw(attempt.row, attempt.page, attempt.key);
+      setWithdrawal(undefined);
+      setMessage({ error: false, text: "已撤回資料授權。" });
+      refresh();
+      onWithdrawn();
+    } catch (error) {
+      if (error instanceof MemberWorkspaceError && [403, 404, 409, 412].includes(error.status)) {
+        setWithdrawal(undefined);
+        setMessage({ error: true, text: "無法依原版本撤回，請核對重新載入的授權。" });
+        refresh();
+      } else {
+        setMessage({ error: true, text: "尚無法確認撤回結果，可重送原請求。" });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className="member-workspace" aria-labelledby="member-withdrawal-heading">
+    <h2 id="member-withdrawal-heading">撤回本人資料授權</h2>
+    {message && <p role={message.error ? "alert" : "status"}>{message.text}</p>}
+    {view.kind === "loading" && <p role="status">載入可撤回授權…</p>}
+    {view.kind === "failed" && <p role="alert">無法讀取授權。 <button onClick={refresh}>重試</button></p>}
+    {view.kind === "ready" && <>
+      {view.data.items.length === 0 ? <p>目前沒有可撤回的資料授權。</p> : <ul>
+        {view.data.items.map((row) => <li key={row.contract_id}>
+          <p>契約 {row.contract_id} · 授權第 {row.authorization_version} 版 · {
+            row.scopes.map((scope) => scope === ANALYSIS ? "專屬投組分析" : "會員執行回報").join("、")
+          }</p>
+          {withdrawal?.row.contract_id === row.contract_id ? <div className="member-actions">
+            <button disabled={busy} onClick={() => void submit(withdrawal)}>確認撤回資料授權</button>
+            <button disabled={busy} onClick={() => setWithdrawal(undefined)}>取消</button>
+          </div> : <button disabled={busy || !!withdrawal} onClick={() => setWithdrawal({
+            row, page: view.data, key: idempotencyKey("member_authorization_withdrawal"),
+          })}>撤回這筆授權</button>}
+        </li>)}
+      </ul>}
+      <div className="member-actions">
+        {cursor && <button disabled={busy || !!withdrawal} onClick={() => setCursor(undefined)}>回授權第一頁</button>}
+        {view.data.next_cursor && <button disabled={busy || !!withdrawal}
+          onClick={() => setCursor(view.data.next_cursor ?? undefined)}>下一頁授權</button>}
+      </div>
+    </>}
+  </section>;
+}
+
+type Mutation = { path: string; body: object; version: number; key: string };
+
+function WorkspaceDetail({ api, contract, onBack }: { api: MemberPortfolioApi; contract: string; onBack: () => void }) {
+  const read = useMemo(() => () => api.get(contract), [api, contract]);
+  const [view, refresh] = useMemberResource(read);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ kind: "error" | "ok"; text: string }>();
+  const [retry, setRetry] = useState<Mutation>();
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
+
+  const execute = async (command: Mutation) => {
+    setBusy(true);
+    setResult(undefined);
+    try {
+      await api.mutate(contract, command.path, command.version, command.key, command.body);
+      setRetry(undefined);
+      setResult({ kind: "ok", text: "已儲存。" });
+      refresh();
+    } catch (error) {
+      if (error instanceof MemberWorkspaceError && error.status < 500) {
+        setRetry(undefined);
+        setResult({
+          kind: "error", text: error.status === 412 ? "工作區已更新。請確認最新版本後再送出。"
+            : ERROR_TEXT[error.code] ?? "無法儲存，請核對輸入與使用身分。",
+        });
+        if (error.status === 412 || error.status === 403 || error.status === 404) refresh();
+      } else {
+        setRetry(command);
+        setResult({ kind: "error", text: "尚無法確認儲存結果。可沿用原請求重試，或重讀資料。" });
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return <div className="member-workspace">
+    <button onClick={onBack} className="member-back" disabled={busy}>返回契約清單</button>
+    <h2 tabIndex={-1} ref={heading}>契約 {contract}</h2>
+    {result && <p role={result.kind === "error" ? "alert" : "status"}>{result.text}</p>}
+    {retry && <div className="member-actions">
+      <button disabled={busy} onClick={() => void execute(retry)}>重送原請求</button>
+      <button disabled={busy} onClick={() => { setRetry(undefined); setResult(undefined); refresh(); }}>重讀資料</button>
+    </div>}
+    {view.kind === "loading" && <p role="status">載入工作區…</p>}
+    {view.kind === "failed" && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
+    {view.kind === "ready" && <WorkspaceContent
+      key={view.data.version}
+      data={view.data}
+      disabled={busy || !!retry}
+      submit={(path, body) => void execute({ path, body, version: view.data.version, key: idempotencyKey("member_workspace") })}
+    />}
+  </div>;
+}
+
+function WorkspaceContent({ data, disabled, submit }: {
+  data: Workspace; disabled: boolean; submit: (path: string, body: object) => void;
+}) {
+  const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
+  const [source, setSource] = useState("");
+  const [advisor, setAdvisor] = useState(data.portfolio?.advisor_id ?? "");
+  const updateAuthorization = (scopes: Purpose[]) => submit("/authorization", {
+    scopes, policy_version: data.policy_version, policy_sha256: data.policy_sha256,
+  });
+
+  return <>
+    <p role="status">{STATE[data.status]}・工作區版本 {data.version}</p>
+    {data.entitlement_valid_until && <p>親帶權益效期 <time>{data.entitlement_valid_until}</time></p>}
+    <section className="panel member-workspace">
+      <h3>資料授權</h3>
+      <p>{data.policy_text} 正式政策待核定（{data.policy_status}）。</p>
+      <dl className="member-fields">
+        <div><dt>授權用途</dt><dd>{data.authorization?.scopes.includes(ANALYSIS) ? "專屬投組分析" : "尚無有效用途授權"}
+          {data.authorization?.scopes.includes(REPORTING) ? "、會員執行回報" : ""}</dd></div>
+        <div><dt>政策版次</dt><dd>{data.policy_version}</dd></div>
+        {data.authorization && <>
+          <div><dt>授權版本</dt><dd>{data.authorization.version}</dd></div>
+          <div><dt>授權 Profile 版本</dt><dd>{data.authorization.profile_version ?? "未取得"}</dd></div>
+          <div><dt>最近變更</dt><dd>{data.authorization.recorded_at}</dd></div>
+        </>}
+      </dl>
+      {data.allowed_actions.includes("set_member_portfolio_authorization") && <div className="member-workspace">
+        <label><input type="checkbox" disabled={disabled} checked={reporting} onChange={(event) => setReporting(event.target.checked)} />
+          同時允許本人回報採納與執行狀態</label>
+        <div className="member-actions">
+          {data.entitlement_id && <button disabled={disabled} onClick={() => updateAuthorization(reporting ? [ANALYSIS, REPORTING] : [ANALYSIS])}>確認授權用途</button>}
+          {!!data.authorization?.scopes.length && <button disabled={disabled} onClick={() => updateAuthorization([])}>撤回資料授權</button>}
+        </div>
+      </div>}
+      {data.authorization_history.length > 0 && <details>
+        <summary>授權履歷</summary>
+        <ul>{[...data.authorization_history].reverse().map((row) => <li key={row.id}>
+          版本 {row.version}・{row.recorded_at}・{!row.scopes.length ? "撤回" : row.scopes.includes(REPORTING) ? "分析與回報" : "分析"}
+        </li>)}</ul>
+      </details>}
+    </section>
+    <section className="panel member-workspace">
+      <h3>Agent 與資料來源</h3>
+      {data.portfolio ? <dl className="member-fields">
+        <div><dt>Member Portfolio reference</dt><dd>{data.portfolio.member_portfolio_ref}</dd></div>
+        <div><dt>Pantheon Agent reference</dt><dd>{data.portfolio.agent_ref}</dd></div>
+        <div><dt>會員持倉來源</dt><dd>{data.portfolio.source_kind === "member_self_report" ? "會員自行提供" : "會員授權來源"}・{data.portfolio.source_ref}</dd></div>
+        <div><dt>投資條件引用</dt><dd>{data.portfolio.investment_condition_ref}</dd></div>
+        <div><dt>資料時點</dt><dd>{data.portfolio.source_as_of}</dd></div>
+        <div><dt>來源收件時間</dt><dd>{data.portfolio.source_received_at}</dd></div>
+        <div><dt>關聯時間</dt><dd>{data.portfolio.bound_at}</dd></div>
+        <div><dt>來源效期</dt><dd>{data.portfolio.source_valid_until}</dd></div>
+      </dl> : <p>目前沒有可使用的來源與 Agent 關聯。</p>}
+      {data.source_history.length > 1 && <details>
+        <summary>來源關聯履歷</summary>
+        <ul>{[...data.source_history].reverse().map((row) => <li key={row.bound_at}>
+          {row.bound_at}・{row.source_ref}・{row.agent_ref}・Profile {row.profile_version}
+        </li>)}</ul>
+      </details>}
+      {data.allowed_actions.includes("bind_member_portfolio_source") && <form className="lookup" onSubmit={(event) => {
+        event.preventDefault();
+        submit("/portfolio", { source_snapshot_id: source.trim(), advisor_id: advisor.trim() });
+      }}>
+        <label>已驗證來源快照 ID<input value={source} onChange={(event) => setSource(event.target.value)} required disabled={disabled} /></label>
+        <label>指派顧問 ID<input value={advisor} onChange={(event) => setAdvisor(event.target.value)} required disabled={disabled} /></label>
+        <button type="submit" disabled={disabled || !source.trim() || !advisor.trim()}>儲存來源與 Agent 關聯</button>
+      </form>}
+    </section>
+    <section className="panel member-workspace">
+      <h3>專屬決策與採納回報</h3>
+      {!data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
+      {data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
+        canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
+        disabled={disabled}
+        submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
+      {!!data.adoption_reports.length && <details>
+        <summary>回報歷史</summary>
+        <ul>{[...data.adoption_reports].reverse().map((row) => <li key={row.id}>
+          {row.recorded_at}・{ADOPTION[row.adoption]}・決策 {row.decision_id}・授權版本 {row.authorization_version}
+          <p>{row.research_kind === "shared" ? "共用研究" : "個別補充分析"}・報告版本 {row.report_version_id}</p>
+          {row.execution_evidence
+            ? <p>會員執行證據 {row.execution_evidence.id}，自行回報執行時間 {row.execution_evidence.executed_at}</p>
+            : <p>執行狀態未知</p>}
+        </li>)}</ul>
+      </details>}
+    </section>
+  </>;
+}
+
+function DecisionCard({ row, canReport, disabled, submit }: {
+  row: DecisionReference; canReport: boolean; disabled: boolean; submit: (body: object) => void;
+}) {
+  const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
+  const [executedAt, setExecutedAt] = useState("");
+
+  return <article className="member-decision">
+    <h4>決策 {row.decision_id}</h4>
+    <p>決策時間 {row.decided_at}</p>
+    <p>{row.research_kind === "shared" ? "共用研究" : row.research_kind === "supplemental" ? "個別補充分析" : "待研究關聯"}
+      {row.report_version_id && `・報告版本 ${row.report_version_id}`}</p>
+    <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
+    {canReport && <form className="lookup" onSubmit={(event) => {
+      event.preventDefault();
+      submit({
+        adoption,
+        executed_at: adoption === "adopted" && executedAt ? new Date(executedAt).toISOString() : null,
+      });
+    }}>
+      <label>採納結果<select value={adoption} disabled={disabled} onChange={(event) => setAdoption(event.target.value as AdoptionStatus)}>
+        <option value="adopted">已採納</option>
+        <option value="not_adopted">未採納</option>
+      </select></label>
+      {adoption === "adopted" && <label>本人執行時間（本地時間，可留空）
+        <input type="datetime-local" disabled={disabled} value={executedAt} onChange={(event) => setExecutedAt(event.target.value)} />
+      </label>}
+      <button type="submit" disabled={disabled}>送出本人回報</button>
+    </form>}
+  </article>;
+}
