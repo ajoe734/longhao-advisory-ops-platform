@@ -1359,6 +1359,71 @@
       ]
     },
     {
+      "id": "UAT-M04-013",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "一般職務查詢、搜尋與匯出中性檢核狀態",
+      "given": "同租戶有合成正常、待處理和已覆核的申請",
+      "when": "業務、客服、研究及一般管理員讀取清單、依申請查詢或匯出，並嘗試讀取受限案件或其他租戶資料",
+      "expected": "狀態資料只包含申請 ID 及中性狀態；案件、附件與其他租戶資料不會出現在回應",
+      "operation_ids": [
+        "list_aml_check_statuses",
+        "list_aml_cases",
+        "get_aml_case"
+      ],
+      "tables": [
+        "customer.application",
+        "aml.business_clearance",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 HTTP 場景、角色及跨租戶負向回應",
+        "中性匯出欄位檢查"
+      ]
+    },
+    {
+      "id": "UAT-M04-014",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "財會以原付款轉介及 AML 主管覆核",
+      "given": "財會持有已確認且連到既有申請的合成付款",
+      "when": "財會以原交易 ID 轉介並重送，AML 專責調查後交獨立主管覆核",
+      "expected": "同一原付款只建立一筆關聯；轉介人只取得中性收件狀態；受限詳情保留原交易、TBD 政策版次及核決軌跡",
+      "operation_ids": [
+        "refer_third_party_payment",
+        "get_aml_case",
+        "add_aml_case_action",
+        "decide_aml_case"
+      ],
+      "tables": [
+        "finance.payment",
+        "aml.case_file",
+        "aml.case_action",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "aml.case_changed",
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成付款及轉介 TestClient 場景、錯誤原交易和跨租戶負向回應",
+        "原付款關聯、去重和事件權限查核"
+      ]
+    },
+    {
       "id": "UAT-M05-001",
       "requirement_id": "REQ-M05-001",
       "module": "M05",
