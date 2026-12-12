@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import NAMESPACE_URL, uuid5
 
 from .domain import (
     ActorContext, ConflictError, DependencyUnavailableError, ForbiddenError,
@@ -12,7 +14,8 @@ from .domain import (
 from .repository import StoreState
 from .service import CrmService, ServiceResponse, _Outcome
 from .source_policy import (
-    SOURCE_CONDITIONS, RuleSettings, SourceAssignment, SourceDecision, SourceInputs, SourceRule, cohort_key, cohort_month,
+    SOURCE_CONDITIONS, RuleSettings, SourceAssignment, SourceDecision, SourceGeneration, SourceInputs, SourceRule,
+    cohort_key, cohort_month,
 )
 
 SUPERVISOR = {"sales_supervisor"}
@@ -85,6 +88,7 @@ class SourceCrmService(CrmService):
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
+            self._snapshot_initial_rule(state, tenant, source)
             rules = self._source_rules(state, tenant, source)
             storage_key = (tenant, source, number)
             if action == "draft":
@@ -127,6 +131,7 @@ class SourceCrmService(CrmService):
                         rule.status = "returned"
                         rule.checker_id = context.actor_id
                         rule.revision += 1
+                        self._emit_source_rule_changed(state, tenant, rule, correlation_id)
                         return _Outcome(rule.wire(), 200, "crm_source_rule", source, rule.revision)
                     if rule.status != "simulated" or not rule.simulation or not rule.simulation["sample"]:
                         raise ConflictError("a simulation with candidate evidence is required", code="simulation_required")
@@ -135,6 +140,7 @@ class SourceCrmService(CrmService):
                     rule.status = "approved"
                     rule.checker_id = context.actor_id
                 rule.revision += 1
+            self._emit_source_rule_changed(state, tenant, rule, correlation_id)
             return _Outcome(rule.wire(), 200, "crm_source_rule", source, rule.revision)
 
         return self._run_command(context, operation, key, {"source": source, **body}, correlation_id, mutate)
@@ -153,11 +159,15 @@ class SourceCrmService(CrmService):
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
+            self._snapshot_initial_rule(state, tenant, source)
             rule = self._active_rule(state, tenant, source, now)
             if not rule or rule.number != number:
                 raise ConflictError("reload the effective rule before generating", code="active_rule_changed")
             self._cas(rule.revision, expected_version)
+            generation_id = new_id()
             decisions = []
+            source_event_ids = []
+            assigned_count = 0
             assignees = sorted(set(provider.assignees(tenant, now)))
             counts = Counter((a.cohort, a.owner_id) for (t, _), a in state.source_assignments.items() if t == tenant)
             for signal in self._pending(state, tenant, source, now):
@@ -173,9 +183,21 @@ class SourceCrmService(CrmService):
                     actor = min(assignees, key=lambda person: (counts[(group, person)], person))
                     counts[(group, actor)] += 1
                     opportunity = self._assign(state, tenant, signal, applicable, offer, actor, now, correlation_id)
-                    decision = SourceDecision(signal, applicable.number, now, "assigned", offer, opportunity.id)
+                    decision = SourceDecision(signal, applicable.number, now, "assigned", offer, opportunity.id, generation_id)
+                    assigned_count += 1
+                else:
+                    decision = replace(decision, generation_id=generation_id)
                 state.source_decisions[(tenant, signal.id)] = decision
+                state.source_signal_receipts[(tenant, source, signal.id)] = generation_id
+                source_event_ids.append(signal.id)
                 decisions.append(self._decision_wire(state, tenant, decision))
+            generation = SourceGeneration(
+                id=generation_id, tenant_id=tenant, source=source, rule_number=rule.number,
+                rule_revision=rule.revision, generated_at=now, source_event_ids=tuple(source_event_ids),
+                assigned_count=assigned_count, excluded_count=len(source_event_ids) - assigned_count,
+            )
+            state.source_generations[(tenant, generation.id)] = generation
+            self._emit_source_generation_recorded(state, generation, correlation_id)
             return _Outcome({"decisions": decisions}, 201, "crm_source", source, rule.revision)
 
         return self._run_command(context, operation, key, {"source": source, **body}, correlation_id, mutate)
@@ -423,9 +445,22 @@ class SourceCrmService(CrmService):
 
     def _source_rules(self, state, tenant, source):
         initial = self._source_provider().initial_rule(tenant, source)
-        rules = [initial] if initial else []
-        rules.extend(rule for (t, s, _), rule in state.source_rules.items() if (t, s) == (tenant, source))
+        rules = [rule for (t, s, _), rule in state.source_rules.items() if (t, s) == (tenant, source)]
+        if initial is not None and (tenant, source, initial.number) not in state.source_rules:
+            rules.append(initial)
         return sorted(rules, key=lambda row: row.number)
+
+    def _snapshot_initial_rule(self, state, tenant, source):
+        """Persist the provider's bootstrap version before using it in a command.
+
+        Source inputs may be reconfigured after an initial rollout.  A command
+        must therefore copy version 1 into the owned M10 store before it can
+        create a later version or a cohort fact; recovery never reconstructs a
+        historical rule from today's provider configuration.
+        """
+        initial = self._source_provider().initial_rule(tenant, source)
+        if initial is not None:
+            state.source_rules.setdefault((tenant, source, initial.number), replace(initial))
 
     def _active_rule(self, state: StoreState, tenant: str, source: str, now: datetime) -> SourceRule | None:
         rules = [rule for rule in self._source_rules(state, tenant, source)
@@ -439,6 +474,7 @@ class SourceCrmService(CrmService):
     def _pending(self, state, tenant, source, now):
         return sorted((row for row in self._source_provider().signals(tenant, source)
                        if row.source == source and row.occurred_at <= now
+                       and (tenant, source, row.id) not in state.source_signal_receipts
                        and (tenant, row.id) not in state.source_decisions),
                       key=lambda row: (row.occurred_at, row.id))
 
@@ -534,3 +570,32 @@ class SourceCrmService(CrmService):
             "mature_at": wire_time(assignment.mature_at) if assignment else None,
             "outcome": "converted" if opportunity and opportunity.status == "converted" else assignment.outcome if assignment else None,
         }
+
+    @staticmethod
+    def _source_rule_id(tenant_id: str, source: str, number: int) -> str:
+        return str(uuid5(NAMESPACE_URL, f"https://longhao.example.invalid/m10/source-rule/{tenant_id}/{source}/{number}"))
+
+    def _emit_source_rule_changed(self, state, tenant: str, rule: SourceRule, correlation_id: str) -> None:
+        identifier = self._source_rule_id(tenant, rule.source, rule.number)
+        self._emit(
+            state, event_type="crm.source_rule_changed", tenant_id=tenant, aggregate_type="crm_source_rule",
+            aggregate_id=identifier, aggregate_version=rule.revision, correlation_id=correlation_id,
+            idempotency_key=f"source-rule:{rule.source}:{rule.number}:v{rule.revision}", classification="internal",
+            payload={
+                "crm_source_rule_id": identifier, "source": rule.source, "rule_number": rule.number,
+                "revision": rule.revision, "status": rule.status, "effective_from": wire_time(rule.effective_from),
+            },
+        )
+
+    def _emit_source_generation_recorded(self, state, generation: SourceGeneration, correlation_id: str) -> None:
+        self._emit(
+            state, event_type="crm.source_generation_recorded", tenant_id=generation.tenant_id,
+            aggregate_type="crm_source_generation", aggregate_id=generation.id, aggregate_version=1,
+            correlation_id=correlation_id, idempotency_key=f"source-generation:{generation.id}", classification="internal",
+            payload={
+                "crm_source_generation_id": generation.id, "source": generation.source,
+                "rule_number": generation.rule_number, "rule_revision": generation.rule_revision,
+                "source_event_count": len(generation.source_event_ids), "assigned_count": generation.assigned_count,
+                "excluded_count": generation.excluded_count, "generated_at": wire_time(generation.generated_at),
+            },
+        )

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
+from pathlib import Path
+import pickle
+import sqlite3
 from threading import RLock
 from typing import Any, Callable, TypeVar
 
@@ -24,7 +27,7 @@ from .domain import (
     SupportCaseProjection,
 )
 
-from .source_policy import SourceAssignment, SourceDecision, SourceRule
+from .source_policy import SourceAssignment, SourceDecision, SourceGeneration, SourceRule
 
 
 @dataclass
@@ -33,6 +36,11 @@ class StoreState:
     opportunities: dict[tuple[str, str], Opportunity] = field(default_factory=dict)
     source_rules: dict[tuple[str, str, int], SourceRule] = field(default_factory=dict)
     source_decisions: dict[tuple[str, str], SourceDecision] = field(default_factory=dict)
+    # Source event idempotency must survive a process restart.  A decision is
+    # the immutable evaluated snapshot; this explicit index is the durable
+    # uniqueness authority for a provider source event.
+    source_signal_receipts: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    source_generations: dict[tuple[str, str], SourceGeneration] = field(default_factory=dict)
     source_assignments: dict[tuple[str, str], SourceAssignment] = field(default_factory=dict)
     activities: dict[tuple[str, str], SalesActivity] = field(default_factory=dict)
     conversions: dict[tuple[str, str], Conversion] = field(default_factory=dict)
@@ -98,3 +106,104 @@ class InMemoryRepository:
     def replace_for_test(self, state: StoreState) -> None:
         with self._lock:
             self._state = deepcopy(state)
+
+
+class SqliteRepository:
+    """Development/test durable adapter for M10 recovery exercises.
+
+    The production projection is the tenant-scoped PostgreSQL proposal in
+    ``database/proposals/M10``.  The composed local app intentionally uses
+    synthetic providers, so this adapter stores the typed in-memory state as
+    one SQLite transaction rather than pretending a production database is
+    available.  It preserves the same ``atomic``/``read`` contract and is
+    explicitly fake, which keeps the existing production fail-closed guard.
+
+    The state path is opt-in (``LONGHAO_M10_STATE_PATH``).  This avoids a
+    shared hidden store for ordinary isolated tests while allowing the public
+    FastAPI recovery test to construct a fresh runtime against the same
+    durable record.
+    """
+
+    is_fake = True
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.resolve()
+        self._lock = RLock()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._initialize()
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(str(self.path), timeout=10, isolation_level=None)
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("PRAGMA busy_timeout = 10000")
+        return connection
+
+    def _initialize(self) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS m10_durable_state "
+                "(singleton INTEGER PRIMARY KEY CHECK (singleton = 1), payload BLOB NOT NULL)"
+            )
+            connection.execute(
+                "INSERT OR IGNORE INTO m10_durable_state (singleton, payload) VALUES (1, ?)",
+                (sqlite3.Binary(pickle.dumps(StoreState(), protocol=pickle.HIGHEST_PROTOCOL)),),
+            )
+
+    @staticmethod
+    def _decode(payload: bytes) -> StoreState:
+        state = pickle.loads(payload)  # nosec B301 -- path is operator-configured and local-only.
+        if not isinstance(state, StoreState):
+            raise RuntimeError("M10 durable state has an unexpected type")
+        # State files created before source-event uniqueness was introduced
+        # remain recoverable: decisions were already the old logical receipt.
+        for (tenant_id, signal_id), decision in state.source_decisions.items():
+            state.source_signal_receipts.setdefault((tenant_id, decision.signal.source, signal_id), signal_id)
+        return state
+
+    @staticmethod
+    def _encode(state: StoreState) -> sqlite3.Binary:
+        return sqlite3.Binary(pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL))
+
+    @classmethod
+    def _load(cls, connection: sqlite3.Connection) -> StoreState:
+        row = connection.execute("SELECT payload FROM m10_durable_state WHERE singleton = 1").fetchone()
+        if row is None:
+            raise RuntimeError("M10 durable state was not initialized")
+        return cls._decode(row[0])
+
+    def atomic(self, callback: Callable[[StoreState], T]) -> T:
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                working = deepcopy(self._load(connection))
+                result = callback(working)
+                connection.execute(
+                    "UPDATE m10_durable_state SET payload = ? WHERE singleton = 1",
+                    (self._encode(working),),
+                )
+                connection.commit()
+                return deepcopy(result)
+            except Exception:
+                connection.rollback()
+                raise
+
+    def read(self, callback: Callable[[StoreState], T]) -> T:
+        with self._lock, self._connect() as connection:
+            return deepcopy(callback(self._load(connection)))
+
+    def snapshot(self) -> StoreState:
+        return self.read(lambda state: state)
+
+    def replace_for_test(self, state: StoreState) -> None:
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                connection.execute(
+                    "UPDATE m10_durable_state SET payload = ? WHERE singleton = 1",
+                    (self._encode(deepcopy(state)),),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise

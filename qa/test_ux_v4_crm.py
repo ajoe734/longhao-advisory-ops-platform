@@ -93,8 +93,73 @@ def test_source_scopes_consent_and_duplicate_fair_assignment(crm):
     assert s.client.get("/api/v1" + case_path(decisions[0]), headers={"Authorization": "Bearer other-synthetic-tenant"}).status_code == 404
     state = m10.repository.snapshot()
     assert not state.conversions
-    assert len(state.outbox) == len(state.opportunities) == 9
+    assert len([event for event in state.outbox.values() if event.event_type == "crm.opportunity_changed"]) == len(state.opportunities) == 9
+    assert len([event for event in state.outbox.values() if event.event_type == "crm.source_generation_recorded"]) == 4
     assert any(row.action == "m10.generate_crm_source" and row.result == "succeeded" for row in state.audit_events)
+
+
+def test_public_api_restart_preserves_source_history_and_rejects_duplicate_replay(tmp_path, monkeypatch):
+    """R1 recovery regression: a new app runtime must reload M10 source facts.
+
+    This intentionally crosses the actual FastAPI composition boundary twice;
+    it does not copy a ``StoreState`` into a fresh repository.  The only
+    shared recovery dependency is the opt-in synthetic durable M10 adapter,
+    which stands in for the owned PostgreSQL projection proposal.
+    """
+    state_path = tmp_path / "m10-source-recovery.sqlite3"
+    monkeypatch.setenv("LONGHAO_M10_STATE_PATH", str(state_path))
+    frozen_now = datetime(2030, 1, 15, tzinfo=timezone.utc)
+
+    runtime_one = PlatformRuntime.bootstrap()
+    app_one = create_app(runtime_one)
+    world_one = existing_world(runtime_one)
+    first = Seeder(TestClient(app_one), world_one)
+    service_one = world_one.service("M10", "service")
+    service_one._clock = lambda: frozen_now
+
+    source = "/crm/sources/S01"
+    first_batch = generate(first, "S01", key="ux4-recovery-first-run")
+    assert len(first_batch.body["decisions"]) == 6
+    rule_one = call(first, "sales-supervisor", "GET", source).body["rules"][0]
+    draft = call(first, "sales-supervisor", "POST", source + "/rules", {
+        "action": "draft", "number": 2,
+        "settings": {"maturity_days": 7, "minimum_sample": 3, "minimum_signals": 1},
+        "effective_from": iso(frozen_now + timedelta(days=1)),
+    }, f'"{rule_one["revision"]}"')
+    simulated = call(first, "sales-supervisor", "POST", source + "/rules", {"action": "simulate", "number": 2}, draft.etag)
+    approved = call(first, "sales-supervisor-2", "POST", source + "/rules", {"action": "approve", "number": 2}, simulated.etag)
+    assert approved.body["status"] == "approved"
+
+    recovered_at = frozen_now + timedelta(days=10)
+    service_one._clock = lambda: recovered_at
+    source_before = call(first, "sales-supervisor", "GET", source).body
+    cohorts_before = call(first, "sales-supervisor", "GET", source + "/cohorts").body
+    opportunity_count = len(service_one.repository.snapshot().opportunities)
+    assert source_before["active_rule"] == 2
+    assert len(source_before["decisions"]) == 6
+
+    # A process/runtime restart creates entirely new module services and a
+    # fresh SyntheticWorld.  It may only read the stored M10 source facts.
+    runtime_two = PlatformRuntime.bootstrap()
+    app_two = create_app(runtime_two)
+    world_two = existing_world(runtime_two)
+    second = Seeder(TestClient(app_two), world_two)
+    service_two = world_two.service("M10", "service")
+    service_two._clock = lambda: recovered_at
+
+    source_after = call(second, "sales-supervisor", "GET", source).body
+    cohorts_after = call(second, "sales-supervisor", "GET", source + "/cohorts").body
+    assert source_after["rules"] == source_before["rules"]
+    assert source_after["decisions"] == source_before["decisions"]
+    assert cohorts_after == cohorts_before
+    replay = generate(second, "S01", key="ux4-recovery-replay")
+    assert replay.body == {"decisions": []}
+    recovered_state = service_two.repository.snapshot()
+    assert len(recovered_state.opportunities) == opportunity_count
+    assert len(recovered_state.source_signal_receipts) == 6
+    assert {event.event_type for event in recovered_state.outbox.values()} >= {
+        "crm.source_rule_changed", "crm.source_generation_recorded",
+    }
 
 
 def test_rule_simulation_independent_approval_and_historic_cohorts(crm):

@@ -1288,6 +1288,7 @@ class CrmService:
     def _emit(
         self, state: StoreState, *, event_type: str, tenant_id: str, aggregate_type: str, aggregate_id: str,
         aggregate_version: int, correlation_id: str, idempotency_key: str, payload: dict[str, Any],
+        classification: str = "customer_confidential",
     ) -> None:
         now = self._clock()
         sequence = 1 + max(
@@ -1299,7 +1300,7 @@ class CrmService:
             event_id=event_id, event_type=event_type, tenant_id=tenant_id, aggregate_type=aggregate_type,
             aggregate_id=aggregate_id, aggregate_version=aggregate_version, sequence_no=sequence,
             correlation_id=correlation_id, causation_id=None, idempotency_key=idempotency_key,
-            classification="customer_confidential", payload=payload, occurred_at=now, emitted_at=now,
+            classification=classification, payload=payload, occurred_at=now, emitted_at=now,
         )
         state.outbox[(tenant_id, event_id)] = event
 

@@ -750,6 +750,15 @@ evt('publication.withdrawn','M08','M09,M13','publication',{'publication_id':U,'w
 evt('publication.corrected','M08','M09,M13','publication',{'publication_id':U,'replacement_publication_id':U,'replacement_report_version_id':U},'research_confidential')
 evt('delivery.status_changed','M09','M08,M13','delivery',{'delivery_id':U,'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'receipt_id':nullable(U),'read_at':nullable(T)},'customer_confidential')
 evt('crm.opportunity_changed','M10','M10','opportunity',{'opportunity_id':U,'customer_id':U,'state':enum('open','qualified','proposal','awaiting_customer','converted','lost','suppressed'),'owner_id':U},'customer_confidential')
+evt('crm.source_rule_changed','M10','M10','crm_source_rule',{
+    'crm_source_rule_id':U,'source':CRM_SOURCE,'rule_number':POS,'revision':POS,
+    'status':enum('draft','simulated','approved','returned'),'effective_from':T,
+},'internal','版本化來源規則的 maker/checker 生命週期；詳細條件與模擬快照由 M10 受權查詢保存。')
+evt('crm.source_generation_recorded','M10','M10','crm_source_generation',{
+    'crm_source_generation_id':U,'source':CRM_SOURCE,'rule_number':POS,'rule_revision':POS,
+    'source_event_count':{'type':'integer','minimum':0},'assigned_count':{'type':'integer','minimum':0},
+    'excluded_count':{'type':'integer','minimum':0},'generated_at':T,
+},'internal','來源篩選批次的持久化收件；逐筆客戶與排除原因只保留在 M10 的受權 cohort 下鑽。')
 evt('crm.conversion_decided','M10','M12','conversion',{'conversion_id':U,'contract_id':U,'decision':enum('approved','rejected','disputed','reversed'),'approved_salesperson_id':nullable(U),'evidence_snapshot_id':U},'customer_confidential')
 evt('crm.suppression_changed','M10','M09,M10','suppression',{'suppression_id':U,'customer_id':U,'scope':enum('marketing_contact','sales_contact','all_nonessential_contact'),'active':B},'customer_confidential')
 evt('ownership.assignment_changed','M11','M01,M10,M12,M13','maintenance_assignment',{'assignment_id':U,'customer_id':U,'salesperson_id':nullable(U),'effective_at':T,'state':enum('active','released','departure','superseded')},'customer_confidential')

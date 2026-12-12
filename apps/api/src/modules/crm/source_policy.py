@@ -101,6 +101,32 @@ class SourceDecision:
     reason: str
     offer: FixedOffer | None = None
     opportunity_id: str | None = None
+    # ``source_signal_receipts`` is the uniqueness authority.  Retaining the
+    # generation reference on the immutable decision ties a cohort fact back
+    # to the exact durable source run without requiring a current provider
+    # feed to reconstruct it after recovery.
+    generation_id: str | None = None
+
+
+@dataclass(frozen=True)
+class SourceGeneration:
+    """Immutable receipt for one source-rule run.
+
+    The detailed candidate snapshots live in ``SourceDecision``.  This
+    aggregate provides the audit/outbox boundary for the run itself, so a
+    later retry can prove it is looking at a prior run instead of recreating
+    opportunities from an upstream feed replay.
+    """
+
+    id: str
+    tenant_id: str
+    source: str
+    rule_number: int
+    rule_revision: int
+    generated_at: datetime
+    source_event_ids: tuple[str, ...]
+    assigned_count: int
+    excluded_count: int
 
 
 @dataclass
