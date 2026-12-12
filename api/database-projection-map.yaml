@@ -318,6 +318,15 @@ resources:
     owner: callback_authority
     authority: [core.inbox]
     mappings: {receipt_id: inbox.id, received_at: inbox.received_at, status: inbox outcome安全摘要}
+  AuditPlanDetail:
+    owner: M14
+    authority: [internal_audit.plan, internal_audit.scope, internal_audit.sample, internal_audit.record, core.object_asset]
+    mappings:
+      samples: 固定版的 M14 稽核事件參照與 SHA-256
+      findings: 底稿、責任單位與異人複查依計畫保存
+      evidence_pack: 選樣索引、核定範圍、查核人員登錄工時與證據可查耗時
+      report: 董事會查核報告留存引用，待授權傳遞接線
+    invariant: 受限證據維持隔離，改善承辦只取本人缺失投影。
 critical_event_mapping:
   report.signature_verified:
     schema_version: 1.0.0

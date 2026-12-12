@@ -86,6 +86,9 @@ class PlatformRuntime:
         runtime = cls(config, EventCatalog.load(config.event_registry_path), authenticator)
         if discover_modules:
             runtime.discover_modules()
+            from modules.audit.http import register as register_audit
+
+            register_audit(runtime)
         return runtime
 
     def include_router(self, router: Any) -> None:

@@ -9618,6 +9618,870 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /audit/workspace:
+    get:
+      operationId: get_audit_workspace
+      summary: 檢視本人稽核計畫或被指派的缺失
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      - control_remediation_owner
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_audit_workspace
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditWorkspace'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans:
+    post:
+      operationId: create_audit_plan
+      summary: 建立年度／專案計畫並提出精確資料範圍
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_audit_plan
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditPlanRequest'
+  /audit/plans/{plan_id}:
+    get:
+      operationId: get_audit_plan
+      summary: 查詢授權計畫、樣本、底稿、缺失與董事會報告
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_audit_plan
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans/{plan_id}/approval:
+    post:
+      operationId: approve_audit_plan
+      summary: 指定的異人內稽核定精確資料範圍
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.approve_audit_plan
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditReason'
+  /audit/plans/{plan_id}/source-events:
+    get:
+      operationId: list_audit_plan_source_events
+      summary: 在核准主體及期間內找可抽樣的原始稽核事件
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/Cursor'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_audit_plan_source_events
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditScopedSourceList'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans/{plan_id}/samples:
+    post:
+      operationId: sample_audit_evidence
+      summary: 選樣並保存原始事件快照與實際工時
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.sample_audit_evidence
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditSamplingRequest'
+  /audit/plans/{plan_id}/samples/{sample_id}/evidence:
+    get:
+      operationId: read_audit_sample_evidence
+      summary: 唯讀查閱核准範圍內的精確版本證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - in: path
+        name: sample_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.read_audit_sample_evidence
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditSourceSnapshot'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans/{plan_id}/evidence-pack:
+    post:
+      operationId: seal_audit_evidence_pack
+      summary: 封存證據索引、工時與查核範圍
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.seal_audit_evidence_pack
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditReason'
+  /audit/plans/{plan_id}/workpapers:
+    post:
+      operationId: create_audit_workpaper
+      summary: 新增底稿並連到計畫中已選取的證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_audit_workpaper
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditWorkpaperRequest'
+  /audit/plans/{plan_id}/findings:
+    post:
+      operationId: create_audit_finding
+      summary: 指派有期限的分級缺失並連結底稿
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_audit_finding
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditFindingRequest'
+  /audit/plans/{plan_id}/findings/{finding_id}/remediation:
+    post:
+      operationId: submit_audit_remediation
+      summary: 責任單位提交或補正其缺失證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - in: path
+        name: finding_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - control_remediation_owner
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.submit_audit_remediation
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditFindingReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditRemediationRequest'
+  /audit/plans/{plan_id}/findings/{finding_id}/review:
+    post:
+      operationId: review_audit_finding
+      summary: 由指定獨立內稽依精確證據退修或結案
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - in: path
+        name: finding_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.review_audit_finding
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditFindingReview'
+  /audit/plans/{plan_id}/reports:
+    post:
+      operationId: issue_audit_report
+      summary: 留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.issue_audit_report
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditReason'
 components:
   securitySchemes:
     staffBearer:
@@ -9834,6 +10698,1014 @@ components:
           schema:
             $ref: '#/components/schemas/Problem'
   schemas:
+    AuditPlanScope:
+      type: object
+      additionalProperties: false
+      properties:
+        aggregate_type:
+          type: string
+          enum:
+          - invoice
+          - payment
+          - settlement_import
+          - reconciliation_item
+          - revenue_run
+          - refund
+          - accounting_export
+          - control_exception
+          - evidence_export
+        aggregate_id:
+          type: string
+          format: uuid
+      required:
+      - aggregate_type
+      - aggregate_id
+    AuditPlanRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - annual
+          - project
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        objective:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        period_start:
+          type: string
+          format: date
+        period_end:
+          type: string
+          format: date
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanScope'
+          minItems: 1
+          maxItems: 30
+          uniqueItems: true
+        reviewer_id:
+          type: string
+          format: uuid
+      required:
+      - kind
+      - title
+      - objective
+      - period_start
+      - period_end
+      - scopes
+      - reviewer_id
+    AuditReason:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - note
+    AuditScopedSource:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        aggregate_type:
+          type: string
+          enum:
+          - invoice
+          - payment
+          - settlement_import
+          - reconciliation_item
+          - revenue_run
+          - refund
+          - accounting_export
+          - control_exception
+          - evidence_export
+        aggregate_id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        action:
+          type: string
+          maxLength: 160
+          minLength: 1
+        outcome:
+          type: string
+          enum:
+          - success
+          - denied
+          - failed
+        classification:
+          type: string
+          enum:
+          - internal
+      required:
+      - id
+      - aggregate_type
+      - aggregate_id
+      - occurred_at
+      - action
+      - outcome
+      - classification
+    AuditScopedSourceList:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditScopedSource'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+    AuditSourceSnapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        aggregate_type:
+          type: string
+          enum:
+          - invoice
+          - payment
+          - settlement_import
+          - reconciliation_item
+          - revenue_run
+          - refund
+          - accounting_export
+          - control_exception
+          - evidence_export
+        aggregate_id:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        action:
+          type: string
+          maxLength: 160
+          minLength: 1
+        outcome:
+          type: string
+          enum:
+          - success
+          - denied
+          - failed
+        classification:
+          type: string
+          enum:
+          - internal
+        actor_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        correlation_id:
+          type: string
+          format: uuid
+        evidence_asset_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 50
+        before_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+        after_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+        source_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        captured_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - id
+      - aggregate_type
+      - aggregate_id
+      - occurred_at
+      - action
+      - outcome
+      - classification
+      - actor_id
+      - correlation_id
+      - evidence_asset_ids
+      - before_sha256
+      - after_sha256
+      - source_sha256
+      - captured_at
+    AuditSamplingRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        source_event_id:
+          type: string
+          format: uuid
+        selection_reason:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        collection_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+      required:
+      - source_event_id
+      - selection_reason
+      - collection_minutes
+    AuditSample:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        source:
+          $ref: '#/components/schemas/AuditScopedSource'
+        source_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        captured_by:
+          type: string
+          format: uuid
+        captured_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        selection_reason:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        collection_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+      required:
+      - id
+      - source
+      - source_sha256
+      - captured_by
+      - captured_at
+      - selection_reason
+      - collection_minutes
+    AuditPlanApproval:
+      type: object
+      additionalProperties: false
+      properties:
+        actor_id:
+          type: string
+          format: uuid
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        scope_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - actor_id
+      - at
+      - scope_sha256
+      - note
+    AuditWorkpaperRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        procedure:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        conclusion:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        sample_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 30
+          uniqueItems: true
+      required:
+      - title
+      - procedure
+      - conclusion
+      - sample_ids
+    AuditWorkpaper:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        procedure:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        conclusion:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        sample_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 30
+          uniqueItems: true
+        created_by:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - id
+      - title
+      - procedure
+      - conclusion
+      - sample_ids
+      - created_by
+      - created_at
+    AuditFindingRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        description:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        severity:
+          type: string
+          enum:
+          - low
+          - medium
+          - high
+          - critical
+        due_on:
+          type: string
+          format: date
+        workpaper_id:
+          type: string
+          format: uuid
+        responsible_unit:
+          type: string
+          enum:
+          - finance
+          - customer_service
+        owner_id:
+          type: string
+          format: uuid
+      required:
+      - title
+      - description
+      - severity
+      - due_on
+      - workpaper_id
+      - responsible_unit
+      - owner_id
+    AuditRemediationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        summary:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        evidence_text:
+          type: string
+          maxLength: 4000
+          minLength: 1
+      required:
+      - summary
+      - evidence_text
+    AuditRemediationSubmission:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        summary:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        evidence_text:
+          type: string
+          maxLength: 4000
+          minLength: 1
+        actor_id:
+          type: string
+          format: uuid
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+      - id
+      - summary
+      - evidence_text
+      - actor_id
+      - at
+      - sha256
+    AuditFindingReview:
+      type: object
+      additionalProperties: false
+      properties:
+        decision:
+          type: string
+          enum:
+          - return
+          - close
+        submission_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - decision
+      - submission_sha256
+      - note
+    AuditFindingDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        decision:
+          type: string
+          enum:
+          - return
+          - close
+        submission_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        actor_id:
+          type: string
+          format: uuid
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - decision
+      - submission_sha256
+      - note
+      - actor_id
+      - at
+    AuditPlanFinding:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        description:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        severity:
+          type: string
+          enum:
+          - low
+          - medium
+          - high
+          - critical
+        due_on:
+          type: string
+          format: date
+        responsible_unit:
+          type: string
+          enum:
+          - finance
+          - customer_service
+        owner_id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - open
+          - submitted
+          - returned
+          - closed
+        submissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditRemediationSubmission'
+        reviews:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditFindingDecision'
+        workpaper_id:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        created_by:
+          type: string
+          format: uuid
+      required:
+      - id
+      - title
+      - description
+      - severity
+      - due_on
+      - responsible_unit
+      - owner_id
+      - state
+      - submissions
+      - reviews
+      - workpaper_id
+      - created_at
+      - created_by
+    AuditAssignedFinding:
+      type: object
+      additionalProperties: false
+      properties:
+        plan_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        description:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        severity:
+          type: string
+          enum:
+          - low
+          - medium
+          - high
+          - critical
+        due_on:
+          type: string
+          format: date
+        responsible_unit:
+          type: string
+          enum:
+          - finance
+          - customer_service
+        owner_id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - open
+          - submitted
+          - returned
+          - closed
+        submissions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditRemediationSubmission'
+        reviews:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditFindingDecision'
+      required:
+      - plan_id
+      - version
+      - id
+      - title
+      - description
+      - severity
+      - due_on
+      - responsible_unit
+      - owner_id
+      - state
+      - submissions
+      - reviews
+    AuditFindingReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        finding:
+          $ref: '#/components/schemas/AuditAssignedFinding'
+      required:
+      - finding
+    AuditEvidencePack:
+      type: object
+      additionalProperties: false
+      properties:
+        sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        scope_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        sample_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 500
+        ready_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        prepared_by:
+          type: string
+          format: uuid
+        collection_minutes:
+          type: integer
+          minimum: 0
+        elapsed_seconds:
+          type: integer
+          minimum: 0
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - sha256
+      - scope_sha256
+      - sample_ids
+      - ready_at
+      - prepared_by
+      - collection_minutes
+      - elapsed_seconds
+      - note
+    AuditBoardReport:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        issued_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        issued_by:
+          type: string
+          format: uuid
+        audience:
+          type: string
+          enum:
+          - board
+        scope_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        evidence_pack_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        report_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        sample_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 500
+        workpaper_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 500
+        finding_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 500
+        collection_minutes:
+          type: integer
+          minimum: 0
+        elapsed_seconds:
+          type: integer
+          minimum: 0
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - id
+      - issued_at
+      - issued_by
+      - audience
+      - scope_sha256
+      - evidence_pack_sha256
+      - report_sha256
+      - sample_ids
+      - workpaper_ids
+      - finding_ids
+      - collection_minutes
+      - elapsed_seconds
+      - note
+    AuditPlanSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        kind:
+          type: string
+          enum:
+          - annual
+          - project
+        state:
+          type: string
+          enum:
+          - draft
+          - fieldwork
+          - evidence_ready
+          - reported
+        lead_id:
+          type: string
+          format: uuid
+        reviewer_id:
+          type: string
+          format: uuid
+      required:
+      - id
+      - version
+      - title
+      - kind
+      - state
+      - lead_id
+      - reviewer_id
+    AuditDirectoryActor:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        label:
+          type: string
+          maxLength: 100
+          minLength: 1
+        responsible_unit:
+          anyOf:
+          - type: string
+            enum:
+            - finance
+            - customer_service
+          - type: 'null'
+      required:
+      - id
+      - label
+      - responsible_unit
+    AuditWorkspace:
+      type: object
+      additionalProperties: false
+      properties:
+        plans:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanSummary'
+          minItems: 0
+          maxItems: 200
+        assignments:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditAssignedFinding'
+        reviewers:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditDirectoryActor'
+          minItems: 0
+          maxItems: 50
+        owners:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditDirectoryActor'
+          minItems: 0
+          maxItems: 50
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+      required:
+      - plans
+      - assignments
+      - reviewers
+      - owners
+      - next_cursor
+    AuditPlanDetail:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        updated_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        kind:
+          type: string
+          enum:
+          - annual
+          - project
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        objective:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        period_start:
+          type: string
+          format: date
+        period_end:
+          type: string
+          format: date
+        scopes:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanScope'
+          minItems: 1
+          maxItems: 30
+          uniqueItems: true
+        reviewer_id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - draft
+          - fieldwork
+          - evidence_ready
+          - reported
+        lead_id:
+          type: string
+          format: uuid
+        scope_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        approval:
+          anyOf:
+          - $ref: '#/components/schemas/AuditPlanApproval'
+          - type: 'null'
+        samples:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditSample'
+        workpapers:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditWorkpaper'
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanFinding'
+        evidence_pack:
+          anyOf:
+          - $ref: '#/components/schemas/AuditEvidencePack'
+          - type: 'null'
+        report:
+          anyOf:
+          - $ref: '#/components/schemas/AuditBoardReport'
+          - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - kind
+      - title
+      - objective
+      - period_start
+      - period_end
+      - scopes
+      - reviewer_id
+      - state
+      - lead_id
+      - scope_sha256
+      - approval
+      - samples
+      - workpapers
+      - findings
+      - evidence_pack
+      - report
+      - policy_status
     Money:
       type: object
       additionalProperties: false
