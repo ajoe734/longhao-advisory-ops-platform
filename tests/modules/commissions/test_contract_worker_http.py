@@ -37,12 +37,12 @@ from conftest import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_all_12_openapi_operations_have_http_routes():
+def test_all_openapi_operations_have_http_routes():
     assert {operation for _, _, operation in ROUTES} == {
         "create_commission_policy", "approve_commission_policy", "preview_commissions",
         "create_commission_run", "get_commission_run", "list_commission_entries", "approve_commission_run",
         "create_commission_adjustment", "create_commission_payout_batch", "get_commission_payout_batch",
-        "approve_commission_payout_batch", "acknowledge_commission_payout_batch",
+        "approve_commission_payout_batch", "acknowledge_commission_payout_batch", "get_refund_commission_trace",
     }
 
 

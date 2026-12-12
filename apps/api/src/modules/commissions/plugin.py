@@ -69,7 +69,8 @@ def register(runtime: Any) -> None:
     conversions = FakeSalesConversion()
     ownership = FakeOwnershipCohort()
     evidence = FakeEvidenceStore()
-    service = CommissionService(repository, revenue, conversions, ownership, evidence, environment=env)
+    service = CommissionService(repository, revenue, conversions, ownership, evidence,
+                                environment=env, require_confirmed_refund=True)
     router = create_fastapi_router(service, _context_resolver(runtime))
 
     world = world_for(runtime)
