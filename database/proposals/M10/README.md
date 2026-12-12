@@ -35,3 +35,12 @@
   `DO $$...$$` blocks matching the exact style already used by
   `database/proposals/M09/001_legendflow_delivery.sql`) but not executed;
   this is an explicit NOT_RUN, not a passed check.
+- `002_source_policy_recovery.sql`: owned durable projection for UX v4
+  UC-11/12 source policy.  It retains rule versions and simulations, source
+  event receipts with `(tenant, source, source_event)` uniqueness, immutable
+  decisions, fair assignments/maturity facts and generation receipts.  The
+  command transaction also writes `core.audit_event` and the versioned
+  `crm.source_rule_changed` / `crm.source_generation_recorded` outbox events.
+  The local FastAPI recovery regression uses an opt-in SQLite synthetic
+  adapter only; it demonstrates restart behavior but is not a PostgreSQL
+  migration execution or production-adapter pass.
