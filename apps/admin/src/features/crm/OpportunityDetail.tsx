@@ -28,6 +28,7 @@ function formatTime(value: string | null): string {
 export function OpportunityDetail({
   state,
   conversion,
+  closeLabel,
   onReload,
   onRecordActivity,
   onSetNextAction,
@@ -36,6 +37,7 @@ export function OpportunityDetail({
 }: {
   state: ViewState<Opportunity>;
   conversion: Conversion | null;
+  closeLabel?: string;
   onReload: () => void;
   onRecordActivity: (body: SalesActivityCreate) => Promise<void>;
   onSetNextAction: (body: NextActionRequest) => Promise<void>;
@@ -73,7 +75,7 @@ export function OpportunityDetail({
         <h1>{opportunity.service_code}</h1>
         <p>
           客戶（遮罩）：{opportunity.customer_id.slice(0, 8)}…・
-          <span className={`m10-state m10-state-${opportunity.state}`} role="status">{STATE_LABELS[opportunity.state]}</span>
+          <span className={`m10-state m10-state-${opportunity.state}`} role="status">{opportunity.state === "lost" && closeLabel ? closeLabel : STATE_LABELS[opportunity.state]}</span>
           ・到期：{formatTime(opportunity.due_at)}
           {opportunity.converted_at && <>・轉換時間：{formatTime(opportunity.converted_at)}</>}
         </p>

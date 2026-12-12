@@ -44,6 +44,8 @@ _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
     "kyc.refresh_required": ("M03", "kyc_submission", {"customer_id", "submission_id", "refresh_case_id", "due_at"}),
     "crm.opportunity_changed": ("M10", "opportunity", {"opportunity_id", "customer_id", "state", "owner_id"}),
     "crm.suppression_changed": ("M10", "suppression", {"suppression_id", "customer_id", "scope", "active"}),
+    "crm.source_rule_changed": ("M10", "crm_source_rule", {"crm_source_rule_id", "source", "rule_number", "revision", "status", "effective_from"}),
+    "crm.source_generation_recorded": ("M10", "crm_source_generation", {"crm_source_generation_id", "source", "rule_number", "rule_revision", "source_event_count", "assigned_count", "excluded_count", "generated_at"}),
 }
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -257,6 +259,15 @@ class M10EventConsumer:
 
         if event_type == "crm.suppression_changed":
             return "suppression_change_acknowledged"
+
+        if event_type == "crm.source_rule_changed":
+            # Source-policy writes and their outbox entry commit atomically on
+            # the command path.  The self-consumption acknowledgement keeps
+            # an independently deployed consumer inbox sequence-continuous.
+            return "source_rule_change_acknowledged"
+
+        if event_type == "crm.source_generation_recorded":
+            return "source_generation_acknowledged"
 
         raise ValidationError("event type is not consumed by M10", code="unsupported_event_type")
 

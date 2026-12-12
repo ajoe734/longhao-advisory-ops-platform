@@ -250,6 +250,33 @@ resources:
     owner: M10
     authority: [crm.opportunity]
     mappings: {type: kind, service_code: target_service_code, owner_id: owner_actor_id, contract_id: contract_service_id對應contract}
+  CrmSourceRule:
+    owner: M10
+    authority: [crm.source_rule_version, core.audit_event, core.outbox]
+    mappings:
+      number: source_rule_version.rule_number
+      revision: source_rule_version.version
+      settings: source_rule_version.settings
+      simulation: source_rule_version.simulation
+      maker_id: source_rule_version.maker_id
+      checker_id: source_rule_version.checker_id
+    invariant: >-
+      S01–S07 初始及後續版次先固定在 M10；模擬、異人核准與 rule lifecycle outbox
+      和規則狀態同一交易提交，歷史 cohort 不從目前 provider 設定重建。
+  CrmSourceGeneration:
+    owner: M10
+    authority: [crm.source_generation, crm.source_signal_receipt, crm.source_decision, crm.source_assignment, core.outbox]
+    mappings:
+      source_event_id: source_signal_receipt.source_event_id
+      source_signal_snapshot: source_signal_receipt.signal_snapshot
+      rule_number: source_decision.rule_number
+      decision_reason: source_decision.decision_reason
+      opportunity_id: source_decision.opportunity_id
+      owner_id: source_assignment.owner_actor_id
+      mature_at: source_assignment.assigned_at加source_assignment.maturity_days
+    invariant: >-
+      `(tenant_id, source_code, source_event_id)` 唯一；同一來源事件重播只回原決策，不能新建
+      opportunity。固定方案、分派、成熟期與客群分層是評估時快照；維護人、促成人及獎金受領人各自由 M11/M10/M12 保存。
   SalesActivity:
     owner: M10
     authority: [crm.activity]
