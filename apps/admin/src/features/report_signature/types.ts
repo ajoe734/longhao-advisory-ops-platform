@@ -62,6 +62,16 @@ export interface ReportVersion {
   version_number: number;
   source_candidate_id: string;
   source_artifact_ref: ExternalRef;
+  decision_scope: {
+    decision_case_id: string;
+    event_id: string;
+    event_sha256: string;
+    portfolio_kind: "model" | "member";
+    portfolio_ref: string;
+    instrument: Pick<InstrumentRef, "market" | "instrument_code">;
+    data_at: string;
+    decided_at: string;
+  } | null;
   report_asset_id: string;
   report_content_sha256: string;
   bundle_manifest_asset_id: string;
