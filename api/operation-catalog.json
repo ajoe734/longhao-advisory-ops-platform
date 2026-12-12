@@ -2609,5 +2609,67 @@
     "status": 200,
     "compare_and_set": false,
     "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/recovery",
+    "operation_id": "list_provider_recovery_cases",
+    "request": null,
+    "response": "RecoveryInboxPage",
+    "summary": "分域查詢原簽章、投遞及退款的外部狀態",
+    "roles": [
+      "analyst_signer",
+      "analyst_reviewer",
+      "compliance_reviewer",
+      "delivery_operator",
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/recovery/{original_id}",
+    "operation_id": "get_provider_recovery_case",
+    "request": null,
+    "response": "RecoveryCase",
+    "summary": "查詢原業務狀態、回執及異常處理紀錄",
+    "roles": [
+      "analyst_signer",
+      "analyst_reviewer",
+      "compliance_reviewer",
+      "delivery_operator",
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/operations/recovery/{original_id}/actions",
+    "operation_id": "act_on_provider_recovery_case",
+    "request": "RecoveryAction",
+    "response": "RecoveryCase",
+    "summary": "查詢原筆 provider 結果或交接人工核對",
+    "roles": [
+      "analyst_signer",
+      "compliance_reviewer",
+      "delivery_operator",
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
   }
 ]
