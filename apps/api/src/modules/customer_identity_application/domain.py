@@ -268,6 +268,143 @@ class Consent:
         }
 
 
+@dataclass(frozen=True)
+class RegistrationAttachment:
+    """A versioned attachment reference received from LegendFlow.
+
+    The platform retains metadata and the evidence reference, never a mutable
+    copy of the customer-supplied document.  ``readable`` is the result of the
+    isolated-object-store access check performed by the adapter, not a claim
+    inferred from a filename.
+    """
+
+    asset_id: str
+    attachment_version: int
+    sha256: str
+    media_type: str
+    readable: bool
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "asset_id": self.asset_id,
+            "attachment_version": self.attachment_version,
+            "sha256": self.sha256,
+            "media_type": self.media_type,
+            "state": "readable" if self.readable else "unreadable",
+        }
+
+
+@dataclass(frozen=True)
+class RegistrationConsentVersion:
+    """Immutable LegendFlow authorization evidence associated with a replay."""
+
+    purpose: str
+    document_version: str
+    document_sha256: str
+    granted: bool
+    evidence_asset_id: str
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "purpose": self.purpose,
+            "document_version": self.document_version,
+            "document_sha256": self.document_sha256,
+            "granted": self.granted,
+            "evidence_asset_id": self.evidence_asset_id,
+        }
+
+
+@dataclass
+class LegendFlowRegistration:
+    """Append-only provider replay state for a customer registration version.
+
+    ``answer_snapshot_asset_id`` points at the original customer-authored
+    version.  A correction request can never replace it; it only asks the
+    website to submit a subsequent source version.
+    """
+
+    id: str
+    tenant_id: str
+    customer_id: str
+    event_id: str
+    event_version: int
+    submission_state: str
+    status: str
+    occurred_at: datetime
+    source_reason_code: str | None = None
+    answers_version: str | None = None
+    answer_snapshot_asset_id: str | None = None
+    answer_sha256: str | None = None
+    attachments: list[RegistrationAttachment] = field(default_factory=list)
+    consent_versions: list[RegistrationConsentVersion] = field(default_factory=list)
+    inconsistency_codes: list[str] = field(default_factory=list)
+    version: int = 1
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_api(
+        self,
+        allowed_actions: list[str] | None = None,
+        duplicate_review_case_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "tenant_id": self.tenant_id,
+            "version": self.version,
+            "created_at": wire_time(self.created_at),
+            "updated_at": wire_time(self.updated_at),
+            "allowed_actions": allowed_actions or [],
+            "customer_id": self.customer_id,
+            "event_id": self.event_id,
+            "event_version": self.event_version,
+            "submission_state": self.submission_state,
+            "state": self.status,
+            "occurred_at": wire_time(self.occurred_at),
+            "reason_code": self.source_reason_code,
+            "answers_version": self.answers_version,
+            "answer_snapshot_asset_id": self.answer_snapshot_asset_id,
+            "answer_sha256": self.answer_sha256,
+            "attachments": [row.to_api() for row in self.attachments],
+            "consents": [row.to_api() for row in self.consent_versions],
+            "inconsistency_codes": list(self.inconsistency_codes),
+            "duplicate_review_case_ids": duplicate_review_case_ids or [],
+        }
+
+
+@dataclass
+class RegistrationCorrectionRequest:
+    id: str
+    tenant_id: str
+    registration_id: str
+    customer_id: str
+    original_answers_version: str | None
+    requested_fields: list[str]
+    reason_code: str
+    requested_by: str
+    status: str = "queued"
+    provider_reference: str | None = None
+    version: int = 1
+    created_at: datetime = field(default_factory=utc_now)
+    updated_at: datetime = field(default_factory=utc_now)
+
+    def to_api(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "tenant_id": self.tenant_id,
+            "version": self.version,
+            "created_at": wire_time(self.created_at),
+            "updated_at": wire_time(self.updated_at),
+            "allowed_actions": [],
+            "registration_id": self.registration_id,
+            "customer_id": self.customer_id,
+            "original_answers_version": self.original_answers_version,
+            "requested_fields": list(self.requested_fields),
+            "reason_code": self.reason_code,
+            "state": self.status,
+            "provider_reference": self.provider_reference,
+        }
+
+
 @dataclass
 class MergeCase:
     id: str
