@@ -288,6 +288,7 @@ class Payment:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    capture_evidence_asset_id: str | None = None
 
     @property
     def intent_state(self) -> str:
@@ -329,6 +330,7 @@ class Settlement:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    source_line: dict[str, Any] | None = None
 
 
 @dataclass
@@ -393,6 +395,8 @@ class ReconciliationItem:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    source_line: dict[str, Any] | None = None
+    resolution_evidence_asset_id: str | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         state = {"open": "open", "investigating": "investigating", "resolved": "resolved", "escalated": "escalated"}[self.status]
@@ -428,6 +432,7 @@ class ServiceSchedule:
     recognition_policy_version: str
     approved_by: str
     created_at: datetime = field(default_factory=utc_now)
+    invoice_line_id: str | None = None
 
 
 @dataclass
@@ -541,6 +546,10 @@ class Refund:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    preview_sha256: str | None = None
+    allocation_snapshot_id: str | None = None
+    approval_evidence_asset_ids: list[str] = field(default_factory=list)
+    provider_receipt_asset_id: str | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
