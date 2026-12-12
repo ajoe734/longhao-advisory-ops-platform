@@ -64,6 +64,10 @@ from .domain import (
 )
 from .ports import EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
 from .repository import ContractSnapshot, InMemoryRepository, StoreState
+from .traceability import (
+    confirmed_refunds, invoice_allocations, journal_view, payment_trace,
+    prepaid_remaining, refunded_on_payment, settlement_source, validate_refund_allocations,
+)
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -378,6 +382,7 @@ class FinanceControlService:
                 payment.updated_at = now
                 payment.status = "paid"
                 payment.paid_at = provider_occurred_at
+                payment.capture_evidence_asset_id = evidence_asset_id
                 if payment.provider_transaction_id != body["provider_transaction_ref"]:
                     payment.provider_transaction_id = body["provider_transaction_ref"]
                     state.payment_provider_index[(context.tenant_id, payment.provider, payment.provider_transaction_id)] = payment.id
@@ -466,8 +471,10 @@ class FinanceControlService:
         if not _SHA_RE.fullmatch(statement_sha256):
             raise ValidationError("statement_sha256 must be a sha256 hex digest", field_name="statement_sha256")
         declared_gross, currency = parse_money(body["declared_gross"], "declared_gross")
-        declared_fee, _ = parse_money(body["declared_fee"], "declared_fee")
-        declared_net, _ = parse_money(body["declared_net"], "declared_net")
+        declared_fee, fee_currency = parse_money(body["declared_fee"], "declared_fee")
+        declared_net, net_currency = parse_money(body["declared_net"], "declared_net")
+        if currency != fee_currency or currency != net_currency:
+            raise ValidationError("settlement control totals must have one currency", field_name="declared_fee")
         declared_count = body["declared_count"]
         if not isinstance(declared_count, int) or declared_count < 0:
             raise ValidationError("declared_count must be a non-negative integer", field_name="declared_count")
@@ -497,7 +504,13 @@ class FinanceControlService:
                 updated_at=now,
             )
             raw_total_gross = sum((line.gross_amount for line in lines), Decimal("0"))
-            if declared_count != len(lines) or declared_gross != raw_total_gross:
+            if (
+                declared_count != len(lines) or declared_gross != raw_total_gross
+                or declared_fee != sum((line.fee_amount for line in lines), Decimal("0"))
+                or declared_net != sum((line.net_amount for line in lines), Decimal("0"))
+                or any(line.currency != currency or line.gross_amount < 0 or line.fee_amount < 0
+                       or line.net_amount < 0 or line.gross_amount != line.fee_amount + line.net_amount for line in lines)
+            ):
                 record.status = "rejected"
                 state.settlement_imports[(context.tenant_id, import_id)] = record
                 return _Outcome(record.to_api([]), 202, "settlement_import", import_id, record.version)
@@ -506,6 +519,7 @@ class FinanceControlService:
             exceptions = 0
             gross_total = fee_total = net_total = Decimal("0")
             for line in lines:
+                source_line = settlement_source(record, line)
                 payment_id = state.payment_provider_index.get((context.tenant_id, provider, line.provider_transaction_ref))
                 settlement_ref = f"{batch_ref}:{line.provider_transaction_ref}"
                 if payment_id is None:
@@ -519,6 +533,7 @@ class FinanceControlService:
                         expected_amount=Decimal("0"),
                         actual_amount=line.gross_amount,
                         currency=line.currency,
+                        source_line=source_line,
                         created_at=now,
                         updated_at=now,
                     )
@@ -535,6 +550,7 @@ class FinanceControlService:
                         expected_amount=line.gross_amount,
                         actual_amount=line.gross_amount,
                         currency=line.currency,
+                        source_line=source_line,
                         created_at=now,
                         updated_at=now,
                     )
@@ -551,6 +567,7 @@ class FinanceControlService:
                     currency=line.currency,
                     settled_at=now,
                     bank_line_ref=line.bank_line_ref,
+                    source_line=source_line,
                     created_at=now,
                     updated_at=now,
                 )
@@ -572,6 +589,7 @@ class FinanceControlService:
                         expected_amount=payment.amount,
                         actual_amount=line.gross_amount,
                         currency=line.currency,
+                        source_line=source_line,
                         created_at=now,
                         updated_at=now,
                     )
@@ -620,6 +638,32 @@ class FinanceControlService:
 
         return self.repository.atomic(query)
 
+    def get_payment_trace(self, context: ActorContext, payment_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
+        payment_id = require_uuid(payment_id, "payment_id")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            value = payment_trace(state, context.tenant_id, payment_id)
+            self._audit(state, context, "get_payment_trace", "payment", payment_id, correlation_id, "success", "customer_confidential")
+            return ServiceResponse(value)
+
+        return self.repository.atomic(query)
+
+    def get_reconciliation_source(self, context: ActorContext, item_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
+        item_id = require_uuid(item_id, "item_id")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            item = self._stored_reconciliation(state, context.tenant_id, item_id)
+            trace = payment_trace(state, context.tenant_id, item.payment_id) if (context.tenant_id, item.payment_id) in state.payments else None
+            self._audit(state, context, "get_reconciliation_source", "reconciliation_item", item_id, correlation_id, "success", "customer_confidential")
+            return ServiceResponse({"item": item.to_api(self._reconciliation_actions(item, context)),
+                                    "statement_line": item.source_line, "original_payment": trace}, etag=self._etag(item.version))
+
+        return self.repository.atomic(query)
+
     def resolve_reconciliation_item(self, context: ActorContext, item_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         item_id = require_uuid(item_id, "item_id")
         self._authorize(context, {FINANCE_CHECKER})
@@ -639,6 +683,13 @@ class FinanceControlService:
             item = self._stored_reconciliation(state, context.tenant_id, item_id)
             self._cas(item.version, expected_version)
             decision = body["decision"]
+            if decision == "match":
+                payment = state.payments.get((context.tenant_id, payment_id))
+                if payment is None:
+                    raise NotFoundError("original payment was not found")
+                if payment.currency != item.currency or payment.amount != item.actual_amount:
+                    raise ConflictError("the selected payment does not match the settlement amount and currency",
+                                        code="reconciliation_payment_mismatch")
             item.reason_code = body["reason_code"]
             item.version += 1
             item.updated_at = now
@@ -687,6 +738,7 @@ class FinanceControlService:
             excluded: list[str] = []
             recognized_total = Decimal("0")
             touched_invoices: set[str] = set()
+            available_after_refund: dict[str, Decimal | None] = {}
             for (tenant, schedule_id), schedule in state.service_schedules.items():
                 if tenant != context.tenant_id:
                     continue
@@ -717,6 +769,18 @@ class FinanceControlService:
                     # for this service period; recognizing revenue here would run ahead of the deal itself.
                     excluded.append(schedule_id)
                     continue
+                if invoice.id not in available_after_refund:
+                    available_after_refund[invoice.id] = (
+                        prepaid_remaining(state, invoice)
+                        if any(row.unearned_amount > 0 for row in invoice_allocations(state, invoice, confirmed_only=True))
+                        else None
+                    )
+                available = available_after_refund[invoice.id]
+                if available is not None:
+                    if schedule.untaxed_amount > available:
+                        excluded.append(schedule_id)
+                        continue
+                    available_after_refund[invoice.id] = available - schedule.untaxed_amount
                 included.append(schedule_id)
                 recognized_total += schedule.untaxed_amount
                 touched_invoices.add(invoice.id)
@@ -733,7 +797,8 @@ class FinanceControlService:
                     ),
                     Decimal("0"),
                 )
-                deferred_remaining += max(invoice.paid_amount - already - newly, Decimal("0"))
+                limited = available_after_refund[invoice_id]
+                deferred_remaining += limited if limited is not None else max(invoice.paid_amount - already - newly, Decimal("0"))
 
             currency = "TWD"
             if included:
@@ -854,11 +919,23 @@ class FinanceControlService:
                 raise ConflictError("revenue run has unresolved exceptions", code="run_has_unresolved_exceptions")
             lines: list[JournalLine] = []
             recognitions: list[RevenueRecognition] = []
+            fresh_prepayment: dict[str, Decimal | None] = {}
             for schedule_id in run.included_schedule_ids:
                 if (context.tenant_id, schedule_id) in state.recognition_key_index:
                     raise ConflictError("a schedule was already recognized by another run", code="schedule_already_recognized")
                 schedule = state.service_schedules[(context.tenant_id, schedule_id)]
                 invoice = state.invoices[(context.tenant_id, schedule.invoice_id)]
+                if invoice.id not in fresh_prepayment:
+                    fresh_prepayment[invoice.id] = (
+                        prepaid_remaining(state, invoice)
+                        if any(row.unearned_amount > 0 for row in invoice_allocations(state, invoice, confirmed_only=True))
+                        else None
+                    )
+                current_balance = fresh_prepayment[invoice.id]
+                if current_balance is not None:
+                    if schedule.untaxed_amount > current_balance:
+                        raise ConflictError("refund changed the available deferred balance", code="revenue_refund_balance_stale")
+                    fresh_prepayment[invoice.id] = current_balance - schedule.untaxed_amount
                 recognition_id = new_id()
                 recognitions.append(
                     RevenueRecognition(
@@ -932,10 +1009,17 @@ class FinanceControlService:
     # ======================================================================
 
     def request_refund(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
+        return self._refund_request(context, body, idempotency_key=idempotency_key, correlation_id=correlation_id, preview=False)
+
+    def preview_refund(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
+        return self._refund_request(context, body, idempotency_key=idempotency_key, correlation_id=correlation_id, preview=True)
+
+    def _refund_request(self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str,
+                        correlation_id: str | None, preview: bool) -> ServiceResponse:
         self._authorize(context, {FINANCE_OPERATOR, SERVICE_AGENT})
         self._body(
             body,
-            {"customer_id", "contract_id", "original_payment_id", "case_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id"},
+            {"customer_id", "contract_id", "original_payment_id", "case_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id", "preview_sha256"},
             {"customer_id", "contract_id", "original_payment_id", "reason_code", "requested_amount", "allocations", "calculation_policy_version", "customer_request_evidence_id"},
         )
         customer_id = require_uuid(body["customer_id"], "customer_id")
@@ -951,8 +1035,6 @@ class FinanceControlService:
         raw_allocations = body["allocations"]
         if not isinstance(raw_allocations, list) or not 1 <= len(raw_allocations) <= 100:
             raise ValidationError("allocations must contain 1 to 100 items", field_name="allocations")
-        allocations: list[RefundAllocation] = []
-        total = Decimal("0")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
@@ -980,18 +1062,15 @@ class FinanceControlService:
             )
             if already_requested + requested_amount > payment.amount:
                 raise ConflictError("requested_amount exceeds the original payment amount", code="refund_amount_exceeds_payment")
-            nonlocal total
+            if invoice.contract_id != contract_id or invoice.customer_id != customer_id:
+                raise ValidationError("contract or customer does not match the original invoice",
+                                      code="refund_contract_mismatch", field_name="contract_id")
+            allocations: list[RefundAllocation] = []
             total = Decimal("0")
             for index, raw in enumerate(raw_allocations):
                 prefix = f"allocations.{index}"
                 self._body(raw, {"invoice_line_ref", "recognition_id", "unearned_amount", "earned_reversal_amount", "tax_adjustment_amount"}, {"invoice_line_ref", "recognition_id", "unearned_amount", "earned_reversal_amount", "tax_adjustment_amount"})
                 invoice_line_ref = require_uuid(raw["invoice_line_ref"], f"{prefix}.invoice_line_ref")
-                if not any(line.id == invoice_line_ref for line in invoice.lines):
-                    raise ValidationError(
-                        "invoice_line_ref must reference a line on the original payment invoice",
-                        code="invoice_line_not_on_original_payment",
-                        field_name=f"{prefix}.invoice_line_ref",
-                    )
                 recognition_id = require_uuid(raw["recognition_id"], f"{prefix}.recognition_id") if raw.get("recognition_id") else None
                 unearned, c1 = parse_money(raw["unearned_amount"], f"{prefix}.unearned_amount")
                 earned, c2 = parse_money(raw["earned_reversal_amount"], f"{prefix}.earned_reversal_amount")
@@ -1003,9 +1082,6 @@ class FinanceControlService:
                 if earned > 0:
                     if recognition_id is None:
                         raise ValidationError("earned_reversal_amount requires recognition_id", field_name=f"{prefix}.recognition_id")
-                    recognition = state.revenue_recognitions.get((context.tenant_id, recognition_id))
-                    if recognition is None or not recognition.commission_eligible:
-                        raise ValidationError("recognition_id does not reference an eligible recognized amount", field_name=f"{prefix}.recognition_id")
                 elif recognition_id is not None:
                     raise ValidationError("recognition_id must be omitted when earned_reversal_amount is zero", field_name=f"{prefix}.recognition_id")
                 allocations.append(RefundAllocation(invoice_line_ref, unearned, earned, tax_adj, currency, recognition_id))
@@ -1013,6 +1089,22 @@ class FinanceControlService:
             if total != requested_amount:
                 raise ValidationError("allocation amounts must sum to requested_amount", field_name="allocations")
 
+            validate_refund_allocations(state, invoice, allocations)
+            remaining = money_to_api(payment.amount - already_requested, currency)
+            source = {
+                "customer_id": customer_id, "contract_id": contract_id, "original_payment_id": payment.id,
+                "invoice_id": invoice.id, "invoice_number": invoice.invoice_number,
+                "requested_amount": money_to_api(requested_amount, currency), "available_payment_amount": remaining,
+                "allocations": [row.to_api() for row in allocations],
+                "calculation_policy_version": str(body["calculation_policy_version"])[:80],
+                "policy_status": "TBD",
+            }
+            preview_sha256 = canonical_hash(source)
+            if preview:
+                return _Outcome({**source, "preview_sha256": preview_sha256}, 200, "payment", payment.id, None,
+                                classification="customer_confidential")
+            if "preview_sha256" in body and body["preview_sha256"] != preview_sha256:
+                raise ConflictError("refund source balance changed; recalculate the preview", code="refund_preview_stale")
             refund_id = new_id()
             refund = Refund(
                 id=refund_id,
@@ -1036,7 +1128,8 @@ class FinanceControlService:
             state.refund_idempotency_index[(context.tenant_id, idempotency_key)] = refund_id
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 201, "refund", refund_id, refund.version, classification="customer_confidential")
 
-        return self._run_command(context, "request_refund", idempotency_key, body, correlation_id, mutate)
+        operation = "preview_refund" if preview else "request_refund"
+        return self._run_command(context, operation, idempotency_key, body, correlation_id, mutate)
 
     def list_refunds(
         self,
@@ -1092,6 +1185,30 @@ class FinanceControlService:
 
         return self.repository.atomic(query)
 
+    def get_refund_impact(self, context: ActorContext, refund_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize(context, {FINANCE_OPERATOR, FINANCE_CHECKER})
+        refund_id = require_uuid(refund_id, "refund_id")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            tenant_id = context.tenant_id
+            refund = self._stored_refund(state, tenant_id, refund_id)
+            journal_id = state.journal_source_index.get((tenant_id, "refund", refund_id))
+            journal = state.journals.get((tenant_id, journal_id))
+            payment = payment_trace(state, tenant_id, refund.original_payment_id)
+            self._audit(state, context, "get_refund_impact", "refund", refund_id, correlation_id, "success", "customer_confidential")
+            return ServiceResponse({
+                "refund": refund.to_api(self._refund_actions(refund, context)), "source": payment,
+                "allocation_snapshot_id": refund.allocation_snapshot_id,
+                "refund_policy_version": refund.calculation_policy_version, "policy_status": "TBD",
+                "customer_request_evidence_id": refund.customer_request_evidence_id,
+                "approval_evidence_asset_ids": refund.approval_evidence_asset_ids,
+                "provider_receipt_asset_id": refund.provider_receipt_asset_id,
+                "journal": journal_view(journal) if journal else None,
+            }, etag=self._etag(refund.version))
+
+        return self.repository.atomic(query)
+
     def approve_refund(self, context: ActorContext, refund_id: str, body: dict[str, Any], *, expected_version: int | None, idempotency_key: str, correlation_id: str | None = None) -> ServiceResponse:
         refund_id = require_uuid(refund_id, "refund_id")
         self._authorize(context, {FINANCE_CHECKER})
@@ -1117,6 +1234,7 @@ class FinanceControlService:
                 refund.status = "approved"
                 refund.approved_by = context.actor_id
                 refund.approved_amount = refund.requested_amount
+                refund.approval_evidence_asset_ids = list(body.get("evidence_asset_ids", []))
             else:
                 refund.status = "rejected"
             return _Outcome(refund.to_api(self._refund_actions(refund, context)), 200, "refund", refund.id, refund.version, classification="customer_confidential")
@@ -1271,6 +1389,7 @@ class FinanceControlService:
                     state.webhook_receipts[receipt_key] = {"payload_sha256": fingerprint, "status": "quarantined", "refund_id": refund.id}
                     receipt = {"receipt_id": new_id(), "event_id": event_id, "status": "quarantined", "received_at": now, "correlation_id": correlation_id}
                     return _Outcome(self._callback_receipt_api(receipt), 202, "refund", refund.id, refund.version)
+                refund.provider_receipt_asset_id = evidence_asset_id
                 self._finalize_refund_confirmed(state, refund, body["provider_refund_ref"], provider_occurred_at, correlation_id, idempotency_key, now)
             elif body["status"] == "failed":
                 refund.version += 1
@@ -1321,12 +1440,13 @@ class FinanceControlService:
                 now=now,
             )
         refund.status = "accounting_adjusted"
+        refund.allocation_snapshot_id = new_id()
 
         payment = state.payments.get((refund.tenant_id, refund.original_payment_id))
         if payment is not None:
             payment.version += 1
             payment.updated_at = now
-            payment.status = "refunded"
+            payment.status = "refunded" if refunded_on_payment(state, payment) >= payment.amount else "paid"
 
         self._emit(
             state,
@@ -1342,7 +1462,7 @@ class FinanceControlService:
                 "refund_id": refund.id,
                 "contract_id": refund.contract_id,
                 "original_payment_id": refund.original_payment_id,
-                "allocation_snapshot_id": new_id(),
+                "allocation_snapshot_id": refund.allocation_snapshot_id,
                 "confirmed_at": wire_time(confirmed_at),
             },
             now=now,

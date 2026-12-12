@@ -2553,5 +2553,92 @@
     "status": 200,
     "compare_and_set": false,
     "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/payments/{payment_id}/trace",
+    "operation_id": "get_payment_trace",
+    "request": null,
+    "response": "FinancePaymentTrace",
+    "summary": "按原付款核對應收、PSP／銀行、手續費、預收及期間收入",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/reconciliation-items/{item_id}/source",
+    "operation_id": "get_reconciliation_source",
+    "request": null,
+    "response": "FinanceReconciliationSource",
+    "summary": "從差異追到清算行及原付款，如已配對",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/refunds/preview",
+    "operation_id": "preview_refund",
+    "request": "RefundCreate",
+    "response": "FinanceRefundPreview",
+    "summary": "按原付款與發票期間驗證並試算分配，保存可重驗的 SHA-256",
+    "roles": [
+      "finance_operator",
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/refunds/{refund_id}/impact",
+    "operation_id": "get_refund_impact",
+    "request": null,
+    "response": "FinanceRefundImpact",
+    "summary": "查退款原款、制度版本、核准證據、外退回執及調帳",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M12",
+    "method": "get",
+    "path": "/commissions/refunds/{refund_id}/trace",
+    "operation_id": "get_refund_commission_trace",
+    "request": null,
+    "response": "FinanceRefundCommissionTrace",
+    "summary": "依已確認退款追原所得、原獎金批次及補正紀錄",
+    "roles": [
+      "finance_operator",
+      "finance_checker",
+      "commission_operator",
+      "commission_approver"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
   }
 ]

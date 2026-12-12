@@ -11,6 +11,7 @@ facts visible to the next module.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import Any, Callable
 
 from longhao_platform.synthetic_world import SyntheticWorld
@@ -226,6 +227,46 @@ def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -
         payments.set_condition(world.tenant_id, payload["application_id"], payload["payment_id"])
 
 
+def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """Copy M14 confirmed facts before the owning M02 and M12 consumers recheck."""
+    if envelope["tenant_id"] != world.tenant_id:
+        return
+    payload = envelope["payload"]
+    refund = _read(world, "M14", lambda state: state.refunds.get((world.tenant_id, payload["refund_id"])))
+    if (refund is None or refund.confirmed_at is None
+            or refund.contract_id != payload["contract_id"] or refund.original_payment_id != payload["original_payment_id"]
+            or (refund.allocation_snapshot_id is not None and refund.allocation_snapshot_id != payload["allocation_snapshot_id"])):
+        return
+    from modules.commissions.ports import ConfirmedRefundBasis
+    from modules.finance_control.traceability import refunded_on_payment
+
+    commission_basis = world.service("M12", "revenue")
+    if commission_basis is not None:
+        reversals: dict[str, Decimal] = {}
+        for allocation in refund.allocations:
+            if allocation.recognition_id is not None and allocation.earned_reversal_amount > 0:
+                reversals[allocation.recognition_id] = (
+                    reversals.get(allocation.recognition_id, Decimal("0")) + allocation.earned_reversal_amount
+                )
+        commission_basis.add_confirmed_refund(world.tenant_id, ConfirmedRefundBasis(
+            refund.id, payload["allocation_snapshot_id"], refund.currency, tuple(sorted(reversals.items())),
+        ))
+
+    payments = world.service("M02", "payments")
+    if payments is None:
+        return
+    def fully_returned(state):
+        payment = state.payments.get((world.tenant_id, refund.original_payment_id))
+        if payment is not None and refunded_on_payment(state, payment) >= payment.amount:
+            return payment
+        return None
+
+    payment = _read(world, "M14", fully_returned)
+    if (payment is not None and payment.application_id
+            and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
+        payments.set_condition(world.tenant_id, payment.application_id, None)
+
+
 # ------------------------------------------------- research -> publication
 def project_validated_candidate_to_m07(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     """M07 only drafts reports for an existing review case and a known candidate lineage."""
@@ -415,6 +456,7 @@ EARLY_PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], No
     "report.signature_verified": (project_signed_report_to_m08,),
     "publication.created": (project_publication_to_m09,),
     "finance.revenue_recognized": (project_recognition_to_m12,),
+    "finance.refund_confirmed": (project_confirmed_refund,),
     "ownership.assignment_changed": (project_assignment_to_m12,),
 }
 

@@ -499,6 +499,41 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
      {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
    description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
+# UX4-FINANCE uses the existing M14 command and M12 adjustment authority.
+finance_trace_roles = 'finance_operator,finance_checker'
+op('M14','get','/finance/payments/{payment_id}/trace','get_payment_trace',None,'FinancePaymentTrace','按原付款核對應收、PSP／銀行、手續費、預收及期間收入',finance_trace_roles,etag=False)
+op('M14','get','/finance/reconciliation-items/{item_id}/source','get_reconciliation_source',None,'FinanceReconciliationSource','從差異追到清算行及原付款，如已配對',finance_trace_roles)
+op('M14','post','/finance/refunds/preview','preview_refund','RefundCreate','FinanceRefundPreview','按原付款與發票期間驗證並試算分配，保存可重驗的 SHA-256','finance_operator,service_agent',etag=False)
+op('M14','get','/finance/refunds/{refund_id}/impact','get_refund_impact',None,'FinanceRefundImpact','查退款原款、制度版本、核准證據、外退回執及調帳',finance_trace_roles)
+op('M12','get','/commissions/refunds/{refund_id}/trace','get_refund_commission_trace',None,'FinanceRefundCommissionTrace','依已確認退款追原所得、原獎金批次及補正紀錄',finance_trace_roles+',commission_operator,commission_approver',etag=False)
+def finance_records(item):
+ return {'type':'array','items':ref(item)}
+S['RefundCreate']['properties']['preview_sha256'] = SHA
+add('FinanceSettlementSourceLine',{'import_id':U,'provider':string(maxlen=80),'batch_ref':string(maxlen=160),
+    'settlement_date':D,'statement_asset_id':U,'statement_sha256':SHA,'provider_transaction_ref':string(maxlen=256),
+    'bank_line_ref':string(maxlen=256),'gross':ref('Money'),'fee':ref('Money'),'net':ref('Money')})
+add('FinanceTraceSettlement',{'id':U,'provider_settlement_ref':string(maxlen=420),'bank_line_ref':string(maxlen=256),
+    'statement_line':nullable(ref('FinanceSettlementSourceLine')),'gross':ref('Money'),'fee':ref('Money'),'net':ref('Money')})
+add('FinanceTraceRecognition',{'recognition_id':U,'run_id':U,'contract_service_id':U,'period_start':D,'period_end':D,'original_untaxed':ref('Money')})
+add('FinancePaymentTrace',{'payment_id':U,'application_id':nullable(U),'payment_state':string(maxlen=80),
+    'provider':string(maxlen=80),'provider_transaction_ref':string(maxlen=256),'paid_at':nullable(T),
+    'payment_evidence_asset_id':nullable(U),'original_payment':ref('Money'),'refunded':ref('Money'),
+    'invoice':nullable(ref('Invoice')),'invoice_number':nullable(string(maxlen=160)),'settlements':finance_records('FinanceTraceSettlement'),
+    'recognitions':finance_records('FinanceTraceRecognition'),'prepayment_remaining':nullable(ref('Money')),'earned_reversed':ref('Money')})
+add('FinanceReconciliationSource',{'item':ref('ReconciliationItem'),'statement_line':nullable(ref('FinanceSettlementSourceLine')),'original_payment':nullable(ref('FinancePaymentTrace'))})
+add('FinanceRefundPreview',{'customer_id':U,'contract_id':U,'original_payment_id':U,'invoice_id':U,'invoice_number':string(maxlen=160),
+    'requested_amount':ref('Money'),'available_payment_amount':ref('Money'),'allocations':finance_records('RefundAllocation'),
+    'calculation_policy_version':string(maxlen=80),'policy_status':enum('TBD'),'preview_sha256':SHA})
+add('FinanceTraceJournalLine',{'account_code':string(maxlen=80),'debit':ref('Money'),'credit':ref('Money')})
+add('FinanceTraceJournal',{'id':U,'source_id':U,'source_type':enum('refund'),'accounting_date':D,'lines':finance_records('FinanceTraceJournalLine')})
+add('FinanceRefundImpact',{'refund':ref('Refund'),'source':ref('FinancePaymentTrace'),'allocation_snapshot_id':nullable(U),
+    'refund_policy_version':string(maxlen=80),'policy_status':enum('TBD'),'customer_request_evidence_id':U,
+    'approval_evidence_asset_ids':arr(U,0,100),'provider_receipt_asset_id':nullable(U),'journal':nullable(ref('FinanceTraceJournal'))})
+add('FinanceRefundCommissionEntry',{'original_entry_id':U,'original_run_id':U,'recognition_id':U,'original_recipient_id':nullable(U),
+    'refund_earned_reversal':ref('Money'),'proposed_adjustment':ref('Money'),'adjustment':nullable(ref('CommissionAdjustment'))})
+add('FinanceRefundCommissionTrace',{'refund_id':U,'allocation_snapshot_id':U,'items':finance_records('FinanceRefundCommissionEntry'),
+    'affected_recognition_ids':arr(U,0,100)})
+
 # All named list responses use stable cursor pagination.
 for row in OPS:
  if row['response'].endswith('Page') and row['response'] not in S:
