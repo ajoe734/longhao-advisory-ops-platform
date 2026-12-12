@@ -32,6 +32,14 @@ class RefundAllocationFact:
     deferred_portion: Decimal = Decimal("0")
 
 
+@dataclass(frozen=True)
+class ConfirmedRefundBasis:
+    refund_id: str
+    allocation_snapshot_id: str
+    currency: str
+    earned_reversals: tuple[tuple[str, Decimal], ...]
+
+
 class RevenueBasisPort(Protocol):
     is_fake: bool
 
@@ -40,6 +48,7 @@ class RevenueBasisPort(Protocol):
     ) -> list[RecognitionFact]: ...
 
     def refund_allocation(self, tenant_id: str, refund_id: str) -> RefundAllocationFact | None: ...
+    def confirmed_refund(self, tenant_id: str, refund_id: str) -> ConfirmedRefundBasis | None: ...
 
 
 class FakeRevenueBasis:
@@ -48,6 +57,7 @@ class FakeRevenueBasis:
     def __init__(self) -> None:
         self._recognitions: dict[tuple[str, str], RecognitionFact] = {}
         self._refunds: dict[tuple[str, str], RefundAllocationFact] = {}
+        self._confirmed_refunds: dict[tuple[str, str], ConfirmedRefundBasis] = {}
         self.failure_mode: str | None = None
 
     def add_recognition(self, tenant_id: str, fact: RecognitionFact) -> None:
@@ -55,6 +65,16 @@ class FakeRevenueBasis:
 
     def add_refund(self, tenant_id: str, fact: RefundAllocationFact) -> None:
         self._refunds[(tenant_id, fact.refund_id)] = fact
+
+    def add_confirmed_refund(self, tenant_id: str, fact: ConfirmedRefundBasis) -> None:
+        key = (tenant_id, fact.refund_id)
+        if self._confirmed_refunds.setdefault(key, fact) != fact:
+            raise ValueError("confirmed refund evidence cannot change")
+
+    def confirmed_refund(self, tenant_id: str, refund_id: str) -> ConfirmedRefundBasis | None:
+        if self.failure_mode == "timeout":
+            raise DependencyUnavailableError("finance basis provider timed out", code="finance_basis_timeout")
+        return self._confirmed_refunds.get((tenant_id, refund_id))
 
     def eligible_recognitions(
         self, tenant_id: str, *, period_start, period_end, revenue_cutoff_at: datetime, recognition_ids: tuple[str, ...]

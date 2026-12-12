@@ -34,5 +34,6 @@
   {"id":"UI-33","moduleId":"SHARED","group":"平台","path":"/admin/access","title":"存取管理"},
   {"id":"UI-34","moduleId":"SHARED","group":"平台","path":"/operations/jobs","title":"作業與事件"},
   {"id":"UX4-02","moduleId":"M05","group":"研究與交付","path":"/catalog","title":"模型 Portfolio Catalog"},
+  {"id":"UX4-15","moduleId":"M14","group":"營運與財會","path":"/finance/refunds","title":"退款案件"},
   {"id":"UX4-17","moduleId":"M14","group":"營運與財會","path":"/compliance","title":"法遵與制度審核"}
 ]
