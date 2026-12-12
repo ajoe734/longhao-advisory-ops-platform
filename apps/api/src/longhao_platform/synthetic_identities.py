@@ -122,6 +122,9 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("finance-operator", "財務作業員（maker）", "獎金與財會", "finance_operator"),
     _p("finance-checker", "財務覆核員（checker）", "獎金與財會", "finance_checker"),
     _p("internal-auditor", "內部稽核", "獎金與財會", "internal_auditor"),
+    _p("audit-reviewer", "內稽複查員", "獎金與財會", "internal_auditor"),
+    _p("audit-finance-owner", "財會改善責任人", "獎金與財會", "control_remediation_owner"),
+    _p("audit-service-owner", "客服改善責任人", "客服", "control_remediation_owner"),
     # 客服（M13）
     _p("service-agent", "客服人員甲", "客服", "service_agent"),
     _p("service-agent-2", "客服人員乙", "客服", "service_agent"),

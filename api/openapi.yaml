@@ -10093,9 +10093,7 @@ paths:
           description: 成功
           headers:
             X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
+              schema: *id001
           content:
             application/json:
               schema:
@@ -10120,6 +10118,809 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /audit/workspace:
+    get:
+      operationId: get_audit_workspace
+      summary: 檢視本人稽核計畫或被指派的缺失
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - &id003
+        $ref: '#/components/parameters/Limit'
+      - &id004
+        $ref: '#/components/parameters/Cursor'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      - control_remediation_owner
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_audit_workspace
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditWorkspace'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans:
+    post:
+      operationId: create_audit_plan
+      summary: 建立年度／專案計畫並提出精確資料範圍
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_audit_plan
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditPlanRequest'
+  /audit/plans/{plan_id}:
+    get:
+      operationId: get_audit_plan
+      summary: 查詢授權計畫、樣本、底稿、缺失與董事會報告
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_audit_plan
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans/{plan_id}/approval:
+    post:
+      operationId: approve_audit_plan
+      summary: 指定的異人內稽核定精確資料範圍
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.approve_audit_plan
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditReason'
+  /audit/plans/{plan_id}/source-events:
+    get:
+      operationId: list_audit_plan_source_events
+      summary: 在核准主體及期間內找可抽樣的原始稽核事件
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - *id003
+      - *id004
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_audit_plan_source_events
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditScopedSourceList'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans/{plan_id}/samples:
+    post:
+      operationId: sample_audit_evidence
+      summary: 選樣並保存原始事件快照與實際工時
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.sample_audit_evidence
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditSamplingRequest'
+  /audit/plans/{plan_id}/samples/{sample_id}/evidence:
+    get:
+      operationId: read_audit_sample_evidence
+      summary: 唯讀查閱核准範圍內的精確版本證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - in: path
+        name: sample_id
+        required: true
+        schema: *id001
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.read_audit_sample_evidence
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditSourceSnapshot'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /audit/plans/{plan_id}/evidence-pack:
+    post:
+      operationId: seal_audit_evidence_pack
+      summary: 封存證據索引、工時與查核範圍
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.seal_audit_evidence_pack
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditReason'
+  /audit/plans/{plan_id}/workpapers:
+    post:
+      operationId: create_audit_workpaper
+      summary: 新增底稿並連到計畫中已選取的證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_audit_workpaper
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditWorkpaperRequest'
+  /audit/plans/{plan_id}/findings:
+    post:
+      operationId: create_audit_finding
+      summary: 指派有期限的分級缺失並連結底稿
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.create_audit_finding
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditFindingRequest'
+  /audit/plans/{plan_id}/findings/{finding_id}/remediation:
+    post:
+      operationId: submit_audit_remediation
+      summary: 責任單位提交或補正其缺失證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - in: path
+        name: finding_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - control_remediation_owner
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.submit_audit_remediation
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditFindingReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditRemediationRequest'
+  /audit/plans/{plan_id}/findings/{finding_id}/review:
+    post:
+      operationId: review_audit_finding
+      summary: 由指定獨立內稽依精確證據退修或結案
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - in: path
+        name: finding_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.review_audit_finding
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditFindingReview'
+  /audit/plans/{plan_id}/reports:
+    post:
+      operationId: issue_audit_report
+      summary: 留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: plan_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M14
+      x-allowed-roles:
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.issue_audit_report
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditPlanDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuditReason'
 components:
   securitySchemes:
     staffBearer:
@@ -10188,7 +10989,7 @@ components:
       in: query
       name: as_of
       required: false
-      schema: &id003
+      schema: &id005
         type: string
         format: date-time
         pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
@@ -10340,7 +11141,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        amount: &id009
+        amount: &id011
           type: string
           pattern: ^-?(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$
           description: 十進位字串，最多6位小數；禁止binary float算帳。
@@ -10375,7 +11176,7 @@ components:
         version:
           type: string
           maxLength: 128
-        checksum_sha256: &id004
+        checksum_sha256: &id006
           type: string
           pattern: ^[a-f0-9]{64}$
       required:
@@ -10431,7 +11232,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        effective_at: *id003
+        effective_at: *id005
       required:
       - assignee_id
       - reason_code
@@ -10447,7 +11248,7 @@ components:
           - accepted
           - duplicate
           - quarantined
-        received_at: *id003
+        received_at: *id005
         correlation_id: *id001
       required:
       - receipt_id
@@ -10460,7 +11261,7 @@ components:
       additionalProperties: false
       properties:
         asset_id: *id001
-        sha256: *id004
+        sha256: *id006
         media_type:
           type: string
           enum:
@@ -10515,11 +11316,11 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: &id005
+        version: &id007
           type: integer
           minimum: 1
-        created_at: *id003
-        updated_at: *id003
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10585,7 +11386,7 @@ components:
           - email
           - phone
         verified_proof_ref: *id001
-        proof_expires_at: *id003
+        proof_expires_at: *id005
       required:
       - provider
       - verified_proof_ref
@@ -10595,9 +11396,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10614,8 +11415,8 @@ components:
           - line
           - email
           - phone
-        subject_hash: *id004
-        verified_at: *id003
+        subject_hash: *id006
+        verified_at: *id005
         status:
           type: string
           enum:
@@ -10658,9 +11459,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10766,9 +11567,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10791,11 +11592,11 @@ components:
           - withdrawn
         customer_signed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         company_accepted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         kyc_status:
           type: string
@@ -10880,7 +11681,7 @@ components:
         document_version:
           type: string
           maxLength: 80
-        document_sha256: *id004
+        document_sha256: *id006
         granted: *id002
         evidence_asset_id: *id001
       required:
@@ -10895,9 +11696,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -10913,9 +11714,9 @@ components:
         document_version:
           type: string
           maxLength: 80
-        document_sha256: *id004
+        document_sha256: *id006
         granted: *id002
-        recorded_at: *id003
+        recorded_at: *id005
         evidence_asset_id: *id001
       required:
       - id
@@ -10954,7 +11755,7 @@ components:
             maxLength: 80
           minItems: 1
           maxItems: 20
-        effective_from: *id003
+        effective_from: *id005
         acceptance_terms_version:
           type: string
           maxLength: 80
@@ -10972,9 +11773,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11005,7 +11806,7 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        effective_from: *id003
+        effective_from: *id005
         acceptance_terms_version:
           type: string
           maxLength: 80
@@ -11028,7 +11829,7 @@ components:
       additionalProperties: false
       properties:
         package_version_id: *id001
-        package_sha256: *id004
+        package_sha256: *id006
         electronic_signing_consent_id: *id001
         return_route:
           type: string
@@ -11046,9 +11847,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11070,7 +11871,7 @@ components:
           type: string
           format: uri
           pattern: ^https://
-        expires_at: *id003
+        expires_at: *id005
         status:
           type: string
           enum:
@@ -11101,10 +11902,10 @@ components:
           maxLength: 160
         application_id: *id001
         package_version_id: *id001
-        document_sha256: *id004
+        document_sha256: *id006
         signed_asset_id: *id001
-        signed_file_sha256: *id004
-        provider_signed_at: *id003
+        signed_file_sha256: *id006
+        provider_signed_at: *id005
         verification_evidence_asset_id: *id001
         result:
           type: string
@@ -11147,7 +11948,7 @@ components:
         business_clearance_id: *id001
         package_version_id: *id001
         customer_signature_id: *id001
-        intended_effective_at: *id003
+        intended_effective_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -11184,9 +11985,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11203,7 +12004,7 @@ components:
           - reject
           - request_changes
         actor_id: *id001
-        decided_at: *id003
+        decided_at: *id005
         decision_evidence_ids:
           type: array
           items: *id001
@@ -11211,7 +12012,7 @@ components:
           maxItems: 30
         intended_effective_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         contract_id:
           anyOf:
@@ -11237,9 +12038,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11260,26 +12061,26 @@ components:
           - suspended
           - expired
           - terminated
-        customer_signed_at: *id003
+        customer_signed_at: *id005
         company_accepted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         effective_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         service_starts_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         service_ends_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         terminated_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         service_selections:
           type: array
@@ -11334,7 +12135,7 @@ components:
             $ref: '#/components/schemas/ServiceSelection'
           minItems: 1
           maxItems: 10
-        effective_at: *id003
+        effective_at: *id005
         opportunity_id:
           anyOf:
           - *id001
@@ -11348,8 +12149,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        requested_at: *id003
-        effective_at: *id003
+        requested_at: *id005
+        effective_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -11367,9 +12168,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11392,8 +12193,8 @@ components:
           - suspended
           - expired
           - revoked
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         last_decision_id: *id001
         restriction_codes:
           type: array
@@ -11425,7 +12226,7 @@ components:
         policy_version:
           type: string
           maxLength: 80
-        evaluation_at: *id003
+        evaluation_at: *id005
       required:
       - cause_event_id
       - policy_version
@@ -11435,9 +12236,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -11470,7 +12271,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        decided_at: *id003
+        decided_at: *id005
       required:
       - id
       - tenant_id
@@ -11510,8 +12311,8 @@ components:
           - fail
           - expired
         record_id: *id001
-        record_version: *id005
-        evaluated_at: *id003
+        record_version: *id007
+        evaluated_at: *id005
       required:
       - gate
       - result
@@ -11528,7 +12329,7 @@ components:
         evidence_ref: *id001
         until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         customer_notice_template_version:
           type: string
@@ -11542,7 +12343,7 @@ components:
       properties:
         scopes:
           type: array
-          items: &id006
+          items: &id008
             type: string
             enum:
             - member_portfolio_analysis
@@ -11553,7 +12354,7 @@ components:
         policy_version:
           type: string
           maxLength: 80
-        policy_sha256: *id004
+        policy_sha256: *id006
       required:
       - scopes
       - policy_version
@@ -11588,7 +12389,7 @@ components:
       additionalProperties: false
       properties:
         contract_id: *id001
-        version: *id005
+        version: *id007
         adoption_report_id:
           anyOf:
           - *id001
@@ -11602,10 +12403,10 @@ components:
       additionalProperties: false
       properties:
         id: *id001
-        version: *id005
+        version: *id007
         scopes:
           type: array
-          items: *id006
+          items: *id008
           minItems: 0
           maxItems: 2
         analysis_grant_id:
@@ -11615,13 +12416,13 @@ components:
         member_id: *id001
         profile_version:
           anyOf:
-          - *id005
+          - *id007
           - type: 'null'
         policy_version:
           type: string
           maxLength: 80
-        policy_sha256: *id004
-        recorded_at: *id003
+        policy_sha256: *id006
+        recorded_at: *id005
       required:
       - id
       - version
@@ -11639,7 +12440,7 @@ components:
         member_portfolio_ref: *id001
         advisor_id: *id001
         authorization_id: *id001
-        profile_version: *id005
+        profile_version: *id007
         agent_ref:
           type: string
           maxLength: 160
@@ -11652,14 +12453,14 @@ components:
           enum:
           - member_self_report
           - authorized_member_snapshot
-        source_as_of: *id003
-        source_received_at: *id003
-        source_valid_until: *id003
-        source_sha256: *id004
+        source_as_of: *id005
+        source_received_at: *id005
+        source_valid_until: *id005
+        source_sha256: *id006
         investment_condition_ref:
           type: string
           maxLength: 256
-        bound_at: *id003
+        bound_at: *id005
       required:
       - member_portfolio_ref
       - advisor_id
@@ -11680,7 +12481,7 @@ components:
       additionalProperties: false
       properties:
         decision_id: *id001
-        decided_at: *id003
+        decided_at: *id005
         research_kind:
           anyOf:
           - type: string
@@ -11724,7 +12525,7 @@ components:
           type: string
           enum:
           - member_self_report
-        executed_at: *id003
+        executed_at: *id005
       required:
       - id
       - source
@@ -11752,9 +12553,9 @@ components:
           - shared
           - supplemental
         authorization_id: *id001
-        authorization_version: *id005
+        authorization_version: *id007
         member_id: *id001
-        recorded_at: *id003
+        recorded_at: *id005
       required:
       - id
       - decision_id
@@ -11773,12 +12574,12 @@ components:
       properties:
         contract_id: *id001
         customer_id: *id001
-        member_portfolio_ref: &id007
+        member_portfolio_ref: &id009
           anyOf:
           - *id001
           - type: 'null'
-        version: *id005
-        status: &id008
+        version: *id007
+        status: &id010
           type: string
           enum:
           - service_inactive
@@ -11815,9 +12616,9 @@ components:
       properties:
         contract_id: *id001
         customer_id: *id001
-        member_portfolio_ref: *id007
-        version: *id005
-        status: *id008
+        member_portfolio_ref: *id009
+        version: *id007
+        status: *id010
         policy_status:
           type: string
           enum:
@@ -11825,7 +12626,7 @@ components:
         policy_version:
           type: string
           maxLength: 80
-        policy_sha256: *id004
+        policy_sha256: *id006
         policy_text:
           type: string
           maxLength: 500
@@ -11851,7 +12652,7 @@ components:
           - type: 'null'
         entitlement_valid_until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         decisions:
           type: array
@@ -11969,7 +12770,7 @@ components:
           answer_type:
             const: number
             type: string
-          number_value: *id009
+          number_value: *id011
         required:
         - question_id
         - answer_type
@@ -11997,7 +12798,7 @@ components:
           answer_type:
             const: date
             type: string
-          date_value: &id010
+          date_value: &id012
             type: string
             format: date
         required:
@@ -12011,9 +12812,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12044,7 +12845,7 @@ components:
           - type: 'null'
         answer_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         document_ids:
           type: array
@@ -12053,7 +12854,7 @@ components:
           maxItems: 30
         submitted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         reviewer_id:
           anyOf:
@@ -12061,11 +12862,11 @@ components:
           - type: 'null'
         reviewed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         next_review_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         missing_field_codes:
           type: array
@@ -12124,7 +12925,7 @@ components:
           type: integer
           minimum: 1
           maximum: 20971520
-        sha256: *id004
+        sha256: *id006
       required:
       - document_type
       - filename_extension
@@ -12140,7 +12941,7 @@ components:
           type: string
           format: uri
           pattern: ^https://
-        expires_at: *id003
+        expires_at: *id005
         max_size_bytes:
           type: integer
           maximum: 20971520
@@ -12217,7 +13018,7 @@ components:
           maxLength: 80
         next_review_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - decision
@@ -12264,7 +13065,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        next_review_due_at: *id003
+        next_review_due_at: *id005
       required:
       - kyc_submission_id
       - questionnaire_version
@@ -12281,9 +13082,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12317,8 +13118,8 @@ components:
           minItems: 0
           maxItems: 20
         assessed_by: *id001
-        assessed_at: *id003
-        next_review_due_at: *id003
+        assessed_at: *id005
+        next_review_due_at: *id005
       required:
       - id
       - tenant_id
@@ -12351,7 +13152,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        due_at: *id003
+        due_at: *id005
         form_version:
           type: string
           maxLength: 80
@@ -12387,9 +13188,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12399,7 +13200,7 @@ components:
           minItems: 0
           maxItems: 40
         application_id: *id001
-        received_at: *id003
+        received_at: *id005
         state:
           type: string
           enum:
@@ -12458,9 +13259,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12498,11 +13299,11 @@ components:
           - type: 'null'
         screened_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         case_id:
           anyOf:
@@ -12537,7 +13338,7 @@ components:
         list_version:
           type: string
           maxLength: 160
-        screened_at: *id003
+        screened_at: *id005
         result:
           type: string
           enum:
@@ -12548,7 +13349,7 @@ components:
           - identity_conflict
           - edd_required
         restricted_result_asset_id: *id001
-        result_sha256: *id004
+        result_sha256: *id006
       required:
       - event_id
       - screening_id
@@ -12564,9 +13365,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12606,10 +13407,10 @@ components:
           items: *id001
           minItems: 0
           maxItems: 100
-        opened_at: *id003
+        opened_at: *id005
         next_review_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         policy_status:
           type: string
@@ -12670,7 +13471,7 @@ components:
         policy_version:
           type: string
           maxLength: 80
-        screened_at: *id003
+        screened_at: *id005
         result_asset_id:
           anyOf:
           - *id001
@@ -12706,7 +13507,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        occurred_at: *id003
+        occurred_at: *id005
         note_asset_id: *id001
       required:
       - id
@@ -12806,7 +13607,7 @@ components:
           maxItems: 30
         due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - action
@@ -12842,7 +13643,7 @@ components:
           - type: 'null'
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - decision
@@ -12855,9 +13656,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12877,11 +13678,11 @@ components:
           - expired
         decided_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         policy_version:
           type: string
@@ -12927,18 +13728,18 @@ components:
           - type: 'null'
         artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
-        artifact_content_sha256: *id004
+        artifact_content_sha256: *id006
         evidence_bundle_refs:
           type: array
           items:
             $ref: '#/components/schemas/ExternalRef'
           minItems: 1
           maxItems: 100
-        source_created_at: *id003
-        source_available_at: *id003
+        source_created_at: *id005
+        source_available_at: *id005
         source_committed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         data_scope:
           type: string
@@ -12965,9 +13766,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -12984,7 +13785,7 @@ components:
           - analyst_initiated
         artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
-        artifact_content_sha256: *id004
+        artifact_content_sha256: *id006
         evidence_bundle_refs:
           type: array
           items:
@@ -12999,9 +13800,9 @@ components:
           - accepted
           - quarantined
           - rejected
-        source_created_at: *id003
-        source_available_at: *id003
-        received_at: *id003
+        source_created_at: *id005
+        source_available_at: *id005
+        received_at: *id005
         review_case_id:
           anyOf:
           - *id001
@@ -13035,7 +13836,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        observed_content_sha256: *id004
+        observed_content_sha256: *id006
         evidence_access_confirmed: *id002
         license_scope_confirmed: *id002
         source_snapshot_asset_id: *id001
@@ -13050,9 +13851,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13146,9 +13947,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13192,7 +13993,7 @@ components:
         conversation_id: *id001
         base_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
-        base_content_sha256: *id004
+        base_content_sha256: *id006
         instructions:
           type: string
           maxLength: 12000
@@ -13222,9 +14023,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13252,12 +14053,12 @@ components:
           - type: 'null'
         result_content_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         requested_by: *id001
         completed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -13290,14 +14091,14 @@ components:
           - type: 'null'
         result_content_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         status:
           type: string
           enum:
           - completed
           - failed
-        completed_at: *id003
+        completed_at: *id005
         transcript_snapshot_asset_id: *id001
       required:
       - event_id
@@ -13366,9 +14167,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13437,7 +14238,7 @@ components:
         body:
           type: string
           maxLength: 12000
-        body_sha256: *id004
+        body_sha256: *id006
         template_version:
           type: string
           maxLength: 80
@@ -13475,7 +14276,7 @@ components:
         restriction_policy_version:
           type: string
           maxLength: 80
-        audience_policy_sha256: *id004
+        audience_policy_sha256: *id006
       required:
       - policy_id
       - policy_version
@@ -13491,7 +14292,7 @@ components:
         source_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
         report_asset_id: *id001
-        report_content_sha256: *id004
+        report_content_sha256: *id006
         evidence_snapshot_asset_ids:
           type: array
           items: *id001
@@ -13510,8 +14311,8 @@ components:
           maxItems: 8
         audience_policy:
           $ref: '#/components/schemas/AudiencePolicy'
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         supersedes_version_id:
           anyOf:
           - *id001
@@ -13533,9 +14334,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13545,23 +14346,23 @@ components:
           minItems: 0
           maxItems: 40
         report_id: *id001
-        version_number: *id005
+        version_number: *id007
         source_candidate_id: *id001
         source_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
         report_asset_id: *id001
-        report_content_sha256: *id004
+        report_content_sha256: *id006
         bundle_manifest_asset_id:
           anyOf:
           - *id001
           - type: 'null'
         bundle_manifest_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         signed_file_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         state:
           type: string
@@ -13582,15 +14383,15 @@ components:
           maxItems: 8
         audience_policy:
           $ref: '#/components/schemas/AudiencePolicy'
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         frozen_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         signed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         signature_id:
           anyOf:
@@ -13646,8 +14447,8 @@ components:
           - approve
           - request_changes
           - reject
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         review_policy_version:
           type: string
           maxLength: 80
@@ -13669,9 +14470,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13693,9 +14494,9 @@ components:
           - request_changes
           - reject
         reviewer_id: *id001
-        reviewed_at: *id003
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        reviewed_at: *id005
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         checklist_result_asset_id: *id001
       required:
       - id
@@ -13716,8 +14517,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         required_review_ids:
           type: array
           items: *id001
@@ -13735,8 +14536,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         credential_id: *id001
         required_review_ids:
           type: array
@@ -13762,14 +14563,14 @@ components:
           type: string
           maxLength: 160
         report_version_id: *id001
-        report_content_sha256: *id004
-        bundle_manifest_sha256: *id004
+        report_content_sha256: *id006
+        bundle_manifest_sha256: *id006
         signed_asset_id: *id001
-        signed_file_sha256: *id004
+        signed_file_sha256: *id006
         signer_subject_ref:
           type: string
           maxLength: 256
-        signed_at: *id003
+        signed_at: *id005
         verification_evidence_asset_id: *id001
         verification_result:
           type: string
@@ -13814,7 +14615,7 @@ components:
           type: string
           maxLength: 80
         evidence_asset_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         notify_recipients: *id002
       required:
       - reason_code
@@ -13827,9 +14628,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13843,7 +14644,7 @@ components:
           type: string
           maxLength: 80
         evidence_asset_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         revoked_by: *id001
         publication_withdrawal_event_id: *id001
       required:
@@ -13880,9 +14681,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13937,8 +14738,8 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         supersedes_version_id:
           anyOf:
           - *id001
@@ -13963,9 +14764,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -13975,7 +14776,7 @@ components:
           minItems: 0
           maxItems: 40
         series_id: *id001
-        version_number: *id005
+        version_number: *id007
         action:
           type: string
           enum:
@@ -13998,8 +14799,8 @@ components:
           - signed
           - expired
           - withdrawn
-        valid_from: *id003
-        valid_until: *id003
+        valid_from: *id005
+        valid_until: *id005
         supersedes_version_id:
           anyOf:
           - *id001
@@ -14026,9 +14827,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14044,7 +14845,7 @@ components:
           items: *id001
           minItems: 1
           maxItems: 50
-        bundle_manifest_sha256: *id004
+        bundle_manifest_sha256: *id006
         state:
           type: string
           enum:
@@ -14062,9 +14863,9 @@ components:
           minimum: 0
         published_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
-        valid_until: *id003
+        valid_until: *id005
         correction_publication_id:
           anyOf:
           - *id001
@@ -14141,14 +14942,14 @@ components:
         approved_text:
           type: string
           maxLength: 12000
-        body_sha256: *id004
+        body_sha256: *id006
         report_version_ids:
           type: array
           items: *id001
           minItems: 1
           maxItems: 20
-        published_at: *id003
-        valid_until: *id003
+        published_at: *id005
+        valid_until: *id005
         state:
           type: string
           enum:
@@ -14180,8 +14981,8 @@ components:
           type: string
           format: uri
           pattern: ^https://
-        expires_at: *id003
-        content_sha256: *id004
+        expires_at: *id005
+        content_sha256: *id006
         audit_access_id: *id001
       required:
       - report_version_id
@@ -14213,9 +15014,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14285,9 +15086,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14330,9 +15131,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14350,7 +15151,7 @@ components:
           - line
           - sms
           - email
-        content_sha256: *id004
+        content_sha256: *id006
         state:
           type: string
           enum:
@@ -14372,19 +15173,19 @@ components:
           minimum: 0
         accepted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         sent_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         delivered_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         read_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         read_capability:
           type: string
@@ -14444,7 +15245,7 @@ components:
           - delivered
           - failed
           - read
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         provider_receipt_asset_id: *id001
       required:
       - event_id
@@ -14512,7 +15313,7 @@ components:
           type: string
           maxLength: 80
         owner_id: *id001
-        due_at: *id003
+        due_at: *id005
       required:
       - customer_id
       - type
@@ -14526,9 +15327,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14564,10 +15365,10 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        due_at: *id003
+        due_at: *id005
         converted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -14597,7 +15398,7 @@ components:
           - needs_resolution
           - proposal
           - follow_up
-        occurred_at: *id003
+        occurred_at: *id005
         customer_response_evidence_id:
           anyOf:
           - *id001
@@ -14609,7 +15410,7 @@ components:
         next_action:
           type: string
           maxLength: 500
-        next_action_due_at: *id003
+        next_action_due_at: *id005
         outcome:
           type: string
           enum:
@@ -14633,9 +15434,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14656,7 +15457,7 @@ components:
           - needs_resolution
           - proposal
           - follow_up
-        occurred_at: *id003
+        occurred_at: *id005
         evidence_asset_id: *id001
         qualifies_for_attribution: *id002
         attribution_review_reason:
@@ -14694,7 +15495,7 @@ components:
           - renewal_offer
           - upgrade_assessment
           - resolve_issue
-        due_at: *id003
+        due_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -14712,9 +15513,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14746,7 +15547,7 @@ components:
         action_type:
           type: string
           maxLength: 80
-        due_at: *id003
+        due_at: *id005
         state:
           type: string
           enum:
@@ -14829,9 +15630,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14871,7 +15672,7 @@ components:
           maxItems: 50
         decision_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         finance_transaction_ref: *id001
       required:
@@ -14940,7 +15741,7 @@ components:
         reason_ref: *id001
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - customer_id
@@ -14954,9 +15755,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -14983,7 +15784,7 @@ components:
         active: *id002
         expires_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -15023,8 +15824,8 @@ components:
         service_code:
           type: string
           maxLength: 80
-        period_start: *id010
-        period_end: *id010
+        period_start: *id012
+        period_end: *id012
       required:
       - stage
       - count
@@ -15042,11 +15843,11 @@ components:
             $ref: '#/components/schemas/FunnelMetric'
           minItems: 0
           maxItems: 500
-        as_of: *id003
+        as_of: *id005
         attribution_policy_version:
           type: string
           maxLength: 80
-        data_complete_through: *id003
+        data_complete_through: *id005
       required:
       - items
       - as_of
@@ -15057,7 +15858,7 @@ components:
       additionalProperties: false
       properties:
         salesperson_id: *id001
-        effective_from: *id003
+        effective_from: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -15079,9 +15880,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15092,10 +15893,10 @@ components:
           maxItems: 40
         customer_id: *id001
         salesperson_id: *id001
-        valid_from: *id003
+        valid_from: *id005
         valid_until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         reason_code:
           type: string
@@ -15135,9 +15936,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15147,7 +15948,7 @@ components:
           minItems: 0
           maxItems: 40
         customer_id: *id001
-        entered_at: *id003
+        entered_at: *id005
         entry_reason:
           type: string
           enum:
@@ -15157,7 +15958,7 @@ components:
           - manual_release
         paid_service_lapse_started_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         state:
           type: string
@@ -15191,7 +15992,7 @@ components:
       additionalProperties: false
       properties:
         salesperson_id: *id001
-        first_contact_due_at: *id003
+        first_contact_due_at: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -15204,7 +16005,7 @@ components:
       additionalProperties: false
       properties:
         employee_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         hr_evidence_asset_id: *id001
         reason_code:
           type: string
@@ -15220,7 +16021,7 @@ components:
       properties:
         departure_id: *id001
         employee_id: *id001
-        effective_at: *id003
+        effective_at: *id005
         assignments_closed:
           type: integer
           minimum: 0
@@ -15239,7 +16040,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        as_of: *id003
+        as_of: *id005
         policy_version:
           type: string
           maxLength: 80
@@ -15293,10 +16094,10 @@ components:
         policy_code:
           type: string
           maxLength: 80
-        effective_from: *id003
+        effective_from: *id005
         effective_until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         base_pool_rate:
           anyOf:
@@ -15382,9 +16183,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15403,10 +16204,10 @@ components:
           - proposed
           - approved
           - retired
-        effective_from: *id003
+        effective_from: *id005
         effective_until:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         base_pool_rate:
           anyOf:
@@ -15437,14 +16238,14 @@ components:
           - zero_unless_continuous_auto
           - approved_custom_rule
         full_policy_asset_id: *id001
-        policy_sha256: *id004
+        policy_sha256: *id006
         approved_by:
           anyOf:
           - *id001
           - type: 'null'
         approved_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         unresolved_parameters:
           type: array
@@ -15483,12 +16284,12 @@ components:
           enum:
           - approve
           - reject
-        policy_sha256: *id004
+        policy_sha256: *id006
         approved_base_pool_rate:
           type: string
           pattern: ^(?:0(?:\.\d{1,6})?|1(?:\.0{1,6})?)$
         parameter_decision_evidence_asset_id: *id001
-        effective_from: *id003
+        effective_from: *id005
         reason_code:
           type: string
           maxLength: 80
@@ -15504,9 +16305,9 @@ components:
       additionalProperties: false
       properties:
         policy_id: *id001
-        period_start: *id010
-        period_end: *id010
-        revenue_cutoff_at: *id003
+        period_start: *id012
+        period_end: *id012
+        revenue_cutoff_at: *id005
         recognition_ids:
           type: array
           items: *id001
@@ -15530,12 +16331,12 @@ components:
         customer_id: *id001
         basis:
           $ref: '#/components/schemas/Money'
-        base_pool_rate: *id009
+        base_pool_rate: *id011
         base_pool:
           $ref: '#/components/schemas/Money'
-        marketing_share: *id009
-        marketing_age_coefficient: *id009
-        sales_share: *id009
+        marketing_share: *id011
+        marketing_age_coefficient: *id011
+        sales_share: *id011
         marketing_award:
           $ref: '#/components/schemas/Money'
         sales_award:
@@ -15618,9 +16419,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15630,9 +16431,9 @@ components:
           minItems: 0
           maxItems: 40
         policy_id: *id001
-        period_start: *id010
-        period_end: *id010
-        revenue_cutoff_at: *id003
+        period_start: *id012
+        period_end: *id012
+        revenue_cutoff_at: *id005
         state:
           type: string
           enum:
@@ -15692,9 +16493,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15769,9 +16570,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15838,9 +16639,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -15872,7 +16673,7 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        control_sha256: *id004
+        control_sha256: *id006
       required:
       - id
       - tenant_id
@@ -15954,9 +16755,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16017,8 +16818,8 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        first_response_due_at: *id003
-        resolution_due_at: *id003
+        first_response_due_at: *id005
+        resolution_due_at: *id005
         sla_paused_reason:
           anyOf:
           - type: string
@@ -16075,7 +16876,7 @@ components:
           - inbound
           - outbound
           - internal
-        occurred_at: *id003
+        occurred_at: *id005
         content_asset_id: *id001
         summary:
           type: string
@@ -16101,9 +16902,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16127,7 +16928,7 @@ components:
           - inbound
           - outbound
           - internal
-        occurred_at: *id003
+        occurred_at: *id005
         recorded_by: *id001
         content_asset_id: *id001
         summary:
@@ -16168,7 +16969,7 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        due_at: *id003
+        due_at: *id005
         minimum_necessary_context_asset_id: *id001
       required:
       - target_queue
@@ -16214,9 +17015,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16286,7 +17087,7 @@ components:
           - type: 'null'
         follow_up_due_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - resolution_code
@@ -16300,8 +17101,8 @@ components:
         service_code:
           type: string
           maxLength: 80
-        service_period_start: *id010
-        service_period_end: *id010
+        service_period_start: *id012
+        service_period_end: *id012
         quantity:
           type: integer
           minimum: 1
@@ -16331,8 +17132,8 @@ components:
       properties:
         customer_id: *id001
         contract_id: *id001
-        invoice_date: *id010
-        due_date: *id010
+        invoice_date: *id012
+        due_date: *id012
         lines:
           type: array
           items:
@@ -16358,9 +17159,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16371,8 +17172,8 @@ components:
           maxItems: 40
         customer_id: *id001
         contract_id: *id001
-        invoice_date: *id010
-        due_date: *id010
+        invoice_date: *id012
+        due_date: *id012
         state:
           type: string
           enum:
@@ -16443,9 +17244,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16472,7 +17273,7 @@ components:
           pattern: ^https://
         amount:
           $ref: '#/components/schemas/Money'
-        expires_at: *id003
+        expires_at: *id005
       required:
       - id
       - tenant_id
@@ -16504,7 +17305,7 @@ components:
           - disputed
         amount:
           $ref: '#/components/schemas/Money'
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         evidence_asset_id: *id001
       required:
       - event_id
@@ -16524,9 +17325,9 @@ components:
         batch_ref:
           type: string
           maxLength: 160
-        settlement_date: *id010
+        settlement_date: *id012
         statement_asset_id: *id001
-        statement_sha256: *id004
+        statement_sha256: *id006
         declared_gross:
           $ref: '#/components/schemas/Money'
         declared_fee:
@@ -16556,9 +17357,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16581,7 +17382,7 @@ components:
           - matched
           - exceptions
           - rejected
-        settlement_date: *id010
+        settlement_date: *id012
         matched_count:
           type: integer
           minimum: 0
@@ -16616,9 +17417,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16703,12 +17504,12 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period_start: *id010
-        period_end: *id010
+        period_start: *id012
+        period_end: *id012
         recognition_policy_version:
           type: string
           maxLength: 80
-        cutoff_at: *id003
+        cutoff_at: *id005
         dry_run: *id002
       required:
       - period_start
@@ -16722,9 +17523,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16733,8 +17534,8 @@ components:
             description: 後端依角色、狀態、資格與SoD計算的operation_id
           minItems: 0
           maxItems: 40
-        period_start: *id010
-        period_end: *id010
+        period_start: *id012
+        period_end: *id012
         recognition_policy_version:
           type: string
           maxLength: 80
@@ -16762,7 +17563,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 10000
-        calculation_manifest_sha256: *id004
+        calculation_manifest_sha256: *id006
       required:
       - id
       - tenant_id
@@ -16843,9 +17644,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -16895,7 +17696,7 @@ components:
           - type: 'null'
         confirmed_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -16951,7 +17752,7 @@ components:
           - pending
         amount:
           $ref: '#/components/schemas/Money'
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         evidence_asset_id: *id001
       required:
       - event_id
@@ -16965,8 +17766,8 @@ components:
       type: object
       additionalProperties: false
       properties:
-        period_start: *id010
-        period_end: *id010
+        period_start: *id012
+        period_end: *id012
         journal_ids:
           type: array
           items: *id001
@@ -16996,9 +17797,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17035,15 +17836,15 @@ components:
           - type: 'null'
         export_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         acknowledgement_ref:
           anyOf:
           - type: string
             maxLength: 160
           - type: 'null'
-        period_start: *id010
-        period_end: *id010
+        period_start: *id012
+        period_end: *id012
       required:
       - id
       - tenant_id
@@ -17070,7 +17871,7 @@ components:
         external_batch_ref:
           type: string
           maxLength: 160
-        export_sha256: *id004
+        export_sha256: *id006
         status:
           type: string
           enum:
@@ -17105,9 +17906,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17133,7 +17934,7 @@ components:
           type: string
           maxLength: 80
         aggregate_id: *id001
-        occurred_at: *id003
+        occurred_at: *id005
         correlation_id: *id001
         outcome:
           type: string
@@ -17148,11 +17949,11 @@ components:
           maxItems: 50
         before_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         after_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
         classification:
           type: string
@@ -17203,7 +18004,7 @@ components:
           - litigation
         include_restricted_aml: *id002
         approval_record_id: *id001
-        expires_at: *id003
+        expires_at: *id005
       required:
       - scope
       - subject_id
@@ -17217,9 +18018,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17250,9 +18051,9 @@ components:
           - type: 'null'
         manifest_sha256:
           anyOf:
-          - *id004
+          - *id006
           - type: 'null'
-        expires_at: *id003
+        expires_at: *id005
         requester_id: *id001
       required:
       - id
@@ -17291,7 +18092,7 @@ components:
           type: string
           maxLength: 80
         authority_evidence_asset_id: *id001
-        review_due_at: *id003
+        review_due_at: *id005
       required:
       - scope
       - subject_ids
@@ -17304,9 +18105,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17333,7 +18134,7 @@ components:
           maxLength: 80
         authority_evidence_asset_id: *id001
         created_by: *id001
-        review_due_at: *id003
+        review_due_at: *id005
       required:
       - id
       - tenant_id
@@ -17371,7 +18172,7 @@ components:
           minItems: 1
           maxItems: 50
         remediation_owner_id: *id001
-        due_at: *id003
+        due_at: *id005
       required:
       - control_code
       - severity
@@ -17385,9 +18186,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17415,7 +18216,7 @@ components:
           - closed
           - reopened
         remediation_owner_id: *id001
-        due_at: *id003
+        due_at: *id005
         closed_by:
           anyOf:
           - *id001
@@ -17460,7 +18261,7 @@ components:
           - type: 'null'
         scanned_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         classification:
           type: string
@@ -17483,7 +18284,7 @@ components:
         external_batch_ref:
           type: string
           maxLength: 160
-        control_sha256: *id004
+        control_sha256: *id006
         status:
           type: string
           enum:
@@ -17518,7 +18319,7 @@ components:
           enum:
           - approve
           - reject
-        calculation_manifest_sha256: *id004
+        calculation_manifest_sha256: *id006
         reason_code:
           type: string
           maxLength: 80
@@ -17537,7 +18338,7 @@ components:
           maxLength: 80
         release_authority_evidence_id: *id001
         independent_approver_id: *id001
-        effective_at: *id003
+        effective_at: *id005
       required:
       - reason_code
       - release_authority_evidence_id
@@ -17575,7 +18376,7 @@ components:
       additionalProperties: false
       properties:
         draft_id: *id001
-        draft_content_sha256: *id004
+        draft_content_sha256: *id006
         channel_binding_id: *id001
         channel:
           type: string
@@ -17598,7 +18399,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        valid_until: *id003
+        valid_until: *id005
       required:
       - draft_id
       - draft_content_sha256
@@ -17615,9 +18416,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17628,7 +18429,7 @@ components:
           maxItems: 40
         case_id: *id001
         draft_id: *id001
-        content_sha256: *id004
+        content_sha256: *id006
         channel_binding_id: *id001
         channel:
           type: string
@@ -17661,21 +18462,21 @@ components:
           - type: 'null'
         accepted_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         sent_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         delivered_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         read_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
-        valid_until: *id003
+        valid_until: *id005
         outbound_interaction_id:
           anyOf:
           - *id001
@@ -17719,7 +18520,7 @@ components:
           - delivered
           - failed
           - read
-        provider_occurred_at: *id003
+        provider_occurred_at: *id005
         provider_receipt_asset_id: *id001
       required:
       - event_id
@@ -17732,7 +18533,7 @@ components:
       type: object
       additionalProperties: false
       properties:
-        draft_content_sha256: *id004
+        draft_content_sha256: *id006
         decision:
           type: string
           enum:
@@ -17757,7 +18558,7 @@ components:
           items: *id001
           minItems: 0
           maxItems: 20
-        valid_until: *id003
+        valid_until: *id005
       required:
       - draft_content_sha256
       - decision
@@ -17773,9 +18574,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17785,7 +18586,7 @@ components:
           minItems: 0
           maxItems: 40
         draft_id: *id001
-        draft_content_sha256: *id004
+        draft_content_sha256: *id006
         decision:
           type: string
           enum:
@@ -17804,8 +18605,8 @@ components:
           type: string
           maxLength: 80
         evidence_asset_id: *id001
-        approved_at: *id003
-        valid_until: *id003
+        approved_at: *id005
+        valid_until: *id005
       required:
       - id
       - tenant_id
@@ -17846,8 +18647,8 @@ components:
         service_code:
           type: string
           maxLength: 80
-        service_period_start: *id003
-        service_period_end: *id003
+        service_period_start: *id005
+        service_period_end: *id005
         untaxed_service_amount:
           $ref: '#/components/schemas/Money'
         status:
@@ -17891,7 +18692,7 @@ components:
           anyOf:
           - *id001
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -17928,9 +18729,9 @@ components:
       properties:
         id: *id001
         tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
         allowed_actions:
           type: array
           items:
@@ -17964,7 +18765,7 @@ components:
           - type: 'null'
         approved_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -18001,7 +18802,7 @@ components:
           enum:
           - inbound
           - outbound
-        occurred_at: *id003
+        occurred_at: *id005
         summary:
           type: string
           maxLength: 4000
@@ -18029,7 +18830,7 @@ components:
           - draft
           - approval
           - response
-        occurred_at: *id003
+        occurred_at: *id005
         channel:
           anyOf:
           - type: string
@@ -18108,7 +18909,7 @@ components:
       properties:
         id: *id001
         case_id: *id001
-        occurred_at: *id003
+        occurred_at: *id005
         channel:
           type: string
           enum:
@@ -18126,11 +18927,11 @@ components:
           maxLength: 12000
         sent_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
         delivered_at:
           anyOf:
-          - *id003
+          - *id005
           - type: 'null'
       required:
       - id
@@ -18161,7 +18962,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           type: integer
           minimum: 0
@@ -18185,7 +18986,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           type: integer
           minimum: 0
@@ -18203,8 +19004,8 @@ components:
         service_code:
           type: string
           maxLength: 80
-        service_period_start: *id010
-        service_period_end: *id010
+        service_period_start: *id012
+        service_period_end: *id012
         quantity:
           type: integer
           minimum: 1
@@ -18238,8 +19039,8 @@ components:
           minLength: 21
           maxLength: 21
           pattern: ^\d{4}-\d{2}-\d{2}:\d{4}-\d{2}-\d{2}$
-        period_start: *id010
-        period_end: *id010
+        period_start: *id012
+        period_end: *id012
         state:
           type: string
           enum:
@@ -18269,6 +19070,740 @@ components:
       - revenue_run_ids
       - accounting_export_ids
       - unresolved_reconciliation_count
+    MemberWithdrawableAuthorization:
+      type: object
+      additionalProperties: false
+      properties:
+        contract_id: *id001
+        version: *id007
+        authorization_version: *id007
+        scopes:
+          type: array
+          items:
+            type: string
+            enum:
+            - member_portfolio_analysis
+            - member_execution_reporting
+          minItems: 1
+          maxItems: 2
+      required:
+      - contract_id
+      - version
+      - authorization_version
+      - scopes
+    MemberWithdrawableAuthorizations:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberWithdrawableAuthorization'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - *id001
+          - type: 'null'
+        policy_version:
+          type: string
+          maxLength: 80
+        policy_sha256: *id006
+      required:
+      - items
+      - next_cursor
+      - policy_version
+      - policy_sha256
+    AuditPlanScope:
+      type: object
+      additionalProperties: false
+      properties:
+        aggregate_type: &id013
+          type: string
+          enum:
+          - invoice
+          - payment
+          - settlement_import
+          - reconciliation_item
+          - revenue_run
+          - refund
+          - accounting_export
+          - control_exception
+          - evidence_export
+        aggregate_id: *id001
+      required:
+      - aggregate_type
+      - aggregate_id
+    AuditPlanRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        kind: &id033
+          type: string
+          enum:
+          - annual
+          - project
+        title: &id034
+          type: string
+          maxLength: 160
+          minLength: 1
+        objective: &id035
+          type: string
+          maxLength: 2000
+          minLength: 1
+        period_start: *id012
+        period_end: *id012
+        scopes: &id036
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanScope'
+          minItems: 1
+          maxItems: 30
+          uniqueItems: true
+        reviewer_id: *id001
+      required:
+      - kind
+      - title
+      - objective
+      - period_start
+      - period_end
+      - scopes
+      - reviewer_id
+    AuditReason:
+      type: object
+      additionalProperties: false
+      properties:
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - note
+    AuditScopedSource:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        aggregate_type: *id013
+        aggregate_id: *id001
+        occurred_at: *id005
+        action: &id014
+          type: string
+          maxLength: 160
+          minLength: 1
+        outcome: &id015
+          type: string
+          enum:
+          - success
+          - denied
+          - failed
+        classification: &id016
+          type: string
+          enum:
+          - internal
+      required:
+      - id
+      - aggregate_type
+      - aggregate_id
+      - occurred_at
+      - action
+      - outcome
+      - classification
+    AuditScopedSourceList:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditScopedSource'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+    AuditSourceSnapshot:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        aggregate_type: *id013
+        aggregate_id: *id001
+        occurred_at: *id005
+        action: *id014
+        outcome: *id015
+        classification: *id016
+        actor_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        correlation_id: *id001
+        evidence_asset_ids:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 50
+        before_sha256:
+          anyOf:
+          - *id006
+          - type: 'null'
+        after_sha256:
+          anyOf:
+          - *id006
+          - type: 'null'
+        source_sha256: *id006
+        captured_at: *id005
+      required:
+      - id
+      - aggregate_type
+      - aggregate_id
+      - occurred_at
+      - action
+      - outcome
+      - classification
+      - actor_id
+      - correlation_id
+      - evidence_asset_ids
+      - before_sha256
+      - after_sha256
+      - source_sha256
+      - captured_at
+    AuditSamplingRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        source_event_id: *id001
+        selection_reason:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        collection_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+      required:
+      - source_event_id
+      - selection_reason
+      - collection_minutes
+    AuditSample:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        source:
+          $ref: '#/components/schemas/AuditScopedSource'
+        source_sha256: *id006
+        captured_by: *id001
+        captured_at: *id005
+        selection_reason:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        collection_minutes:
+          type: integer
+          minimum: 1
+          maximum: 1440
+      required:
+      - id
+      - source
+      - source_sha256
+      - captured_by
+      - captured_at
+      - selection_reason
+      - collection_minutes
+    AuditPlanApproval:
+      type: object
+      additionalProperties: false
+      properties:
+        actor_id: *id001
+        at: *id005
+        scope_sha256: *id006
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - actor_id
+      - at
+      - scope_sha256
+      - note
+    AuditWorkpaperRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title: &id017
+          type: string
+          maxLength: 160
+          minLength: 1
+        procedure: &id018
+          type: string
+          maxLength: 2000
+          minLength: 1
+        conclusion: &id019
+          type: string
+          maxLength: 2000
+          minLength: 1
+        sample_ids: &id020
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 30
+          uniqueItems: true
+      required:
+      - title
+      - procedure
+      - conclusion
+      - sample_ids
+    AuditWorkpaper:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        title: *id017
+        procedure: *id018
+        conclusion: *id019
+        sample_ids: *id020
+        created_by: *id001
+        created_at: *id005
+      required:
+      - id
+      - title
+      - procedure
+      - conclusion
+      - sample_ids
+      - created_by
+      - created_at
+    AuditFindingRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        description:
+          type: string
+          maxLength: 2000
+          minLength: 1
+        severity: &id025
+          type: string
+          enum:
+          - low
+          - medium
+          - high
+          - critical
+        due_on: *id012
+        workpaper_id: *id001
+        responsible_unit: &id026
+          type: string
+          enum:
+          - finance
+          - customer_service
+        owner_id: *id001
+      required:
+      - title
+      - description
+      - severity
+      - due_on
+      - workpaper_id
+      - responsible_unit
+      - owner_id
+    AuditRemediationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        summary: &id021
+          type: string
+          maxLength: 2000
+          minLength: 1
+        evidence_text: &id022
+          type: string
+          maxLength: 4000
+          minLength: 1
+      required:
+      - summary
+      - evidence_text
+    AuditRemediationSubmission:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        summary: *id021
+        evidence_text: *id022
+        actor_id: *id001
+        at: *id005
+        sha256: *id006
+      required:
+      - id
+      - summary
+      - evidence_text
+      - actor_id
+      - at
+      - sha256
+    AuditFindingReview:
+      type: object
+      additionalProperties: false
+      properties:
+        decision: &id023
+          type: string
+          enum:
+          - return
+          - close
+        submission_sha256: *id006
+        note: &id024
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - decision
+      - submission_sha256
+      - note
+    AuditFindingDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        decision: *id023
+        submission_sha256: *id006
+        note: *id024
+        actor_id: *id001
+        at: *id005
+      required:
+      - decision
+      - submission_sha256
+      - note
+      - actor_id
+      - at
+    AuditPlanFinding:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        title: &id027
+          type: string
+          maxLength: 160
+          minLength: 1
+        description: &id028
+          type: string
+          maxLength: 2000
+          minLength: 1
+        severity: *id025
+        due_on: *id012
+        responsible_unit: *id026
+        owner_id: *id001
+        state: &id029
+          type: string
+          enum:
+          - open
+          - submitted
+          - returned
+          - closed
+        submissions: &id030
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditRemediationSubmission'
+        reviews: &id031
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditFindingDecision'
+        workpaper_id: *id001
+        created_at: *id005
+        created_by: *id001
+      required:
+      - id
+      - title
+      - description
+      - severity
+      - due_on
+      - responsible_unit
+      - owner_id
+      - state
+      - submissions
+      - reviews
+      - workpaper_id
+      - created_at
+      - created_by
+    AuditAssignedFinding:
+      type: object
+      additionalProperties: false
+      properties:
+        plan_id: *id001
+        version: *id007
+        id: *id001
+        title: *id027
+        description: *id028
+        severity: *id025
+        due_on: *id012
+        responsible_unit: *id026
+        owner_id: *id001
+        state: *id029
+        submissions: *id030
+        reviews: *id031
+      required:
+      - plan_id
+      - version
+      - id
+      - title
+      - description
+      - severity
+      - due_on
+      - responsible_unit
+      - owner_id
+      - state
+      - submissions
+      - reviews
+    AuditFindingReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        finding:
+          $ref: '#/components/schemas/AuditAssignedFinding'
+      required:
+      - finding
+    AuditEvidencePack:
+      type: object
+      additionalProperties: false
+      properties:
+        sha256: *id006
+        scope_sha256: *id006
+        sample_ids:
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 500
+        ready_at: *id005
+        prepared_by: *id001
+        collection_minutes: &id032
+          type: integer
+          minimum: 0
+        elapsed_seconds: *id032
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - sha256
+      - scope_sha256
+      - sample_ids
+      - ready_at
+      - prepared_by
+      - collection_minutes
+      - elapsed_seconds
+      - note
+    AuditBoardReport:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        issued_at: *id005
+        issued_by: *id001
+        audience:
+          type: string
+          enum:
+          - board
+        scope_sha256: *id006
+        evidence_pack_sha256: *id006
+        report_sha256: *id006
+        sample_ids:
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 500
+        workpaper_ids:
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 500
+        finding_ids:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 500
+        collection_minutes: *id032
+        elapsed_seconds: *id032
+        note:
+          type: string
+          maxLength: 2000
+          minLength: 1
+      required:
+      - id
+      - issued_at
+      - issued_by
+      - audience
+      - scope_sha256
+      - evidence_pack_sha256
+      - report_sha256
+      - sample_ids
+      - workpaper_ids
+      - finding_ids
+      - collection_minutes
+      - elapsed_seconds
+      - note
+    AuditPlanSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        version: *id007
+        title:
+          type: string
+          maxLength: 160
+          minLength: 1
+        kind: *id033
+        state: &id037
+          type: string
+          enum:
+          - draft
+          - fieldwork
+          - evidence_ready
+          - reported
+        lead_id: *id001
+        reviewer_id: *id001
+      required:
+      - id
+      - version
+      - title
+      - kind
+      - state
+      - lead_id
+      - reviewer_id
+    AuditDirectoryActor:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        label:
+          type: string
+          maxLength: 100
+          minLength: 1
+        responsible_unit:
+          anyOf:
+          - *id026
+          - type: 'null'
+      required:
+      - id
+      - label
+      - responsible_unit
+    AuditWorkspace:
+      type: object
+      additionalProperties: false
+      properties:
+        plans:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanSummary'
+          minItems: 0
+          maxItems: 200
+        assignments:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditAssignedFinding'
+        reviewers:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditDirectoryActor'
+          minItems: 0
+          maxItems: 50
+        owners:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditDirectoryActor'
+          minItems: 0
+          maxItems: 50
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+      required:
+      - plans
+      - assignments
+      - reviewers
+      - owners
+      - next_cursor
+    AuditPlanDetail:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        tenant_id: *id001
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        kind: *id033
+        title: *id034
+        objective: *id035
+        period_start: *id012
+        period_end: *id012
+        scopes: *id036
+        reviewer_id: *id001
+        state: *id037
+        lead_id: *id001
+        scope_sha256: *id006
+        approval:
+          anyOf:
+          - $ref: '#/components/schemas/AuditPlanApproval'
+          - type: 'null'
+        samples:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditSample'
+        workpapers:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditWorkpaper'
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditPlanFinding'
+        evidence_pack:
+          anyOf:
+          - $ref: '#/components/schemas/AuditEvidencePack'
+          - type: 'null'
+        report:
+          anyOf:
+          - $ref: '#/components/schemas/AuditBoardReport'
+          - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - kind
+      - title
+      - objective
+      - period_start
+      - period_end
+      - scopes
+      - reviewer_id
+      - state
+      - lead_id
+      - scope_sha256
+      - approval
+      - samples
+      - workpapers
+      - findings
+      - evidence_pack
+      - report
+      - policy_status
     CustomerPage:
       type: object
       additionalProperties: false
@@ -18284,7 +19819,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18309,7 +19844,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18334,7 +19869,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18359,7 +19894,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18384,7 +19919,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18409,7 +19944,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18434,7 +19969,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18459,7 +19994,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18484,7 +20019,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18509,7 +20044,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18534,7 +20069,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18559,7 +20094,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18584,7 +20119,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18609,7 +20144,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18634,7 +20169,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18659,7 +20194,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18684,7 +20219,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18709,7 +20244,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18734,7 +20269,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18759,7 +20294,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18784,7 +20319,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18809,7 +20344,7 @@ components:
           - type: string
             maxLength: 1024
           - type: 'null'
-        as_of: *id003
+        as_of: *id005
         total_estimate:
           anyOf:
           - type: integer
@@ -18852,7 +20387,7 @@ components:
           maxItems: 100
         current_version:
           anyOf:
-          - *id005
+          - *id007
           - type: 'null'
       required:
       - type
@@ -18878,56 +20413,3 @@ components:
       - field
       - code
       - message
-    MemberWithdrawableAuthorization:
-      type: object
-      additionalProperties: false
-      properties:
-        contract_id:
-          type: string
-          format: uuid
-        version:
-          type: integer
-          minimum: 1
-        authorization_version:
-          type: integer
-          minimum: 1
-        scopes:
-          type: array
-          items:
-            type: string
-            enum:
-            - member_portfolio_analysis
-            - member_execution_reporting
-          minItems: 1
-          maxItems: 2
-      required:
-      - contract_id
-      - version
-      - authorization_version
-      - scopes
-    MemberWithdrawableAuthorizations:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/MemberWithdrawableAuthorization'
-          minItems: 0
-          maxItems: 200
-        next_cursor:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        policy_version:
-          type: string
-          maxLength: 80
-        policy_sha256:
-          type: string
-          pattern: ^[a-f0-9]{64}$
-      required:
-      - items
-      - next_cursor
-      - policy_version
-      - policy_sha256
