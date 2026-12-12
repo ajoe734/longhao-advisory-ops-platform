@@ -4313,7 +4313,8 @@
         "resolved_by": null
       },
       "statement_line": null,
-      "original_payment": null
+      "original_payment": null,
+      "resolution_evidence_asset_id": null
     }
   },
   "preview_refund": {

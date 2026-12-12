@@ -346,7 +346,7 @@ op('M12','post','/commissions/payout-batches/{batch_id}/acknowledgement','acknow
 op('M13','get','/service-response-drafts/{draft_id}','get_service_response_draft',None,'ResponseDraft','取回LLM草稿及引用供客服覆核','service_agent')
 op('M14','get','/finance/revenue-runs/{run_id}','get_revenue_run',None,'RevenueRun','檢視收入攤認批次與控制總額','finance_operator,finance_checker')
 op('M14','post','/finance/revenue-runs/{run_id}/approval','approve_revenue_run','RevenueApprovalRequest','RevenueRun','異人核准攤認批次，核准後才能過帳及產生獎金基礎','finance_checker',cas=True)
-op('M14','get','/finance/refunds/{refund_id}','get_refund',None,'Refund','查詢退款、對帳與收入沖回進度','finance_operator,service_agent')
+op('M14','get','/finance/refunds/{refund_id}','get_refund',None,'Refund','查詢退款、對帳與收入沖回進度','finance_operator,service_agent,finance_checker,refund_service')
 op('M14','get','/finance/accounting-exports/{export_id}','get_accounting_export',None,'AccountingExport','查詢會計匯出hash與部分接收回覆','finance_operator,finance_checker')
 op('M14','get','/audit/evidence-exports/{export_id}','get_evidence_export',None,'EvidenceExport','查詢稽核匯出與到期票證流程','internal_auditor')
 op('M14','post','/audit/legal-holds/{hold_id}/release','release_legal_hold','LegalHoldReleaseRequest','LegalHold','依權威解除證據保全，不能由排程自行解除','compliance_supervisor',cas=True)
@@ -514,13 +514,13 @@ add('FinanceSettlementSourceLine',{'import_id':U,'provider':string(maxlen=80),'b
     'bank_line_ref':string(maxlen=256),'gross':ref('Money'),'fee':ref('Money'),'net':ref('Money')})
 add('FinanceTraceSettlement',{'id':U,'provider_settlement_ref':string(maxlen=420),'bank_line_ref':string(maxlen=256),
     'statement_line':nullable(ref('FinanceSettlementSourceLine')),'gross':ref('Money'),'fee':ref('Money'),'net':ref('Money')})
-add('FinanceTraceRecognition',{'recognition_id':U,'run_id':U,'contract_service_id':U,'period_start':D,'period_end':D,'original_untaxed':ref('Money')})
+add('FinanceTraceRecognition',{'recognition_id':U,'run_id':U,'contract_service_id':U,'invoice_line_id':nullable(U),'period_start':D,'period_end':D,'original_untaxed':ref('Money')})
 add('FinancePaymentTrace',{'payment_id':U,'application_id':nullable(U),'payment_state':string(maxlen=80),
     'provider':string(maxlen=80),'provider_transaction_ref':string(maxlen=256),'paid_at':nullable(T),
     'payment_evidence_asset_id':nullable(U),'original_payment':ref('Money'),'refunded':ref('Money'),
     'invoice':nullable(ref('Invoice')),'invoice_number':nullable(string(maxlen=160)),'settlements':finance_records('FinanceTraceSettlement'),
     'recognitions':finance_records('FinanceTraceRecognition'),'prepayment_remaining':nullable(ref('Money')),'earned_reversed':ref('Money')})
-add('FinanceReconciliationSource',{'item':ref('ReconciliationItem'),'statement_line':nullable(ref('FinanceSettlementSourceLine')),'original_payment':nullable(ref('FinancePaymentTrace'))})
+add('FinanceReconciliationSource',{'item':ref('ReconciliationItem'),'statement_line':nullable(ref('FinanceSettlementSourceLine')),'original_payment':nullable(ref('FinancePaymentTrace')),'resolution_evidence_asset_id':nullable(U)})
 add('FinanceRefundPreview',{'customer_id':U,'contract_id':U,'original_payment_id':U,'invoice_id':U,'invoice_number':string(maxlen=160),
     'requested_amount':ref('Money'),'available_payment_amount':ref('Money'),'allocations':finance_records('RefundAllocation'),
     'calculation_policy_version':string(maxlen=80),'policy_status':enum('TBD'),'preview_sha256':SHA})

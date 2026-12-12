@@ -2159,7 +2159,9 @@
     "summary": "查詢退款、對帳與收入沖回進度",
     "roles": [
       "finance_operator",
-      "service_agent"
+      "service_agent",
+      "finance_checker",
+      "refund_service"
     ],
     "auth": "staff",
     "status": 200,

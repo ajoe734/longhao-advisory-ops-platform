@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from uuid import uuid4
 import sys
 
 import pytest
@@ -11,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "apps" / "api" / "src"))
 sys.path.insert(0, str(ROOT))
 
-from modules.finance_control.domain import ActorContext, Invoice, InvoiceLine, Payment, RevenueRecognition, utc_now
+from modules.finance_control.domain import ActorContext, Invoice, InvoiceLine, Payment, RevenueRecognition, ServiceSchedule, utc_now
 from modules.finance_control.ports import (
     FakeEvidenceAssets,
     FakeRefundProvider,
@@ -171,7 +172,7 @@ def invoice_body(
     }
 
 
-def seed_paid_payment(repository: InMemoryRepository, *, tenant: str, payment_id: str, customer_id: str, amount: Decimal, currency: str = "TWD", invoice_id: str | None = None, provider: str = "synthetic_payment_provider", provider_transaction_id: str = "ptx-seed", application_id: str | None = None) -> None:
+def seed_paid_payment(repository: InMemoryRepository, *, tenant: str, payment_id: str, customer_id: str, amount: Decimal, currency: str = "TWD", invoice_id: str | None = None, provider: str = "synthetic_payment_provider", provider_transaction_id: str = "ptx-seed", application_id: str | None = None, contract_id: str | None = None) -> None:
     def seed(state):
         linked_invoice_id = invoice_id or payment_id
         if invoice_id is None:
@@ -192,7 +193,7 @@ def seed_paid_payment(repository: InMemoryRepository, *, tenant: str, payment_id
                 id=linked_invoice_id,
                 tenant_id=tenant,
                 customer_id=customer_id,
-                contract_id=payment_id,
+                contract_id=contract_id or payment_id,
                 invoice_number=f"TEST-INV-{payment_id[:8]}",
                 invoice_date=utc_now().date(),
                 due_date=(utc_now() + timedelta(days=30)).date(),
@@ -221,14 +222,26 @@ def seed_paid_payment(repository: InMemoryRepository, *, tenant: str, payment_id
     repository.atomic(seed)
 
 
-def seed_recognition(repository: InMemoryRepository, *, tenant: str, recognition_id: str, untaxed_amount: Decimal, currency: str = "TWD", commission_eligible: bool = True) -> None:
+def seed_recognition(repository: InMemoryRepository, *, tenant: str, recognition_id: str, untaxed_amount: Decimal,
+                     currency: str = "TWD", commission_eligible: bool = True, payment_id: str | None = None) -> None:
     def seed(state):
+        schedule_id = str(uuid4())
+        if payment_id is not None:
+            invoice = state.invoices[(tenant, state.payments[(tenant, payment_id)].invoice_id)]
+            line = invoice.lines[0]
+            state.service_schedules[(tenant, schedule_id)] = ServiceSchedule(
+                schedule_id, tenant, line.contract_service_id, invoice.id, 1, line.service_period_start,
+                line.service_period_end, untaxed_amount, currency, RECOGNITION_POLICY_VERSION, "00000000-0000-0000-0000-0000000000f3",
+                invoice_line_id=line.id,
+            )
         state.revenue_recognitions[(tenant, recognition_id)] = RevenueRecognition(
             id=recognition_id,
             tenant_id=tenant,
             run_id="00000000-0000-0000-0000-0000000000f1",
-            schedule_id="00000000-0000-0000-0000-0000000000f2",
-            recognition_key="00000000-0000-0000-0000-0000000000f2",
+            schedule_id=schedule_id,
+            recognition_key=schedule_id,
+            contract_id=invoice.contract_id if payment_id is not None else None,
+            contract_service_id=line.contract_service_id if payment_id is not None else None,
             recognized_at=utc_now(),
             untaxed_amount=untaxed_amount,
             currency=currency,

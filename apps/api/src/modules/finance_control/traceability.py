@@ -29,12 +29,17 @@ def recognition_rows(state: StoreState, tenant_id: str, invoice_id: str):
             yield row, schedule
 
 
-def invoice_allocations(state: StoreState, invoice: Invoice, *, confirmed_only: bool = False):
+def invoice_refunds(state: StoreState, invoice: Invoice):
     paid_ids = {row.id for (tenant, _), row in state.payments.items()
                 if tenant == invoice.tenant_id and row.invoice_id == invoice.id}
     for (tenant, _), refund in state.refunds.items():
-        if (tenant == invoice.tenant_id and refund.original_payment_id in paid_ids and refund.status != "rejected"
-                and (not confirmed_only or refund.confirmed_at is not None)):
+        if tenant == invoice.tenant_id and refund.original_payment_id in paid_ids and refund.status != "rejected":
+            yield refund
+
+
+def invoice_allocations(state: StoreState, invoice: Invoice, *, confirmed_only: bool = False):
+    for refund in invoice_refunds(state, invoice):
+        if not confirmed_only or refund.confirmed_at is not None:
             yield from refund.allocations
 
 
@@ -47,8 +52,18 @@ def prepaid_remaining(state: StoreState, invoice: Invoice) -> Decimal:
     return max(paid_untaxed - recognized - unearned, ZERO)
 
 
+def prepaid_after_refund_hold(state: StoreState, invoice: Invoice) -> Decimal | None:
+    expected = [item.unearned_amount for refund in invoice_refunds(state, invoice)
+                if refund.confirmed_at is not None or refund.preview_sha256 is not None
+                for item in refund.allocations if item.unearned_amount > 0]
+    if not expected:
+        return None
+    confirmed = sum((row.unearned_amount for row in invoice_allocations(state, invoice, confirmed_only=True)), ZERO)
+    return max(prepaid_remaining(state, invoice) + confirmed - sum(expected, ZERO), ZERO)
+
+
 def validate_refund_allocations(
-    state: StoreState, invoice: Invoice, allocations: list[RefundAllocation],
+    state: StoreState, invoice: Invoice, allocations: list[RefundAllocation], *, check_prepaid_split: bool,
 ) -> None:
     prior = list(invoice_allocations(state, invoice))
     billed_lines = {line.id: line for line in invoice.lines}
@@ -62,7 +77,7 @@ def validate_refund_allocations(
             source = recognized.get(item.recognition_id)
             if not (source and source[0].commission_eligible and source[0].contract_id == invoice.contract_id
                     and source[1].contract_service_id == line.contract_service_id
-                    and source[0].currency == item.currency):
+                    and source[1].invoice_line_id in {None, line.id} and source[0].currency == item.currency):
                 raise ValidationError("recognition_id does not belong to the original invoice line",
                                       code="recognition_not_on_original_payment", field_name="recognition_id")
     combined = [*prior, *allocations]
@@ -71,12 +86,13 @@ def validate_refund_allocations(
         related = [row for row in combined if row.invoice_line_ref == line.id]
         unearned = sum((row.unearned_amount for row in related), ZERO)
         tax = sum((row.tax_adjustment_amount for row in related), ZERO)
-        earned_for_service = sum(
-            (row.untaxed_amount for row, schedule in recognized.values() if schedule.contract_service_id == line.contract_service_id),
-            ZERO,
-        )
-        if unearned > max(line.untaxed_amount - earned_for_service, ZERO) or tax > line.tax_amount:
-            raise ConflictError("refund exceeds original invoice line balances", code="refund_allocation_exceeds_source")
+        if check_prepaid_split:
+            earned_for_line = sum((row.untaxed_amount for row, schedule in recognized.values()
+                                  if schedule.contract_service_id == line.contract_service_id
+                                  and schedule.invoice_line_id in {None, line.id}), ZERO)
+            if ((item.unearned_amount > 0 and unearned > max(line.untaxed_amount - earned_for_line, ZERO))
+                    or (item.tax_adjustment_amount > 0 and tax > line.tax_amount)):
+                raise ConflictError("refund exceeds original invoice line balances", code="refund_allocation_exceeds_source")
         if item.recognition_id is not None:
             reversal = sum((row.earned_reversal_amount for row in combined if row.recognition_id == item.recognition_id), ZERO)
             if reversal > recognized[item.recognition_id][0].untaxed_amount:
@@ -108,7 +124,8 @@ def payment_trace(state: StoreState, tenant_id: str, payment_id: str) -> dict:
         raise NotFoundError("original payment was not found")
     invoice = state.invoices.get((tenant_id, payment.invoice_id))
     recognized = list(recognition_rows(state, tenant_id, invoice.id)) if invoice else []
-    allocations = list(invoice_allocations(state, invoice, confirmed_only=True)) if invoice else []
+    allocations = [allocation for refund in confirmed_refunds(state, tenant_id)
+                   if refund.original_payment_id == payment.id for allocation in refund.allocations]
     return {
         "payment_id": payment.id, "application_id": payment.application_id, "payment_state": payment.status,
         "provider": payment.provider, "provider_transaction_ref": payment.provider_transaction_id,
@@ -127,7 +144,7 @@ def payment_trace(state: StoreState, tenant_id: str, payment_id: str) -> dict:
         ],
         "recognitions": [
             {"recognition_id": row.id, "run_id": row.run_id, "contract_service_id": schedule.contract_service_id,
-             "period_start": wire_date(schedule.period_start), "period_end": wire_date(schedule.period_end),
+             "invoice_line_id": schedule.invoice_line_id, "period_start": wire_date(schedule.period_start), "period_end": wire_date(schedule.period_end),
              "original_untaxed": money_to_api(row.untaxed_amount, row.currency)}
             for row, schedule in recognized
         ],

@@ -132,7 +132,7 @@ M12,acknowledge_commission_payout_batch,POST,/commissions/payout-batches/{batch_
 M13,get_service_response_draft,GET,/service-response-drafts/{draft_id},service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,get_revenue_run,GET,/finance/revenue-runs/{run_id},finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,approve_revenue_run,POST,/finance/revenue-runs/{run_id}/approval,finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-M14,get_refund,GET,/finance/refunds/{refund_id},finance_operator|service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_refund,GET,/finance/refunds/{refund_id},finance_operator|service_agent|finance_checker|refund_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,get_accounting_export,GET,/finance/accounting-exports/{export_id},finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,get_evidence_export,GET,/audit/evidence-exports/{export_id},internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,release_legal_hold,POST,/audit/legal-holds/{hold_id}/release,compliance_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker

@@ -65,8 +65,7 @@ from .domain import (
 from .ports import EvidenceAssetPort, RefundProviderPort, SettlementStatementPort, TaxMappingPort
 from .repository import ContractSnapshot, InMemoryRepository, StoreState
 from .traceability import (
-    confirmed_refunds, invoice_allocations, journal_view, payment_trace,
-    prepaid_remaining, refunded_on_payment, settlement_source, validate_refund_allocations,
+    journal_view, payment_trace, prepaid_after_refund_hold, refunded_on_payment, settlement_source, validate_refund_allocations,
 )
 
 
@@ -250,6 +249,7 @@ class FinanceControlService:
                     tenant_id=context.tenant_id,
                     contract_service_id=line.contract_service_id,
                     invoice_id=invoice_id,
+                    invoice_line_id=line.id,
                     schedule_version=1,
                     period_start=line.service_period_start,
                     period_end=line.service_period_end,
@@ -660,7 +660,8 @@ class FinanceControlService:
             trace = payment_trace(state, context.tenant_id, item.payment_id) if (context.tenant_id, item.payment_id) in state.payments else None
             self._audit(state, context, "get_reconciliation_source", "reconciliation_item", item_id, correlation_id, "success", "customer_confidential")
             return ServiceResponse({"item": item.to_api(self._reconciliation_actions(item, context)),
-                                    "statement_line": item.source_line, "original_payment": trace}, etag=self._etag(item.version))
+                                    "statement_line": item.source_line, "original_payment": trace,
+                                    "resolution_evidence_asset_id": item.resolution_evidence_asset_id}, etag=self._etag(item.version))
 
         return self.repository.atomic(query)
 
@@ -687,9 +688,11 @@ class FinanceControlService:
                 payment = state.payments.get((context.tenant_id, payment_id))
                 if payment is None:
                     raise NotFoundError("original payment was not found")
-                if payment.currency != item.currency or payment.amount != item.actual_amount:
+                if payment.paid_at is None or payment.currency != item.currency or payment.amount != item.actual_amount:
                     raise ConflictError("the selected payment does not match the settlement amount and currency",
                                         code="reconciliation_payment_mismatch")
+                self._link_reconciled_settlement(state, item, payment, now)
+            item.resolution_evidence_asset_id = evidence_asset_id
             item.reason_code = body["reason_code"]
             item.version += 1
             item.updated_at = now
@@ -707,6 +710,33 @@ class FinanceControlService:
             return _Outcome(item.to_api(self._reconciliation_actions(item, context)), 200, "reconciliation_item", item.id, item.version)
 
         return self._run_command(context, "resolve_reconciliation_item", idempotency_key, {"item_id": item_id, **body}, correlation_id, mutate)
+
+    @staticmethod
+    def _link_reconciled_settlement(state: StoreState, item: ReconciliationItem, payment: Payment, now: datetime) -> None:
+        source = item.source_line
+        if source is None:
+            return  # Older rows may have only the difference and reviewer decision.
+        tenant = item.tenant_id
+        if source["provider"] != payment.provider:
+            raise ConflictError("the payment belongs to a different PSP", code="reconciliation_payment_mismatch")
+        provider_key = (tenant, source["provider_transaction_ref"])
+        existing_id = state.settlement_provider_index.get(provider_key)
+        if existing_id is not None:
+            settlement = state.settlements[(tenant, existing_id)]
+            if settlement.id != item.settlement_id or settlement.payment_id != payment.id:
+                raise ConflictError("the PSP transaction already links to a settlement",
+                                    code="reconciliation_settlement_already_linked")
+            return
+        if any(row.payment_id == payment.id for (owner, _), row in state.settlements.items() if owner == tenant):
+            raise ConflictError("the payment already links to a settlement", code="reconciliation_payment_already_linked")
+        state.settlements[(tenant, item.settlement_id)] = Settlement(
+            id=item.settlement_id, tenant_id=tenant, payment_id=payment.id,
+            provider_settlement_id=f"{source['batch_ref']}:{source['provider_transaction_ref']}",
+            gross_amount=item.actual_amount, fee_amount=Decimal(source["fee"]["amount"]),
+            net_amount=Decimal(source["net"]["amount"]), currency=item.currency, settled_at=now,
+            bank_line_ref=source["bank_line_ref"], source_line=source, created_at=now, updated_at=now,
+        )
+        state.settlement_provider_index[provider_key] = item.settlement_id
 
     # ======================================================================
     # UC-M14-B: revenue recognition
@@ -770,11 +800,7 @@ class FinanceControlService:
                     excluded.append(schedule_id)
                     continue
                 if invoice.id not in available_after_refund:
-                    available_after_refund[invoice.id] = (
-                        prepaid_remaining(state, invoice)
-                        if any(row.unearned_amount > 0 for row in invoice_allocations(state, invoice, confirmed_only=True))
-                        else None
-                    )
+                    available_after_refund[invoice.id] = prepaid_after_refund_hold(state, invoice)
                 available = available_after_refund[invoice.id]
                 if available is not None:
                     if schedule.untaxed_amount > available:
@@ -926,11 +952,7 @@ class FinanceControlService:
                 schedule = state.service_schedules[(context.tenant_id, schedule_id)]
                 invoice = state.invoices[(context.tenant_id, schedule.invoice_id)]
                 if invoice.id not in fresh_prepayment:
-                    fresh_prepayment[invoice.id] = (
-                        prepaid_remaining(state, invoice)
-                        if any(row.unearned_amount > 0 for row in invoice_allocations(state, invoice, confirmed_only=True))
-                        else None
-                    )
+                    fresh_prepayment[invoice.id] = prepaid_after_refund_hold(state, invoice)
                 current_balance = fresh_prepayment[invoice.id]
                 if current_balance is not None:
                     if schedule.untaxed_amount > current_balance:
@@ -1089,7 +1111,7 @@ class FinanceControlService:
             if total != requested_amount:
                 raise ValidationError("allocation amounts must sum to requested_amount", field_name="allocations")
 
-            validate_refund_allocations(state, invoice, allocations)
+            validate_refund_allocations(state, invoice, allocations, check_prepaid_split=preview or "preview_sha256" in body)
             remaining = money_to_api(payment.amount - already_requested, currency)
             source = {
                 "customer_id": customer_id, "contract_id": contract_id, "original_payment_id": payment.id,
@@ -1121,6 +1143,7 @@ class FinanceControlService:
                 idempotency_key=idempotency_key,
                 prepared_by=context.actor_id,
                 case_id=case_id,
+                preview_sha256=body.get("preview_sha256"),
                 created_at=now,
                 updated_at=now,
             )

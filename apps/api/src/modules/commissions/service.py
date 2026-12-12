@@ -466,7 +466,7 @@ class CommissionService:
                     "proposed_adjustment": money(proposed, entry.currency),
                     "adjustment": adjustment.to_api([]) if adjustment else None,
                 })
-            self._audit(state, context, "get_refund_commission_trace", "refund", refund_id, correlation_id, "succeeded")
+            self._audit(state, context, "get_refund_commission_trace", "refund", refund_id, None, correlation_id, "succeeded")
             return ServiceResponse({"refund_id": refund_id, "allocation_snapshot_id": basis.allocation_snapshot_id,
                                     "items": items, "affected_recognition_ids": sorted(reversals)})
 
