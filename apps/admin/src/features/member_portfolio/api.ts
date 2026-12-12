@@ -3,13 +3,22 @@ import type { Workspace, WorkspaceSummary } from "./types";
 const BASE = "/api/v1/member-portfolio-workspaces";
 
 export class MemberWorkspaceError extends Error {
-  constructor(readonly status: number, readonly code: string) {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string) {
     super(code);
+    this.status = status;
+    this.code = code;
   }
 }
 
 export class MemberPortfolioApi {
-  constructor(private readonly fetcher: typeof fetch) {}
+  private readonly fetcher: typeof fetch;
+
+  constructor(fetcher: typeof fetch) {
+    this.fetcher = fetcher;
+  }
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const response = await this.fetcher(`${BASE}${path}`, init);
