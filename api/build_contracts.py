@@ -53,16 +53,6 @@ op('M05','get','/research-candidates','list_research_candidates',None,'ResearchC
 op('M05','get','/research-candidates/{candidate_id}','get_research_candidate',None,'ResearchCandidate','查詢來源版本、證據與 checksum','analyst,analyst_reviewer')
 op('M05','post','/research-candidates/{candidate_id}/validation','validate_research_candidate','CandidateValidationRequest','ResearchCandidate','驗證雜湊、版次、授權範圍與來源引用','research_intake_service','service',202,True)
 op('M05','post','/research-candidates/{candidate_id}/rejection','reject_research_candidate','ReasonRequest','ResearchCandidate','拒絕不適當候選並保留原始接收紀錄','analyst_reviewer',cas=True)
-op('M05','post','/decision-events','ingest_decision_event','DecisionEventInput','DecisionIntakeReceipt','驗證並接收 Pantheon 模型或會員專屬決策','pantheon_adapter','integration',202,etag=False)
-op('M05','get','/decision-cases','list_decision_cases',None,'DecisionInboxPage','查詢授權範圍內的決策事件','analyst,analyst_reviewer,research_supervisor',etag=False,skip_auto_page=True,extra_params=[
-    {'in':'query','name':'q','schema':{'type':'string','maxLength':100}},
-    {'in':'query','name':'portfolio_kind','schema':{'type':'string','enum':['model','member']}},
-    {'in':'query','name':'review_case_id','schema':{'type':'string','format':'uuid'}},
-    {'in':'query','name':'after_id','schema':{'type':'string','format':'uuid'}},
-    {'$ref':'#/components/parameters/Limit'},
-])
-op('M05','get','/decision-cases/{decision_case_id}','get_decision_case',None,'DecisionCase','讀取決策、驗證證據、異常隔離與可引用正式研究','analyst,analyst_reviewer,research_supervisor')
-op('M05','post','/decision-cases/{decision_case_id}/actions','act_on_decision_case','DecisionInboxAction','DecisionCase','接案、補件、退回或交接實際覆核案件','analyst,research_supervisor',cas=True)
 # M06
 op('M06','get','/review-cases','list_review_cases',None,'ReviewCasePage','研究覆核工作佇列','analyst,analyst_reviewer')
 op('M06','get','/review-cases/{review_case_id}','get_review_case',None,'ReviewCase','最新候選、修改請求及審查狀態','analyst,analyst_reviewer')
@@ -564,6 +554,17 @@ resource('DecisionCase',{'state':DECISION_STATE,'event':ref('DecisionEventInput'
     'formal_research':arr(ref('DecisionFormalResearch'),0,50),'conflicts':{'type':'array','items':ref('DecisionConflict')},
     'member_binding':nullable(ref('DecisionMemberBinding')),'conflict_pending':B,'timeline':{'type':'array','items':ref('DecisionTimelineEntry')}})
 S['DecisionCase']['properties']['allowed_actions'] = arr(ref('DecisionActionCode'),0,8)
+
+op('M05','post','/decision-events','ingest_decision_event','DecisionEventInput','DecisionIntakeReceipt','驗證並接收 Pantheon 模型或會員專屬決策','pantheon_adapter','integration',202,etag=False)
+op('M05','get','/decision-cases','list_decision_cases',None,'DecisionInboxPage','查詢授權範圍內的決策事件','analyst,analyst_reviewer,research_supervisor',etag=False,skip_auto_page=True,extra_params=[
+    {'in':'query','name':'q','schema':{'type':'string','maxLength':100}},
+    {'in':'query','name':'portfolio_kind','schema':{'type':'string','enum':['model','member']}},
+    {'in':'query','name':'review_case_id','schema':{'type':'string','format':'uuid'}},
+    {'in':'query','name':'after_id','schema':{'type':'string','format':'uuid'}},
+    {'$ref':'#/components/parameters/Limit'},
+])
+op('M05','get','/decision-cases/{decision_case_id}','get_decision_case',None,'DecisionCase','讀取決策、驗證證據、異常隔離與可引用正式研究','analyst,analyst_reviewer,research_supervisor')
+op('M05','post','/decision-cases/{decision_case_id}/actions','act_on_decision_case','DecisionInboxAction','DecisionCase','接案、補件、退回或交接實際覆核案件','analyst,research_supervisor',cas=True)
 
 # OpenAPI assembly: every command has auth, explicit resource schema, replay and conflict behavior.
 parameters={

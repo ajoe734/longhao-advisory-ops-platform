@@ -2650,6 +2650,274 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /decision-events:
+    post:
+      operationId: ingest_decision_event
+      summary: 驗證並接收 Pantheon 模型或會員專屬決策
+      tags:
+      - M05
+      security:
+      - integrationSignature: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/WebhookTimestamp'
+      - $ref: '#/components/parameters/WebhookNonce'
+      - $ref: '#/components/parameters/IntegrationKeyId'
+      x-module: M05
+      x-allowed-roles:
+      - pantheon_adapter
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.ingest_decision_event
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionIntakeReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionEventInput'
+  /decision-cases:
+    get:
+      operationId: list_decision_cases
+      summary: 查詢授權範圍內的決策事件
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: query
+        name: q
+        schema:
+          type: string
+          maxLength: 100
+      - in: query
+        name: portfolio_kind
+        schema:
+          type: string
+          enum:
+          - model
+          - member
+      - in: query
+        name: review_case_id
+        schema:
+          type: string
+          format: uuid
+      - in: query
+        name: after_id
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/Limit'
+      x-module: M05
+      x-allowed-roles:
+      - analyst
+      - analyst_reviewer
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.list_decision_cases
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionInboxPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /decision-cases/{decision_case_id}:
+    get:
+      operationId: get_decision_case
+      summary: 讀取決策、驗證證據、異常隔離與可引用正式研究
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: decision_case_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M05
+      x-allowed-roles:
+      - analyst
+      - analyst_reviewer
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.get_decision_case
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /decision-cases/{decision_case_id}/actions:
+    post:
+      operationId: act_on_decision_case
+      summary: 接案、補件、退回或交接實際覆核案件
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: decision_case_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M05
+      x-allowed-roles:
+      - analyst
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.act_on_decision_case
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionInboxAction'
   /research-candidates:
     post:
       operationId: ingest_research_candidate
@@ -9618,274 +9886,6 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
-  /decision-events:
-    post:
-      operationId: ingest_decision_event
-      summary: 驗證並接收 Pantheon 模型或會員專屬決策
-      tags:
-      - M05
-      security:
-      - integrationSignature: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - $ref: '#/components/parameters/IdempotencyKey'
-      - $ref: '#/components/parameters/WebhookTimestamp'
-      - $ref: '#/components/parameters/WebhookNonce'
-      - $ref: '#/components/parameters/IntegrationKeyId'
-      x-module: M05
-      x-allowed-roles:
-      - pantheon_adapter
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m05.ingest_decision_event
-      x-idempotency-required: true
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '202':
-          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            Idempotency-Replayed:
-              schema:
-                type: boolean
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DecisionIntakeReceipt'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DecisionEventInput'
-  /decision-cases:
-    get:
-      operationId: list_decision_cases
-      summary: 查詢授權範圍內的決策事件
-      tags:
-      - M05
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: query
-        name: q
-        schema:
-          type: string
-          maxLength: 100
-      - in: query
-        name: portfolio_kind
-        schema:
-          type: string
-          enum:
-          - model
-          - member
-      - in: query
-        name: review_case_id
-        schema:
-          type: string
-          format: uuid
-      - in: query
-        name: after_id
-        schema:
-          type: string
-          format: uuid
-      - $ref: '#/components/parameters/Limit'
-      x-module: M05
-      x-allowed-roles:
-      - analyst
-      - analyst_reviewer
-      - research_supervisor
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m05.list_decision_cases
-      x-idempotency-required: false
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DecisionInboxPage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /decision-cases/{decision_case_id}:
-    get:
-      operationId: get_decision_case
-      summary: 讀取決策、驗證證據、異常隔離與可引用正式研究
-      tags:
-      - M05
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: decision_case_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      x-module: M05
-      x-allowed-roles:
-      - analyst
-      - analyst_reviewer
-      - research_supervisor
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m05.get_decision_case
-      x-idempotency-required: false
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DecisionCase'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /decision-cases/{decision_case_id}/actions:
-    post:
-      operationId: act_on_decision_case
-      summary: 接案、補件、退回或交接實際覆核案件
-      tags:
-      - M05
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: decision_case_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      - $ref: '#/components/parameters/IdempotencyKey'
-      - $ref: '#/components/parameters/IfMatch'
-      x-module: M05
-      x-allowed-roles:
-      - analyst
-      - research_supervisor
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m05.act_on_decision_case
-      x-idempotency-required: true
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-            Idempotency-Replayed:
-              schema:
-                type: boolean
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/DecisionCase'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/DecisionInboxAction'
 components:
   securitySchemes:
     staffBearer:
@@ -18132,53 +18132,6 @@ components:
       - field
       - code
       - message
-    DecisionInboxPage:
-      type: object
-      additionalProperties: false
-      properties:
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/DecisionCaseSummary'
-          minItems: 0
-          maxItems: 200
-        next_after_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        source_quarantine:
-          type: array
-          items:
-            $ref: '#/components/schemas/DecisionSourceQuarantine'
-          minItems: 0
-          maxItems: 50
-        counts:
-          type: object
-          additionalProperties: false
-          properties:
-            pending:
-              type: integer
-              minimum: 0
-            needs_evidence:
-              type: integer
-              minimum: 0
-            returned:
-              type: integer
-              minimum: 0
-            quarantined:
-              type: integer
-              minimum: 0
-          required:
-          - pending
-          - needs_evidence
-          - returned
-          - quarantined
-      required:
-      - items
-      - next_after_id
-      - source_quarantine
-      - counts
     DecisionActionCode:
       type: string
       enum:
@@ -18693,6 +18646,53 @@ components:
       - received_at
       - resolved_at
       - correlation_id
+    DecisionInboxPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionCaseSummary'
+          minItems: 0
+          maxItems: 200
+        next_after_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        source_quarantine:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionSourceQuarantine'
+          minItems: 0
+          maxItems: 50
+        counts:
+          type: object
+          additionalProperties: false
+          properties:
+            pending:
+              type: integer
+              minimum: 0
+            needs_evidence:
+              type: integer
+              minimum: 0
+            returned:
+              type: integer
+              minimum: 0
+            quarantined:
+              type: integer
+              minimum: 0
+          required:
+          - pending
+          - needs_evidence
+          - returned
+          - quarantined
+      required:
+      - items
+      - next_after_id
+      - source_quarantine
+      - counts
     DecisionCase:
       type: object
       additionalProperties: false
