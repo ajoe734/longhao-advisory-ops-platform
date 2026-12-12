@@ -1,0 +1,26 @@
+{
+  "event_id": "13631a8e-5f96-543e-8450-826b1b174d38",
+  "event_type": "crm.source_rule_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M10",
+  "aggregate_type": "crm_source_rule",
+  "aggregate_id": "265ca4d6-5c6a-5a4b-a94a-54b36576588c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "crm.source_rule_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "553e0ec87229f669fbeed7004f97f9ea129ca9938911acd461715953b237b638",
+  "payload": {
+    "crm_source_rule_id": "265ca4d6-5c6a-5a4b-a94a-54b36576588c",
+    "source": "S01",
+    "rule_number": 1,
+    "revision": 1,
+    "status": "draft",
+    "effective_from": "2026-11-22T00:00:00Z"
+  }
+}

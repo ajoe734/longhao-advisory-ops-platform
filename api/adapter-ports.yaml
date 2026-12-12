@@ -60,6 +60,21 @@ ports:
     operations: [get_member_feed, request_member_report_access, bind_member_channel, set_communication_preference]
     authentication: customer_jwt_self_scope
     staging_evidence: [cross_customer_denial, entitlement_recheck, corrected_and_withdrawn_versions]
+  crm_source_inputs:
+    owner: M10
+    operations: [get_crm_source, generate_crm_source, get_crm_source_cohorts, get_crm_source_case, change_crm_source_case]
+    capabilities: [list_source_signals, resolve_fixed_offer, list_eligible_salespeople, current_service_active]
+    input_events: [customer.consent_changed, contract.effective, entitlement.changed, support.case_opened]
+    provider_selection: pending_approved_source_system_mapping
+    staging_evidence: [source_event_identity, consent_and_exclusion, fixed_offer_only, same_source_fair_assignment]
+  crm_source_policy_store:
+    owner: M10
+    operations: [change_crm_source_rule, generate_crm_source, get_crm_source, get_crm_source_cohorts]
+    capabilities: [persist_rule_lifecycle, persist_source_generation, recover_historic_cohort]
+    production_authority: crm.source_rule_version_and_related_m10_projection
+    development_adapter: opt_in_sqlite_synthetic_state
+    output_events: [crm.source_rule_changed, crm.source_generation_recorded]
+    staging_evidence: [atomic_audit_outbox, source_event_uniqueness, public_api_restart_recovery]
   pantheon_candidate:
     owner: M05
     operations: [ingest_research_candidate, get_research_candidate, validate_research_candidate]
