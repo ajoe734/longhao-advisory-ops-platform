@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.compliance.entrypoints import dependency as service_capability_dependency
 
 
 def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
@@ -117,8 +118,9 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
             ]
         }
 
+    capability_gate = Depends(service_capability_dependency(runtime))
     for router in runtime.routers:
-        app.include_router(router, prefix="/api/v1")
+        app.include_router(router, prefix="/api/v1", dependencies=[capability_gate])
 
     admin_dist = runtime.config.admin_root
     if admin_dist.is_dir() and (admin_dist / "index.html").is_file():

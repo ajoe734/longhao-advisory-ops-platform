@@ -11344,17 +11344,53 @@ components:
           type: string
           enum:
           - TBD
+          - approved
         customer_display_allowed:
           type: boolean
-          const: false
         service_activation_allowed:
           type: boolean
-          const: false
       required:
       - service_scope
       - company_status
       - customer_display_allowed
       - service_activation_allowed
+      allOf:
+      - if:
+          properties:
+            company_status:
+              const: TBD
+        then:
+          properties:
+            customer_display_allowed:
+              const: false
+            service_activation_allowed:
+              const: false
+    CompanyCapabilityEvidence:
+      type: object
+      additionalProperties: false
+      properties:
+        service_scope:
+          type: string
+          enum:
+          - model_signal_subscription
+          - dedicated_member_portfolio
+        allowed:
+          type: boolean
+        approval_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        evidence_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+      required:
+      - service_scope
+      - allowed
+      - approval_id
+      - evidence_sha256
     ComplianceServiceGates:
       type: object
       additionalProperties: false
@@ -12597,6 +12633,8 @@ components:
         record_id: *id001
         record_version: *id005
         evaluated_at: *id003
+        company_capability:
+          $ref: '#/components/schemas/CompanyCapabilityEvidence'
       required:
       - gate
       - result

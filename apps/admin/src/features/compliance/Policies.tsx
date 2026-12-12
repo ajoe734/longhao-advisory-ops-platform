@@ -82,7 +82,7 @@ export function Policies({ api, actorId }: { api: ComplianceApi; actorId?: strin
     {error ? <p role="alert">{error}</p> : !board ? <p role="status">載入制度版本中…</p> :
       board.service_gates.items.map((gate) => <section key={gate.service_scope}>
         <h4>{services[gate.service_scope]}</h4>
-        <p>公司核定 {gate.company_status} · 對客顯示 {gate.customer_display_allowed ? "已允許" : "關閉"} · 服務啟用 {gate.service_activation_allowed ? "已允許" : "關閉"}</p>
+        <p>公司核定 {gate.company_status === "approved" ? "已核定" : "TBD"} · 對客顯示 {gate.customer_display_allowed ? "已允許" : "關閉"} · 服務啟用 {gate.service_activation_allowed ? "已允許" : "關閉"}</p>
         {board.lines.filter((line) => line.service_scope === gate.service_scope).map((line) =>
           <DocumentLine key={line.document} api={api} board={board} line={line} actorId={actorId}
             onSaved={(next) => { setBoard(next); setNotice("已保存制度版本作業。"); }} />)}

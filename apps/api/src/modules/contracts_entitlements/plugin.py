@@ -79,7 +79,7 @@ def register(runtime: Any) -> None:
     webhook = FakeWebhookVerifier()
     service = ContractsEntitlementsService(
         repository, applications, gates.kyc_port(), gates.suitability_port(), gates.clearance_port(),
-        payments, FakeSignatureProvider(), evidence, environment=env,
+        payments, FakeSignatureProvider(), evidence, environment=env, service_capabilities=runtime.service_capabilities,
     )
     router = create_fastapi_router(service, webhook, _context_resolver(runtime))
 

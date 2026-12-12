@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 177,
+  "module_case_count": 178,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -5323,6 +5323,32 @@
       "required_evidence": [
         "受權與拒絕的 HTTP 操作、ETag、版本 SHA-256、合成證據與 audit/outbox",
         "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-COMPLIANCE-04",
+      "requirement_id": "UX4-COMPLIANCE-UC-02-04-09",
+      "module": "M14",
+      "title": "實際入口依正式核定證據關閉對客顯示與服務啟用",
+      "given": "合成租戶有已覆核型錄、已承接模型訂閱或已成立專屬投組，正式核定 authority 可回覆缺失、過期或已核定證據。",
+      "when": "查對客型錄、專屬投組、契約包／權益，或發起專屬投組啟用和模型訂閱權益評估。",
+      "expected": "公司核定缺失、不相符或來源故障時停止對客顯示與啟用；核定證據有效且允許相應用途時才通過，合成模式仍可演練。",
+      "operation_ids": [
+        "get_compliance_service_gates",
+        "get_contract_package",
+        "list_customer_entitlements",
+        "evaluate_entitlements",
+        "create_customer_signature",
+        "decide_company_acceptance"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "真實產品 handler 的合成 TestClient 證據，含型錄／專屬投組候選整合測試",
+        "核定回執 ID／SHA-256、權益拒絕與授權撤回"
       ]
     }
   ]

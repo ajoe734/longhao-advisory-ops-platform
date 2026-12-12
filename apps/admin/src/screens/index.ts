@@ -1,6 +1,6 @@
 // UI-01..UI-34 -> the container that loads the module data and renders its feature components.
 import type { Screen } from "./common";
-import { FunnelComplianceScreen } from "./compliance";
+import { ComplianceScreen } from "./compliance";
 import {
   AcceptanceScreen, AmlCaseScreen, AmlQueueScreen, ApplicationScreen, ContractScreen, Customer360Screen,
   CustomerSearchScreen, EntitlementsScreen, KycScreen, SuitabilityScreen,
@@ -11,7 +11,7 @@ import {
 } from "./research";
 import {
   AccessScreen, AuditEvidenceScreen, CloseScreen, CommissionEntryScreen, CommissionsScreen, CompanyPoolScreen,
-  OpportunityScreen, OperationsScreen, OwnershipTransfersScreen, ReconciliationScreen, RefundScreen,
+  FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen, ReconciliationScreen, RefundScreen,
   RevenueScreen, SupportCaseScreen, SupportQueueScreen, WorklistScreen,
 } from "./operations";
 
@@ -38,7 +38,7 @@ export const SCREENS: Record<string, Screen> = {
   "UI-18": DeliveriesScreen,
   "UI-19": WorklistScreen,
   "UI-20": OpportunityScreen,
-  "UI-21": FunnelComplianceScreen,
+  "UI-21": FunnelScreen,
   "UI-22": CompanyPoolScreen,
   "UI-23": OwnershipTransfersScreen,
   "UI-24": CommissionsScreen,
@@ -52,4 +52,5 @@ export const SCREENS: Record<string, Screen> = {
   "UI-32": AuditEvidenceScreen,
   "UI-33": AccessScreen,
   "UI-34": OperationsScreen,
+  "UX4-17": ComplianceScreen,
 };

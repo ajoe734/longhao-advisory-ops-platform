@@ -46,7 +46,7 @@ export type PolicyLine = {
 export type PolicyBoard = {
   version: number; lines: PolicyLine[]; allowed_actions: string[];
   service_gates: { items: Array<{
-    service_scope: PolicyLine["service_scope"]; company_status: "TBD";
+    service_scope: PolicyLine["service_scope"]; company_status: "TBD" | "approved";
     customer_display_allowed: boolean; service_activation_allowed: boolean;
   }> };
 };

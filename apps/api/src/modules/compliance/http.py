@@ -15,7 +15,6 @@ from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
 
-from . import policy
 from .service import (
     CREATE, DECIDE, GATE_READER, MATERIAL, MATERIAL_COMMANDS, POLICY, POLICY_COMMANDS,
     POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService,
@@ -169,7 +168,7 @@ def register(runtime) -> None:
 
     @router.get("/service-gates", operation_id="get_compliance_service_gates")
     def get_service_gates(request: Request):
-        principal(request, GATE_READER, actor_type="service")
-        return policy.service_gates()
+        actor = principal(request, GATE_READER, actor_type="service")
+        return runtime.service_capabilities.status(actor.tenant_id)
 
     runtime.include_router(router)

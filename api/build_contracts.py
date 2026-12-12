@@ -565,8 +565,15 @@ add('CompliancePolicyVersion',{**policy_change,**material_target,'state':enum('s
     'filing_receipt':nullable(ref('ComplianceEvidence')),'decision':nullable(ref('ComplianceDecisionEvidence'))})
 add('CompliancePolicyLine',{**policy_target,'baseline_source':compliance_text(200),'gap':compliance_text(500),'responsible_role':compliance_text(100),
     'company_status':enum('TBD'),'versions':compliance_history('CompliancePolicyVersion')})
-add('ComplianceServiceGate',{'service_scope':compliance_service,'company_status':enum('TBD'),
-    'customer_display_allowed':{'type':'boolean','const':False},'service_activation_allowed':{'type':'boolean','const':False}})
+add('ComplianceServiceGate',{'service_scope':compliance_service,'company_status':enum('TBD','approved'),
+    'customer_display_allowed':B,'service_activation_allowed':B})
+S['ComplianceServiceGate']['allOf'] = [{
+    'if': {'properties': {'company_status': {'const':'TBD'}}},
+    'then': {'properties': {'customer_display_allowed':{'const':False},'service_activation_allowed':{'const':False}}},
+}]
+add('CompanyCapabilityEvidence',{'service_scope':compliance_service,'allowed':B,
+    'approval_id':nullable(U),'evidence_sha256':nullable(SHA)})
+S['GateSnapshot']['properties']['company_capability'] = ref('CompanyCapabilityEvidence')
 add('ComplianceServiceGates',{'items':arr(ref('ComplianceServiceGate'),2,2)})
 add('CompliancePolicyBoard',{'version':POS,'lines':compliance_history('CompliancePolicyLine'),
     'service_gates':ref('ComplianceServiceGates'),'allowed_actions':arr(string(maxlen=100),0,2)})

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
 import pytest
@@ -10,11 +11,17 @@ import yaml
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
 
+from longhao_platform import synthetic_seed
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import ROOT, PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Principal
+from modules.compliance.gate import (
+    CUSTOMER_DISPLAY, DEDICATED_MEMBER_PORTFOLIO, MODEL_SIGNAL_SUBSCRIPTION, SERVICE_ACTIVATION,
+    ServiceCapabilityGate, VerifiedCompanyApproval,
+)
 
 PREFIX = "/api/v1/compliance"
 MARKETING = "marketing"
@@ -309,8 +316,10 @@ def test_without_synthetic_providers_keeps_gate_locked(schemas):
 
 def test_compliance_admin_entry_and_uat_catalog():
     screens = json.loads((ROOT / "apps/admin/src/registry.json").read_text())
-    assert len(screens) == 34
-    assert any(screen["id"] == "UI-21" and screen["path"] == "/crm/funnel" and "法遵" in screen["title"] for screen in screens)
+    assert len([screen for screen in screens if screen["id"].startswith("UI-")]) == 34
+    assert any(screen["id"] == "UI-21" and screen["path"] == "/crm/funnel" and screen["title"] == "漏斗分析"
+               for screen in screens)
+    assert any(screen["id"] == "UX4-17" and screen["path"] == "/compliance" for screen in screens)
     if (ROOT / "apps/admin/dist/index.html").exists():
         with TestClient(create_app()) as client:
             shell = client.get("/admin/")
@@ -320,4 +329,167 @@ def test_compliance_admin_entry_and_uat_catalog():
     catalog = json.loads((ROOT / "api/operation-catalog.json").read_text())
     expected = {row["operation_id"] for row in catalog if row["path"].startswith("/compliance/")}
     cases = json.loads((ROOT / "qa/test-catalog.json").read_text())["tests"]
-    assert expected == {op for row in cases if row["id"].startswith("UAT-UX4-COMPLIANCE-") for op in row["operation_ids"]}
+    assert expected <= {op for row in cases if row["id"].startswith("UAT-UX4-COMPLIANCE-") for op in row["operation_ids"]}
+
+
+class CompanyAuthorityFixture:
+    """Tests authorization policy with synthetic proof of a formal authority decision."""
+
+    def __init__(self):
+        self.rows = {}
+        self.unavailable = False
+
+    def current(self, tenant_id, capability):
+        if self.unavailable:
+            raise TimeoutError
+        return self.rows.get(capability)
+
+    def approve(self, capability, *permissions):
+        now = datetime.now(timezone.utc)
+        row = VerifiedCompanyApproval(
+            uuid4(), SYNTHETIC_TENANT_ID, capability, 3, frozenset(permissions),
+            "a" * 64, now - timedelta(hours=1), now + timedelta(hours=1),
+        )
+        self.rows[capability] = row
+        return row
+
+
+def test_company_authority_rejects_unverified_or_stale_receipts():
+    capability = MODEL_SIGNAL_SUBSCRIPTION
+    authority = CompanyAuthorityFixture()
+    gate = ServiceCapabilityGate(authority)
+    assert not ServiceCapabilityGate().permits(SYNTHETIC_TENANT_ID, capability, CUSTOMER_DISPLAY)
+    assert not gate.permits(SYNTHETIC_TENANT_ID, capability, SERVICE_ACTIVATION)
+    valid = authority.approve(capability, CUSTOMER_DISPLAY)
+    assert gate.permits(SYNTHETIC_TENANT_ID, capability, CUSTOMER_DISPLAY)
+    assert not gate.permits(SYNTHETIC_TENANT_ID, capability, SERVICE_ACTIVATION)
+    assert not gate.permits(uuid4(), capability, CUSTOMER_DISPLAY)
+    assert not gate.permits(SYNTHETIC_TENANT_ID, "unknown", CUSTOMER_DISPLAY)
+    for bad in (
+        replace(valid, capability=DEDICATED_MEMBER_PORTFOLIO),
+        replace(valid, evidence_sha256="unverified"),
+        replace(valid, valid_until=datetime.now(timezone.utc) - timedelta(seconds=1)),
+        replace(valid, effective_from=datetime.now(timezone.utc) + timedelta(minutes=1)),
+        replace(valid, permissions=frozenset({"unverified"})),
+    ):
+        authority.rows[capability] = bad
+        assert not gate.permits(SYNTHETIC_TENANT_ID, capability, CUSTOMER_DISPLAY)
+    authority.rows[capability] = valid
+    authority.unavailable = True
+    assert not gate.permits(SYNTHETIC_TENANT_ID, capability, CUSTOMER_DISPLAY)
+
+
+def test_subscription_entitlement_entry_requires_company_approval(monkeypatch, schemas):
+    capability = MODEL_SIGNAL_SUBSCRIPTION
+    authority = CompanyAuthorityFixture()
+    authority.approve(capability, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), company_approvals=authority)
+    monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", "MODEL_SIGNAL_SUBSCRIPTION")
+    with TestClient(create_app(runtime)) as client:
+        demo = synthetic_seed.Seeder(client, existing_world(runtime))
+        configuration = synthetic_seed.seed_configuration(demo)
+        entry = synthetic_seed.onboard_customer(
+            demo, configuration, "member-a", "合成模型訂閱會員", "+886900000108", stop_after="accepted",
+        )
+        contract = f"/contracts/{entry['contract_id']}"
+        package = f"/contract-packages/{configuration['package_id']}"
+        entitlements = f"/customers/{entry['customer_id']}/entitlements"
+        demo.service("M02", "payments").set_condition(demo.world.tenant_id, entry["application_id"], "synthetic-paid-uc04")
+
+        def evaluate():
+            etag = demo.call("contract-operator", "GET", contract).etag
+            return demo.call("entitlement-service", "POST", contract + "/entitlement-evaluations", {
+                "cause_event_id": str(uuid4()), "policy_version": "synthetic-uc04",
+            }, etag=etag).body
+
+        authority.rows.clear()
+        denied = evaluate()
+        assert denied["decision"] == "deny"
+        assert denied["condition_snapshots"][0]["company_capability"] == {
+            "service_scope": capability, "allowed": False, "approval_id": None, "evidence_sha256": None,
+        }
+        assert demo.call("contract-operator", "GET", entitlements).body["items"][0]["state"] == "locked"
+        assert demo.call("member-a", "GET", entitlements).body["items"] == []
+        demo.call("member-a", "GET", package, expect=(404,))
+
+        authority.approve(capability, CUSTOMER_DISPLAY)
+        demo.call("member-a", "GET", package)
+        assert demo.call("member-a", "GET", entitlements).body["items"][0]["state"] == "locked"
+        assert evaluate()["decision"] == "deny"
+
+        proof = authority.approve(capability, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
+        accepted = checked(read(client, "/service-gates", "entitlement-service"), 200, schemas, "ComplianceServiceGates")
+        assert accepted["items"][0] == {
+            "service_scope": capability, "company_status": "approved",
+            "customer_display_allowed": True, "service_activation_allowed": True,
+        }
+        granted = evaluate()
+        assert granted["decision"] == "grant"
+        Draft202012Validator(
+            {"$ref": "#/components/schemas/EntitlementDecision", "components": schemas},
+            format_checker=FormatChecker(),
+        ).validate(granted)
+        assert granted["condition_snapshots"][0]["company_capability"]["approval_id"] == str(proof.id)
+        assert granted["condition_snapshots"][0]["company_capability"]["evidence_sha256"] == proof.evidence_sha256
+        assert demo.call("member-a", "GET", entitlements).body["items"][0]["state"] == "active"
+        demo.call("member-a", "GET", package)
+
+        authority.unavailable = True
+        assert evaluate()["decision"] == "deny"
+        assert demo.call("member-a", "GET", entitlements).body["items"] == []
+
+
+@pytest.mark.parametrize("synthetic", [False, True])
+def test_shared_gate_at_candidate_catalog_public_entry(synthetic):
+    probes = pytest.importorskip("test_ux_v4_catalog", reason="requires the independently owned Catalog #57 integration overlay")
+    authority = CompanyAuthorityFixture()
+    runtime = PlatformRuntime.bootstrap(
+        PlatformConfig(environment="test"), company_approvals=None if synthetic else authority,
+    )
+    with TestClient(create_app(runtime)) as client:
+        public_path = "/api/v1/member/catalog/portfolios"
+        member_headers = {"Authorization": "Bearer synthetic-member-a"}
+        before = client.get(public_path, headers=member_headers)
+        if synthetic:
+            assert before.status_code == 200 and before.json()["items"] == []
+        else:
+            problem(before, 403, "COMPANY_CAPABILITY_NOT_APPROVED")
+        created = probes.ingest(client, probes.catalog_snapshot(str(uuid4()), source_version=1), "compliance-catalog-scope")
+        assert created.status_code == 202, created.text
+        record = created.json()["id"]
+        for version, actor, action in ((1, "product-operator", "product_verified"),
+                                        (2, "research-supervisor", "research_verified"),
+                                        (3, "compliance-reviewer", "compliance_approved")):
+            approved = probes.review(client, record, version, actor, action, f"compliance-catalog-{version}")
+            assert approved.status_code == 200, approved.text
+        if not synthetic:
+            problem(client.get(public_path, headers=member_headers), 403, "COMPANY_CAPABILITY_NOT_APPROVED")
+            authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+        assert len(client.get(public_path, headers=member_headers).json()["items"]) == 1
+
+
+def test_shared_gate_at_candidate_member_read_and_setup_entries(monkeypatch):
+    probes = pytest.importorskip("test_ux_v4_member_portfolio", reason="requires the independently owned Member #63 integration overlay")
+    capability = DEDICATED_MEMBER_PORTFOLIO
+    authority = CompanyAuthorityFixture()
+    authority.approve(capability, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), company_approvals=authority)
+    monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", "MEMBER_PORTFOLIO")
+    with TestClient(create_app(runtime)) as client:
+        demo = synthetic_seed.Seeder(client, existing_world(runtime))
+        configuration = synthetic_seed.seed_configuration(demo)
+        entry = synthetic_seed.onboard_customer(demo, configuration, "member-a", "合成親帶會員", "+886900000109")
+        route = probes.workspace(entry)
+        detail = demo.call("member-a", "GET", route)
+        authorized = probes.consent(demo, route, detail.etag)
+        source = probes.source_for(demo, entry)
+
+        authority.rows.clear()
+        for member_path in (probes.BASE, route):
+            denied = demo.call("member-a", "GET", member_path, expect=(403,))
+            assert denied.body["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+        denied = probes.bind(demo, route, authorized.etag, source, expect=(403,))
+        assert denied.body["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+        denied = probes.consent(demo, route, authorized.etag, expect=(403,))
+        assert denied.body["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+        assert probes.consent(demo, route, authorized.etag, scopes=()).status == 200

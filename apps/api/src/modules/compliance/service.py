@@ -149,7 +149,7 @@ class ComplianceService:
             and line["versions"][-1]["created_by"] != str(actor.actor_id) for line in state["lines"]
         ):
             actions.append(POLICY_DECIDE)
-        return {**state, "service_gates": policy.service_gates(), "allowed_actions": actions}
+        return {**state, "service_gates": self.runtime.service_capabilities.status(actor.tenant_id), "allowed_actions": actions}
 
     def policies(self, actor: Principal) -> dict:
         return self.policy_view(self._policy(actor), actor)

@@ -23,6 +23,9 @@ ports:
     owner: M14
     operations: [get_compliance_service_gates]
     outbound: customer_display_allowed_and_service_activation_allowed_for_each_new_service
+    authority: verified_company_approval_by_tenant_scope_permission_and_validity
+    covered_entrypoints: [member_catalog_display, member_portfolio_display_and_setup, M02_contract_package_and_entitlement]
+    pending_entrypoints: [standalone_UX4_SUBSCRIPTION_requires_same_port]
     authentication: entitlement_service_workload_identity
     on_missing_or_unavailable: deny
     staging_evidence: [TBD_blocks_display_and_activation, simulation_never_grants_company_approval]

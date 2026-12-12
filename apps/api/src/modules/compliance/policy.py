@@ -50,21 +50,6 @@ def baseline() -> dict[str, Any]:
     }
 
 
-def service_gates() -> dict[str, Any]:
-    """A simulated decision cannot provide actual company authority."""
-    return {
-        "items": [
-            {
-                "service_scope": service,
-                "company_status": "TBD",
-                "customer_display_allowed": False,
-                "service_activation_allowed": False,
-            }
-            for service in SERVICES
-        ]
-    }
-
-
 def effective_references(board: dict[str, Any], service: str) -> list[dict]:
     return [
         {"document": line["document"], "revision": row["revision"], "revision_sha256": row["revision_sha256"]}
