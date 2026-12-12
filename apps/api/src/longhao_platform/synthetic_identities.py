@@ -105,6 +105,9 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("compliance-supervisor", "法遵主管", "研究與交付", "compliance_supervisor"),
     _p("delivery-operator", "交付作業員", "研究與交付", "delivery_operator"),
     _p("delivery-supervisor", "交付主管", "研究與交付", "delivery_supervisor"),
+    _p("member-portfolio-advisor", "親帶會員顧問甲", "研究與交付", "member_portfolio_advisor"),
+    _p("member-portfolio-advisor-2", "親帶會員顧問乙", "研究與交付", "member_portfolio_advisor"),
+    _p("member-portfolio-supervisor", "親帶會員主管", "研究與交付", "member_portfolio_supervisor"),
     # 業務與歸屬（M10-M11）
     _p("sales", "業務甲", "業務與歸屬", "sales"),
     _p("sales-2", "業務乙", "業務與歸屬", "sales"),
