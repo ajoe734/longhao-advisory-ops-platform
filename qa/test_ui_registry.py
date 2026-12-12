@@ -82,3 +82,31 @@ def test_ux4_gap_admin_support_timeline_uses_server_filtered_sent_responses():
     assert "api.listCaseResponses(id, { limit: 50 })" in screen
     assert "已送出" in detail and "entry.response.sent_at" in detail
     assert "Customer-safe interaction projections omit internal" in timeline_types
+
+
+def test_ux4_gap_admin_returned_flow_repairs_keep_real_status_pagination_and_report_link():
+    """Regression coverage for the returned candidate's three concrete UI failures."""
+    onboarding = (ROOT / "apps/admin/src/screens/onboarding.tsx").read_text(encoding="utf-8")
+    application_queue = (ROOT / "apps/admin/src/features/customer_identity_application/ApplicationQueue.tsx").read_text(encoding="utf-8")
+    acceptance = (ROOT / "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx").read_text(encoding="utf-8")
+    review_workspace = (ROOT / "apps/admin/src/features/agora_review/ReviewCaseWorkspace.tsx").read_text(encoding="utf-8")
+    research = (ROOT / "apps/admin/src/screens/research.tsx").read_text(encoding="utf-8")
+
+    # The M01 read projection's accepted timestamp controls the completed case status;
+    # it must not be replaced by the former unconditional "no acceptance" message.
+    assert "result.value.company_accepted_at" in onboarding
+    assert "companyAcceptedAt: application.company_accepted_at" in onboarding
+    assert "companyAcceptedAt: string | null" in acceptance
+    assert "公司已承接" in acceptance
+    assert "尚無公司承諾紀錄" not in onboarding
+
+    # Retain each opaque server cursor so the operator can open page two and return.
+    assert "cursorTrail" in onboarding
+    assert "api.listApplications({ limit: 50, cursor })" in onboarding
+    assert "onNextPage" in application_queue and "page.next_cursor" in application_queue
+    assert "onPreviousPage" in application_queue
+
+    # A linked M06 case opens the actual M07 version deep link rather than asking for an ID.
+    assert "current_report_version_id" in review_workspace
+    assert "onOpenReportVersion" in review_workspace
+    assert "navigate(`/report-versions/${reportVersionId}/sign`)" in research
