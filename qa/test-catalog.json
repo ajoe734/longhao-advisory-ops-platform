@@ -4201,6 +4201,35 @@
       ]
     },
     {
+      "id": "UAT-UX4-OPS-001",
+      "requirement_id": "UC-21",
+      "module": "M14",
+      "title": "外部簽章、投遞及退款結果未知時查原筆並交接",
+      "given": "簽章回呼延遲、投遞 provider timeout 及退款已提交但未知，皆有合成原業務物件",
+      "when": "角色從安全恢復佇列依原物件查詢並交接，重放操作和 provider 回執",
+      "expected": "原結果與查詢觀察分開，具回執、等待時間及相符 correlation；原域權限及冪等阻擋重簽、重送、重扣",
+      "operation_ids": [
+        "list_provider_recovery_cases",
+        "get_provider_recovery_case",
+        "act_on_provider_recovery_case",
+        "receive_analyst_signature",
+        "reconcile_delivery",
+        "receive_message_receipt",
+        "receive_refund_webhook"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "FastAPI TestClient 原筆與負向權限",
+        "各 provider 查詢、提交與回呼次數",
+        "Windows 畫面及鍵盤驗收"
+      ]
+    },
+    {
       "id": "UAT-M14-001",
       "requirement_id": "REQ-M14-001",
       "module": "M14",

@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 243,
+  "schema_count": 250,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -193,6 +193,13 @@
     "ReconciliationItemPage",
     "ReconciliationRequest",
     "ReconciliationResolution",
+    "RecoveryAction",
+    "RecoveryCase",
+    "RecoveryInboxPage",
+    "RecoveryLookup",
+    "RecoveryReceipt",
+    "RecoverySummary",
+    "RecoveryTimelineEntry",
     "RedriveRequest",
     "RefreshRequest",
     "Refund",
