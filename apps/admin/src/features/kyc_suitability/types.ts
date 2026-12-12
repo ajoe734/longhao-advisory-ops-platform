@@ -60,6 +60,11 @@ export interface SuitabilityAssessment {
   next_review_due_at: string | null;
 }
 
+/** M03 deliberately returns an immutable history without questionnaire answers or rule evidence. */
+export interface SuitabilityAssessmentList {
+  items: SuitabilityAssessment[];
+}
+
 export interface ApiProblem {
   status: number;
   code: string;

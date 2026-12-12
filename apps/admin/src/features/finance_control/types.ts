@@ -111,6 +111,8 @@ export interface AccountingExport {
   updated_at: string;
   allowed_actions: string[];
   state: AccountingExportState;
+  period_start: string;
+  period_end: string;
   account_mapping_version: string;
   tax_mapping_version: string;
   debit_total: Money;
@@ -119,6 +121,16 @@ export interface AccountingExport {
   export_asset_id: string | null;
   export_sha256: string | null;
   acknowledgement_ref: string | null;
+}
+
+export interface PeriodClose {
+  close_key: string;
+  period_start: string;
+  period_end: string;
+  state: "blocked" | "revenue_pending" | "ready_for_export" | "export_pending" | "closed";
+  revenue_run_ids: string[];
+  accounting_export_ids: string[];
+  unresolved_reconciliation_count: number;
 }
 
 export interface LegalHold {
