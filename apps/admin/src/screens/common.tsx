@@ -3,6 +3,7 @@ import { navigate, type DevIdentity } from "../shell/runtime";
 
 export interface ScreenProps {
   path: string;
+  search?: string;
   template: string;
   fetcher: typeof fetch;
   identity: DevIdentity | null;

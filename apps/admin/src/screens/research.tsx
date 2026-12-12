@@ -234,15 +234,28 @@ export function PublicationScreen({ path, template, fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M09
-export function DeliveriesScreen({ fetcher }: ScreenProps) {
+export function DeliveriesScreen({ fetcher, search }: ScreenProps) {
+  const originalDeliveryId = new URLSearchParams(search).get("delivery");
   const api = useMemo(() => new FetchM09Api("/api/v1", fetcher), [fetcher]);
-  const [selected, setSelected] = useState<Delivery | null>(null);
+  const [selectedId, setSelectedId] = useState(originalDeliveryId);
   const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M09View<M09Page<Delivery>>>(
-    () => api.listDeliveries({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
-      : { kind: "empty" as const, message: "尚無交付紀錄。" }).catch((failure) => m09Failed<M09Page<Delivery>>(failure)),
-    { kind: "loading" }, [api],
+    async () => {
+      try {
+        let page = await api.listDeliveries({ limit: 50 });
+        const asOf = page.as_of;
+        while (originalDeliveryId && page.next_cursor && !page.items.some((item) => item.id === originalDeliveryId)) {
+          page = await api.listDeliveries({ limit: 50, cursor: page.next_cursor, asOf });
+        }
+        if (originalDeliveryId && !page.items.some((item) => item.id === originalDeliveryId)) {
+          return { kind: "empty", message: "目前查無這筆交付，請返回原工作清單確認。" };
+        }
+        return page.items.length ? { kind: "ready", value: page } : { kind: "empty", message: "尚無交付紀錄。" };
+      } catch (failure) { return m09Failed<M09Page<Delivery>>(failure); }
+    },
+    { kind: "loading" }, [api, originalDeliveryId],
   );
+  const selected = "value" in state ? state.value?.items.find((item) => item.id === selectedId) : undefined;
   const reconcile = async (reasonCode: string) => {
     if (!selected) return;
     try {
@@ -265,7 +278,7 @@ export function DeliveriesScreen({ fetcher }: ScreenProps) {
   return (
     <>
       <ActionError error={error} />
-      <DeliveryMonitor state={state} onReload={reload} onSelect={setSelected} />
+      <DeliveryMonitor state={state} onReload={reload} onSelect={(delivery) => setSelectedId(delivery.id)} />
       {selected && <RedriveReconciliation state={{ kind: "ready", value: selected }} onReconcile={reconcile} onRedrive={redrive} />}
     </>
   );
