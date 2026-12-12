@@ -1,23 +1,39 @@
 import React, { useState } from "react";
-import type { PoolEvaluationResult, ViewState } from "./types";
+import type { CompanyPoolPolicyVersion, PoolEvaluationResult, ViewState } from "./types";
 
-export function PolicyPreview({ state, onPreview }: {
+export function PolicyPreview({ policyState, state, onPreview }: {
+  policyState: ViewState<CompanyPoolPolicyVersion>;
   state: ViewState<PoolEvaluationResult>;
   onPreview: (policyVersion: string, asOf: string) => void;
 }) {
-  const [policyVersion, setPolicyVersion] = useState("");
   const [asOf, setAsOf] = useState("");
-  const submit = (event: React.FormEvent) => { event.preventDefault(); onPreview(policyVersion, asOf); };
+  const policy = policyState.kind === "ready" || policyState.kind === "stale" || policyState.kind === "conflict" ? policyState.value : null;
+  const submit = (event: React.FormEvent) => { event.preventDefault(); if (policy) onPreview(policy.policy_version, asOf); };
   return <section className="m11-panel" aria-labelledby="policy-preview-title">
     <h1 id="policy-preview-title">政策預演</h1>
-    <p id="policy-preview-help">只模擬「全部付費服務連續中斷168小時」候選名單；未核定政策不會實際回收客戶。</p>
+    <PolicyState state={policyState} />
+    <p id="policy-preview-help">依目前已核准的政策讀取服務中斷規則；預演不會實際回收客戶。</p>
     <form onSubmit={submit} aria-describedby="policy-preview-help">
-      <label>政策版本<input value={policyVersion} onChange={event => setPolicyVersion(event.target.value)} required /></label>
+      <label>政策版本<input value={policy?.policy_version ?? ""} readOnly aria-readonly="true" /></label>
       <label>評估時間<input type="datetime-local" value={asOf} onChange={event => setAsOf(event.target.value)} required /></label>
-      <button type="submit">預演（dry_run）</button>
+      <button type="submit" disabled={!policy || !asOf}>預演（dry_run）</button>
     </form>
     <Result state={state} />
   </section>;
+}
+
+function PolicyState({ state }: { state: ViewState<CompanyPoolPolicyVersion> }) {
+  if (state.kind === "loading") return <p role="status">正在讀取目前公司 Pool 政策…</p>;
+  if (state.kind === "denied") return <p role="alert">沒有權限讀取目前公司 Pool 政策。</p>;
+  if (state.kind === "error") return <p role="alert">政策讀取失敗：{state.problem.code}（{state.problem.correlation_id}）</p>;
+  if (state.kind === "empty") return <p role="status">{state.message}</p>;
+  if (state.kind === "processing") return <p role="status">政策資料處理中，收據：{state.receiptId}</p>;
+  const policy = state.value;
+  return <dl>
+    <dt>目前政策</dt><dd>{policy.policy_version}（{policy.approval_status === "approved" ? "已核准" : "草稿"}）</dd>
+    <dt>中斷基準</dt><dd>全部付費服務結束後 {policy.lapse_days} 日</dd>
+    <dt>離職處理</dt><dd>{policy.departure_immediate ? "立即回 Pool" : "依排程評估"}</dd>
+  </dl>;
 }
 
 function Result({ state }: { state: ViewState<PoolEvaluationResult> }) {

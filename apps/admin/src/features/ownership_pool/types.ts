@@ -2,6 +2,24 @@ export type AssignmentState = "active" | "released" | "departure" | "superseded"
 export type PoolEntryState = "available" | "claimed" | "suppressed";
 export type PoolEntryReason = "unassigned_web" | "employee_departure" | "paid_service_lapse" | "manual_release";
 
+export interface CompanyPoolPolicyVersion {
+  id: string;
+  tenant_id: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+  allowed_actions: string[];
+  policy_code: "company_pool_lapse";
+  policy_version: string;
+  approval_status: "draft" | "approved";
+  lapse_basis: "proposed_all_paid_services_ended";
+  lapse_days: number;
+  departure_immediate: boolean;
+  proposed_by: string;
+  approved_by: string | null;
+  approved_at: string | null;
+}
+
 export interface MaintenanceAssignment {
   id: string;
   tenant_id: string;
