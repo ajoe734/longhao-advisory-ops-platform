@@ -23,6 +23,11 @@ M02,terminate_contract,POST,/contracts/{contract_id}/termination,contract_operat
 M02,list_customer_entitlements,GET,/customers/{customer_id}/entitlements,contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M02,evaluate_entitlements,POST,/contracts/{contract_id}/entitlement-evaluations,entitlement_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,suspend_entitlement,POST,/entitlements/{entitlement_id}/suspension,contract_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M02,list_member_portfolio_workspaces,GET,/member-portfolio-workspaces,member|member_portfolio_advisor|member_portfolio_supervisor,self_or_authorized_staff,verified customer or active advisor assignment or tenant supervisor
+M02,get_member_portfolio_workspace,GET,/member-portfolio-workspaces/{contract_id},member|member_portfolio_advisor|member_portfolio_supervisor,self_or_authorized_staff,verified customer or active advisor assignment or tenant supervisor
+M02,set_member_portfolio_authorization,POST,/member-portfolio-workspaces/{contract_id}/authorization,member,self,verified contract owner + purposes + policy version
+M02,bind_member_portfolio_source,POST,/member-portfolio-workspaces/{contract_id}/portfolio,member_portfolio_supervisor,tenant_and_scope,effective personalized entitlement + verified source and advisor + current profile and consent
+M02,report_member_portfolio_adoption,POST,/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/adoption-reports,member,self,verified contract owner + reporting scope + own published decision + active binding
 M03,create_kyc_submission,POST,/applications/{application_id}/kyc-submissions,kyc_reviewer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M03,request_kyc_upload,POST,/kyc-submissions/{submission_id}/document-uploads,kyc_reviewer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M03,submit_kyc,POST,/kyc-submissions/{submission_id}/submit,kyc_reviewer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker

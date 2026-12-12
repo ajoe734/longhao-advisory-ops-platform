@@ -9618,6 +9618,338 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /member-portfolio-workspaces:
+    get:
+      operationId: list_member_portfolio_workspaces
+      summary: 列出本人或授權職務可檢視的親帶工作區
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      x-module: M02
+      x-allowed-roles:
+      - member
+      - member_portfolio_advisor
+      - member_portfolio_supervisor
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m02.list_member_portfolio_workspaces
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPortfolioWorkspaceList'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /member-portfolio-workspaces/{contract_id}:
+    get:
+      operationId: get_member_portfolio_workspace
+      summary: 親帶授權、資料時點、專屬決策與採納證據
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: contract_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M02
+      x-allowed-roles:
+      - member
+      - member_portfolio_advisor
+      - member_portfolio_supervisor
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m02.get_member_portfolio_workspace
+      x-idempotency-required: false
+      description: 首次設定前工作區版本為 1。會員只查本人，顧問限有效指派，主管限本租戶親帶服務。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPortfolioWorkspace'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /member-portfolio-workspaces/{contract_id}/authorization:
+    post:
+      operationId: set_member_portfolio_authorization
+      summary: 會員更新專屬投組用途授權或撤回
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: contract_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M02
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m02.set_member_portfolio_authorization
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPortfolioAuthorizationRequest'
+  /member-portfolio-workspaces/{contract_id}/portfolio:
+    post:
+      operationId: bind_member_portfolio_source
+      summary: 主管關聯已驗證的會員資料來源、Agent 與指定顧問
+      tags:
+      - M02
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: contract_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M02
+      x-allowed-roles:
+      - member_portfolio_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m02.bind_member_portfolio_source
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPortfolioSourceRequest'
+  /member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/adoption-reports:
+    post:
+      operationId: report_member_portfolio_adoption
+      summary: 會員向本人已發布的專屬決策回報採納與自述執行
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: contract_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - in: path
+        name: decision_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M02
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m02.report_member_portfolio_adoption
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberPortfolioCommandReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MemberPortfolioAdoptionRequest'
 components:
   securitySchemes:
     staffBearer:
@@ -17864,3 +18196,477 @@ components:
       - field
       - code
       - message
+    MemberPortfolioAuthorizationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        scopes:
+          type: array
+          items:
+            type: string
+            enum:
+            - member_portfolio_analysis
+            - member_execution_reporting
+          minItems: 0
+          maxItems: 2
+          uniqueItems: true
+        policy_version:
+          type: string
+          maxLength: 80
+        policy_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+      - scopes
+      - policy_version
+      - policy_sha256
+    MemberPortfolioSourceRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        source_snapshot_id:
+          type: string
+          format: uuid
+        advisor_id:
+          type: string
+          format: uuid
+      required:
+      - source_snapshot_id
+      - advisor_id
+    MemberPortfolioAdoptionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        adoption:
+          type: string
+          enum:
+          - adopted
+          - not_adopted
+        executed_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+      required:
+      - adoption
+    MemberPortfolioCommandReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        contract_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        adoption_report_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - contract_id
+      - version
+      - adoption_report_id
+    MemberPortfolioAuthorization:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        scopes:
+          type: array
+          items:
+            type: string
+            enum:
+            - member_portfolio_analysis
+            - member_execution_reporting
+          minItems: 0
+          maxItems: 2
+        analysis_grant_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        member_id:
+          type: string
+          format: uuid
+        profile_version:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        policy_version:
+          type: string
+          maxLength: 80
+        policy_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        recorded_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - id
+      - version
+      - scopes
+      - analysis_grant_id
+      - member_id
+      - profile_version
+      - policy_version
+      - policy_sha256
+      - recorded_at
+    MemberPortfolioReference:
+      type: object
+      additionalProperties: false
+      properties:
+        member_portfolio_ref:
+          type: string
+          format: uuid
+        advisor_id:
+          type: string
+          format: uuid
+        authorization_id:
+          type: string
+          format: uuid
+        profile_version:
+          type: integer
+          minimum: 1
+        agent_ref:
+          type: string
+          maxLength: 160
+        source_snapshot_id:
+          type: string
+          format: uuid
+        source_ref:
+          type: string
+          maxLength: 256
+        source_kind:
+          type: string
+          enum:
+          - member_self_report
+          - authorized_member_snapshot
+        source_as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        source_received_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        source_valid_until:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        source_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        investment_condition_ref:
+          type: string
+          maxLength: 256
+        bound_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - member_portfolio_ref
+      - advisor_id
+      - authorization_id
+      - profile_version
+      - agent_ref
+      - source_snapshot_id
+      - source_ref
+      - source_kind
+      - source_as_of
+      - source_received_at
+      - source_valid_until
+      - source_sha256
+      - investment_condition_ref
+      - bound_at
+    MemberPortfolioDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        decision_id:
+          type: string
+          format: uuid
+        decided_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        research_kind:
+          anyOf:
+          - type: string
+            enum:
+            - shared
+            - supplemental
+          - type: 'null'
+        report_version_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        publication_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        adoption_status:
+          type: string
+          enum:
+          - unknown
+          - adopted
+          - not_adopted
+        execution_status:
+          type: string
+          enum:
+          - unknown
+          - member_reported
+      required:
+      - decision_id
+      - decided_at
+      - research_kind
+      - report_version_id
+      - publication_id
+      - adoption_status
+      - execution_status
+    MemberExecutionEvidence:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        source:
+          type: string
+          enum:
+          - member_self_report
+        executed_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - id
+      - source
+      - executed_at
+    MemberAdoptionReport:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        decision_id:
+          type: string
+          format: uuid
+        publication_id:
+          type: string
+          format: uuid
+        adoption:
+          type: string
+          enum:
+          - adopted
+          - not_adopted
+        execution_evidence:
+          anyOf:
+          - $ref: '#/components/schemas/MemberExecutionEvidence'
+          - type: 'null'
+        report_version_id:
+          type: string
+          format: uuid
+        research_kind:
+          type: string
+          enum:
+          - shared
+          - supplemental
+        authorization_id:
+          type: string
+          format: uuid
+        authorization_version:
+          type: integer
+          minimum: 1
+        member_id:
+          type: string
+          format: uuid
+        recorded_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - id
+      - decision_id
+      - publication_id
+      - adoption
+      - execution_evidence
+      - report_version_id
+      - research_kind
+      - authorization_id
+      - authorization_version
+      - member_id
+      - recorded_at
+    MemberPortfolioWorkspaceSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        contract_id:
+          type: string
+          format: uuid
+        customer_id:
+          type: string
+          format: uuid
+        member_portfolio_ref:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        version:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum:
+          - service_inactive
+          - authorization_required
+          - source_required
+          - source_stale
+          - active
+      required:
+      - contract_id
+      - customer_id
+      - member_portfolio_ref
+      - version
+      - status
+    MemberPortfolioWorkspaceList:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPortfolioWorkspaceSummary'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+    MemberPortfolioWorkspace:
+      type: object
+      additionalProperties: false
+      properties:
+        contract_id:
+          type: string
+          format: uuid
+        customer_id:
+          type: string
+          format: uuid
+        member_portfolio_ref:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        version:
+          type: integer
+          minimum: 1
+        status:
+          type: string
+          enum:
+          - service_inactive
+          - authorization_required
+          - source_required
+          - source_stale
+          - active
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        policy_version:
+          type: string
+          maxLength: 80
+        policy_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        policy_text:
+          type: string
+          maxLength: 500
+        authorization:
+          anyOf:
+          - $ref: '#/components/schemas/MemberPortfolioAuthorization'
+          - type: 'null'
+        authorization_history:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPortfolioAuthorization'
+        portfolio:
+          anyOf:
+          - $ref: '#/components/schemas/MemberPortfolioReference'
+          - type: 'null'
+        source_history:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPortfolioReference'
+        entitlement_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        entitlement_valid_until:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        decisions:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberPortfolioDecision'
+        adoption_reports:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberAdoptionReport'
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            enum:
+            - set_member_portfolio_authorization
+            - bind_member_portfolio_source
+            - report_member_portfolio_adoption
+          minItems: 0
+          maxItems: 3
+      required:
+      - contract_id
+      - customer_id
+      - member_portfolio_ref
+      - version
+      - status
+      - policy_status
+      - policy_version
+      - policy_sha256
+      - policy_text
+      - authorization
+      - authorization_history
+      - portfolio
+      - source_history
+      - entitlement_id
+      - entitlement_valid_until
+      - decisions
+      - adoption_reports
+      - allowed_actions

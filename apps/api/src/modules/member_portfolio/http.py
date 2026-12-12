@@ -1,0 +1,108 @@
+"""Authenticated HTTP commands and queries for UC-09 and UC-10."""
+from __future__ import annotations
+
+import re
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
+
+from .service import AGGREGATE, BIND_SOURCE, REPORT_ADOPTION, SET_AUTHORIZATION, MemberPortfolioService
+
+VERSION_TAG = re.compile(r'"([1-9][0-9]{0,14})"')
+PURPOSES = Literal["member_portfolio_analysis", "member_execution_reporting"]
+
+
+class CommandBody(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class AuthorizationRequest(CommandBody):
+    scopes: Annotated[list[PURPOSES], Field(max_length=2)]
+    policy_version: Annotated[str, Field(min_length=1, max_length=80)]
+    policy_sha256: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+
+
+class SourceRequest(CommandBody):
+    source_snapshot_id: UUID
+    advisor_id: UUID
+
+
+class AdoptionRequest(CommandBody):
+    adoption: Literal["adopted", "not_adopted"]
+    executed_at: Annotated[str, Field(max_length=36)] | None = None
+
+
+def require_uuid(value: str, field: str) -> UUID:
+    try:
+        return UUID(value)
+    except ValueError as exc:
+        raise PlatformError(422, "MEMBER_UUID_INVALID", f"{field} 需為 UUID。") from exc
+
+
+def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
+    router = APIRouter(prefix="/member-portfolio-workspaces", tags=["M02"])
+
+    def principal_for(request: Request):
+        return runtime.authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
+
+    async def command_for(request: Request, operation: str, contract_id: str, schema: type[CommandBody], **context):
+        principal = principal_for(request)
+        contract = require_uuid(contract_id, "contract_id")
+        tag = request.headers.get("If-Match")
+        if tag is None:
+            raise PlatformError(428, "PRECONDITION_REQUIRED")
+        match = VERSION_TAG.fullmatch(tag)
+        if match is None:
+            raise PlatformError(422, "ETAG_INVALID")
+        try:
+            body = schema.model_validate_json(await request.body()).model_dump(mode="json")
+        except ValidationError as exc:
+            raise PlatformError(422, "MEMBER_REQUEST_INVALID", "欄位格式不符，請核對輸入。") from exc
+        if operation == SET_AUTHORIZATION:
+            scopes = body["scopes"]
+            if len(scopes) != len(set(scopes)) or (scopes and "member_portfolio_analysis" not in scopes):
+                raise PlatformError(422, "MEMBER_SCOPES_INVALID", "執行回報用途需先授權專屬投組分析。")
+            body["scopes"] = sorted(scopes)
+        correlation_id = UUID(request.state.correlation_id)
+        result = service.execute(principal, Command(
+            # The contract already exposes an unconfigured workspace as wire version 1.
+            operation, AGGREGATE, contract, int(match[1]) - 1, request.headers.get("Idempotency-Key", ""),
+            {**body, **context}, correlation_id,
+        ))
+        return JSONResponse(
+            result.response, headers={"ETag": f'"{result.response["version"]}"', "Idempotency-Replayed": str(result.replayed).lower()},
+        )
+
+    @router.get("", operation_id="list_member_portfolio_workspaces")
+    def list_workspaces(request: Request, cursor: str | None = None, limit: str = "25"):
+        principal = principal_for(request)
+        if not limit.isascii() or not limit.isdigit() or len(limit) > 3 or not 1 <= int(limit) <= 200:
+            raise PlatformError(422, "MEMBER_LIMIT_INVALID")
+        return service.list_workspaces(principal, require_uuid(cursor, "cursor") if cursor is not None else None, int(limit))
+
+    @router.get("/{contract_id}", operation_id="get_member_portfolio_workspace")
+    def get_workspace(request: Request, contract_id: str):
+        principal = principal_for(request)
+        detail = service.detail(principal, require_uuid(contract_id, "contract_id"))
+        return JSONResponse(detail, headers={"ETag": f'"{detail["version"]}"'})
+
+    @router.post("/{contract_id}/authorization", operation_id=SET_AUTHORIZATION)
+    async def set_authorization(request: Request, contract_id: str):
+        return await command_for(request, SET_AUTHORIZATION, contract_id, AuthorizationRequest)
+
+    @router.post("/{contract_id}/portfolio", operation_id=BIND_SOURCE)
+    async def bind_source(request: Request, contract_id: str):
+        return await command_for(request, BIND_SOURCE, contract_id, SourceRequest)
+
+    @router.post("/{contract_id}/decisions/{decision_id}/adoption-reports", operation_id=REPORT_ADOPTION)
+    async def report_adoption(request: Request, contract_id: str, decision_id: str):
+        return await command_for(
+            request, REPORT_ADOPTION, contract_id, AdoptionRequest, decision_id=str(require_uuid(decision_id, "decision_id")),
+        )
+
+    return router

@@ -1,0 +1,75 @@
+export type Purpose = "member_portfolio_analysis" | "member_execution_reporting";
+export type WorkspaceState = "service_inactive" | "authorization_required" | "source_required" | "source_stale" | "active";
+export type AdoptionStatus = "adopted" | "not_adopted";
+export type WorkspaceAction = "set_member_portfolio_authorization" | "bind_member_portfolio_source" | "report_member_portfolio_adoption";
+
+export interface WorkspaceSummary {
+  contract_id: string;
+  customer_id: string;
+  member_portfolio_ref: string | null;
+  version: number;
+  status: WorkspaceState;
+}
+
+export interface Authorization {
+  id: string;
+  version: number;
+  scopes: Purpose[];
+  profile_version: number | null;
+  policy_version: string;
+  recorded_at: string;
+}
+
+export interface PortfolioReference {
+  member_portfolio_ref: string;
+  advisor_id: string;
+  profile_version: number;
+  agent_ref: string;
+  source_snapshot_id: string;
+  source_ref: string;
+  source_kind: "member_self_report" | "authorized_member_snapshot";
+  source_as_of: string;
+  source_received_at: string;
+  source_valid_until: string;
+  source_sha256: string;
+  investment_condition_ref: string;
+  bound_at: string;
+}
+
+export interface DecisionReference {
+  decision_id: string;
+  decided_at: string;
+  research_kind: "shared" | "supplemental" | null;
+  report_version_id: string | null;
+  publication_id: string | null;
+  adoption_status: AdoptionStatus | "unknown";
+  execution_status: "member_reported" | "unknown";
+}
+
+export interface AdoptionReport {
+  id: string;
+  decision_id: string;
+  publication_id: string;
+  adoption: AdoptionStatus;
+  report_version_id: string;
+  research_kind: "shared" | "supplemental";
+  recorded_at: string;
+  authorization_version: number;
+  execution_evidence: { id: string; source: "member_self_report"; executed_at: string } | null;
+}
+
+export interface Workspace extends WorkspaceSummary {
+  policy_status: "TBD";
+  policy_version: string;
+  policy_sha256: string;
+  policy_text: string;
+  authorization: Authorization | null;
+  authorization_history: Authorization[];
+  portfolio: PortfolioReference | null;
+  source_history: PortfolioReference[];
+  entitlement_id: string | null;
+  entitlement_valid_until: string | null;
+  decisions: DecisionReference[];
+  adoption_reports: AdoptionReport[];
+  allowed_actions: WorkspaceAction[];
+}

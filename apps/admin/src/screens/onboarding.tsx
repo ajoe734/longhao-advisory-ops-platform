@@ -9,6 +9,7 @@ import { FetchM03Api, KycWorkbench, SuitabilityDetail, failedState as m03Failed 
 import type { KycSubmission, SuitabilityAssessment, ViewState as M03View } from "../features/kyc_suitability/types";
 import { AmlCaseDetail, AmlCaseList, FetchM04Api, failedState as m04Failed } from "../features/aml_cft";
 import type { AmlCase, Page as M04Page, ViewState as M04View } from "../features/aml_cft/types";
+import { MemberPortfolioScreen } from "../features/member_portfolio/MemberPortfolioScreen";
 import { addDays, attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../shell/runtime";
 import { ActionError, ApiGap, IdLookup, describe, type ScreenProps } from "./common";
 
@@ -183,7 +184,15 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
   return <><ActionError error={error} /><ContractEntitlementDetail contractState={contract} entitlementsState={entitlements} onSuspend={suspend} onTerminate={terminate} onReload={() => { reload(); reloadEntitlements(); }} /></>;
 }
 
-export function EntitlementsScreen({ fetcher }: ScreenProps) {
+export function EntitlementsScreen(props: ScreenProps) {
+  const roles = props.identity?.roles ?? [];
+  if (roles.some((role) => ["member", "member_portfolio_advisor", "member_portfolio_supervisor"].includes(role))) {
+    return <MemberPortfolioScreen key={props.identity?.key} fetcher={props.fetcher} />;
+  }
+  return <EntitlementDirectory fetcher={props.fetcher} />;
+}
+
+function EntitlementDirectory({ fetcher }: Pick<ScreenProps, "fetcher">) {
   const m01 = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
   const m02 = useMemo(() => new FetchM02Api("/api/v1", fetcher), [fetcher]);
   const [state] = useViewState<M02View<Entitlement[]>>(
