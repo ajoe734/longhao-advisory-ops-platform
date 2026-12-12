@@ -1,7 +1,8 @@
 """Synthetic development identities: exact markers, fixed tenant, never in production."""
 from __future__ import annotations
 
-from uuid import UUID
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -17,6 +18,7 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS, PERSONAS_BY_KEY
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, VerifiedCompanyApproval
 
 # Human role codes the module services check (docs/11-security-rbac.md).
 HUMAN_ROLES = {
@@ -27,6 +29,23 @@ HUMAN_ROLES = {
     "marketing", "hr_operator", "commission_operator", "commission_approver", "payroll_operator",
     "finance_operator", "finance_checker", "internal_auditor", "service_agent", "service_supervisor",
 }
+
+
+class ApprovedCatalogDisplayAuthority:
+    """Explicit company approval for the catalogue-read reachability probe only."""
+
+    def __init__(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.approval = VerifiedCompanyApproval(
+            uuid4(), SYNTHETIC_TENANT_ID, MODEL_SIGNAL_SUBSCRIPTION, 1,
+            frozenset({CUSTOMER_DISPLAY}), "a" * 64,
+            now - timedelta(hours=1), now + timedelta(hours=1),
+        )
+
+    def current(self, tenant_id, capability):
+        if tenant_id == SYNTHETIC_TENANT_ID and capability == MODEL_SIGNAL_SUBSCRIPTION:
+            return self.approval
+        return None
 
 
 def authenticate(authorization: str, **extra: str) -> Principal:
@@ -128,7 +147,10 @@ def test_production_never_falls_back_to_synthetic_identities():
 
 
 def test_each_module_list_endpoint_is_reachable_by_some_identity():
-    runtime = PlatformRuntime.bootstrap()
+    # The test proves an eligible principal can reach each listed API.  The
+    # customer catalogue needs an explicit, verified display approval; never
+    # weaken the default fail-closed company-capability gate to make this pass.
+    runtime = PlatformRuntime.bootstrap(company_approvals=ApprovedCatalogDisplayAuthority())
     app = create_app(runtime)
     client = TestClient(app)
     # GAP-M11-POOL-POLICY-API (#37) added a current-policy read with no seed data on a

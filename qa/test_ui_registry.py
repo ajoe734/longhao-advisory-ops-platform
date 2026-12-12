@@ -15,6 +15,7 @@ def test_admin_registry_covers_all_contracted_screens_once():
     assert [screen["id"] for screen in legacy] == [f"UI-{number:02d}" for number in range(1, 35)]
     assert all(re.fullmatch(r"UX4-[0-9]{2}", screen["id"]) for screen in ux_v4)
     assert any(screen["id"] == "UX4-02" and screen["path"] == "/catalog" for screen in ux_v4)
+    assert any(screen["id"] == "UX4-17" and screen["path"] == "/compliance" for screen in ux_v4)
     assert len(legacy) + len(ux_v4) == len(screens)
     assert len({screen["id"] for screen in screens}) == len(screens)
     assert len({screen["path"] for screen in screens}) == len(screens)

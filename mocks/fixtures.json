@@ -5314,6 +5314,276 @@
       "policy_status": "TBD"
     }
   },
+  "list_compliance_materials": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null
+    }
+  },
+  "create_compliance_material": {
+    "module": "M14",
+    "request": {
+      "title": "synthetic_title",
+      "purpose": "advertisement",
+      "audience": "public",
+      "channel": "website",
+      "service_scope": "existing_services",
+      "source_ref": "synthetic_source_ref",
+      "content_asset_id": "b363cdc5-c145-514d-a9ca-8fa9caccaafd"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "versions": [],
+      "effective_revision": null,
+      "uses": [],
+      "metrics_by_source": []
+    }
+  },
+  "get_compliance_material": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "versions": [],
+      "effective_revision": null,
+      "uses": [],
+      "metrics_by_source": []
+    }
+  },
+  "revise_compliance_material": {
+    "module": "M14",
+    "request": {
+      "title": "synthetic_title",
+      "purpose": "advertisement",
+      "audience": "public",
+      "channel": "website",
+      "service_scope": "existing_services",
+      "source_ref": "synthetic_source_ref",
+      "content_asset_id": "b363cdc5-c145-514d-a9ca-8fa9caccaafd"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "versions": [],
+      "effective_revision": null,
+      "uses": [],
+      "metrics_by_source": []
+    }
+  },
+  "submit_compliance_material": {
+    "module": "M14",
+    "request": {
+      "revision": 1,
+      "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "versions": [],
+      "effective_revision": null,
+      "uses": [],
+      "metrics_by_source": []
+    }
+  },
+  "decide_compliance_material": {
+    "module": "M14",
+    "request": {
+      "revision": 1,
+      "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73",
+      "decision": "approve",
+      "reason": "synthetic_reason",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "versions": [],
+      "effective_revision": null,
+      "uses": [],
+      "metrics_by_source": []
+    }
+  },
+  "record_compliance_material_use": {
+    "module": "M14",
+    "request": {
+      "revision": 1,
+      "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73",
+      "purpose": "advertisement",
+      "audience": "public",
+      "channel": "website",
+      "placement_ref": "synthetic_placement_ref",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2",
+      "cost_twd_cents": 0,
+      "opportunities": 0,
+      "conversions": 0
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "created_by": "544648b9-d022-5653-9340-efe44a8b1c32",
+      "versions": [],
+      "effective_revision": null,
+      "uses": [],
+      "metrics_by_source": []
+    }
+  },
+  "get_compliance_policies": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "lines": [],
+      "service_gates": {
+        "items": [
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          },
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          }
+        ]
+      },
+      "allowed_actions": []
+    }
+  },
+  "propose_compliance_policy": {
+    "module": "M14",
+    "request": {
+      "service_scope": "model_signal_subscription",
+      "document": "business_plan_v25",
+      "change_summary": "synthetic_change_summary",
+      "applicability": "synthetic_applicability",
+      "system_impact": "synthetic_system_impact",
+      "filing_note": "synthetic_filing_note",
+      "document_asset_id": "b1d80b06-617c-5945-b7e5-b489c935fa6e",
+      "training_asset_id": "b1322389-1a37-5665-b4b0-3f46c8115d99",
+      "filing_receipt_asset_id": null
+    },
+    "response_status": 201,
+    "response": {
+      "version": 1,
+      "lines": [],
+      "service_gates": {
+        "items": [
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          },
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          }
+        ]
+      },
+      "allowed_actions": []
+    }
+  },
+  "decide_compliance_policy": {
+    "module": "M14",
+    "request": {
+      "service_scope": "model_signal_subscription",
+      "document": "business_plan_v25",
+      "revision": 1,
+      "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73",
+      "decision": "approve",
+      "reason": "synthetic_reason",
+      "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
+    },
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "lines": [],
+      "service_gates": {
+        "items": [
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          },
+          {
+            "service_scope": "model_signal_subscription",
+            "company_status": "TBD",
+            "customer_display_allowed": false,
+            "service_activation_allowed": false
+          }
+        ]
+      },
+      "allowed_actions": []
+    }
+  },
+  "get_compliance_service_gates": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [
+        {
+          "service_scope": "model_signal_subscription",
+          "company_status": "TBD",
+          "customer_display_allowed": false,
+          "service_activation_allowed": false
+        },
+        {
+          "service_scope": "model_signal_subscription",
+          "company_status": "TBD",
+          "customer_display_allowed": false,
+          "service_activation_allowed": false
+        }
+      ]
+    }
+  },
   "ingest_decision_event": {
     "module": "M05",
     "request": {

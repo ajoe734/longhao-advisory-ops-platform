@@ -44,3 +44,21 @@ No preview, browser, product server, PostgreSQL service or external provider was
 started in this VM. The source-rule recovery proof uses synthetic identities
 and the local SQLite development/test repository only; it is not an external
 integration or production-migration pass.
+
+## Current `dev` synchronization repair
+
+`origin/dev` advanced from the preceding CRM candidate base
+`709fd0248cc4c36192ba7e34fcb3dc5531684b74` to
+`603989e65c821688c131be695d36d8d7dcb6b1fc`. The published CRM candidate
+`7abeb6502b5f6eef164c35397571ab61daf4dac2` was retained; this repair is a
+normal merge, never a rebase or rewrite. The merge exposed generated-contract
+conflicts because both paths independently extended `api/build_contracts.py`:
+CRM supplies the source policy/recovery definitions and UX4-COMPLIANCE supplies
+material/policy governance definitions. The repair boundary is the generator
+input only: retain both additive blocks, then regenerate derived contracts.
+
+| Finding / acceptance item | Source basis and repair boundary | Previous state → repaired result | Command / evidence | Open limitation |
+| --- | --- | --- | --- | --- |
+| PR #76 merge conflict and generated contract composition | Parents `7abeb650` and `603989e`; `api/build_contracts.py` now retains both CRM and compliance additive definitions. Generated `openapi.yaml` and `schema-index.json` are rebuilt, not hand-merged. | Previous candidate was marked `merge_conflict`; the merged tree has no conflict markers and includes both contract inputs. | `python3 api/build_contracts.py` → 335 schemas, 192 paths, 208 operations, 61 events, 208 fixtures; `python3 scripts/check_contract_generator_parity.py`; `python3 scripts/validate_contracts.py`; `python3 scripts/validate_docs.py`; `python3 scripts/validate_sql.py`; `python3 scripts/check_public_repository.py`; `git diff --check` — all exit 0. | Provider contracts are still local/synthetic. |
+| CRM R1 recovery and UC-11–13 behavior after current-dev merge | Retained CRM public-API source-rule, source-generation and durable-recovery paths, plus combined application registry. | The branch predecessor could not be tested as a mergeable current-dev candidate; the repaired merged tree passes CRM coverage as part of the full QA suite. | `python3 -m pytest -q qa` — **159 passed**, 1 upstream TestClient deprecation warning, exit 0; `PYTHONPATH=apps/api/src python3 -m longhao_platform.main --check` — 14/14 modules loaded and 61 event contracts, exit 0. | PostgreSQL/RLS execution, browser acceptance, external providers and merge-SHA acceptance remain NOT_RUN. |
+| Admin compilation | The merged admin registry and CRM UI must compile under the approved frontend toolchain. | Not evaluated by TypeScript: the workspace lacks the compiler before application compilation starts. | `npm run build --prefix apps/admin` — exit 127, `sh: 1: tsc: not found`. | Restore the approved frontend toolchain or use hosted CI; this is explicitly BLOCKED, not a pass. |
