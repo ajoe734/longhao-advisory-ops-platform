@@ -45,7 +45,7 @@ from .domain import (
     utc_now,
     wire_time,
 )
-from .ports import EvidencePort, OwnershipCohortPort, RevenueBasisPort, SalesConversionPort
+from .ports import ConfirmedRefundBasis, EvidencePort, OwnershipCohortPort, RevenueBasisPort, SalesConversionPort
 from .repository import InMemoryRepository, StoreState
 
 
@@ -438,11 +438,15 @@ class CommissionService:
         )
         return -min(target, max(entry.award_amount - previously_adjusted, Decimal("0")))
 
+    def _confirmed_refund_basis(self, tenant_id: str, refund_id: str) -> ConfirmedRefundBasis | None:
+        lookup = getattr(self.revenue, "confirmed_refund", None)
+        return lookup(tenant_id, refund_id) if lookup is not None else None
+
     def get_refund_commission_trace(self, context: ActorContext, refund_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         self._authorize(context, {"finance_operator", "finance_checker", "commission_operator", "commission_approver"})
         refund_id = require_uuid(refund_id, "refund_id")
         correlation_id = self._correlation(correlation_id)
-        basis = self.revenue.confirmed_refund(context.tenant_id, refund_id)
+        basis = self._confirmed_refund_basis(context.tenant_id, refund_id)
         if basis is None:
             raise NotFoundError("confirmed refund evidence was not found")
 
@@ -511,8 +515,7 @@ class CommissionService:
                     field_name="attributable_recognition_id",
                 )
             draft = state.pending_adjustment_drafts.get((context.tenant_id, dedupe_key))
-            lookup = getattr(self.revenue, "confirmed_refund", None)
-            basis = lookup(context.tenant_id, refund_id) if lookup is not None else None
+            basis = self._confirmed_refund_basis(context.tenant_id, refund_id)
             if self.require_confirmed_refund or basis is not None:
                 if basis is None or draft is None or draft.prepared_by == context.actor_id:
                     raise ConflictError("the confirmed finance allocation and its maker draft are required",

@@ -39,300 +39,6 @@ tags:
 - name: M14
   description: 財會與內控稽核
 paths:
-  /finance/payments/{payment_id}/trace:
-    get:
-      operationId: get_payment_trace
-      summary: 按原付款核對應收、PSP／銀行、手續費、預收及期間收入
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: payment_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      x-module: M14
-      x-allowed-roles:
-      - finance_operator
-      - finance_checker
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.get_payment_trace
-      x-idempotency-required: false
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FinancePaymentTrace'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /finance/reconciliation-items/{item_id}/source:
-    get:
-      operationId: get_reconciliation_source
-      summary: 從差異追到清算行及原付款，如已配對
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: item_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      x-module: M14
-      x-allowed-roles:
-      - finance_operator
-      - finance_checker
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.get_reconciliation_source
-      x-idempotency-required: false
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FinanceReconciliationSource'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /finance/refunds/preview:
-    post:
-      operationId: preview_refund
-      summary: 按原付款與發票期間驗證並試算分配，保存可重驗的 SHA-256
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - $ref: '#/components/parameters/IdempotencyKey'
-      x-module: M14
-      x-allowed-roles:
-      - finance_operator
-      - service_agent
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.preview_refund
-      x-idempotency-required: true
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            Idempotency-Replayed:
-              schema:
-                type: boolean
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FinanceRefundPreview'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/RefundCreate'
-  /finance/refunds/{refund_id}/impact:
-    get:
-      operationId: get_refund_impact
-      summary: 查退款原款、制度版本、核准證據、外退回執及調帳
-      tags:
-      - M14
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: refund_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      x-module: M14
-      x-allowed-roles:
-      - finance_operator
-      - finance_checker
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m14.get_refund_impact
-      x-idempotency-required: false
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-            ETag:
-              schema:
-                type: string
-                pattern: ^"[1-9][0-9]*"$
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FinanceRefundImpact'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
-  /commissions/refunds/{refund_id}/trace:
-    get:
-      operationId: get_refund_commission_trace
-      summary: 依已確認退款追原所得、原獎金批次及補正紀錄
-      tags:
-      - M12
-      security:
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: refund_id
-        required: true
-        schema:
-          type: string
-          format: uuid
-      x-module: M12
-      x-allowed-roles:
-      - finance_operator
-      - finance_checker
-      - commission_operator
-      - commission_approver
-      x-resource-ownership: tenant_and_scope
-      x-audit-action: m12.get_refund_commission_trace
-      x-idempotency-required: false
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
-      responses:
-        '200':
-          description: 成功
-          headers:
-            X-Correlation-Id:
-              schema:
-                type: string
-                format: uuid
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/FinanceRefundCommissionTrace'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '409':
-          $ref: '#/components/responses/Error409'
-        '412':
-          $ref: '#/components/responses/Error412'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '428':
-          $ref: '#/components/responses/Error428'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
   /customers:
     post:
       operationId: create_customer
@@ -10056,6 +9762,300 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /finance/payments/{payment_id}/trace:
+    get:
+      operationId: get_payment_trace
+      summary: 按原付款核對應收、PSP／銀行、手續費、預收及期間收入
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: payment_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_payment_trace
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinancePaymentTrace'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /finance/reconciliation-items/{item_id}/source:
+    get:
+      operationId: get_reconciliation_source
+      summary: 從差異追到清算行及原付款，如已配對
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: item_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_reconciliation_source
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceReconciliationSource'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /finance/refunds/preview:
+    post:
+      operationId: preview_refund
+      summary: 按原付款與發票期間驗證並試算分配，保存可重驗的 SHA-256
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - service_agent
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.preview_refund
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceRefundPreview'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefundCreate'
+  /finance/refunds/{refund_id}/impact:
+    get:
+      operationId: get_refund_impact
+      summary: 查退款原款、制度版本、核准證據、外退回執及調帳
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: refund_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_refund_impact
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceRefundImpact'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /commissions/refunds/{refund_id}/trace:
+    get:
+      operationId: get_refund_commission_trace
+      summary: 依已確認退款追原所得、原獎金批次及補正紀錄
+      tags:
+      - M12
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: refund_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M12
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      - commission_operator
+      - commission_approver
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m12.get_refund_commission_trace
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FinanceRefundCommissionTrace'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
 components:
   securitySchemes:
     staffBearer:
@@ -16729,6 +16729,417 @@ components:
       - earned_reversal_amount
       - tax_adjustment_amount
       description: unearned_amount與earned_reversal_amount分開；獎金只扣已進計獎基礎的earned reversal。
+    FinanceSettlementSourceLine:
+      type: object
+      additionalProperties: false
+      properties:
+        import_id:
+          type: string
+          format: uuid
+        provider:
+          type: string
+          maxLength: 80
+        batch_ref:
+          type: string
+          maxLength: 160
+        settlement_date:
+          type: string
+          format: date
+        statement_asset_id:
+          type: string
+          format: uuid
+        statement_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+        provider_transaction_ref:
+          type: string
+          maxLength: 256
+        bank_line_ref:
+          type: string
+          maxLength: 256
+        gross:
+          $ref: '#/components/schemas/Money'
+        fee:
+          $ref: '#/components/schemas/Money'
+        net:
+          $ref: '#/components/schemas/Money'
+      required:
+      - import_id
+      - provider
+      - batch_ref
+      - settlement_date
+      - statement_asset_id
+      - statement_sha256
+      - provider_transaction_ref
+      - bank_line_ref
+      - gross
+      - fee
+      - net
+    FinanceTraceSettlement:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        provider_settlement_ref:
+          type: string
+          maxLength: 420
+        bank_line_ref:
+          type: string
+          maxLength: 256
+        statement_line:
+          anyOf:
+          - $ref: '#/components/schemas/FinanceSettlementSourceLine'
+          - type: 'null'
+        gross:
+          $ref: '#/components/schemas/Money'
+        fee:
+          $ref: '#/components/schemas/Money'
+        net:
+          $ref: '#/components/schemas/Money'
+      required:
+      - id
+      - provider_settlement_ref
+      - bank_line_ref
+      - statement_line
+      - gross
+      - fee
+      - net
+    FinanceTraceRecognition:
+      type: object
+      additionalProperties: false
+      properties:
+        recognition_id:
+          type: string
+          format: uuid
+        run_id:
+          type: string
+          format: uuid
+        contract_service_id:
+          type: string
+          format: uuid
+        invoice_line_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        period_start:
+          type: string
+          format: date
+        period_end:
+          type: string
+          format: date
+        original_untaxed:
+          $ref: '#/components/schemas/Money'
+      required:
+      - recognition_id
+      - run_id
+      - contract_service_id
+      - invoice_line_id
+      - period_start
+      - period_end
+      - original_untaxed
+    FinancePaymentTrace:
+      type: object
+      additionalProperties: false
+      properties:
+        payment_id:
+          type: string
+          format: uuid
+        application_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        payment_state:
+          type: string
+          maxLength: 80
+        provider:
+          type: string
+          maxLength: 80
+        provider_transaction_ref:
+          type: string
+          maxLength: 256
+        paid_at:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        payment_evidence_asset_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        original_payment:
+          $ref: '#/components/schemas/Money'
+        refunded:
+          $ref: '#/components/schemas/Money'
+        invoice:
+          anyOf:
+          - $ref: '#/components/schemas/Invoice'
+          - type: 'null'
+        invoice_number:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        settlements:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceTraceSettlement'
+        recognitions:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceTraceRecognition'
+        prepayment_remaining:
+          anyOf:
+          - $ref: '#/components/schemas/Money'
+          - type: 'null'
+        earned_reversed:
+          $ref: '#/components/schemas/Money'
+      required:
+      - payment_id
+      - application_id
+      - payment_state
+      - provider
+      - provider_transaction_ref
+      - paid_at
+      - payment_evidence_asset_id
+      - original_payment
+      - refunded
+      - invoice
+      - invoice_number
+      - settlements
+      - recognitions
+      - prepayment_remaining
+      - earned_reversed
+    FinanceReconciliationSource:
+      type: object
+      additionalProperties: false
+      properties:
+        item:
+          $ref: '#/components/schemas/ReconciliationItem'
+        statement_line:
+          anyOf:
+          - $ref: '#/components/schemas/FinanceSettlementSourceLine'
+          - type: 'null'
+        original_payment:
+          anyOf:
+          - $ref: '#/components/schemas/FinancePaymentTrace'
+          - type: 'null'
+        resolution_evidence_asset_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - item
+      - statement_line
+      - original_payment
+      - resolution_evidence_asset_id
+    FinanceRefundPreview:
+      type: object
+      additionalProperties: false
+      properties:
+        customer_id:
+          type: string
+          format: uuid
+        contract_id:
+          type: string
+          format: uuid
+        original_payment_id:
+          type: string
+          format: uuid
+        invoice_id:
+          type: string
+          format: uuid
+        invoice_number:
+          type: string
+          maxLength: 160
+        requested_amount:
+          $ref: '#/components/schemas/Money'
+        available_payment_amount:
+          $ref: '#/components/schemas/Money'
+        allocations:
+          type: array
+          items:
+            $ref: '#/components/schemas/RefundAllocation'
+        calculation_policy_version:
+          type: string
+          maxLength: 80
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        preview_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+      - customer_id
+      - contract_id
+      - original_payment_id
+      - invoice_id
+      - invoice_number
+      - requested_amount
+      - available_payment_amount
+      - allocations
+      - calculation_policy_version
+      - policy_status
+      - preview_sha256
+    FinanceTraceJournalLine:
+      type: object
+      additionalProperties: false
+      properties:
+        account_code:
+          type: string
+          maxLength: 80
+        debit:
+          $ref: '#/components/schemas/Money'
+        credit:
+          $ref: '#/components/schemas/Money'
+      required:
+      - account_code
+      - debit
+      - credit
+    FinanceTraceJournal:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        source_id:
+          type: string
+          format: uuid
+        source_type:
+          type: string
+          enum:
+          - refund
+        accounting_date:
+          type: string
+          format: date
+        lines:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceTraceJournalLine'
+      required:
+      - id
+      - source_id
+      - source_type
+      - accounting_date
+      - lines
+    FinanceRefundImpact:
+      type: object
+      additionalProperties: false
+      properties:
+        refund:
+          $ref: '#/components/schemas/Refund'
+        source:
+          $ref: '#/components/schemas/FinancePaymentTrace'
+        allocation_snapshot_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        refund_policy_version:
+          type: string
+          maxLength: 80
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        customer_request_evidence_id:
+          type: string
+          format: uuid
+        approval_evidence_asset_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 100
+        provider_receipt_asset_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        journal:
+          anyOf:
+          - $ref: '#/components/schemas/FinanceTraceJournal'
+          - type: 'null'
+      required:
+      - refund
+      - source
+      - allocation_snapshot_id
+      - refund_policy_version
+      - policy_status
+      - customer_request_evidence_id
+      - approval_evidence_asset_ids
+      - provider_receipt_asset_id
+      - journal
+    FinanceRefundCommissionEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        original_entry_id:
+          type: string
+          format: uuid
+        original_run_id:
+          type: string
+          format: uuid
+        recognition_id:
+          type: string
+          format: uuid
+        original_recipient_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        refund_earned_reversal:
+          $ref: '#/components/schemas/Money'
+        proposed_adjustment:
+          $ref: '#/components/schemas/Money'
+        adjustment:
+          anyOf:
+          - $ref: '#/components/schemas/CommissionAdjustment'
+          - type: 'null'
+      required:
+      - original_entry_id
+      - original_run_id
+      - recognition_id
+      - original_recipient_id
+      - refund_earned_reversal
+      - proposed_adjustment
+      - adjustment
+    FinanceRefundCommissionTrace:
+      type: object
+      additionalProperties: false
+      properties:
+        refund_id:
+          type: string
+          format: uuid
+        allocation_snapshot_id:
+          type: string
+          format: uuid
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/FinanceRefundCommissionEntry'
+        affected_recognition_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 100
+      required:
+      - refund_id
+      - allocation_snapshot_id
+      - items
+      - affected_recognition_ids
     RefundCreate:
       type: object
       additionalProperties: false
@@ -18465,414 +18876,3 @@ components:
       - field
       - code
       - message
-    FinanceSettlementSourceLine:
-      type: object
-      additionalProperties: false
-      properties:
-        import_id:
-          type: string
-          format: uuid
-        provider:
-          type: string
-          maxLength: 80
-        batch_ref:
-          type: string
-          maxLength: 160
-        settlement_date:
-          type: string
-          format: date
-        statement_asset_id:
-          type: string
-          format: uuid
-        statement_sha256:
-          type: string
-          pattern: ^[a-f0-9]{64}$
-        provider_transaction_ref:
-          type: string
-          maxLength: 256
-        bank_line_ref:
-          type: string
-          maxLength: 256
-        gross:
-          $ref: '#/components/schemas/Money'
-        fee:
-          $ref: '#/components/schemas/Money'
-        net:
-          $ref: '#/components/schemas/Money'
-      required:
-      - import_id
-      - provider
-      - batch_ref
-      - settlement_date
-      - statement_asset_id
-      - statement_sha256
-      - provider_transaction_ref
-      - bank_line_ref
-      - gross
-      - fee
-      - net
-    FinanceTraceSettlement:
-      type: object
-      additionalProperties: false
-      properties:
-        id:
-          type: string
-          format: uuid
-        provider_settlement_ref:
-          type: string
-          maxLength: 420
-        bank_line_ref:
-          type: string
-          maxLength: 256
-        statement_line:
-          anyOf:
-          - $ref: '#/components/schemas/FinanceSettlementSourceLine'
-          - type: 'null'
-        gross:
-          $ref: '#/components/schemas/Money'
-        fee:
-          $ref: '#/components/schemas/Money'
-        net:
-          $ref: '#/components/schemas/Money'
-      required:
-      - id
-      - provider_settlement_ref
-      - bank_line_ref
-      - statement_line
-      - gross
-      - fee
-      - net
-    FinanceTraceRecognition:
-      type: object
-      additionalProperties: false
-      properties:
-        recognition_id:
-          type: string
-          format: uuid
-        run_id:
-          type: string
-          format: uuid
-        contract_service_id:
-          type: string
-          format: uuid
-        invoice_line_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        period_start:
-          type: string
-          format: date
-        period_end:
-          type: string
-          format: date
-        original_untaxed:
-          $ref: '#/components/schemas/Money'
-      required:
-      - recognition_id
-      - run_id
-      - contract_service_id
-      - invoice_line_id
-      - period_start
-      - period_end
-      - original_untaxed
-    FinancePaymentTrace:
-      type: object
-      additionalProperties: false
-      properties:
-        payment_id:
-          type: string
-          format: uuid
-        application_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        payment_state:
-          type: string
-          maxLength: 80
-        provider:
-          type: string
-          maxLength: 80
-        provider_transaction_ref:
-          type: string
-          maxLength: 256
-        paid_at:
-          anyOf:
-          - type: string
-            format: date-time
-            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
-            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
-          - type: 'null'
-        payment_evidence_asset_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        original_payment:
-          $ref: '#/components/schemas/Money'
-        refunded:
-          $ref: '#/components/schemas/Money'
-        invoice:
-          anyOf:
-          - $ref: '#/components/schemas/Invoice'
-          - type: 'null'
-        invoice_number:
-          anyOf:
-          - type: string
-            maxLength: 160
-          - type: 'null'
-        settlements:
-          type: array
-          items:
-            $ref: '#/components/schemas/FinanceTraceSettlement'
-        recognitions:
-          type: array
-          items:
-            $ref: '#/components/schemas/FinanceTraceRecognition'
-        prepayment_remaining:
-          anyOf:
-          - $ref: '#/components/schemas/Money'
-          - type: 'null'
-        earned_reversed:
-          $ref: '#/components/schemas/Money'
-      required:
-      - payment_id
-      - application_id
-      - payment_state
-      - provider
-      - provider_transaction_ref
-      - paid_at
-      - payment_evidence_asset_id
-      - original_payment
-      - refunded
-      - invoice
-      - invoice_number
-      - settlements
-      - recognitions
-      - prepayment_remaining
-      - earned_reversed
-    FinanceReconciliationSource:
-      type: object
-      additionalProperties: false
-      properties:
-        item:
-          $ref: '#/components/schemas/ReconciliationItem'
-        statement_line:
-          anyOf:
-          - $ref: '#/components/schemas/FinanceSettlementSourceLine'
-          - type: 'null'
-        original_payment:
-          anyOf:
-          - $ref: '#/components/schemas/FinancePaymentTrace'
-          - type: 'null'
-        resolution_evidence_asset_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-      required:
-      - item
-      - statement_line
-      - original_payment
-      - resolution_evidence_asset_id
-    FinanceRefundPreview:
-      type: object
-      additionalProperties: false
-      properties:
-        customer_id:
-          type: string
-          format: uuid
-        contract_id:
-          type: string
-          format: uuid
-        original_payment_id:
-          type: string
-          format: uuid
-        invoice_id:
-          type: string
-          format: uuid
-        invoice_number:
-          type: string
-          maxLength: 160
-        requested_amount:
-          $ref: '#/components/schemas/Money'
-        available_payment_amount:
-          $ref: '#/components/schemas/Money'
-        allocations:
-          type: array
-          items:
-            $ref: '#/components/schemas/RefundAllocation'
-        calculation_policy_version:
-          type: string
-          maxLength: 80
-        policy_status:
-          type: string
-          enum:
-          - TBD
-        preview_sha256:
-          type: string
-          pattern: ^[a-f0-9]{64}$
-      required:
-      - customer_id
-      - contract_id
-      - original_payment_id
-      - invoice_id
-      - invoice_number
-      - requested_amount
-      - available_payment_amount
-      - allocations
-      - calculation_policy_version
-      - policy_status
-      - preview_sha256
-    FinanceTraceJournalLine:
-      type: object
-      additionalProperties: false
-      properties:
-        account_code:
-          type: string
-          maxLength: 80
-        debit:
-          $ref: '#/components/schemas/Money'
-        credit:
-          $ref: '#/components/schemas/Money'
-      required:
-      - account_code
-      - debit
-      - credit
-    FinanceTraceJournal:
-      type: object
-      additionalProperties: false
-      properties:
-        id:
-          type: string
-          format: uuid
-        source_id:
-          type: string
-          format: uuid
-        source_type:
-          type: string
-          enum:
-          - refund
-        accounting_date:
-          type: string
-          format: date
-        lines:
-          type: array
-          items:
-            $ref: '#/components/schemas/FinanceTraceJournalLine'
-      required:
-      - id
-      - source_id
-      - source_type
-      - accounting_date
-      - lines
-    FinanceRefundImpact:
-      type: object
-      additionalProperties: false
-      properties:
-        refund:
-          $ref: '#/components/schemas/Refund'
-        source:
-          $ref: '#/components/schemas/FinancePaymentTrace'
-        allocation_snapshot_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        refund_policy_version:
-          type: string
-          maxLength: 80
-        policy_status:
-          type: string
-          enum:
-          - TBD
-        customer_request_evidence_id:
-          type: string
-          format: uuid
-        approval_evidence_asset_ids:
-          type: array
-          items:
-            type: string
-            format: uuid
-          minItems: 0
-          maxItems: 100
-        provider_receipt_asset_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        journal:
-          anyOf:
-          - $ref: '#/components/schemas/FinanceTraceJournal'
-          - type: 'null'
-      required:
-      - refund
-      - source
-      - allocation_snapshot_id
-      - refund_policy_version
-      - policy_status
-      - customer_request_evidence_id
-      - approval_evidence_asset_ids
-      - provider_receipt_asset_id
-      - journal
-    FinanceRefundCommissionEntry:
-      type: object
-      additionalProperties: false
-      properties:
-        original_entry_id:
-          type: string
-          format: uuid
-        original_run_id:
-          type: string
-          format: uuid
-        recognition_id:
-          type: string
-          format: uuid
-        original_recipient_id:
-          anyOf:
-          - type: string
-            format: uuid
-          - type: 'null'
-        refund_earned_reversal:
-          $ref: '#/components/schemas/Money'
-        proposed_adjustment:
-          $ref: '#/components/schemas/Money'
-        adjustment:
-          anyOf:
-          - $ref: '#/components/schemas/CommissionAdjustment'
-          - type: 'null'
-      required:
-      - original_entry_id
-      - original_run_id
-      - recognition_id
-      - original_recipient_id
-      - refund_earned_reversal
-      - proposed_adjustment
-      - adjustment
-    FinanceRefundCommissionTrace:
-      type: object
-      additionalProperties: false
-      properties:
-        refund_id:
-          type: string
-          format: uuid
-        allocation_snapshot_id:
-          type: string
-          format: uuid
-        items:
-          type: array
-          items:
-            $ref: '#/components/schemas/FinanceRefundCommissionEntry'
-        affected_recognition_ids:
-          type: array
-          items:
-            type: string
-            format: uuid
-          minItems: 0
-          maxItems: 100
-      required:
-      - refund_id
-      - allocation_snapshot_id
-      - items
-      - affected_recognition_ids
