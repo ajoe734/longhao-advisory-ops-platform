@@ -24,6 +24,7 @@ _IDEMPOTENT_COMMANDS = {
     "receive_aml_screening",
     "add_aml_case_action",
     "decide_aml_case",
+    "refer_third_party_payment",
 }
 
 
@@ -103,9 +104,16 @@ class M04Controller:
             )
         if operation_id == "list_aml_cases":
             return self.service.list_aml_cases(
-                context, state_filter=query.get("state"), cursor=query.get("cursor"),
+                context, state_filter=query.get("state"), reference=query.get("reference"), cursor=query.get("cursor"),
                 limit=self._limit(query.get("limit")), as_of=self._as_of(query.get("as_of")), correlation_id=correlation_id,
             )
+        if operation_id == "list_aml_check_statuses":
+            return self.service.list_aml_check_statuses(
+                context, application_id=query.get("application_id"), cursor=query.get("cursor"),
+                limit=self._limit(query.get("limit")), correlation_id=correlation_id,
+            )
+        if operation_id == "refer_third_party_payment":
+            return self.service.refer_third_party_payment(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_aml_case":
             return self.service.get_aml_case(context, path["aml_case_id"], correlation_id=correlation_id)
         if operation_id == "add_aml_case_action":
@@ -148,6 +156,8 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/applications/{application_id}/aml-declarations", "submit_aml_declaration"),
     ("POST", "/aml/screenings", "start_aml_screening"),
     ("POST", "/webhooks/aml-screenings", "receive_aml_screening"),
+    ("GET", "/aml/check-statuses", "list_aml_check_statuses"),
+    ("POST", "/aml/payment-referrals", "refer_third_party_payment"),
     ("GET", "/aml/cases", "list_aml_cases"),
     ("GET", "/aml/cases/{aml_case_id}", "get_aml_case"),
     ("POST", "/aml/cases/{aml_case_id}/actions", "add_aml_case_action"),
