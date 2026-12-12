@@ -22,6 +22,16 @@ export function PaymentDetails({ trace }: { trace: PaymentTrace }) {
       <dt>原契約</dt><dd>{trace.invoice ? <a href={"#/contracts/" + trace.invoice.contract_id}>{trace.invoice.contract_id}</a> : "未連結"}</dd>
       <dt>預收餘額／累計退款／已認列沖回</dt><dd>{money(trace.prepayment_remaining)} ／ {money(trace.refunded)} ／ {money(trace.earned_reversed)}</dd>
     </dl>
+    {trace.invoice && <details>
+      <summary>原發票明細</summary>
+      <table className="m14-table-scroll">
+        <thead><tr><th>發票明細</th><th>契約履約期間</th><th>未稅應收</th><th>原稅額</th></tr></thead>
+        <tbody>{trace.invoice.lines.map(row => <tr key={row.invoice_line_id}>
+          <td>{row.invoice_line_id}</td><td>{row.service_period_start} 至 {row.service_period_end}</td>
+          <td>{money(row.untaxed_service_amount)}</td><td>{money(row.tax_amount)}</td>
+        </tr>)}</tbody>
+      </table>
+    </details>}
     {trace.settlements.length === 0 && <p>無清算紀錄。</p>}
     {trace.settlements.map(row => <details key={row.id}>
       <summary>清算 {row.bank_line_ref} · 淨額 {money(row.net)}</summary>

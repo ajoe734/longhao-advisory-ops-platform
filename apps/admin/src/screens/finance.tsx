@@ -291,6 +291,10 @@ export function FinanceRevenueScreen({ fetcher }: ScreenProps) {
 }
 
 export function FinanceCloseScreen({ fetcher }: ScreenProps) {
+  const [id, setId] = useState("");
+  const { record, error, reload } = useFinanceRecord<AccountingExport>(
+    fetcher, id ? "/finance/accounting-exports/" + encodeURIComponent(id) : null,
+  );
   return <>
     <section className="panel">
       <h2>月結就緒</h2>
@@ -307,6 +311,15 @@ export function FinanceCloseScreen({ fetcher }: ScreenProps) {
     </section>
     <section className="panel">
       <h2>會計匯出與外部回執</h2>
+      <Lookup label="會計匯出 ID" load={value => value === id ? reload() : setId(value)} />
+      <ActionError error={error} />
+      {record && <dl>
+        <dt>匯出</dt><dd>{record.value.id} · {record.value.state} · {record.value.entry_count} 筆</dd>
+        <dt>帳戶／稅務映射</dt><dd>{record.value.account_mapping_version} ／ {record.value.tax_mapping_version}</dd>
+        <dt>借貸合計</dt><dd>{money(record.value.debit_total)} ／ {money(record.value.credit_total)}</dd>
+        <dt>資產／SHA-256</dt><dd>{record.value.export_asset_id ?? "—"}<br /><code>{record.value.export_sha256 ?? "—"}</code></dd>
+        <dt>外部回執</dt><dd>{record.value.acknowledgement_ref ?? "待外部回執"}</dd>
+      </dl>}
       <List<AccountingExport> fetcher={fetcher} path="/finance/accounting-exports">{items =>
         <table className="m14-table-scroll">
           <thead><tr><th>匯出</th><th>狀態</th><th>借貸合計</th><th>匯出摘要／外部回執</th></tr></thead>
