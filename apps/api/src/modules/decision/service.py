@@ -4,7 +4,6 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
-from threading import RLock
 from typing import Any, Callable
 from uuid import uuid4
 
@@ -12,6 +11,7 @@ from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.pantheon_intake.domain import canonical_hash, wire_time
 
 from .intake import DecisionIntake, MemberSourceQuarantined, PortfolioSource
+from .repository import DecisionStore, InMemoryDecisionRepository
 
 READ_ROLES = frozenset({"analyst", "analyst_reviewer", "research_supervisor"})
 WRITE_ROLES = frozenset({"analyst", "research_supervisor"})
@@ -72,7 +72,7 @@ class DecisionInbox:
         handoff: Callable[[DecisionCase, str], tuple[str, str]],
         eligible_analysts: Callable[[DecisionCase], list[dict[str, str]]],
         assign: Callable[[DecisionCase, Principal, str, str, str], None],
-        *, clock: Callable[[], datetime] = utc_now,
+        *, clock: Callable[[], datetime] = utc_now, repository: Any | None = None,
     ) -> None:
         self.intake = intake
         self._find_research = find_research
@@ -80,26 +80,21 @@ class DecisionInbox:
         self._eligible_analysts = eligible_analysts
         self._assign = assign
         self._clock = clock
-        self._lock = RLock()
-        self._cases: dict[str, DecisionCase] = {}
-        self._events: dict[tuple[str, str], DecisionCase] = {}
-        self._ingest_keys: dict[tuple[str, str, str], tuple[str, str]] = {}
-        self._source_quarantine: dict[tuple[str, str, str], dict[str, Any]] = {}
-        self._receipts: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
+        self.repository = repository or InMemoryDecisionRepository()
 
     def ingest(
         self, tenant: str, actor: str, event: dict[str, Any], key: str, correlation_id: str,
     ) -> tuple[dict[str, Any], bool]:
         event_id, digest = event["event_id"], event["payload_sha256"]
         request_key = (tenant, actor, key)
-        with self._lock:
-            previous = self._ingest_keys.get(request_key)
+        def transaction(store: DecisionStore) -> tuple[dict[str, Any] | None, bool, tuple[int, str, str] | None]:
+            previous = store.ingest_keys.get(request_key)
             if previous and previous[0] != event_id:
                 raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他事件。")
             now = self._clock()
             quarantine_key = (tenant, event_id, digest)
             self.intake.verify_payload_hash(event)
-            case = self._events.get((tenant, event_id))
+            case = store.events.get((tenant, event_id))
             if case is not None and case.event["payload_sha256"] == digest:
                 # An authenticated replay returns the original receipt even
                 # after the member's live entitlement or authorization ends.
@@ -110,12 +105,14 @@ class DecisionInbox:
                 try:
                     source = self.intake.verify_source(tenant, actor, event, now)
                 except MemberSourceQuarantined as exc:
-                    self._source_quarantine.setdefault(quarantine_key, {
-                        "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
-                        "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
-                    })
-                    self._ingest_keys.setdefault(request_key, (event_id, digest))
-                    raise
+                    if quarantine_key not in store.source_quarantine:
+                        store.source_quarantine[quarantine_key] = {
+                            "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
+                            "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
+                        }
+                        self._record_quarantine(store, tenant, event_id, actor, exc.code, now, correlation_id)
+                    store.ingest_keys.setdefault(request_key, (event_id, digest))
+                    return None, False, (exc.status, exc.code, exc.detail)
             if case is not None and case.event["payload_sha256"] != digest:
                 if digest not in case.conflicts:
                     case.conflicts[digest] = {
@@ -124,38 +121,44 @@ class DecisionInbox:
                     }
                     case.version += 1
                     case.updated_at = now
-                    case.record("quarantine", actor, "pantheon_adapter", "research_supervisor", digest, now, correlation_id)
-                self._ingest_keys.setdefault(request_key, (event_id, digest))
-                raise PlatformError(409, "DECISION_HASH_CONFLICT", "同一事件的不同雜湊已隔離，保留原始事件。")
+                    self._record_change(store, case, "quarantine", actor, "pantheon_adapter", "research_supervisor", digest, now, correlation_id)
+                store.ingest_keys.setdefault(request_key, (event_id, digest))
+                return None, False, (409, "DECISION_HASH_CONFLICT", "同一事件的不同雜湊已隔離，保留原始事件。")
             if previous and previous[1] != digest:
                 raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他內容。")
             duplicate = case is not None
             if case is None:
                 changes = self.intake.validate_new(source, event, now)
                 case = DecisionCase(str(uuid4()), source, deepcopy(event), changes, now, now)
-                case.record("receive", actor, "pantheon_adapter", "analyst", None, now, correlation_id)
-                self._cases[case.id] = self._events[(tenant, event_id)] = case
-            self._ingest_keys[request_key] = (event_id, digest)
-            if quarantine_key in self._source_quarantine:
-                self._source_quarantine[quarantine_key]["resolved_at"] = wire_time(now)
+                self._record_change(store, case, "receive", actor, "pantheon_adapter", "analyst", None, now, correlation_id)
+                store.cases[case.id] = store.events[(tenant, event_id)] = case
+            store.ingest_keys[request_key] = (event_id, digest)
+            if quarantine_key in store.source_quarantine:
+                store.source_quarantine[quarantine_key]["resolved_at"] = wire_time(now)
             return {
                 "decision_case_id": case.id, "event_id": event_id, "payload_sha256": digest,
                 "status": "duplicate" if duplicate else "accepted", "received_at": wire_time(case.received_at),
-            }, duplicate
+            }, duplicate, None
+
+        value, duplicate, error = self.repository.atomic(transaction)
+        if error is not None:
+            raise PlatformError(*error)
+        assert value is not None
+        return value, duplicate
 
     def list_cases(
         self, principal: Principal, kind: str | None, search: str, review_id: str | None, after: str | None, limit: int,
     ) -> dict[str, Any]:
         self._require_role(principal, READ_ROLES)
-        with self._lock:
+        def read(store: DecisionStore) -> dict[str, Any]:
             matches = [
-                case for case in reversed(self._cases.values())
+                case for case in reversed(store.cases.values())
                 if case.source.visible_to(principal) and (kind is None or case.source.kind == kind)
                 and (review_id is None or case.review_case_id == review_id)
                 and self._matches_search(case, search.casefold())
             ]
             source_quarantine = [
-                row for (tenant, event_id, _), row in reversed(self._source_quarantine.items())
+                row for (tenant, event_id, _), row in reversed(store.source_quarantine.items())
                 if tenant == str(principal.tenant_id) and "research_supervisor" in principal.roles
                 and kind != "model" and review_id is None and search.casefold() in event_id
             ]
@@ -171,11 +174,13 @@ class DecisionInbox:
                 if index is None:
                     raise PlatformError(422, "DECISION_CURSOR_INVALID", "請以相同篩選條件重新讀取清單。")
                 matches = matches[index + 1:]
-            return deepcopy({
+            return {
                 "items": [case.summary() for case in matches[:limit]],
                 "next_after_id": matches[limit - 1].id if len(matches) > limit else None,
                 "counts": counts, "source_quarantine": source_quarantine[:50],
-            })
+            }
+
+        return self.repository.read(read)
 
     @staticmethod
     def _matches_search(case: DecisionCase, search: str) -> bool:
@@ -186,8 +191,7 @@ class DecisionInbox:
 
     def get_case(self, principal: Principal, case_id: str) -> dict[str, Any]:
         self._require_role(principal, READ_ROLES)
-        with self._lock:
-            return self._view(self._stored_case(principal, case_id), principal)
+        return self.repository.read(lambda store: self._view(self._stored_case(store, principal, case_id), principal))
 
     def act(
         self, principal: Principal, case_id: str, body: dict[str, Any], expected_version: int,
@@ -207,9 +211,9 @@ class DecisionInbox:
         ):
             raise PlatformError(422, "DECISION_ACTION_INVALID", "請填寫操作原因及該操作要求的研究版本或分析師。")
 
-        with self._lock:
-            case = self._stored_case(principal, case_id)
-            prior = self._receipts.get(receipt_key)
+        def transaction(store: DecisionStore) -> tuple[dict[str, Any], bool]:
+            case = self._stored_case(store, principal, case_id)
+            prior = store.receipts.get(receipt_key)
             if prior:
                 if prior[0] != fingerprint:
                     raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他操作。")
@@ -251,18 +255,56 @@ class DecisionInbox:
             case.version += 1
             case.updated_at = now
             next_role = "pantheon_adapter" if action in {"request_evidence", "return_to_source"} else "analyst"
-            case.record(action, actor, role, next_role, reason, now, correlation_id)
+            self._record_change(store, case, action, actor, role, next_role, reason, now, correlation_id)
             # Read dependencies before the handoff or on the next GET, so a read failure
             # cannot turn a committed staff action into an ambiguous HTTP response.
             value = self._view(case, principal, research=research if research is not None else [])
-            self._receipts[receipt_key] = (fingerprint, value)
-            return deepcopy(value), False
+            store.receipts[receipt_key] = (fingerprint, value)
+            return value, False
 
-    def _stored_case(self, principal: Principal, case_id: str) -> DecisionCase:
-        case = self._cases.get(case_id)
+        return self.repository.atomic(transaction)
+
+    def _stored_case(self, store: DecisionStore, principal: Principal, case_id: str) -> DecisionCase:
+        case = store.cases.get(case_id)
         if case is None or not case.source.visible_to(principal):
             raise PlatformError(404, "DECISION_CASE_NOT_FOUND", "找不到決策案件。")
         return case
+
+    def _record_change(
+        self, store: DecisionStore, case: DecisionCase, action: str, actor: str, role: str, next_role: str | None,
+        reason: str | None, when: datetime, correlation_id: str,
+    ) -> None:
+        case.record(action, actor, role, next_role, reason, when, correlation_id)
+        audit_id, outbox_id = str(uuid4()), str(uuid4())
+        recorded_at = wire_time(when)
+        store.audit_events.append({
+            "id": audit_id, "tenant_id": case.source.tenant_id, "decision_case_id": case.id, "event_id": case.event["event_id"],
+            "action": action, "actor_id": actor, "actor_role": role, "correlation_id": correlation_id,
+            "recorded_at": recorded_at,
+        })
+        payload = {
+            "decision_case_id": case.id, "action": action, "state": case.state, "actor_role": role,
+            "conflict_pending": case.conflict_pending,
+        }
+        store.outbox[outbox_id] = {
+            "event_id": outbox_id, "event_type": "decision.case_changed", "schema_version": "1.0.0",
+            "tenant_id": case.source.tenant_id, "producer": "M05", "aggregate_type": "decision_case",
+            "aggregate_id": case.id, "aggregate_version": case.version, "sequence_no": len(case.timeline),
+            "occurred_at": recorded_at, "emitted_at": recorded_at, "correlation_id": correlation_id,
+            "causation_id": None, "idempotency_key": f"decision:{case.id}:{case.version}:{action}",
+            "classification": "research_confidential", "payload_sha256": canonical_hash(payload), "payload": payload,
+        }
+
+    @staticmethod
+    def _record_quarantine(
+        store: DecisionStore, tenant_id: str, event_id: str, actor: str, reason_code: str, when: datetime,
+        correlation_id: str,
+    ) -> None:
+        store.audit_events.append({
+            "id": str(uuid4()), "tenant_id": tenant_id, "decision_case_id": None, "event_id": event_id,
+            "action": "source_quarantine", "actor_id": actor, "actor_role": "pantheon_adapter",
+            "reason_code": reason_code, "correlation_id": correlation_id, "recorded_at": wire_time(when),
+        })
 
     def _view(
         self, case: DecisionCase, principal: Principal, *, research: list[dict[str, Any]] | None = None,

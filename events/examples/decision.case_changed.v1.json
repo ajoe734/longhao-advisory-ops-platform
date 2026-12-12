@@ -1,0 +1,25 @@
+{
+  "event_id": "9d4f9aa1-bb81-5d97-8f41-c95b4922ed3d",
+  "event_type": "decision.case_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M05",
+  "aggregate_type": "decision_case",
+  "aggregate_id": "2a4dbf05-0333-5b45-8c31-5c3e49bcb5c1",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "decision.case_changed:synthetic-1",
+  "classification": "research_confidential",
+  "payload_sha256": "ddaf06bfe533d01843cf9e6709c2eaedbef21882dfefdedf1855622f09ad38b6",
+  "payload": {
+    "decision_case_id": "2a4dbf05-0333-5b45-8c31-5c3e49bcb5c1",
+    "action": "receive",
+    "state": "received",
+    "actor_role": "pantheon_adapter",
+    "conflict_pending": false
+  }
+}

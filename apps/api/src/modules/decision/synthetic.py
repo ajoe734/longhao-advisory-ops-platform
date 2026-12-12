@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import os
 from uuid import NAMESPACE_URL, uuid5
 
 from longhao_platform.app import PlatformRuntime
@@ -14,6 +15,7 @@ from modules.pantheon_intake.ports import WebhookSignaturePort
 from .http import create_router
 from .intake import DecisionIntake, PortfolioSource
 from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
+from .repository import SQLiteDecisionRepository
 from .research import SyntheticResearch
 from .service import DecisionInbox
 
@@ -28,7 +30,7 @@ class SyntheticMemberPortfolioLookup:
 
 def register(
     runtime: PlatformRuntime, world: SyntheticWorld, verifier: WebhookSignaturePort, key_id: str,
-    *, member_lookup: MemberPortfolioLookup | None = None,
+    *, member_lookup: MemberPortfolioLookup | None = None, repository: SQLiteDecisionRepository | None = None,
 ) -> None:
     actor_id = str(uuid5(NAMESPACE_URL, f"longhao:pantheon-adapter:{key_id}"))
     research_team = frozenset(str(persona.id) for persona in PERSONAS if persona.key in {
@@ -61,9 +63,14 @@ def register(
 
     research = SyntheticResearch(world)
     intake = DecisionIntake([model], evidence_exists, lookup, actor_id, {(world.tenant_id, member_ref): research_team})
+    repository = repository or SQLiteDecisionRepository(os.getenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:"))
     inbox = DecisionInbox(
-        intake, research.find_shared, research.handoff, research.eligible_analysts, research.assign,
+        intake, research.find_shared, research.handoff, research.eligible_analysts, research.assign, repository=repository,
     )
+    # Exposed only to the synthetic composition and restart-recovery tests; no
+    # HTTP handler reads this attribute as an authority source.
+    runtime.decision_inbox = inbox
+    runtime.decision_repository = repository
     _seed_inbox(inbox, world, model)
     if member_lookup is None:
         member = PortfolioSource(
@@ -95,4 +102,6 @@ def _seed_inbox(inbox: DecisionInbox, world: SyntheticWorld, source: PortfolioSo
     }
     event["payload_sha256"] = canonical_hash(event)
     correlation_id = str(uuid5(NAMESPACE_URL, f"longhao:decision-demo:{event['event_id']}"))
+    if inbox.repository.has_event(world.tenant_id, event["event_id"]):
+        return
     inbox.ingest(world.tenant_id, source.integration_actor_id, event, f"demo:{event['event_id']}", correlation_id)

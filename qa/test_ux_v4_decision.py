@@ -180,8 +180,16 @@ def test_member_binding_missing_and_mismatch_are_isolated_and_recoverable(platfo
         missing_binding = post_event(client, template, key="recover-same-event")
         assert missing_binding.status_code == 409
         assert missing_binding.json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
-    assert received_keys == [(world.tenant_id, source)]
+        duplicate_missing = post_event(client, template, key="recover-same-event-new-key")
+        assert duplicate_missing.status_code == 409
+        assert duplicate_missing.json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
+    assert received_keys == [(world.tenant_id, source), (world.tenant_id, source)]
     assert not client.get(CASES, params={"q": template["event_id"]}, headers=identity()).json()["items"]
+    quarantines = [
+        row for row in client.app.state.runtime.decision_repository.snapshot().audit_events
+        if row["event_id"] == template["event_id"] and row["action"] == "source_quarantine"
+    ]
+    assert len(quarantines) == 1
 
     for field, value in (("owner_ref", str(uuid4())), ("agent_ref", "SPOOFED"), ("agent_ref_version", "wrong")):
         event = {**template, "event_id": str(uuid4()), "portfolio": {**template["portfolio"], field: value}}
@@ -396,3 +404,64 @@ def test_member_binding_version_change_blocks_further_handoff(platform, monkeypa
     denied = action(client, opened, "supplement")
     assert denied.status_code == 409 and denied.json()["code"] == "DECISION_MEMBER_BINDING_CHANGED"
     assert world.modules["M06"].repository.snapshot().cases == {}
+
+
+def test_sqlite_restart_preserves_case_receipts_quarantine_role_history_audit_and_outbox(tmp_path, monkeypatch):
+    """P1 regression: exercise the public HTTP router across a fresh runtime.
+
+    The test does not seed or inspect a copied business table.  It posts a
+    signed event, changes its state, restarts the complete platform, then uses
+    the same router to prove that original receipts and an isolated hash conflict
+    survived.  The final narrow snapshot checks the transaction's audit/outbox
+    evidence rather than treating a mock response as persistence proof.
+    """
+    database_path = tmp_path / "m05-decision-inbox.sqlite"
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", str(database_path))
+
+    runtime_one = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime_one)) as client_one:
+        event = event_from(client_one, "model")
+        accepted = post_event(client_one, event, key="restart-intake-receipt")
+        assert accepted.status_code == 202, accepted.text
+        case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+        opened = action(client_one, client_one.get(case_url, headers=identity()), "take", key="restart-action-receipt")
+        assert opened.status_code == 200 and opened.json()["state"] == "opened"
+        initial_case_id = opened.json()["id"]
+        initial_timeline = opened.json()["timeline"]
+
+    runtime_two = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime_two)) as client_two:
+        recovered = client_two.get(f"{CASES}/{initial_case_id}", headers=identity())
+        assert recovered.status_code == 200
+        assert recovered.json()["state"] == "opened"
+        assert recovered.json()["timeline"] == initial_timeline
+
+        replay = action(client_two, opened, "take", key="restart-action-receipt")
+        assert replay.status_code == 200
+        assert replay.headers["idempotency-replayed"] == "true"
+        assert replay.json() == opened.json()
+        duplicated = post_event(client_two, event, key="restart-new-ingest-key")
+        assert duplicated.status_code == 202
+        assert duplicated.headers["idempotency-replayed"] == "true"
+        assert duplicated.json() == {**accepted.json(), "status": "duplicate"}
+
+        conflict = post_event(client_two, {**event, "event_version": 2, "rationale": "重啟後異版內容"})
+        assert conflict.status_code == 409 and conflict.json()["code"] == "DECISION_HASH_CONFLICT"
+        quarantined = client_two.get(f"{CASES}/{initial_case_id}", headers=identity())
+        assert quarantined.json()["conflict_pending"] is True
+        assert quarantined.json()["allowed_actions"] == []
+
+    runtime_three = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime_three)) as client_three:
+        retained = client_three.get(f"{CASES}/{initial_case_id}", headers=identity("research-supervisor"))
+        assert retained.json()["conflict_pending"] is True
+        resolved = action(client_three, retained, "retain_original", actor="research-supervisor", key="restart-resolve-receipt")
+        assert resolved.status_code == 200 and resolved.json()["conflict_pending"] is False
+        snapshot = runtime_three.decision_repository.snapshot()
+        assert len(snapshot.cases) >= 3  # two deterministic demo cases plus this accepted case
+        analyst = PERSONAS_BY_KEY["analyst"].principal()
+        assert (str(analyst.tenant_id), str(analyst.actor_id), "restart-action-receipt") in snapshot.receipts
+        assert any(row["decision_case_id"] == initial_case_id and row["action"] == "retain_original" for row in snapshot.audit_events)
+        case_outbox = [row for row in snapshot.outbox.values() if row["aggregate_id"] == initial_case_id]
+        assert {row["payload"]["action"] for row in case_outbox} >= {"receive", "take", "quarantine", "retain_original"}
+        assert all(row["payload_sha256"] == canonical_hash(row["payload"]) for row in case_outbox)
