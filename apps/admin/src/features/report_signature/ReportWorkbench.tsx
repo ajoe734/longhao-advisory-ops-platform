@@ -4,11 +4,14 @@ import { isAllowed } from "./viewState";
 
 const STEPS = ["draft", "in_review", "changes_requested", "ready_to_sign", "signature_pending", "signed"] as const;
 
-export function ReportWorkbench({ state, onReload, onOpenVersion, onFreeze }: {
+export function ReportWorkbench({ state, onReload, onOpenVersion, onFreeze, pageNumber, onNextPage, onPreviousPage }: {
   state: ViewState<ReportWorkbenchModel>;
   onReload: () => void;
   onOpenVersion: (versionId: string) => void;
   onFreeze: (versionId: string) => void;
+  pageNumber: number;
+  onNextPage: (cursor: string) => void;
+  onPreviousPage: (() => void) | null;
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正式報告工作台載入中…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此報告不存在或不在你的授權範圍。</p></main>;
@@ -48,6 +51,11 @@ export function ReportWorkbench({ state, onReload, onOpenVersion, onFreeze }: {
           </li>
         ))}
       </ol>
+      <nav aria-label="報告版本分頁">
+        <p role="status">版本清單第 {pageNumber} 頁；資料快照：{model.version_page.as_of}{model.version_page.total_estimate != null ? `；約 ${model.version_page.total_estimate} 筆` : ""}</p>
+        <button disabled={!onPreviousPage} onClick={() => onPreviousPage?.()}>上一頁</button>
+        <button disabled={!model.version_page.next_cursor} onClick={() => model.version_page.next_cursor && onNextPage(model.version_page.next_cursor)}>下一頁</button>
+      </nav>
     </section>
     {latest && !STEPS.includes(latest.state as typeof STEPS[number]) && (
       <p role="status">目前版本狀態（{latest.state}）不在一般簽署前流程內，請查看覆核或撤銷紀錄。</p>

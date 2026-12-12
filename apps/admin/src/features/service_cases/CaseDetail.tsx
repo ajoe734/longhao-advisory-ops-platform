@@ -1,21 +1,28 @@
 import React from "react";
-import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, ServiceCase, ViewState } from "./types";
+import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 export interface CaseDetailModel {
   case: ServiceCase;
-  interactions: CaseInteractionTimelineItem[];
-  responses: CaseResponseTimelineItem[];
+  interactions: Page<CaseInteractionTimelineItem>;
+  responses: Page<CaseResponseTimelineItem>;
 }
 
 export function CaseDetail({
   state, onReload, onEscalate, onResolve, onDraftResponse,
+  interactionPageNumber, responsePageNumber, onNextInteractionPage, onPreviousInteractionPage, onNextResponsePage, onPreviousResponsePage,
 }: {
   state: ViewState<CaseDetailModel>;
   onReload: () => void;
   onEscalate: () => void;
   onResolve: () => void;
   onDraftResponse: () => void;
+  interactionPageNumber: number;
+  responsePageNumber: number;
+  onNextInteractionPage: (cursor: string, asOf: string) => void;
+  onPreviousInteractionPage: (() => void) | null;
+  onNextResponsePage: (cursor: string, asOf: string) => void;
+  onPreviousResponsePage: (() => void) | null;
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入案件詳情…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。</p></main>;
@@ -47,23 +54,39 @@ export function CaseDetail({
     <section aria-labelledby="timeline" className="m13-panel">
       <h2 id="timeline">跨通路時間軸</h2>
       <ol className="m13-timeline">
-        {model.interactions.map(interaction => (
+        {model.interactions.items.map(interaction => (
           <li key={interaction.id} data-direction={"direction" in interaction ? interaction.direction : "customer-visible"}>
             <span role="status">{interaction.channel} · {"direction" in interaction ? interaction.direction : "客戶可見"} · {interaction.occurred_at}</span>
             <p>{"direction" in interaction && interaction.direction === "internal" ? `內部筆記：${interaction.summary}` : interaction.summary}</p>
           </li>
         ))}
       </ol>
-      {model.interactions.length === 0 && <p role="status">尚無互動紀錄。</p>}
+      {model.interactions.items.length === 0 && <p role="status">尚無互動紀錄。</p>}
+      <TimelinePager label="跨通路時間軸" page={model.interactions} pageNumber={interactionPageNumber} onNextPage={onNextInteractionPage} onPreviousPage={onPreviousInteractionPage} />
     </section>
     <section aria-labelledby="response-timeline" className="m13-panel">
       <h2 id="response-timeline">回覆與送達時間軸</h2>
       <ol className="m13-timeline">
-        {model.responses.map((entry) => <ResponseTimelineEntry key={entry.id} entry={entry} />)}
+        {model.responses.items.map((entry) => <ResponseTimelineEntry key={entry.id} entry={entry} />)}
       </ol>
-      {model.responses.length === 0 && <p role="status">尚無回覆流程紀錄。</p>}
+      {model.responses.items.length === 0 && <p role="status">尚無回覆流程紀錄。</p>}
+      <TimelinePager label="回覆與送達時間軸" page={model.responses} pageNumber={responsePageNumber} onNextPage={onNextResponsePage} onPreviousPage={onPreviousResponsePage} />
     </section>
   </main>;
+}
+
+function TimelinePager<T>({ label, page, pageNumber, onNextPage, onPreviousPage }: {
+  label: string;
+  page: Page<T>;
+  pageNumber: number;
+  onNextPage: (cursor: string, asOf: string) => void;
+  onPreviousPage: (() => void) | null;
+}) {
+  return <nav aria-label={`${label}分頁`}>
+    <p role="status">第 {pageNumber} 頁；資料快照：{page.as_of}{page.total_estimate != null ? `；共 ${page.total_estimate} 筆` : ""}</p>
+    <button disabled={!onPreviousPage} onClick={() => onPreviousPage?.()}>上一頁</button>
+    <button disabled={!page.next_cursor} onClick={() => page.next_cursor && onNextPage(page.next_cursor, page.as_of)}>下一頁</button>
+  </nav>;
 }
 
 function ResponseTimelineEntry({ entry }: { entry: CaseResponseTimelineItem }) {

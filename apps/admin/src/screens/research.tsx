@@ -12,7 +12,7 @@ import type { Page as M08Page, Publication, ViewState as M08View } from "../feat
 import { DeliveryMonitor, FetchM09Api, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
 import type { Delivery, Page as M09Page, ViewState as M09View } from "../features/legendflow_delivery/types";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../shell/runtime";
-import { ActionError, IdLookup, describe, type ScreenProps } from "./common";
+import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination } from "./common";
 
 // ------------------------------------------------------------------- M05
 export function CandidateQueueScreen({ fetcher }: ScreenProps) {
@@ -114,15 +114,16 @@ export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM07Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const versionPagination = useCursorPagination();
   const [state, reload] = useViewState<M07View<ReportWorkbenchModel>>(
-    () => id ? Promise.all([api.getReport(id), api.listReportVersions(id, { limit: 50 })])
+    () => id ? Promise.all([api.getReport(id), api.listReportVersions(id, { limit: 50, cursor: versionPagination.cursor })])
       .then(([report, versions]) => ({
         kind: "ready" as const,
-        value: { report: report.value, versions: versions.items.map((version) => ({ ...version, reviews: [] })) },
+        value: { report: report.value, versions: versions.items.map((version) => ({ ...version, reviews: [] })), version_page: versions },
       }))
       .catch((failure) => m07Failed<ReportWorkbenchModel>(failure))
       : Promise.resolve({ kind: "empty" as const, message: "請從研究案件或既有深連結開啟報告版本。" }),
-    { kind: "loading" }, [api, id],
+    { kind: "loading" }, [api, id, versionPagination.cursor],
   );
   const freeze = async (versionId: string) => {
     try {
@@ -134,10 +135,19 @@ export function ReportVersionsScreen({ path, template, fetcher }: ScreenProps) {
         canonicalization: "RFC8785",
       }, idempotencyKey("freeze_report_version"));
       setError(null);
+      versionPagination.reset();
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><ReportWorkbenchView state={state} onReload={reload} onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)} onFreeze={freeze} /></>;
+  return <><ActionError error={error} /><ReportWorkbenchView
+    state={state}
+    onReload={reload}
+    onOpenVersion={(versionId) => navigate(`/report-versions/${versionId}/sign`)}
+    onFreeze={freeze}
+    pageNumber={versionPagination.pageNumber}
+    onNextPage={versionPagination.next}
+    onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}
+  /></>;
 }
 
 export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {

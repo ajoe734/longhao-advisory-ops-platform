@@ -78,8 +78,8 @@ def test_ux4_gap_admin_support_timeline_uses_server_filtered_sent_responses():
     detail = (ROOT / "apps/admin/src/features/service_cases/CaseDetail.tsx").read_text(encoding="utf-8")
     timeline_types = (ROOT / "apps/admin/src/features/service_cases/types.ts").read_text(encoding="utf-8")
 
-    assert "api.listCaseInteractions(id, { limit: 50 })" in screen
-    assert "api.listCaseResponses(id, { limit: 50 })" in screen
+    assert "api.listCaseInteractions(id, { limit: 50, cursor: interactionPagination.cursor, asOf: interactionPagination.asOf })" in screen
+    assert "api.listCaseResponses(id, { limit: 50, cursor: responsePagination.cursor, asOf: responsePagination.asOf })" in screen
     assert "已送出" in detail and "entry.response.sent_at" in detail
     assert "Customer-safe interaction projections omit internal" in timeline_types
 
@@ -110,3 +110,35 @@ def test_ux4_gap_admin_returned_flow_repairs_keep_real_status_pagination_and_rep
     assert "current_report_version_id" in review_workspace
     assert "onOpenReportVersion" in review_workspace
     assert "navigate(`/report-versions/${reportVersionId}/sign`)" in research
+
+
+def test_ux4_gap_admin_cursor_collections_can_open_page_two_and_return_to_page_one():
+    """All repaired collection reads retain the opaque API cursor; M13/M14 retain as_of too."""
+    common = (ROOT / "apps/admin/src/screens/common.tsx").read_text(encoding="utf-8")
+    research = (ROOT / "apps/admin/src/screens/research.tsx").read_text(encoding="utf-8")
+    report_workbench = (ROOT / "apps/admin/src/features/report_signature/ReportWorkbench.tsx").read_text(encoding="utf-8")
+    operations = (ROOT / "apps/admin/src/screens/operations.tsx").read_text(encoding="utf-8")
+    case_detail = (ROOT / "apps/admin/src/features/service_cases/CaseDetail.tsx").read_text(encoding="utf-8")
+    finance = (ROOT / "apps/admin/src/features/finance_control/FinanceReadLists.tsx").read_text(encoding="utf-8")
+
+    assert "export function useCursorPagination()" in common
+    assert "previous: () => setCursorTrail" in common
+    assert "snapshotAsOf" in common
+    assert "const versionPagination = useCursorPagination()" in research
+    assert "api.listReportVersions(id, { limit: 50, cursor: versionPagination.cursor })" in research
+    assert "onNextPage={versionPagination.next}" in research
+    assert "onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}" in research
+    assert "model.version_page.next_cursor && onNextPage(model.version_page.next_cursor)" in report_workbench
+
+    assert "const interactionPagination = useCursorPagination()" in operations
+    assert "const responsePagination = useCursorPagination()" in operations
+    assert "cursor: interactionPagination.cursor, asOf: interactionPagination.asOf" in operations
+    assert "cursor: responsePagination.cursor, asOf: responsePagination.asOf" in operations
+    assert case_detail.count("<TimelinePager") == 2
+    assert "onNextPage(page.next_cursor, page.as_of)" in case_detail
+
+    for name in ("refundPagination", "revenuePagination", "exportPagination", "closePagination"):
+        assert f"const {name} = useCursorPagination()" in operations
+        assert f"cursor: {name}.cursor, asOf: {name}.asOf" in operations
+    assert finance.count("<CursorPager") == 4
+    assert "onNextPage(page.next_cursor, page.as_of)" in finance

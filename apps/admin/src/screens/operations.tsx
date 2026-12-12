@@ -10,7 +10,7 @@ import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceC
 import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
 import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
 import { addDays, attachSyntheticEvidence, fetchDevIdentities, idempotencyKey, navigate, routeParam, useViewState, type DevIdentity } from "../shell/runtime";
-import { ActionError, IdLookup, describe, type ScreenProps } from "./common";
+import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination } from "./common";
 
 const etagOf = (row: unknown) => `"${(row as { version?: number }).version ?? 1}"`;
 
@@ -160,11 +160,17 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM13Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const interactionPagination = useCursorPagination();
+  const responsePagination = useCursorPagination();
   const [state, reload] = useViewState<M13View<CaseDetailModel>>(
-    () => id ? Promise.all([api.getCase(id), api.listCaseInteractions(id, { limit: 50 }), api.listCaseResponses(id, { limit: 50 })])
-      .then(([current, interactions, responses]) => ({ kind: "ready" as const, value: { case: current.value, interactions: interactions.items, responses: responses.items } }))
+    () => id ? Promise.all([
+      api.getCase(id),
+      api.listCaseInteractions(id, { limit: 50, cursor: interactionPagination.cursor, asOf: interactionPagination.asOf }),
+      api.listCaseResponses(id, { limit: 50, cursor: responsePagination.cursor, asOf: responsePagination.asOf }),
+    ])
+      .then(([current, interactions, responses]) => ({ kind: "ready" as const, value: { case: current.value, interactions, responses } }))
       .catch((failure) => m13Failed<CaseDetailModel>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [api, id],
+    { kind: "loading" }, [api, id, interactionPagination.cursor, interactionPagination.asOf, responsePagination.cursor, responsePagination.asOf],
   );
   if (!id) return <IdLookup label="客服案件 ID" base="/support" />;
   const act = async (run: (etag: string) => Promise<unknown>) => {
@@ -172,6 +178,8 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
       const current = await api.getCase(id);
       await run(current.etag);
       setError(null);
+      interactionPagination.reset();
+      responsePagination.reset();
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
@@ -181,11 +189,23 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const panel: M13View<AppealRefundModel> = state.kind === "ready" ? {
     kind: "ready", value: {
       case: state.value.case,
-      draft: latestDraft(state.value.responses),
-      response: latestResponse(state.value.responses),
+      draft: latestDraft(state.value.responses.items),
+      response: latestResponse(state.value.responses.items),
     },
   } : { kind: "loading" };
-  return <><ActionError error={error} /><CaseDetail state={state} onReload={reload} onEscalate={escalate} onResolve={resolve} onDraftResponse={draft} /><AppealRefundPanel state={panel} onReload={reload} onApproveDraft={() => setError("請在草稿產生後由不同客服人員核准。")} onSendResponse={() => setError("回覆需引用已核准的草稿。")} /></>;
+  return <><ActionError error={error} /><CaseDetail
+    state={state}
+    onReload={reload}
+    onEscalate={escalate}
+    onResolve={resolve}
+    onDraftResponse={draft}
+    interactionPageNumber={interactionPagination.pageNumber}
+    responsePageNumber={responsePagination.pageNumber}
+    onNextInteractionPage={interactionPagination.next}
+    onPreviousInteractionPage={interactionPagination.canGoPrevious ? interactionPagination.previous : null}
+    onNextResponsePage={responsePagination.next}
+    onPreviousResponsePage={responsePagination.canGoPrevious ? responsePagination.previous : null}
+  /><AppealRefundPanel state={panel} onReload={reload} onApproveDraft={() => setError("請在草稿產生後由不同客服人員核准。")} onSendResponse={() => setError("回覆需引用已核准的草稿。")} /></>;
 }
 
 function latestDraft(entries: CaseResponseTimelineItem[]): ResponseDraft | null {
@@ -226,10 +246,11 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const refundPagination = useCursorPagination();
   const [list, reloadList] = useViewState<M14View<M14Page<Refund>>>(
-    () => api.listRefunds({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+    () => api.listRefunds({ limit: 50, cursor: refundPagination.cursor, asOf: refundPagination.asOf }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
       : { kind: "empty" as const, message: "目前沒有退款案件。" }).catch((failure) => m14Failed<M14Page<Refund>>(failure)),
-    { kind: "loading" }, [api],
+    { kind: "loading" }, [api, refundPagination.cursor, refundPagination.asOf],
   );
   const [state, reload] = useViewState<M14View<Refund>>(
     () => id ? api.getRefund(id).then((result) => ({ kind: "ready" as const, value: result.value }))
@@ -242,35 +263,63 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
       const current = await api.getRefund(id);
       await api.approveRefund(id, current.etag, { decision, reason_code: reasonCode }, idempotencyKey("approve_refund"));
       setError(null);
+      refundPagination.reset();
+      reloadList();
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><RefundList state={list} onOpen={(refundId) => navigate(`/finance/refunds/${refundId}`)} onReload={reloadList} />{id && <RefundApproval state={state} onDecision={decide} onReload={reload} />}</>;
+  return <><ActionError error={error} /><RefundList
+    state={list}
+    onOpen={(refundId) => navigate(`/finance/refunds/${refundId}`)}
+    onReload={reloadList}
+    pageNumber={refundPagination.pageNumber}
+    onNextPage={refundPagination.next}
+    onPreviousPage={refundPagination.canGoPrevious ? refundPagination.previous : null}
+  />{id && <RefundApproval state={state} onDecision={decide} onReload={reload} />}</>;
 }
 
 export function RevenueScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
+  const revenuePagination = useCursorPagination();
   const [state, reload] = useViewState<M14View<M14Page<RevenueRun>>>(
-    () => api.listRevenueRuns({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+    () => api.listRevenueRuns({ limit: 50, cursor: revenuePagination.cursor, asOf: revenuePagination.asOf }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
       : { kind: "empty" as const, message: "目前沒有收入認列批次。" }).catch((failure) => m14Failed<M14Page<RevenueRun>>(failure)),
-    { kind: "loading" }, [api],
+    { kind: "loading" }, [api, revenuePagination.cursor, revenuePagination.asOf],
   );
-  return <RevenueRunList state={state} onReload={reload} />;
+  return <RevenueRunList
+    state={state}
+    onReload={reload}
+    pageNumber={revenuePagination.pageNumber}
+    onNextPage={revenuePagination.next}
+    onPreviousPage={revenuePagination.canGoPrevious ? revenuePagination.previous : null}
+  />;
 }
 
 export function CloseScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
+  const exportPagination = useCursorPagination();
+  const closePagination = useCursorPagination();
   const [exportsState, reloadExports] = useViewState<M14View<M14Page<AccountingExport>>>(
-    () => api.listAccountingExports({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+    () => api.listAccountingExports({ limit: 50, cursor: exportPagination.cursor, asOf: exportPagination.asOf }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
       : { kind: "empty" as const, message: "目前沒有會計匯出。" }).catch((failure) => m14Failed<M14Page<AccountingExport>>(failure)),
-    { kind: "loading" }, [api],
+    { kind: "loading" }, [api, exportPagination.cursor, exportPagination.asOf],
   );
   const [closesState, reloadCloses] = useViewState<M14View<M14Page<PeriodClose>>>(
-    () => api.listPeriodCloses({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
+    () => api.listPeriodCloses({ limit: 50, cursor: closePagination.cursor, asOf: closePagination.asOf }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
       : { kind: "empty" as const, message: "尚無可計算的關帳期間。" }).catch((failure) => m14Failed<M14Page<PeriodClose>>(failure)),
-    { kind: "loading" }, [api],
+    { kind: "loading" }, [api, closePagination.cursor, closePagination.asOf],
   );
-  return <CloseReadinessList exportsState={exportsState} closesState={closesState} onReload={() => { reloadExports(); reloadCloses(); }} />;
+  return <CloseReadinessList
+    exportsState={exportsState}
+    closesState={closesState}
+    onReload={() => { reloadExports(); reloadCloses(); }}
+    exportPageNumber={exportPagination.pageNumber}
+    closePageNumber={closePagination.pageNumber}
+    onNextExportPage={exportPagination.next}
+    onPreviousExportPage={exportPagination.canGoPrevious ? exportPagination.previous : null}
+    onNextClosePage={closePagination.next}
+    onPreviousClosePage={closePagination.canGoPrevious ? closePagination.previous : null}
+  />;
 }
 
 export function AuditEvidenceScreen({ fetcher }: ScreenProps) {
