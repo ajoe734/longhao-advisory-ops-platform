@@ -1,0 +1,236 @@
+import { useEffect, useState, type FormEvent } from "react";
+import "./analytics.css";
+
+type Mode = "module_data" | "mock_reconciliation";
+type Amount = string | null;
+type Filters = { period_start: string; period_end: string; mode: Mode };
+type Envelope = { period: { start: string; end: string; timezone: string; as_of: string }; metric_version: string };
+type Summary = { state: string; value: Amount; numerator: Amount; denominator: Amount; observations: number | null; pending: number | null; gaps: string[] };
+type Metric = Summary & {
+  id: string; title: string; source: string; formula: string; denominator_label: string;
+  unit: "ratio" | "minutes" | "TWD"; source_version: string | null; can_drill: boolean;
+  groups: (Summary & { key: string })[];
+};
+type Metrics = Envelope & { metrics: Metric[]; can_view_economics: boolean };
+type Source = { module: string; resource: string; id: string; at: string; version: string; link: string | null };
+type Selection = { metric: Metric; group?: string; offset: number };
+type RecordPage = {
+  records: { id: string; at: string; numerator: Amount; denominator: Amount; group: string | null; state: string; sources: Source[] }[];
+  gaps: string[]; total: number; next_offset: number | null;
+};
+type Chain = { id: string; flows: Record<string, Amount>; costs: Record<string, Amount>; total_cost: Amount; contribution: Amount };
+type Economics = Envelope & {
+  currency: string | null; policy_state: string; close_state: string | null; state: string; gaps: string[];
+  consolidated: Record<string, Amount>; chains: Chain[];
+  cost_totals: Record<string, Amount>; total_cost: Amount; contribution: Amount;
+  entries: { kind: string; chain: string | null; amount: string; source: Source }[];
+  allocations: { category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
+};
+type Load<T> = { kind: "loading" } | { kind: "error"; message: string } | { kind: "ready"; value: T };
+
+const labels: Record<string, string> = {
+  complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
+  pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
+};
+const flowLabels: Record<string, string> = {
+  receivable: "應收", collected: "實收", settled: "實際入帳", psp_fee: "金流手續費", prepaid: "預收",
+  recognized: "已認列收入", refunded: "已退款", commission_paid: "已發佣金",
+};
+const costLabels: Record<string, string> = { shared_research: "共用研究", ai: "AI", data: "資料", labor: "人工", fulfilment: "履約" };
+const chainLabels: Record<string, string> = { online_model: "線上訂閱", standard_advisory: "標準會員", guided_member: "親帶會員" };
+const number = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 6 });
+const percentage = new Intl.NumberFormat("zh-TW", { style: "percent", maximumFractionDigits: 2 });
+const time = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "short", timeStyle: "medium" });
+
+function initialFilters(): Filters {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "numeric" }).formatToParts();
+  const year = Number(parts.find(({ type }) => type === "year")?.value);
+  const month = Number(parts.find(({ type }) => type === "month")?.value);
+  return {
+    period_start: new Date(Date.UTC(year, month - 1, 1)).toISOString().slice(0, 10),
+    period_end: new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 10),
+    mode: "module_data",
+  };
+}
+
+function amount(value: Amount | undefined, unit?: Metric["unit"]): string {
+  if (value == null) return "—";
+  if (unit === "ratio") return percentage.format(Number(value));
+  return number.format(Number(value)) + (unit === "minutes" ? " 分鐘" : unit === "TWD" ? " 元" : "");
+}
+
+function apiPath(path: string, filters: Filters, options: Record<string, string> = {}) {
+  return "/api/v1/analytics/" + path + "?" + new URLSearchParams({ ...filters, ...options });
+}
+
+function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number): Load<T> {
+  const [result, setResult] = useState<{ path: string; fetcher: typeof fetch; retry: number; state: Load<T> }>();
+  useEffect(() => {
+    if (path === null) return;
+    const requestPath = path;
+    const request = new AbortController();
+    async function load() {
+      try {
+        const response = await fetcher(requestPath, { signal: request.signal, headers: { Accept: "application/json" } });
+        const body = await response.json();
+        if (!response.ok) throw new Error(response.status === 403 ? "目前身分無權查看此資料。"
+          : typeof body.detail === "string" ? body.detail : "無法載入經營分析。");
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "ready", value: body as T } });
+      } catch (error) {
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "error",
+          message: error instanceof Error ? error.message : "無法載入經營分析。" } });
+      }
+    }
+    void load();
+    return () => request.abort();
+  }, [fetcher, path, retry]);
+  return result?.path === path && result.fetcher === fetcher && result.retry === retry ? result.state : { kind: "loading" };
+}
+
+function Status<T>({ result, onRetry }: { result: Load<T>; onRetry: () => void }) {
+  if (result.kind === "loading") return <p role="status">載入中…</p>;
+  if (result.kind === "error") return <div role="alert"><p>{result.message}</p><button type="button" onClick={onRetry}>重試</button></div>;
+  return null;
+}
+
+function Gaps({ gaps }: { gaps: string[] }) {
+  return gaps.length > 0 ? <ul>{gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul> : null;
+}
+
+function SourceRef({ source }: { source: Source }) {
+  return <>{source.module} {source.resource}{" "}
+    {source.link ? <a href={"#" + source.link}>{source.id}</a> : <code>{source.id}</code>}
+    {" · "}{time.format(new Date(source.at))}{" · "}{source.version}</>;
+}
+
+function DrillRecords({ fetcher, filters, at, selected, onSelect }: {
+  fetcher: typeof fetch; filters: Filters; at: string; selected: Selection; onSelect: (selection: Selection | null) => void;
+}) {
+  const [retry, setRetry] = useState(0);
+  const options: Record<string, string> = { as_of: at, offset: String(selected.offset) };
+  if (selected.group) options.group = selected.group;
+  const query = apiPath("metrics/" + encodeURIComponent(selected.metric.id) + "/records", filters, options);
+  const result = useAnalytics<RecordPage>(fetcher, query, retry);
+  return <section className="analytics-drill" aria-label="指標來源紀錄">
+    <h4>{selected.metric.title}來源紀錄{selected.group && " · " + selected.group}</h4>
+    <button type="button" onClick={() => onSelect(null)}>收合來源紀錄</button>
+    <Status result={result} onRetry={() => setRetry(retry + 1)} />
+    {result.kind === "ready" && <>
+      <Gaps gaps={result.value.gaps} />
+      {result.value.total === 0 ? <p>這個期間沒有可檢視的來源紀錄。</p> :
+        <div className="analytics-table"><table>
+          <thead><tr><th scope="col">時間</th><th scope="col">狀態</th><th scope="col">分子 / 分母</th><th scope="col">來源識別、時間、版本</th></tr></thead>
+          <tbody>{result.value.records.map((record) => <tr key={record.id}>
+            <td>{time.format(new Date(record.at))}</td><td>{labels[record.state] ?? record.state}</td>
+            <td>{amount(record.numerator)} / {amount(record.denominator)}</td>
+            <td><ul>{record.sources.map((source) => <li key={source.resource + source.id}><SourceRef source={source} /></li>)}</ul></td>
+          </tr>)}</tbody>
+        </table></div>}
+      <div className="analytics-controls">
+        <button type="button" disabled={selected.offset === 0} onClick={() => onSelect({ ...selected, offset: Math.max(0, selected.offset - 20) })}>上一頁</button>
+        <span>共 {result.value.total} 筆授權紀錄</span>
+        <button type="button" disabled={result.value.next_offset === null} onClick={() => {
+          if (result.value.next_offset !== null) onSelect({ ...selected, offset: result.value.next_offset });
+        }}>下一頁</button>
+      </div>
+    </>}
+  </section>;
+}
+
+function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: Selection) => void }) {
+  return <div className="analytics-table"><table>
+    <caption>指標與分母</caption>
+    <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
+    <tbody>{data.metrics.map((metric) => <tr key={metric.id}>
+      <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
+      <td>
+        <strong>{metric.value === null ? labels[metric.state] : amount(metric.value, metric.unit)}</strong>
+        {metric.observations !== null && <small>分母：{metric.denominator_label} {amount(metric.denominator)} · 觀測 {metric.observations} · 待結果 {metric.pending}</small>}
+        {metric.groups.length > 0 && <ul>{metric.groups.map((group) => <li key={group.key}>
+          {group.key} · {group.value === null ? labels[group.state] : amount(group.value, metric.unit)}
+          {" · "}分母 {amount(group.denominator)}
+          {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
+        </li>)}</ul>}
+      </td>
+      <td><strong>{labels[metric.state]}</strong><small>{metric.source}{metric.source_version && " · " + metric.source_version}</small>
+        <Gaps gaps={metric.gaps} />
+        {metric.can_drill && <button type="button" onClick={() => onSelect({ metric, offset: 0 })}>查看{metric.title}來源</button>}
+      </td>
+    </tr>)}</tbody>
+  </table></div>;
+}
+
+function ServiceEconomics({ fetcher, filters, at }: { fetcher: typeof fetch; filters: Filters; at: string }) {
+  const [retry, setRetry] = useState(0);
+  const result = useAnalytics<Economics>(fetcher, apiPath("service-economics", filters, { as_of: at }), retry);
+  if (result.kind !== "ready") return <Status result={result} onRetry={() => setRetry(retry + 1)} />;
+  const data = result.value;
+  return <section className="analytics-economics">
+    <h3>三條服務鏈的收入與成本</h3>
+    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {labels[data.state]}</p>
+    <Gaps gaps={data.gaps} />
+    <div className="analytics-table"><table>
+      <thead><tr><th scope="col">項目</th><th scope="col">全體</th>
+        {data.chains.map((chain) => <th scope="col" key={chain.id}>{chainLabels[chain.id]}</th>)}</tr></thead>
+      <tbody>
+        {Object.entries(flowLabels).map(([key, label]) => <tr key={key}>
+          <th scope="row">{label}</th><td>{amount(data.consolidated[key])}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(chain.flows[key])}</td>)}
+        </tr>)}
+        {Object.entries(costLabels).map(([key, label]) => <tr key={key}>
+          <th scope="row">{label}</th><td>{amount(data.cost_totals[key])}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.costs[key])}</td>)}
+        </tr>)}
+        <tr><th scope="row">總服務成本</th><td>{amount(data.total_cost)}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.total_cost)}</td>)}</tr>
+        <tr><th scope="row">服務貢獻</th><td>{amount(data.contribution)}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.contribution)}</td>)}</tr>
+      </tbody>
+    </table></div>
+    <details><summary>財務紀錄與分攤依據</summary>
+      {data.entries.length === 0 ? <p>沒有可用財務紀錄。</p> : <ul>{data.entries.map((entry) => <li key={entry.kind + entry.source.id}>
+        {flowLabels[entry.kind]} {entry.chain ? chainLabels[entry.chain] : "待歸屬"} {amount(entry.amount)} · <SourceRef source={entry.source} />
+      </li>)}</ul>}
+      {data.allocations.map((allocation) => <section key={allocation.source.id}>
+        <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)}</h4>
+        <SourceRef source={allocation.source} />
+        <ul>{allocation.shares.map((share) => <li key={share.chain}>{chainLabels[share.chain]}：{amount(share.amount)}，權重 {share.weight}</li>)}</ul>
+      </section>)}
+    </details>
+  </section>;
+}
+
+export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
+  const [draft, setDraft] = useState(initialFilters);
+  const [filters, setFilters] = useState(draft);
+  const [retry, setRetry] = useState(0);
+  const [selection, setSelection] = useState<Selection | null>(null);
+  const result = useAnalytics<Metrics>(fetcher, apiPath("metrics", filters), retry);
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    setSelection(null);
+    setFilters(draft);
+    setRetry(retry + 1);
+  }
+  return <section className="panel analytics" aria-label="經營分析與單位服務經濟">
+    <h2>經營分析與單位服務經濟</h2>
+    <form className="lookup analytics-controls" onSubmit={submit}>
+      <label>資料模式<select value={draft.mode} onChange={(event) => setDraft(event.target.value === "mock_reconciliation"
+        ? { mode: "mock_reconciliation", period_start: "2026-12-01", period_end: "2027-01-01" }
+        : initialFilters())}>
+        <option value="module_data">已接通的模組資料</option><option value="mock_reconciliation">合成對帳情境</option>
+      </select></label>
+      <label>起始日<input type="date" required value={draft.period_start}
+        onChange={(event) => setDraft({ ...draft, period_start: event.target.value })} /></label>
+      <label>結束日（不含）<input type="date" required value={draft.period_end}
+        onChange={(event) => setDraft({ ...draft, period_end: event.target.value })} /></label>
+      <button type="submit">套用</button>
+    </form>
+    <Status result={result} onRetry={() => { setSelection(null); setRetry(retry + 1); }} />
+    {result.kind === "ready" && <>
+      {filters.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
+      <p>{result.value.period.start} 至 {result.value.period.end}（不含） · {result.value.period.timezone}
+        {" · "}快照 {time.format(new Date(result.value.period.as_of))} · 指標口徑 {result.value.metric_version}</p>
+      <MetricRows data={result.value} onSelect={setSelection} />
+      {selection && <DrillRecords fetcher={fetcher} filters={filters} selected={selection} at={result.value.period.as_of} onSelect={setSelection} />}
+      {result.value.can_view_economics && <ServiceEconomics fetcher={fetcher} filters={filters} at={result.value.period.as_of} />}
+    </>}
+  </section>;
+}

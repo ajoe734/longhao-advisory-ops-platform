@@ -1,0 +1,214 @@
+"""Authorized metric read model and once-only service contribution allocation."""
+from __future__ import annotations
+
+from collections import defaultdict
+from decimal import Decimal
+from typing import Callable, TypeVar
+
+from longhao_platform.types import PlatformError, Principal
+
+from .domain import (
+    BY_ID, CHAINS, DEFINITIONS, ECON_ROLES, EVIDENCE_ROLES, SCENARIOS, ZERO,
+    CostInput, Dataset, Facts, Period, Sample, decimal_wire, utc_now, wire,
+)
+
+VERSION = "ux4-kpi-v1"
+KINDS = ("receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid")
+CATEGORIES = ("shared_research", "ai", "data", "labor", "fulfilment")
+T = TypeVar("T")
+
+
+def unique(rows: tuple[T, ...], identity: Callable[[T], object]) -> tuple[list[T], bool]:
+    found: dict[object, T] = {}
+    conflict = False
+    for row in rows:
+        key = identity(row)
+        if key in found and found[key] != row:
+            conflict = True
+        else:
+            found[key] = row
+    return list(found.values()), conflict
+
+
+def allocate(cost: CostInput) -> dict[str, Decimal]:
+    """Allocate one source cost by largest remainder, preserving integer cents."""
+    weights = dict(cost.weights)
+    if (len(weights) != len(cost.weights) or not weights or not weights.keys() <= set(CHAINS)
+            or any(weight <= 0 for weight in weights.values()) or cost.amount < 0
+            or cost.amount != cost.amount.quantize(Decimal("0.01"))):
+        raise ValueError("invalid allocation inputs")
+    cent_count = int(cost.amount * 100)
+    divisor = sum(weights.values())
+    shares = {chain: divmod(cent_count * weight, divisor) for chain, weight in weights.items()}
+    cents = {chain: parts[0] for chain, parts in shares.items()}
+    residual = cent_count - sum(cents.values())
+    order = sorted(weights, key=lambda chain: (-shares[chain][1], CHAINS.index(chain)))
+    for chain in order[:residual]:
+        cents[chain] += 1
+    return {chain: Decimal(value) / 100 for chain, value in cents.items()}
+
+
+def summarize(rows: list[Sample], gaps: tuple[str, ...]) -> dict:
+    if gaps:
+        return {"state": "unavailable", "value": None, "numerator": None, "denominator": None,
+                "observations": len(rows), "pending": sum(row.state == "pending" for row in rows), "gaps": list(gaps)}
+    count = sum((row.denominator for row in rows), ZERO)
+    amount = sum((row.numerator for row in rows), ZERO)
+    pending = sum(row.state == "pending" for row in rows)
+    state = "partial" if pending else "complete"
+    if not count:
+        state = "unavailable"
+    return {"state": state, "value": decimal_wire(amount / count) if count else None,
+            "numerator": decimal_wire(amount) if count else None, "denominator": decimal_wire(count),
+            "observations": len(rows), "pending": pending, "gaps": [] if count else ["該期間沒有可用分母。"]}
+
+
+class AnalyticsService:
+    def __init__(self, live: Facts, mock: Facts, *, clock=utc_now):
+        self.adapters = dict(zip(SCENARIOS, (live, mock), strict=True))
+        self.clock = clock
+
+    def view(self, principal: Principal, start, end, mode, as_of=None) -> dict:
+        facts, period, envelope = self._context(principal, EVIDENCE_ROLES, start, end, mode, as_of)
+        metrics = []
+        for definition in DEFINITIONS:
+            if not principal.roles & definition.roles:
+                metrics.append({
+                    **self._description(definition), "state": "restricted", "numerator": None, "denominator": None,
+                    "value": None, "observations": None, "pending": None, "source_version": None,
+                    "groups": [], "gaps": [], "can_drill": False,
+                })
+                continue
+            data, rows, gaps = self._read(facts, principal, definition, period)
+            groups = []
+            result = summarize(rows, gaps)
+            if definition.grouped and rows:
+                grouped = defaultdict(list)
+                for row in rows:
+                    grouped[row.group].append(row)
+                groups = [{"key": group, **summarize(items, gaps)} for group, items in sorted(grouped.items())]
+                if not gaps:
+                    result.update(state="segmented", value=None, numerator=None, denominator=None)
+            metrics.append({**self._description(definition), **result, "source_version": data.version,
+                            "groups": groups, "can_drill": bool(principal.roles & definition.detail_roles)})
+        return {**envelope, "metrics": metrics, "can_view_economics": bool(principal.roles & ECON_ROLES)}
+
+    def records(self, principal: Principal, metric_id: str, start, end, mode, as_of, group, offset: int, limit: int) -> dict:
+        definition = BY_ID.get(metric_id)
+        if definition is None:
+            raise PlatformError(404, "ANALYTICS_METRIC_NOT_FOUND", "找不到指標。")
+        facts, period, envelope = self._context(principal, definition.detail_roles, start, end, mode, as_of)
+        if not 0 <= offset or not 1 <= limit <= 100:
+            raise PlatformError(422, "ANALYTICS_PAGE_INVALID", "分頁範圍無效。")
+        data, listed, gaps = self._read(facts, principal, definition, period)
+        if group is not None and (not definition.grouped or group not in {row.group for row in listed}):
+            raise PlatformError(404, "ANALYTICS_GROUP_NOT_FOUND", "找不到該分層。")
+        rows = sorted((row for row in listed if (group is None or row.group == group)
+                       and (row.detail_roles is None or row.detail_roles & principal.roles)),
+                      key=lambda row: (row.at, row.id))
+        entries = [{
+            "id": row.id, "at": wire(row.at), "numerator": decimal_wire(row.numerator),
+            "denominator": decimal_wire(row.denominator), "group": row.group, "state": row.state,
+            "sources": [ref.view(principal.roles) for ref in row.evidence if ref.at <= period.as_of],
+        } for row in rows[offset:offset + limit]]
+        return {**envelope, "metric": metric_id, "source_version": data.version,
+                "records": entries, "gaps": list(gaps), "total": len(rows),
+                "next_offset": offset + limit if offset + limit < len(rows) else None}
+
+    def economics(self, principal: Principal, start, end, mode, as_of) -> dict:
+        facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
+        inputs = facts.economy(str(principal.tenant_id), period)
+        ledger, ledger_conflict = unique(inputs.ledger, lambda row: (row.kind, row.id))
+        costs, cost_conflict = unique(inputs.costs, lambda row: row.id)
+        gaps = list(inputs.gaps)
+        if ledger_conflict or cost_conflict:
+            gaps.append("同一來源識別碼出現不同金額或歸屬，待對帳。")
+        ledger = [row for row in ledger if period.contains(row.at)]
+        costs = [cost for cost in costs if period.contains(cost.at)]
+        currency_set = {row.currency for row in ledger} | {row.currency for row in costs}
+        currency = next(iter(currency_set)) if len(currency_set) == 1 else None
+        if len(currency_set) > 1:
+            gaps.append("期間有多幣別，缺少已核定換算資料。")
+        if not ledger:
+            gaps.append("找不到該期間可用的財務紀錄。")
+        if any(row.chain not in CHAINS for row in ledger):
+            gaps.append("部分財務紀錄缺少服務鏈歸屬。")
+        allocations = []
+        if not cost_conflict:
+            for cost in costs:
+                try:
+                    if cost.category not in CATEGORIES:
+                        raise ValueError("invalid category")
+                    allocations.append((cost, allocate(cost)))
+                except ValueError:
+                    gaps.append("成本金額或分攤動因不完整。")
+        all_categories = {cost.category for cost, _ in allocations}
+        if not set(CATEGORIES) <= all_categories:
+            gaps.append("五類必要成本尚未完整歸集。")
+        complete = not gaps and currency is not None and "recognized" in inputs.complete_ledger_kinds
+        currency_ok = currency is not None and not ledger_conflict
+        consolidated = {
+            kind: decimal_wire(sum((row.amount for row in ledger if row.kind == kind), ZERO))
+            if currency_ok and kind in inputs.complete_ledger_kinds else None for kind in KINDS
+        }
+        chains = []
+        for chain in CHAINS:
+            own = [row for row in ledger if row.chain == chain]
+            attributable = currency_ok and (not any(row.chain is None for row in ledger) or bool(own))
+            flows = {
+                kind: decimal_wire(sum((row.amount for row in own if row.kind == kind), ZERO))
+                if attributable and kind in inputs.complete_ledger_kinds and not any(
+                    row.chain is None and row.kind == kind for row in ledger
+                ) else None for kind in KINDS
+            }
+            costs_by_category = {
+                category: sum((pieces.get(chain, ZERO) for cost, pieces in allocations if cost.category == category), ZERO)
+                for category in CATEGORIES
+            }
+            total_cost = sum(costs_by_category.values(), ZERO)
+            contribution = Decimal(flows["recognized"]) - total_cost if complete and flows["recognized"] is not None else None
+            chains.append({"id": chain, "flows": flows, "costs": {
+                key: decimal_wire(value) if complete else None for key, value in costs_by_category.items()
+            }, "total_cost": decimal_wire(total_cost) if complete else None,
+                "contribution": decimal_wire(contribution)})
+        total_cost = sum((cost.amount for cost, _ in allocations), ZERO) if complete else None
+        contribution = Decimal(consolidated["recognized"]) - total_cost if total_cost is not None else None
+        cost_totals = {
+            category: decimal_wire(sum((cost.amount for cost, _ in allocations if cost.category == category), ZERO))
+            if complete else None for category in CATEGORIES
+        }
+        return {**envelope, "currency": currency, "close_state": inputs.close_state,
+                "policy_state": "TBD", "state": "complete" if complete else "unavailable",
+                "gaps": list(dict.fromkeys(gaps)), "consolidated": consolidated, "chains": chains,
+                "cost_totals": cost_totals, "total_cost": decimal_wire(total_cost),
+                "contribution": decimal_wire(contribution),
+                "entries": [{"kind": row.kind, "chain": row.chain, "amount": decimal_wire(row.amount),
+                             "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger] if not ledger_conflict else [],
+                "allocations": [{"category": cost.category, "source_cost": decimal_wire(cost.amount), "currency": cost.currency,
+                                 "shares": [{"chain": chain, "amount": decimal_wire(amount), "weight": dict(cost.weights)[chain]}
+                                            for chain, amount in shares.items()],
+                                 "source": cost.evidence.view(principal.roles)} for cost, shares in allocations]}
+
+    def _context(self, principal, roles, start, end, mode, as_of):
+        if not principal.enabled or principal.actor_type != "human" or not principal.roles & roles:
+            raise PlatformError(403, "ANALYTICS_ACCESS_DENIED", "目前身分無權查看此經營分析資料。")
+        if mode not in self.adapters:
+            raise PlatformError(422, "ANALYTICS_SOURCE_INVALID", "資料模式無效。")
+        period = Period.parse(start, end, as_of, self.clock())
+        return self.adapters[mode], period, {"period": period.view(), "mode": mode, "metric_version": VERSION}
+
+    @staticmethod
+    def _description(definition) -> dict:
+        return {key: getattr(definition, key) for key in ("id", "title", "source", "formula", "denominator_label", "unit")}
+
+    @staticmethod
+    def _read(facts, principal, definition, period):
+        data = facts.metric(str(principal.tenant_id), definition.id, period, str(principal.actor_id))
+        rows, conflict = unique(tuple(row for row in data.samples if period.contains(row.at)), lambda row: row.id)
+        gaps = data.gaps
+        if conflict:
+            gaps += ("同一來源識別碼有不同樣本，待核對。",)
+            rows = []
+        if definition.grouped and any(not row.group for row in rows):
+            return data, [], (*gaps, "來源、方案、版本或成熟分層欄位不完整。")
+        return data, rows, gaps

@@ -11,6 +11,10 @@ from fastapi.staticfiles import StaticFiles
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.analytics.http import analytics_router
+from modules.analytics.mock_facts import MockFacts
+from modules.analytics.module_facts import ModuleFacts
+from modules.analytics.service import AnalyticsService
 
 
 def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
@@ -134,6 +138,10 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
                 if row.classification != "aml_restricted"
             ]
         }
+
+    world = existing_world(runtime)
+    analytics = AnalyticsService(ModuleFacts(lambda: existing_world(runtime)), MockFacts(world.tenant_id if world else None))
+    app.include_router(analytics_router(analytics, current_principal), prefix="/api/v1")
 
     for router in runtime.routers:
         app.include_router(router, prefix="/api/v1")

@@ -1,5 +1,6 @@
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
+import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
@@ -62,7 +63,7 @@ export function FunnelScreen({ fetcher }: ScreenProps) {
     () => api.getFunnelMetrics().then((value) => ({ kind: "ready" as const, value })).catch((failure) => m10Failed<FunnelMetrics>(failure)),
     { kind: "loading" }, [api],
   );
-  return <FunnelDashboard state={state} onReload={reload} />;
+  return <><AnalyticsWorkbench fetcher={fetcher} /><FunnelDashboard state={state} onReload={reload} /></>;
 }
 
 // ------------------------------------------------------------------- M11
@@ -311,13 +312,13 @@ export function RevenueScreen({ fetcher }: ScreenProps) {
       : { kind: "empty" as const, message: "目前沒有收入認列批次。" }).catch((failure) => m14Failed<M14Page<RevenueRun>>(failure)),
     { kind: "loading" }, [api, revenuePagination.cursor, revenuePagination.asOf],
   );
-  return <RevenueRunList
+  return <><AnalyticsWorkbench fetcher={fetcher} /><RevenueRunList
     state={state}
     onReload={reload}
     pageNumber={revenuePagination.pageNumber}
     onNextPage={revenuePagination.next}
     onPreviousPage={revenuePagination.canGoPrevious ? revenuePagination.previous : null}
-  />;
+  /></>;
 }
 
 export function CloseScreen({ fetcher }: ScreenProps) {

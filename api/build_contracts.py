@@ -512,6 +512,69 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
      {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
    description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
+# Frame 21 analytics projects already authorized module evidence.
+METRIC_ID = enum('eligible_match_rate','recommendation_acceptance_rate','signal_processing_time','research_basis_completeness',
+    'valid_delivery_rate','same_source_upgrade_rate','rule_conversion_rate','renewal_rate','automatic_reconciliation_rate',
+    'refund_completion_time','service_cost_per_customer','audit_evidence_time','unknown_resolution_time')
+ANALYTIC_MODE = enum('module_data','mock_reconciliation')
+ANALYTIC_GROUP = string(maxlen=200)
+ANALYTIC_AMOUNT = string(maxlen=120)
+ANALYTIC_COUNT = {'type':'integer','minimum':0}
+ANALYTIC_CHAIN = enum('online_model','standard_advisory','guided_member')
+ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','recognized','refunded','commission_paid')
+ANALYTIC_CATEGORY = enum('shared_research','ai','data','labor','fulfilment')
+ANALYTIC_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,sales_supervisor,marketing,delivery_operator,service_agent,service_supervisor,internal_auditor,platform_admin'
+ANALYTIC_DETAIL_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,sales_supervisor,delivery_operator,service_agent,service_supervisor,internal_auditor'
+ANALYTIC_PARAMS = [
+    {'in':'query','name':'period_start','required':False,'schema':D,'description':'未指定期間時使用 Asia/Taipei 當月。指定期間時須同時提供起迄日期。'},
+    {'in':'query','name':'period_end','required':False,'schema':D,'description':'Asia/Taipei 期間終點，不包含當日，最長 366 天。'},
+    {'in':'query','name':'mode','required':False,'schema':{**ANALYTIC_MODE,'default':'module_data'}},
+    {'$ref':'#/components/parameters/AsOf'},
+]
+op('M14','get','/analytics/metrics','list_analytics_metrics',None,'AnalyticsOverview','查詢十三項指標、來源狀態與可下鑽分層',
+   ANALYTIC_ROLES,etag=False,extra_params=ANALYTIC_PARAMS,
+   description='按已驗證租戶與有效角色查閱。缺少完整來源時不可計算；合成對帳場景獨立選用。')
+op('M14','get','/analytics/metrics/{metric_id}/records','list_analytics_metric_records',None,'AnalyticsRecordResult','查閱期間、分母與各筆可見來源證據',
+   ANALYTIC_DETAIL_ROLES,etag=False,extra_params=ANALYTIC_PARAMS+[
+       {'in':'query','name':'group','required':False,'schema':ANALYTIC_GROUP},
+       {'in':'query','name':'offset','required':False,'schema':ANALYTIC_COUNT},
+       {'in':'query','name':'limit','required':False,'schema':{'type':'integer','minimum':1,'maximum':100,'default':20}},
+   ],description='每個指標分別驗證原始紀錄讀取權限，只回傳該租戶與相符時段的證據。')
+op('M14','get','/analytics/service-economics','get_analytics_service_economics',None,'AnalyticsEconomics','查詢三條服務鏈的收現、認列、成本及貢獻',
+   'finance_operator,finance_checker',etag=False,extra_params=ANALYTIC_PARAMS)
+add('AnalyticsPeriod',{'start':D,'end':D,'timezone':enum('Asia/Taipei'),'as_of':T})
+analytic_request={'period':ref('AnalyticsPeriod'),'mode':ANALYTIC_MODE,'metric_version':string(maxlen=80)}
+analytic_summary={
+    'state':enum('complete','partial','unavailable','segmented','restricted'),'value':nullable(ANALYTIC_AMOUNT),
+    'numerator':nullable(ANALYTIC_AMOUNT),'denominator':nullable(ANALYTIC_AMOUNT),'observations':nullable(ANALYTIC_COUNT),
+    'pending':nullable(ANALYTIC_COUNT),'gaps':arr(string(maxlen=400),0,100),
+}
+add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
+add('AnalyticsMetric',{'id':METRIC_ID,'title':string(maxlen=160),'source':string(maxlen=200),'formula':string(maxlen=250),
+    'denominator_label':string(maxlen=160),'unit':enum('ratio','minutes','TWD'),**analytic_summary,
+    'source_version':nullable(string(maxlen=1000)),'groups':arr(ref('AnalyticsGroup'),0,100000),'can_drill':B})
+add('AnalyticsOverview',{**analytic_request,'metrics':arr(ref('AnalyticsMetric'),0,13),'can_view_economics':B})
+add('AnalyticsSource',{'module':string(maxlen=80),'resource':string(maxlen=160),'id':string(maxlen=180),
+    'at':T,'version':string(maxlen=160),'link':nullable(string(maxlen=250))})
+add('AnalyticsRecord',{'id':string(maxlen=200),'at':T,'numerator':ANALYTIC_AMOUNT,'denominator':ANALYTIC_AMOUNT,
+    'group':nullable(ANALYTIC_GROUP),'state':enum('observed','pending','excluded','diagnostic'),
+    'sources':arr(ref('AnalyticsSource'),0,100000)})
+add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_version':string(maxlen=1000),
+    'records':arr(ref('AnalyticsRecord'),0,100),'gaps':arr(string(maxlen=400),0,100),
+    'total':ANALYTIC_COUNT,'next_offset':nullable(ANALYTIC_COUNT)})
+analytic_flows=obj({kind:nullable(ANALYTIC_AMOUNT) for kind in ANALYTIC_KIND['enum']})
+analytic_costs=obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']})
+add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,'costs':analytic_costs,
+    'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT)})
+add('AnalyticsLedgerEntry',{'kind':ANALYTIC_KIND,'chain':nullable(ANALYTIC_CHAIN),'amount':ANALYTIC_AMOUNT,
+    'currency':string(maxlen=3),'source':ref('AnalyticsSource')})
+add('AnalyticsAllocation',{'category':ANALYTIC_CATEGORY,'source_cost':ANALYTIC_AMOUNT,'currency':string(maxlen=3),
+    'shares':arr(obj({'chain':ANALYTIC_CHAIN,'amount':ANALYTIC_AMOUNT,'weight':POS}),0,3),'source':ref('AnalyticsSource')})
+add('AnalyticsEconomics',{**analytic_request,'currency':nullable(string(maxlen=3)),'close_state':nullable(string(maxlen=80)),
+    'policy_state':enum('TBD'),'state':enum('complete','unavailable'),'gaps':arr(string(maxlen=400),0,100),
+    'consolidated':analytic_flows,'chains':arr(ref('AnalyticsChainEconomics'),0,3),
+    'cost_totals':analytic_costs,'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT),
+    'entries':arr(ref('AnalyticsLedgerEntry'),0,100000),'allocations':arr(ref('AnalyticsAllocation'),0,100000)})
 # All named list responses use stable cursor pagination.
 for row in OPS:
  if row['response'].endswith('Page') and row['response'] not in S:
@@ -542,7 +605,7 @@ paths={}
 for row in OPS:
  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
  params=[{'$ref':'#/components/parameters/CorrelationId'}]
- for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':U})
+ for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':METRIC_ID if p=='metric_id' else U})
  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
  if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
  if row['response'].endswith('Page') and not row['skip_auto_page']:

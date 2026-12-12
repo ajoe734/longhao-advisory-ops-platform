@@ -6,6 +6,79 @@
   "end_to_end_case_count": 14,
   "tests": [
     {
+      "id": "UAT-UX4-KPI-012",
+      "requirement_id": "UC-12",
+      "task_id": "UX4-KPI",
+      "module": "M14",
+      "title": "同來源成熟 cohort 與 13 指標",
+      "given": "已驗證合成身分及目前可用的模組事實",
+      "when": "指定期間讀指標後下鑽相同分層及來源",
+      "expected": "分母、版本、時間及來源可追；其他來源與資料不足的批次不合併",
+      "operation_ids": [
+        "list_analytics_metrics",
+        "list_analytics_metric_records"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、來源／分母、開始與結束時間與角色範圍",
+        "PR、候選與正式整合驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-KPI-015",
+      "requirement_id": "UC-15",
+      "task_id": "UX4-KPI",
+      "module": "M14",
+      "title": "三條服務鏈收現、認列及單次研究成本分攤",
+      "given": "已驗證合成身分及目前可用的模組事實",
+      "when": "讀模組會計事實與獨立合成對帳",
+      "expected": "保留收現、入帳、認列與貢獻的不同口徑；同一研究成本重送只分攤一次",
+      "operation_ids": [
+        "get_analytics_service_economics",
+        "list_analytics_metric_records"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、來源／分母、開始與結束時間與角色範圍",
+        "PR、候選與正式整合驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-KPI-021",
+      "requirement_id": "UC-21",
+      "task_id": "UX4-KPI",
+      "module": "M14",
+      "title": "來源不足及授權下鑽",
+      "given": "已驗證合成身分及目前可用的模組事實",
+      "when": "以異租戶、異職務及缺乏期間證據查詢",
+      "expected": "異租戶或未授權原始紀錄無法取得；來源不足的指標明示不可計算",
+      "operation_ids": [
+        "list_analytics_metrics",
+        "list_analytics_metric_records",
+        "get_analytics_service_economics"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、來源／分母、開始與結束時間與角色範圍",
+        "PR、候選與正式整合驗收"
+      ]
+    },
+    {
       "id": "UAT-M01-001",
       "requirement_id": "REQ-M01-001",
       "module": "M01",

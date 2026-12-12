@@ -2609,5 +2609,72 @@
     "status": 200,
     "compare_and_set": false,
     "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/analytics/metrics",
+    "operation_id": "list_analytics_metrics",
+    "request": null,
+    "response": "AnalyticsOverview",
+    "summary": "查詢十三項指標、來源狀態與可下鑽分層",
+    "roles": [
+      "finance_operator",
+      "finance_checker",
+      "research_supervisor",
+      "analyst_reviewer",
+      "sales_supervisor",
+      "marketing",
+      "delivery_operator",
+      "service_agent",
+      "service_supervisor",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/analytics/metrics/{metric_id}/records",
+    "operation_id": "list_analytics_metric_records",
+    "request": null,
+    "response": "AnalyticsRecordResult",
+    "summary": "查閱期間、分母與各筆可見來源證據",
+    "roles": [
+      "finance_operator",
+      "finance_checker",
+      "research_supervisor",
+      "analyst_reviewer",
+      "sales_supervisor",
+      "delivery_operator",
+      "service_agent",
+      "service_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/analytics/service-economics",
+    "operation_id": "get_analytics_service_economics",
+    "request": null,
+    "response": "AnalyticsEconomics",
+    "summary": "查詢三條服務鏈的收現、認列、成本及貢獻",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
   }
 ]
