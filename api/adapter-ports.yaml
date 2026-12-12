@@ -59,6 +59,21 @@ ports:
     output_schema: RevisionCallback
     upstream_native_endpoint: not_yet_verified
     staging_evidence: [scoped_context, stale_result, immutable_new_artifact, no_signing_scope]
+  member_portfolio_binding:
+    owner: M02
+    consumers: [UX4-DECISION]
+    query: lookup_binding(tenant_id, member_portfolio_ref)
+    fields: [tenant_id, member_portfolio_ref, contract_id, member_id, customer_id, agent_ref, authorization_id, authorization_record_id, authorization_version, profile_version, entitlement_id, entitlement_version, entitlement_valid_until, source_snapshot_id, source_as_of, source_valid_until, bound_at]
+    active_only: true
+    unavailable_result: null
+    formal_offer_mapping: TBD
+  member_portfolio_inputs:
+    owner: M02
+    operations: [bind_member_portfolio_source, report_member_portfolio_adoption]
+    provider_selection: synthetic_only
+    source_query: source(tenant_id, source_snapshot_id)
+    decision_query: decisions(tenant_id, member_portfolio_ref)
+    values: [verified_member_source, private_decision_reference, shared_or_supplemental_research, owner_scoped_publication]
   customer_signature_provider:
     owner: M02
     operations: [create_customer_signature, receive_customer_signature]

@@ -1,0 +1,11 @@
+.member-workspace { display: grid; gap: 1rem; }
+.member-workspace h2 { overflow-wrap: anywhere; }
+.member-actions { display: flex; gap: .65rem; flex-wrap: wrap; }
+.member-back { justify-self: start; }
+.member-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem 1.25rem; }
+.member-fields dt { font-weight: 600; }
+.member-fields dd { margin: .25rem 0 0; overflow-wrap: anywhere; }
+.member-table { overflow-x: auto; }
+.member-table table { width: 100%; border-collapse: collapse; text-align: start; }
+.member-table :is(td, th) { padding: .65rem; text-align: start; border-bottom: 1px solid var(--color-border, #ccd2dc); }
+.member-decision { padding: .75rem 0; border-block-end: 1px solid var(--color-border, #ccd2dc); overflow-wrap: anywhere; }

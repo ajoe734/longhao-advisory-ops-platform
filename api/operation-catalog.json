@@ -356,6 +356,90 @@
     "emits": null
   },
   {
+    "module": "M02",
+    "method": "get",
+    "path": "/member-portfolio-workspaces",
+    "operation_id": "list_member_portfolio_workspaces",
+    "request": null,
+    "response": "MemberPortfolioWorkspaceList",
+    "summary": "列出本人或授權職務可檢視的親帶工作區",
+    "roles": [
+      "member",
+      "member_portfolio_advisor",
+      "member_portfolio_supervisor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/member-portfolio-workspaces/{contract_id}",
+    "operation_id": "get_member_portfolio_workspace",
+    "request": null,
+    "response": "MemberPortfolioWorkspace",
+    "summary": "親帶授權、資料時點、專屬決策與採納證據",
+    "roles": [
+      "member",
+      "member_portfolio_advisor",
+      "member_portfolio_supervisor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/member-portfolio-workspaces/{contract_id}/authorization",
+    "operation_id": "set_member_portfolio_authorization",
+    "request": "MemberPortfolioAuthorizationRequest",
+    "response": "MemberPortfolioCommandReceipt",
+    "summary": "會員更新專屬投組用途授權或撤回",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "member_portfolio.changed"
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/member-portfolio-workspaces/{contract_id}/portfolio",
+    "operation_id": "bind_member_portfolio_source",
+    "request": "MemberPortfolioSourceRequest",
+    "response": "MemberPortfolioCommandReceipt",
+    "summary": "主管關聯已驗證的會員資料來源、Agent 與指定顧問",
+    "roles": [
+      "member_portfolio_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "member_portfolio.changed"
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/adoption-reports",
+    "operation_id": "report_member_portfolio_adoption",
+    "request": "MemberPortfolioAdoptionRequest",
+    "response": "MemberPortfolioCommandReceipt",
+    "summary": "會員向本人已發布的專屬決策回報採納與自述執行",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "member_portfolio.changed"
+  },
+  {
     "module": "M03",
     "method": "post",
     "path": "/applications/{application_id}/kyc-submissions",
@@ -2714,6 +2798,22 @@
       "finance_checker"
     ],
     "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/member-portfolio-workspaces/withdrawable-authorizations",
+    "operation_id": "list_member_portfolio_withdrawable_authorizations",
+    "request": null,
+    "response": "MemberWithdrawableAuthorizations",
+    "summary": "列出本人仍可撤回的資料授權版本",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
     "status": 200,
     "compare_and_set": false,
     "emits": null
