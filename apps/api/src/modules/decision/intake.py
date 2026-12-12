@@ -1,0 +1,183 @@
+"""Validation of the local Pantheon Decision Event bridge."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Callable
+
+from longhao_platform.types import PlatformError, Principal
+from modules.pantheon_intake.domain import canonical_hash
+
+from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
+
+
+@dataclass(frozen=True)
+class PortfolioSource:
+    tenant_id: str
+    integration_actor_id: str
+    kind: str
+    portfolio_ref: str
+    agent_ref: str
+    owner_ref: str
+    pool_ref: str | None
+    research_actor_ids: frozenset[str] = frozenset()
+    member_binding: MemberPortfolioBinding | None = None
+
+    def reference(self) -> dict[str, Any]:
+        reference = {
+            "kind": self.kind, "portfolio_ref": self.portfolio_ref, "agent_ref": self.agent_ref,
+            "owner_ref": self.owner_ref, "pool_ref": self.pool_ref,
+        }
+        if self.member_binding is not None:
+            reference["agent_ref_version"] = self.member_binding.approved_agent_version
+        return reference
+
+    def visible_to(self, principal: Principal) -> bool:
+        return self.tenant_id == str(principal.tenant_id) and (
+            self.kind == "model" or str(principal.actor_id) in self.research_actor_ids
+        )
+
+
+class MemberSourceQuarantined(PlatformError):
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(409, code, detail)
+
+
+class DecisionIntake:
+    def __init__(
+        self, model_sources: list[PortfolioSource],
+        evidence_exists: Callable[[PortfolioSource, dict[str, str]], bool],
+        member_lookup: MemberPortfolioLookup,
+        member_integration_actor: str,
+        member_research_grants: dict[tuple[str, str], frozenset[str]],
+    ) -> None:
+        self._sources = {(source.tenant_id, source.portfolio_ref): source for source in model_sources}
+        self._evidence_exists = evidence_exists
+        self._member_lookup = member_lookup
+        self._member_integration_actor = member_integration_actor
+        self._member_research_grants = member_research_grants
+
+    @staticmethod
+    def verify_payload_hash(event: dict[str, Any]) -> None:
+        material = {key: value for key, value in event.items() if key != "payload_sha256"}
+        if canonical_hash(material) != event["payload_sha256"]:
+            raise PlatformError(422, "DECISION_HASH_MISMATCH", "事件內容與提供的 SHA-256 不符。")
+
+    def verify_source(self, tenant: str, actor: str, event: dict[str, Any], now: datetime) -> PortfolioSource:
+        claimed = event["portfolio"]
+        if claimed["kind"] == "member" and actor == self._member_integration_actor:
+            return self._verify_member(tenant, actor, claimed, datetime.fromisoformat(event["decided_at"]), now)
+        source = self._sources.get((tenant, claimed["portfolio_ref"]))
+        if not source or actor != source.integration_actor_id or claimed != source.reference():
+            raise PlatformError(403, "DECISION_SOURCE_SCOPE", "Portfolio、Agent 或所有權與已驗證來源不符。")
+        return source
+
+    def _verify_member(
+        self, tenant: str, actor: str, claimed: dict[str, Any], decided_at: datetime, now: datetime,
+    ) -> PortfolioSource:
+        portfolio_ref = claimed["portfolio_ref"]
+        binding = self._member_lookup.lookup(tenant, portfolio_ref)
+        if binding is None:
+            raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISSING", "查無會員投組的可信歸屬，事件已隔離。")
+        if (
+            (binding.tenant_id, binding.member_portfolio_ref) != (tenant, portfolio_ref)
+            or (binding.customer_id, binding.approved_agent_ref, binding.approved_agent_version)
+            != (claimed["owner_ref"], claimed["agent_ref"], claimed.get("agent_ref_version"))
+            or claimed["pool_ref"] is not None
+        ):
+            raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISMATCH", "會員／Agent 歸屬或版本不符，事件已隔離。")
+        if not binding.usable_at(decided_at, now):
+            raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。")
+        return PortfolioSource(
+            tenant, actor, "member", portfolio_ref, binding.approved_agent_ref, binding.customer_id, None,
+            self._member_research_grants.get((tenant, portfolio_ref), frozenset()), binding,
+        )
+
+    def verify_current_member(self, source: PortfolioSource, event: dict[str, Any], now: datetime) -> None:
+        if source.member_binding is None:
+            return
+        try:
+            current = self._verify_member(
+                source.tenant_id, source.integration_actor_id, event["portfolio"],
+                datetime.fromisoformat(event["decided_at"]), now,
+            )
+        except MemberSourceQuarantined as exc:
+            raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "目前會員來源綁定無法驗證，交接暫停。") from exc
+        if current.member_binding != source.member_binding:
+            raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
+
+    def verify_evidence(self, source: PortfolioSource, event: dict[str, Any]) -> None:
+        refs = event["evidence"]
+        if (
+            len({ref["asset_id"] for ref in refs}) != len(refs)
+            or not all(self._evidence_exists(source, ref) for ref in refs)
+        ):
+            raise PlatformError(422, "DECISION_EVIDENCE_INVALID", "證據重複、不存在、雜湊不符或超出 Portfolio 範圍。")
+
+    def validate_new(
+        self, source: PortfolioSource, event: dict[str, Any], received_at: datetime,
+    ) -> list[dict[str, Any]]:
+        data_at = datetime.fromisoformat(event["data_at"])
+        decided_at = datetime.fromisoformat(event["decided_at"])
+        executed_at = datetime.fromisoformat(event["executed_at"]) if event["executed_at"] else None
+        research_at = datetime.fromisoformat(event["research_at"]) if event["research_at"] else None
+        if (
+            not data_at <= decided_at <= received_at
+            or executed_at is not None and (
+                source.kind != "model" or not decided_at <= executed_at <= received_at
+            )
+            or research_at is not None and not data_at <= research_at <= received_at
+        ):
+            raise PlatformError(422, "DECISION_TIME_ORDER", "請核對資料、決策、模型執行、研究及接收時點。")
+        if not event["rationale"].strip():
+            raise PlatformError(422, "DECISION_RATIONALE_REQUIRED", "請提供決策理由。")
+        changes = _holding_changes(event)
+        self.verify_evidence(source, event)
+        return changes
+
+
+def _instrument_key(instrument: dict[str, str]) -> tuple[str, str]:
+    return instrument["market"], instrument["instrument_code"]
+
+
+def _snapshot_weights(rows: list[dict[str, Any]]) -> dict[tuple[str, str], Decimal]:
+    weights: dict[tuple[str, str], Decimal] = {}
+    for row in rows:
+        key = _instrument_key(row["instrument"])
+        weight = Decimal(row["weight_pct"])
+        if key in weights or not 0 <= weight <= 100:
+            raise PlatformError(422, "DECISION_HOLDINGS_INVALID", "持倉標的需唯一，權重需介於 0 與 100%。")
+        weights[key] = weight
+    if sum(weights.values()) > 100:
+        raise PlatformError(422, "DECISION_HOLDINGS_INVALID", "持倉總權重超過 100%。")
+    return weights
+
+
+def _holding_changes(event: dict[str, Any]) -> list[dict[str, Any]]:
+    before, after = (_snapshot_weights(event[field]) for field in ("before", "after"))
+    primary = _instrument_key(event["instrument"])
+    zero = Decimal(0)
+    old, new = before.get(primary, zero), after.get(primary, zero)
+    changed = [
+        (key, before.get(key, zero), after.get(key, zero))
+        for key in sorted(before.keys() | after.keys())
+        if before.get(key, zero) != after.get(key, zero)
+    ]
+    direction_matches = {
+        "entry": old == 0 < new,
+        "exit": new == 0 < old,
+        "increase": 0 < old < new,
+        "decrease": 0 < new < old,
+        "rebalance": old != new and len(changed) >= 2,
+    }
+    if not direction_matches[event["decision_type"]]:
+        raise PlatformError(422, "DECISION_DIRECTION_MISMATCH", "決策方向需與主要標的持倉差異相符。")
+    return [
+        {
+            "instrument": {"market": key[0], "instrument_code": key[1]},
+            "before_pct": format(old_weight, "f"), "after_pct": format(new_weight, "f"),
+            "delta_pct": format(new_weight - old_weight, "f"),
+        }
+        for key, old_weight, new_weight in changed
+    ]

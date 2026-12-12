@@ -1,0 +1,307 @@
+"""Decision Inbox state, immutable source receipts and controlled research handoff."""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime
+from threading import RLock
+from typing import Any, Callable
+from uuid import uuid4
+
+from longhao_platform.types import PlatformError, Principal, utc_now
+from modules.pantheon_intake.domain import canonical_hash, wire_time
+
+from .intake import DecisionIntake, MemberSourceQuarantined, PortfolioSource
+
+READ_ROLES = frozenset({"analyst", "analyst_reviewer", "research_supervisor"})
+WRITE_ROLES = frozenset({"analyst", "research_supervisor"})
+STAGES = {
+    "take": "opened", "request_evidence": "needs_evidence", "return_to_source": "returned",
+    "reopen": "opened", "link_research": "handed_off", "supplement": "handed_off",
+}
+HANDOFF_ACTIONS = frozenset({"link_research", "supplement"})
+
+
+@dataclass
+class DecisionCase:
+    id: str
+    source: PortfolioSource
+    event: dict[str, Any]
+    changes: list[dict[str, Any]]
+    received_at: datetime
+    updated_at: datetime
+    state: str = "received"
+    version: int = 1
+    owner_actor_id: str | None = None
+    candidate_id: str | None = None
+    review_case_id: str | None = None
+    assigned_analyst_id: str | None = None
+    linked_research: dict[str, Any] | None = None
+    conflicts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    timeline: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def conflict_pending(self) -> bool:
+        return any(row["resolved_at"] is None for row in self.conflicts.values())
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "id": self.id, "event_id": self.event["event_id"], "portfolio": self.source.reference(),
+            "instrument": self.event["instrument"], "state": self.state,
+            "decided_at": self.event["decided_at"], "received_at": wire_time(self.received_at),
+            "review_case_id": self.review_case_id, "conflict_pending": self.conflict_pending,
+            "decision_type": self.event["decision_type"],
+            "primary_change": next(row for row in self.changes if row["instrument"] == self.event["instrument"]),
+            "linked_report_version_id": self.linked_research["report_version_id"] if self.linked_research else None,
+        }
+
+    def record(
+        self, action: str, actor: str, role: str, next_role: str | None,
+        reason: str | None, when: datetime, correlation_id: str,
+    ) -> None:
+        self.timeline.append({
+            "action": action, "actor_id": actor, "actor_role": role, "next_role": next_role,
+            "reason": reason, "recorded_at": wire_time(when), "correlation_id": correlation_id,
+        })
+
+
+class DecisionInbox:
+    def __init__(
+        self, intake: DecisionIntake,
+        find_research: Callable[[DecisionCase, datetime], list[dict[str, Any]]],
+        handoff: Callable[[DecisionCase, str], tuple[str, str]],
+        eligible_analysts: Callable[[DecisionCase], list[dict[str, str]]],
+        assign: Callable[[DecisionCase, Principal, str, str, str], None],
+        *, clock: Callable[[], datetime] = utc_now,
+    ) -> None:
+        self.intake = intake
+        self._find_research = find_research
+        self._handoff = handoff
+        self._eligible_analysts = eligible_analysts
+        self._assign = assign
+        self._clock = clock
+        self._lock = RLock()
+        self._cases: dict[str, DecisionCase] = {}
+        self._events: dict[tuple[str, str], DecisionCase] = {}
+        self._ingest_keys: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self._source_quarantine: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._receipts: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
+
+    def ingest(
+        self, tenant: str, actor: str, event: dict[str, Any], key: str, correlation_id: str,
+    ) -> tuple[dict[str, Any], bool]:
+        event_id, digest = event["event_id"], event["payload_sha256"]
+        request_key = (tenant, actor, key)
+        with self._lock:
+            previous = self._ingest_keys.get(request_key)
+            if previous and previous[0] != event_id:
+                raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他事件。")
+            now = self._clock()
+            quarantine_key = (tenant, event_id, digest)
+            self.intake.verify_payload_hash(event)
+            case = self._events.get((tenant, event_id))
+            if case is not None and case.event["payload_sha256"] == digest:
+                # An authenticated replay returns the original receipt even
+                # after the member's live entitlement or authorization ends.
+                source = case.source
+                if actor != source.integration_actor_id:
+                    raise PlatformError(403, "DECISION_SOURCE_SCOPE", "整合身分與原始事件來源不符。")
+            else:
+                try:
+                    source = self.intake.verify_source(tenant, actor, event, now)
+                except MemberSourceQuarantined as exc:
+                    self._source_quarantine.setdefault(quarantine_key, {
+                        "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
+                        "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
+                    })
+                    self._ingest_keys.setdefault(request_key, (event_id, digest))
+                    raise
+            if case is not None and case.event["payload_sha256"] != digest:
+                if digest not in case.conflicts:
+                    case.conflicts[digest] = {
+                        "payload_sha256": digest, "event_version": event["event_version"],
+                        "received_at": wire_time(now), "resolved_at": None,
+                    }
+                    case.version += 1
+                    case.updated_at = now
+                    case.record("quarantine", actor, "pantheon_adapter", "research_supervisor", digest, now, correlation_id)
+                self._ingest_keys.setdefault(request_key, (event_id, digest))
+                raise PlatformError(409, "DECISION_HASH_CONFLICT", "同一事件的不同雜湊已隔離，保留原始事件。")
+            if previous and previous[1] != digest:
+                raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他內容。")
+            duplicate = case is not None
+            if case is None:
+                changes = self.intake.validate_new(source, event, now)
+                case = DecisionCase(str(uuid4()), source, deepcopy(event), changes, now, now)
+                case.record("receive", actor, "pantheon_adapter", "analyst", None, now, correlation_id)
+                self._cases[case.id] = self._events[(tenant, event_id)] = case
+            self._ingest_keys[request_key] = (event_id, digest)
+            if quarantine_key in self._source_quarantine:
+                self._source_quarantine[quarantine_key]["resolved_at"] = wire_time(now)
+            return {
+                "decision_case_id": case.id, "event_id": event_id, "payload_sha256": digest,
+                "status": "duplicate" if duplicate else "accepted", "received_at": wire_time(case.received_at),
+            }, duplicate
+
+    def list_cases(
+        self, principal: Principal, kind: str | None, search: str, review_id: str | None, after: str | None, limit: int,
+    ) -> dict[str, Any]:
+        self._require_role(principal, READ_ROLES)
+        with self._lock:
+            matches = [
+                case for case in reversed(self._cases.values())
+                if case.source.visible_to(principal) and (kind is None or case.source.kind == kind)
+                and (review_id is None or case.review_case_id == review_id)
+                and self._matches_search(case, search.casefold())
+            ]
+            source_quarantine = [
+                row for (tenant, event_id, _), row in reversed(self._source_quarantine.items())
+                if tenant == str(principal.tenant_id) and "research_supervisor" in principal.roles
+                and kind != "model" and review_id is None and search.casefold() in event_id
+            ]
+            counts = {
+                "pending": sum(case.state in {"received", "opened"} and not case.conflict_pending for case in matches),
+                "needs_evidence": sum(case.state == "needs_evidence" and not case.conflict_pending for case in matches),
+                "returned": sum(case.state == "returned" and not case.conflict_pending for case in matches),
+                "quarantined": sum(case.conflict_pending for case in matches)
+                + sum(row["resolved_at"] is None for row in source_quarantine),
+            }
+            if after is not None:
+                index = next((index for index, case in enumerate(matches) if case.id == after), None)
+                if index is None:
+                    raise PlatformError(422, "DECISION_CURSOR_INVALID", "請以相同篩選條件重新讀取清單。")
+                matches = matches[index + 1:]
+            return deepcopy({
+                "items": [case.summary() for case in matches[:limit]],
+                "next_after_id": matches[limit - 1].id if len(matches) > limit else None,
+                "counts": counts, "source_quarantine": source_quarantine[:50],
+            })
+
+    @staticmethod
+    def _matches_search(case: DecisionCase, search: str) -> bool:
+        return any(search in value.casefold() for value in (
+            case.event["event_id"], case.source.portfolio_ref, case.source.agent_ref,
+            case.event["instrument"]["instrument_code"], case.event["instrument"]["market"],
+        ))
+
+    def get_case(self, principal: Principal, case_id: str) -> dict[str, Any]:
+        self._require_role(principal, READ_ROLES)
+        with self._lock:
+            return self._view(self._stored_case(principal, case_id), principal)
+
+    def act(
+        self, principal: Principal, case_id: str, body: dict[str, Any], expected_version: int,
+        key: str, correlation_id: str,
+    ) -> tuple[dict[str, Any], bool]:
+        self._require_role(principal, WRITE_ROLES)
+        actor = str(principal.actor_id)
+        role = "research_supervisor" if "research_supervisor" in principal.roles else "analyst"
+        receipt_key = (str(principal.tenant_id), actor, key)
+        fingerprint = canonical_hash({"case_id": case_id, "body": body})
+        action, reason = body["action"], body["reason"].strip()
+        report_version_id = body.get("report_version_id")
+        analyst_id = body.get("analyst_id")
+        if (
+            not reason or (action == "link_research") != (report_version_id is not None)
+            or (action == "assign_research") != (analyst_id is not None)
+        ):
+            raise PlatformError(422, "DECISION_ACTION_INVALID", "請填寫操作原因及該操作要求的研究版本或分析師。")
+
+        with self._lock:
+            case = self._stored_case(principal, case_id)
+            prior = self._receipts.get(receipt_key)
+            if prior:
+                if prior[0] != fingerprint:
+                    raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他操作。")
+                return deepcopy(prior[1]), True
+            if case.version != expected_version:
+                raise PlatformError(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。")
+            if action in {"retain_original", "assign_research"} and role != "research_supervisor":
+                raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離或指派研究。")
+            if case.owner_actor_id not in (None, actor) and role != "research_supervisor":
+                raise PlatformError(403, "DECISION_CASE_OWNER_REQUIRED", "請由案件負責人或研究主管接續。")
+            if action not in self._actions(case, principal):
+                raise PlatformError(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。")
+
+            now = self._clock()
+            if action in {"take", "reopen", "retain_original", "assign_research", *HANDOFF_ACTIONS}:
+                self.intake.verify_current_member(case.source, case.event, now)
+                self.intake.verify_evidence(case.source, case.event)
+            research = self._find_research(case, now) if action == "link_research" else None
+            if research is not None:
+                match = next((row for row in research if row["report_version_id"] == report_version_id), None)
+                if match is None:
+                    raise PlatformError(409, "DECISION_RESEARCH_UNAVAILABLE", "指定研究已失效、未正式發布或標的不符。")
+            else:
+                match = None
+            if action in HANDOFF_ACTIONS:
+                case.candidate_id, case.review_case_id = self._handoff(case, correlation_id)
+                case.linked_research = match
+            if action in {"take", "reopen"}:
+                case.owner_actor_id = actor
+            if action == "retain_original":
+                for row in case.conflicts.values():
+                    if row["resolved_at"] is None:
+                        row["resolved_at"] = wire_time(now)
+            elif action == "assign_research":
+                self._assign(case, principal, analyst_id, key, correlation_id)
+                case.assigned_analyst_id = analyst_id
+            else:
+                case.state = STAGES[action]
+            case.version += 1
+            case.updated_at = now
+            next_role = "pantheon_adapter" if action in {"request_evidence", "return_to_source"} else "analyst"
+            case.record(action, actor, role, next_role, reason, now, correlation_id)
+            # Read dependencies before the handoff or on the next GET, so a read failure
+            # cannot turn a committed staff action into an ambiguous HTTP response.
+            value = self._view(case, principal, research=research if research is not None else [])
+            self._receipts[receipt_key] = (fingerprint, value)
+            return deepcopy(value), False
+
+    def _stored_case(self, principal: Principal, case_id: str) -> DecisionCase:
+        case = self._cases.get(case_id)
+        if case is None or not case.source.visible_to(principal):
+            raise PlatformError(404, "DECISION_CASE_NOT_FOUND", "找不到決策案件。")
+        return case
+
+    def _view(
+        self, case: DecisionCase, principal: Principal, *, research: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if research is None:
+            research = self._find_research(case, self._clock()) if case.state == "opened" and not case.conflict_pending else []
+        actions = self._actions(case, principal)
+        return deepcopy({
+            "id": case.id, "tenant_id": case.source.tenant_id, "version": case.version,
+            "created_at": wire_time(case.received_at), "updated_at": wire_time(case.updated_at),
+            "allowed_actions": actions, "state": case.state,
+            "event": case.event, "changes": case.changes, "received_at": wire_time(case.received_at),
+            "owner_actor_id": case.owner_actor_id, "candidate_id": case.candidate_id,
+            "review_case_id": case.review_case_id, "linked_research": case.linked_research,
+            "assigned_analyst_id": case.assigned_analyst_id,
+            "eligible_analysts": self._eligible_analysts(case) if "assign_research" in actions else [],
+            "formal_research": research, "conflicts": list(case.conflicts.values()),
+            "conflict_pending": case.conflict_pending, "timeline": case.timeline,
+            "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,
+        })
+
+    @staticmethod
+    def _require_role(principal: Principal, roles: frozenset[str]) -> None:
+        if not principal.enabled or principal.actor_type != "human" or principal.roles.isdisjoint(roles):
+            raise PlatformError(403, "DECISION_ACCESS_DENIED", "需要有效研究職務及其授權範圍。")
+
+    @staticmethod
+    def _actions(case: DecisionCase, principal: Principal) -> list[str]:
+        supervisor = "research_supervisor" in principal.roles
+        if principal.roles.isdisjoint(WRITE_ROLES):
+            return []
+        if case.conflict_pending:
+            return ["retain_original"] if supervisor else []
+        if case.owner_actor_id not in (None, str(principal.actor_id)) and not supervisor:
+            return []
+        return list({
+            "received": ("take",),
+            "opened": ("link_research", "supplement", "request_evidence", "return_to_source"),
+            "needs_evidence": ("reopen", "return_to_source"),
+            "returned": ("reopen",),
+            "handed_off": ("assign_research",) if supervisor and case.assigned_analyst_id is None else (),
+        }[case.state])

@@ -4528,6 +4528,59 @@
       ]
     },
     {
+      "id": "UAT-UX4-DECISION-001",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "模型及會員專屬來源驗證、事件去重與隔離",
+      "given": "合成 Pantheon 已註冊來源與各自歸屬的持倉及證據",
+      "when": "送入簽署事件及相同／相異 hash，並以研究角色查詢 Inbox",
+      "expected": "維持單一原始事件；可信歸屬、權重、時點與證據通過驗證，衝突隔離且會員資料依授權範圍呈現",
+      "operation_ids": [
+        "ingest_decision_event",
+        "list_decision_cases",
+        "get_decision_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "TestClient request/response 與 RBAC",
+        "M05/M06 交接與操作時間線",
+        "Inbox 04 真實瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-DECISION-002",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "從 Inbox 交接正式研究或補研",
+      "given": "已收件模型與會員專屬事件，並有簽署且有效發布的共用研究",
+      "when": "從 Inbox 接手、查詢正式版本、關聯正式研究或送補研，含退回、恢復與版本衝突",
+      "expected": "分列各來源時點、記錄交接人與角色，M06 實際收到候選；會員案例保留單一會員範圍",
+      "operation_ids": [
+        "get_decision_case",
+        "act_on_decision_case",
+        "get_review_case"
+      ],
+      "tables": [
+        "research.candidate",
+        "review.case_file"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "TestClient request/response 與 RBAC",
+        "M05/M06 交接與操作時間線",
+        "Inbox 04 真實瀏覽器驗收"
+      ]
+    },
+    {
       "id": "UAT-E2E-001",
       "requirement_id": "REQ-E2E-001",
       "module": "E2E",

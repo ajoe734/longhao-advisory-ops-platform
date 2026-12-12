@@ -170,3 +170,7 @@ M14,create_audit_finding,POST,/audit/plans/{plan_id}/findings,internal_auditor,t
 M14,submit_audit_remediation,POST,/audit/plans/{plan_id}/findings/{finding_id}/remediation,control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,review_audit_finding,POST,/audit/plans/{plan_id}/findings/{finding_id}/review,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,issue_audit_report,POST,/audit/plans/{plan_id}/reports,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M05,ingest_decision_event,POST,/decision-events,pantheon_adapter,tenant_and_scope,signed integration + registered Portfolio owner and Evidence
+M05,list_decision_cases,GET,/decision-cases,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
+M05,get_decision_case,GET,/decision-cases/{decision_case_id},analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
+M05,act_on_decision_case,POST,/decision-cases/{decision_case_id}/actions,analyst|research_supervisor,tenant_and_scope,tenant + member Portfolio grant + case owner or supervisor + expected version
