@@ -163,20 +163,22 @@ class ReportSignatureService:
         expected_version: int | None,
         idempotency_key: str,
         correlation_id: str | None = None,
+        research_intake_only: bool = False,
     ) -> ServiceResponse:
         report_id = require_uuid(report_id, "report_id")
         self._authorize_staff(context, {"analyst"})
         allowed = {
             "source_candidate_id", "source_artifact_ref", "report_asset_id", "report_content_sha256",
             "evidence_snapshot_asset_ids", "recommendation_version_ids", "channel_texts", "audience_policy",
-            "valid_from", "valid_until", "supersedes_version_id",
+            "valid_from", "valid_until", "supersedes_version_id", "decision_scope",
         }
-        required = allowed - {"supersedes_version_id"}
+        required = allowed - {"supersedes_version_id", "decision_scope"}
         self._body(body, allowed, required)
         source_candidate_id = require_uuid(body["source_candidate_id"], "source_candidate_id")
         if not self.candidates.exists(context.tenant_id, source_candidate_id):
             raise ValidationError("source_candidate_id does not exist", code="candidate_not_found", field_name="source_candidate_id")
         source_artifact_ref = self._validate_external_ref(body["source_artifact_ref"])
+        decision_scope = self._validate_decision_scope(body.get("decision_scope"))
         report_asset_id = require_uuid(body["report_asset_id"], "report_asset_id")
         if not self.assets.exists(context.tenant_id, report_asset_id):
             raise ValidationError("report_asset_id does not exist", code="evidence_not_found", field_name="report_asset_id")
@@ -223,6 +225,10 @@ class ReportSignatureService:
             "audience_policy": audience_policy,
             "recommendation_version_ids": sorted(set(recommendation_ids)),
             "evidence_snapshot_asset_ids": sorted(set(evidence_ids)),
+            # When supplied, this makes the originating Decision event and
+            # portfolio part of the same immutable package as the report,
+            # client text and audience rule.
+            **({"decision_scope": decision_scope} if decision_scope is not None else {}),
         }
         bundle_manifest_asset_id, bundle_manifest_sha256 = self.assets.write(context.tenant_id, bundle_manifest)
 
@@ -233,7 +239,7 @@ class ReportSignatureService:
                 superseded = state.versions.get((context.tenant_id, supersedes_version_id))
                 if not superseded or superseded.report_id != report_id:
                     raise ValidationError("supersedes_version_id does not belong to this report", code="resource_not_found", field_name="supersedes_version_id")
-                if superseded.status == "signed":
+                if superseded.status == "signed" and not research_intake_only:
                     superseded.status = "superseded"
                     superseded.version += 1
                     superseded.updated_at = now
@@ -247,6 +253,8 @@ class ReportSignatureService:
                 recommendation_version_ids=sorted(set(recommendation_ids)), evidence_snapshot_asset_ids=sorted(set(evidence_ids)),
                 valid_from=valid_from, valid_until=valid_until, created_by=context.actor_id,
                 supersedes_version_id=supersedes_version_id, created_at=now, updated_at=now,
+                research_intake_only=research_intake_only,
+                decision_scope=decision_scope,
             )
             state.versions[(context.tenant_id, version.id)] = version
             report.current_version_id = version.id
@@ -254,7 +262,10 @@ class ReportSignatureService:
             report.updated_at = now
             return self._version_outcome(version, context, 201)
 
-        return self._run_command(context, "create_report_version", idempotency_key, {"report_id": report_id, **body}, correlation_id, mutate)
+        request = {"report_id": report_id, **body}
+        if research_intake_only:
+            request["research_intake_only"] = True
+        return self._run_command(context, "create_report_version", idempotency_key, request, correlation_id, mutate)
 
     def record_report_review(
         self,
@@ -348,6 +359,9 @@ class ReportSignatureService:
         def mutate(state: StoreState) -> _Outcome:
             version = self._stored_version(state, context.tenant_id, report_version_id)
             self._cas(version.version, expected_version)
+            if version.research_intake_only:
+                raise ConflictError("decision and audience publication scope has not been verified",
+                                    code="research_publication_scope_pending")
             if (context.tenant_id, version.source_candidate_id) in state.superseded_candidates:
                 raise ConflictError("source candidate has been superseded", code="source_candidate_superseded")
             if version.status != "in_review":
@@ -1003,6 +1017,45 @@ class ReportSignatureService:
             result["checksum_sha256"] = checksum
         return result
 
+    def _validate_decision_scope(self, item: Any) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        self._body(
+            item,
+            {"decision_case_id", "event_id", "event_sha256", "portfolio_kind", "portfolio_ref", "instrument", "data_at", "decided_at"},
+            {"decision_case_id", "event_id", "event_sha256", "portfolio_kind", "portfolio_ref", "instrument", "data_at", "decided_at"},
+        )
+        decision_case_id = require_uuid(item["decision_case_id"], "decision_scope.decision_case_id")
+        event_id = require_uuid(item["event_id"], "decision_scope.event_id")
+        event_sha256 = str(item["event_sha256"])
+        if not _SHA_RE.fullmatch(event_sha256):
+            raise ValidationError("decision_scope.event_sha256 must be lowercase SHA-256", field_name="decision_scope.event_sha256")
+        if item["portfolio_kind"] not in {"model", "member"}:
+            raise ValidationError("decision_scope.portfolio_kind is not supported", field_name="decision_scope.portfolio_kind")
+        portfolio_ref = item["portfolio_ref"]
+        if not isinstance(portfolio_ref, str) or not 1 <= len(portfolio_ref) <= 100:
+            raise ValidationError("decision_scope.portfolio_ref must contain 1 to 100 characters", field_name="decision_scope.portfolio_ref")
+        raw_instrument = item["instrument"]
+        if not isinstance(raw_instrument, dict):
+            raise ValidationError("decision_scope.instrument must be an object", field_name="decision_scope.instrument")
+        for field in ("market", "instrument_code"):
+            if not isinstance(raw_instrument.get(field), str) or not 1 <= len(raw_instrument[field]) <= 40:
+                raise ValidationError(f"decision_scope.instrument.{field} must contain 1 to 40 characters", field_name=f"decision_scope.instrument.{field}")
+        data_at = self._parse_time(item["data_at"], "decision_scope.data_at")
+        decided_at = self._parse_time(item["decided_at"], "decision_scope.decided_at")
+        if decided_at < data_at:
+            raise ValidationError("decision_scope.decided_at must not precede data_at", field_name="decision_scope.decided_at")
+        return {
+            "decision_case_id": decision_case_id,
+            "event_id": event_id,
+            "event_sha256": event_sha256,
+            "portfolio_kind": item["portfolio_kind"],
+            "portfolio_ref": portfolio_ref,
+            "instrument": {"market": raw_instrument["market"], "instrument_code": raw_instrument["instrument_code"]},
+            "data_at": wire_time(data_at),
+            "decided_at": wire_time(decided_at),
+        }
+
     def _validate_channel_text(self, item: Any, index: int) -> dict[str, Any]:
         self._body(item, {"channel", "locale", "body", "body_sha256", "template_version", "recommendation_version_ids"},
                    {"channel", "locale", "body", "body_sha256", "template_version", "recommendation_version_ids"})
@@ -1145,7 +1198,7 @@ class ReportSignatureService:
         actions: list[str] = []
         if version.status in {"draft", "in_review", "changes_requested"} and self._staff(context, {"analyst_reviewer", "compliance_reviewer"}):
             actions.append("record_report_review")
-        if version.status == "in_review" and self._staff(context, {"analyst"}):
+        if version.status == "in_review" and not version.research_intake_only and self._staff(context, {"analyst"}):
             actions.append("freeze_report_version")
         if version.status == "ready_to_sign" and self._staff(context, {"analyst_signer"}):
             actions.append("request_analyst_signature")

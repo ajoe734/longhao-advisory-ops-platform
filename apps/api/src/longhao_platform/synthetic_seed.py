@@ -353,8 +353,8 @@ def _pantheon_ref(external_id: str, kind: str, version: str = "1", checksum: str
     return ref
 
 
-def _seed_signer_eligibility(s: Seeder, credential_id: str) -> list[str]:
-    """Use the same evidence, version and independent review as staff commands."""
+def provision_signer_eligibility(s: Seeder, credential_id: str) -> list[str]:
+    """Provision a test signer through the actual People maker/checker commands."""
     staff_path = f"/people/staff/{s.actor('analyst-signer')}"
     effective_at = iso(s.now)
     valid_until = iso(s.now + timedelta(days=30))
@@ -497,7 +497,7 @@ def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "Âè∞Á©
     s.service("M07", "qualifications").register(s.world.tenant_id, signer, credential_id, QualifiedCredential(
         credential_id, signer, "analyst_report", s.now + timedelta(days=365), f"subject:{signer}"))
     if seed_people:
-        out["people_approval_ids"] = _seed_signer_eligibility(s, credential_id)
+        out["people_approval_ids"] = provision_signer_eligibility(s, credential_id)
     session = s.call("analyst-signer", "POST", f"/report-versions/{report_version['id']}/signature", {
         "report_content_sha256": report_version["report_content_sha256"],
         "bundle_manifest_sha256": report_version["bundle_manifest_sha256"],

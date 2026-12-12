@@ -207,3 +207,8 @@ M05,ingest_decision_event,POST,/decision-events,pantheon_adapter,tenant_and_scop
 M05,list_decision_cases,GET,/decision-cases,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
 M05,get_decision_case,GET,/decision-cases/{decision_case_id},analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
 M05,act_on_decision_case,POST,/decision-cases/{decision_case_id}/actions,analyst|research_supervisor,tenant_and_scope,tenant + member Portfolio grant + case owner or supervisor + expected version
+M07,get_research_case_workbench,GET,/review-cases/{review_case_id}/research-workbench,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + case assignee or authorized reviewer
+M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artifacts/{asset_id},analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,case scope + scoped asset ID and digest
+M07,upload_research_version,POST,/review-cases/{review_case_id}/research-versions,analyst,tenant_and_scope,case assignee + version CAS + immutable artifact
+M07,review_research_workbench_version,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/review,analyst_reviewer|compliance_reviewer,tenant_and_scope,exact revision + effective review role + maker_checker
+M07,set_research_publication_scope,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope,analyst,tenant_and_scope,case assignee + current reviewed intake revision + Decision scope + version CAS + idempotency

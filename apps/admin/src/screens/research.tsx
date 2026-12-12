@@ -1,3 +1,4 @@
+import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useMemo, useState } from "react";
 import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
@@ -114,6 +115,7 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
       <DecisionReviewOrigin key={id} fetcher={fetcher} reviewId={id} />
       <p><button onClick={assignToMe}>指派給我</button></p>
       <ActionError error={error} />
+      <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
       <ReviewCaseWorkspaceView
         state={state}
         onOpenConversation={openConversation}
