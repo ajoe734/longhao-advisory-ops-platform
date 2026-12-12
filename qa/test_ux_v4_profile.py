@@ -57,6 +57,31 @@ def test_customer_360_joins_all_required_safe_summary_sections_and_rejects_gener
     assert "M01.legendflow_correction" in existing_world(runtime).status()["workers"]
 
 
+@pytest.mark.parametrize(
+    "persona",
+    [
+        "cms-supervisor",
+        "kyc-reviewer",
+        "suitability-reviewer",
+        "contract-operator",
+        "contract-supervisor",
+        "company-acceptor",
+        "finance-operator",
+        "finance-checker",
+        "internal-auditor",
+        "platform-admin",
+    ],
+)
+def test_customer_360_honors_each_published_purpose_bound_staff_reader(seeded_profile_app, persona):
+    _, app, summary = seeded_profile_app
+    customer_id = summary["customers"][0]["customer_id"]
+
+    response = TestClient(app).get(f"/api/v1/customers/{customer_id}/360", headers=auth(persona))
+
+    assert response.status_code == 200
+    assert response.json()["customer"]["id"] == customer_id
+
+
 def _asset(client: TestClient, customer_id: str, label: str, content: str) -> dict[str, str]:
     response = client.post(
         "/internal/platform/world/assets",

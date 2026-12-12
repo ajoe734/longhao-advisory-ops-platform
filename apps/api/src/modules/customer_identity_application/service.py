@@ -1185,11 +1185,34 @@ class CustomerIdentityApplicationService:
     def get_customer_360(self, context: ActorContext, customer_id: str, *, correlation_id: str | None = None) -> dict[str, Any]:
         """Internal UI projection preserving degraded-vs-empty source semantics."""
         self._authorize_customer_360(context, customer_id)
-        customer_response = self.get_customer(context, customer_id, correlation_id=correlation_id)
-        customer_id = customer_response.data["id"]
+        customer_id = require_uuid(customer_id, "customer_id")
+        correlation_id = self._correlation(correlation_id)
+
+        # Do not delegate to ``get_customer`` here.  Its deliberately narrower
+        # customer-card policy permits only CMS, sales, and service staff,
+        # whereas this joined projection has its own published, purpose-bound
+        # reader list (for example KYC and finance reviewers).  Reusing the
+        # ordinary reader would silently turn every one of those legitimate
+        # Customer 360 reads into a 403.
+        def customer_projection(state: StoreState) -> dict[str, Any]:
+            customer = self._stored_customer(state, context.tenant_id, customer_id, resolve_alias=True)
+            self._audit(
+                state,
+                context,
+                "get_customer_360",
+                "customer",
+                customer.id,
+                customer.version,
+                correlation_id,
+                "succeeded",
+            )
+            return customer.to_api(self._customer_actions(customer, context))
+
+        customer = self.repository.atomic(customer_projection)
+        customer_id = customer["id"]
         snapshots = self.customer_sources.snapshots(context.tenant_id, customer_id)
         return {
-            "customer": customer_response.data,
+            "customer": customer,
             "sources": [
                 {
                     "source": item.source,

@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 168,
+  "module_case_count": 175,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -5054,6 +5054,35 @@
         "受影響資料列及版本前後",
         "audit/correlation id",
         "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M01-014",
+      "requirement_id": "UX4-PROFILE-REGISTRATION-360",
+      "module": "M01",
+      "title": "LegendFlow 來源版本可重播、更正不覆寫原始答案且 Customer 360 依用途授權",
+      "given": "合成 LegendFlow adapter 已對既有客戶送出未提交、同步失敗、附件不可讀、內容不一致及正常提交的連續版本；Customer 360 已由各模組安全摘要投影",
+      "when": "adapter 以相同 event/version 重送、授權 CMS 人員建立更正要求並讀取最新註冊版本；各已發布的目的限定 staff 角色與一般業務／另一客戶分別讀取 Customer 360",
+      "expected": "版本重送冪等且原始答案、授權與附件 reference 保留；更正要求只回送含原答案版本的請求，後續資料必須由 LegendFlow 送新版本；不同異常狀態可辨識；每個已發布的目的限定 staff 角色可取得不含問卷或證據內容的安全摘要，而一般業務及跨客戶 member 被拒",
+      "operation_ids": [
+        "get_customer_360",
+        "receive_legendflow_registration",
+        "get_legendflow_registration",
+        "request_legendflow_correction"
+      ],
+      "tables": [
+        "customer.customer"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "adapter request/response、actor scope與對應版本／ETag",
+        "append-only source versions與更正請求引用的原答案版本",
+        "audit/correlation id及合成 correction adapter receipt",
+        "Customer 360 各來源摘要與敏感欄位拒絕／遮罩證據；真實 LegendFlow 連線另列 NOT_CONNECTED"
       ]
     },
     {
