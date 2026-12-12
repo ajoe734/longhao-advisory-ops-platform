@@ -57,4 +57,5 @@ export const SCREENS: Record<string, Screen> = {
   "UI-33": AccessScreen,
   "UI-34": OperationsScreen,
   "UX4-02": PortfolioCatalogScreen,
+  "UX4-15": FinanceRefundScreen,
 };

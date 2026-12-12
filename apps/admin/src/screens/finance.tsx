@@ -88,12 +88,26 @@ function FinanceCommandForm({ children, label, run }: {
   </form>;
 }
 
+function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "refunds" | "revenue" | "close" }) {
+  const entries = [
+    { key: "reconciliation", href: "#/finance/reconciliation", label: "收款與對帳" },
+    { key: "refunds", href: "#/finance/refunds", label: "退款案件" },
+    { key: "revenue", href: "#/finance/revenue", label: "收入認列" },
+    { key: "close", href: "#/finance/close", label: "月結與匯出" },
+    { key: "commissions", href: "#/commissions", label: "獎金調整" },
+  ] as const;
+  return <nav className="finance-workspace-nav" aria-label="財會工作台">
+    {entries.map((entry) => <a key={entry.key} href={entry.href} aria-current={entry.key === current ? "page" : undefined}>{entry.label}</a>)}
+  </nav>;
+}
+
 export function FinanceReconciliationScreen({ fetcher }: ScreenProps) {
   const [id, setId] = useState("");
   const path = "/finance/reconciliation-items/" + encodeURIComponent(id);
   const { record, error, reload } = useFinanceRecord<ReconciliationSource>(fetcher, id ? path + "/source" : null);
   const source = record?.value;
   return <>
+    <FinanceWorkspaceNavigation current="reconciliation" />
     <PaymentLookup fetcher={fetcher} />
     <section className="panel">
       <h2>PSP 與銀行差異</h2>
@@ -210,8 +224,9 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
 export function FinanceRefundScreen({ fetcher, identity, path, template }: ScreenProps) {
   const id = routeParam(path, template);
   const financeRole = !identity || identity.roles.some(role => role === "finance_operator" || role === "finance_checker");
-  if (id) return <RefundDetails key={id} fetcher={fetcher} id={id} trace={financeRole} />;
+  if (id) return <><FinanceWorkspaceNavigation current="refunds" /><RefundDetails key={id} fetcher={fetcher} id={id} trace={financeRole} /></>;
   return <>
+    <FinanceWorkspaceNavigation current="refunds" />
     <IdLookup label="退款 ID" base="/finance/refunds" />
     {(!identity || identity.roles.includes("finance_operator")) && <PaymentLookup fetcher={fetcher} draft />}
     {financeRole && <section className="panel">
@@ -272,7 +287,7 @@ export function FinanceRevenueScreen({ fetcher }: ScreenProps) {
   const [id, setId] = useState("");
   const path = "/finance/revenue-runs/" + encodeURIComponent(id);
   const { record, error, reload } = useFinanceRecord<RevenueRun>(fetcher, id ? path : null);
-  return <section className="panel">
+  return <><FinanceWorkspaceNavigation current="revenue" /><section className="panel">
     <h2>期間收入認列</h2>
     <Lookup label="認列批次 ID" load={value => value === id ? reload() : setId(value)} />
     <List<RevenueRun> fetcher={fetcher} path="/finance/revenue-runs">{items => <ul>
@@ -287,7 +302,7 @@ export function FinanceRevenueScreen({ fetcher }: ScreenProps) {
       <p>計算 SHA-256 <code>{record.value.calculation_manifest_sha256}</code></p>
       {!!record.value.journal_ids.length && <p>總帳索引 {record.value.journal_ids.join("、")}</p>}
     </>}
-  </section>;
+  </section></>;
 }
 
 export function FinanceCloseScreen({ fetcher }: ScreenProps) {
@@ -296,6 +311,7 @@ export function FinanceCloseScreen({ fetcher }: ScreenProps) {
     fetcher, id ? "/finance/accounting-exports/" + encodeURIComponent(id) : null,
   );
   return <>
+    <FinanceWorkspaceNavigation current="close" />
     <section className="panel">
       <h2>月結就緒</h2>
       <List<PeriodClose> fetcher={fetcher} path="/finance/period-closes">{items =>

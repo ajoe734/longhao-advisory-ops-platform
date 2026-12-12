@@ -292,3 +292,18 @@ def test_uc15_16_catalog_contains_new_operations():
     ids = {"get_reconciliation_source", "get_payment_trace", "preview_refund", "get_refund_impact", "get_refund_commission_trace"}
     cases = json.loads((ROOT / "qa/test-catalog.json").read_text())["tests"]
     assert ids <= {op for case in cases if case["id"].startswith("UAT-UX4-FINANCE-") for op in case["operation_ids"]}
+
+
+def test_uc16_refund_draft_has_a_normal_workspace_route():
+    """The no-ID branch creates a refund from its original payment, so it needs a registered route."""
+    screens = json.loads((ROOT / "apps/admin/src/registry.json").read_text())
+    assert any(row == {
+        "id": "UX4-15", "moduleId": "M14", "group": "營運與財會",
+        "path": "/finance/refunds", "title": "退款案件",
+    } for row in screens)
+
+    screen_index = (ROOT / "apps/admin/src/screens/index.ts").read_text()
+    finance_screen = (ROOT / "apps/admin/src/screens/finance.tsx").read_text()
+    assert '"UX4-15": FinanceRefundScreen' in screen_index
+    assert 'href: "#/finance/refunds", label: "退款案件"' in finance_screen
+    assert '<FinanceWorkspaceNavigation current="refunds" />' in finance_screen
