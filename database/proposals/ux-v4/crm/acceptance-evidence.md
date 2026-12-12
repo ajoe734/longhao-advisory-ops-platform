@@ -82,3 +82,30 @@ the UX4-RESEARCH input; the generator then replaced both derived files.
 | UC-11–13: S01–S07 rule/consent/exclusion/version/maturity, same-source fair allocation, duplicate-open suppression, fixed offer, failed-upgrade retention, and separated attribution roles | M10 source-policy/domain/service/API tests remain part of `qa`; the candidate still uses immutable source-decision/assignment snapshots and M10 conversion path rather than mutating contracts or entitlements. | PASS: full suite contains 164 passing tests; the focused CRM + research collection contains 82 tests. | `python3 -m pytest -q qa` — 164 passed, 1 upstream TestClient deprecation warning, 355.45s; `python3 -m pytest --collect-only -q qa/test_ux_v4_crm.py tests/modules/crm qa/test_ux_v4_research.py` — 82 tests collected. | The source system mapping, numerical thresholds and production policy approval remain TBD/synthetic. |
 | Cross-module runtime, contracts, traceability and SQL proposal syntax | M10 joins the current 14-module composition with M07 research; generated API/event inputs, documentation and M10/M07 SQL proposals are checked without starting a product service. | PASS: 14/14 modules loaded, release gate ready; 213 operations, 348 schemas, 61 event contracts; docs, SQL and targeted public-repository checks all pass. | `PYTHONPATH=apps/api/src python3 -m longhao_platform.main --check`; `python3 scripts/validate_contracts.py`; `python3 scripts/validate_docs.py`; `python3 scripts/validate_sql.py`; `python3 scripts/check_public_repository.py` — all exit 0. | SQL syntax validation does not execute PostgreSQL/RLS. It is not external provider validation. |
 | Admin production compilation | CRM and merged research UI must compile under the approved TypeScript toolchain. | BLOCKED, not passed: compilation cannot start because this worktree has no `tsc`. | `npm run build --prefix apps/admin` — exit 127, `sh: 1: tsc: not found`. | Restore the approved frontend toolchain or obtain hosted CI evidence; browser/Windows acceptance remains NOT_RUN under VM restrictions. |
+
+## Current `dev` synchronization — UX4-SERVICE
+
+`origin/dev` next advanced to
+`73c335560a7461256b9e93f55dcd71f62df2d122` (UX4-SERVICE) while PR #76 was
+still open. GitHub consequently marked the published CRM candidate
+`a39453b86c45ed849199d6b03db165af45e5a71d` as `merge_conflict`. The repair
+preserves that published history: merge commit
+`9f78ff403e993cc2fbfa77ef9a4a4f18902c8043` has parents `a39453b` and
+`73c3355`; it is not a rebase, reset, amend or force push. The merge conflicts
+were limited to derived `api/openapi.yaml` and `api/schema-index.json`.
+`api/build_contracts.py` auto-composed both the owned CRM source-policy inputs
+and the independently owned M13 fulfillment inputs, so those derived files
+were regenerated rather than manually spliced.
+
+| Finding / acceptance item | Source basis and repair boundary | Old state → repaired result | Command / evidence | Open limitation |
+| --- | --- | --- | --- | --- |
+| PR #76 merge conflict; CRM lifecycle and M13 fulfillment contract composition | Parents `a39453b` / `73c3355`; retain M10 `crm.source_rule_changed` and `crm.source_generation_recorded`, add M13 `support.service_fulfilled`, then regenerate only generated API/event outputs. | GitHub reported the published candidate unmergeable. The merge has no conflict markers and produces 352 schemas, 198 paths, 215 operations, 62 events and 215 fixtures with all three event contracts present. | `python3 api/build_contracts.py`; `python3 scripts/check_contract_generator_parity.py`; `git diff --check` — exit 0. | Provider contracts remain local/synthetic. |
+| R1 recovery plus UC-11–13 behavior after current-dev merge | The composed runtime retains durable M10 receipts, source generations, rule decisions and assignment/cohort snapshots; tests invoke the formal FastAPI/module paths rather than copying business logic. | PASS: restart/replay, S01–S07 conditions/consent/exclusions/version/maturity, fair same-source allocation, duplicate-open suppression, fixed offers, failed-upgrade retention and role separation remain covered. | `python3 -m pytest -q qa/test_ux_v4_crm.py tests/modules/crm` — **77 passed**, 1 upstream TestClient deprecation warning, 33.45s. | PostgreSQL/RLS execution is NOT_RUN: no approved database service is available in this VM. |
+| Cross-module load and regression after M13 addition | The full composed application must load the 14 modules and retain the existing M10 public behavior while service fulfillment is present. | PASS: 14/14 modules load with 62 event contracts; all local QA scenarios pass. | `PYTHONPATH=apps/api/src python3 -m longhao_platform.main --check` — ready, 14/14; `python3 -m pytest -q qa` — **168 passed**, 1 upstream TestClient deprecation warning, 359.57s. | Browser/Windows interaction and external-provider checks are NOT_RUN under VM restrictions. |
+| Contract, documentation, SQL and public-repository validation | Generated inputs and current repository proposals must remain compatible after regeneration. | PASS: 215 operations, 352 schemas, 62 event contracts, 412 positive and 455 negative schema cases. | `python3 scripts/validate_contracts.py`; `python3 scripts/validate_docs.py`; `python3 scripts/validate_sql.py`; `python3 scripts/check_public_repository.py` — all exit 0. | SQL validation is syntax-only; it does not execute PostgreSQL/RLS. |
+| Admin production compilation | The synchronized CRM admin surface should compile under the approved frontend toolchain. | BLOCKED, not passed: compilation stops before application TypeScript runs. | `npm run build --prefix apps/admin` — exit 127, `sh: 1: tsc: not found`. | Restore the approved frontend toolchain or obtain hosted CI evidence; do not treat the absent compiler as an application pass. |
+
+No product server, preview/browser service, Docker Compose stack, PostgreSQL
+service or external provider was started for this repair. The final candidate
+layers this evidence record over merge commit `9f78ff4`; required
+merge-SHA acceptance remains a lifecycle gate and is not claimed here.
