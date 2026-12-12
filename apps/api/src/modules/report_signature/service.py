@@ -39,6 +39,7 @@ from .ports import (
     ReviewCaseLookupPort,
     SignatureProviderPort,
     SignerQualificationPort,
+    SigningEligibilityPort,
 )
 from .repository import InMemoryRepository, StoreState
 
@@ -93,15 +94,17 @@ class ReportSignatureService:
         *,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
+        eligibility: SigningEligibilityPort | None = None,
     ) -> None:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False)
-            for adapter in (repository, signature_provider, qualifications, assets, review_cases, candidates)
+            for adapter in (repository, signature_provider, qualifications, assets, review_cases, candidates, eligibility)
         ):
             raise RuntimeError("fake M07 adapters are forbidden in production")
         self.repository = repository
         self.signature_provider = signature_provider
         self.qualifications = qualifications
+        self.eligibility = eligibility
         self.assets = assets
         self.review_cases = review_cases
         self.candidates = candidates
@@ -460,6 +463,9 @@ class ReportSignatureService:
                 raise ConflictError("content has changed since freeze", code="content_changed_since_freeze")
             if sorted(version.required_review_ids) != required_review_ids:
                 raise ValidationError("required_review_ids does not match the frozen review set", code="required_reviews_mismatch")
+            denial = self._signing_denial(state, version, context.actor_id, credential_id, self._clock())
+            if denial:
+                raise ForbiddenError("current staff policy does not authorize this signing work", code=denial)
             return version
 
         try:
@@ -590,6 +596,9 @@ class ReportSignatureService:
             signed_at = self._parse_time(body["signed_at"], "signed_at")
             if signed_at < version.frozen_at or signed_at > now or signed_at >= request.expires_at or signed_at >= version.valid_until:
                 return quarantine("signed_at_out_of_window")
+            denial = self._signing_denial(state, version, request.signer_id, request.credential_id, self._clock())
+            if denial:
+                return quarantine(denial)
             try:
                 credential = self.qualifications.verify(context.tenant_id, request.signer_id, request.credential_id)
             except DomainError:
@@ -1041,6 +1050,18 @@ class ReportSignatureService:
             raise ValidationError("audience_policy_sha256 does not match the policy fields", code="audience_policy_hash_mismatch", field_name="audience_policy.audience_policy_sha256")
         result["audience_policy_sha256"] = item["audience_policy_sha256"]
         return result
+
+    def _signing_denial(
+        self, state: StoreState, version: ReportVersion, actor_id: str, credential_id: str, at: datetime,
+    ) -> str | None:
+        if self.eligibility is None:
+            return None
+        report = self._stored_report(state, version.tenant_id, version.report_id)
+        instruments = tuple(f"{row['market'].upper()}:{row['instrument_code'].upper()}" for row in report.instrument_refs)
+        return self.eligibility.signing_denial(
+            version.tenant_id, actor_id, version.id, instruments, credential_id,
+            "analyst_report", "research_confidential", at,
+        )
 
     def _verify_qualification(self, context: ActorContext, credential_id: str, correlation_id: str | None):
         try:

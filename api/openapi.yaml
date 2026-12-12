@@ -5775,6 +5775,448 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/PoolEvaluationRequest'
+  /people/staff:
+    get:
+      operationId: list_people_staff
+      summary: 列出本人或合資格主管範圍內的人員
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      x-module: M11
+      x-allowed-roles:
+      - platform_admin
+      - internal_auditor
+      - cms_operator
+      - cms_supervisor
+      - contract_operator
+      - contract_supervisor
+      - company_acceptor
+      - kyc_reviewer
+      - suitability_reviewer
+      - suitability_authorizer
+      - aml_officer
+      - aml_supervisor
+      - analyst
+      - analyst_reviewer
+      - analyst_signer
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      - delivery_operator
+      - delivery_supervisor
+      - sales
+      - sales_supervisor
+      - marketing
+      - hr_operator
+      - hr_supervisor
+      - commission_operator
+      - commission_approver
+      - payroll_operator
+      - finance_operator
+      - finance_checker
+      - service_agent
+      - service_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.list_people_staff
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeopleStaffList'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /people/staff/{staff_id}:
+    get:
+      operationId: get_people_staff
+      summary: 查看人員職權、申報與版本歷史
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: staff_id
+        required: true
+        schema: *id001
+      x-module: M11
+      x-allowed-roles:
+      - platform_admin
+      - internal_auditor
+      - cms_operator
+      - cms_supervisor
+      - contract_operator
+      - contract_supervisor
+      - company_acceptor
+      - kyc_reviewer
+      - suitability_reviewer
+      - suitability_authorizer
+      - aml_officer
+      - aml_supervisor
+      - analyst
+      - analyst_reviewer
+      - analyst_signer
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      - delivery_operator
+      - delivery_supervisor
+      - sales
+      - sales_supervisor
+      - marketing
+      - hr_operator
+      - hr_supervisor
+      - commission_operator
+      - commission_approver
+      - payroll_operator
+      - finance_operator
+      - finance_checker
+      - service_agent
+      - service_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.get_people_staff
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeopleStaffDetail'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /people/staff/{staff_id}/changes:
+    post:
+      operationId: request_people_change
+      summary: 提出任職、資格、訓練、代理、職權、申報或迴避異動
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: staff_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M11
+      x-allowed-roles:
+      - platform_admin
+      - internal_auditor
+      - cms_operator
+      - cms_supervisor
+      - contract_operator
+      - contract_supervisor
+      - company_acceptor
+      - kyc_reviewer
+      - suitability_reviewer
+      - suitability_authorizer
+      - aml_officer
+      - aml_supervisor
+      - analyst
+      - analyst_reviewer
+      - analyst_signer
+      - research_supervisor
+      - compliance_reviewer
+      - compliance_supervisor
+      - delivery_operator
+      - delivery_supervisor
+      - sales
+      - sales_supervisor
+      - marketing
+      - hr_operator
+      - hr_supervisor
+      - commission_operator
+      - commission_approver
+      - payroll_operator
+      - finance_operator
+      - finance_checker
+      - service_agent
+      - service_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.request_people_change
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeopleChange'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PeopleChangeRequest'
+  /people/changes/{change_id}/decision:
+    post:
+      operationId: decide_people_change
+      summary: 由獨立人員核准或退回人員異動
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: change_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M11
+      x-allowed-roles:
+      - hr_supervisor
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.decide_people_change
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeopleChange'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PeopleChangeDecision'
+  /people/work-items:
+    get:
+      operationId: list_people_work_items
+      summary: 依實際簽署資格、利益衝突與承辦狀態讀取 M07 待辦
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      x-module: M11
+      x-allowed-roles:
+      - analyst
+      - analyst_signer
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.list_people_work_items
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeopleWorkList'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /people/work-items/{report_version_id}/actions:
+    post:
+      operationId: change_people_work_item
+      summary: 記錄自行迴避或改派至有權處理的研究承辦人
+      tags:
+      - M11
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: report_version_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M11
+      x-allowed-roles:
+      - analyst
+      - analyst_signer
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m11.change_people_work_item
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PeopleWorkItem'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PeopleWorkCommand'
   /commissions/policies:
     post:
       operationId: create_commission_policy
@@ -19048,6 +19490,713 @@ components:
       - evidence_pack
       - report
       - policy_status
+    PeopleChangeRequest:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - hire
+          details: &id042
+            type: object
+            additionalProperties: false
+            properties:
+              roles:
+                type: array
+                items: &id035
+                  type: string
+                  enum:
+                  - analyst
+                  - analyst_signer
+                  - analyst_reviewer
+                  - delivery_operator
+                  - sales
+                minItems: 0
+                maxItems: 5
+            required:
+            - roles
+          effective_at: *id005
+          reason: &id036
+            type: string
+            maxLength: 400
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - transfer
+          details: &id043
+            type: object
+            additionalProperties: false
+            properties:
+              roles:
+                type: array
+                items: *id035
+                minItems: 0
+                maxItems: 5
+            required:
+            - roles
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - departure
+          details: &id044
+            type: object
+            additionalProperties: false
+            properties: {}
+            required: []
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - qualification
+          details: &id045
+            type: object
+            additionalProperties: false
+            properties:
+              credential_id: *id001
+              valid_until: *id005
+            required:
+            - credential_id
+            - valid_until
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - training
+          details: &id046
+            type: object
+            additionalProperties: false
+            properties:
+              course_code:
+                type: string
+                maxLength: 80
+              valid_until: *id005
+            required:
+            - course_code
+            - valid_until
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - grant
+          details: &id047
+            type: object
+            additionalProperties: false
+            properties:
+              role: &id037
+                type: string
+                enum:
+                - analyst_signer
+              purpose: &id038
+                type: string
+                enum:
+                - analyst_report
+              classification: &id039
+                type: string
+                enum:
+                - research_confidential
+              resource_id: &id040
+                anyOf:
+                - *id001
+                - type: 'null'
+              valid_until: *id005
+            required:
+            - role
+            - purpose
+            - classification
+            - valid_until
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - revoke
+          details: &id048
+            type: object
+            additionalProperties: false
+            properties:
+              role: *id035
+            required:
+            - role
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - delegate
+          details: &id049
+            type: object
+            additionalProperties: false
+            properties:
+              role: *id037
+              purpose: *id038
+              classification: *id039
+              resource_id: *id040
+              valid_until: *id005
+              delegator_id: *id001
+            required:
+            - role
+            - delegator_id
+            - purpose
+            - classification
+            - valid_until
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - review
+          details: &id050
+            type: object
+            additionalProperties: false
+            properties:
+              review_due_at: *id005
+            required:
+            - review_due_at
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - trade_declaration
+          details: &id051
+            type: object
+            additionalProperties: false
+            properties:
+              period:
+                type: string
+                pattern: ^\d{4}-(0[1-9]|1[0-2])$
+              instruments:
+                type: array
+                items: &id041
+                  type: string
+                  pattern: ^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$
+                minItems: 0
+                maxItems: 100
+            required:
+            - period
+            - instruments
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - conflict_disclosure
+          details: &id052
+            type: object
+            additionalProperties: false
+            properties:
+              instruments:
+                type: array
+                items: *id041
+                minItems: 1
+                maxItems: 100
+            required:
+            - instruments
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          kind:
+            type: string
+            enum:
+            - clear_conflict
+          details: &id053
+            type: object
+            additionalProperties: false
+            properties:
+              disclosure_id: *id001
+            required:
+            - disclosure_id
+          effective_at: *id005
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - kind
+        - details
+        - effective_at
+        - reason
+        - evidence_id
+    PeopleChangeDecision:
+      type: object
+      additionalProperties: false
+      properties:
+        decision:
+          type: string
+          enum:
+          - approve
+          - return
+        reason: *id036
+      required:
+      - decision
+      - reason
+    PeoplePolicy:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+          - TBD
+        mode:
+          type: string
+          enum:
+          - synthetic
+        version:
+          type: string
+          maxLength: 80
+        pending_company_decisions:
+          type: array
+          items:
+            type: string
+            maxLength: 160
+          minItems: 0
+          maxItems: 20
+      required:
+      - status
+      - mode
+      - version
+      - pending_company_decisions
+    PeopleStaff:
+      type: object
+      additionalProperties: false
+      properties:
+        staff_id: *id001
+        name:
+          type: string
+          maxLength: 160
+        employment:
+          type: string
+          enum:
+          - active
+          - departed
+          - unknown
+        roles:
+          type: array
+          items:
+            type: string
+            maxLength: 80
+          minItems: 0
+          maxItems: 100
+        revision: *id007
+        qualification_required: *id002
+        review_due_at:
+          anyOf:
+          - *id005
+          - type: 'null'
+      required:
+      - staff_id
+      - name
+      - employment
+      - roles
+      - revision
+      - qualification_required
+      - review_due_at
+    PeopleStaffList:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeopleStaff'
+          minItems: 0
+          maxItems: 10000
+        policy:
+          $ref: '#/components/schemas/PeoplePolicy'
+      required:
+      - items
+      - policy
+    PeopleChange:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        staff_id: *id001
+        kind:
+          type: string
+          enum:
+          - hire
+          - transfer
+          - departure
+          - qualification
+          - training
+          - grant
+          - revoke
+          - delegate
+          - review
+          - trade_declaration
+          - conflict_disclosure
+          - clear_conflict
+        revision: *id007
+        state:
+          type: string
+          enum:
+          - requested
+          - approved
+          - returned
+        maker_id: *id001
+        checker_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        effective_at: *id005
+        proposed_at: *id005
+        decided_at:
+          anyOf:
+          - *id005
+          - type: 'null'
+        details:
+          anyOf:
+          - *id042
+          - *id043
+          - *id044
+          - *id045
+          - *id046
+          - *id047
+          - *id048
+          - *id049
+          - *id050
+          - *id051
+          - *id052
+          - *id053
+        reason: *id036
+        evidence_id: *id001
+        decision_reason:
+          anyOf:
+          - *id036
+          - type: 'null'
+        policy_version:
+          type: string
+          maxLength: 80
+      required:
+      - id
+      - staff_id
+      - kind
+      - revision
+      - state
+      - maker_id
+      - checker_id
+      - effective_at
+      - proposed_at
+      - decided_at
+      - details
+      - reason
+      - evidence_id
+      - decision_reason
+      - policy_version
+    PeopleStaffDetail:
+      type: object
+      additionalProperties: false
+      properties:
+        staff:
+          $ref: '#/components/schemas/PeopleStaff'
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeopleChange'
+          minItems: 0
+          maxItems: 10000
+        policy:
+          $ref: '#/components/schemas/PeoplePolicy'
+        allowed_changes:
+          type: array
+          items:
+            type: string
+            enum:
+            - hire
+            - transfer
+            - departure
+            - qualification
+            - training
+            - grant
+            - revoke
+            - delegate
+            - review
+            - trade_declaration
+            - conflict_disclosure
+            - clear_conflict
+          minItems: 0
+          maxItems: 12
+        can_review: *id002
+      required:
+      - staff
+      - history
+      - policy
+      - allowed_changes
+      - can_review
+    PeopleWorkCommand:
+      oneOf:
+      - type: object
+        additionalProperties: false
+        properties:
+          action:
+            type: string
+            enum:
+            - recuse
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - action
+        - reason
+        - evidence_id
+      - type: object
+        additionalProperties: false
+        properties:
+          action:
+            type: string
+            enum:
+            - assign
+          assignee_id: *id001
+          reason: *id036
+          evidence_id: *id001
+        required:
+        - action
+        - assignee_id
+        - reason
+        - evidence_id
+    PeopleWorkAction:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - recuse
+          - assign
+        actor_id: *id001
+        at: *id005
+        reason: *id036
+        evidence_id: *id001
+        previous_assignee_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        assignee_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        revision: *id007
+      required:
+      - action
+      - actor_id
+      - at
+      - reason
+      - evidence_id
+      - previous_assignee_id
+      - assignee_id
+      - revision
+    PeopleWorkItem:
+      type: object
+      additionalProperties: false
+      properties:
+        tenant_id: *id001
+        report_version_id: *id001
+        title:
+          type: string
+          maxLength: 300
+        instruments:
+          type: array
+          items:
+            type: string
+            maxLength: 160
+          minItems: 0
+          maxItems: 100
+        revision: *id007
+        assignee_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - draft
+          - in_review
+          - changes_requested
+          - ready_to_sign
+          - signature_pending
+          - signed
+          - superseded
+          - withdrawn
+          - expired
+        expires_at: *id005
+        signing_block:
+          anyOf:
+          - type: string
+            maxLength: 100
+          - type: 'null'
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            enum:
+            - recuse
+            - assign
+          minItems: 0
+          maxItems: 2
+        eligible_assignees:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              staff_id: *id001
+              name:
+                type: string
+                maxLength: 160
+            required:
+            - staff_id
+            - name
+          minItems: 0
+          maxItems: 10000
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeopleWorkAction'
+          minItems: 0
+          maxItems: 10000
+      required:
+      - tenant_id
+      - report_version_id
+      - title
+      - instruments
+      - revision
+      - assignee_id
+      - state
+      - expires_at
+      - signing_block
+      - allowed_actions
+      - eligible_assignees
+      - history
+    PeopleWorkList:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/PeopleWorkItem'
+          minItems: 0
+          maxItems: 10000
+        policy:
+          $ref: '#/components/schemas/PeoplePolicy'
+      required:
+      - items
+      - policy
     CustomerPage:
       type: object
       additionalProperties: false

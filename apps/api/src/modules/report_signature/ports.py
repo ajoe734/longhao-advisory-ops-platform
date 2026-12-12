@@ -63,6 +63,16 @@ class SignerQualificationPort(Protocol):
     def verify(self, tenant_id: str, signer_id: str, credential_id: str) -> QualifiedCredential: ...
 
 
+class SigningEligibilityPort(Protocol):
+    """Current staff access and conflict policy for a frozen research version."""
+    is_fake: bool
+
+    def signing_denial(
+        self, tenant: str, actor: str, resource: str, instruments: tuple[str, ...],
+        credential_id: str, purpose: str, classification: str, at: datetime,
+    ) -> str | None: ...
+
+
 class FakeQualificationRegistry:
     """Synthetic analyst-signer credential directory; no real MFA material."""
 

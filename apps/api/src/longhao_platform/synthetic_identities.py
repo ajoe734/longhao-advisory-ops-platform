@@ -112,6 +112,8 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("sales-supervisor-2", "業務主管乙", "業務與歸屬", "sales_supervisor"),
     _p("marketing", "行銷", "業務與歸屬", "marketing"),
     _p("hr-operator", "人資作業員", "業務與歸屬", "hr_operator"),
+    _p("hr-supervisor", "人資主管", "業務與歸屬", "hr_supervisor"),
+    _p("hr-maker-checker", "跨職務人資（職責分離驗收）", "業務與歸屬", "hr_operator", "hr_supervisor"),
     # 獎金與財會（M12、M14）
     _p("commission-operator", "獎金試算員", "獎金與財會", "commission_operator"),
     _p("commission-approver", "獎金核決人", "獎金與財會", "commission_approver"),

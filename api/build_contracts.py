@@ -105,6 +105,14 @@ op('M11','post','/ownership/pool-entries/{pool_entry_id}/claim','claim_pool_cust
 op('M11','post','/ownership/assignments/{assignment_id}/release','release_maintenance_owner','ReasonRequest','PoolEntry','釋出維護關係但不撤回有效投顧服務','sales_supervisor',status=201,cas=True)
 op('M11','post','/ownership/departures','record_employee_departure','EmployeeDepartureRequest','DepartureReceipt','業務離職即刻回公司池並停用授權','hr_operator',status=202)
 op('M11','post','/ownership/pool-evaluations','evaluate_company_pool','PoolEvaluationRequest','PoolEvaluationResult','規則化計算付費服務中斷七日；不是七日未聯絡','ownership_service','service',202)
+# UX4-PEOPLE extends the M11 staffing/access surface without adding a module.
+PEOPLE_STAFF_ROLES = 'platform_admin,internal_auditor,cms_operator,cms_supervisor,contract_operator,contract_supervisor,company_acceptor,kyc_reviewer,suitability_reviewer,suitability_authorizer,aml_officer,aml_supervisor,analyst,analyst_reviewer,analyst_signer,research_supervisor,compliance_reviewer,compliance_supervisor,delivery_operator,delivery_supervisor,sales,sales_supervisor,marketing,hr_operator,hr_supervisor,commission_operator,commission_approver,payroll_operator,finance_operator,finance_checker,service_agent,service_supervisor'
+op('M11','get','/people/staff','list_people_staff',None,'PeopleStaffList','列出本人或合資格主管範圍內的人員',PEOPLE_STAFF_ROLES,etag=False)
+op('M11','get','/people/staff/{staff_id}','get_people_staff',None,'PeopleStaffDetail','查看人員職權、申報與版本歷史',PEOPLE_STAFF_ROLES)
+op('M11','post','/people/staff/{staff_id}/changes','request_people_change','PeopleChangeRequest','PeopleChange','提出任職、資格、訓練、代理、職權、申報或迴避異動',PEOPLE_STAFF_ROLES,status=201,cas=True)
+op('M11','post','/people/changes/{change_id}/decision','decide_people_change','PeopleChangeDecision','PeopleChange','由獨立人員核准或退回人員異動','hr_supervisor,compliance_supervisor',cas=True)
+op('M11','get','/people/work-items','list_people_work_items',None,'PeopleWorkList','依實際簽署資格、利益衝突與承辦狀態讀取 M07 待辦','analyst,analyst_signer,research_supervisor',etag=False)
+op('M11','post','/people/work-items/{report_version_id}/actions','change_people_work_item','PeopleWorkCommand','PeopleWorkItem','記錄自行迴避或改派至有權處理的研究承辦人','analyst,analyst_signer,research_supervisor',cas=True)
 # M12
 op('M12','post','/commissions/policies','create_commission_policy','CommissionPolicyCreate','CommissionPolicy','建立100/50/25、30/70及未稅收入規則版次','commission_operator',status=201)
 op('M12','post','/commissions/policies/{policy_id}/approval','approve_commission_policy','PolicyApprovalRequest','CommissionPolicy','核准池率及尚待定義之交互規則，異人覆核','commission_approver',cas=True)
@@ -586,6 +594,52 @@ resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_
     'approval':nullable(ref('AuditPlanApproval')),'samples':audit_entries('AuditSample'),'workpapers':audit_entries('AuditWorkpaper'),
     'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),
     'policy_status':enum('TBD')})
+
+# UX4-PEOPLE. Dates and scope are carried from each approval; policy remains TBD.
+PEOPLE_ROLE = enum('analyst','analyst_signer','analyst_reviewer','delivery_operator','sales')
+PEOPLE_SYMBOL = {'type':'string','pattern':r'^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$'}
+PEOPLE_MONTH = {'type':'string','pattern':r'^\d{4}-(0[1-9]|1[0-2])$'}
+PEOPLE_REASON = string(maxlen=400)
+PEOPLE_SCOPE = {'role':enum('analyst_signer'),'purpose':enum('analyst_report'),'classification':enum('research_confidential'),
+    'resource_id':nullable(U),'valid_until':T}
+PEOPLE_FIELDS = {
+    'hire':obj({'roles':arr(PEOPLE_ROLE,0,5)}),
+    'transfer':obj({'roles':arr(PEOPLE_ROLE,0,5)}),
+    'departure':obj({}),
+    'qualification':obj({'credential_id':U,'valid_until':T}),
+    'training':obj({'course_code':string(maxlen=80),'valid_until':T}),
+    'grant':obj(PEOPLE_SCOPE,['role','purpose','classification','valid_until']),
+    'revoke':obj({'role':PEOPLE_ROLE}),
+    'delegate':obj({**PEOPLE_SCOPE,'delegator_id':U},['role','delegator_id','purpose','classification','valid_until']),
+    'review':obj({'review_due_at':T}),
+    'trade_declaration':obj({'period':PEOPLE_MONTH,'instruments':arr(PEOPLE_SYMBOL,0,100)}),
+    'conflict_disclosure':obj({'instruments':arr(PEOPLE_SYMBOL,1,100)}),
+    'clear_conflict':obj({'disclosure_id':U}),
+}
+S['PeopleChangeRequest']={'oneOf':[obj({'kind':enum(kind),'details':details,'effective_at':T,'reason':PEOPLE_REASON,'evidence_id':U})
+    for kind,details in PEOPLE_FIELDS.items()]}
+add('PeopleChangeDecision',{'decision':enum('approve','return'),'reason':PEOPLE_REASON})
+add('PeoplePolicy',{'status':enum('TBD'),'mode':enum('synthetic'),'version':string(maxlen=80),'pending_company_decisions':arr(string(maxlen=160),0,20)})
+add('PeopleStaff',{'staff_id':U,'name':string(maxlen=160),'employment':enum('active','departed','unknown'),
+    'roles':arr(string(maxlen=80),0,100),'revision':POS,'qualification_required':B,'review_due_at':nullable(T)})
+add('PeopleStaffList',{'items':arr(ref('PeopleStaff'),0,10000),'policy':ref('PeoplePolicy')})
+add('PeopleChange',{'id':U,'staff_id':U,'kind':enum(*PEOPLE_FIELDS),'revision':POS,'state':enum('requested','approved','returned'),
+    'maker_id':U,'checker_id':nullable(U),'effective_at':T,'proposed_at':T,'decided_at':nullable(T),
+    'details':{'anyOf':list(PEOPLE_FIELDS.values())},'reason':PEOPLE_REASON,'evidence_id':U,
+    'decision_reason':nullable(PEOPLE_REASON),'policy_version':string(maxlen=80)})
+add('PeopleStaffDetail',{'staff':ref('PeopleStaff'),'history':arr(ref('PeopleChange'),0,10000),'policy':ref('PeoplePolicy'),
+    'allowed_changes':arr(enum(*PEOPLE_FIELDS),0,12),'can_review':B})
+S['PeopleWorkCommand']={'oneOf':[
+    obj({'action':enum('recuse'),'reason':PEOPLE_REASON,'evidence_id':U}),
+    obj({'action':enum('assign'),'assignee_id':U,'reason':PEOPLE_REASON,'evidence_id':U}),
+]}
+add('PeopleWorkAction',{'action':enum('recuse','assign'),'actor_id':U,'at':T,'reason':PEOPLE_REASON,'evidence_id':U,
+    'previous_assignee_id':nullable(U),'assignee_id':nullable(U),'revision':POS})
+add('PeopleWorkItem',{'tenant_id':U,'report_version_id':U,'title':string(maxlen=300),'instruments':arr(string(maxlen=160),0,100),
+    'revision':POS,'assignee_id':nullable(U),'state':enum('draft','in_review','changes_requested','ready_to_sign','signature_pending','signed','superseded','withdrawn','expired'),'expires_at':T,
+    'signing_block':nullable(string(maxlen=100)),'allowed_actions':arr(enum('recuse','assign'),0,2),
+    'eligible_assignees':arr(obj({'staff_id':U,'name':string(maxlen=160)}),0,10000),'history':arr(ref('PeopleWorkAction'),0,10000)})
+add('PeopleWorkList',{'items':arr(ref('PeopleWorkItem'),0,10000),'policy':ref('PeoplePolicy')})
 
 # All named list responses use stable cursor pagination.
 for row in OPS:
