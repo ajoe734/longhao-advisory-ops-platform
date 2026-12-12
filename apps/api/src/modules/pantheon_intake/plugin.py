@@ -35,13 +35,20 @@ SYNTHETIC_PANTHEON_SECRET = b"m05-synthetic-pantheon-webhook-secret-32b!!"
 
 
 def _pantheon_resolver(runtime: Any, verifier: Any):
-    """Candidate ingestion is a signed Pantheon webhook: verify the HMAC at this
-    composition boundary, then mint the integration principal (adapter.py).
-    Every other route uses the platform authenticator."""
+    """Pantheon ingress is signed before its integration principal is minted.
+
+    Research candidates and catalogue snapshots have separate local contracts,
+    but both cross the same verified Pantheon adapter boundary.  Every other
+    M05 route continues to resolve an ordinary platform principal.
+    """
     staff = _context_resolver(runtime)
 
     def resolve(request: Any) -> Any:
-        if request.method != "POST" or not request.url.path.endswith("/research-candidates"):
+        signed_ingress = {
+            "/api/v1/research-candidates",
+            "/api/v1/catalog/intake",
+        }
+        if request.method != "POST" or request.url.path not in signed_ingress:
             return staff(request)
 
         async def integration() -> ActorContext:
@@ -99,6 +106,15 @@ def register(runtime: Any) -> None:
     signature_verifier = FakeWebhookSignatureVerifier({SYNTHETIC_PANTHEON_KEY_ID: SYNTHETIC_PANTHEON_SECRET})
     service = PantheonIntakeService(repository, environment=env)
     router = create_fastapi_router(service, _pantheon_resolver(runtime, signature_verifier))
+    # Portfolio listings use the same verified adapter and M05 ownership, but
+    # keep their own read-model store so candidate research lineage cannot be
+    # overwritten by catalogue review state.
+    from modules.catalog import CatalogRepository, PortfolioCatalogService
+    from modules.catalog.http import create_fastapi_router as create_catalog_router
+
+    catalog_repository = CatalogRepository()
+    catalog_service = PortfolioCatalogService(catalog_repository, environment=env)
+    catalog_router = create_catalog_router(catalog_service, _pantheon_resolver(runtime, signature_verifier))
 
     world = world_for(runtime)
     if world is not None:
@@ -113,3 +129,4 @@ def register(runtime: Any) -> None:
             signature_verifier=signature_verifier,
         )
     runtime.include_router(router)
+    runtime.include_router(catalog_router)

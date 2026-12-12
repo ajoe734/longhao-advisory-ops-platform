@@ -60,6 +60,15 @@ ports:
     output_schema: ResearchCandidate
     upstream_native_endpoint: not_yet_verified
     staging_evidence: [persona_autonomous, analyst_initiated, checksum_conflict, duplicate, stale_version, evidence_license]
+  pantheon_portfolio_catalog:
+    owner: M05
+    operations: [ingest_portfolio_catalog_snapshot, list_portfolio_catalog, get_portfolio_catalog_history]
+    input_schema: PortfolioCatalogIntake
+    output_schema: PortfolioCatalogRecord
+    upstream_native_endpoint: not_yet_verified
+    authentication: integration_signature_then_pantheon_adapter_principal
+    external_repository_changes: prohibited
+    staging_evidence: [legal_entity_pool_agent_portfolio_source, snapshot_timestamp, unverified_performance_quarantine, model_member_fund_separation, immutable_listing_history]
   agora_servant:
     owner: M06
     operations: [open_servant_conversation, request_servant_revision, receive_servant_revision]
