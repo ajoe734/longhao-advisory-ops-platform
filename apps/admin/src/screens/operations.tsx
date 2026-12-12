@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
-import type { CompanyPoolPolicyVersion, MaintenanceAssignment, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
+import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
 import { AppealRefundPanel, CaseDetail, FetchM13Api, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
 import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
@@ -100,32 +100,57 @@ export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
   const [customerId, setCustomerId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [pool, reloadPool] = useViewState<M11View<PoolEntry[]>>(
-    () => api.listCompanyPool({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
-      : { kind: "empty" as const, message: "目前公司 Pool 沒有可選客戶。" }).catch((failure) => m11Failed<PoolEntry[]>(failure)),
-    { kind: "loading" }, [api],
+  const poolPagination = useCursorPagination();
+  const [pool, reloadPool] = useViewState<M11View<M11Page<PoolEntry>>>(
+    () => api.listCompanyPool({ limit: 50, cursor: poolPagination.cursor, asOf: poolPagination.asOf })
+      .then((value) => ({ kind: "ready" as const, value })).catch((failure) => m11Failed<M11Page<PoolEntry>>(failure)),
+    { kind: "loading" }, [api, poolPagination.cursor, poolPagination.asOf],
   );
   const [state, reload] = useViewState<M11View<MaintenanceAssignment[]>>(
     () => customerId ? api.getOwnershipHistory(customerId).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
       : { kind: "empty" as const, message: "此客戶沒有維護歸屬紀錄。" }).catch((failure) => m11Failed<MaintenanceAssignment[]>(failure))
-      : Promise.resolve({ kind: "empty", message: "從公司 Pool 選擇客戶以檢視維護歸屬與交接。" }),
+      : Promise.resolve({ kind: "empty", message: "選擇公司 Pool 客戶或輸入客戶 ID，以檢視維護歸屬與交接。" }),
     { kind: "loading" }, [api, customerId],
   );
+  const selectCustomer = (id: string) => {
+    if (!id) return;
+    setError(null);
+    if (id === customerId) reload();
+    else setCustomerId(id);
+  };
   const release = async (assignmentId: string, etag: string) => {
     try {
       await api.releaseMaintenanceOwner(assignmentId, etag, { reason_code: "handoff" }, idempotencyKey("release_maintenance_owner"));
       setError(null);
+      poolPagination.reset();
+      reloadPool();
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
+  const page = (pool.kind === "ready" || pool.kind === "stale" || pool.kind === "conflict") ? pool.value : null;
+  const nextCursor = page?.next_cursor;
   return (
     <>
       <section className="panel"><h3>公司 Pool 客戶</h3>
         {pool.kind === "loading" && <p role="status">正在載入可交接客戶…</p>}
         {pool.kind === "denied" && <p role="alert">沒有權限讀取公司 Pool。</p>}
         {pool.kind === "error" && <p role="alert">{pool.problem.code}（{pool.problem.correlation_id}）<button onClick={reloadPool}>重試</button></p>}
-        {pool.kind === "empty" && <p>{pool.message}</p>}
-        {(pool.kind === "ready" || pool.kind === "stale" || pool.kind === "conflict") && <ul>{pool.value.map((entry) => <li key={entry.id}><button onClick={() => setCustomerId(entry.customer_id)}>{entry.customer_id}</button> · {entry.entry_reason} · {entry.claimed_by ?? "尚無維護人"}</li>)}</ul>}
+        {page && (page.items.length === 0 ? <p>目前公司 Pool 沒有可選客戶。</p>
+          : <ul>{page.items.map((entry) => <li key={entry.id}><button type="button" onClick={() => selectCustomer(entry.customer_id)}>{entry.customer_id}</button> · {entry.entry_reason} · {entry.claimed_by ?? "尚無維護人"}</li>)}</ul>)}
+        {(poolPagination.canGoPrevious || nextCursor) && (
+          <nav aria-label="公司 Pool 客戶分頁">
+            <button type="button" onClick={poolPagination.previous} disabled={!poolPagination.canGoPrevious || pool.kind === "loading"}>上一頁</button>
+            <span>第 {poolPagination.pageNumber} 頁</span>
+            <button type="button" onClick={() => { if (nextCursor && page) poolPagination.next(nextCursor, page.as_of); }} disabled={!nextCursor}>下一頁</button>
+          </nav>
+        )}
+        <form className="lookup" onSubmit={(event) => {
+          event.preventDefault();
+          selectCustomer(String(new FormData(event.currentTarget).get("customer") ?? "").trim());
+        }}>
+          <label>客戶 ID<input name="customer" placeholder="UUID" required /></label>
+          <button type="submit">查詢</button>
+        </form>
       </section>
       <ActionError error={error} />
       <MaintenanceTimeline state={state} onRelease={release} onReload={reload} />
