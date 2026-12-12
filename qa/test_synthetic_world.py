@@ -51,6 +51,10 @@ def test_onboarded_customer_has_an_effective_contract_and_active_entitlement(see
     client = TestClient(app)
     contract = client.get(f"/api/v1/contracts/{member_a['contract_id']}", headers=auth("contract-operator"))
     assert contract.status_code == 200 and contract.json()["state"] == "effective"
+    # M14 must consume M02's public service projection, not M02's repository.
+    services = contract.json()["services"]
+    assert [(row["contract_service_id"], row["service_code"], row["status"])
+            for row in services] == [(member_a["contract_service_id"], SERVICE_CODE, "active")]
     entitlements = client.get(f"/api/v1/customers/{member_a['customer_id']}/entitlements", headers=auth("contract-operator"))
     assert [row["state"] for row in entitlements.json()["items"]] == ["active"]
 
@@ -102,13 +106,34 @@ def test_signed_research_is_published_automatically_and_delivered_to_entitled_me
     client = TestClient(app)
     publications = client.get("/api/v1/publications", headers=auth("analyst")).json()["items"]
     assert [(row["state"], row["recipient_count"]) for row in publications] == [("published", 1)]
-    deliveries = existing_world(runtime).modules["M09"].repository.read(
-        lambda state: [(row.status, row.channel) for row in state.deliveries.values()])
-    assert deliveries == [("accepted", "legendflow")]
+    publication = client.get(f"/api/v1/publications/{research['publication_id']}", headers=auth("analyst"))
+    report = client.get(f"/api/v1/report-versions/{research['report_version_id']}", headers=auth("analyst"))
+    assert publication.status_code == report.status_code == 200
+    assert report.json()["recommendation_version_ids"] == [research["recommendation_version_id"]]
+    assert publication.json()["report_version_id"] == research["report_version_id"]
+    assert publication.json()["recommendation_version_ids"] == [research["recommendation_version_id"]]
+    assert publication.json()["bundle_manifest_sha256"] == report.json()["bundle_manifest_sha256"]
+
+    deliveries = client.get("/api/v1/deliveries", headers=auth("delivery-operator"))
+    assert deliveries.status_code == 200
+    assert [(row["state"], row["channel"], row["publication_id"]) for row in deliveries.json()["items"]] == [
+        ("accepted", "legendflow", research["publication_id"])
+    ]
     entitled = client.get("/api/v1/member/feed", headers=auth("member-a")).json()["items"]
     assert [row["action"] for row in entitled] == ["entry"]
     not_entitled = client.get("/api/v1/member/feed", headers=auth("member-b")).json()["items"]
     assert not_entitled == []
+    assert client.get(f"/api/v1/member/reports/{research['report_version_id']}/access", headers=auth("member-a")).status_code == 200
+    denied = client.get(f"/api/v1/member/reports/{research['report_version_id']}/access", headers=auth("member-b"))
+    assert denied.status_code == 403 and denied.json()["code"] == "report_access_not_entitled"
+
+    # A later worker tick is a safe replay: it cannot publish or dispatch a
+    # second message for the already-verified signature.
+    existing_world(runtime).tick()
+    replayed = client.get("/api/v1/deliveries", headers=auth("delivery-operator")).json()["items"]
+    assert [(row["id"], row["attempt_count"], row["state"]) for row in replayed] == [
+        (row["id"], row["attempt_count"], row["state"]) for row in deliveries.json()["items"]
+    ]
 
 
 def test_synthetic_evidence_upload_needs_an_identity_and_reaches_every_module(seeded):
@@ -187,12 +212,28 @@ def test_finance_queues_have_work_and_nothing_was_paid_out(seeded):
     assert [(row["status"] if "status" in row else row["state"]) for row in items] == ["open"]
     refund = client.get(f"/api/v1/finance/refunds/{finance['refund_id']}", headers=auth("finance-checker")).json()
     assert refund["state"] == "approval_pending"
+    # Preserve the M14 invoice-line identity through the refund allocation.
+    assert refund["allocations"][0]["invoice_line_ref"] == summary["customers"][0]["invoice_line_id"]
     export = client.get(f"/api/v1/finance/accounting-exports/{finance['accounting_export_id']}", headers=auth("finance-operator")).json()
     assert export["state"] == "prepared"
     # the pending refund has not touched the member's entitlement
     member_a = summary["customers"][0]
     entitlements = client.get(f"/api/v1/customers/{member_a['customer_id']}/entitlements", headers=auth("contract-operator")).json()
     assert [row["state"] for row in entitlements["items"]] == ["active"]
+
+
+def test_seeded_company_pool_policy_uses_two_http_supervisors(seeded):
+    _runtime, app, summary = seeded
+    policy = TestClient(app).get("/api/v1/ownership/company-pool-policies/current", headers=auth("sales-supervisor"))
+    assert policy.status_code == 200
+    body = policy.json()
+    business = summary["business"]
+    assert body["id"] == business["pool_policy_id"]
+    assert body["policy_version"] == business["pool_policy_version"]
+    assert body["approval_status"] == "approved"
+    assert body["proposed_by"] == business["pool_policy_proposed_by"]
+    assert body["approved_by"] == business["pool_policy_approved_by"]
+    assert body["proposed_by"] != body["approved_by"]
 
 
 def test_live_application_and_customer_etags_authorize_m02_m03_writes(seeded):
