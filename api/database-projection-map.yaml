@@ -346,6 +346,21 @@ resources:
       evidence_pack: 選樣索引、核定範圍、查核人員登錄工時與證據可查耗時
       report: 董事會查核報告留存引用，待授權傳遞接線
     invariant: 受限證據維持隔離，改善承辦只取本人缺失投影。
+  ComplianceMaterial:
+    owner: M14
+    authority: [compliance.aggregate, compliance.revision, compliance.transition, compliance.material_use, core.object_asset]
+    mappings:
+      effective_revision: 同一素材最近核准且未撤回／取代的固定版
+      uses: 固定版次雜湊、用途／受眾／通路及來源的合成使用證據
+      metrics_by_source: 同一素材的使用回執依來源彙總，TWD 分及整數機會／轉換數
+    invariant: 版本原件及稽核／使用證據持續可讀，內容異動須新增 revision。
+  CompliancePolicyBoard:
+    owner: M14
+    authority: [compliance.aggregate, compliance.revision, compliance.transition, core.object_asset]
+    mappings:
+      lines: 每個服務的 v25、內控、契約及揭露版本分流
+      service_gates: 正式核定待 TBD，對客顯示及服務啟用皆關閉
+    invariant: 合成核准不作正式公司授權；任何新正式權威須經獨立驗證後另行接入。
 critical_event_mapping:
   report.signature_verified:
     schema_version: 1.0.0

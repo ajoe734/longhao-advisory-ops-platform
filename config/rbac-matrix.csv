@@ -176,3 +176,14 @@ M14,create_audit_finding,POST,/audit/plans/{plan_id}/findings,internal_auditor,t
 M14,submit_audit_remediation,POST,/audit/plans/{plan_id}/findings/{finding_id}/remediation,control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,review_audit_finding,POST,/audit/plans/{plan_id}/findings/{finding_id}/review,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,issue_audit_report,POST,/audit/plans/{plan_id}/reports,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,list_compliance_materials,GET,/compliance/materials,marketing|compliance_reviewer|compliance_supervisor|internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,create_compliance_material,POST,/compliance/materials,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_compliance_material,GET,/compliance/materials/{material_id},marketing|compliance_reviewer|compliance_supervisor|internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,revise_compliance_material,POST,/compliance/materials/{material_id}/versions,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,submit_compliance_material,POST,/compliance/materials/{material_id}/submissions,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,decide_compliance_material,POST,/compliance/materials/{material_id}/decisions,compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,record_compliance_material_use,POST,/compliance/materials/{material_id}/uses,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_compliance_policies,GET,/compliance/policies,marketing|compliance_reviewer|compliance_supervisor|internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,propose_compliance_policy,POST,/compliance/policies/versions,compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,decide_compliance_policy,POST,/compliance/policies/decisions,compliance_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_compliance_service_gates,GET,/compliance/service-gates,entitlement_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
