@@ -790,5 +790,19 @@
     "ordering_key": "tenant_id:aggregate_type:aggregate_id",
     "delivery_semantics": "at_least_once",
     "dedup_key": "consumer:tenant_id:event_id"
+  },
+  {
+    "event_type": "audit.plan_changed",
+    "schema_version": "1.0.0",
+    "producer": "M14",
+    "consumers": [],
+    "aggregate_type": "audit_plan",
+    "classification": "internal",
+    "purpose": "UC-20 計畫稽核索引；事件只含識別碼與動作。",
+    "schema": "schemas/audit.plan_changed.v1.schema.json",
+    "example": "examples/audit.plan_changed.v1.json",
+    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+    "delivery_semantics": "at_least_once",
+    "dedup_key": "consumer:tenant_id:event_id"
   }
 ]
