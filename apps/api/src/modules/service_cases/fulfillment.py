@@ -1,0 +1,73 @@
+"""UC-14 source references and actual service work records."""
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Protocol
+
+from .domain import wire_time
+
+ADVISORY_ORIGINS = {"contract_service", "annual_review", "professional_request", "consented_event_followup"}
+OUTCOMES = {"research_explained", "review_completed", "request_addressed", "follow_up_required"}
+INVESTMENT = "investment_service"
+COMPLAINT = "independent_complaint_review"
+
+
+@dataclass(frozen=True)
+class QualifiedHandler:
+    actor_id: str
+    label: str
+    capability: str
+    credential_ref: str
+    valid_until: datetime
+
+
+class ServiceQualificationPort(Protocol):
+    is_fake: bool
+
+    def handlers(self, tenant_id: str, capability: str, at: datetime) -> tuple[QualifiedHandler, ...]: ...
+
+
+@dataclass(frozen=True)
+class ContractServiceReference:
+    contract_service_id: str
+    entitlement_id: str
+
+
+class ServiceEvidencePort(Protocol):
+    is_fake: bool
+
+    def contracted_service(
+        self, tenant_id: str, customer_id: str, contract_id: str, at: datetime, contract_service_id: str | None = None,
+    ) -> ContractServiceReference | None: ...
+
+    def contact_consent(self, tenant_id: str, customer_id: str, consent_id: str) -> bool: ...
+
+    def published_report(
+        self, tenant_id: str, customer_id: str, publication_id: str, at: datetime,
+    ) -> str | None: ...
+
+
+@dataclass(frozen=True)
+class FulfillmentRecord:
+    id: str
+    tenant_id: str
+    case_id: str
+    contract_id: str
+    contract_service_id: str
+    entitlement_id: str
+    actor_id: str
+    occurred_at: datetime
+    recorded_at: datetime
+    minutes_spent: int
+    outcome: str
+    outcome_summary: str
+    publication_id: str | None
+    report_version_id: str | None
+
+    def to_api(self) -> dict:
+        return {
+            "id": self.id, "case_id": self.case_id, "contract_id": self.contract_id,
+            "contract_service_id": self.contract_service_id, "entitlement_id": self.entitlement_id,
+            "performed_by": self.actor_id, "occurred_at": wire_time(self.occurred_at), "recorded_at": wire_time(self.recorded_at),
+            "minutes_spent": self.minutes_spent, "outcome": self.outcome, "outcome_summary": self.outcome_summary,
+            "publication_id": self.publication_id, "report_version_id": self.report_version_id,
+        }

@@ -2882,6 +2882,41 @@
       "linked_refund_id": null
     }
   },
+  "list_service_fulfillments": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "record_service_fulfillment": {
+    "module": "M13",
+    "request": {
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "minutes_spent": 1,
+      "outcome": "research_explained",
+      "outcome_summary": "synthetic_outcome_summary"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
+      "entitlement_id": "64779136-5834-5474-a8ad-c2da7340a8d3",
+      "performed_by": "07426423-4746-5afd-ac41-0a66f440aaca",
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "recorded_at": "2026-11-22T00:00:00Z",
+      "minutes_spent": 1,
+      "outcome": "research_explained",
+      "outcome_summary": "synthetic_outcome_summary",
+      "publication_id": null,
+      "report_version_id": null
+    }
+  },
   "create_invoice": {
     "module": "M14",
     "request": {

@@ -1,0 +1,9 @@
+.ux-service-stack { display: grid; gap: 1rem; }
+.ux-service-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem; }
+.ux-service-actions [aria-pressed="true"] { outline: 2px solid currentColor; outline-offset: 2px; }
+.ux-service-fieldset { min-width: 0; border: 0; margin: 0; padding: 0; }
+.ux-service-form { display: grid; gap: .75rem; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); }
+.ux-service-form label { display: grid; align-content: start; gap: .25rem; }
+.ux-service-form button { align-self: end; }
+.ux-service-form h3 { grid-column: 1 / -1; }
+.ux-service-channels { display: flex; flex-wrap: wrap; gap: .5rem 1.5rem; margin-block: 0; padding-inline-start: 1.25rem; }
