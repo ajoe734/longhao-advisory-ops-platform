@@ -14,12 +14,15 @@ exposed to the world's cross-module projections.
 from __future__ import annotations
 
 from dataclasses import fields
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
 from .domain import ActorContext
+from .fulfillment import COMPLAINT, INVESTMENT, QualifiedHandler
 from .http import create_fastapi_router
 from .automation import LocalDraftingAssistant
 from .ports import (
@@ -31,6 +34,7 @@ from .ports import (
 )
 from .repository import InMemoryRepository
 from .service import ServiceCaseService
+from .synthetic_fulfillment import FakeServiceQualifications, SyntheticServiceEvidence
 
 MODULE_ID = "M13"
 
@@ -43,6 +47,8 @@ def _context_resolver(runtime: Any):
         principal: Principal = runtime.authenticator.authenticate(
             PlatformRequest(request.method, request.url.path, dict(request.headers))
         )
+        if not principal.enabled or principal.actor_type not in {"human", "service", "customer"}:
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED", "This identity type cannot use this module.")
         if principal.actor_type == "service":
             principal_type = "service"
         elif principal.actor_type == "customer":
@@ -77,13 +83,25 @@ def register(runtime: Any) -> None:
     channel_bindings = FakeChannelBindings()
     integration_keys = FakeIntegrationKeys()
     suppression = FakeSuppressionRequests()
+    world = world_for(runtime)
+    qualifications = FakeServiceQualifications()
+    if world is not None:
+        until = datetime.now(timezone.utc) + timedelta(days=30)
+        for persona_key, capability in (
+            ("analyst-signer", INVESTMENT), ("compliance-reviewer", COMPLAINT), ("service-supervisor", COMPLAINT),
+        ):
+            persona = PERSONAS_BY_KEY[persona_key]
+            qualifications.register(world.tenant_id, QualifiedHandler(
+                str(persona.id), persona.label, capability, f"synthetic-m13-{persona_key}-v1", until,
+            ))
     service = ServiceCaseService(
         repository, assets, knowledge_base, channel_bindings, suppression,
         LocalDraftingAssistant(), integration_keys, environment=env,
+        qualifications=qualifications if world is not None else None,
+        service_evidence=SyntheticServiceEvidence(world) if world is not None else None,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
-    world = world_for(runtime)
     if world is not None:
         from workers.tasks.service_cases.consumer import M13EventConsumer
 
@@ -91,11 +109,14 @@ def register(runtime: Any) -> None:
             MODULE_ID,
             repository,
             consumer=M13EventConsumer(repository),
-            evidence_sink=lambda tenant, asset_id, record: assets.add(tenant, asset_id, record.content),
+            evidence_sink=lambda tenant, asset_id, record: assets.add(
+                tenant, asset_id, record.content,
+            ) if record.classification != "aml_restricted" else None,
             service=service,
             knowledge_base=knowledge_base,
             channel_bindings=channel_bindings,
             integration_keys=integration_keys,
+            service_qualifications=qualifications,
         )
         from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender, SuppressionJobRunner
 
