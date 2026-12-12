@@ -3196,6 +3196,192 @@
     "emits": null
   },
   {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/materials",
+    "operation_id": "list_compliance_materials",
+    "request": null,
+    "response": "ComplianceMaterialQueue",
+    "summary": "列出廣告／活動素材與目前版本",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials",
+    "operation_id": "create_compliance_material",
+    "request": "ComplianceMaterialDraft",
+    "response": "ComplianceMaterial",
+    "summary": "建立首版素材",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/materials/{material_id}",
+    "operation_id": "get_compliance_material",
+    "request": null,
+    "response": "ComplianceMaterial",
+    "summary": "查看版次、覆核歷程、使用證據與來源成本",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/versions",
+    "operation_id": "revise_compliance_material",
+    "request": "ComplianceMaterialDraft",
+    "response": "ComplianceMaterial",
+    "summary": "另立不可覆寫版本",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/submissions",
+    "operation_id": "submit_compliance_material",
+    "request": "ComplianceMaterialTarget",
+    "response": "ComplianceMaterial",
+    "summary": "按版次及雜湊送法遵覆核",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/decisions",
+    "operation_id": "decide_compliance_material",
+    "request": "ComplianceMaterialDecision",
+    "response": "ComplianceMaterial",
+    "summary": "獨立法遵退修、核准或主管撤回",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/uses",
+    "operation_id": "record_compliance_material_use",
+    "request": "ComplianceMaterialUseRequest",
+    "response": "ComplianceMaterial",
+    "summary": "只允許依核准範圍使用的合成回執；關聯來源與成本",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/policies",
+    "operation_id": "get_compliance_policies",
+    "request": null,
+    "response": "CompliancePolicyBoard",
+    "summary": "查看 v25、內控、契約與揭露差異、責任人及版本證據",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/versions",
+    "operation_id": "propose_compliance_policy",
+    "request": "CompliancePolicyProposal",
+    "response": "CompliancePolicyBoard",
+    "summary": "另立制度版本並送獨立覆核",
+    "roles": [
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/decisions",
+    "operation_id": "decide_compliance_policy",
+    "request": "CompliancePolicyDecision",
+    "response": "CompliancePolicyBoard",
+    "summary": "記錄合成制度覆核與補正要求",
+    "roles": [
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/service-gates",
+    "operation_id": "get_compliance_service_gates",
+    "request": null,
+    "response": "ComplianceServiceGates",
+    "summary": "對客顯示與服務啟用的最小安全投影，未公司核定時均關閉",
+    "roles": [
+      "entitlement_service"
+    ],
+    "auth": "service",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
     "module": "M05",
     "method": "post",
     "path": "/decision-events",

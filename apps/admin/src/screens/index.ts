@@ -1,6 +1,7 @@
 // UI-01..UI-34 -> the container that loads the module data and renders its feature components.
 import type { Screen } from "./common";
 import { AuditEvidenceWorkspace } from "./audit";
+import { ComplianceScreen } from "./compliance";
 import {
   AcceptanceScreen, AmlCaseScreen, AmlQueueScreen, ApplicationScreen, ContractScreen, Customer360Screen,
   CustomerSearchScreen, EntitlementsScreen, KycScreen, SuitabilityScreen,
@@ -58,4 +59,5 @@ export const SCREENS: Record<string, Screen> = {
   "UI-34": OperationsScreen,
   "UX4-02": PortfolioCatalogScreen,
   "UX4-15": FinanceRefundScreen,
+  "UX4-17": ComplianceScreen,
 };

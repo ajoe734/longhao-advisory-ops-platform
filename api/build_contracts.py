@@ -689,6 +689,84 @@ add('FinanceRefundCommissionEntry',{'original_entry_id':U,'original_run_id':U,'r
     'refund_earned_reversal':ref('Money'),'proposed_adjustment':ref('Money'),'adjustment':nullable(ref('CommissionAdjustment'))})
 add('FinanceRefundCommissionTrace',{'refund_id':U,'allocation_snapshot_id':U,'items':finance_records('FinanceRefundCommissionEntry'),
     'affected_recognition_ids':arr(U,0,100)})
+# UX4-COMPLIANCE: M14's operational control surface, separate from AML.
+compliance_readers = 'marketing,compliance_reviewer,compliance_supervisor,internal_auditor'
+compliance_material_event = 'compliance.material_changed'
+compliance_policy_event = 'compliance.policy_changed'
+op('M14','get','/compliance/materials','list_compliance_materials',None,'ComplianceMaterialQueue','列出廣告／活動素材與目前版本',compliance_readers,etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/Cursor'}])
+op('M14','post','/compliance/materials','create_compliance_material','ComplianceMaterialDraft','ComplianceMaterial','建立首版素材', 'marketing',status=201,event=compliance_material_event)
+op('M14','get','/compliance/materials/{material_id}','get_compliance_material',None,'ComplianceMaterial','查看版次、覆核歷程、使用證據與來源成本',compliance_readers)
+op('M14','post','/compliance/materials/{material_id}/versions','revise_compliance_material','ComplianceMaterialDraft','ComplianceMaterial','另立不可覆寫版本','marketing',status=201,cas=True,event=compliance_material_event)
+op('M14','post','/compliance/materials/{material_id}/submissions','submit_compliance_material','ComplianceMaterialTarget','ComplianceMaterial','按版次及雜湊送法遵覆核','marketing',cas=True,event=compliance_material_event)
+op('M14','post','/compliance/materials/{material_id}/decisions','decide_compliance_material','ComplianceMaterialDecision','ComplianceMaterial','獨立法遵退修、核准或主管撤回','compliance_reviewer,compliance_supervisor',cas=True,event=compliance_material_event)
+op('M14','post','/compliance/materials/{material_id}/uses','record_compliance_material_use','ComplianceMaterialUseRequest','ComplianceMaterial','只允許依核准範圍使用的合成回執；關聯來源與成本','marketing',status=201,cas=True,event=compliance_material_event)
+op('M14','get','/compliance/policies','get_compliance_policies',None,'CompliancePolicyBoard','查看 v25、內控、契約與揭露差異、責任人及版本證據',compliance_readers)
+op('M14','post','/compliance/policies/versions','propose_compliance_policy','CompliancePolicyProposal','CompliancePolicyBoard','另立制度版本並送獨立覆核','compliance_reviewer',status=201,cas=True,event=compliance_policy_event)
+op('M14','post','/compliance/policies/decisions','decide_compliance_policy','CompliancePolicyDecision','CompliancePolicyBoard','記錄合成制度覆核與補正要求','compliance_supervisor',cas=True,event=compliance_policy_event)
+op('M14','get','/compliance/service-gates','get_compliance_service_gates',None,'ComplianceServiceGates','對客顯示與服務啟用的最小安全投影，未公司核定時均關閉','entitlement_service',auth='service',etag=False)
+
+def compliance_text(length):
+    return {**string(maxlen=length), 'minLength':1}
+compliance_service = enum('model_signal_subscription','dedicated_member_portfolio')
+compliance_scope = enum('existing_services', *compliance_service['enum'])
+compliance_document = enum('business_plan_v25','internal_control','contract','disclosure')
+compliance_version_state = enum('draft','submitted','returned','approved','superseded','withdrawn')
+compliance_purpose = enum('advertisement','event')
+compliance_audience = enum('public','prospects','members')
+compliance_channel = enum('website','email','social','event','print')
+compliance_count = {'type':'integer','minimum':0,'maximum':1000000000}
+compliance_total = {'type':'integer','minimum':0}
+def compliance_history(name):
+    return {'type':'array','items':ref(name)}
+add('ComplianceEvidence',{'asset_id':U,'sha256':SHA,'label':compliance_text(160)})
+add('ComplianceMaterialDraft',{'title':compliance_text(160),'purpose':compliance_purpose,'audience':compliance_audience,
+    'channel':compliance_channel,'service_scope':compliance_scope,'source_ref':compliance_text(160),'content_asset_id':U})
+material_target = {'revision':POS,'revision_sha256':SHA}
+add('ComplianceMaterialTarget',material_target)
+add('ComplianceMaterialDecision',{**material_target,'decision':enum('approve','return','withdraw'),'reason':compliance_text(2000),'evidence_asset_id':U})
+add('ComplianceMaterialUseRequest',{**material_target,'purpose':compliance_purpose,'audience':compliance_audience,'channel':compliance_channel,
+    'placement_ref':compliance_text(160),'evidence_asset_id':U,'cost_twd_cents':compliance_count,'opportunities':compliance_count,'conversions':compliance_count})
+add('ComplianceDecisionEvidence',{'decision':enum('approve','return','withdraw'),'actor_id':U,'at':T,'reason':compliance_text(2000),'evidence':ref('ComplianceEvidence')})
+add('ComplianceMaterialVersion',{'title':compliance_text(160),'purpose':compliance_purpose,'audience':compliance_audience,'channel':compliance_channel,
+    'service_scope':compliance_scope,'source_ref':compliance_text(160),'revision':POS,'revision_sha256':SHA,'state':compliance_version_state,
+    'created_by':U,'created_at':T,'content':compliance_text(12000),'content_evidence':ref('ComplianceEvidence'),'submitted_at':nullable(T),
+    'effective_at':nullable(T),'decisions':compliance_history('ComplianceDecisionEvidence')})
+add('CompliancePolicyUseReference',{'document':compliance_document,**material_target})
+add('ComplianceMaterialUse',{'id':U,**material_target,'purpose':compliance_purpose,'audience':compliance_audience,'channel':compliance_channel,
+    'source_ref':compliance_text(160),'placement_ref':compliance_text(160),'evidence':ref('ComplianceEvidence'),'approval_evidence':ref('ComplianceEvidence'),
+    'policy_versions':arr(ref('CompliancePolicyUseReference'),0,4),'cost_twd_cents':compliance_count,'opportunities':compliance_count,'conversions':compliance_count,'used_at':T,'actor_id':U,'mode':enum('synthetic')})
+add('ComplianceSourceMetrics',{'source_ref':compliance_text(160),'uses':POS,'first_used_at':T,'last_used_at':T,'cost_twd_cents':compliance_total,
+    'opportunities':compliance_total,'conversions':compliance_total,
+    'conversion_rate_bps':nullable({'type':'integer','minimum':0,'maximum':10000}),
+    'cost_per_conversion_twd_cents':nullable(compliance_total)})
+add('ComplianceMaterialSummary',{'id':U,'title':compliance_text(160),'latest_revision':POS,'effective_revision':nullable(POS),'state':compliance_version_state})
+add('ComplianceMaterialQueue',{'items':arr(ref('ComplianceMaterialSummary'),0,200),'next_cursor':nullable(string(maxlen=1024))})
+resource('ComplianceMaterial',{'created_by':U,'versions':compliance_history('ComplianceMaterialVersion'),'effective_revision':nullable(POS),
+    'uses':compliance_history('ComplianceMaterialUse'),'metrics_by_source':compliance_history('ComplianceSourceMetrics')})
+
+policy_target = {'service_scope':compliance_service,'document':compliance_document}
+policy_change = {**policy_target,'change_summary':compliance_text(2000),'applicability':compliance_text(2000),
+    'system_impact':compliance_text(2000),'filing_note':compliance_text(1000)}
+add('CompliancePolicyProposal',{**policy_change,'document_asset_id':U,'training_asset_id':U,'filing_receipt_asset_id':nullable(U)})
+add('CompliancePolicyDecision',{**policy_target,**material_target,'decision':enum('approve','return'),'reason':compliance_text(2000),'evidence_asset_id':U})
+add('CompliancePolicyVersion',{**policy_change,**material_target,'state':enum('submitted','returned','approved','superseded'),
+    'created_by':U,'created_at':T,'effective_at':nullable(T),'document_evidence':ref('ComplianceEvidence'),'training_evidence':ref('ComplianceEvidence'),
+    'filing_receipt':nullable(ref('ComplianceEvidence')),'decision':nullable(ref('ComplianceDecisionEvidence'))})
+add('CompliancePolicyLine',{**policy_target,'baseline_source':compliance_text(200),'gap':compliance_text(500),'responsible_role':compliance_text(100),
+    'company_status':enum('TBD'),'versions':compliance_history('CompliancePolicyVersion')})
+add('ComplianceServiceGate',{'service_scope':compliance_service,'company_status':enum('TBD','approved'),
+    'customer_display_allowed':B,'service_activation_allowed':B})
+S['ComplianceServiceGate']['allOf'] = [{
+    'if': {'properties': {'company_status': {'const':'TBD'}}},
+    'then': {'properties': {'customer_display_allowed':{'const':False},'service_activation_allowed':{'const':False}}},
+}]
+add('CompanyCapabilityEvidence',{'service_scope':compliance_service,'allowed':B,
+    'approval_id':nullable(U),'evidence_sha256':nullable(SHA)})
+S['GateSnapshot']['properties']['company_capability'] = ref('CompanyCapabilityEvidence')
+add('ComplianceServiceGates',{'items':arr(ref('ComplianceServiceGate'),2,2)})
+add('CompliancePolicyBoard',{'version':POS,'lines':compliance_history('CompliancePolicyLine'),
+    'service_gates':ref('ComplianceServiceGates'),'allowed_actions':arr(string(maxlen=100),0,2)})
 
 # All named list responses use stable cursor pagination.
 for row in OPS:
@@ -874,6 +952,8 @@ evt('kyc.refresh_required','M03','M01,M02,M10','kyc_submission',{'customer_id':U
 evt('finance.payment_failed','M14','M10','payment',{'payment_id':U,'application_id':U,'customer_id':U,'retry_allowed':B,'customer_safe_reason_code':enum('payment_incomplete','payment_not_authorized','payment_provider_unavailable')},'customer_confidential')
 evt('contract.service_ended','M02','M11,M10,M14','contract_service',{'contract_service_id':U,'contract_id':U,'customer_id':U,'ended_at':T},'customer_confidential','單一服務終止；M11需重新查全部付費服務，不能據此直接判定全部中斷。')
 evt(audit_event,'M14','','audit_plan',{'audit_plan_id':U,'focus_id':nullable(U),'action':enum('create','approve','sample','seal','workpaper','finding','remediate','return','close','report')},purpose='UC-20 計畫稽核索引；事件只含識別碼與動作。')
+evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
+evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
 envelope={
  'event_id':U,'event_type':string(maxlen=160),'schema_version':{'type':'string','pattern':r'^\d+\.\d+\.\d+$'},'tenant_id':U,'producer':string(maxlen=80),'aggregate_type':string(maxlen=80),'aggregate_id':U,'aggregate_version':POS,'sequence_no':POS,'occurred_at':T,'emitted_at':T,'correlation_id':U,'causation_id':nullable(U),'idempotency_key':string(maxlen=160),'classification':enum('internal','customer_confidential','aml_restricted','research_confidential'),'payload_sha256':SHA}
 # Schema-derived fixture helper: returns type-valid deterministic SYNTHETIC data, not business-valid approvals.

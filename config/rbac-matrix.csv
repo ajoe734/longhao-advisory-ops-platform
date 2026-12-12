@@ -191,6 +191,17 @@ M14,get_reconciliation_source,GET,/finance/reconciliation-items/{item_id}/source
 M14,preview_refund,POST,/finance/refunds/preview,finance_operator|service_agent,tenant_and_scope,tenant + effective_role + original finance scope
 M14,get_refund_impact,GET,/finance/refunds/{refund_id}/impact,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + original finance scope
 M12,get_refund_commission_trace,GET,/commissions/refunds/{refund_id}/trace,finance_operator|finance_checker|commission_operator|commission_approver,tenant_and_scope,tenant + effective_role + original finance scope
+M14,list_compliance_materials,GET,/compliance/materials,marketing|compliance_reviewer|compliance_supervisor|internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,create_compliance_material,POST,/compliance/materials,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_compliance_material,GET,/compliance/materials/{material_id},marketing|compliance_reviewer|compliance_supervisor|internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,revise_compliance_material,POST,/compliance/materials/{material_id}/versions,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,submit_compliance_material,POST,/compliance/materials/{material_id}/submissions,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,decide_compliance_material,POST,/compliance/materials/{material_id}/decisions,compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,record_compliance_material_use,POST,/compliance/materials/{material_id}/uses,marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_compliance_policies,GET,/compliance/policies,marketing|compliance_reviewer|compliance_supervisor|internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,propose_compliance_policy,POST,/compliance/policies/versions,compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,decide_compliance_policy,POST,/compliance/policies/decisions,compliance_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_compliance_service_gates,GET,/compliance/service-gates,entitlement_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M05,ingest_decision_event,POST,/decision-events,pantheon_adapter,tenant_and_scope,signed integration + registered Portfolio owner and Evidence
 M05,list_decision_cases,GET,/decision-cases,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
 M05,get_decision_case,GET,/decision-cases/{decision_case_id},analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
