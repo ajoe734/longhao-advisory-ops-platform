@@ -729,6 +729,65 @@
       ]
     },
     {
+      "id": "UAT-M02-013",
+      "requirement_id": "UX4-MEMBER",
+      "module": "M02",
+      "title": "親帶會員建立專屬投組並撤回授權",
+      "given": "有效親帶服務、已驗證 Profile 與合成會員來源",
+      "when": "會員授權指定用途，主管關聯 Agent 和來源，之後撤回",
+      "expected": "缺少有效權益、用途或 Profile 版本時拒絕；授權版本與來源可追溯；撤回後唯讀 binding 即時失效",
+      "operation_ids": [
+        "list_member_portfolio_workspaces",
+        "list_member_portfolio_withdrawable_authorizations",
+        "get_member_portfolio_workspace",
+        "set_member_portfolio_authorization",
+        "bind_member_portfolio_source"
+      ],
+      "tables": [
+        "contract.contract",
+        "contract.entitlement",
+        "customer.customer"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "角色化 HTTP 及 binding 查詢證據",
+        "Profile 版本、有效權益與撤回履歷",
+        "跨會員及跨租戶負向回應",
+        "停止展示或停用權益後，本人從最小撤回清單讀取版次並撤回"
+      ]
+    },
+    {
+      "id": "UAT-M02-014",
+      "requirement_id": "UX4-MEMBER",
+      "module": "M02",
+      "title": "專屬決策研究引用與會員採納回報",
+      "given": "專屬決策端引用符合有效 Member binding 的合成決策及只給本人的發布",
+      "when": "會員檢視共用研究或個別補充分析，提交採納／未採納及可選的執行證據",
+      "expected": "禁止用模型或他人發布、無權角色與未授權回報；沒有會員執行證據維持未知",
+      "operation_ids": [
+        "get_member_portfolio_workspace",
+        "report_member_portfolio_adoption"
+      ],
+      "tables": [
+        "contract.contract",
+        "contract.entitlement"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "已發布決策與讀取權限",
+        "採納／未採納及未知執行狀態",
+        "冪等與 CAS 證據"
+      ]
+    },
+    {
       "id": "UAT-M03-001",
       "requirement_id": "REQ-M03-001",
       "module": "M03",
