@@ -138,6 +138,12 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
     for router in runtime.routers:
         app.include_router(router, prefix="/api/v1")
 
+    world = existing_world(runtime)
+    if world is not None:
+        from modules.research.http import create_router as create_research_router
+
+        app.include_router(create_research_router(runtime, world), prefix="/api/v1")
+
     admin_dist = runtime.config.admin_root
     if admin_dist.is_dir() and (admin_dist / "index.html").is_file():
         assets = admin_dist / "assets"

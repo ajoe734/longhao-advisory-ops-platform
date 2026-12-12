@@ -157,3 +157,7 @@ M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker
 M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M07,get_research_case_workbench,GET,/review-cases/{review_case_id}/research-workbench,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + case assignee or authorized reviewer
+M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artifacts/{asset_id},analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,case scope + scoped asset ID and digest
+M07,upload_research_version,POST,/review-cases/{review_case_id}/research-versions,analyst,tenant_and_scope,case assignee + version CAS + immutable artifact
+M07,review_research_workbench_version,POST,/review-cases/{review_case_id}/research-versions/{report_version_id}/review,analyst_reviewer|compliance_reviewer,tenant_and_scope,exact revision + effective review role + maker_checker

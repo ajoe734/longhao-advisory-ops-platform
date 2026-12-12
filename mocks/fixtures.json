@@ -4269,5 +4269,103 @@
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
     }
+  },
+  "get_research_case_workbench": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": []
+    }
+  },
+  "download_research_artifact": {
+    "module": "M07",
+    "request": null,
+    "response_status": 200,
+    "response": "synthetic_value"
+  },
+  "upload_research_version": {
+    "module": "M07",
+    "request": {
+      "filename": "synthetic_filename",
+      "content": "synthetic_content",
+      "change_summary": "synthetic_change_summary",
+      "signal_text": "synthetic_signal_text"
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": []
+    }
+  },
+  "review_research_workbench_version": {
+    "module": "M07",
+    "request": {
+      "review_type": "professional",
+      "disposition": "approve",
+      "note": "synthetic_note",
+      "checklist": {
+        "source_confirmed": false,
+        "figures_confirmed": false,
+        "risks_confirmed": false
+      }
+    },
+    "response_status": 201,
+    "response": {
+      "review_case_id": "fcff1566-7fe0-5add-ac5f-a63ce7a07dfa",
+      "candidate_id": "2aefda2b-eda3-5a9b-aad8-557b55633a4c",
+      "assignee_id": null,
+      "source_ref": {
+        "system": "pantheon",
+        "external_id": "synthetic_external_id",
+        "kind": "synthetic_kind"
+      },
+      "source_artifact": null,
+      "decision": null,
+      "source_needs_attention": false,
+      "report": null,
+      "versions": [],
+      "selected_version_id": null,
+      "preview": null,
+      "comparison_base_asset_id": null,
+      "comparison": null,
+      "allowed_upload": false,
+      "allowed_reviews": []
+    }
   }
 }

@@ -1,3 +1,4 @@
+import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useMemo, useState } from "react";
 import { CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
@@ -98,6 +99,7 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
     <>
       <p><button onClick={assignToMe}>指派給我</button></p>
       <ActionError error={error} />
+      <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
       <ReviewCaseWorkspaceView state={state} onOpenConversation={openConversation} onRequestRevision={() => setError("請先開啟 Servant 對話；修訂請求需引用對話 ID。")} onReload={reload} />
     </>
   );

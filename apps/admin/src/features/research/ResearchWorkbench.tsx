@@ -1,0 +1,157 @@
+import { useCallback, useMemo, useState } from "react";
+import { ResearchApi } from "./api";
+import type { Artifact, Revision, Workspace } from "./api";
+import { ReviewForm, UploadForm } from "./ResearchForms";
+import { dispositionLabels, errorText, reviewLabels, stateLabels, time, useWorkspace } from "./view";
+import "./styles.css";
+
+export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; caseId: string }) {
+  const api = useMemo(() => new ResearchApi(fetcher, caseId), [fetcher, caseId]);
+  const [version, setVersion] = useState("");
+  const [base, setBase] = useState("");
+  const [tick, setTick] = useState(0);
+  const [notice, setNotice] = useState("");
+  const [downloadError, setDownloadError] = useState("");
+  const load = useCallback((signal: AbortSignal) => api.get(version, base, signal), [api, version, base, tick]);
+  const result = useWorkspace(load);
+  function reload(message: string) {
+    setNotice(message);
+    setVersion("");
+    setBase("");
+    setTick((value) => value + 1);
+  }
+
+  async function download(file: Artifact) {
+    setDownloadError("");
+    try {
+      const objectUrl = URL.createObjectURL(await api.download(file));
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = file.filename;
+      document.body.append(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (error) {
+      setDownloadError(errorText(error));
+    }
+  }
+
+  return <section className="research-workbench" aria-labelledby="research-workbench-title">
+    <h2 id="research-workbench-title">研究工作頁</h2>
+    {notice && <p role="status">{notice}</p>}
+    {downloadError && <p role="alert">{downloadError}</p>}
+    {result.state === "loading" && <p role="status">載入報告與研究依據…</p>}
+    {result.state === "error" && <section className="panel error">
+      <p role="alert">{errorText(result.error)}</p>
+      <button type="button" onClick={() => reload("")}>重新載入</button>
+    </section>}
+    {result.state === "ready" && (() => {
+      const { value: workspace, etag } = result.snapshot;
+      const selected = workspace.versions.find((row) => row.id === workspace.selected_version_id);
+      const displayedFile = selected ? selected.artifact : workspace.source_artifact;
+      const sources = [workspace.source_artifact, ...workspace.versions.map((row) => row.artifact)]
+        .filter((file): file is Artifact => !!file && file.id !== displayedFile?.id);
+      return <>
+        {workspace.source_needs_attention && <p className="panel error" role="alert">來源已有變更或待確認，暫停編修與覆核。</p>}
+        <div className="research-columns">
+          <section className="panel">
+            <h3>決策與研究依據</h3>
+            <Origin workspace={workspace} />
+            {workspace.source_artifact && <button type="button" onClick={() => void download(workspace.source_artifact!)}>
+              下載原研究文件
+            </button>}
+          </section>
+          <section className="panel">
+            <h3>{workspace.report?.title ?? "原始研究預覽"}</h3>
+            {workspace.versions.length > 0 && <label>查看報告版本
+              <select value={selected?.id ?? ""} onChange={(event) => { setVersion(event.target.value); setBase(""); }}>
+                {workspace.versions.map((row) => <option key={row.id} value={row.id}>
+                  v{row.version_number} · {stateLabels[row.state] ?? row.state}
+                </option>)}
+              </select>
+            </label>}
+            {selected?.change_summary && <p>修改摘要：{selected.change_summary}</p>}
+            {workspace.preview === null ? <p>原模組目前未提供此文件的合成內容。</p>
+              : <pre className="research-preview" tabIndex={0}>{workspace.preview}</pre>}
+            {displayedFile && <button type="button" onClick={() => void download(displayedFile)}>下載目前預覽</button>}
+            {selected && <VersionEvidence version={selected} />}
+          </section>
+        </div>
+        {selected && <section className="panel">
+          <h3>版本比較</h3>
+          {sources.length > 0 && <label>比較基準
+            <select value={workspace.comparison_base_asset_id ?? ""} onChange={(event) => setBase(event.target.value)}>
+              <option value="">預設上一版或原研究</option>
+              {sources.map((file) => <option value={file.id} key={file.id}>{file.filename}</option>)}
+            </select>
+          </label>}
+          <Difference comparison={workspace.comparison} />
+        </section>}
+        {workspace.allowed_upload && (!workspace.report || selected?.id === workspace.report.current_version_id) && <UploadForm key={etag} api={api} workspace={workspace} etag={etag} onChanged={reload} />}
+        {selected && workspace.allowed_reviews.length > 0 &&
+          <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
+            types={workspace.allowed_reviews} onChanged={reload} />}
+      </>;
+    })()}
+  </section>;
+}
+
+function Origin({ workspace }: { workspace: Workspace }) {
+  const { decision, source_ref } = workspace;
+  return <dl className="research-facts">
+    {decision && <>
+      <dt>決策事件</dt><dd>{decision.event_id} · {time(decision.decided_at)}</dd>
+      <dt>Portfolio</dt><dd>{decision.portfolio_ref} · {decision.instrument.market} {decision.instrument.instrument_code}</dd>
+      <dt>資料時點</dt><dd>{time(decision.data_at)}</dd>
+      <dt>事件 SHA-256</dt><dd><code>{decision.event_sha256}</code></dd>
+      {decision.linked_report_version_id && <>
+        <dt>已關聯正式研究</dt><dd><a href={`#/report-versions/${decision.linked_report_version_id}/sign`}>檢視正式研究版次</a></dd>
+      </>}
+    </>}
+    <dt>來源資料</dt><dd>{source_ref.system} · {source_ref.external_id}</dd>
+    <dt>來源 SHA-256</dt><dd><code>{source_ref.checksum_sha256 ?? "未提供"}</code></dd>
+    <dt>覆核案件</dt><dd>{workspace.review_case_id}</dd>
+  </dl>;
+}
+
+function VersionEvidence({ version }: { version: Revision }) {
+  return <>
+    <p><strong>v{version.version_number}</strong> · {time(version.created_at)} · {stateLabels[version.state] ?? version.state}</p>
+    {version.publication_scope_pending && <p role="status">發布範圍待整合驗證，此版可編修及覆核。</p>}
+    <details>
+      <summary>訊號、版次與覆核證據</summary>
+      <dl className="research-facts">
+        <dt>文件 SHA-256</dt><dd><code>{version.report_content_sha256}</code></dd>
+        <dt>審查包 SHA-256</dt><dd><code>{version.bundle_manifest_sha256}</code></dd>
+        {version.channel_texts.map((row) => <div className="research-field" key={row.channel}>
+          <dt>{row.channel} 訊號</dt><dd>{row.body}<br /><code>{row.body_sha256}</code></dd>
+        </div>)}
+      </dl>
+      {version.reviews.length === 0 ? <p>此版尚無覆核。</p> : <ul>{version.reviews.map((review) => <li key={review.id}>
+        {reviewLabels[review.review_type]} · {review.disposition ? dispositionLabels[review.disposition] : review.decision}
+        {" · "}{time(review.reviewed_at)} · {review.reviewer_id}
+        {review.note && <p>{review.note}</p>}
+        <small>覆核證據 {review.checklist_result_asset_id}</small>
+      </li>)}</ul>}
+    </details>
+  </>;
+}
+
+function Difference({ comparison }: { comparison: Workspace["comparison"] }) {
+  if (!comparison) return <p>目前沒有可比較的文件。</p>;
+  if (!comparison.change_count) return <p>文字內容無差異。</p>;
+  return <>
+    <p>共 {comparison.change_count} 列有變更{comparison.truncated && "，顯示前 200 列"}。</p>
+    <div className="research-diff">
+      <table className="data">
+        <thead><tr><th scope="col">變更前</th><th scope="col">變更後</th><th scope="col">檢查提示</th></tr></thead>
+        <tbody>{comparison.lines.map((row) => <tr key={`${row.before_line}:${row.after_line}`}>
+          <td>{row.before_line === null ? "—" : `${row.before_line}：${row.before}`}</td>
+          <td>{row.after_line === null ? "—" : `${row.after_line}：${row.after}`}</td>
+          <td>{row.classification === "table" ? "表格" : "文字"}{row.changed_numbers && " · 數值有變"}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+  </>;
+}

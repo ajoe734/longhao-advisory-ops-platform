@@ -1,0 +1,369 @@
+"""Frame 05 over existing M06 assignments and immutable M07 report versions."""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import timedelta
+from hashlib import sha256
+from threading import RLock
+from typing import Any, Protocol
+from uuid import uuid4
+
+from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
+from longhao_platform.types import PlatformError, Principal, utc_now
+from modules.report_signature.domain import ActorContext, DomainError, canonical_hash, wire_time
+
+from .artifacts import check_file, compare, evidence, metadata, save_file, shared_asset
+
+
+REVIEW_ROLES = {"professional": "analyst_reviewer", "compliance": "compliance_reviewer"}
+READ_ROLES = frozenset({"analyst", *REVIEW_ROLES.values()})
+REVIEWABLE = {"draft", "in_review", "changes_requested"}
+PROVENANCE = "ux4-research-draft-provenance"
+CHECKLIST = "ux4-research-review-checklist"
+
+
+class DecisionReadPort(Protocol):
+    def get_case_for_review(self, tenant_id: str, review_case_id: str) -> dict[str, Any] | None:
+        """Return the authority's published DecisionCase view for this review ID."""
+        ...
+
+
+@dataclass(frozen=True)
+class Scope:
+    case: Any
+    candidate: Any
+    decision: dict[str, Any] | None
+    source: AssetRecord | None
+
+
+class ResearchWorkbench:
+    def __init__(self, world: SyntheticWorld) -> None:
+        self.world = world
+        self._lock = RLock()
+        self._replays: dict[tuple[str, str, str, str], tuple[str, dict[str, Any], int]] = {}
+
+    @staticmethod
+    def _require_staff(principal: Principal) -> None:
+        if not principal.enabled or principal.actor_type != "human" or principal.roles.isdisjoint(READ_ROLES):
+            raise PlatformError(403, "RESEARCH_ACCESS_DENIED", "需要研究案件的分析或覆核權限。")
+
+    def _binding(self, module: str):
+        bound = self.world.modules.get(module)
+        if bound is None:
+            raise PlatformError(503, "RESEARCH_DEPENDENCY_UNAVAILABLE", "研究來源目前無法讀取。", retryable=True)
+        return bound
+
+    def _scope(self, principal: Principal, case_id: str) -> Scope:
+        self._require_staff(principal)
+        tenant, actor = str(principal.tenant_id), str(principal.actor_id)
+        if tenant != self.world.tenant_id:
+            raise self._not_found()
+        case = self._binding("M06").repository.read(lambda state: state.cases.get((tenant, case_id)))
+        if case is None:
+            raise self._not_found()
+        professional = "analyst_reviewer" in principal.roles and case.professional_reviewer_id in (None, actor)
+        compliance = "compliance_reviewer" in principal.roles
+        if not (professional or compliance or ("analyst" in principal.roles and case.assignee_id == actor)):
+            raise self._not_found()
+        candidate = self._binding("M05").repository.read(lambda state: state.candidates.get((tenant, case.candidate_id)))
+        if candidate is None or candidate.license_scope_ref == "decision_member_review_only":
+            # A member-specific decision must remain in the scoped Decision/M06
+            # workflow until its signed audience contract is available.
+            raise self._not_found()
+        decision = self._decision(tenant, case, candidate.license_scope_ref)
+        if decision is not None and decision["portfolio_kind"] == "member":
+            raise self._not_found()
+        source = next((
+            asset for asset in tuple(self.world.assets.values()) if shared_asset(asset, case.content_sha256)
+        ), None)
+        return Scope(case, candidate, decision, source)
+
+    def _decision(self, tenant: str, case: Any, license_scope: str) -> dict[str, Any] | None:
+        port: DecisionReadPort | None = self.world.service("M05", "decision_research_read")
+        raw = port.get_case_for_review(tenant, case.id) if port is not None else None
+        if raw is None:
+            if license_scope == "decision_model_review":
+                raise PlatformError(503, "RESEARCH_DECISION_SCOPE_PENDING", "決策來源的唯讀授權尚未接線。", retryable=True)
+            return None
+        if (raw["tenant_id"], raw["review_case_id"], raw["candidate_id"]) != (tenant, case.id, case.candidate_id):
+            raise PlatformError(409, "RESEARCH_DECISION_SCOPE_MISMATCH", "決策案件與研究來源不一致。")
+        event, portfolio = raw["event"], raw["event"]["portfolio"]
+        linked = raw.get("linked_research")
+        return {
+            "id": raw["id"], "event_id": event["event_id"], "event_sha256": event["payload_sha256"],
+            "portfolio_kind": portfolio["kind"], "portfolio_ref": portfolio["portfolio_ref"],
+            "instrument": event["instrument"], "data_at": event["data_at"], "decided_at": event["decided_at"],
+            "conflict_pending": raw["conflict_pending"],
+            "linked_report_version_id": linked["report_version_id"] if linked else None,
+        }
+
+    @staticmethod
+    def _not_found() -> PlatformError:
+        return PlatformError(404, "RESEARCH_SOURCE_NOT_FOUND", "找不到可存取的研究案件或文件。")
+
+    def _report(self, scope: Scope):
+        tenant, case_id = scope.case.tenant_id, scope.case.id
+
+        def read(state):
+            candidates = [row for row in state.reports.values() if row.tenant_id == tenant and row.review_case_id == case_id]
+            report = max(candidates, key=lambda row: (row.created_at, row.id), default=None)
+            if report is None:
+                return None, [], {}
+            versions = sorted(
+                (row for row in state.versions.values() if row.tenant_id == tenant and row.report_id == report.id
+                 and row.source_candidate_id == scope.case.candidate_id),
+                key=lambda row: row.version_number,
+            )
+            reviews: dict[str, list] = {version.id: [] for version in versions}
+            for row in state.reviews.values():
+                if row.tenant_id == tenant and row.report_version_id in reviews:
+                    reviews[row.report_version_id].append(row)
+            return report, versions, reviews
+
+        return self._binding("M07").repository.read(read)
+
+    def _available(self, scope: Scope, versions: list) -> dict[str, tuple[AssetRecord, str]]:
+        result = {}
+        if scope.source is not None:
+            result[scope.source.asset_id] = (scope.source, "source-research.txt")
+        for version in versions:
+            asset = shared_asset(self.world.assets.get(version.report_asset_id), version.report_content_sha256)
+            if asset is not None:
+                name = asset.label if version.research_intake_only else f"report-v{version.version_number}.txt"
+                result[asset.asset_id] = (asset, name)
+        return result
+
+    @staticmethod
+    def _editable(scope: Scope) -> bool:
+        return (
+            scope.case.status not in {"closed", "rejected"} and not scope.case.stale
+            and scope.candidate.status == "ready" and not (scope.decision and scope.decision["conflict_pending"])
+        )
+
+    def _review_types(self, principal: Principal, scope: Scope, version) -> list[str]:
+        actor = str(principal.actor_id)
+        if not self._editable(scope) or version.created_by == actor or version.status not in REVIEWABLE:
+            return []
+        return [kind for kind, role in REVIEW_ROLES.items() if role in principal.roles
+                and (kind != "professional" or scope.case.professional_reviewer_id in (None, actor))]
+
+    @staticmethod
+    def _etag(scope: Scope, report) -> int:
+        return scope.case.version + (report.version if report is not None else 0)
+
+    def get(self, principal: Principal, case_id: str, selected_id: str | None = None, base_asset_id: str | None = None):
+        with self._lock:
+            scope = self._scope(principal, case_id)
+            return self._view(principal, scope, selected_id, base_asset_id)
+
+    def _view(self, principal: Principal, scope: Scope, selected_id: str | None = None, base_asset_id: str | None = None):
+        report, versions, reviews = self._report(scope)
+        assets = self._available(scope, versions)
+        current = next((row for row in versions if report and row.id == report.current_version_id), None)
+        selected = next((row for row in versions if row.id == selected_id), None) if selected_id else current
+        if selected_id is not None and selected is None:
+            raise self._not_found()
+        preview = assets.get(selected.report_asset_id) if selected is not None else assets.get(
+            scope.source.asset_id if scope.source else "",
+        )
+        if base_asset_id is None and selected is not None:
+            preceding = [row for row in versions if row.version_number < selected.version_number and row.report_asset_id in assets]
+            base_asset_id = preceding[-1].report_asset_id if preceding else scope.source.asset_id if scope.source else None
+        if base_asset_id is not None and base_asset_id not in assets:
+            raise self._not_found()
+        base = assets.get(base_asset_id)
+        value = {
+            "review_case_id": scope.case.id, "candidate_id": scope.case.candidate_id, "assignee_id": scope.case.assignee_id,
+            "source_ref": scope.case.current_artifact_ref(),
+            "source_artifact": metadata(scope.source, "source-research.txt") if scope.source else None,
+            "decision": scope.decision, "source_needs_attention": not self._editable(scope),
+            "report": {"id": report.id, "title": report.title, "current_version_id": report.current_version_id} if report else None,
+            "versions": [self._version(row, assets, reviews[row.id]) for row in reversed(versions)],
+            "selected_version_id": selected.id if selected is not None else None,
+            "preview": preview[0].content if preview is not None else None,
+            "comparison_base_asset_id": base_asset_id,
+            "comparison": compare(base[0], preview[0]) if base and preview else None,
+            "allowed_upload": self._editable(scope) and scope.case.assignee_id == str(principal.actor_id) and "analyst" in principal.roles,
+            "allowed_reviews": self._review_types(principal, scope, current) if current and selected == current else [],
+        }
+        return value, self._etag(scope, report)
+
+    def _version(self, version, assets, reviews):
+        file = assets.get(version.report_asset_id)
+        summary = next((
+            note["summary"] for asset_id in version.evidence_snapshot_asset_ids
+            if (note := self._note(asset_id, PROVENANCE)) is not None
+        ), None)
+        return {
+            "id": version.id, "version": version.version, "version_number": version.version_number,
+            "state": version.status, "created_at": wire_time(version.created_at),
+            "author_id": version.created_by, "change_summary": summary,
+            "report_content_sha256": version.report_content_sha256, "bundle_manifest_sha256": version.bundle_manifest_sha256,
+            "publication_scope_pending": version.research_intake_only,
+            "artifact": metadata(*file) if file else None,
+            "channel_texts": version.channel_texts,
+            "reviews": [
+                {**row.to_api(), "disposition": note["disposition"] if note else None,
+                 "note": note["note"] if note else None}
+                for row in reviews
+                for note in [self._note(row.checklist_result_asset_id, CHECKLIST)]
+            ],
+        }
+
+    def _note(self, asset_id: str, label: str):
+        asset = self.world.assets.get(asset_id)
+        return json.loads(asset.content) if asset and asset.label == label else None
+
+    def download(self, principal: Principal, case_id: str, asset_id: str):
+        with self._lock:
+            scope = self._scope(principal, case_id)
+            _report, versions, _reviews = self._report(scope)
+            file = self._available(scope, versions).get(asset_id)
+            if file is None:
+                raise self._not_found()
+            return file
+
+    @staticmethod
+    def _context(principal: Principal) -> ActorContext:
+        return ActorContext(str(principal.tenant_id), str(principal.actor_id), principal.roles, purpose="research_workbench")
+
+    def _replay(self, principal: Principal, operation: str, request_key: str, payload: dict):
+        key = (str(principal.tenant_id), str(principal.actor_id), operation, request_key)
+        fingerprint = canonical_hash(payload)
+        record = self._replays.get(key)
+        if record and record[0] != fingerprint:
+            raise PlatformError(409, "RESEARCH_IDEMPOTENCY_CONFLICT", "冪等鍵已用於其他操作。")
+        return key, fingerprint, record
+
+    def upload(self, principal: Principal, case_id: str, body: dict, expected: int, key: str, correlation: str):
+        with self._lock:
+            scope = self._scope(principal, case_id)
+            case = scope.case
+            if "analyst" not in principal.roles or case.assignee_id != str(principal.actor_id):
+                raise PlatformError(403, "RESEARCH_AUTHOR_REQUIRED", "請由案件指派的分析師上傳。")
+            replay_key, fingerprint, prior = self._replay(principal, "upload", key, {"case_id": case_id, **body})
+            if prior:
+                return deepcopy(prior[1]), prior[2], True
+            report, versions, _reviews = self._report(scope)
+            if expected != self._etag(scope, report):
+                raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
+            if not self._editable(scope):
+                raise PlatformError(409, "RESEARCH_SOURCE_CHANGED", "請先核對來源版本或決策隔離。")
+            filename, content = body["filename"], body["content"]
+            check_file(filename, content)
+            current_id = report.current_version_id if report else None
+            if current_id != body.get("base_version_id") or current_id and not any(v.id == current_id for v in versions):
+                raise PlatformError(409, "RESEARCH_BASE_MISMATCH", "修訂必須基於同一來源的目前版本。")
+            if report is None and not (body.get("title") and body.get("instrument")):
+                raise PlatformError(422, "RESEARCH_REPORT_METADATA_REQUIRED", "第一版需要報告標題與標的。")
+            if scope.decision and body.get("instrument") and any(
+                body["instrument"][name] != value for name, value in scope.decision["instrument"].items()
+            ):
+                raise PlatformError(422, "RESEARCH_INSTRUMENT_MISMATCH", "報告標的與決策來源不符。")
+            content_hash = sha256(content.encode("utf-8")).hexdigest()
+            if any(v.id == current_id and v.report_content_sha256 == content_hash and
+                   v.channel_texts[0]["body"] == body["signal_text"] for v in versions):
+                raise PlatformError(409, "RESEARCH_UNCHANGED", "文件與訊號未改變。")
+            report_id, version = self._create_version(principal, scope, report, body, fingerprint, correlation)
+            value, etag = self._view(principal, scope, version["id"])
+            assert value["report"]["id"] == report_id
+            self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
+            return value, etag, False
+
+    def _create_version(self, principal: Principal, scope: Scope, report, body: dict, fingerprint: str, correlation: str):
+        bound = self._binding("M07")
+        service = bound.services["service"]
+        context = self._context(principal)
+        if not service.review_cases.exists(scope.case.tenant_id, scope.case.id):
+            raise PlatformError(409, "RESEARCH_REVIEW_NOT_READY", "原案件尚未交給 M07 正式研究。")
+        now = utc_now()
+        instrument = body.get("instrument")
+        try:
+            if report is None:
+                current = service.create_report(context, {
+                    "review_case_id": scope.case.id, "title": body["title"],
+                    "instrument_refs": [instrument], "report_type": "initial",
+                }, idempotency_key=f"research-report:{fingerprint}", correlation_id=correlation).data
+                report_id, report_version = current["id"], current["version"]
+            else:
+                report_id, report_version = report.id, report.version
+
+            asset = save_file(self.world, body["filename"], body["content"])
+            evidence_record = evidence(self.world, PROVENANCE, {
+                "review_case_id": scope.case.id, "source_candidate_id": scope.case.candidate_id,
+                "source": scope.case.current_artifact_ref(), "decision": scope.decision,
+                "base_version_id": body.get("base_version_id"), "summary": body["change_summary"],
+                "actor_id": str(principal.actor_id), "correlation_id": correlation,
+            })
+            # The reserved ID satisfies the existing M07 draft shape. No M08
+            # signal or audience is created until the fully scoped release phase.
+            reserved_id = str(uuid4())
+            policy = {
+                "policy_id": str(uuid4()), "policy_version": "ux4-research-draft",
+                "service_codes": ["RESEARCH_DRAFT_ONLY"], "required_entitlement_state": "active",
+                "restriction_policy_version": "ux4-research-draft",
+            }
+            version = service.create_report_version(context, report_id, {
+                "source_candidate_id": scope.case.candidate_id, "source_artifact_ref": scope.case.current_artifact_ref(),
+                "report_asset_id": asset.asset_id, "report_content_sha256": asset.sha256,
+                "evidence_snapshot_asset_ids": [evidence_record.asset_id],
+                "recommendation_version_ids": [reserved_id],
+                "channel_texts": [{
+                    "channel": "legendflow", "locale": "zh-TW", "body": body["signal_text"],
+                    "body_sha256": sha256(body["signal_text"].encode("utf-8")).hexdigest(),
+                    "template_version": "ux4-research-draft", "recommendation_version_ids": [reserved_id],
+                }],
+                "audience_policy": {**policy, "audience_policy_sha256": canonical_hash(policy)},
+                "valid_from": wire_time(now), "valid_until": wire_time(now + timedelta(days=30)),
+                **({"supersedes_version_id": body["base_version_id"]} if body.get("base_version_id") else {}),
+            }, expected_version=report_version, idempotency_key=f"research-version:{fingerprint}",
+                correlation_id=correlation, research_intake_only=True).data
+        except DomainError as exc:
+            raise PlatformError(exc.status, exc.code, "M07 未接受報告版本。") from exc
+        return report_id, version
+
+    def review(self, principal: Principal, case_id: str, version_id: str, body: dict, expected: int, key: str, correlation: str):
+        with self._lock:
+            scope = self._scope(principal, case_id)
+            kind = body["review_type"]
+            if REVIEW_ROLES[kind] not in principal.roles:
+                raise PlatformError(403, "RESEARCH_REVIEW_ROLE_REQUIRED", "請切換到該覆核職務。")
+            report, versions, _reviews = self._report(scope)
+            version = next((row for row in versions if row.id == version_id), None)
+            if version is None:
+                raise self._not_found()
+            if version.created_by == str(principal.actor_id):
+                raise PlatformError(403, "RESEARCH_MAKER_CHECKER", "作者不可覆核自己的版本。")
+            replay_key, fingerprint, prior = self._replay(
+                principal, "review", key, {"case_id": case_id, "report_version_id": version_id, **body},
+            )
+            if prior:
+                return deepcopy(prior[1]), prior[2], True
+            if version.version != expected or report.current_version_id != version.id:
+                raise PlatformError(412, "RESEARCH_VERSION_STALE", "報告或覆核版本已更新，請重新載入。")
+            if kind not in self._review_types(principal, scope, version):
+                raise PlatformError(409, "RESEARCH_REVIEW_UNAVAILABLE", "目前來源或報告狀態不可覆核。")
+            if body["disposition"] == "approve" and not all(body["checklist"].values()):
+                raise PlatformError(422, "RESEARCH_CHECKLIST_REQUIRED", "核可前須確認來源、數值和風險。")
+            checklist = evidence(self.world, CHECKLIST, {
+                "case_id": case_id, "version_id": version.id, "manifest_sha256": version.bundle_manifest_sha256,
+                "checklist": body["checklist"], "disposition": body["disposition"], "note": body["note"],
+                "reviewer_id": str(principal.actor_id), "correlation_id": correlation,
+            })
+            decision = {"approve": "approve", "reject": "reject", "return": "request_changes",
+                        "request_evidence": "request_changes"}[body["disposition"]]
+            try:
+                self._binding("M07").services["service"].record_report_review(self._context(principal), version.id, {
+                    "review_type": kind, "decision": decision, "reason_code": f"research_{body['disposition']}",
+                    "report_content_sha256": version.report_content_sha256,
+                    "bundle_manifest_sha256": version.bundle_manifest_sha256,
+                    "review_policy_version": version.review_policy_version,
+                    "checklist_result_asset_id": checklist.asset_id,
+                }, expected_version=version.version, idempotency_key=f"research-review:{fingerprint}", correlation_id=correlation)
+            except DomainError as exc:
+                raise PlatformError(exc.status, exc.code, "M07 未接受此覆核。") from exc
+            value, etag = self._view(principal, scope, version.id)
+            self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
+            return value, etag, False
