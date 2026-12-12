@@ -84,9 +84,21 @@ class MemberPortfolioService:
         ):
             raise PlatformError(403, "MEMBER_WORKSPACE_FORBIDDEN")
 
+    @staticmethod
+    def _service_effective(service: MemberService) -> bool:
+        return (
+            service.entitlement_id is not None
+            and service.entitlement_version is not None
+            and service.valid_until is not None
+            and service.valid_until > datetime.now(timezone.utc)
+        )
+
     def _visible(self, principal: Principal, service: MemberService, state: Mapping[str, Any]) -> bool:
         if self._member(principal):
-            return self.eligibility.customer_for(principal.tenant_id, principal.actor_id) == service.customer_id
+            return (
+                self.eligibility.customer_for(principal.tenant_id, principal.actor_id) == service.customer_id
+                and self._service_effective(service)
+            )
         if self._staff(principal, SUPERVISOR):
             return True
         portfolio = state["portfolio"]

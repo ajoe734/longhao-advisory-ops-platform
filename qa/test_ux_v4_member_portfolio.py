@@ -123,11 +123,11 @@ def test_member_binding_rechecks_owner_agent_authorization_profile_and_entitleme
     s, runtime, config, entry = scenario
     route = workspace(entry)
     other = onboard_customer(s, config, "member-b", "合成親帶會員乙", "+886900000102", stop_after="accepted")
-    assert s.call("member-b", "GET", workspace(other)).body["status"] == "service_inactive"
+    assert s.call("member-b", "GET", BASE).body["items"] == []
+    s.call("member-b", "GET", workspace(other), expect=(404,))
     owned = s.call(MEMBER, "GET", BASE)
     validate(validator, "MemberPortfolioWorkspaceList", owned.body)
     assert [row["contract_id"] for row in owned.body["items"]] == [entry["contract_id"]]
-    assert [row["contract_id"] for row in s.call("member-b", "GET", BASE).body["items"]] == [other["contract_id"]]
     s.call("member-b", "GET", route, expect=(404,))
     s.call("platform-admin", "GET", route, expect=(403,))
     s.call("analyst", "GET", route, expect=(403,))
@@ -282,9 +282,10 @@ def test_private_decisions_and_member_execution_evidence_are_distinct(scenario, 
         "reason_code": "synthetic_check", "evidence_ref": proof,
     }, etag=f'"{entitlement["version"]}"')
     assert get_binding(s, ref) is None
-    assert s.call(MEMBER, "GET", route).body["status"] == "service_inactive"
-    s.call(MEMBER, "POST", report_path, body, etag=no_reporting.etag, expect=(409,))
-    assert len(s.call(MEMBER, "GET", route).body["adoption_reports"]) == 3
+    assert s.call(MEMBER, "GET", BASE).body["items"] == []
+    s.call(MEMBER, "GET", route, expect=(404,))
+    assert s.call(SUPERVISOR, "GET", route).body["status"] == "service_inactive"
+    s.call(MEMBER, "POST", report_path, body, etag=no_reporting.etag, expect=(404,))
     assert any(row.action == "report_member_portfolio_adoption" and row.classification == "personal" for row in runtime.store.audits())
 
 
@@ -305,9 +306,8 @@ def test_standard_or_unpaid_contract_cannot_open_portfolio(monkeypatch, personal
             assert s.call(MEMBER, "GET", BASE).body["items"] == []
             s.call(MEMBER, "GET", route, expect=(404,))
             return
-        inactive = s.call(MEMBER, "GET", route)
-        assert inactive.body["status"] == "service_inactive"
-        consent(s, route, inactive.etag, expect=(409,))
+        assert s.call(MEMBER, "GET", BASE).body["items"] == []
+        s.call(MEMBER, "GET", route, expect=(404,))
 
 
 def test_owner_can_discover_and_withdraw_without_service_reads(scenario, validator, monkeypatch):
@@ -323,7 +323,9 @@ def test_owner_can_discover_and_withdraw_without_service_reads(scenario, validat
     s.call("contract-supervisor", "POST", f"/entitlements/{entitlement}/suspension", {
         "reason_code": "synthetic_withdrawal_check", "evidence_ref": proof,
     }, etag=f'"{row["version"]}"')
-    assert s.call(MEMBER, "GET", route).body["status"] == "service_inactive"
+    assert s.call(MEMBER, "GET", BASE).body["items"] == []
+    s.call(MEMBER, "GET", route, expect=(404,))
+    assert s.call(SUPERVISOR, "GET", route).body["status"] == "service_inactive"
 
     # Only the M02 ownership port and Member authorization state may be used.
     def unavailable(*_args):
