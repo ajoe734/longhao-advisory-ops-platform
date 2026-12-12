@@ -19100,6 +19100,51 @@ components:
             $ref: '#/components/schemas/AnalyticsChainEconomics'
           minItems: 0
           maxItems: 3
+        cost_totals:
+          type: object
+          additionalProperties: false
+          properties:
+            shared_research:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            ai:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            data:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            labor:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            fulfilment:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+          required:
+          - shared_research
+          - ai
+          - data
+          - labor
+          - fulfilment
+        total_cost:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        contribution:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
         entries:
           type: array
           items:
@@ -19123,5 +19168,8 @@ components:
       - gaps
       - consolidated
       - chains
+      - cost_totals
+      - total_cost
+      - contribution
       - entries
       - allocations

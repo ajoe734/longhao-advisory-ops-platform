@@ -4337,6 +4337,15 @@
         "commission_paid": null
       },
       "chains": [],
+      "cost_totals": {
+        "shared_research": null,
+        "ai": null,
+        "data": null,
+        "labor": null,
+        "fulfilment": null
+      },
+      "total_cost": null,
+      "contribution": null,
       "entries": [],
       "allocations": []
     }

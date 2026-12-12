@@ -4,6 +4,9 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
+from hashlib import sha256
+import hmac
+import json
 from uuid import uuid4
 
 import pytest
@@ -15,6 +18,8 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Seeder, iso, seed_app
 from longhao_platform.synthetic_world import existing_world
 from modules.analytics.domain import DEFINITIONS, TAIPEI, utc_now
+from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
+from modules.legendflow_delivery.ports import IntegrationKey
 
 
 QUERY = {"period_start": "2026-12-01", "period_end": "2027-01-01", "mode": "mock_reconciliation"}
@@ -38,7 +43,7 @@ def frozen_mock():
     return client
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def module_world():
     runtime = PlatformRuntime.bootstrap()
     app = create_app(runtime)
@@ -110,7 +115,9 @@ def test_three_service_chains_conserve_one_replayed_shared_research_cost(frozen_
     assert sum(Decimal(item["amount"]) for item in shared["shares"]) == Decimal("300.01")
     costs = sum(Decimal(chain["total_cost"]) for chain in data["chains"])
     contribution = sum(Decimal(chain["contribution"]) for chain in data["chains"])
-    assert costs == Decimal("800.01") and contribution == Decimal("4999.99")
+    assert costs == Decimal(data["total_cost"]) == Decimal("800.01")
+    assert contribution == Decimal(data["contribution"]) == Decimal("4999.99")
+    assert data["cost_totals"]["shared_research"] == "300.01"
     for chain in data["chains"]:
         assert Decimal(chain["flows"]["recognized"]) - Decimal(chain["total_cost"]) == Decimal(chain["contribution"])
     absent = read(frozen_mock, "/service-economics", "finance-operator",
@@ -176,7 +183,7 @@ def test_uses_real_m14_batches_and_refund_evidence_without_guessing_costs(module
     assert Decimal(economics["consolidated"]["collected"]) > 0
     assert Decimal(economics["consolidated"]["recognized"]) > 0
     assert economics["consolidated"]["settled"] is None
-    assert economics["state"] == "unavailable"
+    assert economics["state"] == "unavailable" and economics["contribution"] is None
     assert all(chain["contribution"] is None for chain in economics["chains"])
 
 
@@ -196,3 +203,45 @@ def test_live_delivery_denominator_and_incomplete_crm_support_are_real(module_wo
     assert support["value"] is None and support["observations"] >= 1
     assert read(client, "/metrics/service_cost_per_customer/records", "service-supervisor", **live_period())["records"]
     assert read(client, "/metrics/service_cost_per_customer/records", "finance-operator", **live_period())["records"] == []
+
+
+def test_live_m09_delivered_receipt_counts_once_and_can_be_traced(module_world):
+    runtime, client, _summary = module_world
+    world = existing_world(runtime)
+    s = Seeder(client, world)
+    listed = s.call("delivery-operator", "GET", "/deliveries").body["items"]
+    message = next(row for row in listed if row["provider_message_ref"])
+    key_id = "synthetic-kpi-delivery-key"
+    secret = b"local-only-synthetic-kpi-delivery-secret"
+    s.service("M09", "integration_keys").register(IntegrationKey(
+        key_id, world.tenant_id, secret, CHANNEL_PROVIDER_NAME[message["channel"]],
+    ))
+    before = read(client, "/metrics", "delivery-operator", **live_period())
+    path = "/api/v1/webhooks/message-receipts"
+    occurred = utc_now()
+    event = str(uuid4())
+    body = json.dumps({
+        "event_id": event, "provider_message_ref": message["provider_message_ref"], "delivery_id": message["id"],
+        "provider_sequence": 1, "provider_status": "delivered", "provider_occurred_at": iso(occurred),
+        "provider_receipt_asset_id": s.asset("M09 synthetic delivered receipt").asset_id,
+    }).encode()
+
+    for attempt in range(2):
+        timestamp, nonce = str(int(occurred.timestamp())), uuid4().hex
+        material = "\n".join((timestamp, nonce, "POST", path, sha256(body).hexdigest())).encode()
+        response = client.post(path, content=body, headers={
+            "Content-Type": "application/json", "X-Integration-Key-Id": key_id,
+            "X-Webhook-Timestamp": timestamp, "X-Webhook-Nonce": nonce,
+            "X-Webhook-Signature": hmac.new(secret, material, sha256).hexdigest(),
+            "Idempotency-Key": f"synthetic-kpi-delivered-{attempt}",
+        })
+        assert response.status_code == 202, response.text
+
+    result = index(read(client, "/metrics", "delivery-operator", **live_period()))["valid_delivery_rate"]
+    assert (result["value"], result["numerator"], result["denominator"], result["pending"]) == ("1", "1", "1", 0)
+    query = {**live_period(), "as_of": before["period"]["as_of"]}
+    assert index(read(client, "/metrics", "delivery-operator", **query))["valid_delivery_rate"]["numerator"] == "0"
+    recipient, = read(client, "/metrics/valid_delivery_rate/records", "delivery-operator", **live_period())["records"]
+    assert [source["resource"] for source in recipient["sources"]] == [
+        "audience_recipient", "delivery_entitlement_check", "delivery", "delivery_attempt", "delivery_receipt",
+    ]

@@ -112,12 +112,15 @@ class ModuleFacts:
         audiences = self._read(tenant, "M08", lambda state: (
             scoped(state.publications, tenant), scoped(state.recipients, tenant), scoped(state.snapshots, tenant),
         ))
-        delivery = self._read(tenant, "M09", lambda state: (scoped(state.deliveries, tenant), scoped(state.receipts, tenant)))
+        delivery = self._read(tenant, "M09", lambda state: (
+            scoped(state.deliveries, tenant), scoped(state.receipts, tenant), scoped(state.attempts, tenant),
+        ))
         if audiences is None or delivery is None:
             return self._absent("M08／M09")
         publications, recipients, snapshots = audiences
-        messages, receipt_rows = delivery
+        messages, receipt_rows, attempt_rows = delivery
         grouped = defaultdict(list)
+        accepted_attempts = defaultdict(list)
         deliveries = defaultdict(list)
         receipts = defaultdict(list)
         for recipient in recipients:
@@ -125,6 +128,9 @@ class ModuleFacts:
         for message in messages:
             if message.created_at <= period.as_of:
                 deliveries[message.recipient_id].append(message)
+        for attempt in attempt_rows:
+            if attempt.outcome == "accepted" and attempt.finished_at and attempt.finished_at <= period.as_of:
+                accepted_attempts[attempt.message_id].append(attempt)
         for receipt in receipt_rows:
             if (receipt.applied and receipt.receipt_type == "delivered"
                     and receipt.received_at <= period.as_of and receipt.provider_occurred_at <= period.as_of):
@@ -151,14 +157,24 @@ class ModuleFacts:
                     message.publication_id == publication.id and message.customer_id == member.customer_id
                     and message.entitlement_id == member.entitlement_id
                 )]
-                qualified = [(message, receipt) for message in eligible for receipt in receipts[message.id] if (
-                    message.checked_entitlement_version is not None and message.last_authorized_at is not None
-                    and at <= message.last_authorized_at <= receipt.provider_occurred_at <= message.expires_at
-                )]
+                qualified = [
+                    (message, attempt, receipt)
+                    for message in eligible for attempt in accepted_attempts[message.id] for receipt in receipts[message.id]
+                    if (message.checked_entitlement_version is not None or message.last_entitlement_decision_id)
+                    and message.last_authorized_at is not None and attempt.provider_message_id == message.provider_message_ref
+                    and at <= message.last_authorized_at <= attempt.finished_at <= receipt.provider_occurred_at <= message.expires_at
+                ]
                 if qualified:
-                    message, receipt = min(qualified, key=lambda item: (item[1].provider_occurred_at, item[1].id))
-                    evidence = (ref, record("M09", "delivery", message, link="/deliveries", roles=DELIVERY),
-                                record("M09", "delivery_receipt", receipt, receipt.provider_occurred_at))
+                    message, attempt, receipt = min(qualified, key=lambda item: (item[2].provider_occurred_at, item[2].id))
+                    authorization = Evidence(
+                        "M09", "delivery_entitlement_check", message.last_entitlement_decision_id or message.id,
+                        message.last_authorized_at, str(message.checked_entitlement_version or "m09-decision-ref-v1"),
+                    )
+                    evidence = (
+                        ref, authorization, record("M09", "delivery", message, link="/deliveries", roles=DELIVERY),
+                        record("M09", "delivery_attempt", attempt, attempt.finished_at),
+                        record("M09", "delivery_receipt", receipt, receipt.provider_occurred_at),
+                    )
                     rows.append(Sample(member.id, at, Decimal(1), Decimal(1), evidence))
                 else:
                     evidence = (ref,) + tuple(record("M09", "delivery", message, link="/deliveries", roles=DELIVERY) for message in eligible)

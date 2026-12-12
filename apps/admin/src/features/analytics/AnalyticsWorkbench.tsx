@@ -22,6 +22,7 @@ type Chain = { id: string; flows: Record<string, Amount>; costs: Record<string, 
 type Economics = Envelope & {
   currency: string | null; policy_state: string; close_state: string | null; state: string; gaps: string[];
   consolidated: Record<string, Amount>; chains: Chain[];
+  cost_totals: Record<string, Amount>; total_cost: Amount; contribution: Amount;
   entries: { kind: string; chain: string | null; amount: string; source: Source }[];
   allocations: { category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
 };
@@ -36,7 +37,7 @@ const flowLabels: Record<string, string> = {
   recognized: "已認列收入", refunded: "已退款", commission_paid: "已發佣金",
 };
 const costLabels: Record<string, string> = { shared_research: "共用研究", ai: "AI", data: "資料", labor: "人工", fulfilment: "履約" };
-const chainLabels: Record<string, string> = { online_model: "線上模型", standard_advisory: "標準顧問服務", guided_member: "會員引導式服務" };
+const chainLabels: Record<string, string> = { online_model: "線上訂閱", standard_advisory: "標準會員", guided_member: "親帶會員" };
 const number = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 6 });
 const percentage = new Intl.NumberFormat("zh-TW", { style: "percent", maximumFractionDigits: 2 });
 const time = new Intl.DateTimeFormat("zh-TW", { timeZone: "Asia/Taipei", dateStyle: "short", timeStyle: "medium" });
@@ -66,16 +67,17 @@ function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: numb
   const [result, setResult] = useState<{ path: string; fetcher: typeof fetch; retry: number; state: Load<T> }>();
   useEffect(() => {
     if (path === null) return;
+    const requestPath = path;
     const request = new AbortController();
     async function load() {
       try {
-        const response = await fetcher(path!, { signal: request.signal, headers: { Accept: "application/json" } });
+        const response = await fetcher(requestPath, { signal: request.signal, headers: { Accept: "application/json" } });
         const body = await response.json();
         if (!response.ok) throw new Error(response.status === 403 ? "目前身分無權查看此資料。"
           : typeof body.detail === "string" ? body.detail : "無法載入經營分析。");
-        if (!request.signal.aborted) setResult({ path: path!, fetcher, retry, state: { kind: "ready", value: body as T } });
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "ready", value: body as T } });
       } catch (error) {
-        if (!request.signal.aborted) setResult({ path: path!, fetcher, retry, state: { kind: "error",
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "error",
           message: error instanceof Error ? error.message : "無法載入經營分析。" } });
       }
     }
@@ -176,10 +178,10 @@ function ServiceEconomics({ fetcher, filters, at }: { fetcher: typeof fetch; fil
           {data.chains.map((chain) => <td key={chain.id}>{amount(chain.flows[key])}</td>)}
         </tr>)}
         {Object.entries(costLabels).map(([key, label]) => <tr key={key}>
-          <th scope="row">{label}</th><td>—</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.costs[key])}</td>)}
+          <th scope="row">{label}</th><td>{amount(data.cost_totals[key])}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.costs[key])}</td>)}
         </tr>)}
-        <tr><th scope="row">總服務成本</th><td>—</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.total_cost)}</td>)}</tr>
-        <tr><th scope="row">服務貢獻</th><td>—</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.contribution)}</td>)}</tr>
+        <tr><th scope="row">總服務成本</th><td>{amount(data.total_cost)}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.total_cost)}</td>)}</tr>
+        <tr><th scope="row">服務貢獻</th><td>{amount(data.contribution)}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.contribution)}</td>)}</tr>
       </tbody>
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>

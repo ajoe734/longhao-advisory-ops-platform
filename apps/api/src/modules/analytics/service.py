@@ -171,9 +171,17 @@ class AnalyticsService:
                 key: decimal_wire(value) if complete else None for key, value in costs_by_category.items()
             }, "total_cost": decimal_wire(total_cost) if complete else None,
                 "contribution": decimal_wire(contribution)})
+        total_cost = sum((cost.amount for cost, _ in allocations), ZERO) if complete else None
+        contribution = Decimal(consolidated["recognized"]) - total_cost if total_cost is not None else None
+        cost_totals = {
+            category: decimal_wire(sum((cost.amount for cost, _ in allocations if cost.category == category), ZERO))
+            if complete else None for category in CATEGORIES
+        }
         return {**envelope, "currency": currency, "close_state": inputs.close_state,
                 "policy_state": "TBD", "state": "complete" if complete else "unavailable",
                 "gaps": list(dict.fromkeys(gaps)), "consolidated": consolidated, "chains": chains,
+                "cost_totals": cost_totals, "total_cost": decimal_wire(total_cost),
+                "contribution": decimal_wire(contribution),
                 "entries": [{"kind": row.kind, "chain": row.chain, "amount": decimal_wire(row.amount),
                              "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger] if not ledger_conflict else [],
                 "allocations": [{"category": cost.category, "source_cost": decimal_wire(cost.amount), "currency": cost.currency,

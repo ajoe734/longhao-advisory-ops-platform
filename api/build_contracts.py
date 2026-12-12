@@ -563,8 +563,8 @@ add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_versi
     'records':arr(ref('AnalyticsRecord'),0,100),'gaps':arr(string(maxlen=400),0,100),
     'total':ANALYTIC_COUNT,'next_offset':nullable(ANALYTIC_COUNT)})
 analytic_flows=obj({kind:nullable(ANALYTIC_AMOUNT) for kind in ANALYTIC_KIND['enum']})
-add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,
-    'costs':obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']}),
+analytic_costs=obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']})
+add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,'costs':analytic_costs,
     'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT)})
 add('AnalyticsLedgerEntry',{'kind':ANALYTIC_KIND,'chain':nullable(ANALYTIC_CHAIN),'amount':ANALYTIC_AMOUNT,
     'currency':string(maxlen=3),'source':ref('AnalyticsSource')})
@@ -573,6 +573,7 @@ add('AnalyticsAllocation',{'category':ANALYTIC_CATEGORY,'source_cost':ANALYTIC_A
 add('AnalyticsEconomics',{**analytic_request,'currency':nullable(string(maxlen=3)),'close_state':nullable(string(maxlen=80)),
     'policy_state':enum('TBD'),'state':enum('complete','unavailable'),'gaps':arr(string(maxlen=400),0,100),
     'consolidated':analytic_flows,'chains':arr(ref('AnalyticsChainEconomics'),0,3),
+    'cost_totals':analytic_costs,'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT),
     'entries':arr(ref('AnalyticsLedgerEntry'),0,100000),'allocations':arr(ref('AnalyticsAllocation'),0,100000)})
 # All named list responses use stable cursor pagination.
 for row in OPS:
