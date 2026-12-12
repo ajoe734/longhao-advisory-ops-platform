@@ -17,11 +17,13 @@ export function PublicationMonitor({
   onReload,
   onWithdraw,
   onLinkCorrection,
+  onOpenReportVersion,
 }: {
   state: ViewState<Page<Publication>>;
   onReload: () => void;
   onWithdraw: (publication: Publication) => void;
   onLinkCorrection: (publication: Publication) => void;
+  onOpenReportVersion: (versionId: string) => void;
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入發布監控…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此清單不在你的授權範圍。</p></main>;
@@ -67,6 +69,7 @@ export function PublicationMonitor({
                 <td>{publication.recipient_count}</td>
                 <td>{publication.published_at ? new Date(publication.published_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" }) : "尚未發布"}</td>
                 <td>
+                  <button onClick={() => onOpenReportVersion(publication.report_version_id)}>開啟發布報告</button>{" "}
                   <button disabled={!canWithdraw} title={!canWithdraw ? "目前狀態或角色不允許撤回" : undefined} onClick={() => onWithdraw(publication)}>
                     撤回
                   </button>{" "}

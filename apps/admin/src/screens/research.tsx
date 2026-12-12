@@ -179,6 +179,7 @@ export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
   };
   return (
     <>
+      {state.kind === "ready" && <p><button onClick={() => navigate(`/reports/${encodeURIComponent(state.value.report_id)}/versions`)}>查看所有報告版本</button></p>}
       <section className="panel"><label>資格憑證 ID<input value={credentialId} onChange={(event) => setCredentialId(event.target.value)} /></label></section>
       <ActionError error={error} />
       <SignatureConfirmation state={state} signer={signer} onConfirmSign={sign} onReload={reload} />
@@ -212,7 +213,11 @@ export function PublicationScreen({ path, template, fetcher }: ScreenProps) {
     } catch (failure) { setError(describe(failure)); }
   };
   if (!id) {
-    return <><ActionError error={error} /><PublicationMonitor state={list} onReload={reloadList} onWithdraw={withdraw} onLinkCorrection={(publication) => navigate(`/publications/${(publication as unknown as { id: string }).id}`)} /></>;
+    return <><ActionError error={error} /><PublicationMonitor
+      state={list} onReload={reloadList} onWithdraw={withdraw}
+      onOpenReportVersion={(versionId) => navigate(`/report-versions/${encodeURIComponent(versionId)}/sign`)}
+      onLinkCorrection={(publication) => navigate(`/publications/${publication.id}`)}
+    /></>;
   }
   const correct = async (replacementPublicationId: string, replacementReportVersionId: string, reasonCode: string) => {
     try {
@@ -222,7 +227,10 @@ export function PublicationScreen({ path, template, fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><CorrectionWorkspace original={original} replacement={null} onReload={reload} onSubmit={correct} /></>;
+  return <><ActionError error={error} />
+    {original.kind === "ready" && <p><button onClick={() => navigate(`/report-versions/${encodeURIComponent(original.value.report_version_id)}/sign`)}>開啟發布報告</button></p>}
+    <CorrectionWorkspace original={original} replacement={null} onReload={reload} onSubmit={correct} />
+  </>;
 }
 
 // ------------------------------------------------------------------- M09
