@@ -276,6 +276,8 @@ def onboard_customer(s: Seeder, config: dict[str, Any], member: str, display_nam
     if len(services) != 1:
         raise SeedError(f"expected one invoiceable M02 contract service, got {len(services)}")
     service_row = services[0]
+    if service_row.get("service_code") != SERVICE_CODE:
+        raise SeedError("M02 contract service response does not match the selected service")
     untaxed = f"{float(annual_fee) / 1.05:.2f}"
     tax = f"{float(annual_fee) - float(untaxed):.2f}"
     invoice_body = s.call("finance-operator", "POST", "/finance/invoices", {
@@ -501,6 +503,10 @@ def seed_business_configuration(s: Seeder) -> dict[str, Any]:
     current_pool_policy = s.call("sales-supervisor", "GET", "/ownership/company-pool-policies/current")
     if current_pool_policy.body["id"] != approved.body["id"]:
         raise SeedError("M11 current policy does not match the approved policy version")
+    if (current_pool_policy.body["approval_status"] != "approved"
+            or current_pool_policy.body["proposed_by"] != s.actor("sales-supervisor")
+            or current_pool_policy.body["approved_by"] != s.actor("sales-supervisor-2")):
+        raise SeedError("M11 public policy lifecycle did not preserve the two-supervisor approval")
 
     year_start = s.now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
     policy = s.call("commission-operator", "POST", "/commissions/policies", {
