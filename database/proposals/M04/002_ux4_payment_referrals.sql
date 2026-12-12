@@ -30,3 +30,7 @@ CREATE POLICY tenant_isolation ON aml.case_payment_referral
   USING (tenant_id = core.current_tenant_id()) WITH CHECK (tenant_id = core.current_tenant_id());
 CREATE TRIGGER guard_row BEFORE UPDATE OR DELETE ON aml.case_payment_referral
   FOR EACH ROW EXECUTE FUNCTION core.reject_evidence_mutation();
+
+-- This proposal follows the baseline role migration. Grant only the operations
+-- M04 needs on the append-only referral, without granting cross-module access.
+GRANT SELECT, INSERT ON aml.case_payment_referral TO longhao_m04;
