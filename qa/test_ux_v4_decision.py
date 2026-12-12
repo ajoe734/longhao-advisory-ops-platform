@@ -478,8 +478,12 @@ def test_default_development_sqlite_path_survives_restart_without_environment_ov
     runtime_one = PlatformRuntime.bootstrap()
     assert runtime_one.config.environment == "development"
     with TestClient(create_app(runtime_one)) as client_one:
-        event = event_from(client_one, "model")
-        accepted = post_event(client_one, event, key="default-path-restart-intake")
+        seed_page = client_one.get(CASES, params={"portfolio_kind": "model"}, headers=identity())
+        assert seed_page.status_code == 200
+        seed_case_id = seed_page.json()["items"][0]["id"]
+        event = deepcopy(client_one.get(f"{CASES}/{seed_case_id}", headers=identity()).json()["event"])
+        event["event_id"] = str(uuid4())
+        accepted = post_event(client_one, event, key=f"default-path-restart-intake:{uuid4()}")
         assert accepted.status_code == 202, accepted.text
         case_id = accepted.json()["decision_case_id"]
 
@@ -487,7 +491,7 @@ def test_default_development_sqlite_path_survives_restart_without_environment_ov
     with TestClient(create_app(runtime_two)) as client_two:
         recovered = client_two.get(f"{CASES}/{case_id}", headers=identity())
         assert recovered.status_code == 200, recovered.text
-        replay = post_event(client_two, event, key="default-path-restart-replay")
+        replay = post_event(client_two, event, key=f"default-path-restart-replay:{uuid4()}")
         assert replay.status_code == 202, replay.text
         assert replay.headers["idempotency-replayed"] == "true"
         assert replay.json() == {**accepted.json(), "status": "duplicate"}
