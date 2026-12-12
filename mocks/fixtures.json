@@ -249,7 +249,7 @@
     "request": {
       "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
       "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
-      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "verified_identity_proof_ref": "79122639-69fc-5448-bca1-31d720f971a2",
       "event_version": 1,
       "submission_state": "unsubmitted",
       "occurred_at": "2026-11-22T00:00:00Z"
@@ -270,7 +270,8 @@
       "occurred_at": "2026-11-22T00:00:00Z",
       "attachments": [],
       "consents": [],
-      "inconsistency_codes": []
+      "inconsistency_codes": [],
+      "duplicate_review_case_ids": []
     }
   },
   "get_legendflow_registration": {
@@ -292,7 +293,8 @@
       "occurred_at": "2026-11-22T00:00:00Z",
       "attachments": [],
       "consents": [],
-      "inconsistency_codes": []
+      "inconsistency_codes": [],
+      "duplicate_review_case_ids": []
     }
   },
   "request_legendflow_correction": {

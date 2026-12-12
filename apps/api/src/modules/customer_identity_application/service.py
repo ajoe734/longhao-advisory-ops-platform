@@ -49,6 +49,15 @@ _INTENTS = {"new", "renewal", "upgrade", "reactivation"}
 _REGISTRATION_SUBMISSION_STATES = {"unsubmitted", "submitted", "sync_failed"}
 _REGISTRATION_ATTACHMENT_MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
 _REGISTRATION_CONSENT_PURPOSES = {"privacy", "electronic_signing", "suitability_declaration"}
+_CUSTOMER_360_SOURCE_ROLES = {
+    "contracts": {"cms_operator", "cms_supervisor", "contract_operator", "contract_supervisor", "company_acceptor", "finance_operator", "finance_checker", "internal_auditor"},
+    "profile": {"cms_operator", "cms_supervisor", "kyc_reviewer", "suitability_reviewer", "internal_auditor"},
+    "portfolios": {"cms_operator", "cms_supervisor", "contract_operator", "contract_supervisor", "company_acceptor", "internal_auditor"},
+    "signals": {"cms_operator", "cms_supervisor", "internal_auditor"},
+    "opportunities": {"cms_operator", "cms_supervisor", "internal_auditor"},
+    "services": {"cms_operator", "cms_supervisor", "internal_auditor"},
+    "finance": {"finance_operator", "finance_checker", "internal_auditor"},
+}
 _CONSENT_PURPOSES = {
     "privacy",
     "electronic_signing",
@@ -141,100 +150,22 @@ class CustomerIdentityApplicationService:
         if identity.expires_at <= now:
             self._audit_failure(context, "create_customer", correlation_id, "identity_proof_expired")
             raise UnauthorizedError("identity proof has expired", code="identity_proof_expired")
-        subject_hmac = self._hmac(f"{identity.provider}:{identity.subject}")
-        contact_hmacs = self._contact_hmacs(identity)
         display_name = str(body.get("display_name") or identity.display_name or "未命名客戶")
         if len(display_name) > 100:
             raise ValidationError("display_name exceeds 100 characters", field_name="display_name")
         correlation_id = self._correlation(correlation_id)
 
         def mutate(state: StoreState) -> _Outcome:
-            existing_id = state.identity_index.get((context.tenant_id, identity.provider, subject_hmac))
-            if existing_id:
-                linked = state.identities[(context.tenant_id, existing_id)]
-                customer = self._stored_customer(state, context.tenant_id, linked.customer_id)
-                if linked.status != "verified":
-                    error = ConflictError("revoked identity requires an authorized correction review", code="identity_revoked")
-                    return _Outcome({}, error.status, "customer", customer.id, customer.version, error)
-                return self._customer_outcome(customer, context, 201)
-
-            customer_id = new_id()
-            attribution_ref = body.get("marketing_source_ref")
-            attribution_id = self._attribution_id(context.tenant_id, attribution_ref) if attribution_ref else None
-            customer = Customer(
-                id=customer_id,
-                tenant_id=context.tenant_id,
-                version=1,
-                created_at=now,
-                updated_at=now,
-                status="prospect",
-                display_name=display_name,
-                masked_email=self._mask_email(identity.email),
-                masked_phone=self._mask_phone(identity.phone),
-                original_marketing_attribution_id=attribution_id,
-                original_marketing_source_ref=attribution_ref,
-                contact_lookup_hmacs=contact_hmacs,
-                acquisition_touches=[attribution_ref] if attribution_ref else [],
-            )
-            state.customers[(context.tenant_id, customer_id)] = customer
-
-            external_identity = ExternalIdentity(
-                id=new_id(),
-                tenant_id=context.tenant_id,
-                customer_id=customer_id,
-                provider=identity.provider,
-                subject_hash=subject_hmac,
-                verified_at=identity.verified_at,
+            customer = self._find_or_create_customer_from_verified_identity(
+                state,
+                context=context,
+                identity=identity,
                 proof_ref=proof_ref,
-                created_at=now,
-                updated_at=now,
-            )
-            state.identities[(context.tenant_id, external_identity.id)] = external_identity
-            state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = external_identity.id
-
-            possible_matches: set[str] = set()
-            for contact_hash in contact_hmacs:
-                possible_matches.update(state.contact_index.get((context.tenant_id, contact_hash), set()))
-                state.contact_index.setdefault((context.tenant_id, contact_hash), set()).add(customer_id)
-            possible_matches.discard(customer_id)
-            for possible_customer_id in sorted(possible_matches):
-                if not self._open_merge_exists(state, context.tenant_id, customer_id, possible_customer_id):
-                    merge_case = MergeCase(
-                        id=new_id(),
-                        tenant_id=context.tenant_id,
-                        source_customer_id=customer_id,
-                        target_customer_id=possible_customer_id,
-                        proposer_id=context.actor_id,
-                        evidence_asset_ids=[proof_ref],
-                        reason_code="verified_contact_match_requires_review",
-                        created_at=now,
-                        updated_at=now,
-                    )
-                    state.merge_cases[(context.tenant_id, merge_case.id)] = merge_case
-
-            self._emit(
-                state,
-                event_type="customer.created",
-                tenant_id=context.tenant_id,
-                aggregate_type="customer",
-                aggregate_id=customer_id,
-                aggregate_version=1,
-                correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:customer-created",
-                payload={"customer_id": customer_id, "marketing_attribution_id": attribution_id},
+                display_name=display_name,
+                marketing_source_ref=marketing_source_ref,
                 now=now,
-            )
-            self._emit(
-                state,
-                event_type="customer.identity_linked",
-                tenant_id=context.tenant_id,
-                aggregate_type="customer",
-                aggregate_id=customer_id,
-                aggregate_version=1,
                 correlation_id=correlation_id,
-                idempotency_key=f"{idempotency_key}:identity-linked",
-                payload={"customer_id": customer_id, "identity_id": external_identity.id, "provider": identity.provider},
-                now=now,
+                idempotency_key=idempotency_key,
             )
             return self._customer_outcome(customer, context, 201)
 
@@ -769,14 +700,21 @@ class CustomerIdentityApplicationService:
         self._body(
             body,
             {
-                "event_id", "registration_id", "customer_id", "event_version", "submission_state", "occurred_at",
-                "reason_code", "answers_version", "answer_snapshot_asset_id", "answer_sha256", "attachments", "consents",
+                "event_id", "registration_id", "customer_id", "verified_identity_proof_ref", "event_version",
+                "submission_state", "occurred_at", "reason_code", "answers_version", "answer_snapshot_asset_id",
+                "answer_sha256", "attachments", "consents",
             },
-            {"event_id", "registration_id", "customer_id", "event_version", "submission_state", "occurred_at"},
+            {"event_id", "registration_id", "verified_identity_proof_ref", "event_version", "submission_state", "occurred_at"},
         )
         event_id = require_uuid(body["event_id"], "event_id")
         registration_id = require_uuid(body["registration_id"], "registration_id")
-        customer_id = require_uuid(body["customer_id"], "customer_id")
+        declared_customer_id = require_uuid(body["customer_id"], "customer_id") if body.get("customer_id") is not None else None
+        proof_ref = require_uuid(body["verified_identity_proof_ref"], "verified_identity_proof_ref")
+        identity = self._verify_identity(context, proof_ref, correlation_id)
+        if identity.provider != "legendflow":
+            raise UnauthorizedError("LegendFlow registration requires a verified LegendFlow identity", code="identity_provider_mismatch")
+        if identity.expires_at <= self._clock():
+            raise UnauthorizedError("identity proof has expired", code="identity_proof_expired")
         if not isinstance(body["event_version"], int) or body["event_version"] < 1:
             raise ValidationError("event_version must be a positive integer", field_name="event_version")
         if body["submission_state"] not in _REGISTRATION_SUBMISSION_STATES:
@@ -847,28 +785,12 @@ class CustomerIdentityApplicationService:
                     raise ValidationError("document_sha256 must be lowercase SHA-256", field_name=f"consents.{index}.document_sha256")
                 if not isinstance(item["granted"], bool):
                     raise ValidationError("granted must be boolean", field_name=f"consents.{index}.granted")
-                if not self.evidence.exists(context.tenant_id, evidence_asset_id) or not self.evidence.customer_authored(context.tenant_id, evidence_asset_id, customer_id):
-                    inconsistency_codes.append("consent_evidence_unverified")
                 consents.append(RegistrationConsentVersion(item["purpose"], item["document_version"], item["document_sha256"], item["granted"], evidence_asset_id))
 
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
         request_hash = canonical_hash(body)
-        source_fingerprint = canonical_hash({
-            "customer_id": customer_id,
-            "event_version": body["event_version"],
-            "submission_state": body["submission_state"],
-            "reason_code": reason_code,
-            "answers_version": answer_values[0],
-            "answer_snapshot_asset_id": answer_values[1],
-            "answer_sha256": answer_values[2],
-            "attachments": [row.to_api() for row in attachments],
-            "consents": [row.to_api() for row in consents],
-            "inconsistency_codes": sorted(set(inconsistency_codes)),
-        })
-
         def mutate(state: StoreState) -> _Outcome:
-            self._stored_customer(state, context.tenant_id, customer_id)
             event_key = (context.tenant_id, event_id)
             seen = state.registration_events.get(event_key)
             if seen:
@@ -878,6 +800,36 @@ class CustomerIdentityApplicationService:
                 prior_version = state.registration_latest_versions[(context.tenant_id, prior_id)]
                 prior = state.registrations[(context.tenant_id, prior_id, prior_version)]
                 return _Outcome(prior.to_api(), 202, "legendflow_registration", prior.id, prior.version)
+
+            customer = self._registration_customer(
+                state,
+                context=context,
+                identity=identity,
+                proof_ref=proof_ref,
+                declared_customer_id=declared_customer_id,
+                now=now,
+                correlation_id=correlation_id,
+                idempotency_key=idempotency_key,
+            )
+            customer_id = customer.id
+            effective_inconsistency_codes = list(inconsistency_codes)
+            for consent in consents:
+                if not self.evidence.exists(context.tenant_id, consent.evidence_asset_id) or not self.evidence.customer_authored(
+                    context.tenant_id, consent.evidence_asset_id, customer_id,
+                ):
+                    effective_inconsistency_codes.append("consent_evidence_unverified")
+            source_fingerprint = canonical_hash({
+                "customer_id": customer_id,
+                "event_version": body["event_version"],
+                "submission_state": body["submission_state"],
+                "reason_code": reason_code,
+                "answers_version": answer_values[0],
+                "answer_snapshot_asset_id": answer_values[1],
+                "answer_sha256": answer_values[2],
+                "attachments": [row.to_api() for row in attachments],
+                "consents": [row.to_api() for row in consents],
+                "inconsistency_codes": sorted(set(effective_inconsistency_codes)),
+            })
 
             latest_key = (context.tenant_id, registration_id)
             latest_version = state.registration_latest_versions.get(latest_key, 0)
@@ -898,9 +850,9 @@ class CustomerIdentityApplicationService:
                 status = "unsubmitted"
             elif body["submission_state"] == "sync_failed":
                 status = "sync_failed"
-            elif "attachment_unreadable" in inconsistency_codes or "answer_snapshot_unreadable" in inconsistency_codes:
+            elif "attachment_unreadable" in effective_inconsistency_codes or "answer_snapshot_unreadable" in effective_inconsistency_codes:
                 status = "attachment_unreadable"
-            elif inconsistency_codes:
+            elif effective_inconsistency_codes:
                 status = "data_inconsistent"
             else:
                 status = "validated"
@@ -919,7 +871,7 @@ class CustomerIdentityApplicationService:
                 answer_sha256=answer_values[2],
                 attachments=attachments,
                 consent_versions=consents,
-                inconsistency_codes=sorted(set(inconsistency_codes)),
+                inconsistency_codes=sorted(set(effective_inconsistency_codes)),
                 version=body["event_version"],
                 created_at=now,
                 updated_at=now,
@@ -942,7 +894,13 @@ class CustomerIdentityApplicationService:
                 raise NotFoundError("LegendFlow registration was not found")
             registration = state.registrations[(context.tenant_id, registration_id, version)]
             self._audit(state, context, "get_legendflow_registration", "legendflow_registration", registration.id, registration.version, correlation_id, "succeeded")
-            return ServiceResponse(registration.to_api(), etag=self._etag(registration.version))
+            return ServiceResponse(
+                registration.to_api(
+                    self._registration_actions(registration, context),
+                    self._registration_duplicate_review_case_ids(state, registration, context),
+                ),
+                etag=self._etag(registration.version),
+            )
 
         return self.repository.atomic(query)
 
@@ -1210,7 +1168,11 @@ class CustomerIdentityApplicationService:
 
         customer = self.repository.atomic(customer_projection)
         customer_id = customer["id"]
-        snapshots = self.customer_sources.snapshots(context.tenant_id, customer_id)
+        allowed_sources = self._customer_360_sources(context)
+        snapshots = [
+            item for item in self.customer_sources.snapshots(context.tenant_id, customer_id)
+            if item.source in allowed_sources
+        ]
         return {
             "customer": customer,
             "sources": [
@@ -1367,6 +1329,20 @@ class CustomerIdentityApplicationService:
         )
 
     @staticmethod
+    def _customer_360_sources(context: ActorContext) -> set[str]:
+        """Return only the purpose-scoped sections that this role may receive.
+
+        Authorizing the envelope is not authorization to every joined record.
+        The response intentionally omits unapproved sections instead of sending
+        redacted-but-identifiable rows, so a direct API request cannot become a
+        side channel for KYC, contract, service, or finance details.
+        """
+        return {
+            source for source, roles in _CUSTOMER_360_SOURCE_ROLES.items()
+            if context.roles & roles
+        }
+
+    @staticmethod
     def _registration_source_fingerprint(registration: LegendFlowRegistration) -> str:
         return canonical_hash({
             "customer_id": registration.customer_id,
@@ -1467,6 +1443,161 @@ class CustomerIdentityApplicationService:
             values.add(self._hmac(f"phone:{normalized}"))
         return values
 
+    def _find_or_create_customer_from_verified_identity(
+        self,
+        state: StoreState,
+        *,
+        context: ActorContext,
+        identity: VerifiedIdentity,
+        proof_ref: str,
+        display_name: str,
+        marketing_source_ref: str | None,
+        now: datetime,
+        correlation_id: str,
+        idempotency_key: str,
+    ) -> Customer:
+        """Use M01's verified-identity creation/deduplication path atomically.
+
+        Both the normal M01 command and the trusted LegendFlow ingress call this
+        helper.  A contact match *only* opens a maker/checker merge case; it can
+        never silently merge customers or reassign existing histories.
+        """
+        subject_hmac = self._hmac(f"{identity.provider}:{identity.subject}")
+        existing_id = state.identity_index.get((context.tenant_id, identity.provider, subject_hmac))
+        if existing_id:
+            linked = state.identities[(context.tenant_id, existing_id)]
+            if linked.status != "verified":
+                raise ConflictError("revoked identity requires an authorized correction review", code="identity_revoked")
+            return self._stored_customer(state, context.tenant_id, linked.customer_id)
+
+        customer_id = new_id()
+        attribution_id = self._attribution_id(context.tenant_id, marketing_source_ref) if marketing_source_ref else None
+        customer = Customer(
+            id=customer_id,
+            tenant_id=context.tenant_id,
+            version=1,
+            created_at=now,
+            updated_at=now,
+            status="prospect",
+            display_name=display_name,
+            masked_email=self._mask_email(identity.email),
+            masked_phone=self._mask_phone(identity.phone),
+            original_marketing_attribution_id=attribution_id,
+            original_marketing_source_ref=marketing_source_ref,
+            contact_lookup_hmacs=self._contact_hmacs(identity),
+            acquisition_touches=[marketing_source_ref] if marketing_source_ref else [],
+        )
+        state.customers[(context.tenant_id, customer_id)] = customer
+
+        external_identity = ExternalIdentity(
+            id=new_id(),
+            tenant_id=context.tenant_id,
+            customer_id=customer_id,
+            provider=identity.provider,
+            subject_hash=subject_hmac,
+            verified_at=identity.verified_at,
+            proof_ref=proof_ref,
+            created_at=now,
+            updated_at=now,
+        )
+        state.identities[(context.tenant_id, external_identity.id)] = external_identity
+        state.identity_index[(context.tenant_id, identity.provider, subject_hmac)] = external_identity.id
+
+        possible_matches: set[str] = set()
+        for contact_hash in customer.contact_lookup_hmacs:
+            possible_matches.update(state.contact_index.get((context.tenant_id, contact_hash), set()))
+            state.contact_index.setdefault((context.tenant_id, contact_hash), set()).add(customer_id)
+        possible_matches.discard(customer_id)
+        for possible_customer_id in sorted(possible_matches):
+            if not self._open_merge_exists(state, context.tenant_id, customer_id, possible_customer_id):
+                merge_case = MergeCase(
+                    id=new_id(),
+                    tenant_id=context.tenant_id,
+                    source_customer_id=customer_id,
+                    target_customer_id=possible_customer_id,
+                    proposer_id=context.actor_id,
+                    evidence_asset_ids=[proof_ref],
+                    reason_code="verified_contact_match_requires_review",
+                    created_at=now,
+                    updated_at=now,
+                )
+                state.merge_cases[(context.tenant_id, merge_case.id)] = merge_case
+
+        self._emit(
+            state,
+            event_type="customer.created",
+            tenant_id=context.tenant_id,
+            aggregate_type="customer",
+            aggregate_id=customer_id,
+            aggregate_version=1,
+            correlation_id=correlation_id,
+            idempotency_key=f"{idempotency_key}:customer-created",
+            payload={"customer_id": customer_id, "marketing_attribution_id": attribution_id},
+            now=now,
+        )
+        self._emit(
+            state,
+            event_type="customer.identity_linked",
+            tenant_id=context.tenant_id,
+            aggregate_type="customer",
+            aggregate_id=customer_id,
+            aggregate_version=1,
+            correlation_id=correlation_id,
+            idempotency_key=f"{idempotency_key}:identity-linked",
+            payload={"customer_id": customer_id, "identity_id": external_identity.id, "provider": identity.provider},
+            now=now,
+        )
+        return customer
+
+    def _registration_customer(
+        self,
+        state: StoreState,
+        *,
+        context: ActorContext,
+        identity: VerifiedIdentity,
+        proof_ref: str,
+        declared_customer_id: str | None,
+        now: datetime,
+        correlation_id: str,
+        idempotency_key: str,
+    ) -> Customer:
+        """Resolve the authoritative customer from a verified LegendFlow proof.
+
+        An adapter must not use a submitted ``customer_id`` to attach an unknown
+        external subject to an arbitrary existing customer.  It either resolves
+        the subject's established M01 link, or creates a new master and raises a
+        human review case for possible duplicate contact data.
+        """
+        subject_hmac = self._hmac(f"{identity.provider}:{identity.subject}")
+        existing_id = state.identity_index.get((context.tenant_id, identity.provider, subject_hmac))
+        if existing_id:
+            linked = state.identities[(context.tenant_id, existing_id)]
+            if linked.status != "verified":
+                raise ConflictError("revoked identity requires an authorized correction review", code="identity_revoked")
+            customer = self._stored_customer(state, context.tenant_id, linked.customer_id)
+            if declared_customer_id is not None and declared_customer_id != customer.id:
+                raise ConflictError(
+                    "registration customer_id does not match the verified external identity",
+                    code="registration_identity_customer_mismatch",
+                )
+            return customer
+        if declared_customer_id is not None:
+            raise ConflictError(
+                "an unknown verified external identity cannot be attached to a declared customer",
+                code="registration_identity_not_linked",
+            )
+        return self._find_or_create_customer_from_verified_identity(
+            state,
+            context=context,
+            identity=identity,
+            proof_ref=proof_ref,
+            display_name=identity.display_name or "未命名客戶",
+            marketing_source_ref=None,
+            now=now,
+            correlation_id=correlation_id,
+            idempotency_key=idempotency_key,
+        )
+
     @staticmethod
     def _mask_email(value: str | None) -> str | None:
         if not value or "@" not in value:
@@ -1541,6 +1672,27 @@ class CustomerIdentityApplicationService:
         if case.status == "proposed" and self._staff(context, {"cms_supervisor"}) and case.proposer_id != context.actor_id:
             return ["decide_customer_merge"]
         return []
+
+    def _registration_actions(self, registration: LegendFlowRegistration, context: ActorContext) -> list[str]:
+        if registration.status != "unsubmitted" and self._staff(context, {"cms_operator"}):
+            return ["request_legendflow_correction"]
+        return []
+
+    @staticmethod
+    def _registration_duplicate_review_case_ids(
+        state: StoreState,
+        registration: LegendFlowRegistration,
+        context: ActorContext,
+    ) -> list[str]:
+        if not (context.principal_type == "staff" and context.roles & {"cms_operator", "cms_supervisor"}):
+            return []
+        return sorted(
+            case.id
+            for (tenant_id, _), case in state.merge_cases.items()
+            if tenant_id == context.tenant_id
+            and case.status == "proposed"
+            and registration.customer_id in {case.source_customer_id, case.target_customer_id}
+        )
 
     def _customer_outcome(self, customer: Customer, context: ActorContext, status: int) -> _Outcome:
         return _Outcome(customer.to_api(self._customer_actions(customer, context)), status, "customer", customer.id, customer.version)

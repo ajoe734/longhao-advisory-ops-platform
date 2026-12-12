@@ -64,6 +64,50 @@ export interface Customer360 {
   sources: SourceSlice[];
 }
 
+export type LegendFlowRegistrationState = "unsubmitted" | "sync_failed" | "attachment_unreadable" | "data_inconsistent" | "validated";
+
+export interface LegendFlowRegistrationAttachment {
+  asset_id: string;
+  attachment_version: number;
+  sha256: string;
+  media_type: string;
+  state: "readable" | "unreadable";
+}
+
+export interface LegendFlowRegistration {
+  id: string;
+  tenant_id: string;
+  version: number;
+  created_at: string;
+  updated_at: string;
+  allowed_actions: string[];
+  customer_id: string;
+  event_id: string;
+  event_version: number;
+  submission_state: "unsubmitted" | "submitted" | "sync_failed";
+  state: LegendFlowRegistrationState;
+  occurred_at: string;
+  reason_code: string | null;
+  answers_version: string | null;
+  answer_snapshot_asset_id: string | null;
+  answer_sha256: string | null;
+  attachments: LegendFlowRegistrationAttachment[];
+  consents: Array<{ purpose: string; document_version: string; granted: boolean }>;
+  inconsistency_codes: string[];
+  duplicate_review_case_ids: string[];
+}
+
+export interface RegistrationCorrectionRequest {
+  id: string;
+  registration_id: string;
+  customer_id: string;
+  original_answers_version: string | null;
+  requested_fields: string[];
+  reason_code: string;
+  state: "queued" | "sent" | "retry" | "manual_recovery";
+  provider_reference: string | null;
+}
+
 export interface Page<T> {
   items: T[];
   next_cursor: string | null;

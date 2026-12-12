@@ -915,7 +915,7 @@ paths:
   /webhooks/legendflow/registrations:
     post:
       operationId: receive_legendflow_registration
-      summary: 接收可重播的 LegendFlow 註冊、授權與附件版本
+      summary: 接收可重播的 LegendFlow 註冊、授權與附件版本，並以已驗證身分建立或解析客戶
       tags:
       - M01
       security:
@@ -10733,6 +10733,7 @@ components:
         event_id: *id001
         registration_id: *id001
         customer_id: *id001
+        verified_identity_proof_ref: *id001
         event_version: *id005
         submission_state:
           type: string
@@ -10774,7 +10775,7 @@ components:
       required:
       - event_id
       - registration_id
-      - customer_id
+      - verified_identity_proof_ref
       - event_version
       - submission_state
       - occurred_at
@@ -10886,6 +10887,11 @@ components:
             maxLength: 80
           minItems: 0
           maxItems: 30
+        duplicate_review_case_ids:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 30
       required:
       - id
       - tenant_id
@@ -10902,6 +10908,7 @@ components:
       - attachments
       - consents
       - inconsistency_codes
+      - duplicate_review_case_ids
     LegendFlowCorrectionRequest:
       type: object
       additionalProperties: false

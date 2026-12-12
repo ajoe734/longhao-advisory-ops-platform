@@ -98,7 +98,11 @@ class SyntheticCustomer360Sources:
             return [self._row(row, {
                 "entitlement_id": row.id, "contract_id": row.contract_id, "service_code": row.feature_code,
                 "state": row.status, "valid_until": self._time(row.valid_until),
-                "portfolio_reference": row.feature_code if "portfolio" in row.feature_code.lower() else None,
+                # M02 entitlement feature codes are service identifiers, not
+                # Pantheon portfolio IDs.  Do not infer an investment product
+                # reference from naming; UI must show it as not established
+                # until an owning module provides an authoritative reference.
+                "portfolio_reference": None,
             }) for row in sorted(rows, key=lambda item: item.created_at)]
         return self._source("M02", "portfolios", read)
 

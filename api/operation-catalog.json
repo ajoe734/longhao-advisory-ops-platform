@@ -196,7 +196,7 @@
     "operation_id": "receive_legendflow_registration",
     "request": "LegendFlowRegistrationIngress",
     "response": "LegendFlowRegistration",
-    "summary": "接收可重播的 LegendFlow 註冊、授權與附件版本",
+    "summary": "接收可重播的 LegendFlow 註冊、授權與附件版本，並以已驗證身分建立或解析客戶",
     "roles": [
       "legendflow_adapter"
     ],

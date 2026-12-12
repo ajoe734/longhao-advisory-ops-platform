@@ -342,14 +342,18 @@ class LegendFlowRegistration:
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
 
-    def to_api(self) -> dict[str, Any]:
+    def to_api(
+        self,
+        allowed_actions: list[str] | None = None,
+        duplicate_review_case_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         return {
             "id": self.id,
             "tenant_id": self.tenant_id,
             "version": self.version,
             "created_at": wire_time(self.created_at),
             "updated_at": wire_time(self.updated_at),
-            "allowed_actions": [],
+            "allowed_actions": allowed_actions or [],
             "customer_id": self.customer_id,
             "event_id": self.event_id,
             "event_version": self.event_version,
@@ -363,6 +367,7 @@ class LegendFlowRegistration:
             "attachments": [row.to_api() for row in self.attachments],
             "consents": [row.to_api() for row in self.consent_versions],
             "inconsistency_codes": list(self.inconsistency_codes),
+            "duplicate_review_case_ids": duplicate_review_case_ids or [],
         }
 
 

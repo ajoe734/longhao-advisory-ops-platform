@@ -11,4 +11,18 @@
 .m01-timeline li { border-inline-start: .3rem solid #64748b; padding: .75rem; }
 .m01-timeline li[aria-current="step"] { border-inline-start-color: #075985; background: #e0f2fe; }
 button:focus-visible, input:focus-visible { outline: 3px solid #0ea5e9; outline-offset: 2px; }
+.m01-source-grid article { border: 1px solid var(--border, #cbd5e1); border-radius: .5rem; padding: .75rem; }
+.m01-source-grid article button { margin-top: .5rem; }
+.m01-source-detail { margin-top: 1rem; overflow-x: auto; }
+.m01-data-table { width: 100%; border-collapse: collapse; margin-top: .75rem; }
+.m01-data-table th, .m01-data-table td { border: 1px solid var(--border, #cbd5e1); padding: .5rem; text-align: left; vertical-align: top; }
+.m01-data-table th { background: #f1f5f9; white-space: nowrap; }
+.m01-data-table caption { caption-side: top; text-align: left; font-weight: 600; margin-bottom: .25rem; }
+.m01-detail-list { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: .5rem .75rem; }
+.m01-detail-list dt { font-weight: 600; }
+.m01-detail-list dd { margin: 0; overflow-wrap: anywhere; }
+.m01-callout { border-inline-start: 4px solid #b45309; background: #fffbeb; padding: .75rem; margin: 1rem 0; }
+.m01-callout button { display: block; margin-top: .5rem; }
+.m01-correction-form { display: grid; gap: .75rem; margin-top: 1rem; }
+.m01-correction-form label { display: grid; gap: .25rem; max-width: 38rem; }
 @media (max-width: 48rem) { .m01-table-scroll table, .m01-table-scroll tbody, .m01-table-scroll tr, .m01-table-scroll td, .m01-table-scroll th { display: block; } .m01-table-scroll thead { position: absolute; clip: rect(0 0 0 0); } }
