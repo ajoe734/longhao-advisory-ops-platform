@@ -134,7 +134,7 @@ M12,acknowledge_commission_payout_batch,POST,/commissions/payout-batches/{batch_
 M13,get_service_response_draft,GET,/service-response-drafts/{draft_id},service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,get_revenue_run,GET,/finance/revenue-runs/{run_id},finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,approve_revenue_run,POST,/finance/revenue-runs/{run_id}/approval,finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-M14,get_refund,GET,/finance/refunds/{refund_id},finance_operator|service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_refund,GET,/finance/refunds/{refund_id},finance_operator|service_agent|finance_checker|refund_service,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,get_accounting_export,GET,/finance/accounting-exports/{export_id},finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,get_evidence_export,GET,/audit/evidence-exports/{export_id},internal_auditor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,release_legal_hold,POST,/audit/legal-holds/{hold_id}/release,compliance_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
@@ -170,3 +170,8 @@ M14,create_audit_finding,POST,/audit/plans/{plan_id}/findings,internal_auditor,t
 M14,submit_audit_remediation,POST,/audit/plans/{plan_id}/findings/{finding_id}/remediation,control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,review_audit_finding,POST,/audit/plans/{plan_id}/findings/{finding_id}/review,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
 M14,issue_audit_report,POST,/audit/plans/{plan_id}/reports,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,get_payment_trace,GET,/finance/payments/{payment_id}/trace,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + original finance scope
+M14,get_reconciliation_source,GET,/finance/reconciliation-items/{item_id}/source,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + original finance scope
+M14,preview_refund,POST,/finance/refunds/preview,finance_operator|service_agent,tenant_and_scope,tenant + effective_role + original finance scope
+M14,get_refund_impact,GET,/finance/refunds/{refund_id}/impact,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + original finance scope
+M12,get_refund_commission_trace,GET,/commissions/refunds/{refund_id}/trace,finance_operator|finance_checker|commission_operator|commission_approver,tenant_and_scope,tenant + effective_role + original finance scope

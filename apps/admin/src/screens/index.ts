@@ -10,10 +10,13 @@ import {
   ReviewQueueScreen, ReviewWorkspaceScreen, SignScreen,
 } from "./research";
 import {
-  AccessScreen, CloseScreen, CommissionEntryScreen, CommissionsScreen, CompanyPoolScreen,
-  FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen, ReconciliationScreen, RefundScreen,
-  RevenueScreen, SupportCaseScreen, SupportQueueScreen, WorklistScreen,
+  AccessScreen, CommissionEntryScreen, CompanyPoolScreen,
+  FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen,
+  SupportCaseScreen, SupportQueueScreen, WorklistScreen,
 } from "./operations";
+import {
+  FinanceCloseScreen, FinanceCommissionsScreen, FinanceReconciliationScreen, FinanceRefundScreen, FinanceRevenueScreen,
+} from "./finance";
 
 export type { Screen, ScreenProps } from "./common";
 
@@ -41,14 +44,14 @@ export const SCREENS: Record<string, Screen> = {
   "UI-21": FunnelScreen,
   "UI-22": CompanyPoolScreen,
   "UI-23": OwnershipTransfersScreen,
-  "UI-24": CommissionsScreen,
+  "UI-24": FinanceCommissionsScreen,
   "UI-25": CommissionEntryScreen,
   "UI-26": SupportQueueScreen,
   "UI-27": SupportCaseScreen,
-  "UI-28": ReconciliationScreen,
-  "UI-29": RefundScreen,
-  "UI-30": RevenueScreen,
-  "UI-31": CloseScreen,
+  "UI-28": FinanceReconciliationScreen,
+  "UI-29": FinanceRefundScreen,
+  "UI-30": FinanceRevenueScreen,
+  "UI-31": FinanceCloseScreen,
   "UI-32": AuditEvidenceWorkspace,
   "UI-33": AccessScreen,
   "UI-34": OperationsScreen,

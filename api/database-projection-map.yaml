@@ -306,6 +306,26 @@ resources:
     owner: M14
     authority: [finance.refund, finance.refund_allocation]
     mappings: {original_payment_id: payment_id, contract_id: payment/invoice/contract關聯, approved_amount: amount加currency且approved_by存在, allocations: refund_allocation依unearned/earned/tax分類投影}
+  FinancePaymentTrace:
+    owner: M14
+    authority: [finance.payment, finance.invoice, finance.invoice_line, finance.settlement, finance.service_schedule, finance.revenue_recognition, finance.refund_allocation]
+    projection: 原款及清算追到發票、履約期間及原認列；預收為原發票餘額，累計退款及收入沖回按原款顯示。
+  FinanceReconciliationSource:
+    owner: M14
+    authority: [finance.reconciliation_item, finance.settlement, core.object_asset]
+    projection: 清算行、覆核證據及配對付款只讀；歷史差異無附件索引時仍可查原差異。
+  FinanceRefundPreview:
+    owner: M14
+    authority: [finance.payment, finance.invoice_line, finance.revenue_recognition, finance.refund_allocation]
+    invariant: 試算只讀原款與分配餘額；送覆核時重驗摘要，新政策核定為 TBD。
+  FinanceRefundImpact:
+    owner: M14
+    authority: [finance.refund, finance.refund_allocation, finance.journal, finance.journal_line, core.audit_event, core.object_asset]
+    projection: 查原款、快照、核決證據及外退回執；分錄僅在外退確認後存在。
+  FinanceRefundCommissionTrace:
+    owner: M12
+    authority: [commission.calculation_run, commission.entry, commission.adjustment]
+    projection: 以 M14 確認的分配快照匹配原認列與獎金批次，不從當前歸屬重建受領人。
   AccountingExport:
     owner: M14
     authority: [finance.accounting_export, finance.journal, finance.journal_line, core.object_asset]

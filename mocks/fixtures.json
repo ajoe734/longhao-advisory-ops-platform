@@ -4692,5 +4692,211 @@
       "report": null,
       "policy_status": "TBD"
     }
+  },
+  "get_payment_trace": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "payment_id": "22f0c92e-709d-5e6a-9ad5-57f372576bf1",
+      "application_id": null,
+      "payment_state": "synthetic_payment_state",
+      "provider": "synthetic_provider",
+      "provider_transaction_ref": "synthetic_provider_transaction_ref",
+      "paid_at": null,
+      "payment_evidence_asset_id": null,
+      "original_payment": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "refunded": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "invoice": null,
+      "invoice_number": null,
+      "settlements": [],
+      "recognitions": [],
+      "prepayment_remaining": null,
+      "earned_reversed": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      }
+    }
+  },
+  "get_reconciliation_source": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "item": {
+        "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "version": 1,
+        "created_at": "2026-11-22T00:00:00Z",
+        "updated_at": "2026-11-22T00:00:00Z",
+        "allowed_actions": [],
+        "settlement_id": "bbed7521-2d13-5f70-9db2-939a0f5e2189",
+        "payment_id": null,
+        "difference_type": "unmatched_payment",
+        "expected_amount": {
+          "amount": "100.000000",
+          "currency": "TWD"
+        },
+        "actual_amount": {
+          "amount": "100.000000",
+          "currency": "TWD"
+        },
+        "state": "open",
+        "owner_id": null,
+        "resolved_by": null
+      },
+      "statement_line": null,
+      "original_payment": null,
+      "resolution_evidence_asset_id": null
+    }
+  },
+  "preview_refund": {
+    "module": "M14",
+    "request": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "original_payment_id": "8f1f9901-19f7-5607-807d-e634ed83ab9f",
+      "reason_code": "synthetic_reason_code",
+      "requested_amount": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "allocations": [
+        {
+          "invoice_line_ref": "f311d903-e65b-5ce8-8ed6-f4f8559f9ed7",
+          "recognition_id": null,
+          "unearned_amount": {
+            "amount": "100.000000",
+            "currency": "TWD"
+          },
+          "earned_reversal_amount": {
+            "amount": "100.000000",
+            "currency": "TWD"
+          },
+          "tax_adjustment_amount": {
+            "amount": "100.000000",
+            "currency": "TWD"
+          }
+        }
+      ],
+      "calculation_policy_version": "synthetic_calculation_policy_version",
+      "customer_request_evidence_id": "ae55b5a3-af30-5a1a-a2bd-0df1e89eac29"
+    },
+    "response_status": 200,
+    "response": {
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "original_payment_id": "8f1f9901-19f7-5607-807d-e634ed83ab9f",
+      "invoice_id": "6d4b3c61-0bb7-592d-8395-5173d4a23abe",
+      "invoice_number": "synthetic_invoice_number",
+      "requested_amount": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "available_payment_amount": {
+        "amount": "100.000000",
+        "currency": "TWD"
+      },
+      "allocations": [],
+      "calculation_policy_version": "synthetic_calculation_policy_version",
+      "policy_status": "TBD",
+      "preview_sha256": "da24cad260a3e9985de884e3f21cdb8fdd8f33fd32f17af05c66b5ed9f04eadc"
+    }
+  },
+  "get_refund_impact": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "refund": {
+        "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "version": 1,
+        "created_at": "2026-11-22T00:00:00Z",
+        "updated_at": "2026-11-22T00:00:00Z",
+        "allowed_actions": [],
+        "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+        "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+        "original_payment_id": "8f1f9901-19f7-5607-807d-e634ed83ab9f",
+        "state": "requested",
+        "requested_amount": {
+          "amount": "100.000000",
+          "currency": "TWD"
+        },
+        "approved_amount": null,
+        "allocations": [
+          {
+            "invoice_line_ref": "f311d903-e65b-5ce8-8ed6-f4f8559f9ed7",
+            "recognition_id": null,
+            "unearned_amount": {
+              "amount": "100.000000",
+              "currency": "TWD"
+            },
+            "earned_reversal_amount": {
+              "amount": "100.000000",
+              "currency": "TWD"
+            },
+            "tax_adjustment_amount": {
+              "amount": "100.000000",
+              "currency": "TWD"
+            }
+          }
+        ],
+        "prepared_by": "0162e003-0143-5747-94a9-31f646a87bf8",
+        "approved_by": null,
+        "provider_refund_ref": null,
+        "confirmed_at": null
+      },
+      "source": {
+        "payment_id": "22f0c92e-709d-5e6a-9ad5-57f372576bf1",
+        "application_id": null,
+        "payment_state": "synthetic_payment_state",
+        "provider": "synthetic_provider",
+        "provider_transaction_ref": "synthetic_provider_transaction_ref",
+        "paid_at": null,
+        "payment_evidence_asset_id": null,
+        "original_payment": {
+          "amount": "100.000000",
+          "currency": "TWD"
+        },
+        "refunded": {
+          "amount": "100.000000",
+          "currency": "TWD"
+        },
+        "invoice": null,
+        "invoice_number": null,
+        "settlements": [],
+        "recognitions": [],
+        "prepayment_remaining": null,
+        "earned_reversed": {
+          "amount": "100.000000",
+          "currency": "TWD"
+        }
+      },
+      "allocation_snapshot_id": null,
+      "refund_policy_version": "synthetic_refund_policy_version",
+      "policy_status": "TBD",
+      "customer_request_evidence_id": "ae55b5a3-af30-5a1a-a2bd-0df1e89eac29",
+      "approval_evidence_asset_ids": [],
+      "provider_receipt_asset_id": null,
+      "journal": null
+    }
+  },
+  "get_refund_commission_trace": {
+    "module": "M12",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "refund_id": "75657deb-8256-533c-94b4-2fd9356a7e5d",
+      "allocation_snapshot_id": "f6d87af3-6559-57cb-a521-ddf189121361",
+      "items": [],
+      "affected_recognition_ids": []
+    }
   }
 }
