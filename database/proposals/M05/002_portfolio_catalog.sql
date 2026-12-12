@@ -78,3 +78,17 @@ DROP TRIGGER IF EXISTS catalog_guard_portfolio_snapshot_source ON catalog.portfo
 CREATE TRIGGER catalog_guard_portfolio_snapshot_source
 BEFORE UPDATE ON catalog.portfolio_snapshot
 FOR EACH ROW EXECUTE FUNCTION catalog.guard_portfolio_snapshot_source();
+
+-- Listing reviews are evidence, not editable workflow notes.  A correction or
+-- pause appends a new decision; it must never rewrite the maker/checker trail.
+CREATE OR REPLACE FUNCTION catalog.guard_portfolio_listing_review_append_only()
+RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION 'catalog portfolio listing reviews are append-only' USING ERRCODE = '23514';
+END;
+$$;
+
+DROP TRIGGER IF EXISTS catalog_guard_portfolio_listing_review_append_only ON catalog.portfolio_listing_review;
+CREATE TRIGGER catalog_guard_portfolio_listing_review_append_only
+BEFORE UPDATE OR DELETE ON catalog.portfolio_listing_review
+FOR EACH ROW EXECUTE FUNCTION catalog.guard_portfolio_listing_review_append_only();

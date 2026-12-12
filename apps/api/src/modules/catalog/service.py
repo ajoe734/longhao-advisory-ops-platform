@@ -37,6 +37,12 @@ _ROLE_FOR_ACTION = {
     "compliance_approved": "compliance_reviewer",
 }
 _ALLOWED_ACTIONS = frozenset({"product_verified", "research_verified", "compliance_approved", "request_changes", "pause"})
+_REVIEW_ROLE_PRIORITY = (
+    "compliance_supervisor",
+    "compliance_reviewer",
+    "research_supervisor",
+    "product_operator",
+)
 
 
 @dataclass(frozen=True)
@@ -199,9 +205,20 @@ class PortfolioCatalogService:
             for (tenant, _portfolio), ids in state.lineage.items():
                 if tenant != context.tenant_id:
                     continue
-                approved = [state.records[(tenant, row_id)] for row_id in ids if state.records[(tenant, row_id)].state in PUBLIC_CATALOG_STATES]
-                if approved:
-                    latest_approved.append(max(approved, key=lambda row: row.snapshot_version))
+                rows = [state.records[(tenant, row_id)] for row_id in ids]
+                approved = [row for row in rows if row.state in PUBLIC_CATALOG_STATES]
+                if not approved:
+                    continue
+                published = max(approved, key=lambda row: row.snapshot_version)
+                # A pause applies to the model listing, not just the source
+                # receipt on which it was entered.  Without this fence, a
+                # paused v2 would silently fall back to an old v1 approval.
+                # A later compliance approval on a newer source version is
+                # the explicit re-listing action that makes it public again.
+                paused_versions = [row.snapshot_version for row in rows if row.state == "paused"]
+                if paused_versions and max(paused_versions) >= published.snapshot_version:
+                    continue
+                latest_approved.append(published)
             latest_approved.sort(key=lambda row: row.snapshot["portfolio"]["display_name"])
             return ServiceResponse({"items": [row.to_public_api() for row in latest_approved], "next_cursor": None, "as_of": self._time(), "total_estimate": len(latest_approved)})
         return self.repository.read(read)
@@ -288,6 +305,8 @@ class PortfolioCatalogService:
         if action == "request_changes":
             if context.roles.isdisjoint(_STAFF_READ_ROLES):
                 self._deny(context, action)
+            if record.state not in {"pending_product", "pending_research", "pending_compliance", "approved"}:
+                raise ConflictError("portfolio listing cannot be returned from its current state", code="catalog_state_transition_invalid")
             return "changes_requested", "portfolio.catalog_changes_requested"
         if action == "pause":
             if context.roles.isdisjoint({"product_operator", "compliance_reviewer", "compliance_supervisor"}):
@@ -313,9 +332,10 @@ class PortfolioCatalogService:
 
     @staticmethod
     def _pause_or_changes_role(context: ActorContext, action: str) -> str:
-        if action == "pause":
-            return "compliance_reviewer" if "compliance_reviewer" in context.roles else "product_operator"
-        for role in _STAFF_READ_ROLES:
+        # Persist the effective authorized role deterministically.  Set
+        # iteration made multi-role review evidence non-reproducible and also
+        # mislabelled a compliance supervisor's pause as product work.
+        for role in _REVIEW_ROLE_PRIORITY:
             if role in context.roles:
                 return role
         return "unknown"
