@@ -6484,13 +6484,16 @@ paths:
           description: 成功
           headers:
             X-Correlation-Id:
-              schema: *id001
+              schema:
+                type: string
+                format: uuid
             ETag:
               schema:
                 type: string
                 pattern: ^"[1-9][0-9]*"$
             Idempotency-Replayed:
-              schema: *id002
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
@@ -6523,7 +6526,7 @@ paths:
               $ref: '#/components/schemas/ServiceCaseCreate'
     get:
       operationId: list_service_cases
-      summary: 客服佇列及 SLA 優先順序
+      summary: 客服與顧問雙佇列及 SLA 優先順序
       tags:
       - M13
       security:
@@ -6540,20 +6543,32 @@ paths:
           type: string
           maxLength: 80
         description: 只允許該資源已定義state；不允許任意SQL語法。
+      - in: query
+        name: queue
+        required: false
+        schema:
+          type: string
+          enum:
+          - advisory
+          - support
       x-module: M13
       x-allowed-roles:
       - service_agent
       - service_supervisor
+      - analyst
+      - compliance_reviewer
       x-resource-ownership: tenant_and_scope
       x-audit-action: m13.list_service_cases
       x-idempotency-required: false
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      description: 前線及主管持原租戶範圍；專責僅讀目前已指派且資格仍有效的案件。
       responses:
         '200':
           description: 成功
           headers:
             X-Correlation-Id:
-              schema: *id001
+              schema:
+                type: string
+                format: uuid
             ETag:
               schema:
                 type: string
@@ -6595,10 +6610,15 @@ paths:
       - in: path
         name: case_id
         required: true
-        schema: *id001
+        schema:
+          type: string
+          format: uuid
       x-module: M13
       x-allowed-roles:
       - service_agent
+      - service_supervisor
+      - analyst
+      - compliance_reviewer
       x-resource-ownership: tenant_and_scope
       x-audit-action: m13.get_service_case
       x-idempotency-required: false
@@ -6608,7 +6628,9 @@ paths:
           description: 成功
           headers:
             X-Correlation-Id:
-              schema: *id001
+              schema:
+                type: string
+                format: uuid
             ETag:
               schema:
                 type: string
@@ -6638,56 +6660,6 @@ paths:
         '503':
           $ref: '#/components/responses/Error503'
   /service-cases/{case_id}/interactions:
-    get:
-      operationId: list_case_interactions
-      summary: 讀取案件跨通路互動時間軸
-      tags:
-      - M13
-      security:
-      - customerBearer: []
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: case_id
-        required: true
-        schema: *id001
-      - $ref: '#/components/parameters/Cursor'
-      - $ref: '#/components/parameters/Limit'
-      - $ref: '#/components/parameters/AsOf'
-      x-module: M13
-      x-allowed-roles:
-      - member
-      - service_agent
-      - service_supervisor
-      x-resource-ownership: self_or_authorized_staff
-      x-audit-action: m13.list_case_interactions
-      x-idempotency-required: false
-      description: 客戶僅能讀取本人案件的 inbound/outbound 摘要；internal 互動及原始內容、員工身分與研究參照不會回傳。
-      responses:
-        '200':
-          description: 依互動實際時間升冪的游標分頁；續頁沿用首頁 as_of。
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CaseInteractionTimelinePage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
     post:
       operationId: add_case_interaction
       summary: 記錄跨渠道互動與原始內容證據
@@ -6701,7 +6673,9 @@ paths:
       - in: path
         name: case_id
         required: true
-        schema: *id001
+        schema:
+          type: string
+          format: uuid
       - $ref: '#/components/parameters/IdempotencyKey'
       - $ref: '#/components/parameters/IfMatch'
       x-module: M13
@@ -6716,13 +6690,16 @@ paths:
           description: 成功
           headers:
             X-Correlation-Id:
-              schema: *id001
+              schema:
+                type: string
+                format: uuid
             ETag:
               schema:
                 type: string
                 pattern: ^"[1-9][0-9]*"$
             Idempotency-Replayed:
-              schema: *id002
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
@@ -6753,6 +6730,62 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/CaseInteractionCreate'
+    get:
+      operationId: list_case_interactions
+      summary: 讀取案件跨通路互動時間軸
+      tags:
+      - M13
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: case_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      x-module: M13
+      x-allowed-roles:
+      - member
+      - service_agent
+      - service_supervisor
+      - analyst
+      - compliance_reviewer
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m13.list_case_interactions
+      x-idempotency-required: false
+      description: 客戶僅能讀取本人案件的 inbound/outbound 摘要；internal 互動及原始內容、員工身分與研究參照不會回傳。
+      responses:
+        '200':
+          description: 依互動實際時間升冪的游標分頁；續頁沿用首頁 as_of。
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseInteractionTimelinePage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
   /service-cases/{case_id}/assignment:
     post:
       operationId: assign_service_case
@@ -6961,28 +6994,36 @@ paths:
       - in: path
         name: case_id
         required: true
-        schema: *id001
+        schema:
+          type: string
+          format: uuid
       - $ref: '#/components/parameters/IdempotencyKey'
       - $ref: '#/components/parameters/IfMatch'
       x-module: M13
       x-allowed-roles:
       - service_agent
+      - service_supervisor
+      - analyst
+      - compliance_reviewer
       x-resource-ownership: tenant_and_scope
       x-audit-action: m13.resolve_service_case
       x-idempotency-required: true
-      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      description: 投資問題及申訴由已指派且資格有效的專責結案；一般案件沿用客服角色。
       responses:
         '200':
           description: 成功
           headers:
             X-Correlation-Id:
-              schema: *id001
+              schema:
+                type: string
+                format: uuid
             ETag:
               schema:
                 type: string
                 pattern: ^"[1-9][0-9]*"$
             Idempotency-Replayed:
-              schema: *id002
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
@@ -9314,56 +9355,6 @@ paths:
             schema:
               $ref: '#/components/schemas/ControlExceptionActionRequest'
   /service-cases/{case_id}/responses:
-    get:
-      operationId: list_case_responses
-      summary: 讀取案件草稿、核准與回覆送達時間軸
-      tags:
-      - M13
-      security:
-      - customerBearer: []
-      - staffBearer: []
-      parameters:
-      - $ref: '#/components/parameters/CorrelationId'
-      - in: path
-        name: case_id
-        required: true
-        schema: *id001
-      - $ref: '#/components/parameters/Cursor'
-      - $ref: '#/components/parameters/Limit'
-      - $ref: '#/components/parameters/AsOf'
-      x-module: M13
-      x-allowed-roles:
-      - member
-      - service_agent
-      - service_supervisor
-      x-resource-ownership: self_or_authorized_staff
-      x-audit-action: m13.list_case_responses
-      x-idempotency-required: false
-      description: 員工可讀草稿、核准與 dispatch 狀態；客戶只可讀本人已由 provider 確認 sent/delivered 的精確回覆文字、通路與送達時間，不會看到草稿、核准、hash 或 provider 證據。
-      responses:
-        '200':
-          description: 依草稿建立、核准或 dispatch 建立時間升冪的游標分頁；客戶回覆依 provider 確認寄送時間排序。
-          headers:
-            X-Correlation-Id:
-              schema: *id001
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CaseResponseTimelinePage'
-        '400':
-          $ref: '#/components/responses/Error400'
-        '401':
-          $ref: '#/components/responses/Error401'
-        '403':
-          $ref: '#/components/responses/Error403'
-        '404':
-          $ref: '#/components/responses/Error404'
-        '422':
-          $ref: '#/components/responses/Error422'
-        '429':
-          $ref: '#/components/responses/Error429'
-        '503':
-          $ref: '#/components/responses/Error503'
     post:
       operationId: send_service_response
       summary: 核定精確草稿或低風險固定模板後由本平台送出客服回覆
@@ -9377,7 +9368,9 @@ paths:
       - in: path
         name: case_id
         required: true
-        schema: *id001
+        schema:
+          type: string
+          format: uuid
       - $ref: '#/components/parameters/IdempotencyKey'
       - $ref: '#/components/parameters/IfMatch'
       x-module: M13
@@ -9394,13 +9387,16 @@ paths:
           description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
           headers:
             X-Correlation-Id:
-              schema: *id001
+              schema:
+                type: string
+                format: uuid
             ETag:
               schema:
                 type: string
                 pattern: ^"[1-9][0-9]*"$
             Idempotency-Replayed:
-              schema: *id002
+              schema:
+                type: boolean
           content:
             application/json:
               schema:
@@ -9431,6 +9427,63 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseRequest'
+    get:
+      operationId: list_case_responses
+      summary: 讀取案件草稿、核准與回覆送達時間軸
+      tags:
+      - M13
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: case_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      x-module: M13
+      x-allowed-roles:
+      - member
+      - service_agent
+      - service_supervisor
+      - analyst
+      - compliance_reviewer
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m13.list_case_responses
+      x-idempotency-required: false
+      description: 客服與主管可讀草稿、核准與 dispatch 狀態；指派專責採最小投影，客戶只可讀本人已由 provider 確認 sent/delivered 的精確回覆文字、通路與送達時間，不會看到草稿、核准、hash 或
+        provider 證據。
+      responses:
+        '200':
+          description: 依草稿建立、核准或 dispatch 建立時間升冪的游標分頁；客戶回覆依 provider 確認寄送時間排序。
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CaseResponseTimelinePage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
   /service-responses/{response_id}:
     get:
       operationId: get_service_response
@@ -9618,6 +9671,137 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /service-cases/{case_id}/fulfillments:
+    get:
+      operationId: list_service_fulfillments
+      summary: 查詢本案契約履約與工時證據
+      tags:
+      - M13
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: case_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - $ref: '#/components/parameters/AsOf'
+      x-module: M13
+      x-allowed-roles:
+      - service_agent
+      - service_supervisor
+      - analyst
+      - compliance_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m13.list_service_fulfillments
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceFulfillmentPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+    post:
+      operationId: record_service_fulfillment
+      summary: 記錄實際工時、合約服務、核准研究及成果
+      tags:
+      - M13
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: case_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M13
+      x-allowed-roles:
+      - service_agent
+      - analyst
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m13.record_service_fulfillment
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ServiceFulfillment'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ServiceFulfillmentRequest'
 components:
   securitySchemes:
     staffBearer:
@@ -15022,7 +15206,8 @@ components:
       properties:
         customer_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         intake_channel:
           type: string
@@ -15052,19 +15237,23 @@ components:
           maxLength: 12000
         original_content_asset_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         contract_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         publication_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         payment_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         priority:
           type: string
@@ -15072,6 +15261,25 @@ components:
           - normal
           - high
           - urgent
+        service_origin:
+          anyOf:
+          - type: string
+            enum:
+            - contract_service
+            - annual_review
+            - professional_request
+            - consented_event_followup
+          - type: 'null'
+        contact_consent_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        contract_service_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
       required:
       - intake_channel
       - category
@@ -15082,11 +15290,25 @@ components:
       type: object
       additionalProperties: false
       properties:
-        id: *id001
-        tenant_id: *id001
-        version: *id005
-        created_at: *id003
-        updated_at: *id003
+        id:
+          type: string
+          format: uuid
+        tenant_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        created_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        updated_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
         allowed_actions:
           type: array
           items:
@@ -15097,7 +15319,8 @@ components:
           maxItems: 40
         customer_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         intake_channel:
           type: string
@@ -15141,14 +15364,24 @@ components:
           - urgent
         assignee_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         maintenance_owner_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
-        first_response_due_at: *id003
-        resolution_due_at: *id003
+        first_response_due_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        resolution_due_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
         sla_paused_reason:
           anyOf:
           - type: string
@@ -15156,15 +15389,56 @@ components:
           - type: 'null'
         linked_contract_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         linked_publication_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
           - type: 'null'
         linked_refund_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
+          - type: 'null'
+        work_queue:
+          type: string
+          enum:
+          - advisory
+          - support
+        service_origin:
+          anyOf:
+          - type: string
+            enum:
+            - contract_service
+            - annual_review
+            - professional_request
+            - consented_event_followup
+          - type: 'null'
+        contract_service_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        handoff_queue:
+          anyOf:
+          - type: string
+            enum:
+            - analyst
+            - finance
+            - compliance
+            - technical
+            - service_supervisor
+          - type: 'null'
+        eligible_handlers:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceEligibleHandler'
+        handoff_context_asset_id:
+          anyOf:
+          - type: string
+            format: uuid
           - type: 'null'
       required:
       - id
@@ -15205,19 +15479,33 @@ components:
           - inbound
           - outbound
           - internal
-        occurred_at: *id003
-        content_asset_id: *id001
+        occurred_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        content_asset_id:
+          type: string
+          format: uuid
         summary:
           type: string
           maxLength: 4000
         publication_reference_ids:
           type: array
-          items: *id001
+          items:
+            type: string
+            format: uuid
           minItems: 0
           maxItems: 20
         recording_consent_evidence_id:
           anyOf:
-          - *id001
+          - type: string
+            format: uuid
+          - type: 'null'
+        external_message_id:
+          anyOf:
+          - type: string
+            maxLength: 200
           - type: 'null'
       required:
       - channel
@@ -15462,8 +15750,19 @@ components:
         reason_code:
           type: string
           maxLength: 80
-        due_at: *id003
-        minimum_necessary_context_asset_id: *id001
+        due_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        minimum_necessary_context_asset_id:
+          type: string
+          format: uuid
+        target_actor_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
       required:
       - target_queue
       - reason_code
@@ -17864,3 +18163,153 @@ components:
       - field
       - code
       - message
+    ServiceEligibleHandler:
+      type: object
+      additionalProperties: false
+      properties:
+        actor_id:
+          type: string
+          format: uuid
+        label:
+          type: string
+          maxLength: 160
+      required:
+      - actor_id
+      - label
+    ServiceFulfillmentRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        occurred_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        minutes_spent:
+          type: integer
+          minimum: 1
+          maximum: 1440
+        outcome:
+          type: string
+          enum:
+          - research_explained
+          - review_completed
+          - request_addressed
+          - follow_up_required
+        outcome_summary:
+          type: string
+          maxLength: 2000
+        publication_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        contract_service_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - occurred_at
+      - minutes_spent
+      - outcome
+      - outcome_summary
+    ServiceFulfillment:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        case_id:
+          type: string
+          format: uuid
+        contract_id:
+          type: string
+          format: uuid
+        contract_service_id:
+          type: string
+          format: uuid
+        entitlement_id:
+          type: string
+          format: uuid
+        performed_by:
+          type: string
+          format: uuid
+        occurred_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        recorded_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        minutes_spent:
+          type: integer
+          minimum: 1
+          maximum: 1440
+        outcome:
+          type: string
+          enum:
+          - research_explained
+          - review_completed
+          - request_addressed
+          - follow_up_required
+        outcome_summary:
+          type: string
+          maxLength: 2000
+        publication_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        report_version_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - id
+      - case_id
+      - contract_id
+      - contract_service_id
+      - entitlement_id
+      - performed_by
+      - occurred_at
+      - recorded_at
+      - minutes_spent
+      - outcome
+      - outcome_summary
+      - publication_id
+      - report_version_id
+    ServiceFulfillmentPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ServiceFulfillment'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            maxLength: 1024
+          - type: 'null'
+        as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        total_estimate:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - items
+      - next_cursor
+      - as_of

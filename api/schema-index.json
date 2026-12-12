@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 210,
+  "schema_count": 214,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -194,6 +194,10 @@
     "ServiceCase",
     "ServiceCaseCreate",
     "ServiceCasePage",
+    "ServiceEligibleHandler",
+    "ServiceFulfillment",
+    "ServiceFulfillmentPage",
+    "ServiceFulfillmentRequest",
     "ServiceResponse",
     "ServiceResponseApproval",
     "ServiceResponseApprovalRequest",

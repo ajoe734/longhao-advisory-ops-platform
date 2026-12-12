@@ -159,6 +159,17 @@ class ServiceCase:
     escalation_evidence_asset_id: str | None = None
     resolved_at: datetime | None = None
     resolution_code: str | None = None
+    service_origin: str | None = None
+    contract_service_id: str | None = None
+    contact_consent_id: str | None = None
+    opening_actor_id: str | None = None
+    handoff_actor_id: str | None = None
+    handoff_credential_ref: str | None = None
+    prior_assignees: set[str] = field(default_factory=set)
+
+    @property
+    def work_queue(self) -> str:
+        return "advisory" if self.service_origin or self.category == "research_question" else "support"
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         verified = self.customer_id is not None
@@ -183,6 +194,10 @@ class ServiceCase:
             "linked_contract_id": self.contract_id if verified else None,
             "linked_publication_id": self.publication_id if verified else None,
             "linked_refund_id": self.linked_refund_id if verified else None,
+            "work_queue": self.work_queue,
+            "contract_service_id": self.contract_service_id if verified else None,
+            "service_origin": self.service_origin or ("professional_request" if self.category == "research_question" else None),
+            "handoff_queue": self.escalated_queue,
         }
 
 

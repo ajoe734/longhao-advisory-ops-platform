@@ -11,8 +11,10 @@ import {
 import {
   AccessScreen, AuditEvidenceScreen, CloseScreen, CommissionEntryScreen, CommissionsScreen, CompanyPoolScreen,
   FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen, ReconciliationScreen, RefundScreen,
-  RevenueScreen, SupportCaseScreen, SupportQueueScreen, WorklistScreen,
+  RevenueScreen, WorklistScreen,
 } from "./operations";
+
+import { ServiceWorkspaceCaseScreen, ServiceWorkspaceQueueScreen } from "./serviceWorkspace";
 
 export type { Screen, ScreenProps } from "./common";
 
@@ -42,8 +44,8 @@ export const SCREENS: Record<string, Screen> = {
   "UI-23": OwnershipTransfersScreen,
   "UI-24": CommissionsScreen,
   "UI-25": CommissionEntryScreen,
-  "UI-26": SupportQueueScreen,
-  "UI-27": SupportCaseScreen,
+  "UI-26": ServiceWorkspaceQueueScreen,
+  "UI-27": ServiceWorkspaceCaseScreen,
   "UI-28": ReconciliationScreen,
   "UI-29": RefundScreen,
   "UI-30": RevenueScreen,
