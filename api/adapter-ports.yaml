@@ -83,6 +83,12 @@ ports:
     output_schema: RevisionCallback
     upstream_native_endpoint: not_yet_verified
     staging_evidence: [scoped_context, stale_result, immutable_new_artifact, no_signing_scope]
+  service_fulfillment_authority:
+    owner: M13
+    operations: [create_service_case, escalate_service_case, record_service_fulfillment]
+    lookups: [effective_contract_service, current_contact_consent, qualified_handler, publication_recipient]
+    provider_selection: synthetic_only
+    policy_approval: TBD
   member_portfolio_binding:
     owner: M02
     consumers: [UX4-DECISION]

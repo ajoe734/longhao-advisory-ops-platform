@@ -1865,10 +1865,12 @@
     "operation_id": "list_service_cases",
     "request": null,
     "response": "ServiceCasePage",
-    "summary": "客服佇列及 SLA 優先順序",
+    "summary": "客服與顧問雙佇列及 SLA 優先順序",
     "roles": [
       "service_agent",
-      "service_supervisor"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,
@@ -1884,7 +1886,10 @@
     "response": "ServiceCase",
     "summary": "客服時間軸與關聯契約／研究／退款",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,
@@ -1964,7 +1969,10 @@
     "response": "ServiceCase",
     "summary": "記錄解決方式及客戶告知證據",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,
@@ -1986,6 +1994,42 @@
     "status": 200,
     "compare_and_set": true,
     "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/fulfillments",
+    "operation_id": "list_service_fulfillments",
+    "request": null,
+    "response": "ServiceFulfillmentPage",
+    "summary": "查詢本案契約履約與工時證據",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/fulfillments",
+    "operation_id": "record_service_fulfillment",
+    "request": "ServiceFulfillmentRequest",
+    "response": "ServiceFulfillment",
+    "summary": "記錄實際工時、合約服務、核准研究及成果",
+    "roles": [
+      "service_agent",
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "support.service_fulfilled"
   },
   {
     "module": "M14",
@@ -2788,7 +2832,9 @@
     "roles": [
       "member",
       "service_agent",
-      "service_supervisor"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "customer",
     "status": 200,
@@ -2806,7 +2852,9 @@
     "roles": [
       "member",
       "service_agent",
-      "service_supervisor"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "customer",
     "status": 200,
