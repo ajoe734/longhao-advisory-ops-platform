@@ -13,6 +13,7 @@
    4. 簽章完成後，M08 只接受 `report.signature_verified.payload.bundle_manifest_sha256` 作為權威 digest；其 adapter/fake 必須取得這個值，不得依 report ID 或 content hash 重新推導。
 
    既有未帶 `client_version_id` 的 M08 請求仍由服務端配置 ID，保持向下相容，但不能採用上述跨模組互相引用流程。M07 不嘗試直接寫入或驗證 M08 資料表；M08 建立時用其 tenant/ID 唯一性與 supporting report ID 驗證，維持模組資料 owner 邊界。
+6. **UX4-DECISION-SIGNATURE-SCOPE（需資料與 API steward review）**：`ReportVersionCreate`／`ReportVersion` 相容新增可選 `decision_scope`。只有 UX4 Research Workbench 在已驗證同 tenant 的 M05 Decision case、M06 review case 與 M05 candidate 三者相符時填入；M07 驗 UUID、事件 SHA-256、Portfolio、標的和時點，並把相同快照納入不可變 bundle manifest。資料庫提案以 `report.report_version.decision_scope jsonb` 保存該 API 回應所需快照，並列入 `report.guard_frozen_version()`；M07 不直接寫 M05 schema。舊有非 Decision 報告維持 `null`。
 
 ## 本模組已自行以 proposal 補齊、未要求 steward 動契約的事項
 
