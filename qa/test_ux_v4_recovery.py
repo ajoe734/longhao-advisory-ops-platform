@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 from secrets import token_bytes
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -112,6 +112,25 @@ def test_unknown_signature_looks_up_single_authorized_original_and_waits_for_ver
     assert repeated.headers["idempotency-replayed"] == "true"
     assert repeated.json() == unknown.json()
     assert queries == created
+    runtime = client.app.state.runtime
+    tenant_id = UUID(world.tenant_id)
+    recovery = runtime.store.aggregate(tenant_id, "provider_recovery", UUID(original_id))
+    assert recovery is not None and recovery.version == 1
+    assert recovery.state["last_lookup"]["unavailable"] is True
+    audit = [row for row in runtime.store.audits(tenant_id) if row.resource_id == UUID(original_id)]
+    outbox = [row for row in runtime.store.outbox(tenant_id) if row.aggregate_id == UUID(original_id)]
+    assert [(row.action, row.outcome) for row in audit] == [
+        ("m14.act_on_provider_recovery_case", "denied"),
+        ("m14.act_on_provider_recovery_case", "success"),
+    ]
+    assert [row.event_type for row in outbox] == ["operations.recovery_recorded"]
+    assert created[0] not in json.dumps([recovery.state, [row.payload for row in outbox]])
+    # The recovery router may be composed again around the same runtime command
+    # store; its investigation state is not a router-local cache.
+    with TestClient(create_app(runtime)) as resumed:
+        restored = get(resumed, "signature", original_id, signer)
+        assert restored.json()["timeline"] == unknown.json()["timeline"]
+        assert restored.headers["etag"] == unknown.headers["etag"]
     assert act(client, "signature", pending, signer).status_code == 412
 
     timeout = False

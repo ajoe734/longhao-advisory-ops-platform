@@ -14,6 +14,13 @@ const readRoles: Record<Kind, string[]> = {
   refund: ["finance_operator", "finance_checker"],
 };
 
+/** Link only users that may read the corresponding original transaction. */
+export function RecoveryLink({ kind, roles }: { kind: Kind; roles?: string[] }) {
+  return roles?.some((role) => readRoles[kind].includes(role))
+    ? <p><a href="#/operations/jobs">查詢{kindLabel[kind]}原筆與安全恢復</a></p>
+    : null;
+}
+
 export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; roles: string[] }) {
   const available = kinds.filter((source) => readRoles[source].some((role) => roles.includes(role)));
   const api = useMemo(() => new RecoveryApi(fetcher), [fetcher]);

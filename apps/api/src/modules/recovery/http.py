@@ -51,7 +51,12 @@ def _action_headers(request: Request) -> tuple[int, str]:
 
 def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     router = APIRouter(prefix=RECOVERY_PATH, tags=["M14"])
-    workbench = RecoveryWorkbench(RecoverySources(world))
+    workbench = getattr(runtime, "_recovery_workbench", None)
+    if workbench is None:
+        workbench = RecoveryWorkbench(runtime, RecoverySources(world))
+        # A second FastAPI app can be composed around the same test runtime.
+        # Reuse its registered command handler and persisted recovery aggregate.
+        setattr(runtime, "_recovery_workbench", workbench)
 
     def principal(request: Request):
         return runtime.authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
