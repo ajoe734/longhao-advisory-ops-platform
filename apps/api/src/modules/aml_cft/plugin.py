@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import fields
 from typing import Any
 
+from longhao_platform.synthetic_projections import SyntheticOriginalPaymentAccess
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
@@ -36,12 +37,9 @@ def _context_resolver(runtime: Any):
         principal: Principal = runtime.authenticator.authenticate(
             PlatformRequest(request.method, request.url.path, dict(request.headers))
         )
-        if principal.actor_type == "service":
-            principal_type = "service"
-        elif principal.actor_type == "customer":
-            principal_type = "customer"
-        else:
-            principal_type = "staff"
+        if not principal.enabled or principal.actor_type not in {"human", "customer", "service"}:
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED", "This identity type cannot use this module.")
+        principal_type = "staff" if principal.actor_type == "human" else principal.actor_type
         kwargs: dict[str, Any] = {
             "tenant_id": str(principal.tenant_id),
             "actor_id": str(principal.actor_id),
@@ -68,10 +66,13 @@ def register(runtime: Any) -> None:
     screening = FakeScreeningProvider()
     evidence = FakeEvidenceStore()
     applications = FakeApplicationAccess()
-    service = AmlCftService(repository, screening, evidence, applications, environment=env)
+    world = world_for(runtime)
+    service = AmlCftService(
+        repository, screening, evidence, applications, environment=env,
+        original_payments=SyntheticOriginalPaymentAccess(world) if world is not None else None,
+    )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
-    world = world_for(runtime)
     if world is not None:
         from workers.tasks.aml_cft.consumer import AmlEventConsumer
 
@@ -79,7 +80,9 @@ def register(runtime: Any) -> None:
             MODULE_ID,
             repository,
             consumer=AmlEventConsumer(repository),
-            evidence_sink=lambda tenant, asset_id, record: evidence.add(tenant, asset_id),
+            evidence_sink=lambda tenant, asset_id, record: evidence.add(
+                tenant, asset_id, restricted_preview=record.content if record.classification == "aml_restricted" else None,
+            ),
             service=service,
             screening=screening,
             applications=applications,
