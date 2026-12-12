@@ -65,11 +65,10 @@ jobs:
           python -m pip install -e target/apps/api
           npm install --prefix target/apps/admin --ignore-scripts --no-audit --no-fund
           npm run build --prefix target/apps/admin
-          # Playwright 1.59.1 can download Chromium on the hosted image, but its
-          # OS dependency installer has no ubuntu26.04 mapping. The hosted image
-          # already supplies the required system libraries, so do not invoke
-          # --with-deps here.
-          npx --prefix target/apps/admin playwright install chromium
+          # ubuntu-latest is Ubuntu 26.04, which Playwright 1.59.1 does not
+          # support for bundled Chromium downloads. The GitHub-hosted image
+          # includes Google Chrome; the test selects that channel explicitly.
+          google-chrome --version
 
       - name: Run UI-32 browser acceptance against the merged target
         run: |

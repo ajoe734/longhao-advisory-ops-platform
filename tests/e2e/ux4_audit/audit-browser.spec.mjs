@@ -9,6 +9,10 @@ const auditApi = "/api/v1/audit";
 
 test.describe.configure({ mode: "serial" });
 test.setTimeout(120_000);
+// ubuntu-latest is now Ubuntu 26.04. Playwright 1.59.1 cannot download its
+// bundled Chromium for that image, so run the same Chromium protocol tests
+// against the Google Chrome channel preinstalled on GitHub-hosted runners.
+test.use({ browserName: "chromium", channel: "chrome" });
 
 function unique(label) {
   return `${label}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
