@@ -1,4 +1,4 @@
-import { RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
+import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
@@ -169,7 +169,7 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M14
-export function ReconciliationScreen({ fetcher }: ScreenProps) {
+export function ReconciliationScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M14View<M14Page<ReconciliationItem>>>(
@@ -185,10 +185,10 @@ export function ReconciliationScreen({ fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
+  return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
 }
 
-export function RefundScreen({ path, template, fetcher }: ScreenProps) {
+export function RefundScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
@@ -206,7 +206,7 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><RefundApproval state={state} onDecision={decide} onReload={reload} /></>;
+  return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><RefundApproval state={state} onDecision={decide} onReload={reload} /></>;
 }
 
 function JsonRecord({ title, value }: { title: string; value: unknown }) {

@@ -13,6 +13,7 @@ import { DeliveryMonitor, FetchM09Api, RedriveReconciliation, failedState as m09
 import type { Delivery, Page as M09Page, ViewState as M09View } from "../features/legendflow_delivery/types";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../shell/runtime";
 import { ActionError, ApiGap, IdLookup, describe, type ScreenProps } from "./common";
+import { RecoveryLink } from "../features/recovery/RecoveryWorkbench";
 
 // ------------------------------------------------------------------- M05
 export function CandidateQueueScreen({ fetcher }: ScreenProps) {
@@ -144,6 +145,7 @@ export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
   };
   return (
     <>
+      <RecoveryLink kind="signature" roles={identity?.roles} />
       <section className="panel"><label>資格憑證 ID<input value={credentialId} onChange={(event) => setCredentialId(event.target.value)} /></label></section>
       <ActionError error={error} />
       <SignatureConfirmation state={state} signer={signer} onConfirmSign={sign} onReload={reload} />
@@ -191,7 +193,7 @@ export function PublicationScreen({ path, template, fetcher }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M09
-export function DeliveriesScreen({ fetcher }: ScreenProps) {
+export function DeliveriesScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM09Api("/api/v1", fetcher), [fetcher]);
   const [selected, setSelected] = useState<Delivery | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -222,6 +224,7 @@ export function DeliveriesScreen({ fetcher }: ScreenProps) {
   return (
     <>
       <ActionError error={error} />
+      <RecoveryLink kind="delivery" roles={identity?.roles} />
       <DeliveryMonitor state={state} onReload={reload} onSelect={setSelected} />
       {selected && <RedriveReconciliation state={{ kind: "ready", value: selected }} onReconcile={reconcile} onRedrive={redrive} />}
     </>
