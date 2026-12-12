@@ -1,4 +1,4 @@
-import type { ApiProblem, AdvisoryReport, ReportVersion, ReviewDecision, SignatureSession, SignatureRevocation } from "./types";
+import type { ApiProblem, AdvisoryReport, Page, ReportVersion, ReviewDecision, SignatureSession, SignatureRevocation } from "./types";
 
 export class M07ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -15,6 +15,8 @@ export interface Versioned<T> {
 export interface M07Api {
   createReport(body: Record<string, unknown>, key: string): Promise<Versioned<AdvisoryReport>>;
   createReportVersion(reportId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReportVersion>>;
+  getReport(reportId: string): Promise<Versioned<AdvisoryReport>>;
+  listReportVersions(reportId: string, params?: { cursor?: string; limit?: number }): Promise<Page<ReportVersion>>;
   getReportVersion(reportVersionId: string): Promise<Versioned<ReportVersion>>;
   recordReview(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReviewDecision>>;
   freezeReportVersion(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReportVersion>>;
@@ -28,6 +30,10 @@ export class FetchM07Api implements M07Api {
   createReport(body: Record<string, unknown>, key: string) { return this.command<AdvisoryReport>("POST", "/reports", body, key); }
   createReportVersion(reportId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<ReportVersion>("POST", `/reports/${encodeURIComponent(reportId)}/versions`, body, key, etag);
+  }
+  getReport(reportId: string) { return this.versioned<AdvisoryReport>(`/reports/${encodeURIComponent(reportId)}`); }
+  listReportVersions(reportId: string, params: { cursor?: string; limit?: number } = {}) {
+    return this.query<Page<ReportVersion>>(`/reports/${encodeURIComponent(reportId)}/versions`, params);
   }
   getReportVersion(reportVersionId: string) { return this.versioned<ReportVersion>(`/report-versions/${encodeURIComponent(reportVersionId)}`); }
   recordReview(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string) {
@@ -46,6 +52,13 @@ export class FetchM07Api implements M07Api {
   private async versioned<T>(path: string): Promise<Versioned<T>> {
     const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin" });
     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
+  }
+
+  private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
+    const query = new URLSearchParams();
+    Object.entries(values).forEach(([name, value]) => value !== undefined && query.set(name, String(value)));
+    const response = await this.fetcher(`${this.baseUrl}${path}${query.size ? `?${query}` : ""}`, { credentials: "same-origin" });
+    return this.read<T>(response);
   }
 
   private async command<T>(method: string, path: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<T>> {
