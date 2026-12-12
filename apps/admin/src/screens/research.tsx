@@ -144,7 +144,10 @@ export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
   };
   return (
     <>
-      <section className="panel"><label>資格憑證 ID<input value={credentialId} onChange={(event) => setCredentialId(event.target.value)} /></label></section>
+      <section className="panel">
+        <label>資格憑證 ID<input value={credentialId} onChange={(event) => setCredentialId(event.target.value)} /></label>
+        <p><a href="#/admin/access">檢視人員資格與迴避待辦</a></p>
+      </section>
       <ActionError error={error} />
       <SignatureConfirmation state={state} signer={signer} onConfirmSign={sign} onReload={reload} />
     </>

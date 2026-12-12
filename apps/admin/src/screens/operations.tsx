@@ -1,6 +1,8 @@
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
+import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
+import "../features/people/styles.css";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { MaintenanceAssignment, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
@@ -260,14 +262,18 @@ export function AuditEvidenceScreen({ fetcher }: ScreenProps) {
 }
 
 // --------------------------------------------------------------- platform
-export function AccessScreen(_props: ScreenProps) {
+export function AccessScreen({ fetcher, identity }: ScreenProps) {
+  return <><PeopleWorkbench fetcher={fetcher} identity={identity} /><LegacyAccessDirectory /></>;
+}
+
+function LegacyAccessDirectory() {
   const [identities, setIdentities] = useState<DevIdentity[] | null>(null);
   useEffect(() => { fetchDevIdentities().then(setIdentities).catch(() => setIdentities(null)); }, []);
   if (!identities) return <section className="panel"><p>此環境未提供開發身分；存取由正式身分提供者管理。</p></section>;
   const groups = [...new Set(identities.map((row) => row.group))];
   return (
-    <section className="panel">
-      <h3>開發用合成身分（{identities.length}）</h3>
+    <details className="panel">
+      <summary>開發用合成身分（{identities.length}）</summary>
       <p>右上角可切換身分；每個身分只具備表列角色，職責分離由各模組在伺服器端檢查。</p>
       {groups.map((group) => (
         <table key={group} className="data">
@@ -278,7 +284,7 @@ export function AccessScreen(_props: ScreenProps) {
           ))}</tbody>
         </table>
       ))}
-    </section>
+    </details>
   );
 }
 

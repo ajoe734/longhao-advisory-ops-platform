@@ -12,6 +12,7 @@ from longhao_platform.bus import CommandBus, EventDispatcher
 from longhao_platform.contracts import EventCatalog, PlatformConfig, ROOT
 from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.people.integration import PeopleAuthenticator, build_people, register_shell_source
 
 
 from longhao_platform.synthetic_identities import (  # constants re-exported for existing callers
@@ -63,7 +64,9 @@ class PlatformRuntime:
     def __init__(self, config: PlatformConfig, catalog: EventCatalog, authenticator: Authenticator):
         self.config = config
         self.catalog = catalog
-        self.authenticator = authenticator
+        self.base_authenticator = authenticator
+        self.people = build_people(self)
+        self.authenticator = PeopleAuthenticator(authenticator, self.people) if self.people is not None else authenticator
         self.store = InMemoryAtomicStore(catalog)
         self.commands = CommandBus(self.store)
         self.events = EventDispatcher(self.store, catalog)
@@ -86,6 +89,7 @@ class PlatformRuntime:
         runtime = cls(config, EventCatalog.load(config.event_registry_path), authenticator)
         if discover_modules:
             runtime.discover_modules()
+            register_shell_source(runtime)
         return runtime
 
     def include_router(self, router: Any) -> None:

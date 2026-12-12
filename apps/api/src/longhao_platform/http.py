@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.people.http import people_router
 
 
 def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
@@ -70,11 +71,20 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         status, body = runtime.readiness(disclose_modules=runtime.config.environment != "production")
         return JSONResponse(status_code=status, content=body)
 
-    if runtime.config.environment != "production" and isinstance(runtime.authenticator, SyntheticAuthenticator):
+    if runtime.config.environment != "production" and isinstance(runtime.base_authenticator, SyntheticAuthenticator):
         # Local/development only: the fixed synthetic markers the admin shell can act as.
         @app.get("/internal/platform/dev-identities", include_in_schema=False)
         async def dev_identities():
-            return {"tenant_id": str(runtime.authenticator.tenant_id()), "items": runtime.authenticator.personas()}
+            authenticator = runtime.base_authenticator
+            identities = authenticator.personas()
+            if runtime.people is not None:
+                for identity in identities:
+                    principal = authenticator.authenticate(Request("GET", "/internal/platform/dev-identities", {
+                        "authorization": identity["authorization"],
+                    }))
+                    current = runtime.people.access_principal(principal)
+                    identity["roles"] = sorted(current.roles)
+            return {"tenant_id": str(authenticator.tenant_id()), "items": identities}
 
     if existing_world(runtime) is not None:
         @app.get("/internal/platform/world", include_in_schema=False)
@@ -116,6 +126,8 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
                 for row in runtime.store.outbox(principal.tenant_id)
             ]
         }
+
+    app.include_router(people_router(runtime.people, current_principal), prefix="/api/v1")
 
     for router in runtime.routers:
         app.include_router(router, prefix="/api/v1")
