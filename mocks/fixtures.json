@@ -4269,5 +4269,156 @@
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
     }
+  },
+  "list_subscription_plans": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [
+        {
+          "plan_id": "model_signal",
+          "title": null,
+          "service_scope": null,
+          "fixed_price": null,
+          "billing_interval": null,
+          "capacity": null,
+          "package_version_id": null,
+          "shared_model_ref": null,
+          "policy_status": "TBD",
+          "pricing_mode": "fixed",
+          "simulation": false,
+          "customer_display_allowed": false,
+          "service_activation_allowed": false,
+          "available": false
+        },
+        {
+          "plan_id": "model_signal",
+          "title": null,
+          "service_scope": null,
+          "fixed_price": null,
+          "billing_interval": null,
+          "capacity": null,
+          "package_version_id": null,
+          "shared_model_ref": null,
+          "policy_status": "TBD",
+          "pricing_mode": "fixed",
+          "simulation": false,
+          "customer_display_allowed": false,
+          "service_activation_allowed": false,
+          "available": false
+        },
+        {
+          "plan_id": "model_signal",
+          "title": null,
+          "service_scope": null,
+          "fixed_price": null,
+          "billing_interval": null,
+          "capacity": null,
+          "package_version_id": null,
+          "shared_model_ref": null,
+          "policy_status": "TBD",
+          "pricing_mode": "fixed",
+          "simulation": false,
+          "customer_display_allowed": false,
+          "service_activation_allowed": false,
+          "available": false
+        }
+      ]
+    }
+  },
+  "create_subscription_application": {
+    "module": "M02",
+    "request": {
+      "plan_id": "model_signal"
+    },
+    "response_status": 201,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "synthetic_state",
+      "application_version": 1,
+      "plan_id": "model_signal",
+      "policy_status": "TBD",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "fixed_total": null,
+      "portfolios": [],
+      "shared_model_ref": null,
+      "preceding_contract_id": null,
+      "handoff_id": null,
+      "evaluation_version": null,
+      "customer_signature": {
+        "state": "pending",
+        "id": null,
+        "at": null
+      },
+      "checks": {
+        "kyc": "pending",
+        "suitability": "pending",
+        "business_clearance": "pending"
+      },
+      "company_acceptance": "pending",
+      "contract_id": null,
+      "contract_state": null,
+      "effective_at": null,
+      "payment": {
+        "state": "pending",
+        "id": null
+      },
+      "entitlement": {
+        "state": "locked",
+        "active_ids": []
+      },
+      "legendflow": {
+        "state": "pending",
+        "receipt": null
+      },
+      "can_withdraw": false
+    }
+  },
+  "get_subscription_progress": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
+      "state": "synthetic_state",
+      "application_version": 1,
+      "plan_id": "model_signal",
+      "policy_status": "TBD",
+      "package_version_id": "3a608e07-2d79-5717-b7c1-05a83419265a",
+      "fixed_total": null,
+      "portfolios": [],
+      "shared_model_ref": null,
+      "preceding_contract_id": null,
+      "handoff_id": null,
+      "evaluation_version": null,
+      "customer_signature": {
+        "state": "pending",
+        "id": null,
+        "at": null
+      },
+      "checks": {
+        "kyc": "pending",
+        "suitability": "pending",
+        "business_clearance": "pending"
+      },
+      "company_acceptance": "pending",
+      "contract_id": null,
+      "contract_state": null,
+      "effective_at": null,
+      "payment": {
+        "state": "pending",
+        "id": null
+      },
+      "entitlement": {
+        "state": "locked",
+        "active_ids": []
+      },
+      "legendflow": {
+        "state": "pending",
+        "receipt": null
+      },
+      "can_withdraw": false
+    }
   }
 }

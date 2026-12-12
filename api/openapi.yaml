@@ -9760,6 +9760,176 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /subscriptions/plans:
+    get:
+      operationId: list_subscription_plans
+      summary: 列出固定服務方案、契約包及對客核定狀態
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      x-module: M02
+      x-allowed-roles:
+      - contract_operator
+      - company_acceptor
+      - cms_operator
+      - sales
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m02.list_subscription_plans
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionPlans'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /subscriptions/applications:
+    post:
+      operationId: create_subscription_application
+      summary: 由會員本人依固定方案或匹配交接建立 M01 申辦
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M02
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m02.create_subscription_application
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProgress'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SubscriptionApplicationCreate'
+  /subscriptions/applications/{application_id}:
+    get:
+      operationId: get_subscription_progress
+      summary: 查客簽、業務檢核、公司承接、生效、收款、權益及合成回執
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: application_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      x-module: M02
+      x-allowed-roles:
+      - contract_operator
+      - company_acceptor
+      - cms_operator
+      x-resource-ownership: self_or_authorized_staff
+      x-audit-action: m02.get_subscription_progress
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SubscriptionProgress'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
 components:
   securitySchemes:
     staffBearer:
@@ -18166,3 +18336,378 @@ components:
       - field
       - code
       - message
+    SubscriptionApplicationCreate:
+      type: object
+      additionalProperties: false
+      properties:
+        plan_id:
+          type: string
+          enum:
+          - model_signal
+          - standard_member
+          - dedicated_member
+        handoff_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        preceding_contract_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+      required:
+      - plan_id
+    SubscriptionPlan:
+      type: object
+      additionalProperties: false
+      properties:
+        plan_id:
+          type: string
+          enum:
+          - model_signal
+          - standard_member
+          - dedicated_member
+        title:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        service_scope:
+          anyOf:
+          - type: string
+            maxLength: 300
+          - type: 'null'
+        fixed_price:
+          anyOf:
+          - $ref: '#/components/schemas/Money'
+          - type: 'null'
+        billing_interval:
+          anyOf:
+          - type: string
+            enum:
+            - month
+            - year
+            - one_time
+          - type: 'null'
+        capacity:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        package_version_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        shared_model_ref:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        pricing_mode:
+          type: string
+          enum:
+          - fixed
+        simulation:
+          type: boolean
+        customer_display_allowed:
+          type: boolean
+        service_activation_allowed:
+          type: boolean
+        available:
+          type: boolean
+      required:
+      - plan_id
+      - title
+      - service_scope
+      - fixed_price
+      - billing_interval
+      - capacity
+      - package_version_id
+      - shared_model_ref
+      - policy_status
+      - pricing_mode
+      - simulation
+      - customer_display_allowed
+      - service_activation_allowed
+      - available
+    SubscriptionPlans:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SubscriptionPlan'
+          minItems: 3
+          maxItems: 3
+      required:
+      - items
+    SubscriptionSelectedPortfolio:
+      type: object
+      additionalProperties: false
+      properties:
+        portfolio_ref:
+          type: string
+          maxLength: 160
+        listing_version:
+          type: integer
+          minimum: 1
+        description_version:
+          type: string
+          maxLength: 160
+        offer_version:
+          type: string
+          maxLength: 80
+      required:
+      - portfolio_ref
+      - listing_version
+      - description_version
+      - offer_version
+    SubscriptionLegendFlowReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        application_id:
+          type: string
+          format: uuid
+        receipt_ref:
+          type: string
+          maxLength: 160
+        entitlement_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 10
+        received_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        adapter:
+          type: string
+          enum:
+          - synthetic
+      required:
+      - application_id
+      - receipt_ref
+      - entitlement_ids
+      - received_at
+      - adapter
+    SubscriptionProgress:
+      type: object
+      additionalProperties: false
+      properties:
+        application_id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          maxLength: 80
+        application_version:
+          type: integer
+          minimum: 1
+        plan_id:
+          type: string
+          enum:
+          - model_signal
+          - standard_member
+          - dedicated_member
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        package_version_id:
+          type: string
+          format: uuid
+        fixed_total:
+          anyOf:
+          - $ref: '#/components/schemas/Money'
+          - type: 'null'
+        portfolios:
+          type: array
+          items:
+            $ref: '#/components/schemas/SubscriptionSelectedPortfolio'
+          minItems: 0
+          maxItems: 10
+        shared_model_ref:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        preceding_contract_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        handoff_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        evaluation_version:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        customer_signature:
+          type: object
+          additionalProperties: false
+          properties:
+            state:
+              type: string
+              enum:
+              - pending
+              - verified
+            id:
+              anyOf:
+              - type: string
+                format: uuid
+              - type: 'null'
+            at:
+              anyOf:
+              - type: string
+                format: date-time
+                pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+                description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+              - type: 'null'
+          required:
+          - state
+          - id
+          - at
+        checks:
+          type: object
+          additionalProperties: false
+          properties:
+            kyc:
+              type: string
+              enum:
+              - pending
+              - passed
+              - failed
+            suitability:
+              type: string
+              enum:
+              - pending
+              - passed
+              - failed
+            business_clearance:
+              type: string
+              enum:
+              - pending
+              - passed
+              - failed
+          required:
+          - kyc
+          - suitability
+          - business_clearance
+        company_acceptance:
+          type: string
+          enum:
+          - pending
+          - changes_requested
+          - accepted
+          - rejected
+        contract_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        contract_state:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        effective_at:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        payment:
+          type: object
+          additionalProperties: false
+          properties:
+            state:
+              type: string
+              enum:
+              - pending
+              - confirmed
+            id:
+              anyOf:
+              - type: string
+                format: uuid
+              - type: 'null'
+          required:
+          - state
+          - id
+        entitlement:
+          type: object
+          additionalProperties: false
+          properties:
+            state:
+              type: string
+              enum:
+              - locked
+              - active
+              - closed
+            active_ids:
+              type: array
+              items:
+                type: string
+                format: uuid
+              minItems: 0
+              maxItems: 10
+          required:
+          - state
+          - active_ids
+        legendflow:
+          type: object
+          additionalProperties: false
+          properties:
+            state:
+              type: string
+              enum:
+              - pending
+              - unknown
+              - acknowledged
+            receipt:
+              anyOf:
+              - $ref: '#/components/schemas/SubscriptionLegendFlowReceipt'
+              - type: 'null'
+          required:
+          - state
+          - receipt
+        can_withdraw:
+          type: boolean
+      required:
+      - application_id
+      - state
+      - application_version
+      - plan_id
+      - policy_status
+      - package_version_id
+      - fixed_total
+      - portfolios
+      - shared_model_ref
+      - preceding_contract_id
+      - handoff_id
+      - evaluation_version
+      - customer_signature
+      - checks
+      - company_acceptance
+      - contract_id
+      - contract_state
+      - effective_at
+      - payment
+      - entitlement
+      - legendflow
+      - can_withdraw

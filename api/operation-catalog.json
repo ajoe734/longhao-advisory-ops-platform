@@ -2609,5 +2609,58 @@
     "status": 200,
     "compare_and_set": false,
     "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/subscriptions/plans",
+    "operation_id": "list_subscription_plans",
+    "request": null,
+    "response": "SubscriptionPlans",
+    "summary": "列出固定服務方案、契約包及對客核定狀態",
+    "roles": [
+      "contract_operator",
+      "company_acceptor",
+      "cms_operator",
+      "sales"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/subscriptions/applications",
+    "operation_id": "create_subscription_application",
+    "request": "SubscriptionApplicationCreate",
+    "response": "SubscriptionProgress",
+    "summary": "由會員本人依固定方案或匹配交接建立 M01 申辦",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/subscriptions/applications/{application_id}",
+    "operation_id": "get_subscription_progress",
+    "request": null,
+    "response": "SubscriptionProgress",
+    "summary": "查客簽、業務檢核、公司承接、生效、收款、權益及合成回執",
+    "roles": [
+      "contract_operator",
+      "company_acceptor",
+      "cms_operator"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
   }
 ]

@@ -5318,6 +5318,40 @@
         "資料庫／財務／發布守恆對帳",
         "操作者／核定者與決策依據"
       ]
+    },
+    {
+      "id": "UAT-UX4-SUBSCRIPTION-01",
+      "requirement_id": "REQ-UX4-SUBSCRIPTION-01",
+      "module": "M02",
+      "title": "UC04／13 固定方案、正常申辦與合成開通",
+      "given": "三層合成固定條款，會員成對的 MATCH 交接與契約版本；對客顯示及啟用依公司權威",
+      "when": "會員開啟方案並由本人建立申辦，依既有流程客簽、完成檢核、承接及付款",
+      "expected": "價格不受業務或會員報酬變更；付款前無訊號權益；只開通一次，LegendFlow 回執與原申辦可查",
+      "operation_ids": [
+        "list_subscription_plans",
+        "create_subscription_application",
+        "get_subscription_progress",
+        "create_customer_signature",
+        "decide_company_acceptance",
+        "receive_payment_webhook",
+        "list_customer_entitlements",
+        "withdraw_application"
+      ],
+      "tables": [
+        "customer.application",
+        "contract.contract",
+        "contract.entitlement",
+        "finance.payment"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "同一申辦的簽署、檢核、承接與付款引用",
+        "原權益前後及 LegendFlow 合成回執"
+      ]
     }
   ]
 }

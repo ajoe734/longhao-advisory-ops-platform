@@ -243,7 +243,9 @@ def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -
     payload = envelope["payload"]
     payments = world.service("M02", "payments")
     if payments is not None and payload.get("application_id"):
-        payments.set_condition(world.tenant_id, payload["application_id"], payload["payment_id"])
+        subscriptions = world.service("M02", "subscriptions")
+        if subscriptions is None or subscriptions.matches_payment(world.tenant_id, payload["application_id"], payload["payment_id"]):
+            payments.set_condition(world.tenant_id, payload["application_id"], payload["payment_id"])
 
 
 # ------------------------------------------------- research -> publication

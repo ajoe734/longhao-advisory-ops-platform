@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 218,
+  "schema_count": 224,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -213,6 +213,12 @@
     "SignatureRevocation",
     "SignatureRevocationRequest",
     "SignatureSession",
+    "SubscriptionApplicationCreate",
+    "SubscriptionLegendFlowReceipt",
+    "SubscriptionPlan",
+    "SubscriptionPlans",
+    "SubscriptionProgress",
+    "SubscriptionSelectedPortfolio",
     "SuitabilityAssessment",
     "SuitabilityAssessmentList",
     "SuitabilityRequest",
