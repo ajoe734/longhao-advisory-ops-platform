@@ -12,3 +12,10 @@
 .m04-clearance-chip { display: inline-block; border: 1px solid var(--border, #cbd5e1); border-radius: 999px; padding: .25rem .75rem; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #0ea5e9; outline-offset: 2px; }
 @media (max-width: 48rem) { .m04-table-scroll table, .m04-table-scroll tbody, .m04-table-scroll tr, .m04-table-scroll td, .m04-table-scroll th { display: block; } .m04-table-scroll thead { position: absolute; clip: rect(0 0 0 0); } }
+.m04-summary { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .75rem 1rem; }
+.m04-summary dt { font-weight: 600; }
+.m04-summary dd { margin: .25rem 0 0; overflow-wrap: anywhere; }
+.m04-buttons { display: flex; flex-wrap: wrap; gap: .5rem; }
+.m04-timeline { display: grid; gap: .75rem; padding-inline-start: 1.75rem; }
+.m04-timeline small { overflow-wrap: anywhere; }
+.m04-evidence-preview { white-space: pre-wrap; overflow-wrap: anywhere; }

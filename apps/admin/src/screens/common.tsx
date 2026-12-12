@@ -3,6 +3,7 @@ import { navigate, type DevIdentity } from "../shell/runtime";
 
 export interface ScreenProps {
   path: string;
+  search?: string;
   template: string;
   fetcher: typeof fetch;
   identity: DevIdentity | null;
@@ -43,4 +44,30 @@ export function describe(error: unknown): string {
     return `${problem.code ?? "error"}${problem.detail ? `：${problem.detail}` : ""}${problem.correlation_id ? `（${problem.correlation_id}）` : ""}`;
   }
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Retains opaque server cursors so an operator can return to a prior page
+ * without deriving one from a row ID. APIs with an `as_of` parameter pass the
+ * snapshot back into `next`; M07 report versions simply omit it.
+ */
+export function useCursorPagination() {
+  const [cursorTrail, setCursorTrail] = useState<{ cursor?: string; asOf?: string }[]>([{}]);
+  const current = cursorTrail[cursorTrail.length - 1]!;
+  return {
+    cursor: current.cursor,
+    asOf: current.asOf,
+    pageNumber: cursorTrail.length,
+    canGoPrevious: cursorTrail.length > 1,
+    next: (cursor: string, asOf?: string) => setCursorTrail((trail) => {
+      const previous = trail[trail.length - 1]!;
+      const snapshotAsOf = asOf ?? previous.asOf;
+      const stableTrail = snapshotAsOf && previous.asOf !== snapshotAsOf
+        ? [...trail.slice(0, -1), { ...previous, asOf: snapshotAsOf }]
+        : trail;
+      return [...stableTrail, { cursor, asOf: snapshotAsOf }];
+    }),
+    previous: () => setCursorTrail((trail) => trail.length > 1 ? trail.slice(0, -1) : trail),
+    reset: () => setCursorTrail([{}]),
+  };
 }

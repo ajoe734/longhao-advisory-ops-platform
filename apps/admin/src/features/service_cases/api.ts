@@ -1,4 +1,4 @@
-import type { ApiProblem, CaseInteraction, Page, ResponseDraft, ServiceCase, ServiceResponse, ServiceResponseApproval } from "./types";
+import type { ApiProblem, CaseInteraction, CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ResponseDraft, ServiceCase, ServiceResponse, ServiceResponseApproval } from "./types";
 
 export class M13ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -15,6 +15,8 @@ export interface Versioned<T> {
 export interface M13Api {
   listCases(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<ServiceCase>>;
   getCase(caseId: string): Promise<Versioned<ServiceCase>>;
+  listCaseInteractions(caseId: string, params?: { cursor?: string; limit?: number; asOf?: string }): Promise<Page<CaseInteractionTimelineItem>>;
+  listCaseResponses(caseId: string, params?: { cursor?: string; limit?: number; asOf?: string }): Promise<Page<CaseResponseTimelineItem>>;
   createCase(body: Record<string, unknown>, key: string): Promise<Versioned<ServiceCase>>;
   addInteraction(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<CaseInteraction>>;
   assignCase(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ServiceCase>>;
@@ -35,6 +37,12 @@ export class FetchM13Api implements M13Api {
     return this.query<Page<ServiceCase>>("/service-cases", params);
   }
   getCase(caseId: string) { return this.versioned<ServiceCase>(`/service-cases/${encodeURIComponent(caseId)}`); }
+  listCaseInteractions(caseId: string, params: { cursor?: string; limit?: number; asOf?: string } = {}) {
+    return this.query<Page<CaseInteractionTimelineItem>>(`/service-cases/${encodeURIComponent(caseId)}/interactions`, params);
+  }
+  listCaseResponses(caseId: string, params: { cursor?: string; limit?: number; asOf?: string } = {}) {
+    return this.query<Page<CaseResponseTimelineItem>>(`/service-cases/${encodeURIComponent(caseId)}/responses`, params);
+  }
   createCase(body: Record<string, unknown>, key: string) { return this.command<ServiceCase>("POST", "/service-cases", body, key); }
   addInteraction(caseId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<CaseInteraction>("POST", `/service-cases/${encodeURIComponent(caseId)}/interactions`, body, key, etag);

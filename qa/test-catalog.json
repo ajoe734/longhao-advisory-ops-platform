@@ -2,7 +2,7 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 175,
+  "module_case_count": 177,
   "end_to_end_case_count": 14,
   "tests": [
     {
@@ -1279,6 +1279,71 @@
         "受影響資料列及版本前後",
         "audit/correlation id",
         "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M04-013",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "一般職務查詢、搜尋與匯出中性檢核狀態",
+      "given": "同租戶有合成正常、待處理和已覆核的申請",
+      "when": "業務、客服、研究及一般管理員讀取清單、依申請查詢或匯出，並嘗試讀取受限案件或其他租戶資料",
+      "expected": "狀態資料只包含申請 ID 及中性狀態；案件、附件與其他租戶資料不會出現在回應",
+      "operation_ids": [
+        "list_aml_check_statuses",
+        "list_aml_cases",
+        "get_aml_case"
+      ],
+      "tables": [
+        "customer.application",
+        "aml.business_clearance",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 HTTP 場景、角色及跨租戶負向回應",
+        "中性匯出欄位檢查"
+      ]
+    },
+    {
+      "id": "UAT-M04-014",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "財會以原付款轉介及 AML 主管覆核",
+      "given": "財會持有已確認且連到既有申請的合成付款",
+      "when": "財會以原交易 ID 轉介並重送，AML 專責調查後交獨立主管覆核",
+      "expected": "同一原付款只建立一筆關聯；轉介人只取得中性收件狀態；受限詳情保留原交易、TBD 政策版次及核決軌跡",
+      "operation_ids": [
+        "refer_third_party_payment",
+        "get_aml_case",
+        "add_aml_case_action",
+        "decide_aml_case"
+      ],
+      "tables": [
+        "finance.payment",
+        "aml.case_file",
+        "aml.case_action",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "aml.case_changed",
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成付款及轉介 TestClient 場景、錯誤原交易和跨租戶負向回應",
+        "原付款關聯、去重和事件權限查核"
       ]
     },
     {
@@ -5281,6 +5346,79 @@
         "adapter mock receipts及重試記錄；未驗證真外部者明示mock",
         "資料庫／財務／發布守恆對帳",
         "操作者／核定者與決策依據"
+      ]
+    },
+    {
+      "id": "UAT-UX4-AUDIT-01",
+      "requirement_id": "UX4-AUDIT-UC-20",
+      "module": "M14",
+      "title": "年度／專案計畫、核定範圍與精確唯讀取證",
+      "given": "同一合成租戶有指定內稽、責任單位及既有 M14 稽核事件。",
+      "when": "建立計畫並由指定異人核定，查詢核定主體與期間，選樣後重讀固定雜湊的快照",
+      "expected": "保留 M14 原事件／關聯／附件引用。跨期間、資源、租戶、身分及 AML 分級拒絕或過濾。",
+      "operation_ids": [
+        "get_audit_workspace",
+        "create_audit_plan",
+        "get_audit_plan",
+        "approve_audit_plan",
+        "list_audit_plan_source_events",
+        "sample_audit_evidence",
+        "read_audit_sample_evidence"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、證據 SHA-256、audit/outbox、工時與報告索引",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-AUDIT-02",
+      "requirement_id": "UX4-AUDIT-UC-20",
+      "module": "M14",
+      "title": "底稿、分級指派、補正退回與獨立結案",
+      "given": "同一合成租戶有指定內稽、責任單位及既有 M14 稽核事件。",
+      "when": "關聯樣本與底稿，將分級缺失指派給對應單位，提交補正、異人退回、再次補正和複查結案",
+      "expected": "以新版證據 SHA-256 複查，責任人僅能查核其指派與送補正，原始取證與結案仍限指定內稽。",
+      "operation_ids": [
+        "create_audit_workpaper",
+        "create_audit_finding",
+        "submit_audit_remediation",
+        "review_audit_finding"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、證據 SHA-256、audit/outbox、工時與報告索引",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-AUDIT-03",
+      "requirement_id": "UX4-AUDIT-UC-20",
+      "module": "M14",
+      "title": "證據包、取證工時與董事會報告下鑽",
+      "given": "同一合成租戶有指定內稽、責任單位及既有 M14 稽核事件。",
+      "when": "封存證據並核對工時，待所有選樣都有底稿，所有缺失完成獨立結案後留存報告",
+      "expected": "報告可追到核准範圍、證據快照、底稿、缺失及實際工時。相同命令重送不重複，保留稽核與 outbox。",
+      "operation_ids": [
+        "seal_audit_evidence_pack",
+        "issue_audit_report"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "受權與拒絕的 HTTP 操作、ETag、證據 SHA-256、audit/outbox、工時與報告索引",
+        "任務候選 SHA 與獨立瀏覽器操作驗收"
       ]
     }
   ]

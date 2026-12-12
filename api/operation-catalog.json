@@ -597,6 +597,62 @@
   {
     "module": "M04",
     "method": "get",
+    "path": "/aml/check-statuses",
+    "operation_id": "list_aml_check_statuses",
+    "request": null,
+    "response": "AmlCheckStatusList",
+    "summary": "查詢或依申請 ID 篩選中性檢核狀態",
+    "roles": [
+      "aml_officer",
+      "aml_supervisor",
+      "finance_operator",
+      "finance_checker",
+      "sales",
+      "sales_supervisor",
+      "cms_operator",
+      "cms_supervisor",
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "analyst_reviewer",
+      "analyst_signer",
+      "research_supervisor",
+      "platform_admin",
+      "internal_auditor",
+      "contract_operator",
+      "contract_supervisor",
+      "company_acceptor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "suitability_authorizer",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "post",
+    "path": "/aml/payment-referrals",
+    "operation_id": "refer_third_party_payment",
+    "request": "AmlPaymentReferralRequest",
+    "response": "AmlPaymentReferralReceipt",
+    "summary": "財會以原交易引用提出受限轉介，僅回中性收件狀態",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M04",
+    "method": "get",
     "path": "/aml/cases",
     "operation_id": "list_aml_cases",
     "request": null,
@@ -2632,5 +2688,214 @@
     "status": 200,
     "compare_and_set": false,
     "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/workspace",
+    "operation_id": "get_audit_workspace",
+    "request": null,
+    "response": "AuditWorkspace",
+    "summary": "檢視本人稽核計畫或被指派的缺失",
+    "roles": [
+      "internal_auditor",
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans",
+    "operation_id": "create_audit_plan",
+    "request": "AuditPlanRequest",
+    "response": "AuditPlanDetail",
+    "summary": "建立年度／專案計畫並提出精確資料範圍",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}",
+    "operation_id": "get_audit_plan",
+    "request": null,
+    "response": "AuditPlanDetail",
+    "summary": "查詢授權計畫、樣本、底稿、缺失與董事會報告",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/approval",
+    "operation_id": "approve_audit_plan",
+    "request": "AuditReason",
+    "response": "AuditPlanDetail",
+    "summary": "指定的異人內稽核定精確資料範圍",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/source-events",
+    "operation_id": "list_audit_plan_source_events",
+    "request": null,
+    "response": "AuditScopedSourceList",
+    "summary": "在核准主體及期間內找可抽樣的原始稽核事件",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/samples",
+    "operation_id": "sample_audit_evidence",
+    "request": "AuditSamplingRequest",
+    "response": "AuditPlanDetail",
+    "summary": "選樣並保存原始事件快照與實際工時",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/samples/{sample_id}/evidence",
+    "operation_id": "read_audit_sample_evidence",
+    "request": null,
+    "response": "AuditSourceSnapshot",
+    "summary": "唯讀查閱核准範圍內的精確版本證據",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/evidence-pack",
+    "operation_id": "seal_audit_evidence_pack",
+    "request": "AuditReason",
+    "response": "AuditPlanDetail",
+    "summary": "封存證據索引、工時與查核範圍",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/workpapers",
+    "operation_id": "create_audit_workpaper",
+    "request": "AuditWorkpaperRequest",
+    "response": "AuditPlanDetail",
+    "summary": "新增底稿並連到計畫中已選取的證據",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings",
+    "operation_id": "create_audit_finding",
+    "request": "AuditFindingRequest",
+    "response": "AuditPlanDetail",
+    "summary": "指派有期限的分級缺失並連結底稿",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/remediation",
+    "operation_id": "submit_audit_remediation",
+    "request": "AuditRemediationRequest",
+    "response": "AuditFindingReceipt",
+    "summary": "責任單位提交或補正其缺失證據",
+    "roles": [
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/review",
+    "operation_id": "review_audit_finding",
+    "request": "AuditFindingReview",
+    "response": "AuditPlanDetail",
+    "summary": "由指定獨立內稽依精確證據退修或結案",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/reports",
+    "operation_id": "issue_audit_report",
+    "request": "AuditReason",
+    "response": "AuditPlanDetail",
+    "summary": "留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
   }
 ]

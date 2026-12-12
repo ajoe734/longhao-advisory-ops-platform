@@ -99,7 +99,6 @@
       },
       "required": [
         "case_id",
-        "screening_id",
         "restricted_record_version"
       ]
     }
@@ -123,5 +122,5 @@
     "payload_sha256",
     "payload"
   ],
-  "description": "僅AML隔離topic可訂閱；一般CRM不見case存在與內容。"
+  "description": "僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。"
 }

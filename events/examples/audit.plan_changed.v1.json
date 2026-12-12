@@ -1,0 +1,23 @@
+{
+  "event_id": "35fa0f34-26ce-540a-a2ec-f73e366dcc4d",
+  "event_type": "audit.plan_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "audit_plan",
+  "aggregate_id": "a2b742ee-d57a-58dd-9a25-050edd4ffd00",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "audit.plan_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "8742b260613cf985a45254254a916e79414ba8960466bf2eb2a6b9a4f917a7bd",
+  "payload": {
+    "audit_plan_id": "a2b742ee-d57a-58dd-9a25-050edd4ffd00",
+    "focus_id": null,
+    "action": "create"
+  }
+}

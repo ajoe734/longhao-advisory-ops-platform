@@ -12,6 +12,13 @@ rules:
   credentials: secret_manager_references_only
   mock_is_production: false
 ports:
+  audit_scoped_source:
+    owner: M14
+    operations: [list_audit_events, list_audit_plan_source_events, sample_audit_evidence, read_audit_sample_evidence]
+    authentication: tenant_internal_auditor_and_approved_plan_assignment
+    inbound: approved_subject_type_id_and_half_open_period
+    outbound: frozen_internal_event_snapshot_and_digest
+    staging_evidence: [exact_scope_and_snapshot, cross_tenant_denied, aml_restricted_excluded]
   legendflow_identity:
     owner: M01
     operations: [create_customer, link_external_identity, update_customer]

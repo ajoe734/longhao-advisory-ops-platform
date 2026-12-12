@@ -37,6 +37,8 @@ M03,request_due_diligence_refresh,POST,/customers/{customer_id}/due-diligence-re
 M04,submit_aml_declaration,POST,/applications/{application_id}/aml-declarations,aml_officer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M04,start_aml_screening,POST,/aml/screenings,aml_officer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,receive_aml_screening,POST,/webhooks/aml-screenings,aml_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M04,list_aml_check_statuses,GET,/aml/check-statuses,aml_officer|aml_supervisor|finance_operator|finance_checker|sales|sales_supervisor|cms_operator|cms_supervisor|service_agent|service_supervisor|analyst|analyst_reviewer|analyst_signer|research_supervisor|platform_admin|internal_auditor|contract_operator|contract_supervisor|company_acceptor|kyc_reviewer|suitability_reviewer|suitability_authorizer|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + effective_role + neutral_projection
+M04,refer_third_party_payment,POST,/aml/payment-referrals,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + confirmed_original_payment
 M04,list_aml_cases,GET,/aml/cases,aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,get_aml_case,GET,/aml/cases/{aml_case_id},aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,add_aml_case_action,POST,/aml/cases/{aml_case_id}/actions,aml_officer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
@@ -159,3 +161,16 @@ M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker
 M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,get_audit_workspace,GET,/audit/workspace,internal_auditor|control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,create_audit_plan,POST,/audit/plans,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,get_audit_plan,GET,/audit/plans/{plan_id},internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,approve_audit_plan,POST,/audit/plans/{plan_id}/approval,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,list_audit_plan_source_events,GET,/audit/plans/{plan_id}/source-events,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,sample_audit_evidence,POST,/audit/plans/{plan_id}/samples,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,read_audit_sample_evidence,GET,/audit/plans/{plan_id}/samples/{sample_id}/evidence,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,seal_audit_evidence_pack,POST,/audit/plans/{plan_id}/evidence-pack,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,create_audit_workpaper,POST,/audit/plans/{plan_id}/workpapers,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,create_audit_finding,POST,/audit/plans/{plan_id}/findings,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,submit_audit_remediation,POST,/audit/plans/{plan_id}/findings/{finding_id}/remediation,control_remediation_owner,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,review_audit_finding,POST,/audit/plans/{plan_id}/findings/{finding_id}/review,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
+M14,issue_audit_report,POST,/audit/plans/{plan_id}/reports,internal_auditor,tenant_and_scope,tenant + plan assignment or finding owner + approved subject and period + maker_checker
