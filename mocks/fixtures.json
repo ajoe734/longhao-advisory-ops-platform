@@ -1166,6 +1166,242 @@
       "validation_failure_codes": []
     }
   },
+  "ingest_portfolio_catalog_snapshot": {
+    "module": "M05",
+    "request": {
+      "external_event_id": "33a4b5d3-a149-5d34-a205-7ba196bccaec",
+      "external_version": 1,
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "legal_entity": {
+        "external_id": "synthetic_external_id",
+        "legal_name": "synthetic_legal_name",
+        "jurisdiction": "synthetic_jurisdiction",
+        "source_ref": {
+          "system": "pantheon",
+          "external_id": "synthetic_external_id",
+          "kind": "synthetic_kind"
+        }
+      },
+      "pool": {
+        "external_id": "synthetic_external_id",
+        "capital_owner": "pantheon_investment_company",
+        "member_assets_included": false,
+        "source_ref": {
+          "system": "pantheon",
+          "external_id": "synthetic_external_id",
+          "kind": "synthetic_kind"
+        }
+      },
+      "agent": {
+        "external_id": "synthetic_external_id",
+        "source_ref": {
+          "system": "pantheon",
+          "external_id": "synthetic_external_id",
+          "kind": "synthetic_kind"
+        }
+      },
+      "portfolio": {
+        "external_id": "synthetic_external_id",
+        "display_name": "synthetic_display_name",
+        "strategy_category": "synthetic_strategy_category",
+        "market": "synthetic_market",
+        "portfolio_kind": "model",
+        "source_ref": {
+          "system": "pantheon",
+          "external_id": "synthetic_external_id",
+          "kind": "synthetic_kind"
+        }
+      },
+      "risk_snapshot": {
+        "as_of": "2026-11-22T00:00:00Z",
+        "risk_level": "low",
+        "source_ref": {
+          "system": "pantheon",
+          "external_id": "synthetic_external_id",
+          "kind": "synthetic_kind"
+        }
+      },
+      "performance_snapshot": {
+        "as_of": "2026-11-22T00:00:00Z",
+        "period_start": "2026-11-22T00:00:00Z",
+        "period_end": "2026-11-22T00:00:00Z",
+        "return_bps": -1000000,
+        "verified": false,
+        "source_ref": {
+          "system": "pantheon",
+          "external_id": "synthetic_external_id",
+          "kind": "synthetic_kind"
+        }
+      },
+      "client_description": {
+        "version": "synthetic_version",
+        "risk_disclosure_version": "synthetic_risk_disclosure_version",
+        "text": "synthetic_text"
+      }
+    },
+    "response_status": 202,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": []
+    }
+  },
+  "list_portfolio_catalog": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "get_portfolio_catalog": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": []
+    }
+  },
+  "get_portfolio_catalog_history": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "review_portfolio_catalog": {
+    "module": "M05",
+    "request": {
+      "action": "product_verified",
+      "reason_code": "synthetic_reason_code",
+      "evidence_ref": "synthetic_evidence_ref"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "portfolio_ref": "synthetic_portfolio_ref",
+      "portfolio_name": "synthetic_portfolio_name",
+      "strategy_category": "synthetic_strategy_category",
+      "market": "synthetic_market",
+      "agent_ref": "synthetic_agent_ref",
+      "pool_ref": "synthetic_pool_ref",
+      "pool_legal_entity_name": "synthetic_pool_legal_entity_name",
+      "snapshot_version": 1,
+      "listing_state": "pending_product",
+      "integrity_codes": [],
+      "source_occurred_at": "2026-11-22T00:00:00Z",
+      "risk_as_of": "2026-11-22T00:00:00Z",
+      "risk_level": "low",
+      "performance_period_start": "2026-11-22T00:00:00Z",
+      "performance_period_end": "2026-11-22T00:00:00Z",
+      "performance_as_of": "2026-11-22T00:00:00Z",
+      "performance_return_bps": -1000000,
+      "performance_verified": false,
+      "description_version": "synthetic_description_version",
+      "risk_disclosure_version": "synthetic_risk_disclosure_version",
+      "published_listing_version": null,
+      "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "source_refs": {
+        "legal_entity": null,
+        "pool": null,
+        "agent": null,
+        "portfolio": null,
+        "risk_snapshot": null,
+        "performance_snapshot": null
+      },
+      "reviews": []
+    }
+  },
+  "list_member_portfolio_catalog": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
   "list_review_cases": {
     "module": "M06",
     "request": null,

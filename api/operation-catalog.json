@@ -680,6 +680,114 @@
     "emits": null
   },
   {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/intake",
+    "operation_id": "ingest_portfolio_catalog_snapshot",
+    "request": "PortfolioCatalogIntake",
+    "response": "PortfolioCatalogRecord",
+    "summary": "接收 Pantheon 法人、Pool、Agent、Portfolio 與風險／績效快照",
+    "roles": [
+      "pantheon_adapter"
+    ],
+    "auth": "integration",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios",
+    "operation_id": "list_portfolio_catalog",
+    "request": null,
+    "response": "PortfolioCatalogPage",
+    "summary": "依產品、研究與法遵權限檢視型錄與隔離狀態",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}",
+    "operation_id": "get_portfolio_catalog",
+    "request": null,
+    "response": "PortfolioCatalogRecord",
+    "summary": "取得單一型錄快照、來源與上架覆核紀錄",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}/history",
+    "operation_id": "get_portfolio_catalog_history",
+    "request": null,
+    "response": "PortfolioCatalogPage",
+    "summary": "取得同一 Pantheon Portfolio 的歷史快照與上架版本",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/reviews",
+    "operation_id": "review_portfolio_catalog",
+    "request": "PortfolioCatalogReviewRequest",
+    "response": "PortfolioCatalogRecord",
+    "summary": "產品、研究與法遵依序核對、退修、核准或暫停上架",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/member/catalog/portfolios",
+    "operation_id": "list_member_portfolio_catalog",
+    "request": null,
+    "response": "MemberPortfolioCatalogPage",
+    "summary": "會員端只讀取仍在上架的已核准模型 Portfolio 版本",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
     "module": "M06",
     "method": "get",
     "path": "/review-cases",

@@ -1,0 +1,25 @@
+{
+  "event_id": "3f002d08-6380-5b5a-b254-5078ba0e26b1",
+  "event_type": "portfolio.catalog_product_verified",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M05",
+  "aggregate_type": "portfolio_catalog",
+  "aggregate_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "portfolio.catalog_product_verified:synthetic-1",
+  "classification": "research_confidential",
+  "payload_sha256": "38875f4fd52418cbfec077abd248c85f8a34218c05c259eec7798526846de30b",
+  "payload": {
+    "portfolio_catalog_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
+    "portfolio_ref": "synthetic_portfolio_ref",
+    "snapshot_version": 1,
+    "listing_state": "pending_research",
+    "reason_code": "synthetic_reason_code"
+  }
+}
