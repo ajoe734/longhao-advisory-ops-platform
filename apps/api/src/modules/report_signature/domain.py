@@ -187,6 +187,11 @@ class ReportVersion:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    research_intake_only: bool = False
+    # Present only when the Research Workbench has bound this exact report
+    # version to an authoritative Decision event and portfolio.  It remains
+    # optional for pre-existing generic M07 callers.
+    decision_scope: dict[str, Any] | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -200,6 +205,7 @@ class ReportVersion:
             "version_number": self.version_number,
             "source_candidate_id": self.source_candidate_id,
             "source_artifact_ref": self.source_artifact_ref,
+            "decision_scope": self.decision_scope,
             "report_asset_id": self.report_asset_id,
             "report_content_sha256": self.report_content_sha256,
             "bundle_manifest_asset_id": self.bundle_manifest_asset_id,
