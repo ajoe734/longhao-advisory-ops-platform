@@ -1,0 +1,26 @@
+.audit-workspace form,
+.audit-workspace details,
+.audit-workspace .audit-scope-row {
+  margin-block: 0.75rem;
+}
+.audit-form fieldset {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  border: 0;
+  margin: 0;
+  padding: 0;
+  gap: 0.5rem;
+}
+.audit-form label {
+  display: grid;
+  gap: 0.25rem;
+  width: min(100%, 40rem);
+}
+.audit-workspace code,
+.audit-workspace dd {
+  overflow-wrap: anywhere;
+}
+.audit-workspace button + button {
+  margin-inline-start: 0.5rem;
+}

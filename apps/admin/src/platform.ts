@@ -47,7 +47,7 @@ if (new Set(screens.map((screen) => screen.path)).size !== screens.length) {
 }
 
 export function currentPath(): string {
-  const raw = window.location.hash.slice(1) || "/customers";
+  const raw = window.location.hash.slice(1) || "/work";
   return raw.length > 1 ? raw.replace(/\/$/, "") : raw;
 }
 

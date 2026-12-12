@@ -1,0 +1,105 @@
+import { useEffect, useState } from "react";
+import { type Assignment, type AuditApi, type Plan, type Workspace, findingStates, kinds, planStates } from "./api";
+import { Action, Note, field } from "./forms";
+import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
+import "./audit.css";
+
+function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment; onSaved: () => void }) {
+  return <details>
+    <summary>{row.title} · {findingStates[row.state]}</summary>
+    <FindingHistory finding={row} />
+    {(row.state === "open" || row.state === "returned") &&
+      <Action label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
+        submit={async (data, key) => {
+          await api.post(`/plans/${row.plan_id}/findings/${row.id}/remediation`, {
+            summary: field(data, "summary"), evidence_text: field(data, "evidence"),
+          }, key, row.version);
+          onSaved();
+        }}>
+        <Note name="summary" label="改善說明" /><Note name="evidence" label="合成改善證據" max={4000} />
+      </Action>}
+  </details>;
+}
+
+export function AuditWorkbench({ api }: { api: AuditApi }) {
+  const [workspace, setWorkspace] = useState<Workspace>();
+  const [cursor, setCursor] = useState("");
+  const [workspaceError, setWorkspaceError] = useState("");
+  const [detailError, setDetailError] = useState("");
+  const [tick, setTick] = useState(0);
+  const [detailTick, setDetailTick] = useState(0);
+  const [selected, setSelected] = useState("");
+  const [plan, setPlan] = useState<Plan>();
+  const [creating, setCreating] = useState(false);
+  const [notice, setNotice] = useState("");
+
+  useEffect(() => {
+    const abort = new AbortController();
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    api.get<Workspace>(`/workspace${query}`, abort.signal).then(setWorkspace).catch((failure: Error) => {
+      if (!abort.signal.aborted) setWorkspaceError(failure.message);
+    });
+    return () => abort.abort();
+  }, [api, cursor, tick]);
+
+  useEffect(() => {
+    if (!selected) return;
+    const abort = new AbortController();
+    api.get<Plan>(`/plans/${selected}`, abort.signal).then(setPlan).catch((failure: Error) => {
+      if (!abort.signal.aborted) setDetailError(failure.message);
+    });
+    return () => abort.abort();
+  }, [api, selected, detailTick]);
+
+  const changePage = (next: string) => { setWorkspaceError(""); setWorkspace(undefined); setCursor(next); setTick((n) => n + 1); };
+  const refresh = () => {
+    changePage(cursor);
+    setPlan(undefined);
+    setDetailError("");
+    setDetailTick((n) => n + 1);
+    setNotice("");
+  };
+  const select = (id: string) => {
+    if (id !== selected) { setPlan(undefined); setSelected(id); }
+    setDetailError(""); setDetailTick((n) => n + 1); setNotice("");
+  };
+  const savedPlan = (saved: Plan) => {
+    setSelected(saved.id);
+    setPlan(saved);
+    setCreating(false);
+    setNotice(`已保存 ${saved.title} · ${planStates[saved.state]}`);
+    setTick((n) => n + 1);
+    setDetailTick((n) => n + 1);
+  };
+  const savedFinding = () => {
+    setNotice("已提交改善證據，等候指定內稽複查。");
+    setTick((n) => n + 1);
+  };
+
+  return <div className="audit-workspace">
+    <section className="panel">
+      <h3>年度／專案稽核</h3>
+      <button type="button" onClick={refresh}>重新載入</button>
+      {notice && <p role="status">{notice}</p>}
+      {workspaceError ? <p role="alert">{workspaceError}</p> : !workspace ? <p role="status">載入稽核工作區中…</p> : <>
+        {workspace.reviewers.length > 0 &&
+          <button type="button" onClick={() => setCreating((show) => !show)}>{creating ? "關閉新增計畫" : "新增稽核計畫"}</button>}
+        {creating && workspace.reviewers.length > 0 && <NewPlan api={api} reviewers={workspace.reviewers} onSave={savedPlan} />}
+        {workspace.plans.length > 0 && <ul>
+          {workspace.plans.map((row) => <li key={row.id}><button type="button" aria-pressed={row.id === selected} onClick={() => select(row.id)}>
+            {row.title} · {kinds[row.kind]} · {planStates[row.state]}</button></li>)}
+        </ul>}
+        {workspace.assignments.length > 0 && <section aria-label="我的缺失改善">
+          <h4>我的缺失改善</h4>
+          {workspace.assignments.map((row) => <AssignmentPanel key={row.id} api={api} row={row} onSaved={savedFinding} />)}
+        </section>}
+        {!workspace.plans.length && !workspace.assignments.length && <p>尚無指派的計畫或改善事項。</p>}
+        {cursor && <button type="button" onClick={() => changePage("")}>回第一頁</button>}
+        {workspace.next_cursor && <button type="button" onClick={() => changePage(workspace.next_cursor!)}>下一頁</button>}
+      </>}
+    </section>
+    {detailError ? <p role="alert">{detailError}</p> :
+      plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan} /> :
+      selected && <p role="status">載入計畫中…</p>}
+  </div>;
+}
