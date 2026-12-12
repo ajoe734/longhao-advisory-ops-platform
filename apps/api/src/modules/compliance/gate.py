@@ -49,9 +49,8 @@ class CompanyApprovalPort(Protocol):
 
 
 class ServiceCapabilityGate:
-    def __init__(self, authority: CompanyApprovalPort | None = None, *, synthetic: bool = False) -> None:
+    def __init__(self, authority: CompanyApprovalPort | None = None) -> None:
         self._authority = authority
-        self._synthetic = synthetic
 
     def verified(self, tenant_id: UUID | str, capability: Capability) -> VerifiedCompanyApproval | None:
         if self._authority is None or capability not in CAPABILITIES:
@@ -82,8 +81,6 @@ class ServiceCapabilityGate:
     ) -> tuple[bool, VerifiedCompanyApproval | None]:
         if capability not in CAPABILITIES or permission not in _PERMISSIONS:
             return False, None
-        if self._synthetic:
-            return True, None
         approval = self.verified(tenant_id, capability)
         return approval is not None and permission in approval.permissions, approval
 

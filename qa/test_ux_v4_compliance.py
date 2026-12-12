@@ -215,7 +215,7 @@ def test_authorization_tenant_pagination_and_evidence_classification(platform, s
     assert client.get(PREFIX + "/materials").status_code == 401
     for actor in ("sales", "sales-2", "member-a", "aml-officer", "worker", "nonhuman-reviewer"):
         assert read(client, "/materials", actor).status_code == 403
-    bad = asset(client, "合成隔離資料", classification="aml_restricted")
+    bad = asset(client, "合成隔離資料", "aml-officer", classification="aml_restricted")
     problem(write(client, "/materials", {**draft(client), "content_asset_id": bad["asset_id"]}),
             422, "COMPLIANCE_EVIDENCE_UNAVAILABLE")
     maker = "dual-role"
@@ -245,7 +245,7 @@ def test_authorization_tenant_pagination_and_evidence_classification(platform, s
 
 
 def test_policy_versions_and_fail_closed_service_gates(platform, schemas):
-    client, _ = platform
+    client, runtime = platform
     scope = "model_signal_subscription"
     board = checked(read(client, "/policies", REVIEWER), 200, schemas, "CompliancePolicyBoard")
     assert len(board["lines"]) == 8
@@ -302,6 +302,9 @@ def test_policy_versions_and_fail_closed_service_gates(platform, schemas):
     refs = used["uses"][0]["policy_versions"]
     assert [(ref["document"], ref["revision"]) for ref in refs] == [(document, 2 if i == 0 else 1) for i, document in enumerate(documents)]
     assert read(client, "/service-gates", "entitlement-service").json() == gates
+    for item in gates["items"]:
+        for permission in (CUSTOMER_DISPLAY, SERVICE_ACTIVATION):
+            assert runtime.service_capabilities.decision(SYNTHETIC_TENANT_ID, item["service_scope"], permission) == (False, None)
     other_board = checked(read(client, "/policies", "other-tenant"), 200, schemas, "CompliancePolicyBoard")
     assert other_board["version"] == 1 and not any(line["versions"] for line in other_board["lines"])
 
@@ -379,6 +382,20 @@ def test_company_authority_rejects_unverified_or_stale_receipts():
     assert not gate.permits(SYNTHETIC_TENANT_ID, capability, CUSTOMER_DISPLAY)
 
 
+@pytest.mark.parametrize("service_code", ["MODEL_SIGNAL_SUBSCRIPTION", "MEMBER_PORTFOLIO"])
+def test_default_synthetic_runtime_denies_actual_new_service_display_and_signup(monkeypatch, service_code):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", service_code)
+    with TestClient(create_app(runtime)) as client:
+        demo = synthetic_seed.Seeder(client, existing_world(runtime))
+        configuration = synthetic_seed.seed_configuration(demo)
+        path = f"/contract-packages/{configuration['package_id']}"
+        demo.call("member-a", "GET", path, expect=(404,))
+        demo.call("contract-operator", "GET", path)
+        with pytest.raises(synthetic_seed.SeedError, match=r"/customer-signature -> 404"):
+            synthetic_seed.onboard_customer(demo, configuration, "member-a", "未核定合成會員", "+886900000118")
+
+
 def test_subscription_entitlement_entry_requires_company_approval(monkeypatch, schemas):
     capability = MODEL_SIGNAL_SUBSCRIPTION
     authority = CompanyAuthorityFixture()
@@ -439,21 +456,17 @@ def test_subscription_entitlement_entry_requires_company_approval(monkeypatch, s
         assert demo.call("member-a", "GET", entitlements).body["items"] == []
 
 
-@pytest.mark.parametrize("synthetic", [False, True])
-def test_shared_gate_at_candidate_catalog_public_entry(synthetic):
+@pytest.mark.parametrize("with_authority", [False, True])
+def test_shared_gate_at_candidate_catalog_public_entry(with_authority):
     probes = pytest.importorskip("test_ux_v4_catalog", reason="requires the independently owned Catalog #57 integration overlay")
     authority = CompanyAuthorityFixture()
     runtime = PlatformRuntime.bootstrap(
-        PlatformConfig(environment="test"), company_approvals=None if synthetic else authority,
+        PlatformConfig(environment="test"), company_approvals=authority if with_authority else None,
     )
     with TestClient(create_app(runtime)) as client:
         public_path = "/api/v1/member/catalog/portfolios"
         member_headers = {"Authorization": "Bearer synthetic-member-a"}
-        before = client.get(public_path, headers=member_headers)
-        if synthetic:
-            assert before.status_code == 200 and before.json()["items"] == []
-        else:
-            problem(before, 403, "COMPANY_CAPABILITY_NOT_APPROVED")
+        problem(client.get(public_path, headers=member_headers), 403, "COMPANY_CAPABILITY_NOT_APPROVED")
         created = probes.ingest(client, probes.catalog_snapshot(str(uuid4()), source_version=1), "compliance-catalog-scope")
         assert created.status_code == 202, created.text
         record = created.json()["id"]
@@ -462,10 +475,22 @@ def test_shared_gate_at_candidate_catalog_public_entry(synthetic):
                                         (3, "compliance-reviewer", "compliance_approved")):
             approved = probes.review(client, record, version, actor, action, f"compliance-catalog-{version}")
             assert approved.status_code == 200, approved.text
-        if not synthetic:
-            problem(client.get(public_path, headers=member_headers), 403, "COMPANY_CAPABILITY_NOT_APPROVED")
+        problem(client.get(public_path, headers=member_headers), 403, "COMPANY_CAPABILITY_NOT_APPROVED")
+        if with_authority:
             authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
-        assert len(client.get(public_path, headers=member_headers).json()["items"]) == 1
+            result = client.get(public_path, headers=member_headers)
+            assert result.status_code == 200 and len(result.json()["items"]) == 1
+
+
+def test_shared_gate_at_candidate_member_requires_explicit_authority():
+    probes = pytest.importorskip("test_ux_v4_member_portfolio", reason="requires the independently owned Member #63 integration overlay")
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime)) as client:
+        demo = synthetic_seed.Seeder(client, existing_world(runtime))
+        denied = demo.call("member-a", "GET", probes.BASE, expect=(403,))
+        assert denied.body["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+        denied = probes.consent(demo, f"{probes.BASE}/{uuid4()}", '"1"', expect=(403,))
+        assert denied.body["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
 
 
 def test_shared_gate_at_candidate_member_read_and_setup_entries(monkeypatch):

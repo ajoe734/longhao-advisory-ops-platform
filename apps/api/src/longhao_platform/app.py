@@ -68,9 +68,7 @@ class PlatformRuntime:
         self.config = config
         self.catalog = catalog
         self.authenticator = authenticator
-        self.service_capabilities = ServiceCapabilityGate(
-            company_approvals, synthetic=config.synthetic_providers and company_approvals is None,
-        )
+        self.service_capabilities = ServiceCapabilityGate(company_approvals)
         self.store = InMemoryAtomicStore(catalog)
         self.commands = CommandBus(self.store)
         self.events = EventDispatcher(self.store, catalog)
