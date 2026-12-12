@@ -1,6 +1,8 @@
 """Synthetic staff identity, evidence and M07 read projections."""
 from __future__ import annotations
 
+from os import environ
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from longhao_platform.synthetic_identities import PERSONAS
@@ -8,6 +10,7 @@ from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Request
 
 from .policy import ResearchWork, StaffIdentity
+from .repository import SQLitePeopleRepository
 from .service import PeopleService
 
 if TYPE_CHECKING:
@@ -65,9 +68,11 @@ def build_people(runtime: PlatformRuntime) -> PeopleService | None:
         world = existing_world(runtime)
         return world is not None and tenant == world.tenant_id and ref in world.assets
 
+    storage = environ.get("LONGHAO_SYNTHETIC_PEOPLE_DB")
     return PeopleService(
         [StaffIdentity(persona.principal(), persona.label) for persona in PERSONAS if persona.actor_type == "human"],
         SyntheticResearchQueue(runtime), evidence_exists,
+        repository=SQLitePeopleRepository(Path(storage) if storage else None),
     )
 
 

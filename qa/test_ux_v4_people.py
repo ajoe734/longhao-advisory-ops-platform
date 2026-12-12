@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
+import sqlite3
 from uuid import uuid4
 
 import pytest
@@ -91,6 +93,13 @@ def qualification(s, credential, valid_until, *, subject=SIGNER):
     approved(s, "training", {"course_code": "analyst_report", "valid_until": iso(s.now + timedelta(days=30))}, subject=subject)
 
 
+def signing_ready(s, credential, *, credential_until=None, training_until=None, review_until=None, subject=SIGNER):
+    default = s.now + timedelta(days=20)
+    approved(s, "qualification", {"credential_id": credential, "valid_until": iso(credential_until or default)}, subject=subject)
+    approved(s, "training", {"course_code": "analyst_report", "valid_until": iso(training_until or default)}, subject=subject)
+    approved(s, "review", {"review_due_at": iso(review_until or default)}, subject=subject)
+
+
 def report_version(s, identifier):
     return s.call("analyst", "GET", f"/report-versions/{identifier}")
 
@@ -162,12 +171,17 @@ def test_staff_lifecycle_maker_checker_access_review_and_evidence_are_traceable(
     assert [row["kind"] for row in restored["history"]] == ["transfer", "transfer", "review", "departure", "hire"]
 
 
-def test_qualification_expires_between_real_signature_request_and_callback(people):
+@pytest.mark.parametrize(("expiry", "code"), [
+    ("credential_until", "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"),
+    ("training_until", "PEOPLE_TRAINING_EXPIRED_OR_MISSING"),
+    ("review_until", "PEOPLE_ACCESS_REVIEW_EXPIRED"),
+])
+def test_eligibility_expires_between_real_signature_request_and_callback(people, expiry, code):
     runtime, s = people
     version, content, etag = frozen_report(s)
     now = datetime.now(timezone.utc)
     valid_until = now + timedelta(minutes=3)
-    qualification(s, content["credential_id"], valid_until)
+    signing_ready(s, content["credential_id"], **{expiry: valid_until})
     assert work(s, SIGNER, version)["signing_block"] is None
     request = request_signature(s, version, content, etag)
     body = callback_body(s, SIGNER, version, request, content)
@@ -183,15 +197,16 @@ def test_qualification_expires_between_real_signature_request_and_callback(peopl
     current = report_version(s, version)
     assert current.body["state"] == "ready_to_sign"
     denied = request_signature(s, version, content, current.etag, expected=(403,))
-    assert denied.body["code"] == "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"
+    assert denied.body["code"] == code
     m07_state = s.world.modules["M07"].repository.snapshot()
     assert len(m07_state.signature_requests) == 1
-    assert any(row.reason_code == "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING" for row in m07_state.audit_events)
+    assert any(row.reason_code == code for row in m07_state.audit_events)
 
 
 def test_trade_conflict_recusal_and_reassignment_change_actual_signer(people):
     _runtime, s = people
     version, content, etag = frozen_report(s)
+    signing_ready(s, content["credential_id"])
     change_work(s, "research-supervisor", version, 1, "assign", SIGNER)
     trade = propose(s, "trade_declaration", {"period": "2026-12", "instruments": ["TWSE:2330"]}, maker=SIGNER)
     assert trade.body["state"] == "requested"
@@ -210,8 +225,7 @@ def test_trade_conflict_recusal_and_reassignment_change_actual_signer(people):
     grant_scope = {"role": "analyst_signer", "purpose": "analyst_report", "classification": "research_confidential",
                    "resource_id": version, "valid_until": iso(s.now + timedelta(days=20))}
     approved(s, "grant", grant_scope, subject=replacement)
-    qualification(s, credential_id, s.now + timedelta(days=20), subject=replacement)
-    approved(s, "review", {"review_due_at": iso(s.now + timedelta(days=10))}, subject=replacement)
+    signing_ready(s, credential_id, subject=replacement)
     supervisor_view = work(s, "research-supervisor", version)
     assert {p["staff_id"] for p in supervisor_view["eligible_assignees"]} == {s.actor(replacement)}
     assigned = change_work(s, "research-supervisor", version, 3, "assign", replacement)
@@ -241,12 +255,12 @@ def test_scoped_delegation_cannot_outlive_grant_or_apply_to_other_reports(people
     context = {"role": "analyst_signer", "purpose": "analyst_report", "classification": "research_confidential",
                "resource_id": version, "valid_until": iso(s.now + timedelta(days=10))}
     approved(s, "grant", context)
-    qualification(s, content["credential_id"], s.now + timedelta(days=20))
+    signing_ready(s, content["credential_id"])
     delegation = {**context, "delegator_id": s.actor(SIGNER)}
     broad = propose(s, "delegate", {**delegation, "resource_id": None}, subject=replacement)
     assert decide(s, broad, expect=(409,)).body["code"] == "PEOPLE_DELEGATOR_UNAUTHORIZED"
     approved(s, "delegate", delegation, subject=replacement)
-    qualification(s, credential_id, s.now + timedelta(days=20), subject=replacement)
+    signing_ready(s, credential_id, subject=replacement)
     assert work(s, replacement, version)["signing_block"] is None
     denied = request_signature(s, other_version, {**other_content, "credential_id": credential_id},
                                other_etag, actor=replacement, expected=(403,))
@@ -265,6 +279,7 @@ def test_foreign_tenant_cannot_start_signing_or_submit_verified_callback(people)
         "Authorization": "Bearer synthetic-other-analyst-signer", "If-Match": etag, "Idempotency-Key": "cross-tenant-sign",
     })
     assert wrong_tenant.status_code == 404
+    signing_ready(s, content["credential_id"])
     request = request_signature(s, version, content, etag)
     body = callback_body(s, SIGNER, version, request, content)
     wrong_callback = s.client.post("/api/v1/webhooks/analyst-signatures", json=body, headers={
@@ -290,6 +305,7 @@ def test_periodic_review_expiry_cas_and_idempotent_replies(people):
     version, content, etag = frozen_report(s)
     now = datetime.now(timezone.utc)
     due = now + timedelta(minutes=5)
+    qualification(s, content["credential_id"], s.now + timedelta(days=20))
     path = f"{PEOPLE}/staff/{s.actor(SIGNER)}/changes"
     body = {
         "kind": "review", "details": {"review_due_at": iso(due)}, "effective_at": iso(now),
@@ -311,3 +327,82 @@ def test_periodic_review_expiry_cas_and_idempotent_replies(people):
     refused = request_signature(s, version, content, etag, expected=(403,))
     assert refused.body["code"] == "PEOPLE_ACCESS_REVIEW_EXPIRED"
     assert s.call(SIGNER, "GET", f"{PEOPLE}/work-items").body["items"] == []
+
+
+def test_m07_baseline_role_needs_all_three_approved_people_records(people):
+    _runtime, s = people
+    version, content, etag = frozen_report(s)
+    valid = iso(s.now + timedelta(days=10))
+    prerequisite = (
+        ("PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING", "qualification",
+         {"credential_id": content["credential_id"], "valid_until": valid}),
+        ("PEOPLE_TRAINING_EXPIRED_OR_MISSING", "training", {"course_code": "analyst_report", "valid_until": valid}),
+        ("PEOPLE_ACCESS_REVIEW_MISSING", "review", {"review_due_at": valid}),
+    )
+    for code, kind, details in prerequisite:
+        assert request_signature(s, version, content, etag, expected=(403,)).body["code"] == code
+        pending = propose(s, kind, details)
+        assert request_signature(s, version, content, etag, expected=(403,)).body["code"] == code
+        decide(s, pending)
+    request = request_signature(s, version, content, etag)
+    callback = s.call("signature-adapter", "POST", "/webhooks/analyst-signatures",
+                      callback_body(s, SIGNER, version, request, content),
+                      headers=s.webhook_headers("m07-signature-provider", signature="valid"))
+    assert callback.body["status"] == "accepted"
+    assert latest_event(s.world, "report.signature_verified", report_version_id=version) is not None
+
+
+def test_people_full_runtime_restart_preserves_approval_work_and_immutable_receipts(tmp_path, monkeypatch):
+    database = tmp_path / "people.sqlite3"
+    monkeypatch.setenv("LONGHAO_SYNTHETIC_PEOPLE_DB", str(database))
+    first = PlatformRuntime.bootstrap(authenticator=OtherTenant())
+    s = Seeder(TestClient(create_app(first)), existing_world(first))
+    version, content, _etag = frozen_report(s)
+    signing_ready(s, content["credential_id"])
+    change_work(s, "research-supervisor", version, 1, "assign", SIGNER)
+    change_work(s, SIGNER, version, 2, "recuse")
+    revoke = propose(s, "revoke", {"role": "analyst_signer"})
+    decision_path = f"{PEOPLE}/changes/{revoke.body['id']}/decision"
+    decision = {"decision": "approve", "reason": "保留重啟前的撤權及原始決定"}
+    key = {"Idempotency-Key": "people-restart-revoke-v1"}
+    approved_decision = s.call(CHECKER, "POST", decision_path, decision, etag=revoke.etag, headers=key)
+    reference = staff(s).body
+    with sqlite3.connect(database) as db:
+        sequence = db.execute("SELECT event_type, body FROM people_command ORDER BY sequence").fetchall()
+        assert len(sequence) == 10
+        assert [event for event, _ in sequence][-4:] == [
+            "people.work_assign", "people.work_recuse", "people.change_requested", "people.change_approved",
+        ]
+        assert json.loads(sequence[-1][1])["checker_id"] == s.actor(CHECKER)
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("UPDATE people_command SET event_type = 'changed'")
+        with pytest.raises(sqlite3.IntegrityError):
+            db.execute("DELETE FROM people_command")
+
+    second = PlatformRuntime.bootstrap(authenticator=OtherTenant())
+    restarted = Seeder(TestClient(create_app(second)), existing_world(second))
+    assert first.people is not second.people
+    assert staff(restarted).body == reference
+    assert "analyst_signer" not in reference["staff"]["roles"]
+    replay = restarted.call(CHECKER, "POST", decision_path, decision, etag=revoke.etag, headers=key)
+    assert replay.body == approved_decision.body and replay.etag == approved_decision.etag
+    conflict = restarted.call(CHECKER, "POST", decision_path, {**decision, "reason": "覆寫"}, etag=revoke.etag,
+                              headers=key, expect=(409,))
+    assert conflict.body["code"] == "PEOPLE_IDEMPOTENCY_CONFLICT"
+    projection = second.people.repository.read(s.world.tenant_id)
+    assert projection.work[version].recusals == {s.actor(SIGNER)}
+    assert [entry["action"] for entry in projection.work[version].history] == ["assign", "recuse"]
+    assert second.people.repository.read(str(OtherTenant.tenant)).changes == {}
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT count(*) FROM people_command").fetchone() == (len(sequence),)
+
+
+def test_demo_signing_provisions_eligibility_through_independent_commands(people):
+    _runtime, s = people
+    result = publish_research(s, seed_people=True)
+    assert result["stage"] == "published"
+    history = staff(s).body["history"]
+    assert [event["id"] for event in history] == result["people_approval_ids"]
+    assert [event["kind"] for event in history] == ["qualification", "training", "review"]
+    assert all(event["state"] == "approved" and event["maker_id"] == s.actor(HR)
+               and event["checker_id"] == s.actor(CHECKER) and event["evidence_id"] for event in history)

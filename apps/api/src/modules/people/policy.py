@@ -91,7 +91,6 @@ class StaffState:
     employment: str = "active"
     roles: set[str] = field(default_factory=set)
     credentials: dict[str, datetime] = field(default_factory=dict)
-    qualification_managed: bool = False
     training: dict[str, datetime] = field(default_factory=dict)
     reviewed_until: datetime | None = None
     grants: dict[str, Change] = field(default_factory=dict)
