@@ -6,6 +6,86 @@
   "end_to_end_case_count": 14,
   "tests": [
     {
+      "id": "UAT-UX4-CRM-UC-11",
+      "requirement_id": "UC-11",
+      "module": "M10",
+      "task_id": "UX4-CRM",
+      "title": "S01–S07 來源篩選與分派",
+      "given": "具來源證據、同意及既有服務的合成候選",
+      "when": "預覽、產生後再送同一事件",
+      "expected": "每個來源套用當時版本及同意；留排除原因，公平分派，重送與跨來源抑制重複未結機會",
+      "operation_ids": [
+        "get_crm_source",
+        "generate_crm_source"
+      ],
+      "tables": [
+        "crm.opportunity"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、版本／權限與狀態證據",
+        "PR 候選或合併 SHA 與執行紀錄"
+      ]
+    },
+    {
+      "id": "UAT-UX4-CRM-UC-12",
+      "requirement_id": "UC-12",
+      "module": "M10",
+      "task_id": "UX4-CRM",
+      "title": "規則版本化與成熟比較",
+      "given": "相同來源、方案與客群的合成資料",
+      "when": "草稿、模擬、覆核後產生新來源事件",
+      "expected": "獨立核准後按生效時點套版；成熟有效分母、樣本及排除按分層呈現，舊案仍使用舊規則",
+      "operation_ids": [
+        "change_crm_source_rule",
+        "get_crm_source_cohorts"
+      ],
+      "tables": [
+        "crm.opportunity"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、版本／權限與狀態證據",
+        "PR 候選或合併 SHA 與執行紀錄"
+      ]
+    },
+    {
+      "id": "UAT-UX4-CRM-UC-13",
+      "requirement_id": "UC-13",
+      "module": "M10",
+      "task_id": "UX4-CRM",
+      "title": "固定推薦、成交核決及失敗保留原服務",
+      "given": "有效契約及權益與合成升級商機",
+      "when": "按固定方案推薦；分別核對未付款和成功路徑",
+      "expected": "只有公司承接、收款及開通皆符合才認定成交；關閉未成功升級後原契約與權益仍有效",
+      "operation_ids": [
+        "get_crm_source_case",
+        "change_crm_source_case",
+        "claim_conversion",
+        "decide_conversion"
+      ],
+      "tables": [
+        "crm.opportunity"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、版本／權限與狀態證據",
+        "PR 候選或合併 SHA 與執行紀錄"
+      ]
+    },
+    {
       "id": "UAT-M01-001",
       "requirement_id": "REQ-M01-001",
       "module": "M01",

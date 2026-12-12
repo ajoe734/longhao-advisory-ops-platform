@@ -56,3 +56,15 @@ router；production 因尚無真實 `core.object_asset` adapter，`CrmService` �
 - 本模組單元測試以 `ActorContext` 直接呼叫 `CrmService`；端到端 HTTP 可用共用平台的合成身分
   （`synthetic-sales`、`synthetic-sales-2`、`synthetic-sales-supervisor`、`synthetic-marketing`、
   `synthetic-service-agent`），經 `plugin.py` 掛載的 router 走完整授權路徑。
+
+## UX4-CRM 合成驗收
+
+原型 06 使用既有 `/crm/worklists` 和 `/crm/opportunities/:id`，原型 07 使用 `/crm/funnel`。業務可檢視自己的分派及推薦固定方案，主管可預覽、分派及覆核。行銷只讀來源的彙總結果。
+
+新來源由合成 adapter 提供。S01、S02、S07 使用固定測試事件，S03–S06 使用 M02 的合成權益及對應訊號。正式門檻、服務價格、同意來源與核定流程仍為 TBD。測試設定和價格位於 `synthetic_sources.py`，版本及結果儲存在合成執行階段的記憶體，隨執行階段重啟清除。固定推薦由 CRM 記錄，會員仍透過既有 M01／M02 申辦。目標契約、收款與權益由 M02／M14 查核，成交核決沿用 M10，獎金受領人讀取 M12 已有的銷售獎金紀錄。關閉本次升級僅更新 CRM 機會與待辦。
+
+篩選使用來源事件發生時已生效的規則。分派按來源、固定方案版本、規則版本、台北月份、客群與活動計數，在合資格業務中優先分給件數較少者。cohort 分母是分派時有效且已過各版觀察期的案件，分子採該期間內的核決轉換與有雙向證據的需求。已反轉的轉換不計成功。規則前後比較需要相同觀察期與可比較的業務樣本，低於該規則版本最小樣本時回傳不可計算。
+
+```bash
+PYTHONPATH=apps/api/src:. python -m pytest -q qa/test_ux_v4_crm.py
+```

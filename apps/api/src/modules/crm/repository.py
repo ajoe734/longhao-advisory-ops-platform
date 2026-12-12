@@ -24,11 +24,16 @@ from .domain import (
     SupportCaseProjection,
 )
 
+from .source_policy import SourceAssignment, SourceDecision, SourceRule
+
 
 @dataclass
 class StoreState:
     marketing_attributions: dict[tuple[str, str], MarketingAttribution] = field(default_factory=dict)
     opportunities: dict[tuple[str, str], Opportunity] = field(default_factory=dict)
+    source_rules: dict[tuple[str, str, int], SourceRule] = field(default_factory=dict)
+    source_decisions: dict[tuple[str, str], SourceDecision] = field(default_factory=dict)
+    source_assignments: dict[tuple[str, str], SourceAssignment] = field(default_factory=dict)
     activities: dict[tuple[str, str], SalesActivity] = field(default_factory=dict)
     conversions: dict[tuple[str, str], Conversion] = field(default_factory=dict)
     conversion_by_contract_service: dict[tuple[str, str], str] = field(default_factory=dict)

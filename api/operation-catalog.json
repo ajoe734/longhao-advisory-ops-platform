@@ -1272,6 +1272,105 @@
     "emits": null
   },
   {
+    "module": "M10",
+    "method": "get",
+    "path": "/crm/sources/{source_code}",
+    "operation_id": "get_crm_source",
+    "request": null,
+    "response": "CrmSourceView",
+    "summary": "查詢單一來源的版本、預覽及可見商機",
+    "roles": [
+      "sales",
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "post",
+    "path": "/crm/sources/{source_code}/rules",
+    "operation_id": "change_crm_source_rule",
+    "request": "CrmSourceRuleCommand",
+    "response": "CrmSourceRule",
+    "summary": "建立草稿、模擬、退回及獨立核准來源版本",
+    "roles": [
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "post",
+    "path": "/crm/sources/{source_code}/generations",
+    "operation_id": "generate_crm_source",
+    "request": "CrmSourceGenerate",
+    "response": "CrmSourceGeneration",
+    "summary": "使用來源事件時點有效版本篩選及公平分派",
+    "roles": [
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "get",
+    "path": "/crm/sources/{source_code}/cohorts",
+    "operation_id": "get_crm_source_cohorts",
+    "request": null,
+    "response": "CrmSourceCohorts",
+    "summary": "比較同來源、方案、版本及期間客群的成熟樣本",
+    "roles": [
+      "sales_supervisor",
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "get",
+    "path": "/crm/opportunities/{opportunity_id}/source-case",
+    "operation_id": "get_crm_source_case",
+    "request": null,
+    "response": "CrmSourceCase",
+    "summary": "查詢來源商機、固定方案、原契約及歸因",
+    "roles": [
+      "sales",
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "post",
+    "path": "/crm/opportunities/{opportunity_id}/source-case",
+    "operation_id": "change_crm_source_case",
+    "request": "CrmSourceCaseCommand",
+    "response": "CrmSourceCase",
+    "summary": "記錄固定方案、聯絡結果或結束本次商機",
+    "roles": [
+      "sales"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
     "module": "M11",
     "method": "get",
     "path": "/ownership/company-pool",

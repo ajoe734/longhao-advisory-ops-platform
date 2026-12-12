@@ -94,6 +94,12 @@ op('M10','post','/crm/opportunities/{opportunity_id}/conversion-claims','claim_c
 op('M10','post','/crm/conversions/{conversion_id}/decision','decide_conversion','ConversionDecision','Conversion','以證據及付款／生效事實裁定轉換歸因','sales_supervisor',cas=True)
 op('M10','post','/crm/suppressions','create_crm_suppression','SuppressionRequest','Suppression','拒絕行銷、客訴或受限狀態暫停銷售觸達','service_agent,sales_supervisor',status=201)
 op('M10','get','/crm/funnel-metrics','get_funnel_metrics',None,'FunnelMetrics','依來源、服務代碼與 cohort 檢視轉換／留存','sales_supervisor,marketing')
+op('M10','get','/crm/sources/{source_code}','get_crm_source',None,'CrmSourceView','查詢單一來源的版本、預覽及可見商機','sales,sales_supervisor',etag=False)
+op('M10','post','/crm/sources/{source_code}/rules','change_crm_source_rule','CrmSourceRuleCommand','CrmSourceRule','建立草稿、模擬、退回及獨立核准來源版本','sales_supervisor',cas=True)
+op('M10','post','/crm/sources/{source_code}/generations','generate_crm_source','CrmSourceGenerate','CrmSourceGeneration','使用來源事件時點有效版本篩選及公平分派','sales_supervisor',status=201,cas=True)
+op('M10','get','/crm/sources/{source_code}/cohorts','get_crm_source_cohorts',None,'CrmSourceCohorts','比較同來源、方案、版本及期間客群的成熟樣本','sales_supervisor,marketing',etag=False)
+op('M10','get','/crm/opportunities/{opportunity_id}/source-case','get_crm_source_case',None,'CrmSourceCase','查詢來源商機、固定方案、原契約及歸因','sales,sales_supervisor')
+op('M10','post','/crm/opportunities/{opportunity_id}/source-case','change_crm_source_case','CrmSourceCaseCommand','CrmSourceCase','記錄固定方案、聯絡結果或結束本次商機','sales',cas=True)
 # M11
 op('M11','get','/ownership/company-pool','list_company_pool',None,'PoolEntryPage','查看可重新開發的公司客戶池','sales,sales_supervisor')
 op('M11','post','/customers/{customer_id}/maintenance-assignments','assign_maintenance_owner','MaintenanceAssignmentRequest','MaintenanceAssignment','指定維護責任與有效期間，不直接給獎金','sales_supervisor',status=201,cas=True)
@@ -499,6 +505,68 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
      {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
    description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
+# CRM UX v4 source policy, fixed recommendations and cohorts.
+CRM_SOURCE = enum('S01','S02','S03','S04','S05','S06','S07')
+CRM_COUNT = {'type':'integer','minimum':0}
+CRM_RATE = {'type':'number','minimum':0,'maximum':1}
+CRM_REASON = string(maxlen=80)
+CRM_PERIOD = {'type':'string','pattern':r'^\d{4}-\d{2}$'}
+CRM_CONTACT = enum('contacted','unreachable','interested','deferred','applying')
+CRM_FAILURE = enum('declined','unsuitable','application_failed')
+CRM_CASE_ACTION = enum('recommend','record_outcome','close_failed')
+add('CrmFixedOffer',{'code':string(maxlen=80),'version':string(maxlen=40),'title':string(maxlen=160),
+    'amount':S['Money']['properties']['amount'],'currency':S['Money']['properties']['currency'],
+    'billing_interval':enum('month','year','one_time'),'terms':string(maxlen=500),'service_code':string(maxlen=80),'status':enum('approved')})
+add('CrmSourceSettings',{'maturity_days':{'type':'integer','minimum':1,'maximum':3650},
+    'minimum_sample':{'type':'integer','minimum':1,'maximum':100000},'minimum_signals':{'type':'integer','minimum':0,'maximum':100000},
+    'renewal_window_days':nullable({'type':'integer','minimum':1,'maximum':3650})},
+    ['maturity_days','minimum_sample','minimum_signals'])
+add('CrmReasonCount',{'reason':CRM_REASON,'count':CRM_COUNT})
+add('CrmSourceSimulation',{'at':T,'sample':CRM_COUNT,'baseline_number':nullable(POS),
+    'baseline':arr(ref('CrmReasonCount')),'draft':arr(ref('CrmReasonCount'))})
+add('CrmSourceRule',{'number':POS,'revision':POS,'status':enum('draft','simulated','approved','returned'),
+    'effective_from':T,'maker_id':nullable(U),'checker_id':nullable(U),'condition':CRM_REASON,
+    'consent_purpose':CRM_REASON,'denominator':enum('mature_valid_assigned'),'settings':ref('CrmSourceSettings'),
+    'simulation':nullable(ref('CrmSourceSimulation'))})
+S['CrmSourceRuleCommand']={'oneOf':[
+    obj({'action':enum('draft'),'number':POS,'settings':ref('CrmSourceSettings'),'effective_from':T}),
+    obj({'action':enum('simulate','approve','return'),'number':POS}),
+]}
+add('CrmSourceGenerate',{'number':POS})
+add('CrmSourceCandidate',{'signal_id':U,'customer_id':U,'segment':string(maxlen=160),'source':CRM_SOURCE,
+    'condition':CRM_REASON,'consent_purpose':CRM_REASON,'consent_evidence_id':nullable(U),'rule_number':POS,
+    'evaluated_at':T,'reason':CRM_REASON,'offer':nullable(ref('CrmFixedOffer')),'opportunity_id':nullable(U),
+    'owner_id':nullable(U),'assigned_at':nullable(T),'mature_at':nullable(T),'outcome':nullable(CRM_REASON)})
+add('CrmSourceGeneration',{'decisions':arr(ref('CrmSourceCandidate'),0,100000)})
+add('CrmSourceView',{'source':CRM_SOURCE,'as_of':T,'policy_state':enum('TBD'),'configuration':enum('synthetic','configured'),
+    'active_rule':nullable(POS),'rules':arr(ref('CrmSourceRule'),0,100000),
+    'preview':arr(ref('CrmSourceCandidate'),0,100000),'decisions':arr(ref('CrmSourceCandidate'),0,100000),
+    'allowed_actions':arr(enum('draft','simulate','approve','return','generate'))})
+S['CrmSourceCaseCommand']={'oneOf':[
+    obj({'action':enum('recommend')}),
+    obj({'action':enum('record_outcome'),'outcome':CRM_CONTACT,'next_step':string(maxlen=500)}),
+    obj({'action':enum('close_failed'),'outcome':CRM_FAILURE}),
+]}
+add('CrmSourceCase',{'opportunity':ref('Opportunity'),'source':CRM_SOURCE,'rule_number':POS,'condition':CRM_REASON,
+    'segment':string(maxlen=160),'consent_purpose':CRM_REASON,'consent_evidence_id':nullable(U),'outreach_exclusion':nullable(CRM_REASON),
+    'assigned_at':T,'mature_at':T,'offer':ref('CrmFixedOffer'),'recommended_at':nullable(T),'current_service':nullable(string(maxlen=80)),
+    'current_contract_id':nullable(U),'current_entitlement_id':nullable(U),'original_service_active':nullable(B),
+    'failure_reason':nullable(CRM_FAILURE),'outcome':string(maxlen=80),'next_step':nullable(string(maxlen=500)),
+    'maintenance_owner_id':nullable(U),'current_maintenance_owner_id':nullable(U),'facilitator_id':nullable(U),
+    'commission_recipient_id':nullable(U),'conversion':nullable(ref('Conversion')),'activities':arr(ref('SalesActivity'),0,100000),
+    'conversion_progress':obj({'accepted':B,'paid':B,'active':B}),'allowed_actions':arr(CRM_CASE_ACTION)})
+crm_kpi={'assigned':CRM_COUNT,'sample':CRM_COUNT,'denominator':CRM_COUNT,'immature':CRM_COUNT,'successes':CRM_COUNT,
+    'valid_demand':CRM_COUNT,'minimum_sample':POS,'success_rate':nullable(CRM_RATE),'demand_rate':nullable(CRM_RATE),
+    'assigned_from':T,'assigned_through':T,'data_completeness':enum('sufficient','insufficient_sample')}
+crm_group={'offer':string(maxlen=128),'rule_number':POS,'month':CRM_PERIOD,'segment':string(maxlen=160),'campaign':string(maxlen=160)}
+add('CrmSalesCohort',{'owner_id':U,**crm_kpi})
+add('CrmSourceCohort',{**crm_group,**crm_kpi,'maturity_days':POS,'salespeople':arr(ref('CrmSalesCohort')),
+    'opportunity_ids':arr(U,0,100000)})
+add('CrmSourceScreening',{**crm_group,'sample':CRM_COUNT,'excluded':CRM_COUNT,'exclusion_rate':CRM_RATE,'reasons':arr(ref('CrmReasonCount'))})
+add('CrmRuleComparison',{**{key: value for key, value in crm_group.items() if key!='rule_number'},
+    'baseline_number':POS,'current_number':POS,'review_required':B})
+add('CrmSourceCohorts',{'source':CRM_SOURCE,'as_of':T,'cohorts':arr(ref('CrmSourceCohort'),0,100000),
+    'screening':arr(ref('CrmSourceScreening'),0,100000),'comparisons':arr(ref('CrmRuleComparison'),0,100000),'data_state':enum('synthetic','configured')})
 # All named list responses use stable cursor pagination.
 for row in OPS:
  if row['response'].endswith('Page') and row['response'] not in S:
@@ -529,7 +597,7 @@ paths={}
 for row in OPS:
  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
  params=[{'$ref':'#/components/parameters/CorrelationId'}]
- for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':U})
+ for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':CRM_SOURCE if p=='source_code' else U})
  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
  if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
  if row['response'].endswith('Page') and not row['skip_auto_page']:
