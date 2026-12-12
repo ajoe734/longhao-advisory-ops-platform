@@ -379,8 +379,13 @@ def _seed_signer_eligibility(s: Seeder, credential_id: str) -> list[str]:
 
 
 def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台積電（2330）研究報告",
-                     seed_people: bool = False) -> dict[str, Any]:
-    """Pantheon candidate -> review case -> report version, reviews, freeze, signature -> publication."""
+                     seed_people: bool = True) -> dict[str, Any]:
+    """Seed a complete, independently approved research-to-publication path.
+
+    A successful signature must carry the same People maker/checker evidence as
+    the production request path.  Callers constructing an intentionally
+    unsigned report for a negative eligibility test can opt out explicitly.
+    """
     import hmac
 
     from modules.pantheon_intake.plugin import SYNTHETIC_PANTHEON_KEY_ID, SYNTHETIC_PANTHEON_SECRET

@@ -59,6 +59,9 @@ def frozen_report(s: Seeder, **kwargs):
     s.call = stop_at_signature
     try:
         with pytest.raises(FrozenReport) as frozen:
+            # This helper builds an intentionally unsigned report so each
+            # eligibility prerequisite can be added and denied independently.
+            kwargs.setdefault("seed_people", False)
             publish_research(s, **kwargs)
     finally:
         s.call = original
@@ -399,7 +402,7 @@ def test_people_full_runtime_restart_preserves_approval_work_and_immutable_recei
 
 def test_demo_signing_provisions_eligibility_through_independent_commands(people):
     _runtime, s = people
-    result = publish_research(s, seed_people=True)
+    result = publish_research(s)
     assert result["stage"] == "published"
     history = staff(s).body["history"]
     assert [event["id"] for event in history] == result["people_approval_ids"]

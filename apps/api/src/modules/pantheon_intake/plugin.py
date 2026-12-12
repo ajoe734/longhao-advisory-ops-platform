@@ -128,5 +128,8 @@ def register(runtime: Any) -> None:
             service=service,
             signature_verifier=signature_verifier,
         )
+        from modules.decision.synthetic import register as register_decision
+
+        register_decision(runtime, world, signature_verifier, SYNTHETIC_PANTHEON_KEY_ID)
     runtime.include_router(router)
     runtime.include_router(catalog_router)

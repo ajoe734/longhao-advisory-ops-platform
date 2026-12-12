@@ -224,6 +224,106 @@
       "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
     }
   },
+  "get_customer_360": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "customer": {
+        "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "version": 1,
+        "created_at": "2026-11-22T00:00:00Z",
+        "updated_at": "2026-11-22T00:00:00Z",
+        "allowed_actions": [],
+        "status": "prospect",
+        "display_name": "synthetic_display_name",
+        "masked_email": null,
+        "masked_phone": null
+      },
+      "sources": []
+    }
+  },
+  "receive_legendflow_registration": {
+    "module": "M01",
+    "request": {
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "verified_identity_proof_ref": "79122639-69fc-5448-bca1-31d720f971a2",
+      "event_version": 1,
+      "submission_state": "unsubmitted",
+      "occurred_at": "2026-11-22T00:00:00Z"
+    },
+    "response_status": 202,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "event_version": 1,
+      "submission_state": "unsubmitted",
+      "state": "unsubmitted",
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "attachments": [],
+      "consents": [],
+      "inconsistency_codes": [],
+      "duplicate_review_case_ids": []
+    }
+  },
+  "get_legendflow_registration": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "event_version": 1,
+      "submission_state": "unsubmitted",
+      "state": "unsubmitted",
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "attachments": [],
+      "consents": [],
+      "inconsistency_codes": [],
+      "duplicate_review_case_ids": []
+    }
+  },
+  "request_legendflow_correction": {
+    "module": "M01",
+    "request": {
+      "requested_fields": [
+        "synthetic_requested_fields"
+      ],
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 202,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "original_answers_version": null,
+      "requested_fields": [
+        "synthetic_requested_fields"
+      ],
+      "reason_code": "synthetic_reason_code",
+      "state": "queued",
+      "provider_reference": null
+    }
+  },
   "create_contract_package": {
     "module": "M02",
     "request": {
@@ -5149,6 +5249,203 @@
       "evidence_pack": null,
       "report": null,
       "policy_status": "TBD"
+    }
+  },
+  "ingest_decision_event": {
+    "module": "M05",
+    "request": {
+      "schema_version": "1.0",
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "event_version": 1,
+      "payload_sha256": "0c59ed5b21becb4b4b8c0bf229a8a5e8c3e33c42a65122bbd7c721bb16ffc1b4",
+      "portfolio": {
+        "kind": "model",
+        "portfolio_ref": "synthetic_portfolio_ref",
+        "agent_ref": "synthetic_agent_ref",
+        "owner_ref": "synthetic_owner_ref",
+        "pool_ref": null
+      },
+      "instrument": {
+        "market": "synthetic_market",
+        "instrument_code": "synthetic_instrument_code"
+      },
+      "decision_type": "entry",
+      "rationale": "synthetic_rationale",
+      "data_at": "2026-11-22T00:00:00Z",
+      "decided_at": "2026-11-22T00:00:00Z",
+      "executed_at": null,
+      "research_at": null,
+      "before": [],
+      "after": [],
+      "evidence": [
+        {
+          "asset_id": "8031a013-8635-57f1-95f6-5ba788e78654",
+          "sha256": "b15584c53b5627ff3b6add33924f801a28cc4138b022b59e8003609756bc274d"
+        }
+      ]
+    },
+    "response_status": 202,
+    "response": {
+      "decision_case_id": "2a4dbf05-0333-5b45-8c31-5c3e49bcb5c1",
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "payload_sha256": "0c59ed5b21becb4b4b8c0bf229a8a5e8c3e33c42a65122bbd7c721bb16ffc1b4",
+      "status": "accepted",
+      "received_at": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_decision_cases": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_after_id": null,
+      "source_quarantine": [],
+      "counts": {
+        "pending": 0,
+        "needs_evidence": 0,
+        "returned": 0,
+        "quarantined": 0
+      }
+    }
+  },
+  "get_decision_case": {
+    "module": "M05",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "state": "received",
+      "event": {
+        "schema_version": "1.0",
+        "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+        "event_version": 1,
+        "payload_sha256": "0c59ed5b21becb4b4b8c0bf229a8a5e8c3e33c42a65122bbd7c721bb16ffc1b4",
+        "portfolio": {
+          "kind": "model",
+          "portfolio_ref": "synthetic_portfolio_ref",
+          "agent_ref": "synthetic_agent_ref",
+          "owner_ref": "synthetic_owner_ref",
+          "pool_ref": null
+        },
+        "instrument": {
+          "market": "synthetic_market",
+          "instrument_code": "synthetic_instrument_code"
+        },
+        "decision_type": "entry",
+        "rationale": "synthetic_rationale",
+        "data_at": "2026-11-22T00:00:00Z",
+        "decided_at": "2026-11-22T00:00:00Z",
+        "executed_at": null,
+        "research_at": null,
+        "before": [],
+        "after": [],
+        "evidence": [
+          {
+            "asset_id": "8031a013-8635-57f1-95f6-5ba788e78654",
+            "sha256": "b15584c53b5627ff3b6add33924f801a28cc4138b022b59e8003609756bc274d"
+          }
+        ]
+      },
+      "received_at": "2026-11-22T00:00:00Z",
+      "changes": [
+        {
+          "instrument": {
+            "market": "synthetic_market",
+            "instrument_code": "synthetic_instrument_code"
+          },
+          "before_pct": "100.000000",
+          "after_pct": "100.000000",
+          "delta_pct": "100.000000"
+        }
+      ],
+      "owner_actor_id": null,
+      "candidate_id": null,
+      "review_case_id": null,
+      "linked_research": null,
+      "assigned_analyst_id": null,
+      "eligible_analysts": [],
+      "formal_research": [],
+      "conflicts": [],
+      "member_binding": null,
+      "conflict_pending": false,
+      "timeline": []
+    }
+  },
+  "act_on_decision_case": {
+    "module": "M05",
+    "request": {
+      "action": "take",
+      "reason": "synthetic_reason"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "state": "received",
+      "event": {
+        "schema_version": "1.0",
+        "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+        "event_version": 1,
+        "payload_sha256": "0c59ed5b21becb4b4b8c0bf229a8a5e8c3e33c42a65122bbd7c721bb16ffc1b4",
+        "portfolio": {
+          "kind": "model",
+          "portfolio_ref": "synthetic_portfolio_ref",
+          "agent_ref": "synthetic_agent_ref",
+          "owner_ref": "synthetic_owner_ref",
+          "pool_ref": null
+        },
+        "instrument": {
+          "market": "synthetic_market",
+          "instrument_code": "synthetic_instrument_code"
+        },
+        "decision_type": "entry",
+        "rationale": "synthetic_rationale",
+        "data_at": "2026-11-22T00:00:00Z",
+        "decided_at": "2026-11-22T00:00:00Z",
+        "executed_at": null,
+        "research_at": null,
+        "before": [],
+        "after": [],
+        "evidence": [
+          {
+            "asset_id": "8031a013-8635-57f1-95f6-5ba788e78654",
+            "sha256": "b15584c53b5627ff3b6add33924f801a28cc4138b022b59e8003609756bc274d"
+          }
+        ]
+      },
+      "received_at": "2026-11-22T00:00:00Z",
+      "changes": [
+        {
+          "instrument": {
+            "market": "synthetic_market",
+            "instrument_code": "synthetic_instrument_code"
+          },
+          "before_pct": "100.000000",
+          "after_pct": "100.000000",
+          "delta_pct": "100.000000"
+        }
+      ],
+      "owner_actor_id": null,
+      "candidate_id": null,
+      "review_case_id": null,
+      "linked_research": null,
+      "assigned_analyst_id": null,
+      "eligible_analysts": [],
+      "formal_research": [],
+      "conflicts": [],
+      "member_binding": null,
+      "conflict_pending": false,
+      "timeline": []
     }
   }
 }
