@@ -49,6 +49,7 @@ export interface PortfolioCatalogRecord {
   risk_disclosure_version: string;
   published_listing_version: number | null;
   source_snapshot_sha256: string;
+  client_description: string;
   source_refs: Record<string, SourceRef | null>;
   reviews: CatalogReview[];
 }

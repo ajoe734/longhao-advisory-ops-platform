@@ -16,7 +16,6 @@ from modules.pantheon_intake.domain import (
 )
 
 from .domain import (
-    CATALOG_STATES,
     PUBLIC_CATALOG_STATES,
     CatalogAuditEvent,
     CatalogIdempotencyReceipt,
@@ -45,7 +44,7 @@ _REVIEW_ROLE_PRIORITY = (
     "product_operator",
 )
 _RISK_LEVELS = frozenset({"low", "moderate", "high", "very_high"})
-_PUBLICATION_STOP_STATES = frozenset({"changes_requested", "paused"})
+_PAUSE_ROLES = frozenset({"product_operator", "compliance_reviewer", "compliance_supervisor"})
 
 
 @dataclass(frozen=True)
@@ -144,7 +143,7 @@ class PortfolioCatalogService:
         if set(body) - {"action", "reason_code", "evidence_ref", "note"}:
             raise ValidationError("review body contains unsupported fields", field_name="body")
         action = body.get("action")
-        if action not in _ALLOWED_ACTIONS:
+        if not isinstance(action, str) or action not in _ALLOWED_ACTIONS:
             raise ValidationError("catalog review action is not supported", field_name="action")
         reason = body.get("reason_code")
         evidence = body.get("evidence_ref")
@@ -164,10 +163,14 @@ class PortfolioCatalogService:
             if record.version != expected_version:
                 raise StaleVersionError("catalog listing has changed", current_version=record.version)
             next_state, event_type = self._transition(context, record, action)
+            if action == "compliance_approved":
+                current = self._latest_approval(self._lineage_records(state, record))
+                if current and current.snapshot_version > record.snapshot_version:
+                    raise ConflictError("a newer Pantheon revision already reached approval", code="catalog_source_version_stale")
             record.state = next_state
             record.version += 1
             record.updated_at = self._clock()
-            role = _ROLE_FOR_ACTION.get(action, self._pause_or_changes_role(context, action))
+            role = _ROLE_FOR_ACTION.get(action) or self._pause_or_changes_role(context, action)
             record.reviews.append(CatalogReview(
                 id=new_id(), actor_id=context.actor_id, role=role, action=action, reason_code=reason.strip(),
                 evidence_ref=evidence.strip(), decided_at=record.updated_at,
@@ -242,7 +245,7 @@ class PortfolioCatalogService:
         except (ValueError, TypeError, AttributeError) as exc:
             raise ValidationError("external_event_id must be a UUID", field_name="external_event_id") from exc
         external_version = body["external_version"]
-        if not isinstance(external_version, int) or external_version < 1:
+        if type(external_version) is not int or external_version < 1:
             raise ValidationError("external_version must be a positive integer", field_name="external_version")
         source_occurred_at = self._parse_time(body["source_occurred_at"], "source_occurred_at")
         legal_entity = self._entity(body["legal_entity"], "legal_entity", ("external_id", "legal_name", "jurisdiction"))
@@ -256,10 +259,26 @@ class PortfolioCatalogService:
         performance["as_of"] = wire_time(self._parse_time(performance["as_of"], "performance_snapshot.as_of"))
         performance["period_start"] = wire_time(self._parse_time(performance["period_start"], "performance_snapshot.period_start"))
         performance["period_end"] = wire_time(self._parse_time(performance["period_end"], "performance_snapshot.period_end"))
-        if not isinstance(performance["return_bps"], int):
-            raise ValidationError("performance_snapshot.return_bps must be an integer", field_name="performance_snapshot.return_bps")
-        if risk["risk_level"] not in _RISK_LEVELS:
+        if type(performance["return_bps"]) is not int or not -1_000_000 <= performance["return_bps"] <= 1_000_000:
+            raise ValidationError("performance_snapshot.return_bps is outside the signed integer contract", field_name="performance_snapshot.return_bps")
+        if type(performance["verified"]) is not bool:
+            raise ValidationError("performance_snapshot.verified must be boolean", field_name="performance_snapshot.verified")
+        if type(pool["member_assets_included"]) is not bool:
+            raise ValidationError("pool.member_assets_included must be boolean", field_name="pool.member_assets_included")
+        if not isinstance(risk["risk_level"], str) or risk["risk_level"] not in _RISK_LEVELS:
             raise ValidationError("risk_snapshot.risk_level is not supported", field_name="risk_snapshot.risk_level")
+        for entity_name, entity, fields in (
+            ("legal_entity", legal_entity, {"external_id": 256, "legal_name": 240, "jurisdiction": 80}),
+            ("pool", pool, {"external_id": 256, "capital_owner": 120}),
+            ("agent", agent, {"external_id": 256}),
+            ("portfolio", portfolio, {"external_id": 256, "display_name": 240, "strategy_category": 120, "market": 120}),
+            ("client_description", description, {"version": 80, "risk_disclosure_version": 80, "text": 12000}),
+        ):
+            for field, limit in fields.items():
+                text = entity[field]
+                if not isinstance(text, str) or not text.strip() or len(text) > limit:
+                    field_name = f"{entity_name}.{field}"
+                    raise ValidationError(f"{field_name} must contain 1 to {limit} characters", field_name=field_name)
         if portfolio["portfolio_kind"] != "model":
             raise ValidationError("catalogue accepts model portfolios only; member portfolios use the member workspace", code="portfolio_kind_not_model", field_name="portfolio.portfolio_kind")
         return {
@@ -317,6 +336,8 @@ class PortfolioCatalogService:
             codes.append("performance_time_before_risk_snapshot")
         if period_start > period_end or period_end > performance_as_of:
             codes.append("performance_period_invalid")
+        if max(risk_as_of, performance_as_of) > snapshot["source_occurred_at"]:
+            codes.append("metric_time_after_source_snapshot")
         return sorted(set(codes))
 
     @staticmethod
@@ -332,14 +353,18 @@ class PortfolioCatalogService:
         the time at which it occurred. Arrival order is only an audit fact and
         must not decide which client listing is current.
         """
-        if not prior_records:
+        latest = max(
+            (record for record in prior_records if not record.integrity_codes),
+            key=PortfolioCatalogService._source_order,
+            default=None,
+        )
+        if latest is None:
             return []
-        latest = max(prior_records, key=PortfolioCatalogService._source_order)
         version = snapshot["external_version"]
         occurred_at = snapshot["source_occurred_at"]
         if version < latest.snapshot_version:
             return ["source_version_stale"]
-        if version > latest.snapshot_version and occurred_at <= latest.source_occurred_at:
+        if version > latest.snapshot_version and occurred_at < latest.source_occurred_at:
             return ["source_occurred_at_stale"]
         return []
 
@@ -353,7 +378,7 @@ class PortfolioCatalogService:
                 raise ConflictError("portfolio listing cannot be returned from its current state", code="catalog_state_transition_invalid")
             return "changes_requested", "portfolio.catalog_changes_requested"
         if action == "pause":
-            if context.roles.isdisjoint({"product_operator", "compliance_reviewer", "compliance_supervisor"}):
+            if context.roles.isdisjoint(_PAUSE_ROLES):
                 self._deny(context, action)
             if record.state not in {"approved", "pending_product", "pending_research", "pending_compliance"}:
                 raise ConflictError("portfolio listing cannot be paused from its current state", code="catalog_state_transition_invalid")
@@ -379,19 +404,37 @@ class PortfolioCatalogService:
         # Persist the effective authorized role deterministically.  Set
         # iteration made multi-role review evidence non-reproducible and also
         # mislabelled a compliance supervisor's pause as product work.
-        for role in _REVIEW_ROLE_PRIORITY:
-            if role in context.roles:
-                return role
-        return "unknown"
+        allowed = _PAUSE_ROLES if action == "pause" else _STAFF_READ_ROLES
+        return next(role for role in _REVIEW_ROLE_PRIORITY if role in allowed and role in context.roles)
+
+    @staticmethod
+    def _lineage_records(state: CatalogStore, record: PortfolioCatalogRecord) -> list[PortfolioCatalogRecord]:
+        ids = state.lineage.get((record.tenant_id, record.external_portfolio_id), [])
+        return [state.records[(record.tenant_id, row_id)] for row_id in ids]
+
+    @classmethod
+    def _latest_approval(cls, rows: list[PortfolioCatalogRecord]) -> PortfolioCatalogRecord | None:
+        # A pending revision can be returned independently from the live
+        # listing. Once approved, a revision is the supersession boundary
+        # even if staff later pause or return it.
+        return max(
+            (row for row in rows if row.state in PUBLIC_CATALOG_STATES
+             or any(review.action == "compliance_approved" for review in row.reviews)),
+            key=cls._source_order,
+            default=None,
+        )
+
+    @classmethod
+    def _published_record(cls, rows: list[PortfolioCatalogRecord]) -> PortfolioCatalogRecord | None:
+        latest = cls._latest_approval(rows)
+        return latest if latest and latest.state in PUBLIC_CATALOG_STATES else None
 
     def _staff_response(self, state: CatalogStore, record: PortfolioCatalogRecord, context: ActorContext) -> dict[str, Any]:
-        published_version = self._published_version(state, context.tenant_id, record.external_portfolio_id)
-        return record.to_staff_api(allowed_actions=self._allowed_actions(context, record), published_listing_version=published_version)
-
-    def _published_version(self, state: CatalogStore, tenant_id: str, portfolio_ref: str) -> int | None:
-        ids = state.lineage.get((tenant_id, portfolio_ref), [])
-        approved = [state.records[(tenant_id, row_id)].snapshot_version for row_id in ids if state.records[(tenant_id, row_id)].state == "approved"]
-        return max(approved) if approved else None
+        published = self._published_record(self._lineage_records(state, record))
+        return record.to_staff_api(
+            allowed_actions=self._allowed_actions(context, record),
+            published_listing_version=published.snapshot_version if published else None,
+        )
 
     @staticmethod
     def _allowed_actions(context: ActorContext, record: PortfolioCatalogRecord) -> list[str]:
@@ -406,7 +449,7 @@ class PortfolioCatalogService:
             actions.append("compliance_approved")
         if record.state in {"pending_product", "pending_research", "pending_compliance", "approved"} and not context.roles.isdisjoint(_STAFF_READ_ROLES):
             actions.append("request_changes")
-        if record.state in {"pending_product", "pending_research", "pending_compliance", "approved"} and not context.roles.isdisjoint({"product_operator", "compliance_reviewer", "compliance_supervisor"}):
+        if record.state in {"pending_product", "pending_research", "pending_compliance", "approved"} and not context.roles.isdisjoint(_PAUSE_ROLES):
             actions.append("pause")
         return actions
 

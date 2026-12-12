@@ -116,13 +116,11 @@ class PortfolioCatalogRecord:
             "allowed_actions": allowed_actions,
             "published_listing_version": published_listing_version,
             "source_snapshot_sha256": self.source_snapshot_sha256,
+            "client_description": self.snapshot["client_description"]["text"],
             "source_refs": {
-                "legal_entity": self.snapshot["legal_entity"].get("source_ref"),
-                "pool": self.snapshot["pool"].get("source_ref"),
-                "agent": self.snapshot["agent"].get("source_ref"),
-                "portfolio": self.snapshot["portfolio"].get("source_ref"),
-                "risk_snapshot": self.snapshot["risk_snapshot"].get("source_ref"),
-                "performance_snapshot": self.snapshot["performance_snapshot"].get("source_ref"),
+                name: self.snapshot[name].get("source_ref")
+                if f"missing_or_invalid_{name}_source" not in self.integrity_codes else None
+                for name in ("legal_entity", "pool", "agent", "portfolio", "risk_snapshot", "performance_snapshot")
             },
             "reviews": [review.to_api() for review in self.reviews],
         })

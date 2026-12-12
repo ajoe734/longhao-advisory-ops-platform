@@ -22,6 +22,7 @@ import hmac
 import json
 from time import time
 from typing import Any
+from uuid import uuid4
 import pytest
 
 from longhao_platform.app import PlatformRuntime
@@ -227,6 +228,78 @@ def test_catalog_quarantines_unverified_or_unattributed_model_snapshots(client):
     assert public.json()["items"] == []
     staff_detail = client.get(f"/api/v1/catalog/portfolios/{record['id']}", headers={"Authorization": "Bearer synthetic-member-a"})
     assert staff_detail.status_code == 403
+
+
+@pytest.mark.parametrize("stop_action", ["pause", "request_changes"])
+def test_active_listing_stop_never_restores_an_older_approval(client, stop_action):
+    def snapshot(version):
+        response = ingest(client, catalog_snapshot(str(uuid4()), source_version=version), uuid4().hex)
+        assert response.status_code == 202, response.text
+        return response.json()
+
+    def act(record, version, actor, action):
+        response = review(client, record["id"], version, actor, action, uuid4().hex)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def approve(record):
+        act(record, 1, "product-operator", "product_verified")
+        act(record, 2, "research-supervisor", "research_verified")
+        return act(record, 3, "compliance-reviewer", "compliance_approved")
+
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+
+    def get(path, actor):
+        response = client.get(path, headers={"Authorization": PERSONAS_BY_KEY[actor].authorization})
+        assert response.status_code == 200, response.text
+        return response.json()["items"]
+
+    public = "/api/v1/member/catalog/portfolios"
+    first, second = snapshot(1), snapshot(2)
+    approve(first)
+    assert [row["listing_version"] for row in get(public, "member-a")] == [1]
+    approve(second)
+    assert [row["listing_version"] for row in get(public, "member-a")] == [2]
+
+    draft = snapshot(3)
+    act(draft, 1, "product-operator", "request_changes")
+    assert [row["listing_version"] for row in get(public, "member-a")] == [2]
+
+    stopped = act(second, 4, "compliance-supervisor", stop_action)
+    assert stopped["published_listing_version"] is None
+    assert get(public, "member-a") == []
+    history = get(f"/api/v1/catalog/portfolios/{second['id']}/history", "product-operator")
+    assert [row["snapshot_version"] for row in history] == [3, 2, 1]
+    assert all(row["published_listing_version"] is None for row in history)
+    fourth = snapshot(4)
+    approve(fourth)
+    assert [row["listing_version"] for row in get(public, "member-a")] == [4]
+
+
+def test_signed_source_order_and_utc_snapshot_ranges(client):
+    high = catalog_snapshot(str(uuid4()), source_version=5)
+    invalid = catalog_snapshot(str(uuid4()), source_version=50, verified=False)
+    wrong = ingest(client, invalid, uuid4().hex)
+    assert wrong.status_code == 202 and wrong.json()["listing_state"] == "quarantined"
+    high["risk_snapshot"]["as_of"] = "2026-12-10T08:00:00+08:00"
+    usable = ingest(client, high, uuid4().hex)
+    assert usable.status_code == 202 and usable.json()["listing_state"] == "pending_product"
+    assert usable.json()["snapshot_version"] == 5
+
+    older = ingest(client, catalog_snapshot(str(uuid4()), source_version=4), uuid4().hex)
+    assert older.status_code == 202 and "source_version_stale" in older.json()["integrity_codes"]
+
+    malformed = catalog_snapshot(str(uuid4()), source_version=6)
+    malformed["risk_snapshot"]["source_ref"].pop("kind")
+    malformed["performance_snapshot"]["period_start"] = "2026-12-10T09:00:00+08:00"
+    received = ingest(client, malformed, uuid4().hex)
+    assert received.status_code == 202 and received.json()["listing_state"] == "quarantined"
+    assert received.json()["source_refs"]["risk_snapshot"] is None
+    assert {"missing_or_invalid_risk_snapshot_source", "performance_period_invalid"} <= set(received.json()["integrity_codes"])
+
+    invalid_enum = catalog_snapshot(str(uuid4()), source_version=7)
+    invalid_enum["risk_snapshot"]["risk_level"] = ["unsupported"]
+    assert ingest(client, invalid_enum, uuid4().hex).status_code == 422
 
 
 def test_catalog_feature_registers_its_style_entrypoint():

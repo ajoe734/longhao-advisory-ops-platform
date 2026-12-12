@@ -1269,6 +1269,7 @@
       "risk_disclosure_version": "synthetic_risk_disclosure_version",
       "published_listing_version": null,
       "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
       "source_refs": {
         "legal_entity": null,
         "pool": null,
@@ -1323,6 +1324,7 @@
       "risk_disclosure_version": "synthetic_risk_disclosure_version",
       "published_listing_version": null,
       "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
       "source_refs": {
         "legal_entity": null,
         "pool": null,
@@ -1381,6 +1383,7 @@
       "risk_disclosure_version": "synthetic_risk_disclosure_version",
       "published_listing_version": null,
       "source_snapshot_sha256": "d8f962b3445d716c240f921d63db6e12b153a911602b85d2992cc0a1e6030c31",
+      "client_description": "synthetic_client_description",
       "source_refs": {
         "legal_entity": null,
         "pool": null,

@@ -1,3 +1,4 @@
+import { Fragment } from "react";
 import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
 
 const LABEL: Record<string, string> = {
@@ -33,17 +34,41 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     <p className="catalog-boundary">僅保存 Pantheon 來源快照與上架審查；本系統不能修改交易、不能將投資公司 Pool 視為會員資產，也沒有代客下單按鈕。</p>
     <div className="catalog-table-scroll"><table className="data">
       <caption>法人、Pool、Agent、Portfolio、風險／績效及上架狀態</caption>
-      <thead><tr><th scope="col">Portfolio</th><th scope="col">Agent／Pool 法人</th><th scope="col">風險／績效來源時間</th><th scope="col">狀態</th><th scope="col">已上架版本</th><th scope="col">操作</th></tr></thead>
-      <tbody>{state.value.map((record) => <tr key={record.id}>
+      <thead><tr><th scope="col">Portfolio</th><th scope="col">Agent／Pool 法人</th><th scope="col">風險／績效來源時間</th><th scope="col">狀態</th><th scope="col">目前上架版本</th><th scope="col">操作</th></tr></thead>
+      <tbody>{state.value.map((record) => <Fragment key={record.id}><tr>
         <th scope="row">{record.portfolio_name}<small>{record.strategy_category} · {record.market} · 快照 v{record.snapshot_version}</small></th>
         <td>{record.agent_ref}<small>{record.pool_ref} · {record.pool_legal_entity_name}</small></td>
         <td>{formatTime(record.risk_as_of)}<small>績效至 {formatTime(record.performance_as_of)} · {record.performance_verified ? "已驗證" : "未驗證"}</small></td>
-        <td><strong>{LABEL[record.listing_state] ?? record.listing_state}</strong>{record.integrity_codes.length > 0 && <small className="catalog-danger">{record.integrity_codes.join("、")}</small>}</td>
+        <td><strong>{record.listing_state === "approved" && record.published_listing_version !== record.snapshot_version
+          ? "已核准・非現行上架" : LABEL[record.listing_state]}</strong>{record.integrity_codes.length > 0 && <small className="catalog-danger">{record.integrity_codes.join("、")}</small>}</td>
         <td>{record.published_listing_version ? `v${record.published_listing_version}` : "尚未上架"}</td>
         <td><div className="catalog-actions">{record.allowed_actions.map((action) => <button key={action} onClick={() => onReview(record, action)}>{LABEL[action]}</button>)}</div></td>
-      </tr>)}</tbody>
+      </tr>
+      <tr><td colSpan={6}><CatalogReviewEvidence record={record} /></td></tr></Fragment>)}</tbody>
     </table></div>
   </section>;
+}
+
+const RISK_LABEL: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "極高" };
+const percent = new Intl.NumberFormat("zh-TW", { style: "percent", maximumFractionDigits: 2 });
+
+function CatalogReviewEvidence({ record }: { record: PortfolioCatalogRecord }) {
+  return <details>
+    <summary>核對來源、績效與對客說明</summary>
+    <dl>
+      <dt>來源事件時間</dt><dd>{formatTime(record.source_occurred_at)}</dd>
+      <dt>核對來源快照 SHA-256</dt><dd><code>{record.source_snapshot_sha256}</code></dd>
+      <dt>風險等級</dt><dd>{RISK_LABEL[record.risk_level] ?? record.risk_level}・{formatTime(record.risk_as_of)}</dd>
+      <dt>績效期間</dt><dd>{formatTime(record.performance_period_start)} 至 {formatTime(record.performance_period_end)}</dd>
+      <dt>來源報酬</dt><dd>{record.performance_return_bps == null ? "未提供" : percent.format(record.performance_return_bps / 10_000)}
+        ・{record.performance_verified ? "已驗證" : "未驗證"}・{formatTime(record.performance_as_of)}</dd>
+      <dt>說明與風險揭露版次</dt><dd>{record.description_version}・{record.risk_disclosure_version}</dd>
+      <dt>對客說明</dt><dd>{record.client_description}</dd>
+    </dl>
+    <ul aria-label="來源引用">{Object.entries(record.source_refs).map(([kind, source]) => <li key={kind}>
+      {kind}・{source ? <>{source.system}／{source.kind}／{source.external_id}{source.version ? "・" + source.version : ""}</> : "缺少來源"}
+    </li>)}</ul>
+  </details>;
 }
 
 function formatTime(value: string): string {

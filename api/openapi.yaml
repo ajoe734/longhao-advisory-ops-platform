@@ -12704,6 +12704,9 @@ components:
           - *id005
           - type: 'null'
         source_snapshot_sha256: *id004
+        client_description:
+          type: string
+          maxLength: 12000
         source_refs:
           type: object
           additionalProperties: false
@@ -12774,6 +12777,7 @@ components:
       - risk_disclosure_version
       - published_listing_version
       - source_snapshot_sha256
+      - client_description
       - source_refs
       - reviews
     PortfolioCatalogPage:
