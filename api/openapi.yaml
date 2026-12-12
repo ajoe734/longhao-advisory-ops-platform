@@ -10069,6 +10069,57 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /member-portfolio-workspaces/withdrawable-authorizations:
+    get:
+      operationId: list_member_portfolio_withdrawable_authorizations
+      summary: 列出本人仍可撤回的資料授權版本
+      tags:
+      - M02
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      x-module: M02
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m02.list_member_portfolio_withdrawable_authorizations
+      x-idempotency-required: false
+      description: 僅回傳經驗證本人、同租戶、同一契約與原授權身分有效的撤回引用。撤回仍沿用原授權命令、版本檢核及冪等性，不受服務展示或權益狀態控制。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MemberWithdrawableAuthorizations'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
 components:
   securitySchemes:
     staffBearer:
@@ -18827,3 +18878,56 @@ components:
       - field
       - code
       - message
+    MemberWithdrawableAuthorization:
+      type: object
+      additionalProperties: false
+      properties:
+        contract_id:
+          type: string
+          format: uuid
+        version:
+          type: integer
+          minimum: 1
+        authorization_version:
+          type: integer
+          minimum: 1
+        scopes:
+          type: array
+          items:
+            type: string
+            enum:
+            - member_portfolio_analysis
+            - member_execution_reporting
+          minItems: 1
+          maxItems: 2
+      required:
+      - contract_id
+      - version
+      - authorization_version
+      - scopes
+    MemberWithdrawableAuthorizations:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/MemberWithdrawableAuthorization'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        policy_version:
+          type: string
+          maxLength: 80
+        policy_sha256:
+          type: string
+          pattern: ^[a-f0-9]{64}$
+      required:
+      - items
+      - next_cursor
+      - policy_version
+      - policy_sha256

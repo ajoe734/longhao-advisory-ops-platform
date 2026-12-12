@@ -78,12 +78,18 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
             result.response, headers={"ETag": f'"{result.response["version"]}"', "Idempotency-Replayed": str(result.replayed).lower()},
         )
 
-    @router.get("", operation_id="list_member_portfolio_workspaces")
-    def list_workspaces(request: Request, cursor: str | None = None, limit: str = "25"):
-        principal = principal_for(request)
+    def page_args(cursor: str | None, limit: str):
         if not limit.isascii() or not limit.isdigit() or len(limit) > 3 or not 1 <= int(limit) <= 200:
             raise PlatformError(422, "MEMBER_LIMIT_INVALID")
-        return service.list_workspaces(principal, require_uuid(cursor, "cursor") if cursor is not None else None, int(limit))
+        return require_uuid(cursor, "cursor") if cursor is not None else None, int(limit)
+
+    @router.get("", operation_id="list_member_portfolio_workspaces")
+    def list_workspaces(request: Request, cursor: str | None = None, limit: str = "25"):
+        return service.list_workspaces(principal_for(request), *page_args(cursor, limit))
+
+    @router.get("/withdrawable-authorizations", operation_id="list_member_portfolio_withdrawable_authorizations")
+    def list_withdrawable_authorizations(request: Request, cursor: str | None = None, limit: str = "25"):
+        return service.withdrawable_authorizations(principal_for(request), *page_args(cursor, limit))
 
     @router.get("/{contract_id}", operation_id="get_member_portfolio_workspace")
     def get_workspace(request: Request, contract_id: str):

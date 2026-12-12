@@ -73,3 +73,17 @@ export interface Workspace extends WorkspaceSummary {
   adoption_reports: AdoptionReport[];
   allowed_actions: WorkspaceAction[];
 }
+
+export interface WithdrawableAuthorization {
+  contract_id: string;
+  version: number;
+  authorization_version: number;
+  scopes: Purpose[];
+}
+
+export interface WithdrawalPage {
+  items: WithdrawableAuthorization[];
+  next_cursor: string | null;
+  policy_version: string;
+  policy_sha256: string;
+}

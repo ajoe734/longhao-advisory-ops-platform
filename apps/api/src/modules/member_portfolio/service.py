@@ -152,6 +152,34 @@ class MemberPortfolioService:
                     break
         return {"items": rows[:limit], "next_cursor": rows[limit - 1]["contract_id"] if len(rows) > limit else None}
 
+    def _owned_contract_ids(self, principal: Principal) -> tuple[UUID, ...]:
+        if not principal.enabled or not self._member(principal):
+            raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
+        customer_id = self.eligibility.customer_for(principal.tenant_id, principal.actor_id)
+        if customer_id is None:
+            raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
+        return self.eligibility.owned_contract_ids(principal.tenant_id, customer_id)
+
+    def withdrawable_authorizations(self, principal: Principal, cursor: UUID | None, limit: int) -> dict:
+        rows = []
+        for contract_id in sorted(self._owned_contract_ids(principal)):
+            if cursor is not None and contract_id <= cursor:
+                continue
+            version, state = self._read(principal.tenant_id, contract_id)
+            authorization = self._authorization(state)
+            if not authorization or not authorization["scopes"] or authorization["member_id"] != str(principal.actor_id):
+                continue
+            rows.append({
+                "contract_id": str(contract_id), "version": version,
+                "authorization_version": authorization["version"], "scopes": authorization["scopes"],
+            })
+            if len(rows) > limit:
+                break
+        return {
+            "items": rows[:limit], "next_cursor": rows[limit - 1]["contract_id"] if len(rows) > limit else None,
+            "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256,
+        }
+
     def _summary(self, tenant_id: UUID, service: MemberService, version: int, state: Mapping[str, Any]) -> dict:
         authorization = self._authorization(state)
         portfolio = state["portfolio"]
@@ -210,7 +238,11 @@ class MemberPortfolioService:
             raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
         if command.name == BIND_SOURCE and not self._staff(principal, SUPERVISOR):
             raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
-        self._record(principal, command.aggregate_id)
+        if command.name == SET_AUTHORIZATION and not command.payload["scopes"]:
+            if command.aggregate_id not in self._owned_contract_ids(principal):
+                raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
+        else:
+            self._record(principal, command.aggregate_id)
         return self.runtime.commands.execute(command, principal)
 
     def _require_contract(self, principal: Principal, contract_id: UUID) -> MemberService:
@@ -225,15 +257,22 @@ class MemberPortfolioService:
     def _set_authorization(self, current: dict | None, command: Command, principal: Principal) -> HandlerResult:
         if not self._member(principal):
             raise PlatformError(403, "MEMBER_ACTION_FORBIDDEN")
-        service = self._require_contract(principal, command.aggregate_id)
         state = current or empty_state()
         prior = self._authorization(state)
         scopes = command.payload["scopes"]
-        profile_version = self.eligibility.profile_version(principal.tenant_id, service.customer_id)
-        if not scopes and prior is None:
-            raise PlatformError(409, "AUTHORIZATION_NOT_FOUND")
-        if scopes and (service.entitlement_id is None or profile_version is None):
-            raise PlatformError(409, "MEMBER_SERVICE_INACTIVE")
+        if prior and prior["scopes"] and prior["member_id"] != str(principal.actor_id):
+            raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
+        if scopes:
+            service = self._require_contract(principal, command.aggregate_id)
+            profile_version = self.eligibility.profile_version(principal.tenant_id, service.customer_id)
+            if service.entitlement_id is None or profile_version is None:
+                raise PlatformError(409, "MEMBER_SERVICE_INACTIVE")
+        else:
+            if command.aggregate_id not in self._owned_contract_ids(principal):
+                raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
+            if prior is None or not prior["scopes"]:
+                raise PlatformError(409, "AUTHORIZATION_NOT_FOUND")
+            profile_version = prior["profile_version"]
         if command.payload["policy_version"] != POLICY_VERSION or command.payload["policy_sha256"] != POLICY_SHA256:
             raise PlatformError(409, "MEMBER_POLICY_STALE", "請重新讀取授權條款。")
         analysis_id = None

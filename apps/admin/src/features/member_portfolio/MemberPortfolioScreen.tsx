@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
-import type { AdoptionStatus, DecisionReference, Purpose, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
+import type { AdoptionStatus, DecisionReference, Purpose, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
 import "./styles.css";
 
 const ANALYSIS: Purpose = "member_portfolio_analysis";
@@ -54,7 +54,7 @@ function loadError(error: unknown) {
   return "讀取失敗，請重試。";
 }
 
-export function MemberPortfolioScreen({ fetcher }: { fetcher: typeof fetch }) {
+export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: typeof fetch; showWithdrawal: boolean }) {
   const api = useMemo(() => new MemberPortfolioApi(fetcher), [fetcher]);
   const [contract, setContract] = useState<string | null>(null);
   const [cursor, setCursor] = useState<string>();
@@ -76,6 +76,7 @@ export function MemberPortfolioScreen({ fetcher }: { fetcher: typeof fetch }) {
     {contract
       ? <WorkspaceDetail key={contract} api={api} contract={contract} onBack={() => { setContract(null); refreshPage(); }} />
       : <>
+        {showWithdrawal && <WithdrawalPanel api={api} onWithdrawn={refreshPage} />}
         {page.kind === "loading" && <p role="status">載入親帶契約…</p>}
         {page.kind === "failed" && <p role="alert">{loadError(page.error)} <button onClick={refreshPage}>重試</button></p>}
         {page.kind === "ready" && <>
@@ -96,6 +97,65 @@ export function MemberPortfolioScreen({ fetcher }: { fetcher: typeof fetch }) {
           </div>
         </>}
       </>}
+  </section>;
+}
+
+function WithdrawalPanel({ api, onWithdrawn }: { api: MemberPortfolioApi; onWithdrawn: () => void }) {
+  type Withdrawal = { row: WithdrawableAuthorization; page: WithdrawalPage; key: string };
+  const [cursor, setCursor] = useState<string>();
+  const [withdrawal, setWithdrawal] = useState<Withdrawal>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<{ error: boolean; text: string }>();
+  const load = useMemo(() => () => api.listWithdrawable(cursor), [api, cursor]);
+  const [view, refresh] = useMemberResource(load);
+
+  async function submit(attempt: Withdrawal) {
+    setBusy(true);
+    setMessage(undefined);
+    try {
+      await api.withdraw(attempt.row, attempt.page, attempt.key);
+      setWithdrawal(undefined);
+      setMessage({ error: false, text: "已撤回資料授權。" });
+      refresh();
+      onWithdrawn();
+    } catch (error) {
+      if (error instanceof MemberWorkspaceError && [403, 404, 409, 412].includes(error.status)) {
+        setWithdrawal(undefined);
+        setMessage({ error: true, text: "無法依原版本撤回，請核對重新載入的授權。" });
+        refresh();
+      } else {
+        setMessage({ error: true, text: "尚無法確認撤回結果，可重送原請求。" });
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <section className="member-workspace" aria-labelledby="member-withdrawal-heading">
+    <h2 id="member-withdrawal-heading">撤回本人資料授權</h2>
+    {message && <p role={message.error ? "alert" : "status"}>{message.text}</p>}
+    {view.kind === "loading" && <p role="status">載入可撤回授權…</p>}
+    {view.kind === "failed" && <p role="alert">無法讀取授權。 <button onClick={refresh}>重試</button></p>}
+    {view.kind === "ready" && <>
+      {view.data.items.length === 0 ? <p>目前沒有可撤回的資料授權。</p> : <ul>
+        {view.data.items.map((row) => <li key={row.contract_id}>
+          <p>契約 {row.contract_id} · 授權第 {row.authorization_version} 版 · {
+            row.scopes.map((scope) => scope === ANALYSIS ? "專屬投組分析" : "會員執行回報").join("、")
+          }</p>
+          {withdrawal?.row.contract_id === row.contract_id ? <div className="member-actions">
+            <button disabled={busy} onClick={() => void submit(withdrawal)}>確認撤回資料授權</button>
+            <button disabled={busy} onClick={() => setWithdrawal(undefined)}>取消</button>
+          </div> : <button disabled={busy || !!withdrawal} onClick={() => setWithdrawal({
+            row, page: view.data, key: idempotencyKey("member_authorization_withdrawal"),
+          })}>撤回這筆授權</button>}
+        </li>)}
+      </ul>}
+      <div className="member-actions">
+        {cursor && <button disabled={busy || !!withdrawal} onClick={() => setCursor(undefined)}>回授權第一頁</button>}
+        {view.data.next_cursor && <button disabled={busy || !!withdrawal}
+          onClick={() => setCursor(view.data.next_cursor ?? undefined)}>下一頁授權</button>}
+      </div>
+    </>}
   </section>;
 }
 

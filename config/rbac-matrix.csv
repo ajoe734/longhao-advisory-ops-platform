@@ -162,3 +162,4 @@ M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker
 M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M02,list_member_portfolio_withdrawable_authorizations,GET,/member-portfolio-workspaces/withdrawable-authorizations,member,self,verified linked customer + original authorization identity + active scopes

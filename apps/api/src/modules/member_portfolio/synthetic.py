@@ -61,6 +61,16 @@ class SyntheticMemberEligibility:
     def contract(self, tenant_id: UUID, contract_id: UUID) -> MemberService | None:
         return next(iter(self._read_services(tenant_id, contract_id)), None)
 
+    def owned_contract_ids(self, tenant_id: UUID, customer_id: UUID) -> tuple[UUID, ...]:
+        """Read only M02 contract ownership. Service permissions are irrelevant to withdrawal."""
+        binding = self.world.modules.get("M02")
+        if binding is None or str(tenant_id) != self.world.tenant_id:
+            return ()
+        return binding.repository.read(lambda state: tuple(
+            UUID(contract.id) for (tenant, _), contract in state.contracts.items()
+            if tenant == str(tenant_id) and contract.customer_id == str(customer_id)
+        ))
+
     def profile_version(self, tenant_id: UUID, customer_id: UUID) -> int | None:
         binding = self.world.modules.get("M01")
         if binding is None:

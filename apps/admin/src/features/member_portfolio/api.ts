@@ -1,4 +1,4 @@
-import type { Workspace, WorkspaceSummary } from "./types";
+import type { WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceSummary } from "./types";
 
 const BASE = "/api/v1/member-portfolio-workspaces";
 
@@ -31,6 +31,17 @@ export class MemberPortfolioApi {
     return this.request<{ items: WorkspaceSummary[]; next_cursor: string | null }>(
       cursor ? `?cursor=${encodeURIComponent(cursor)}` : "",
     );
+  }
+
+  listWithdrawable(cursor?: string) {
+    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+    return this.request<WithdrawalPage>(`/withdrawable-authorizations${query}`);
+  }
+
+  withdraw(row: WithdrawableAuthorization, policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256">, key: string) {
+    return this.mutate(row.contract_id, "/authorization", row.version, key, {
+      scopes: [], policy_version: policy.policy_version, policy_sha256: policy.policy_sha256,
+    });
   }
 
   get(contract: string) {

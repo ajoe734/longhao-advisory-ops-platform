@@ -658,6 +658,7 @@
       "expected": "缺少有效權益、用途或 Profile 版本時拒絕；授權版本與來源可追溯；撤回後唯讀 binding 即時失效",
       "operation_ids": [
         "list_member_portfolio_workspaces",
+        "list_member_portfolio_withdrawable_authorizations",
         "get_member_portfolio_workspace",
         "set_member_portfolio_authorization",
         "bind_member_portfolio_source"
@@ -675,7 +676,8 @@
       "required_evidence": [
         "角色化 HTTP 及 binding 查詢證據",
         "Profile 版本、有效權益與撤回履歷",
-        "跨會員及跨租戶負向回應"
+        "跨會員及跨租戶負向回應",
+        "停止展示或停用權益後，本人從最小撤回清單讀取版次並撤回"
       ]
     },
     {

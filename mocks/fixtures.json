@@ -4342,5 +4342,16 @@
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
     }
+  },
+  "list_member_portfolio_withdrawable_authorizations": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "policy_version": "synthetic_policy_version",
+      "policy_sha256": "244cd4975fd48bba5efc79ea1b1b5f72e73843237b2d2049ce96356da4d51de2"
+    }
   }
 }

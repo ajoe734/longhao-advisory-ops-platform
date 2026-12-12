@@ -28,3 +28,22 @@ test("server refusal stays actionable rather than turning into an empty workspac
     error instanceof MemberWorkspaceError && error.status === 412 && error.code === "STALE_AGGREGATE_VERSION"
   ));
 });
+
+test("withdrawal uses the independent discovery path and sends only empty scopes with its version", async () => {
+  const calls = [];
+  const contract = "9d4b028d-9869-422c-8268-412424d707ac";
+  const policy = { policy_version: "synthetic-v1", policy_sha256: "a".repeat(64) };
+  const api = new MemberPortfolioApi(async (url, options) => {
+    calls.push({ url, options });
+    return Response.json({
+      ...policy, items: [{ contract_id: contract, version: 7, authorization_version: 2 }], next_cursor: null,
+    });
+  });
+  const page = await api.listWithdrawable();
+  await api.withdraw(page.items[0], page, "withdrawal-0001");
+  assert.equal(calls[0].url, "/api/v1/member-portfolio-workspaces/withdrawable-authorizations");
+  assert.equal(calls[1].url, `/api/v1/member-portfolio-workspaces/${contract}/authorization`);
+  assert.equal(calls[1].options.headers["If-Match"], '"7"');
+  assert.equal(calls[1].options.headers["Idempotency-Key"], "withdrawal-0001");
+  assert.deepEqual(JSON.parse(calls[1].options.body), { ...policy, scopes: [] });
+});

@@ -2693,5 +2693,21 @@
     "status": 200,
     "compare_and_set": false,
     "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/member-portfolio-workspaces/withdrawable-authorizations",
+    "operation_id": "list_member_portfolio_withdrawable_authorizations",
+    "request": null,
+    "response": "MemberWithdrawableAuthorizations",
+    "summary": "列出本人仍可撤回的資料授權版本",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
   }
 ]

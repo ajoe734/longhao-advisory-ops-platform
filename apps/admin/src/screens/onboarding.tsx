@@ -215,7 +215,7 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
 export function EntitlementsScreen(props: ScreenProps) {
   const roles = props.identity?.roles ?? [];
   if (roles.some((role) => ["member", "member_portfolio_advisor", "member_portfolio_supervisor"].includes(role))) {
-    return <MemberPortfolioScreen key={props.identity?.key} fetcher={props.fetcher} />;
+    return <MemberPortfolioScreen key={props.identity?.key} fetcher={props.fetcher} showWithdrawal={roles.includes("member")} />;
   }
   return <EntitlementDirectory fetcher={props.fetcher} />;
 }

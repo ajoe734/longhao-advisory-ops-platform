@@ -19,7 +19,7 @@ from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_
 from longhao_platform.synthetic_world import existing_world
 from modules.member_portfolio.ports import MemberDecisionReference, MemberSourceSnapshot
 from modules.member_portfolio.service import ANALYSIS, EVENT, POLICY_SHA256, POLICY_VERSION, REPORTING
-from modules.member_portfolio.synthetic import SYNTHETIC_MEMBER_SERVICE_CODE
+from modules.member_portfolio.synthetic import SYNTHETIC_MEMBER_SERVICE_CODE, SyntheticMemberEligibility
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "/member-portfolio-workspaces"
@@ -308,3 +308,61 @@ def test_standard_or_unpaid_contract_cannot_open_portfolio(monkeypatch, personal
         inactive = s.call(MEMBER, "GET", route)
         assert inactive.body["status"] == "service_inactive"
         consent(s, route, inactive.etag, expect=(409,))
+
+
+def test_owner_can_discover_and_withdraw_without_service_reads(scenario, validator, monkeypatch):
+    s, runtime, _, entry = scenario
+    route = workspace(entry)
+    workspace_view = s.call(MEMBER, "GET", route)
+    granted = consent(s, route, workspace_view.etag)
+    before = s.call(MEMBER, "GET", route).body
+    entitlement = before["entitlement_id"]
+    proof = s.asset("synthetic withdrawal after suspension").asset_id
+    row = next(row for row in s.call("contract-operator", "GET", f"/customers/{entry['customer_id']}/entitlements").body["items"]
+               if row["id"] == entitlement)
+    s.call("contract-supervisor", "POST", f"/entitlements/{entitlement}/suspension", {
+        "reason_code": "synthetic_withdrawal_check", "evidence_ref": proof,
+    }, etag=f'"{row["version"]}"')
+    assert s.call(MEMBER, "GET", route).body["status"] == "service_inactive"
+
+    # Only the M02 ownership port and Member authorization state may be used.
+    def unavailable(*_args):
+        pytest.fail("withdrawal must not use service eligibility or Profile reads")
+
+    monkeypatch.setattr(SyntheticMemberEligibility, "contracts", unavailable)
+    monkeypatch.setattr(SyntheticMemberEligibility, "contract", unavailable)
+    monkeypatch.setattr(SyntheticMemberEligibility, "profile_version", unavailable)
+    withdrawal_url = BASE + "/withdrawable-authorizations"
+    projected = s.call(MEMBER, "GET", withdrawal_url).body
+    validate(validator, "MemberWithdrawableAuthorizations", projected)
+    assert set(projected) == {"items", "next_cursor", "policy_version", "policy_sha256"}
+    assert projected["items"] == [{
+        "contract_id": entry["contract_id"], "version": granted.body["version"],
+        "authorization_version": before["authorization"]["version"], "scopes": [REPORTING, ANALYSIS],
+    }]
+    assert s.call("member-b", "GET", withdrawal_url).body["items"] == []
+    s.call(ADVISOR, "GET", withdrawal_url, expect=(403,))
+    s.call(SUPERVISOR, "GET", withdrawal_url, expect=(403,))
+    s.call(MEMBER, "GET", withdrawal_url, headers=auth(MEMBER, other_tenant=True), expect=(404,))
+    s.call(MEMBER, "GET", withdrawal_url + "?limit=0", expect=(422,))
+
+    selected = projected["items"][0]
+    command = {"scopes": [], "policy_version": projected["policy_version"], "policy_sha256": projected["policy_sha256"]}
+    etag = f'"{selected["version"]}"'
+    s.call("member-b", "POST", route + "/authorization", command, etag=etag, expect=(404,))
+    # Even a different verified identity mapped to the same customer cannot change this grant.
+    s.world.link_customer(s.actor("member-b"), entry["customer_id"])
+    assert s.call("member-b", "GET", withdrawal_url).body["items"] == []
+    s.call("member-b", "POST", route + "/authorization", command, etag=etag, expect=(404,))
+    s.call(MEMBER, "POST", route + "/authorization", command, etag=etag,
+           headers=auth(MEMBER, other_tenant=True), expect=(404,))
+    s.call(MEMBER, "POST", route + "/authorization", command,
+           etag=f'"{selected["version"] - 1}"', expect=(412,))
+
+    replay_key = {"Idempotency-Key": "withdrawal-owner-check-001"}
+    result = s.call(MEMBER, "POST", route + "/authorization", command, etag=etag, headers=replay_key)
+    replay = s.call(MEMBER, "POST", route + "/authorization", command, etag=etag, headers=replay_key)
+    assert replay.body == result.body and result.body["version"] == selected["version"] + 1
+    assert s.call(MEMBER, "GET", withdrawal_url).body["items"] == []
+    assert any(row.action == "set_member_portfolio_authorization" and row.classification == "personal"
+               for row in runtime.store.audits())
