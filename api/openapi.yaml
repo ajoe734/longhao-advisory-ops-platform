@@ -847,6 +847,259 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ConsentRequest'
+  /customers/{customer_id}/360:
+    get:
+      operationId: get_customer_360
+      summary: 按權限彙整客戶 Profile、契約、訊號、服務與財務摘要
+      tags:
+      - M01
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: customer_id
+        required: true
+        schema: *id001
+      x-module: M01
+      x-allowed-roles:
+      - cms_operator
+      - cms_supervisor
+      - kyc_reviewer
+      - suitability_reviewer
+      - contract_operator
+      - contract_supervisor
+      - company_acceptor
+      - finance_operator
+      - finance_checker
+      - internal_auditor
+      - platform_admin
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m01.get_customer_360
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Customer360'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /webhooks/legendflow/registrations:
+    post:
+      operationId: receive_legendflow_registration
+      summary: 接收可重播的 LegendFlow 註冊、授權與附件版本，並以已驗證身分建立或解析客戶
+      tags:
+      - M01
+      security:
+      - integrationSignature: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/WebhookTimestamp'
+      - $ref: '#/components/parameters/WebhookNonce'
+      - $ref: '#/components/parameters/IntegrationKeyId'
+      x-module: M01
+      x-allowed-roles:
+      - legendflow_adapter
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m01.receive_legendflow_registration
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LegendFlowRegistration'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LegendFlowRegistrationIngress'
+  /legendflow/registrations/{registration_id}:
+    get:
+      operationId: get_legendflow_registration
+      summary: 取得註冊同步狀態與不可變來源版本
+      tags:
+      - M01
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: registration_id
+        required: true
+        schema: *id001
+      x-module: M01
+      x-allowed-roles:
+      - cms_operator
+      - cms_supervisor
+      - kyc_reviewer
+      - suitability_reviewer
+      - internal_auditor
+      - platform_admin
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m01.get_legendflow_registration
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LegendFlowRegistration'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /legendflow/registrations/{registration_id}/correction-requests:
+    post:
+      operationId: request_legendflow_correction
+      summary: 將資料不一致的更正要求安全回傳 LegendFlow，保留原始答案
+      tags:
+      - M01
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: registration_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M01
+      x-allowed-roles:
+      - cms_operator
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m01.request_legendflow_correction
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RegistrationCorrectionRequest'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LegendFlowCorrectionRequest'
   /contract-packages:
     post:
       operationId: create_contract_package
@@ -11956,6 +12209,260 @@ paths:
           $ref: '#/components/responses/Error429'
         '503':
           $ref: '#/components/responses/Error503'
+  /decision-events:
+    post:
+      operationId: ingest_decision_event
+      summary: 驗證並接收 Pantheon 模型或會員專屬決策
+      tags:
+      - M05
+      security:
+      - integrationSignature: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/WebhookTimestamp'
+      - $ref: '#/components/parameters/WebhookNonce'
+      - $ref: '#/components/parameters/IntegrationKeyId'
+      x-module: M05
+      x-allowed-roles:
+      - pantheon_adapter
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.ingest_decision_event
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionIntakeReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionEventInput'
+  /decision-cases:
+    get:
+      operationId: list_decision_cases
+      summary: 查詢授權範圍內的決策事件
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: query
+        name: q
+        schema:
+          type: string
+          maxLength: 100
+      - in: query
+        name: portfolio_kind
+        schema:
+          type: string
+          enum:
+          - model
+          - member
+      - in: query
+        name: review_case_id
+        schema:
+          type: string
+          format: uuid
+      - in: query
+        name: after_id
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/Limit'
+      x-module: M05
+      x-allowed-roles:
+      - analyst
+      - analyst_reviewer
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.list_decision_cases
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionInboxPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /decision-cases/{decision_case_id}:
+    get:
+      operationId: get_decision_case
+      summary: 讀取決策、驗證證據、異常隔離與可引用正式研究
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: decision_case_id
+        required: true
+        schema: *id001
+      x-module: M05
+      x-allowed-roles:
+      - analyst
+      - analyst_reviewer
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.get_decision_case
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /decision-cases/{decision_case_id}/actions:
+    post:
+      operationId: act_on_decision_case
+      summary: 接案、補件、退回或交接實際覆核案件
+      tags:
+      - M05
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: decision_case_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M05
+      x-allowed-roles:
+      - analyst
+      - research_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m05.act_on_decision_case
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecisionCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DecisionInboxAction'
 components:
   securitySchemes:
     staffBearer:
@@ -12767,6 +13274,372 @@ components:
       - granted
       - recorded_at
       - evidence_asset_id
+    LegendFlowRegistrationAttachment:
+      type: object
+      additionalProperties: false
+      properties:
+        asset_id: *id001
+        attachment_version: *id007
+        sha256: *id006
+        media_type:
+          type: string
+          enum:
+          - application/pdf
+          - application/json
+          - text/plain
+          - image/jpeg
+          - image/png
+        readable: *id002
+      required:
+      - asset_id
+      - attachment_version
+      - sha256
+      - media_type
+      - readable
+    LegendFlowRegistrationConsent:
+      type: object
+      additionalProperties: false
+      properties:
+        purpose:
+          type: string
+          enum:
+          - privacy
+          - electronic_signing
+          - suitability_declaration
+        document_version:
+          type: string
+          maxLength: 80
+        document_sha256: *id006
+        granted: *id002
+        evidence_asset_id: *id001
+      required:
+      - purpose
+      - document_version
+      - document_sha256
+      - granted
+      - evidence_asset_id
+    LegendFlowRegistrationIngress:
+      type: object
+      additionalProperties: false
+      properties:
+        event_id: *id001
+        registration_id: *id001
+        customer_id: *id001
+        verified_identity_proof_ref: *id001
+        event_version: *id007
+        submission_state:
+          type: string
+          enum:
+          - unsubmitted
+          - submitted
+          - sync_failed
+        occurred_at: *id005
+        reason_code:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        answers_version:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        answer_snapshot_asset_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        answer_sha256:
+          anyOf:
+          - *id006
+          - type: 'null'
+        attachments:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegendFlowRegistrationAttachment'
+          minItems: 0
+          maxItems: 30
+        consents:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegendFlowRegistrationConsent'
+          minItems: 0
+          maxItems: 10
+      required:
+      - event_id
+      - registration_id
+      - verified_identity_proof_ref
+      - event_version
+      - submission_state
+      - occurred_at
+      allOf:
+      - if:
+          properties:
+            submission_state:
+              const: submitted
+          required:
+          - submission_state
+        then:
+          required:
+          - answers_version
+          - answer_snapshot_asset_id
+          - answer_sha256
+    LegendFlowRegistration:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        tenant_id: *id001
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        customer_id: *id001
+        event_id: *id001
+        event_version: *id007
+        submission_state:
+          type: string
+          enum:
+          - unsubmitted
+          - submitted
+          - sync_failed
+        state:
+          type: string
+          enum:
+          - unsubmitted
+          - sync_failed
+          - attachment_unreadable
+          - data_inconsistent
+          - validated
+        occurred_at: *id005
+        reason_code:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        answers_version:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        answer_snapshot_asset_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        answer_sha256:
+          anyOf:
+          - *id006
+          - type: 'null'
+        attachments:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              asset_id: *id001
+              attachment_version: *id007
+              sha256: *id006
+              media_type:
+                type: string
+                enum:
+                - application/pdf
+                - application/json
+                - text/plain
+                - image/jpeg
+                - image/png
+              state:
+                type: string
+                enum:
+                - readable
+                - unreadable
+            required:
+            - asset_id
+            - attachment_version
+            - sha256
+            - media_type
+            - state
+          minItems: 0
+          maxItems: 30
+        consents:
+          type: array
+          items:
+            $ref: '#/components/schemas/LegendFlowRegistrationConsent'
+          minItems: 0
+          maxItems: 10
+        inconsistency_codes:
+          type: array
+          items:
+            type: string
+            maxLength: 80
+          minItems: 0
+          maxItems: 30
+        duplicate_review_case_ids:
+          type: array
+          items: *id001
+          minItems: 0
+          maxItems: 30
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - customer_id
+      - event_id
+      - event_version
+      - submission_state
+      - state
+      - occurred_at
+      - attachments
+      - consents
+      - inconsistency_codes
+      - duplicate_review_case_ids
+    LegendFlowCorrectionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        requested_fields:
+          type: array
+          items:
+            type: string
+            maxLength: 80
+          minItems: 1
+          maxItems: 20
+        reason_code:
+          type: string
+          maxLength: 80
+        note:
+          type: string
+          maxLength: 4000
+      required:
+      - requested_fields
+      - reason_code
+    RegistrationCorrectionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        tenant_id: *id001
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            maxLength: 100
+            description: 後端依角色、狀態、資格與SoD計算的operation_id
+          minItems: 0
+          maxItems: 40
+        registration_id: *id001
+        customer_id: *id001
+        original_answers_version:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        requested_fields:
+          type: array
+          items:
+            type: string
+            maxLength: 80
+          minItems: 1
+          maxItems: 20
+        reason_code:
+          type: string
+          maxLength: 80
+        state:
+          type: string
+          enum:
+          - queued
+          - sent
+          - retry
+          - manual_recovery
+        provider_reference:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - registration_id
+      - customer_id
+      - original_answers_version
+      - requested_fields
+      - reason_code
+      - state
+      - provider_reference
+    Customer360Source:
+      type: object
+      additionalProperties: false
+      properties:
+        source:
+          type: string
+          enum:
+          - contracts
+          - profile
+          - portfolios
+          - signals
+          - opportunities
+          - services
+          - finance
+        source_status:
+          type: string
+          enum:
+          - available
+          - degraded
+          - stale
+        last_success_at:
+          anyOf:
+          - *id005
+          - type: 'null'
+        items:
+          anyOf:
+          - type: array
+            items:
+              type: object
+              additionalProperties: true
+            minItems: 0
+            maxItems: 200
+          - type: 'null'
+        error_code:
+          anyOf:
+          - type: string
+            maxLength: 100
+          - type: 'null'
+      required:
+      - source
+      - source_status
+      - last_success_at
+      - items
+      - error_code
+    Customer360:
+      type: object
+      additionalProperties: false
+      properties:
+        customer:
+          $ref: '#/components/schemas/Customer'
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/Customer360Source'
+          minItems: 0
+          maxItems: 10
+      required:
+      - customer
+      - sources
     PackageCreate:
       type: object
       additionalProperties: false
@@ -22617,3 +23490,514 @@ components:
       - field
       - code
       - message
+    DecisionActionCode:
+      type: string
+      enum:
+      - take
+      - request_evidence
+      - return_to_source
+      - reopen
+      - retain_original
+      - link_research
+      - supplement
+      - assign_research
+    DecisionDirection:
+      type: string
+      enum:
+      - entry
+      - increase
+      - decrease
+      - exit
+      - rebalance
+    DecisionPortfolioRef:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - model
+          - member
+        portfolio_ref: &id051
+          type: string
+          pattern: ^[A-Za-z0-9._:-]{1,100}$
+        agent_ref: *id051
+        owner_ref: *id051
+        pool_ref:
+          anyOf:
+          - *id051
+          - type: 'null'
+        agent_ref_version: *id051
+      required:
+      - kind
+      - portfolio_ref
+      - agent_ref
+      - owner_ref
+      - pool_ref
+    DecisionInstrument:
+      type: object
+      additionalProperties: false
+      properties:
+        market: *id051
+        instrument_code: *id051
+      required:
+      - market
+      - instrument_code
+    DecisionHolding:
+      type: object
+      additionalProperties: false
+      properties:
+        instrument:
+          $ref: '#/components/schemas/DecisionInstrument'
+        weight_pct: *id011
+      required:
+      - instrument
+      - weight_pct
+    DecisionHoldingChange:
+      type: object
+      additionalProperties: false
+      properties:
+        instrument:
+          $ref: '#/components/schemas/DecisionInstrument'
+        before_pct: *id011
+        after_pct: *id011
+        delta_pct: *id011
+      required:
+      - instrument
+      - before_pct
+      - after_pct
+      - delta_pct
+    DecisionEvidenceRef:
+      type: object
+      additionalProperties: false
+      properties:
+        asset_id: *id001
+        sha256: *id006
+      required:
+      - asset_id
+      - sha256
+    DecisionEventInput:
+      type: object
+      additionalProperties: false
+      properties:
+        schema_version:
+          type: string
+          enum:
+          - '1.0'
+        event_id: *id001
+        event_version: *id007
+        payload_sha256: *id006
+        portfolio:
+          $ref: '#/components/schemas/DecisionPortfolioRef'
+        instrument:
+          $ref: '#/components/schemas/DecisionInstrument'
+        decision_type:
+          $ref: '#/components/schemas/DecisionDirection'
+        rationale:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        data_at: *id005
+        decided_at: *id005
+        executed_at:
+          anyOf:
+          - *id005
+          - type: 'null'
+        research_at:
+          anyOf:
+          - *id005
+          - type: 'null'
+        before:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionHolding'
+          minItems: 0
+          maxItems: 200
+        after:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionHolding'
+          minItems: 0
+          maxItems: 200
+        evidence:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionEvidenceRef'
+          minItems: 1
+          maxItems: 30
+      required:
+      - schema_version
+      - event_id
+      - event_version
+      - payload_sha256
+      - portfolio
+      - instrument
+      - decision_type
+      - rationale
+      - data_at
+      - decided_at
+      - executed_at
+      - research_at
+      - before
+      - after
+      - evidence
+      description: SHA-256 為去除 payload_sha256 後的 UTF-8 JSON 雜湊，鍵排序、無額外空白且保留 Unicode。
+    DecisionIntakeReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        decision_case_id: *id001
+        event_id: *id001
+        payload_sha256: *id006
+        status:
+          type: string
+          enum:
+          - accepted
+          - duplicate
+        received_at: *id005
+      required:
+      - decision_case_id
+      - event_id
+      - payload_sha256
+      - status
+      - received_at
+    DecisionFormalResearch:
+      type: object
+      additionalProperties: false
+      properties:
+        report_id: *id001
+        report_version_id: *id001
+        publication_id: *id001
+        title:
+          type: string
+          maxLength: 300
+        version_number: *id007
+        report_content_sha256: *id006
+        signed_at: *id005
+        published_at: *id005
+      required:
+      - report_id
+      - report_version_id
+      - publication_id
+      - title
+      - version_number
+      - report_content_sha256
+      - signed_at
+      - published_at
+    DecisionConflict:
+      type: object
+      additionalProperties: false
+      properties:
+        payload_sha256: *id006
+        event_version: *id007
+        received_at: *id005
+        resolved_at:
+          anyOf:
+          - *id005
+          - type: 'null'
+      required:
+      - payload_sha256
+      - event_version
+      - received_at
+      - resolved_at
+    DecisionTimelineEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - receive
+          - quarantine
+          - take
+          - request_evidence
+          - return_to_source
+          - reopen
+          - retain_original
+          - link_research
+          - supplement
+          - assign_research
+        actor_id: *id001
+        actor_role: &id052
+          type: string
+          enum:
+          - pantheon_adapter
+          - analyst
+          - research_supervisor
+        next_role:
+          anyOf:
+          - *id052
+          - type: 'null'
+        reason:
+          anyOf:
+          - type: string
+            maxLength: 1000
+          - type: 'null'
+        recorded_at: *id005
+        correlation_id: *id001
+      required:
+      - action
+      - actor_id
+      - actor_role
+      - next_role
+      - reason
+      - recorded_at
+      - correlation_id
+    DecisionInboxAction:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          $ref: '#/components/schemas/DecisionActionCode'
+        reason:
+          type: string
+          minLength: 1
+          maxLength: 1000
+        report_version_id: *id001
+        analyst_id: *id001
+      required:
+      - action
+      - reason
+    DecisionCaseSummary:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        event_id: *id001
+        portfolio:
+          $ref: '#/components/schemas/DecisionPortfolioRef'
+        instrument:
+          $ref: '#/components/schemas/DecisionInstrument'
+        state: &id053
+          type: string
+          enum:
+          - received
+          - opened
+          - needs_evidence
+          - returned
+          - handed_off
+        decided_at: *id005
+        received_at: *id005
+        review_case_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        conflict_pending: *id002
+        decision_type:
+          $ref: '#/components/schemas/DecisionDirection'
+        primary_change:
+          $ref: '#/components/schemas/DecisionHoldingChange'
+        linked_report_version_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - id
+      - event_id
+      - portfolio
+      - instrument
+      - state
+      - decided_at
+      - received_at
+      - review_case_id
+      - conflict_pending
+      - decision_type
+      - primary_change
+      - linked_report_version_id
+    DecisionMemberBinding:
+      type: object
+      additionalProperties: false
+      properties:
+        member_id: *id001
+        customer_id: *id001
+        approved_agent_ref: *id051
+        approved_agent_version: *id051
+        authorization_id: *id001
+        authorization_version: *id007
+        profile_id: *id001
+        profile_version: *id007
+        entitlement_id: *id001
+        entitlement_version: *id007
+      required:
+      - member_id
+      - customer_id
+      - approved_agent_ref
+      - approved_agent_version
+      - authorization_id
+      - authorization_version
+      - profile_id
+      - profile_version
+      - entitlement_id
+      - entitlement_version
+    DecisionSourceQuarantine:
+      type: object
+      additionalProperties: false
+      properties:
+        event_id: *id001
+        payload_sha256: *id006
+        reason_code:
+          type: string
+          enum:
+          - DECISION_MEMBER_BINDING_MISSING
+          - DECISION_MEMBER_BINDING_MISMATCH
+          - DECISION_MEMBER_BINDING_INACTIVE
+        received_at: *id005
+        resolved_at:
+          anyOf:
+          - *id005
+          - type: 'null'
+        correlation_id: *id001
+      required:
+      - event_id
+      - payload_sha256
+      - reason_code
+      - received_at
+      - resolved_at
+      - correlation_id
+    DecisionInboxPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionCaseSummary'
+          minItems: 0
+          maxItems: 200
+        next_after_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        source_quarantine:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionSourceQuarantine'
+          minItems: 0
+          maxItems: 50
+        counts:
+          type: object
+          additionalProperties: false
+          properties:
+            pending:
+              type: integer
+              minimum: 0
+            needs_evidence:
+              type: integer
+              minimum: 0
+            returned:
+              type: integer
+              minimum: 0
+            quarantined:
+              type: integer
+              minimum: 0
+          required:
+          - pending
+          - needs_evidence
+          - returned
+          - quarantined
+      required:
+      - items
+      - next_after_id
+      - source_quarantine
+      - counts
+    DecisionCase:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        tenant_id: *id001
+        version: *id007
+        created_at: *id005
+        updated_at: *id005
+        allowed_actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionActionCode'
+          minItems: 0
+          maxItems: 8
+        state: *id053
+        event:
+          $ref: '#/components/schemas/DecisionEventInput'
+        received_at: *id005
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionHoldingChange'
+          minItems: 1
+          maxItems: 400
+        owner_actor_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        candidate_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        review_case_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        linked_research:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionFormalResearch'
+          - type: 'null'
+        assigned_analyst_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        eligible_analysts:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              actor_id: *id001
+              label:
+                type: string
+                maxLength: 100
+            required:
+            - actor_id
+            - label
+          minItems: 0
+          maxItems: 50
+        formal_research:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionFormalResearch'
+          minItems: 0
+          maxItems: 50
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionConflict'
+        member_binding:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionMemberBinding'
+          - type: 'null'
+        conflict_pending: *id002
+        timeline:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionTimelineEntry'
+      required:
+      - id
+      - tenant_id
+      - version
+      - created_at
+      - updated_at
+      - allowed_actions
+      - state
+      - event
+      - received_at
+      - changes
+      - owner_actor_id
+      - candidate_id
+      - review_case_id
+      - linked_research
+      - assigned_analyst_id
+      - eligible_analysts
+      - formal_research
+      - conflicts
+      - member_binding
+      - conflict_pending
+      - timeline
