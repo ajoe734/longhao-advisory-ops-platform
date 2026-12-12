@@ -742,6 +742,40 @@ for row in OPS:
 # Closed envelope for RFC9457-style domain problems.
 add('Problem',{'type':{'type':'string','format':'uri'},'title':string(maxlen=200),'status':{'type':'integer','minimum':400,'maximum':599},'detail':string(maxlen=2000),'instance':string(maxlen=500),'code':string(maxlen=100),'correlation_id':U,'retryable':B,'field_errors':arr(ref('FieldError'),0,100),'current_version':nullable(POS)},['type','title','status','code','correlation_id','retryable'])
 add('FieldError',{'field':string(maxlen=200),'code':string(maxlen=100),'message':string(maxlen=300)})
+# UX4-OPS cross-domain operations view, catalogued under M14 controls.
+RECOVERY_KIND = enum('signature','delivery','refund')
+RECOVERY_STATE = enum('waiting','unknown','failed','succeeded','closed')
+RECOVERY_ACTION = enum('query_original','handoff')
+RECOVERY_REASON = enum('callback_evidence_required','provider_confirmation_required','domain_follow_up')
+RECOVERY_ROLE = enum('analyst_signer','compliance_reviewer','delivery_operator','finance_operator','finance_checker')
+add('RecoveryReceipt',{'kind':enum('callback','attempt'),'ref':string(maxlen=160),'state':string(maxlen=80),'at':T})
+add('RecoveryLookup',{'state':RECOVERY_STATE,'provider_ref':nullable(string(maxlen=160)),'unavailable':B,'at':T,'correlation_id':U})
+add('RecoveryTimelineEntry',{'id':U,'action':RECOVERY_ACTION,'actor_id':U,'actor_role':RECOVERY_ROLE,
+    'assigned_role':nullable(RECOVERY_ROLE),'reason':nullable(RECOVERY_REASON),'at':T,'correlation_id':U,'observation':nullable(RECOVERY_STATE)})
+RECOVERY_SUMMARY = {'id':U,'kind':RECOVERY_KIND,'related_id':U,'state':RECOVERY_STATE,
+    'domain_state':string(maxlen=80),'version':POS,'provider':nullable(string(maxlen=160)),
+    'provider_ref':nullable(string(maxlen=160)),'lookup_key_sha256':nullable(SHA),'correlation_id':nullable(U),
+    'started_at':T,'wait_seconds':{'type':'integer','minimum':0},'last_receipt':nullable(ref('RecoveryReceipt')),
+    'last_lookup':nullable(ref('RecoveryLookup')),'responsible_role':nullable(RECOVERY_ROLE),'allowed_actions':arr(RECOVERY_ACTION,0,2)}
+add('RecoverySummary',RECOVERY_SUMMARY)
+add('RecoveryCase',{**RECOVERY_SUMMARY,'timeline':{'type':'array','items':ref('RecoveryTimelineEntry')}})
+add('RecoveryInboxPage',{'items':arr(ref('RecoverySummary'),0,200),'next_after':nullable(string(maxlen=70)),
+    'counts':obj({state:{'type':'integer','minimum':0} for state in ('waiting','unknown','failed','succeeded','closed')})})
+add('RecoveryAction',{'action':RECOVERY_ACTION,'reason':nullable(RECOVERY_REASON)},['action'])
+RECOVERY_READ_ROLES = 'analyst_signer,analyst_reviewer,compliance_reviewer,delivery_operator,finance_operator,finance_checker'
+RECOVERY_WRITE_ROLES = 'analyst_signer,compliance_reviewer,delivery_operator,finance_operator,finance_checker'
+RECOVERY_KIND_PARAM = {'name':'kind','in':'query','required':True,'schema':RECOVERY_KIND}
+op('M14','get','/operations/recovery','list_provider_recovery_cases',None,'RecoveryInboxPage','分域查詢原簽章、投遞及退款的外部狀態',
+    RECOVERY_READ_ROLES,etag=False,skip_auto_page=True,extra_params=[
+        {**RECOVERY_KIND_PARAM,'required':False},{'name':'state','in':'query','schema':RECOVERY_STATE},
+        {'name':'q','in':'query','schema':string(maxlen=160)},{'name':'after','in':'query','schema':string(maxlen=70)},
+        {'$ref':'#/components/parameters/Limit'},
+    ],description='依原業務角色與租戶讀取已送出的原物件；各域權限互不傳遞。')
+op('M14','get','/operations/recovery/{original_id}','get_provider_recovery_case',None,'RecoveryCase','查詢原業務狀態、回執及異常處理紀錄',
+    RECOVERY_READ_ROLES,extra_params=[RECOVERY_KIND_PARAM],description='只回傳原物件與最小必要證據，無連線憑證、目的地或原始 payload。')
+op('M14','post','/operations/recovery/{original_id}/actions','act_on_provider_recovery_case','RecoveryAction','RecoveryCase',
+    '查詢原筆 provider 結果或交接人工核對',RECOVERY_WRITE_ROLES,cas=True,extra_params=[RECOVERY_KIND_PARAM],
+    description='只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。')
 # UX4-DECISION local Pantheon bridge, separate from existing candidate input.
 DECISION_KIND = enum('model','member')
 DECISION_STATE = enum('received','opened','needs_evidence','returned','handed_off')
@@ -975,6 +1009,11 @@ evt('kyc.refresh_required','M03','M01,M02,M10','kyc_submission',{'customer_id':U
 evt('finance.payment_failed','M14','M10','payment',{'payment_id':U,'application_id':U,'customer_id':U,'retry_allowed':B,'customer_safe_reason_code':enum('payment_incomplete','payment_not_authorized','payment_provider_unavailable')},'customer_confidential')
 evt('contract.service_ended','M02','M11,M10,M14','contract_service',{'contract_service_id':U,'contract_id':U,'customer_id':U,'ended_at':T},'customer_confidential','單一服務終止；M11需重新查全部付費服務，不能據此直接判定全部中斷。')
 evt(audit_event,'M14','','audit_plan',{'audit_plan_id':U,'focus_id':nullable(U),'action':enum('create','approve','sample','seal','workpaper','finding','remediate','return','close','report')},purpose='UC-20 計畫稽核索引；事件只含識別碼與動作。')
+evt('operations.recovery_recorded','M14','','provider_recovery',{
+ 'original_id':U,'kind':enum('signature','delivery','refund'),'action':enum('query_original','handoff'),
+ 'state':enum('waiting','unknown','failed','succeeded','closed'),
+ 'responsible_role':nullable(enum('compliance_reviewer','delivery_operator','finance_checker')),'observed_at':T,
+},'internal','UC-21 安全恢復查原與責任交接的最小必要索引；不含 provider key、憑證或原始 payload。')
 evt(compliance_material_event,'M14','','compliance_material',{'compliance_material_id':U,'revision':POS,'revision_sha256':SHA,'action':enum('create','revise','submit','approve','return','withdraw','use'),'use_id':nullable(U)},purpose='UC-18 素材變動與合成使用證據索引；無外部觸達。')
 evt(compliance_policy_event,'M14','','compliance_policy',{'compliance_policy_id':U,**policy_target,**material_target,'action':enum('propose','approve','return'),'company_status':enum('TBD')},purpose='UC-18 制度演練證據；不授權正式顯示或啟用。')
 envelope={
@@ -1029,7 +1068,7 @@ for e in EV:
  ex=sample(sch);ex['event_id']=str(uuid.uuid5(uuid.NAMESPACE_URL,e['event_type']))
  if e['optional_fields']:
   ex['payload']=sample(obj(e['payload_properties']))
- aggregate_keys={'member_portfolio_workspace':'contract_id','kyc_submission':'submission_id','suitability_assessment':'assessment_id','aml_case':'case_id','business_clearance':'clearance_id','research_candidate':'candidate_id','decision_case':'decision_case_id','maintenance_assignment':'assignment_id','commission_run':'run_id','commission_adjustment':'adjustment_id','service_case':'case_id','revenue_recognition':'recognition_id','accounting_export':'export_id','service_response':'response_id'}
+ aggregate_keys={'member_portfolio_workspace':'contract_id','kyc_submission':'submission_id','suitability_assessment':'assessment_id','aml_case':'case_id','business_clearance':'clearance_id','research_candidate':'candidate_id','decision_case':'decision_case_id','maintenance_assignment':'assignment_id','commission_run':'run_id','commission_adjustment':'adjustment_id','service_case':'case_id','revenue_recognition':'recognition_id','accounting_export':'export_id','service_response':'response_id','provider_recovery':'original_id'}
  aggregate_key=aggregate_keys.get(e['aggregate_type'],e['aggregate_type']+'_id')
  if aggregate_key in ex['payload']:ex['aggregate_id']=ex['payload'][aggregate_key]
  ex['idempotency_key']=e['event_type']+':synthetic-1'

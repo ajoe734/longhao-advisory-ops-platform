@@ -1,0 +1,220 @@
+"""Investigation history without authority to execute the underlying transactions."""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import datetime
+from hashlib import sha256
+from typing import Any, Callable
+from uuid import UUID, uuid4
+
+from longhao_platform.bus import HandlerSpec
+from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
+from modules.report_signature.domain import wire_time
+
+from .sources import HANDOFF_ROLES, READ_ROLES, WRITE_ROLES, Observation, Original, RecoverySources
+
+
+RECOVERY_AGGREGATE = "provider_recovery"
+RECOVERY_COMMAND = "m14.act_on_provider_recovery_case"
+RECOVERY_WRITERS = frozenset().union(*WRITE_ROLES.values())
+
+
+@dataclass
+class Investigation:
+    timeline: list[dict[str, Any]] = field(default_factory=list)
+    last_lookup: dict[str, Any] | None = None
+    handed_off: bool = False
+    observed_ambiguity: bool = False
+
+
+class RecoveryWorkbench:
+    """Persist only operator observations; never recreate the original transaction."""
+
+    def __init__(self, runtime: Any, sources: RecoverySources, *, clock: Callable[[], datetime] = utc_now) -> None:
+        self.runtime = runtime
+        self.sources = sources
+        self._clock = clock
+        runtime.commands.register(HandlerSpec(
+            RECOVERY_COMMAND, RECOVERY_AGGREGATE, "M14", RECOVERY_WRITERS, self._handle_command,
+        ))
+
+    @staticmethod
+    def _authorize(principal: Principal, kind: str | None = None) -> None:
+        roles = READ_ROLES[kind] if kind else frozenset().union(*READ_ROLES.values())
+        if not principal.enabled or principal.actor_type != "human" or principal.roles.isdisjoint(roles):
+            raise PlatformError(403, "RECOVERY_ACCESS_DENIED", "請使用有該業務範圍的工作身分。")
+
+    def _original(self, principal: Principal, kind: str, original_id: str, now: datetime) -> Original:
+        self._authorize(principal, kind)
+        rows = self.sources.read(principal, kind, now, original_id)
+        if not rows:
+            raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
+        return rows[0]
+
+    def _investigation(self, principal: Principal, original: Original) -> tuple[Investigation, int]:
+        row = self.runtime.store.aggregate(principal.tenant_id, RECOVERY_AGGREGATE, UUID(original.id))
+        if row is None:
+            return Investigation(), 0
+        if row.state.get("kind") != original.kind:
+            raise PlatformError(409, "RECOVERY_ORIGINAL_KIND_CONFLICT", "原物件已被不同業務類型使用。")
+        return Investigation(
+            timeline=list(row.state.get("timeline", [])), last_lookup=row.state.get("last_lookup"),
+            handed_off=bool(row.state.get("handed_off")), observed_ambiguity=bool(row.state.get("observed_ambiguity")),
+        ), row.version
+
+    def list(
+        self, principal: Principal, kind: str | None, status: str | None, q: str, after: str | None, limit: int,
+    ) -> dict[str, Any]:
+        self._authorize(principal, kind)
+        now = self._clock()
+        rows = []
+        for source_kind in (kind,) if kind else READ_ROLES:
+            for source in self.sources.read(principal, source_kind, now):
+                info, version = self._investigation(principal, source)
+                if source.state in {"succeeded", "closed"} and not source.prior_anomaly and not info.timeline:
+                    continue
+                summary = self._view(source, info, principal, now, version=version, detail=False)
+                if (status and status != summary["state"]) or q and not any(
+                    q in (value or "").casefold()
+                    for value in (source.id, source.related_id, source.correlation_id, source.reference, source.provider)
+                ):
+                    continue
+                rows.append(summary)
+        rows.sort(key=lambda item: (item["started_at"], item["kind"], item["id"]), reverse=True)
+        counts = {state: sum(row["state"] == state for row in rows)
+                  for state in ("waiting", "unknown", "failed", "succeeded", "closed")}
+        if after:
+            index = next((i for i, row in enumerate(rows) if f"{row['kind']}:{row['id']}" == after), None)
+            if index is None:
+                raise PlatformError(422, "RECOVERY_CURSOR_INVALID", "請以相同篩選重新載入佇列。")
+            rows = rows[index + 1:]
+        page = rows[:limit]
+        next_after = f"{page[-1]['kind']}:{page[-1]['id']}" if len(rows) > limit else None
+        return {"items": page, "counts": counts, "next_after": next_after}
+
+    def get(self, principal: Principal, kind: str, original_id: str) -> dict[str, Any]:
+        now = self._clock()
+        original = self._original(principal, kind, original_id, now)
+        info, version = self._investigation(principal, original)
+        return self._view(original, info, principal, now, version=version)
+
+    def act(
+        self, principal: Principal, kind: str, original_id: str, action: str, reason: str | None,
+        expected_version: int, request_key: str, correlation_id: str,
+    ) -> tuple[dict[str, Any], bool]:
+        if action not in {"query_original", "handoff"}:
+            raise PlatformError(422, "RECOVERY_ACTION_INVALID", "不支援的恢復動作。")
+        if action == "handoff" and reason not in {"callback_evidence_required", "provider_confirmation_required", "domain_follow_up"}:
+            raise PlatformError(422, "RECOVERY_REASON_INVALID", "請選擇交接原因。")
+        if action == "query_original" and reason is not None:
+            raise PlatformError(422, "RECOVERY_REASON_INVALID", "查詢原筆不可帶交接原因。")
+        if expected_version < 1:
+            raise PlatformError(422, "RECOVERY_PRECONDITION_INVALID", "操作版號不正確。")
+        command = Command(
+            RECOVERY_COMMAND, RECOVERY_AGGREGATE, UUID(original_id), expected_version - 1, request_key,
+            {"kind": kind, "action": action, "reason": reason}, UUID(correlation_id),
+        )
+        try:
+            result = self.runtime.commands.execute(command, principal)
+        except PlatformError as exc:
+            # CommandBus already audits its own broad-role denials. The detailed
+            # original-object boundary below is ours, so record only that denial.
+            if exc.status == 403 and exc.code not in {"AUTHORIZATION_DENIED", "ACTOR_DISABLED"}:
+                self.runtime.store.record_denial(command, principal, exc.code)
+            raise
+        return dict(result.response), result.replayed
+
+    def _handle_command(self, state: dict[str, Any] | None, command: Command, principal: Principal) -> HandlerResult:
+        kind, action, reason = command.payload["kind"], command.payload["action"], command.payload.get("reason")
+        now = self._clock()
+        original = self._original(principal, kind, str(command.aggregate_id), now)
+        role = self._action_role(original, principal)
+        if role is None:
+            raise PlatformError(403, "RECOVERY_ACTION_DENIED", "此身分只可讀取原業務結果。")
+        if state is not None and state.get("kind") != original.kind:
+            raise PlatformError(409, "RECOVERY_ORIGINAL_KIND_CONFLICT", "原物件已被不同業務類型使用。")
+        investigation = Investigation(
+            timeline=list((state or {}).get("timeline", [])), last_lookup=(state or {}).get("last_lookup"),
+            handed_off=bool((state or {}).get("handed_off")), observed_ambiguity=bool((state or {}).get("observed_ambiguity")),
+        )
+        if action not in self._actions(original, investigation, role):
+            raise PlatformError(409, "RECOVERY_ACTION_UNAVAILABLE", "請先查詢原筆，或重新載入已完成案件。")
+
+        correlation_id = str(command.correlation_id)
+        if action == "query_original":
+            digest = sha256(f"{principal.tenant_id}:{kind}:{principal.actor_id}:{command.idempotency_key}".encode()).hexdigest()
+            result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id)
+            investigation.last_lookup = self._observation(result, self._clock(), correlation_id)
+            investigation.observed_ambiguity |= result.state != "waiting"
+            # Delivery lookups can apply a receipt in the owning module. Re-read it
+            # before rendering and never recreate the original delivery.
+            original = self._original(principal, kind, str(command.aggregate_id), self._clock())
+        else:
+            investigation.handed_off = True
+
+        investigation.timeline.append({
+            "id": str(uuid4()), "action": action, "actor_id": str(principal.actor_id), "actor_role": role,
+            "assigned_role": HANDOFF_ROLES[kind] if action == "handoff" else None,
+            "reason": reason, "at": wire_time(now), "correlation_id": correlation_id,
+            "observation": investigation.last_lookup["state"] if action == "query_original" else None,
+        })
+        record = {
+            "kind": original.kind, "timeline": investigation.timeline, "last_lookup": investigation.last_lookup,
+            "handed_off": investigation.handed_off, "observed_ambiguity": investigation.observed_ambiguity,
+        }
+        response = self._view(original, investigation, principal, self._clock(), version=command.expected_version + 1)
+        event = PendingEvent("operations.recovery_recorded", {
+            "original_id": original.id, "kind": original.kind, "action": action, "state": response["state"],
+            "responsible_role": response["responsible_role"], "observed_at": wire_time(now),
+        })
+        return HandlerResult(
+            state=record, events=(event,), response=response, classification="internal",
+            changed_fields=("last_lookup" if action == "query_original" else "responsible_role",),
+        )
+
+    @staticmethod
+    def _observation(result: Observation, now: datetime, correlation_id: str) -> dict[str, Any]:
+        return {
+            "state": result.state, "provider_ref": result.provider_ref, "unavailable": result.unavailable,
+            "at": wire_time(now), "correlation_id": correlation_id,
+        }
+
+    @staticmethod
+    def _action_role(original: Original, principal: Principal) -> str | None:
+        return next((
+            role for role in WRITE_ROLES[original.kind] if role in principal.roles
+            and (role != "analyst_signer" or original.owner_actor_id == str(principal.actor_id))
+        ), None)
+
+    @staticmethod
+    def _actions(original: Original, info: Investigation, role: str | None) -> list[str]:
+        if role is None or original.state in {"succeeded", "closed"}:
+            return []
+        actions = ["query_original"]
+        if info.last_lookup is not None and not info.handed_off:
+            actions.append("handoff")
+        return actions
+
+    def _view(
+        self, original: Original, info: Investigation, principal: Principal, now: datetime, *, version: int, detail: bool = True,
+    ) -> dict[str, Any]:
+        role = self._action_role(original, principal)
+        state = original.state
+        if state == "waiting" and info.observed_ambiguity:
+            state = "unknown"
+        terminal = state in {"succeeded", "failed", "closed"}
+        stop = original.updated_at if terminal else now
+        value = {
+            "id": original.id, "kind": original.kind, "related_id": original.related_id, "state": state,
+            "domain_state": original.domain_state, "version": version + 1,
+            "provider": original.provider, "provider_ref": original.reference,
+            "lookup_key_sha256": original.key_fingerprint, "correlation_id": original.correlation_id,
+            "started_at": wire_time(original.started_at), "wait_seconds": max(0, int((stop - original.started_at).total_seconds())),
+            "last_receipt": original.last_receipt, "last_lookup": info.last_lookup,
+            "responsible_role": HANDOFF_ROLES[original.kind] if info.handed_off else None,
+            "allowed_actions": self._actions(original, info, role),
+        }
+        if detail:
+            value["timeline"] = info.timeline
+        return deepcopy(value)

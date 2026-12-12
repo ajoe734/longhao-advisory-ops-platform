@@ -1,3 +1,4 @@
+import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
@@ -248,7 +249,7 @@ function latestResponse(entries: CaseResponseTimelineItem[]): ServiceResponse | 
 }
 
 // ------------------------------------------------------------------- M14
-export function ReconciliationScreen({ fetcher }: ScreenProps) {
+export function ReconciliationScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M14View<M14Page<ReconciliationItem>>>(
@@ -264,10 +265,10 @@ export function ReconciliationScreen({ fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
+  return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
 }
 
-export function RefundScreen({ path, template, fetcher }: ScreenProps) {
+export function RefundScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
@@ -293,7 +294,7 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><RefundList
+  return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><RefundList
     state={list}
     onOpen={(refundId) => navigate(`/finance/refunds/${refundId}`)}
     onReload={reloadList}
@@ -394,10 +395,21 @@ interface WorldStatus {
   relayed_events: number;
   pending_retries: { event_id: string; target: string; attempts: number }[];
   recent_deliveries: { event_type: string; producer: string; target: string; status: string; code: string; at: string }[];
-  failures: { event_type: string | null; target: string; error: string }[];
+  failures: { event_type: string | null; target: string }[];
 }
 
-export function OperationsScreen({ fetcher }: ScreenProps) {
+export function OperationsScreen({ fetcher, identity }: ScreenProps) {
+  const showTelemetry = identity?.roles.some((role) => ["platform_admin", "internal_auditor", "platform_worker"].includes(role));
+  return <>
+    <RecoveryWorkbench key={identity?.actor_id} fetcher={fetcher} roles={identity?.roles ?? []} />
+    {showTelemetry && <details className="panel">
+      <summary>平台事件與背景作業</summary>
+      <OperationsTelemetry fetcher={fetcher} />
+    </details>}
+  </>;
+}
+
+function OperationsTelemetry({ fetcher }: { fetcher: typeof fetch }) {
   const [status, setStatus] = useState<WorldStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = () => fetcher("/internal/platform/world").then(async (response) => {
@@ -416,7 +428,7 @@ export function OperationsScreen({ fetcher }: ScreenProps) {
         <button onClick={() => void load()}>重新整理</button>
       </section>
       {status.failures.length > 0 && (
-        <section className="panel error"><h3>失敗</h3><ul>{status.failures.map((row, index) => <li key={index}>{row.target}：{row.error}</li>)}</ul></section>
+        <section className="panel error"><h3>失敗</h3><ul>{status.failures.map((row, index) => <li key={index}>{row.target} · {row.event_type ?? "背景作業"}</li>)}</ul></section>
       )}
       <section className="panel">
         <h3>最近投遞</h3>
