@@ -306,4 +306,3 @@ def test_catalog_feature_registers_its_style_entrypoint():
     root = PlatformConfig().manifest_path.parents[1]
     feature_entry = root / "apps/admin/src/features/catalog/index.ts"
     assert 'import "./styles.css";' in feature_entry.read_text(encoding="utf-8")
-
