@@ -13,6 +13,7 @@ from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
 from longhao_platform.work_items import list_work_items
 from modules.compliance.entrypoints import dependency as service_capability_dependency
+from modules.people.http import people_router
 
 
 def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
@@ -72,11 +73,20 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         status, body = runtime.readiness(disclose_modules=runtime.config.environment != "production")
         return JSONResponse(status_code=status, content=body)
 
-    if runtime.config.environment != "production" and isinstance(runtime.authenticator, SyntheticAuthenticator):
+    if runtime.config.environment != "production" and isinstance(runtime.base_authenticator, SyntheticAuthenticator):
         # Local/development only: the fixed synthetic markers the admin shell can act as.
         @app.get("/internal/platform/dev-identities", include_in_schema=False)
         async def dev_identities():
-            return {"tenant_id": str(runtime.authenticator.tenant_id()), "items": runtime.authenticator.personas()}
+            authenticator = runtime.base_authenticator
+            identities = authenticator.personas()
+            if runtime.people is not None:
+                for identity in identities:
+                    principal = authenticator.authenticate(Request("GET", "/internal/platform/dev-identities", {
+                        "authorization": identity["authorization"],
+                    }))
+                    current = runtime.people.access_principal(principal)
+                    identity["roles"] = sorted(current.roles)
+            return {"tenant_id": str(authenticator.tenant_id()), "items": identities}
 
     if existing_world(runtime) is not None:
         @app.get("/internal/platform/world", include_in_schema=False)
@@ -141,6 +151,8 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
     async def work_items(request: FastAPIRequest, principal: Principal = Depends(current_principal)):
         """Role-filtered shell read model; module commands remain module-owned."""
         return await list_work_items(runtime, request.app, principal, request.headers.get("authorization"))
+
+    app.include_router(people_router(runtime.people, current_principal), prefix="/api/v1")
 
     capability_gate = Depends(service_capability_dependency(runtime))
     for router in runtime.routers:

@@ -14,6 +14,7 @@ from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import PlatformError, Principal, Request
 from longhao_platform.work_items import DEFAULT_SOURCES, WorkItemSource, register_work_item_source
 from modules.compliance.gate import CompanyApprovalPort, ServiceCapabilityGate
+from modules.people.integration import PeopleAuthenticator, build_people, register_shell_source
 
 
 from longhao_platform.synthetic_identities import (  # constants re-exported for existing callers
@@ -68,7 +69,13 @@ class PlatformRuntime:
     ):
         self.config = config
         self.catalog = catalog
-        self.authenticator = authenticator
+        # Keep the verified issuer adapter separate from the policy-resolved
+        # principal. People changes take effect for every normal HTTP request,
+        # while development identity discovery still reports the issuer's fixed
+        # synthetic credentials.
+        self.base_authenticator = authenticator
+        self.people = build_people(self)
+        self.authenticator = PeopleAuthenticator(authenticator, self.people) if self.people is not None else authenticator
         self.service_capabilities = ServiceCapabilityGate(company_approvals)
         self.store = InMemoryAtomicStore(catalog)
         self.commands = CommandBus(self.store)
@@ -101,6 +108,7 @@ class PlatformRuntime:
             from modules.compliance.http import register as register_compliance
 
             register_audit(runtime)
+            register_shell_source(runtime)
             # UC-18 is a control surface within M14. The safe service gate is
             # available even when production adapters are not configured.
             register_compliance(runtime)
