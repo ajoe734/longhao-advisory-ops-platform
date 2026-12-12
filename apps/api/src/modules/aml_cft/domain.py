@@ -190,6 +190,7 @@ class AmlCaseFile:
     legal_hold_reason_code: str | None = None
     maker_actor_ids: set[str] = field(default_factory=set)
     restricted_notes: list[str] = field(default_factory=list)
+    payment_refs: dict[str, str] = field(default_factory=dict)
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -228,6 +229,13 @@ class AmlCaseAction:
     due_at: datetime | None = None
     evidence_asset_id: str | None = None
     independent_reviewer_id: str | None = None
+
+
+def case_changed_payload(case: AmlCaseFile) -> dict[str, Any]:
+    payload = {"case_id": case.id, "restricted_record_version": case.version}
+    if case.screening_ids:
+        payload["screening_id"] = case.screening_ids[-1]
+    return payload
 
 
 @dataclass
