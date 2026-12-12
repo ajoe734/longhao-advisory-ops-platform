@@ -9760,6 +9760,313 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /customers/{customer_id}/portfolio-matching:
+    get:
+      operationId: get_portfolio_matching
+      summary: 讀取目前或指定歷史版匹配與釐清狀態
+      tags:
+      - M03
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: customer_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - in: query
+        name: evaluation_version
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+      x-module: M03
+      x-allowed-roles:
+      - suitability_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m03.get_portfolio_matching
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioMatchingStaffView'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /customers/{customer_id}/portfolio-matching/evaluations:
+    post:
+      operationId: evaluate_portfolio_matching
+      summary: 用權威資料重算匹配或開啟當前版釐清
+      tags:
+      - M03
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: customer_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M03
+      x-allowed-roles:
+      - suitability_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m03.evaluate_portfolio_matching
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioMatchingStaffView'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioMatchingEvaluationRequest'
+  /member/portfolio-matching:
+    get:
+      operationId: get_member_portfolio_matching
+      summary: 本人讀取目前可比較的模型組合與核定固定方案
+      tags:
+      - M03
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      x-module: M03
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m03.get_member_portfolio_matching
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioMatchingMemberView'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /member/portfolio-matching/selection:
+    post:
+      operationId: choose_member_portfolio_matching
+      summary: 本人選擇、放棄或重新開啟一次匹配交接
+      tags:
+      - M03
+      security:
+      - customerBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M03
+      x-allowed-roles:
+      - member
+      x-resource-ownership: self
+      x-audit-action: m03.choose_member_portfolio_matching
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioMatchingMemberView'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PortfolioMatchingSelectionRequest'
+  /portfolio-matching/metrics:
+    get:
+      operationId: get_portfolio_matching_metrics
+      summary: 讀取同期間及規則版本的匹配與推薦接受率
+      tags:
+      - M03
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: query
+        name: cohort
+        required: false
+        schema:
+          type: string
+          pattern: ^[0-9]{4}-(?:0[1-9]|1[0-2])/[a-z0-9-]{1,80}$
+      x-module: M03
+      x-allowed-roles:
+      - suitability_reviewer
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m03.get_portfolio_matching_metrics
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PortfolioMatchingMetrics'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
 components:
   securitySchemes:
     staffBearer:
@@ -18166,3 +18473,351 @@ components:
       - field
       - code
       - message
+    PortfolioMatchingOffer:
+      type: object
+      additionalProperties: false
+      properties:
+        offer_version:
+          type: string
+          maxLength: 40
+        service_name:
+          type: string
+          maxLength: 240
+        term_months:
+          type: integer
+          minimum: 1
+        billing_interval:
+          type: string
+          enum:
+          - month
+          - year
+          - one_time
+        amount:
+          type: string
+          pattern: ^-?(?:0|[1-9]\d{0,13})(?:\.\d{1,6})?$
+          description: 十進位字串，最多6位小數；禁止binary float算帳。
+        currency:
+          type: string
+          pattern: ^[A-Z]{3}$
+      required:
+      - offer_version
+      - service_name
+      - term_months
+      - billing_interval
+      - amount
+      - currency
+    PortfolioMatchingCandidate:
+      type: object
+      additionalProperties: false
+      properties:
+        portfolio_ref:
+          type: string
+          maxLength: 256
+        listing_version:
+          type: integer
+          minimum: 1
+        name:
+          type: string
+          maxLength: 240
+        market:
+          type: string
+          maxLength: 120
+        risk_level:
+          type: string
+          maxLength: 80
+        risk_as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        description_version:
+          type: string
+          maxLength: 80
+        description:
+          type: string
+          maxLength: 12000
+        state:
+          type: string
+          enum:
+          - eligible
+          - needs_review
+          - excluded
+        reason:
+          type: string
+          maxLength: 80
+        offer:
+          anyOf:
+          - $ref: '#/components/schemas/PortfolioMatchingOffer'
+          - type: 'null'
+      required:
+      - portfolio_ref
+      - listing_version
+      - name
+      - market
+      - risk_level
+      - risk_as_of
+      - description_version
+      - description
+      - state
+      - reason
+      - offer
+    PortfolioMatchingRun:
+      type: object
+      additionalProperties: false
+      properties:
+        evaluation_version:
+          type: integer
+          minimum: 1
+        evaluated_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        state:
+          type: string
+          enum:
+          - eligible
+          - needs_review
+          - no_match
+        rule_version:
+          type: string
+          maxLength: 80
+      required:
+      - evaluation_version
+      - evaluated_at
+      - state
+      - rule_version
+    PortfolioMatchingMemberView:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        evaluation_version:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        evaluated_at:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        rule_version:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - eligible
+          - needs_review
+          - no_match
+        reason:
+          type: string
+          maxLength: 80
+        declined:
+          type: boolean
+        handoff_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        candidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/PortfolioMatchingCandidate'
+          minItems: 0
+          maxItems: 5000
+      required:
+      - version
+      - evaluation_version
+      - evaluated_at
+      - rule_version
+      - state
+      - reason
+      - declined
+      - handoff_id
+      - candidates
+    PortfolioMatchingStaffView:
+      type: object
+      additionalProperties: false
+      properties:
+        version:
+          type: integer
+          minimum: 1
+        evaluation_version:
+          anyOf:
+          - type: integer
+            minimum: 1
+          - type: 'null'
+        evaluated_at:
+          anyOf:
+          - type: string
+            format: date-time
+            pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+            description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+          - type: 'null'
+        rule_version:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - eligible
+          - needs_review
+          - no_match
+        reason:
+          type: string
+          maxLength: 80
+        declined:
+          type: boolean
+        handoff_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        candidates:
+          type: array
+          items:
+            $ref: '#/components/schemas/PortfolioMatchingCandidate'
+          minItems: 0
+          maxItems: 5000
+        assessment_ref:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        profile_version:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        cohort:
+          anyOf:
+          - type: string
+            maxLength: 100
+          - type: 'null'
+        stale:
+          type: boolean
+        clarification_requested:
+          type: boolean
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/PortfolioMatchingRun'
+          minItems: 0
+          maxItems: 20
+      required:
+      - version
+      - evaluation_version
+      - evaluated_at
+      - rule_version
+      - state
+      - reason
+      - declined
+      - handoff_id
+      - candidates
+      - assessment_ref
+      - profile_version
+      - cohort
+      - stale
+      - clarification_requested
+      - history
+    PortfolioMatchingEvaluationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - evaluate
+          - request_clarification
+      required:
+      - action
+    PortfolioMatchingSelectionRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - decline
+          - select
+          - resume
+        portfolio_refs:
+          type: array
+          items:
+            type: string
+            minLength: 1
+            maxLength: 256
+          minItems: 0
+          maxItems: 10
+          uniqueItems: true
+      required:
+      - action
+      - portfolio_refs
+      allOf:
+      - if:
+          properties:
+            action:
+              const: select
+        then:
+          properties:
+            portfolio_refs:
+              minItems: 1
+        else:
+          properties:
+            portfolio_refs:
+              maxItems: 0
+    PortfolioMatchingMetrics:
+      type: object
+      additionalProperties: false
+      properties:
+        cohort:
+          type: string
+          maxLength: 100
+        as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        evaluated_members:
+          type: integer
+          minimum: 0
+        matched_members:
+          type: integer
+          minimum: 0
+        recommended_portfolios:
+          type: integer
+          minimum: 0
+        subscribed_portfolios:
+          type: integer
+          minimum: 0
+        match_rate:
+          anyOf:
+          - type: number
+            minimum: 0
+            maximum: 1
+          - type: 'null'
+        acceptance_rate:
+          anyOf:
+          - type: number
+            minimum: 0
+            maximum: 1
+          - type: 'null'
+      required:
+      - cohort
+      - as_of
+      - evaluated_members
+      - matched_members
+      - recommended_portfolios
+      - subscribed_portfolios
+      - match_rate
+      - acceptance_rate

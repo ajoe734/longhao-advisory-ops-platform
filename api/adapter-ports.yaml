@@ -97,3 +97,13 @@ ports:
     implementation_location: this_repository_only
     external_repository_changes: prohibited
     staging_evidence: [exact_draft_hash, verified_channel_binding, approval_scope, accepted_not_delivered, timeout_query_first]
+  portfolio_matching_inputs:
+    owner: M03
+    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics]
+    authoritative_inputs: [tenant_customer_assessment_version, authorized_normalized_profile, effective_model_listing_version, fixed_approved_offer_version]
+    authentication: tenant_customer_purpose_bound_reference
+    handoff_reader: subscription_input
+    handoff_reference: [tenant_id, customer_id, handoff_id]
+    handoff_output: [evaluation_version, portfolios, package_version_id, service_selections]
+    readiness: implemented_mock_verified
+    staging_evidence: [catalog_effective_listing, profile_purpose_scope, subscription_receipt, stale_handoff_denial]

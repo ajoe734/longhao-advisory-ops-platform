@@ -157,3 +157,8 @@ M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker
 M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M03,get_portfolio_matching,GET,/customers/{customer_id}/portfolio-matching,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose
+M03,evaluate_portfolio_matching,POST,/customers/{customer_id}/portfolio-matching/evaluations,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version
+M03,get_member_portfolio_matching,GET,/member/portfolio-matching,member,self,verified member identity + linked customer
+M03,choose_member_portfolio_matching,POST,/member/portfolio-matching/selection,member,self,verified member identity + exact workspace version + current eligibility
+M03,get_portfolio_matching_metrics,GET,/portfolio-matching/metrics,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose

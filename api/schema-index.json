@@ -1,7 +1,7 @@
 {
   "openapi_version": "3.1.0",
   "contract_version": "1.0.0",
-  "schema_count": 218,
+  "schema_count": 226,
   "schemas": [
     "AccessTicket",
     "AccountingExport",
@@ -153,6 +153,14 @@
     "PoolEntryPage",
     "PoolEvaluationRequest",
     "PoolEvaluationResult",
+    "PortfolioMatchingCandidate",
+    "PortfolioMatchingEvaluationRequest",
+    "PortfolioMatchingMemberView",
+    "PortfolioMatchingMetrics",
+    "PortfolioMatchingOffer",
+    "PortfolioMatchingRun",
+    "PortfolioMatchingSelectionRequest",
+    "PortfolioMatchingStaffView",
     "Problem",
     "Publication",
     "PublicationCorrection",

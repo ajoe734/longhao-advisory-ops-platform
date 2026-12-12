@@ -4269,5 +4269,101 @@
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
     }
+  },
+  "get_portfolio_matching": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "evaluation_version": null,
+      "evaluated_at": null,
+      "rule_version": null,
+      "state": "eligible",
+      "reason": "synthetic_reason",
+      "declined": false,
+      "handoff_id": null,
+      "candidates": [],
+      "assessment_ref": null,
+      "profile_version": null,
+      "cohort": null,
+      "stale": false,
+      "clarification_requested": false,
+      "history": []
+    }
+  },
+  "evaluate_portfolio_matching": {
+    "module": "M03",
+    "request": {
+      "action": "evaluate"
+    },
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "evaluation_version": null,
+      "evaluated_at": null,
+      "rule_version": null,
+      "state": "eligible",
+      "reason": "synthetic_reason",
+      "declined": false,
+      "handoff_id": null,
+      "candidates": [],
+      "assessment_ref": null,
+      "profile_version": null,
+      "cohort": null,
+      "stale": false,
+      "clarification_requested": false,
+      "history": []
+    }
+  },
+  "get_member_portfolio_matching": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "evaluation_version": null,
+      "evaluated_at": null,
+      "rule_version": null,
+      "state": "eligible",
+      "reason": "synthetic_reason",
+      "declined": false,
+      "handoff_id": null,
+      "candidates": []
+    }
+  },
+  "choose_member_portfolio_matching": {
+    "module": "M03",
+    "request": {
+      "action": "decline",
+      "portfolio_refs": []
+    },
+    "response_status": 200,
+    "response": {
+      "version": 1,
+      "evaluation_version": null,
+      "evaluated_at": null,
+      "rule_version": null,
+      "state": "eligible",
+      "reason": "synthetic_reason",
+      "declined": false,
+      "handoff_id": null,
+      "candidates": []
+    }
+  },
+  "get_portfolio_matching_metrics": {
+    "module": "M03",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "cohort": "synthetic_cohort",
+      "as_of": "2026-11-22T00:00:00Z",
+      "evaluated_members": 0,
+      "matched_members": 0,
+      "recommended_portfolios": 0,
+      "subscribed_portfolios": 0,
+      "match_rate": null,
+      "acceptance_rate": null
+    }
   }
 }
