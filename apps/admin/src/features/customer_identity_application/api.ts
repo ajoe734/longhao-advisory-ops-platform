@@ -18,6 +18,7 @@ export interface M01Api {
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Customer>>;
   linkIdentity(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
   createApplication(body: Record<string, unknown>, key: string): Promise<Versioned<Application>>;
+  listApplications(params?: { state?: string; customerId?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<Application>>;
   getApplication(applicationId: string): Promise<Versioned<Application>>;
   withdrawApplication(applicationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Application>>;
   recordConsent(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
@@ -41,6 +42,9 @@ export class FetchM01Api implements M01Api {
     return this.command<Record<string, unknown>>("POST", `/customers/${encodeURIComponent(customerId)}/identity-links`, body, key, etag);
   }
   createApplication(body: Record<string, unknown>, key: string) { return this.command<Application>("POST", "/applications", body, key); }
+  listApplications(params: { state?: string; customerId?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
+    return this.query<Page<Application>>("/applications", params);
+  }
   getApplication(applicationId: string) { return this.versioned<Application>(`/applications/${encodeURIComponent(applicationId)}`); }
   withdrawApplication(applicationId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Application>("POST", `/applications/${encodeURIComponent(applicationId)}/withdrawal`, body, key, etag);
@@ -59,7 +63,10 @@ export class FetchM01Api implements M01Api {
 
   private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
     const query = new URLSearchParams();
-    Object.entries(values).forEach(([name, value]) => value !== undefined && query.set(name === "asOf" ? "as_of" : name, String(value)));
+    Object.entries(values).forEach(([name, value]) => {
+      if (value === undefined) return;
+      query.set(name === "asOf" ? "as_of" : name === "customerId" ? "customer_id" : name, String(value));
+    });
     const response = await this.fetcher(`${this.baseUrl}${path}${query.size ? `?${query}` : ""}`, { credentials: "same-origin" });
     return this.read<T>(response);
   }

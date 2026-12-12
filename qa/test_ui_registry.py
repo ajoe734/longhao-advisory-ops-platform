@@ -36,3 +36,109 @@ def test_admin_css_uses_the_published_design_tokens():
     }
     assert f'--focus-color: {tokens["focus_ring"]["color"]}' in css
     assert f'--focus-width: {tokens["focus_ring"]["width_px"]}px' in css
+
+
+def test_ux4_gap_admin_read_adapters_use_published_collection_endpoints():
+    """The replacement screens must use real collection reads, not a pasted-id gap notice."""
+    m01_api = (ROOT / "apps/admin/src/features/customer_identity_application/api.ts").read_text(encoding="utf-8")
+    m07_api = (ROOT / "apps/admin/src/features/report_signature/api.ts").read_text(encoding="utf-8")
+    m11_api = (ROOT / "apps/admin/src/features/ownership_pool/api.ts").read_text(encoding="utf-8")
+    m13_api = (ROOT / "apps/admin/src/features/service_cases/api.ts").read_text(encoding="utf-8")
+    m14_api = (ROOT / "apps/admin/src/features/finance_control/api.ts").read_text(encoding="utf-8")
+
+    assert 'listApplications' in m01_api and '"/applications"' in m01_api
+    assert 'getReport' in m07_api and 'listReportVersions' in m07_api
+    assert '"/ownership/company-pool-policies/current"' in m11_api
+    assert '}/interactions`' in m13_api and '}/responses`' in m13_api
+    for endpoint in ("/finance/refunds", "/finance/revenue-runs", "/finance/accounting-exports", "/finance/period-closes"):
+        assert f'"{endpoint}"' in m14_api
+
+
+def test_ux4_gap_admin_screens_keep_deep_links_and_authorization_states():
+    onboarding = (ROOT / "apps/admin/src/screens/onboarding.tsx").read_text(encoding="utf-8")
+    research = (ROOT / "apps/admin/src/screens/research.tsx").read_text(encoding="utf-8")
+    operations = (ROOT / "apps/admin/src/screens/operations.tsx").read_text(encoding="utf-8")
+    queue = (ROOT / "apps/admin/src/features/customer_identity_application/ApplicationQueue.tsx").read_text(encoding="utf-8")
+    finance = (ROOT / "apps/admin/src/features/finance_control/FinanceReadLists.tsx").read_text(encoding="utf-8")
+
+    for source in (onboarding, research, operations):
+        assert "ApiGap" not in source
+    assert 'navigate(`/applications/${id}`)' in onboarding
+    assert 'navigate(`/suitability/assessments/${assessment.id}`)' in onboarding
+    assert 'navigate(`/report-versions/${versionId}/sign`)' in research
+    assert 'navigate(`/finance/refunds/${refundId}`)' in operations
+    for state in ('state.kind === "loading"', 'state.kind === "empty"', 'state.kind === "denied"'):
+        assert state in queue
+    assert 'state.kind === "denied"' in finance
+    assert 'state.kind === "empty"' in finance
+
+
+def test_ux4_gap_admin_support_timeline_uses_server_filtered_sent_responses():
+    screen = (ROOT / "apps/admin/src/screens/operations.tsx").read_text(encoding="utf-8")
+    detail = (ROOT / "apps/admin/src/features/service_cases/CaseDetail.tsx").read_text(encoding="utf-8")
+    timeline_types = (ROOT / "apps/admin/src/features/service_cases/types.ts").read_text(encoding="utf-8")
+
+    assert "api.listCaseInteractions(id, { limit: 50, cursor: interactionPagination.cursor, asOf: interactionPagination.asOf })" in screen
+    assert "api.listCaseResponses(id, { limit: 50, cursor: responsePagination.cursor, asOf: responsePagination.asOf })" in screen
+    assert "已送出" in detail and "entry.response.sent_at" in detail
+    assert "Customer-safe interaction projections omit internal" in timeline_types
+
+
+def test_ux4_gap_admin_returned_flow_repairs_keep_real_status_pagination_and_report_link():
+    """Regression coverage for the returned candidate's three concrete UI failures."""
+    onboarding = (ROOT / "apps/admin/src/screens/onboarding.tsx").read_text(encoding="utf-8")
+    application_queue = (ROOT / "apps/admin/src/features/customer_identity_application/ApplicationQueue.tsx").read_text(encoding="utf-8")
+    acceptance = (ROOT / "apps/admin/src/features/contracts_entitlements/AcceptanceWorkbench.tsx").read_text(encoding="utf-8")
+    review_workspace = (ROOT / "apps/admin/src/features/agora_review/ReviewCaseWorkspace.tsx").read_text(encoding="utf-8")
+    research = (ROOT / "apps/admin/src/screens/research.tsx").read_text(encoding="utf-8")
+
+    # The M01 read projection's accepted timestamp controls the completed case status;
+    # it must not be replaced by the former unconditional "no acceptance" message.
+    assert "result.value.company_accepted_at" in onboarding
+    assert "companyAcceptedAt: application.company_accepted_at" in onboarding
+    assert "companyAcceptedAt: string | null" in acceptance
+    assert "公司已承接" in acceptance
+    assert "尚無公司承諾紀錄" not in onboarding
+
+    # Retain each opaque server cursor so the operator can open page two and return.
+    assert "cursorTrail" in onboarding
+    assert "api.listApplications({ limit: 50, cursor })" in onboarding
+    assert "onNextPage" in application_queue and "page.next_cursor" in application_queue
+    assert "onPreviousPage" in application_queue
+
+    # A linked M06 case opens the actual M07 version deep link rather than asking for an ID.
+    assert "current_report_version_id" in review_workspace
+    assert "onOpenReportVersion" in review_workspace
+    assert "navigate(`/report-versions/${reportVersionId}/sign`)" in research
+
+
+def test_ux4_gap_admin_cursor_collections_can_open_page_two_and_return_to_page_one():
+    """All repaired collection reads retain the opaque API cursor; M13/M14 retain as_of too."""
+    common = (ROOT / "apps/admin/src/screens/common.tsx").read_text(encoding="utf-8")
+    research = (ROOT / "apps/admin/src/screens/research.tsx").read_text(encoding="utf-8")
+    report_workbench = (ROOT / "apps/admin/src/features/report_signature/ReportWorkbench.tsx").read_text(encoding="utf-8")
+    operations = (ROOT / "apps/admin/src/screens/operations.tsx").read_text(encoding="utf-8")
+    case_detail = (ROOT / "apps/admin/src/features/service_cases/CaseDetail.tsx").read_text(encoding="utf-8")
+    finance = (ROOT / "apps/admin/src/features/finance_control/FinanceReadLists.tsx").read_text(encoding="utf-8")
+
+    assert "export function useCursorPagination()" in common
+    assert "previous: () => setCursorTrail" in common
+    assert "snapshotAsOf" in common
+    assert "const versionPagination = useCursorPagination()" in research
+    assert "api.listReportVersions(id, { limit: 50, cursor: versionPagination.cursor })" in research
+    assert "onNextPage={versionPagination.next}" in research
+    assert "onPreviousPage={versionPagination.canGoPrevious ? versionPagination.previous : null}" in research
+    assert "model.version_page.next_cursor && onNextPage(model.version_page.next_cursor)" in report_workbench
+
+    assert "const interactionPagination = useCursorPagination()" in operations
+    assert "const responsePagination = useCursorPagination()" in operations
+    assert "cursor: interactionPagination.cursor, asOf: interactionPagination.asOf" in operations
+    assert "cursor: responsePagination.cursor, asOf: responsePagination.asOf" in operations
+    assert case_detail.count("<TimelinePager") == 2
+    assert "onNextPage(page.next_cursor, page.as_of)" in case_detail
+
+    for name in ("refundPagination", "revenuePagination", "exportPagination", "closePagination"):
+        assert f"const {name} = useCursorPagination()" in operations
+        assert f"cursor: {name}.cursor, asOf: {name}.asOf" in operations
+    assert finance.count("<CursorPager") == 4
+    assert "onNextPage(page.next_cursor, page.as_of)" in finance

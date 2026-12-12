@@ -30,6 +30,11 @@ export interface Application {
   state: ApplicationState;
   customer_signed_at: string | null;
   company_accepted_at: string | null;
+  /** Current gate records projected by M01; the acceptance command re-validates them server-side. */
+  customer_signature_id?: string | null;
+  kyc_submission_id?: string | null;
+  suitability_assessment_id?: string | null;
+  business_clearance_id?: string | null;
   kyc_status: "not_started" | "pending" | "approved" | "rejected" | "refresh_required";
   suitability_status: "pending" | "suitable" | "conditional" | "not_suitable";
   business_clearance: "pending" | "approved" | "denied" | "expired";
