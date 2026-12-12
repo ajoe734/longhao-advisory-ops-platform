@@ -6,6 +6,83 @@
   "end_to_end_case_count": 14,
   "tests": [
     {
+      "id": "UAT-UX4-PEOPLE-019",
+      "requirement_id": "UC-19",
+      "module": "M11",
+      "task_id": "UX4-PEOPLE",
+      "title": "人員沿革與個人申報",
+      "given": "合成人員與同租戶證據",
+      "when": "兩人核准到離職、調職、代理、資格、訓練及申報",
+      "expected": "可追提出人、核決者、期間、證據和版本",
+      "operation_ids": [
+        "list_people_staff",
+        "get_people_staff",
+        "request_people_change",
+        "decide_people_change"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP 請求／回應與已驗證身分",
+        "歷史版本、scope、實測結果"
+      ]
+    },
+    {
+      "id": "UAT-UX4-PEOPLE-019-WORK",
+      "requirement_id": "UC-19",
+      "module": "M11",
+      "task_id": "UX4-PEOPLE",
+      "title": "M07 簽署資格與衝突迴避",
+      "given": "已凍結的實際 M07 報告",
+      "when": "案件改派、資格於請求後到期、回呼驗證",
+      "expected": "拒絕不合資格、迴避或其他租戶的簽署；未經驗證不發布，合資格替代人員可重新送簽",
+      "operation_ids": [
+        "list_people_work_items",
+        "change_people_work_item",
+        "request_analyst_signature",
+        "receive_analyst_signature"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP 請求／回應與已驗證身分",
+        "歷史版本、scope、實測結果"
+      ]
+    },
+    {
+      "id": "UAT-UX4-PEOPLE-021",
+      "requirement_id": "UC-21",
+      "module": "M11",
+      "task_id": "UX4-PEOPLE",
+      "title": "人員職權獨立覆核",
+      "given": "合成有效授權、適用資源與已申請異動",
+      "when": "本人嘗試核准、直接跨租戶 API、複核到期",
+      "expected": "同人核准和跨租戶被拒，複核到期限制有效簽署",
+      "operation_ids": [
+        "decide_people_change",
+        "get_people_staff",
+        "request_analyst_signature"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP 請求／回應與已驗證身分",
+        "歷史版本、scope、實測結果"
+      ]
+    },
+    {
       "id": "UAT-M01-001",
       "requirement_id": "REQ-M01-001",
       "module": "M01",

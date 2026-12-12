@@ -353,7 +353,33 @@ def _pantheon_ref(external_id: str, kind: str, version: str = "1", checksum: str
     return ref
 
 
-def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台積電（2330）研究報告") -> dict[str, Any]:
+def _seed_signer_eligibility(s: Seeder, credential_id: str) -> list[str]:
+    """Use the same evidence, version and independent review as staff commands."""
+    staff_path = f"/people/staff/{s.actor('analyst-signer')}"
+    effective_at = iso(s.now)
+    valid_until = iso(s.now + timedelta(days=30))
+    changes = (
+        ("qualification", {"credential_id": credential_id, "valid_until": valid_until}),
+        ("training", {"course_code": "analyst_report", "valid_until": valid_until}),
+        ("review", {"review_due_at": valid_until}),
+    )
+    approved_ids = []
+    for kind, details in changes:
+        current = s.call("hr-operator", "GET", staff_path)
+        evidence = s.asset(f"synthetic analyst signing fixture {kind} {credential_id}")
+        proposal = s.call("hr-operator", "POST", f"{staff_path}/changes", {
+            "kind": kind, "effective_at": effective_at, "details": details, "evidence_id": evidence.asset_id,
+            "reason": "合成示範簽署人員的資格、訓練與複核證據",
+        }, etag=current.etag)
+        identifier = proposal.body["id"]
+        s.call("hr-supervisor", "POST", f"/people/changes/{identifier}/decision",
+               {"decision": "approve", "reason": "獨立核對合成示範證據及有效期限"}, etag=proposal.etag)
+        approved_ids.append(identifier)
+    return approved_ids
+
+
+def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台積電（2330）研究報告",
+                     seed_people: bool = False) -> dict[str, Any]:
     """Pantheon candidate -> review case -> report version, reviews, freeze, signature -> publication."""
     import hmac
 
@@ -465,6 +491,8 @@ def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台�
     credential_id = str(uuid4())
     s.service("M07", "qualifications").register(s.world.tenant_id, signer, credential_id, QualifiedCredential(
         credential_id, signer, "analyst_report", s.now + timedelta(days=365), f"subject:{signer}"))
+    if seed_people:
+        out["people_approval_ids"] = _seed_signer_eligibility(s, credential_id)
     session = s.call("analyst-signer", "POST", f"/report-versions/{report_version['id']}/signature", {
         "report_content_sha256": report_version["report_content_sha256"],
         "bundle_manifest_sha256": report_version["bundle_manifest_sha256"],
@@ -688,7 +716,7 @@ def run(client: Any, world: SyntheticWorld) -> dict[str, Any]:
         onboard_customer(s, config, "member-b", "合成客戶乙", "+886900000102", stop_after="kyc"),
     ]
     customers[0]["maintenance_assignment_id"] = assign_owner(s, customers[0]["customer_id"], "sales")
-    research = [publish_research(s)]
+    research = [publish_research(s, seed_people=True)]
     month = close_month(s, business)
     cases = [service_case(s, customers[0], business, answer=True), service_case(s, customers[1], business, answer=False)]
     finance = finance_operations(s, customers[0], month, cases[0])
