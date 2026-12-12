@@ -82,6 +82,12 @@ M10,claim_conversion,POST,/crm/opportunities/{opportunity_id}/conversion-claims,
 M10,decide_conversion,POST,/crm/conversions/{conversion_id}/decision,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M10,create_crm_suppression,POST,/crm/suppressions,service_agent|sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M10,get_funnel_metrics,GET,/crm/funnel-metrics,sales_supervisor|marketing,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M10,get_crm_source,GET,/crm/sources/{source_code},sales|sales_supervisor,tenant_and_scope,tenant + supervisor preview or salesperson own assignments
+M10,change_crm_source_rule,POST,/crm/sources/{source_code}/rules,sales_supervisor,tenant_and_scope,tenant + version + independent maker/checker
+M10,generate_crm_source,POST,/crm/sources/{source_code}/generations,sales_supervisor,tenant_and_scope,tenant + active version + consent + deduplication
+M10,get_crm_source_cohorts,GET,/crm/sources/{source_code}/cohorts,sales_supervisor|marketing,tenant_and_scope,tenant + source + marketing aggregates only
+M10,get_crm_source_case,GET,/crm/opportunities/{opportunity_id}/source-case,sales|sales_supervisor,tenant_and_scope,tenant + assigned salesperson or supervisor
+M10,change_crm_source_case,POST,/crm/opportunities/{opportunity_id}/source-case,sales,tenant_and_scope,tenant + assigned salesperson + CAS + applicable consent
 M11,list_company_pool,GET,/ownership/company-pool,sales|sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M11,assign_maintenance_owner,POST,/customers/{customer_id}/maintenance-assignments,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M11,claim_pool_customer,POST,/ownership/pool-entries/{pool_entry_id}/claim,sales,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker

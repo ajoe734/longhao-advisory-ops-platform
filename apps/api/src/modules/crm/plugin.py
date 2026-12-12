@@ -19,11 +19,12 @@ from typing import Any
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
-from .domain import ActorContext
+from .domain import ActorContext, utc_now
 from .http import create_fastapi_router
 from .ports import FakeEvidencePort
 from .repository import InMemoryRepository
-from .service import CrmService
+from .synthetic_sources import SyntheticSourceInputs
+from .ux_sources import SourceCrmService
 
 MODULE_ID = "M10"
 
@@ -66,10 +67,11 @@ def register(runtime: Any) -> None:
     env = runtime.config.environment
     repository = InMemoryRepository()
     evidence = FakeEvidencePort()
-    service = CrmService(repository, evidence, environment=env)
+    world = world_for(runtime)
+    inputs = SyntheticSourceInputs(world, utc_now()) if world is not None else None
+    service = SourceCrmService(repository, evidence, environment=env, source_inputs=inputs)
     router = create_fastapi_router(service, _context_resolver(runtime))
 
-    world = world_for(runtime)
     if world is not None:
         from workers.tasks.crm.consumer import M10EventConsumer
 
