@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from uuid import uuid4
 
-from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import SyntheticWorld, existing_world, latest_event
 
 SERVICE_CODE = "RESEARCH_ACCESS"
@@ -268,18 +268,22 @@ def onboard_customer(s: Seeder, config: dict[str, Any], member: str, display_nam
     if stop_after == "accepted":
         return out
 
-    # invoice and payment; the provider confirms and M02 activates the entitlement
-    # API gap: no endpoint exposes contract_service_id, which an M14 invoice line requires.
-    service_row = s.world.modules["M02"].repository.read(
-        lambda state: [row for row in state.contract_services.values() if row.contract_id == contract_id])[0]
+    # Invoice and payment; M02's public contract response is the source of the
+    # service identity M14 must put on the invoice line.  Do not reach across
+    # the M02 repository here: a real consumer only has this HTTP response.
+    contract = s.call("contract-operator", "GET", f"/contracts/{contract_id}").body
+    services = contract.get("services", [])
+    if len(services) != 1:
+        raise SeedError(f"expected one invoiceable M02 contract service, got {len(services)}")
+    service_row = services[0]
     untaxed = f"{float(annual_fee) / 1.05:.2f}"
     tax = f"{float(annual_fee) - float(untaxed):.2f}"
     invoice_body = s.call("finance-operator", "POST", "/finance/invoices", {
         "customer_id": customer, "contract_id": contract_id, "invoice_date": s.now.date().isoformat(),
         "due_date": (s.now + timedelta(days=14)).date().isoformat(), "invoice_type": "service",
-        "lines": [{"contract_service_id": service_row.id, "service_code": service_row.service_code,
-                   "service_period_start": service_row.starts_at.date().isoformat(),
-                   "service_period_end": service_row.ends_at.date().isoformat(), "quantity": 1,
+        "lines": [{"contract_service_id": service_row["contract_service_id"], "service_code": service_row["service_code"],
+                   "service_period_start": service_row["service_period_start"][:10],
+                   "service_period_end": service_row["service_period_end"][:10], "quantity": 1,
                    "untaxed_service_amount": {"amount": untaxed, "currency": "TWD"},
                    "tax_amount": {"amount": tax, "currency": "TWD"}, "tax_code": TAX_CODE,
                    "tax_mapping_version": TAX_MAPPING_VERSION}],
@@ -299,7 +303,7 @@ def onboard_customer(s: Seeder, config: dict[str, Any], member: str, display_nam
     s.world.tick()  # entitlement recheck activates the entitlement and the contract becomes effective
     payment = latest_event(s.world, "finance.payment_confirmed", application_id=application)["payload"]["payment_id"]
     out.update(invoice_id=invoice, invoice_line_id=invoice_line_id, payment_intent_id=intent, payment_id=payment,
-               contract_service_id=service_row.id, stage="effective")
+               contract_service_id=service_row["contract_service_id"], stage="effective")
     if salesperson:
         out.update(_claim_conversion(s, out, salesperson))
     return out
@@ -396,9 +400,10 @@ def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台�
     body_text = f"{title}：研究結論與風險揭露（合成資料，僅供開發環境）"
     content = s.asset(f"report content {candidate_id}", content=body_text)
     report_evidence = s.asset(f"report evidence {candidate_id}")
-    # Contract gap: the M07 version must cite M08 recommendation versions and the M08 version must cite this
-    # report version; both ids are server-generated, so the first M07 version can only cite a reserved id.
-    reserved_recommendation_id = str(uuid4())
+    # M07 and M08 have a deliberate circular reference.  The published contract
+    # resolves it with a caller-supplied UUID: M07 freezes that ID into the
+    # manifest first, then M08 creates its actual version using the same ID.
+    client_recommendation_version_id = str(uuid4())
     channel_body = f"【{instrument}】進場建議已由分析師簽章確認，詳見研究報告。"
     audience_base = {"policy_id": str(uuid4()), "policy_version": "audience-2026.11", "service_codes": [SERVICE_CODE],
                      "required_entitlement_state": "active", "restriction_policy_version": "restriction-2026.11"}
@@ -407,10 +412,10 @@ def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台�
         "source_artifact_ref": _pantheon_ref(f"artifact-{instrument}", "research_candidate"),
         "report_asset_id": content.asset_id, "report_content_sha256": content.sha256,
         "evidence_snapshot_asset_ids": [report_evidence.asset_id],
-        "recommendation_version_ids": [reserved_recommendation_id],
+        "recommendation_version_ids": [client_recommendation_version_id],
         "channel_texts": [{"channel": "legendflow", "locale": "zh-TW", "body": channel_body,
                            "body_sha256": sha256_text(channel_body), "template_version": "template-2026.11",
-                           "recommendation_version_ids": [reserved_recommendation_id]}],
+                           "recommendation_version_ids": [client_recommendation_version_id]}],
         "audience_policy": {**audience_base, "audience_policy_sha256": m07_hash(audience_base)},
         "valid_from": iso(s.now), "valid_until": iso(s.now + timedelta(days=30)),
     }, etag=report.etag)
@@ -424,9 +429,12 @@ def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台�
     })
     recommendation = s.call("analyst", "POST", f"/recommendation-series/{series.body['id']}/versions", {
         "action": "entry", "rationale": f"依據已簽章研究報告 {report_version['id']}",
+        "client_version_id": client_recommendation_version_id,
         "supporting_report_version_ids": [report_version["id"]], "valid_from": iso(s.now),
         "valid_until": iso(s.now + timedelta(days=30)), "source_candidate_id": candidate_id,
     }, etag=series.etag)
+    if recommendation.body["id"] != client_recommendation_version_id:
+        raise SeedError("M08 did not preserve the M07 manifest recommendation version ID")
     out.update(series_id=series.body["id"], recommendation_version_id=recommendation.body["id"])
 
     # professional and compliance reviews, freeze
@@ -481,18 +489,18 @@ def publish_research(s: Seeder, *, instrument: str = "2330", title: str = "台�
 KNOWLEDGE_VERSION = "service-kb-2026.11"
 
 
-def _staff_context(module: str, persona: str) -> Any:
-    domain = __import__(f"modules.{module}.domain", fromlist=["ActorContext"])
-    person = PERSONAS_BY_KEY[persona]
-    return domain.ActorContext(str(SYNTHETIC_TENANT_ID), str(person.id), frozenset(person.roles), principal_type="staff")
-
-
 def seed_business_configuration(s: Seeder) -> dict[str, Any]:
     """Pool policy (M11), commission policy (M12) and the service knowledge base (M13)."""
-    # M11 has no published command for its pool policy; two sales supervisors propose and approve it.
-    pool = s.service("M11", "service")
-    proposed = pool.propose_policy_version(_staff_context("ownership_pool", "sales-supervisor"), lapse_days=7)
-    pool.approve_policy_version(_staff_context("ownership_pool", "sales-supervisor-2"), proposed.data["id"], expected_version=1)
+    # M11's published HTTP lifecycle preserves maker/checker separation.
+    proposed = s.call("sales-supervisor", "POST", "/ownership/company-pool-policies", {
+        "lapse_days": 7, "departure_immediate": True,
+    })
+    approved = s.call("sales-supervisor-2", "POST", f"/ownership/company-pool-policies/{proposed.body['id']}/approval", {
+        "decision": "approve",
+    }, etag=proposed.etag)
+    current_pool_policy = s.call("sales-supervisor", "GET", "/ownership/company-pool-policies/current")
+    if current_pool_policy.body["id"] != approved.body["id"]:
+        raise SeedError("M11 current policy does not match the approved policy version")
 
     year_start = s.now.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
     policy = s.call("commission-operator", "POST", "/commissions/policies", {
@@ -501,7 +509,7 @@ def seed_business_configuration(s: Seeder) -> dict[str, Any]:
         "assisted_marketing_share": "0.3", "assisted_sales_share": "0.7",
         "allocation_interpretation": "marketing_decay_only", "age_anchor": "first_paid_effective_start",
         "service_lineage_rule": "sticky_assisted_share", "year3_assisted_marketing_rule": "zero_unless_continuous_auto",
-        "pool_policy_version": f"pool-v{proposed.data['policy_version']}",
+        "pool_policy_version": current_pool_policy.body["policy_version"],
         "recognition_policy_version": "service_period_straight_line_v1",
         "rounding_mode": "ROUND_HALF_UP", "rounding_scale": 2,
     })
@@ -514,8 +522,11 @@ def seed_business_configuration(s: Seeder) -> dict[str, Any]:
 
     knowledge = s.asset("service knowledge: billing and renewal", content="synthetic approved billing FAQ")
     s.service("M13", "knowledge_base").approve(s.world.tenant_id, KNOWLEDGE_VERSION, knowledge.asset_id)
-    return {"pool_policy_version": proposed.data["policy_version"], "commission_policy_id": policy.body["id"],
-            "knowledge_source_ref": knowledge.asset_id}
+    return {"pool_policy_id": current_pool_policy.body["id"],
+            "pool_policy_version": current_pool_policy.body["policy_version"],
+            "pool_policy_proposed_by": current_pool_policy.body["proposed_by"],
+            "pool_policy_approved_by": current_pool_policy.body["approved_by"],
+            "commission_policy_id": policy.body["id"], "knowledge_source_ref": knowledge.asset_id}
 
 
 # ------------------------------------------------ ownership and the month close
