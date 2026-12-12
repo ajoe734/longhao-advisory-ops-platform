@@ -17,6 +17,7 @@ exercises the local signed-adapter contract only.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import hmac
 import json
@@ -28,10 +29,29 @@ import pytest
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, VerifiedCompanyApproval
 from modules.pantheon_intake.plugin import (
     SYNTHETIC_PANTHEON_KEY_ID,
     SYNTHETIC_PANTHEON_SECRET,
 )
+
+
+class ApprovedCatalogAuthority:
+    """Explicit company approval for this test's member-display positive path."""
+
+    def __init__(self):
+        now = datetime.now(timezone.utc)
+        self.approval = VerifiedCompanyApproval(
+            uuid4(), SYNTHETIC_TENANT_ID, MODEL_SIGNAL_SUBSCRIPTION, 1,
+            frozenset({CUSTOMER_DISPLAY}), "a" * 64,
+            now - timedelta(hours=1), now + timedelta(hours=1),
+        )
+
+    def current(self, tenant_id, capability):
+        if tenant_id == SYNTHETIC_TENANT_ID and capability == MODEL_SIGNAL_SUBSCRIPTION:
+            return self.approval
+        return None
 
 
 def _source_ref(kind: str, suffix: str) -> dict[str, str]:
@@ -101,7 +121,8 @@ def client():
     from fastapi.testclient import TestClient
 
     runtime = PlatformRuntime.bootstrap(
-        PlatformConfig(environment="test", synthetic_providers=True, allow_missing_modules=True)
+        PlatformConfig(environment="test", synthetic_providers=True, allow_missing_modules=True),
+        company_approvals=ApprovedCatalogAuthority(),
     )
     statuses = {row.module_id: row.status for row in runtime.module_statuses}
     assert statuses["M05"] == "loaded"
