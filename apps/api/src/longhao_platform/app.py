@@ -69,6 +69,9 @@ class PlatformRuntime:
         self.events = EventDispatcher(self.store, catalog)
         self.module_statuses: list[ModuleStatus] = []
         self.routers: list[Any] = []
+        # Feature modules may register their own authorized read adapter for
+        # UI-01 without making the shared shell own their data or policy.
+        self.work_item_sources: list[Any] = []
 
     @classmethod
     def bootstrap(
@@ -92,6 +95,9 @@ class PlatformRuntime:
         if router in self.routers:
             raise PlatformError(500, "DUPLICATE_ROUTER")
         self.routers.append(router)
+
+    def register_work_item_source(self, source: Any) -> None:
+        self.work_item_sources.append(source)
 
     def discover_modules(self) -> None:
         try:

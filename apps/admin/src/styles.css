@@ -36,6 +36,7 @@ h1 { margin-bottom: 0; font-size: 1.25rem; }
 .nav-group a:focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
 .nav-group a[aria-current="page"] { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 12%, var(--color-surface)); font-weight: 700; }
 .workspace-nav { margin-bottom: .5rem; }
+.workspace-unavailable { display: block; margin: .15rem 0; padding: .58rem .65rem; color: var(--color-muted); cursor: not-allowed; font-size: .88rem; }
 .legacy-nav { margin: .75rem .65rem; color: var(--color-muted); font-size: .85rem; }
 .legacy-nav > summary { cursor: pointer; padding: .45rem 0; }
 .legacy-nav .nav-group { margin: .75rem 0; }

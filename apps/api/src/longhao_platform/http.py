@@ -119,9 +119,9 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         }
 
     @app.get("/api/v1/work-items", tags=["shared-workspace"])
-    async def work_items(principal: Principal = Depends(current_principal)):
+    async def work_items(request: FastAPIRequest, principal: Principal = Depends(current_principal)):
         """Role-filtered shell read model; module commands remain module-owned."""
-        return list_work_items(principal)
+        return await list_work_items(runtime, request.app, principal, request.headers.get("authorization"))
 
     for router in runtime.routers:
         app.include_router(router, prefix="/api/v1")

@@ -1,12 +1,18 @@
-"""Shared, role-filtered work-item projection for the admin home.
+"""Shared, authorized work-item projection for the admin home.
 
-This is intentionally a read model.  It does not take ownership of module
-commands; module workspaces can provide an ``open_path`` and later replace a
-synthetic item with their own projection without changing the shell contract.
+The shell deliberately does not own a shadow task database. It reads each
+module's normal list endpoint using the already authenticated request identity,
+so the module remains authoritative for its tenant, role, and row-level policy.
+Feature modules may add a ``WorkItemSource`` to ``PlatformRuntime`` without
+changing the shell response contract.
 """
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
+from typing import Any, Protocol
+
+import httpx
 
 from longhao_platform.types import PlatformError, Principal
 
@@ -25,8 +31,14 @@ STAFF_ROLES = frozenset({
 
 @dataclass(frozen=True, slots=True)
 class WorkItem:
-    """The minimum common task information required by UX v4 UI-01."""
+    """The minimum common task information required by UX v4 UI-01.
 
+    ``tenant_id`` stays internal. The shell applies it after a module has
+    already authorized its own endpoint; this is a defence-in-depth guard
+    against a future source returning an incorrectly scoped row.
+    """
+
+    tenant_id: str
     work_item_id: str
     workspace: str
     work_type: str
@@ -35,59 +47,212 @@ class WorkItem:
     subject: str
     reason: str
     assignee: str
-    due_at: str
+    due_at: str | None
     priority: str
     status: str
     next_step: str
     open_path: str
-    allowed_roles: frozenset[str]
     correlation_reference: str | None = None
     safe_recovery: str | None = None
 
     def public_view(self) -> dict[str, object]:
         row = asdict(self)
-        row.pop("allowed_roles")
+        row.pop("tenant_id")
         return row
 
 
-# Synthetic records demonstrate all shared list states while keeping each
-# module's command handler as the authority for any state transition.
-WORK_ITEMS: tuple[WorkItem, ...] = (
-    WorkItem("wrk-profile-001", "客戶與申辦", "資料核對", "確認合成客戶甲的投資屬性", "LegendFlow 註冊事件", "客戶：合成客戶甲", "問卷版本與附件完整性待授權審查", "KYC 審查員", "2026-12-15T10:00:00+08:00", "high", "ready_for_decision", "開啟客戶工作台並核對資料", "/customers", frozenset({"cms_operator", "kyc_reviewer", "suitability_reviewer"})),
-    WorkItem("wrk-portfolio-001", "投資組合與訂閱", "來源核對", "確認模型 Portfolio 的來源快照", "Pantheon adapter", "Portfolio：合成策略 Alpha", "風險資料時點需由產品／研究確認", "研究主管", "2026-12-16T14:00:00+08:00", "normal", "in_progress", "開啟公司 Pool 與來源記錄", "/ownership/pool", frozenset({"research_supervisor", "analyst", "compliance_reviewer"})),
-    WorkItem("wrk-research-001", "研究與決策", "研究覆核", "Decision Event 等待研究關聯", "Pantheon Decision Event", "事件：DE-SYNTH-001", "尚未確認可重用的正式研究版本", "分析師甲", "2026-12-14T16:00:00+08:00", "high", "ready_for_decision", "開啟研究候選佇列", "/research/candidates", frozenset({"analyst", "analyst_reviewer", "research_supervisor"})),
-    WorkItem("wrk-delivery-001", "發布與交付", "外部結果查詢", "交付回執尚未確認", "LegendFlow delivery receipt", "交付：DLV-SYNTH-001", "provider 逾時，結果未知；不可直接重送", "交付作業員", "2026-12-13T12:00:00+08:00", "urgent", "unknown_external_result", "查詢原交付，確認後再決定是否安全重試", "/deliveries", frozenset({"delivery_operator", "delivery_supervisor"}), "corr-delivery-synth-001", "查詢原交付"),
-    WorkItem("wrk-sales-001", "業務機會與績效", "客戶聯繫", "記錄續約機會的下一步", "S05 續約規則", "客戶：合成客戶乙", "客戶同意聯繫且進入續約窗口", "業務甲", "2026-12-18T09:30:00+08:00", "normal", "in_progress", "開啟 CRM 工作清單並記錄聯繫結果", "/crm/worklists", frozenset({"sales", "sales_supervisor"})),
-    WorkItem("wrk-service-001", "服務與客服", "案件分流", "確認客戶專業問題的交接", "客服對話", "案件：SC-SYNTH-001", "需轉由合資格顧問處理，保留同一案件脈絡", "客服人員甲", "2026-12-14T11:00:00+08:00", "high", "waiting_person", "開啟客服案件並交接", "/support", frozenset({"service_agent", "service_supervisor"})),
-    WorkItem("wrk-finance-001", "財會與獎金", "對帳差異", "確認合成收款的銀行對帳差異", "PSP 回執", "交易：PAY-SYNTH-001", "收款與銀行入帳尚未配對", "財務作業員（maker）", "2026-12-17T15:00:00+08:00", "normal", "blocked", "開啟財務對帳並建立差異處理", "/finance/reconciliation", frozenset({"finance_operator", "finance_checker"})),
-    WorkItem("wrk-aml-001", "法遵與AML", "受限例外", "處理受限檢核例外", "AML adapter", "受限案件：AML-SYNTH-001", "命中資料需由授權專責人員檢視", "AML 專員甲", "2026-12-13T17:00:00+08:00", "urgent", "ready_for_decision", "開啟 AML 受限工作區", "/aml/cases", frozenset({"aml_officer", "aml_supervisor"})),
-    WorkItem("wrk-audit-001", "稽核", "獨立複查", "複查改善證據", "內部稽核計畫", "發現：AUD-SYNTH-001", "被查單位已提交改善，等待獨立複查", "內部稽核", "2026-12-20T10:00:00+08:00", "normal", "waiting_person", "開啟稽核證據索引", "/audit/evidence", frozenset({"internal_auditor"})),
-    WorkItem("wrk-people-001", "人員與權限", "資格複核", "確認人員資格即將到期", "人員資格排程", "人員：合成從業人員", "資格到期前須完成複核；未完成時限制敏感操作", "人資作業員", "2026-12-19T13:00:00+08:00", "high", "in_progress", "開啟存取管理並檢視資格", "/admin/access", frozenset({"hr_operator", "platform_admin"})),
-    WorkItem("wrk-operations-001", "系統與資安", "安全恢復", "確認 provider 工作結果", "作業監控", "作業：JOB-SYNTH-001", "外部 provider 回應未知，需查原請求並保留稽核線索", "平台管理員", "2026-12-13T08:30:00+08:00", "urgent", "unknown_external_result", "開啟作業與事件並查詢原請求", "/operations/jobs", frozenset({"platform_admin"}), "corr-job-synth-001", "查詢原請求"),
-    WorkItem("wrk-kpi-001", "經營分析", "資料完整性", "確認來源別 KPI 的分母完整性", "CRM 規則版本", "Cohort：S05／vTBD", "尚未核定門檻以 TBD 顯示，須先確認完整性再比較", "業務主管", "2026-12-21T09:00:00+08:00", "low", "in_progress", "開啟漏斗分析並下鑽來源資料", "/crm/funnel", frozenset({"sales_supervisor", "finance_checker", "internal_auditor"})),
+ProjectRows = Callable[[Mapping[str, object]], Iterable[WorkItem]]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkItemSource:
+    """An authorized module list endpoint that can feed the shared shell.
+
+    The source endpoint, rather than a UI role list, makes the authorization
+    decision. A source must return only the request principal's permitted rows
+    and include each row's tenant in the projected ``WorkItem``.
+    """
+
+    name: str
+    endpoint: str
+    project: ProjectRows
+
+
+class RuntimeWithWorkItemSources(Protocol):
+    work_item_sources: list[WorkItemSource]
+
+
+def register_work_item_source(runtime: RuntimeWithWorkItemSources, source: WorkItemSource) -> None:
+    """Register a module-owned list adapter without changing the shell API."""
+
+    if any(existing.name == source.name for existing in runtime.work_item_sources):
+        raise ValueError(f"duplicate work-item source: {source.name}")
+    runtime.work_item_sources.append(source)
+
+
+def _page_items(body: Mapping[str, object]) -> list[Mapping[str, object]]:
+    rows = body.get("items")
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("source response did not contain an item list")
+    return rows
+
+
+def _text(row: Mapping[str, object], key: str, fallback: str = "未提供") -> str:
+    value = row.get(key)
+    return value if isinstance(value, str) and value else fallback
+
+
+def _optional_text(row: Mapping[str, object], key: str) -> str | None:
+    value = row.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _priority(value: object, fallback: str = "normal") -> str:
+    return value if value in {"low", "normal", "high", "urgent"} else fallback
+
+
+def _crm_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
+    for row in _page_items(body):
+        state = _text(row, "state")
+        opportunity_id = _optional_text(row, "opportunity_id")
+        reasons = row.get("reason_codes")
+        reason = "、".join(value for value in reasons if isinstance(value, str)) if isinstance(reasons, list) else "待辦規則"
+        yield WorkItem(
+            tenant_id=_text(row, "tenant_id"), work_item_id=f"crm:{_text(row, 'id')}",
+            workspace="業務機會與績效", work_type=_text(row, "worklist"),
+            title=f"CRM 待辦：{_text(row, 'action_type')}", source=f"CRM {_text(row, 'suggestion_origin', '工作清單')}",
+            subject=f"客戶：{_text(row, 'customer_id')}", reason=reason,
+            assignee=_text(row, "owner_id", "尚未指派"), due_at=_optional_text(row, "due_at"),
+            priority="high" if state in {"open", "assigned"} else "normal",
+            status="completed" if state == "completed" else "in_progress",
+            next_step=_text(row, "action_type"),
+            open_path=f"/crm/opportunities/{opportunity_id}" if opportunity_id else "/crm/worklists",
+        )
+
+
+def _service_case_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
+    for row in _page_items(body):
+        state = _text(row, "state")
+        yield WorkItem(
+            tenant_id=_text(row, "tenant_id"), work_item_id=f"support:{_text(row, 'id')}",
+            workspace="服務與客服", work_type=_text(row, "category"),
+            title=_text(row, "subject"), source=f"{_text(row, 'intake_channel')} 客服收件",
+            subject=f"案件：{_text(row, 'id')}", reason=f"案件狀態：{state}",
+            assignee=_text(row, "assignee_id", "待主管指派"), due_at=_optional_text(row, "first_response_due_at"),
+            priority=_priority(row.get("priority")),
+            status="completed" if state in {"resolved", "closed"} else "waiting_person" if state.startswith("waiting_") else "in_progress",
+            next_step="開啟案件並查看交接脈絡", open_path=f"/support/{_text(row, 'id')}",
+        )
+
+
+def _finance_reconciliation_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
+    for row in _page_items(body):
+        state = _text(row, "state", _text(row, "status"))
+        yield WorkItem(
+            tenant_id=_text(row, "tenant_id"), work_item_id=f"finance-reconciliation:{_text(row, 'id')}",
+            workspace="財會與獎金", work_type="對帳差異",
+            title=f"處理 {_text(row, 'difference_type')} 對帳差異",
+            source=f"結算：{_text(row, 'settlement_id')}", subject=_text(row, "payment_id", "未配對結算項目"),
+            reason=f"差異狀態：{state}", assignee=_text(row, "owner_id", "待財務處理"),
+            due_at=None, priority="high" if state in {"open", "escalated"} else "normal",
+            status="completed" if state == "resolved" else "blocked" if state == "escalated" else "in_progress",
+            next_step="開啟對帳工作台並依授權處理", open_path="/finance/reconciliation",
+        )
+
+
+def _aml_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
+    # This mapper receives rows only after M04's own restricted-case policy has
+    # authorized the request. Do not duplicate sensitive source or reason text
+    # in the shared projection.
+    for row in _page_items(body):
+        state = _text(row, "state")
+        yield WorkItem(
+            tenant_id=_text(row, "tenant_id"), work_item_id=f"aml:{_text(row, 'id')}",
+            workspace="法遵與AML", work_type="受限例外", title="處理 AML 受限案件",
+            source="AML/CFT 篩檢", subject=f"受限案件：{_text(row, 'id')}",
+            reason="需要授權專責人員檢視", assignee="AML 授權工作區",
+            due_at=_optional_text(row, "updated_at"), priority="urgent",
+            status="completed" if state in {"closed", "resolved"} else "ready_for_decision",
+            next_step="開啟 AML 受限工作區", open_path=f"/aml/cases/{_text(row, 'id')}",
+        )
+
+
+def _research_candidate_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
+    for row in _page_items(body):
+        state = _text(row, "state", _text(row, "status"))
+        if state in {"superseded", "rejected", "cancelled"}:
+            continue
+        yield WorkItem(
+            tenant_id=_text(row, "tenant_id"), work_item_id=f"research:{_text(row, 'id')}",
+            workspace="研究與決策", work_type="研究候選",
+            title="確認研究候選與來源版本", source="Pantheon adapter",
+            subject=f"候選：{_text(row, 'id')}", reason=f"候選狀態：{state}",
+            assignee="待研究指派", due_at=_optional_text(row, "received_at"), priority="high",
+            status="ready_for_decision" if state in {"ready", "received"} else "in_progress",
+            next_step="開啟研究候選佇列並確認下一步", open_path=f"/research/candidates/{_text(row, 'id')}",
+        )
+
+
+def _delivery_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
+    for row in _page_items(body):
+        state = _text(row, "state", _text(row, "status"))
+        if state not in {"queued", "failed", "unknown"}:
+            continue
+        unknown = state == "unknown"
+        yield WorkItem(
+            tenant_id=_text(row, "tenant_id"), work_item_id=f"delivery:{_text(row, 'id')}",
+            workspace="發布與交付", work_type="交付回執",
+            title="確認訊號交付結果", source="LegendFlow delivery receipt",
+            subject=f"交付：{_text(row, 'id')}", reason=f"交付狀態：{state}",
+            assignee="交付作業員", due_at=_optional_text(row, "expires_at"), priority="urgent" if unknown else "high",
+            status="unknown_external_result" if unknown else "waiting_external" if state == "queued" else "blocked",
+            next_step="查詢原交付，確認後再決定是否安全重試" if unknown else "開啟交付工作台確認結果",
+            open_path="/deliveries", correlation_reference=_optional_text(row, "provider_message_ref") if unknown else None,
+            safe_recovery="查詢原交付" if unknown else None,
+        )
+
+
+DEFAULT_SOURCES: tuple[WorkItemSource, ...] = (
+    WorkItemSource("crm", "/api/v1/crm/worklists", _crm_items),
+    WorkItemSource("service_cases", "/api/v1/service-cases", _service_case_items),
+    WorkItemSource("finance_reconciliation", "/api/v1/finance/reconciliation-items", _finance_reconciliation_items),
+    WorkItemSource("aml", "/api/v1/aml/cases", _aml_items),
+    WorkItemSource("research_candidates", "/api/v1/research-candidates", _research_candidate_items),
+    WorkItemSource("deliveries", "/api/v1/deliveries", _delivery_items),
 )
 
 
-def list_work_items(principal: Principal) -> dict[str, object]:
-    """Return only staff work that the authenticated actor may view.
-
-    Customer and service identities never receive an empty staff list as an
-    authorization disguise: they receive a normal 403 boundary instead.
-    """
+async def list_work_items(
+    runtime: RuntimeWithWorkItemSources,
+    app: Any,
+    principal: Principal,
+    authorization: str | None,
+) -> dict[str, object]:
+    """Collect permitted module work through their normal, authenticated APIs."""
 
     if principal.actor_type != "human" or principal.roles.isdisjoint(STAFF_ROLES):
         raise PlatformError(403, "WORKSPACE_ACCESS_DENIED", "此身分沒有內部工作台存取權。")
-    privileged = "platform_admin" in principal.roles
-    items = [
-        item.public_view() for item in WORK_ITEMS
-        if privileged or not principal.roles.isdisjoint(item.allowed_roles)
-    ]
-    body: dict[str, object] = {"items": items}
-    if not principal.roles.isdisjoint({"platform_admin", "internal_auditor", "sales_supervisor", "finance_checker"}):
-        body["team_summary"] = {
-            "generated_at": "2026-12-12T09:00:00+08:00",
-            "scope": "合成資料／僅供開發驗收",
-            "open_count": len(items),
-            "unknown_external_count": sum(item["status"] == "unknown_external_result" for item in items),
-        }
-    return body
+
+    headers = {"Accept": "application/json"}
+    if authorization:
+        headers["Authorization"] = authorization
+    items: list[WorkItem] = []
+    sources = (*DEFAULT_SOURCES, *runtime.work_item_sources)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://longhao.internal") as client:
+        for source in sources:
+            response = await client.get(source.endpoint, headers=headers)
+            # Each module deliberately answers forbidden when this role may not
+            # use its worklist. It is not an error in the aggregate home.
+            if response.status_code in {403, 404}:
+                continue
+            if not response.is_success:
+                raise PlatformError(503, "WORK_ITEM_SOURCE_UNAVAILABLE", f"工作清單來源 {source.name} 無法取得。")
+            try:
+                projected = tuple(source.project(response.json()))
+            except (TypeError, ValueError) as exc:
+                raise PlatformError(503, "WORK_ITEM_SOURCE_INVALID", f"工作清單來源 {source.name} 回傳格式無效。") from exc
+            items.extend(item for item in projected if item.tenant_id == str(principal.tenant_id))
+
+    items.sort(key=lambda item: (item.due_at is None, item.due_at or "", item.work_item_id))
+    return {"items": [item.public_view() for item in items]}

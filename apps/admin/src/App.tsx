@@ -107,9 +107,15 @@ export function App() {
             <section className="nav-group workspace-nav">
               <h2>工作區</h2>
               {workspaces.map((workspace) => (
-                <a href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : undefined} key={workspace.key}>
-                  {workspace.label}
-                </a>
+                workspace.path ? (
+                  <a href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : undefined} key={workspace.key}>
+                    {workspace.label}
+                  </a>
+                ) : (
+                  <span className="workspace-unavailable" aria-disabled="true" title={workspace.unavailableReason} key={workspace.key}>
+                    {workspace.label}（尚待掛載）
+                  </span>
+                )
               ))}
             </section>
             {canBrowseLegacyEntries && (

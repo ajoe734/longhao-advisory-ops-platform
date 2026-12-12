@@ -4,8 +4,9 @@ import { navigate, type DevIdentity } from "./runtime";
 export interface WorkspaceLink {
   key: string;
   label: string;
-  path: string;
+  path: string | null;
   requiredRoles: readonly string[];
+  unavailableReason?: string;
 }
 
 export interface WorkItem {
@@ -17,7 +18,7 @@ export interface WorkItem {
   subject: string;
   reason: string;
   assignee: string;
-  due_at: string;
+  due_at: string | null;
   priority: "low" | "normal" | "high" | "urgent";
   status: "in_progress" | "ready_for_decision" | "waiting_person" | "waiting_external" | "blocked" | "unknown_external_result" | "completed";
   next_step: string;
@@ -48,7 +49,7 @@ const WORKLIST_CONTEXT_KEY = "longhao.admin.worklist-context";
 export const WORKSPACE_NAVIGATION: readonly WorkspaceLink[] = [
   { key: "work", label: "我的工作", path: "/work", requiredRoles: [] },
   { key: "customer", label: "客戶與申辦", path: "/customers", requiredRoles: ["cms_operator", "cms_supervisor", "contract_operator", "contract_supervisor", "company_acceptor", "kyc_reviewer", "suitability_reviewer"] },
-  { key: "portfolio", label: "投資組合與訂閱", path: "/ownership/pool", requiredRoles: ["research_supervisor", "analyst", "compliance_reviewer"] },
+  { key: "portfolio", label: "投資組合與訂閱", path: null, requiredRoles: ["research_supervisor", "analyst", "compliance_reviewer"], unavailableReason: "模型 Portfolio 型錄尚待工作區掛載；公司 Pool 不是可替代入口。" },
   { key: "research", label: "研究與決策", path: "/research/candidates", requiredRoles: ["analyst", "analyst_reviewer", "analyst_signer", "research_supervisor"] },
   { key: "delivery", label: "發布與交付", path: "/deliveries", requiredRoles: ["delivery_operator", "delivery_supervisor", "analyst_signer"] },
   { key: "crm", label: "業務機會與績效", path: "/crm/worklists", requiredRoles: ["sales", "sales_supervisor", "marketing"] },
@@ -121,7 +122,8 @@ function statusLabel(status: WorkItem["status"]): string {
   }[status];
 }
 
-function dueAt(value: string): string {
+function dueAt(value: string | null): string {
+  if (!value) return "未設定期限";
   return new Intl.DateTimeFormat("zh-TW", {
     dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei",
   }).format(new Date(value));
@@ -132,6 +134,7 @@ async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promis
   const body = await response.json().catch(() => ({})) as WorklistResponse & { code?: string; correlation_id?: string };
   if (response.status === 403) throw new WorklistLoadError("denied", body.correlation_id ?? body.code ?? "WORKSPACE_ACCESS_DENIED");
   if (!response.ok) throw new WorklistLoadError("failed", body.correlation_id ?? body.code ?? `WORKLIST_HTTP_${response.status}`);
+  if (!Array.isArray(body.items)) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
   return body;
 }
 
