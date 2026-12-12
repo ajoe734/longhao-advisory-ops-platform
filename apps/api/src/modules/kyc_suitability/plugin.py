@@ -91,4 +91,21 @@ def register(runtime: Any) -> None:
         due_diligence = DueDiligenceWorker(repository, FakeExternalVerification())
         world.add_worker("M03.document_scan", lambda: scan.run_once("dev-world"))
         world.add_worker("M03.due_diligence", lambda: due_diligence.run_once("dev-world"))
+        from modules.matching.http import router_for
+        from modules.matching.service import MatchingService
+        from modules.matching.synthetic import SyntheticMatchingInputs
+
+        matching_inputs = SyntheticMatchingInputs(world, repository)
+        matching = MatchingService(repository, matching_inputs)
+        binding = world.modules[MODULE_ID]
+        binding.services.update(matching_inputs=matching_inputs, matching=matching)
+
+        def refresh_matching():
+            subjects = repository.read(lambda state: {
+                (tenant, row.customer_id) for (tenant, _), row in state.assessments.items()
+            })
+            matching.refresh_tracked(subjects)
+
+        world.add_worker("M03.portfolio_matching", refresh_matching)
+        runtime.include_router(router_for(matching, _context_resolver(runtime)))
     runtime.include_router(router)
