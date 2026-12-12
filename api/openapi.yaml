@@ -7449,6 +7449,246 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ReconciliationResolution'
+  /operations/recovery:
+    get:
+      operationId: list_provider_recovery_cases
+      summary: 分域查詢原簽章、投遞及退款的外部狀態
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - name: kind
+        in: query
+        required: false
+        schema:
+          type: string
+          enum:
+          - signature
+          - delivery
+          - refund
+      - name: state
+        in: query
+        schema:
+          type: string
+          enum:
+          - waiting
+          - unknown
+          - failed
+          - succeeded
+          - closed
+      - name: q
+        in: query
+        schema:
+          type: string
+          maxLength: 160
+      - name: after
+        in: query
+        schema:
+          type: string
+          maxLength: 70
+      - $ref: '#/components/parameters/Limit'
+      x-module: M14
+      x-allowed-roles:
+      - analyst_signer
+      - analyst_reviewer
+      - compliance_reviewer
+      - delivery_operator
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_provider_recovery_cases
+      x-idempotency-required: false
+      description: 依原業務角色與租戶讀取已送出的原物件；各域權限互不傳遞。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryInboxPage'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /operations/recovery/{original_id}:
+    get:
+      operationId: get_provider_recovery_case
+      summary: 查詢原業務狀態、回執及異常處理紀錄
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: original_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: kind
+        in: query
+        required: true
+        schema:
+          type: string
+          enum:
+          - signature
+          - delivery
+          - refund
+      x-module: M14
+      x-allowed-roles:
+      - analyst_signer
+      - analyst_reviewer
+      - compliance_reviewer
+      - delivery_operator
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_provider_recovery_case
+      x-idempotency-required: false
+      description: 只回傳原物件與最小必要證據，無連線憑證、目的地或原始 payload。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /operations/recovery/{original_id}/actions:
+    post:
+      operationId: act_on_provider_recovery_case
+      summary: 查詢原筆 provider 結果或交接人工核對
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: original_id
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      - name: kind
+        in: query
+        required: true
+        schema:
+          type: string
+          enum:
+          - signature
+          - delivery
+          - refund
+      x-module: M14
+      x-allowed-roles:
+      - analyst_signer
+      - compliance_reviewer
+      - delivery_operator
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.act_on_provider_recovery_case
+      x-idempotency-required: true
+      description: 只以已保存的原物件與 provider 識別查原結果，或記錄業務角色交接。簽章及退款正式結果依原業務驗證回呼。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema:
+                type: boolean
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecoveryCase'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecoveryAction'
   /finance/revenue-runs:
     post:
       operationId: run_revenue_recognition
@@ -17864,3 +18104,402 @@ components:
       - field
       - code
       - message
+    RecoveryReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - callback
+          - attempt
+        ref:
+          type: string
+          maxLength: 160
+        state:
+          type: string
+          maxLength: 80
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - kind
+      - ref
+      - state
+      - at
+    RecoveryLookup:
+      type: object
+      additionalProperties: false
+      properties:
+        state:
+          type: string
+          enum:
+          - waiting
+          - unknown
+          - failed
+          - succeeded
+          - closed
+        provider_ref:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        unavailable:
+          type: boolean
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        correlation_id:
+          type: string
+          format: uuid
+      required:
+      - state
+      - provider_ref
+      - unavailable
+      - at
+      - correlation_id
+    RecoveryTimelineEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        action:
+          type: string
+          enum:
+          - query_original
+          - handoff
+        actor_id:
+          type: string
+          format: uuid
+        actor_role:
+          type: string
+          enum:
+          - analyst_signer
+          - compliance_reviewer
+          - delivery_operator
+          - finance_operator
+          - finance_checker
+        assigned_role:
+          anyOf:
+          - type: string
+            enum:
+            - analyst_signer
+            - compliance_reviewer
+            - delivery_operator
+            - finance_operator
+            - finance_checker
+          - type: 'null'
+        reason:
+          anyOf:
+          - type: string
+            enum:
+            - callback_evidence_required
+            - provider_confirmation_required
+            - domain_follow_up
+          - type: 'null'
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        correlation_id:
+          type: string
+          format: uuid
+        observation:
+          anyOf:
+          - type: string
+            enum:
+            - waiting
+            - unknown
+            - failed
+            - succeeded
+            - closed
+          - type: 'null'
+      required:
+      - id
+      - action
+      - actor_id
+      - actor_role
+      - assigned_role
+      - reason
+      - at
+      - correlation_id
+      - observation
+    RecoverySummary:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+          - signature
+          - delivery
+          - refund
+        related_id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - waiting
+          - unknown
+          - failed
+          - succeeded
+          - closed
+        domain_state:
+          type: string
+          maxLength: 80
+        version:
+          type: integer
+          minimum: 1
+        provider:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        provider_ref:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        lookup_key_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+        correlation_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        started_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        wait_seconds:
+          type: integer
+          minimum: 0
+        last_receipt:
+          anyOf:
+          - $ref: '#/components/schemas/RecoveryReceipt'
+          - type: 'null'
+        last_lookup:
+          anyOf:
+          - $ref: '#/components/schemas/RecoveryLookup'
+          - type: 'null'
+        responsible_role:
+          anyOf:
+          - type: string
+            enum:
+            - analyst_signer
+            - compliance_reviewer
+            - delivery_operator
+            - finance_operator
+            - finance_checker
+          - type: 'null'
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            enum:
+            - query_original
+            - handoff
+          minItems: 0
+          maxItems: 2
+      required:
+      - id
+      - kind
+      - related_id
+      - state
+      - domain_state
+      - version
+      - provider
+      - provider_ref
+      - lookup_key_sha256
+      - correlation_id
+      - started_at
+      - wait_seconds
+      - last_receipt
+      - last_lookup
+      - responsible_role
+      - allowed_actions
+    RecoveryCase:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          format: uuid
+        kind:
+          type: string
+          enum:
+          - signature
+          - delivery
+          - refund
+        related_id:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum:
+          - waiting
+          - unknown
+          - failed
+          - succeeded
+          - closed
+        domain_state:
+          type: string
+          maxLength: 80
+        version:
+          type: integer
+          minimum: 1
+        provider:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        provider_ref:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        lookup_key_sha256:
+          anyOf:
+          - type: string
+            pattern: ^[a-f0-9]{64}$
+          - type: 'null'
+        correlation_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+        started_at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        wait_seconds:
+          type: integer
+          minimum: 0
+        last_receipt:
+          anyOf:
+          - $ref: '#/components/schemas/RecoveryReceipt'
+          - type: 'null'
+        last_lookup:
+          anyOf:
+          - $ref: '#/components/schemas/RecoveryLookup'
+          - type: 'null'
+        responsible_role:
+          anyOf:
+          - type: string
+            enum:
+            - analyst_signer
+            - compliance_reviewer
+            - delivery_operator
+            - finance_operator
+            - finance_checker
+          - type: 'null'
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            enum:
+            - query_original
+            - handoff
+          minItems: 0
+          maxItems: 2
+        timeline:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecoveryTimelineEntry'
+      required:
+      - id
+      - kind
+      - related_id
+      - state
+      - domain_state
+      - version
+      - provider
+      - provider_ref
+      - lookup_key_sha256
+      - correlation_id
+      - started_at
+      - wait_seconds
+      - last_receipt
+      - last_lookup
+      - responsible_role
+      - allowed_actions
+      - timeline
+    RecoveryInboxPage:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecoverySummary'
+          minItems: 0
+          maxItems: 200
+        next_after:
+          anyOf:
+          - type: string
+            maxLength: 70
+          - type: 'null'
+        counts:
+          type: object
+          additionalProperties: false
+          properties:
+            waiting:
+              type: integer
+              minimum: 0
+            unknown:
+              type: integer
+              minimum: 0
+            failed:
+              type: integer
+              minimum: 0
+            succeeded:
+              type: integer
+              minimum: 0
+            closed:
+              type: integer
+              minimum: 0
+          required:
+          - waiting
+          - unknown
+          - failed
+          - succeeded
+          - closed
+      required:
+      - items
+      - next_after
+      - counts
+    RecoveryAction:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - query_original
+          - handoff
+        reason:
+          anyOf:
+          - type: string
+            enum:
+            - callback_evidence_required
+            - provider_confirmation_required
+            - domain_follow_up
+          - type: 'null'
+      required:
+      - action

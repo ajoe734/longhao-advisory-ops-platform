@@ -4253,5 +4253,71 @@
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
     }
+  },
+  "list_provider_recovery_cases": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_after": null,
+      "counts": {
+        "waiting": 0,
+        "unknown": 0,
+        "failed": 0,
+        "succeeded": 0,
+        "closed": 0
+      }
+    }
+  },
+  "get_provider_recovery_case": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "kind": "signature",
+      "related_id": "edc20e07-bf0f-5d25-9eba-ac94883e4d80",
+      "state": "waiting",
+      "domain_state": "synthetic_domain_state",
+      "version": 1,
+      "provider": null,
+      "provider_ref": null,
+      "lookup_key_sha256": null,
+      "correlation_id": null,
+      "started_at": "2026-11-22T00:00:00Z",
+      "wait_seconds": 0,
+      "last_receipt": null,
+      "last_lookup": null,
+      "responsible_role": null,
+      "allowed_actions": [],
+      "timeline": []
+    }
+  },
+  "act_on_provider_recovery_case": {
+    "module": "M14",
+    "request": {
+      "action": "query_original"
+    },
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "kind": "signature",
+      "related_id": "edc20e07-bf0f-5d25-9eba-ac94883e4d80",
+      "state": "waiting",
+      "domain_state": "synthetic_domain_state",
+      "version": 1,
+      "provider": null,
+      "provider_ref": null,
+      "lookup_key_sha256": null,
+      "correlation_id": null,
+      "started_at": "2026-11-22T00:00:00Z",
+      "wait_seconds": 0,
+      "last_receipt": null,
+      "last_lookup": null,
+      "responsible_role": null,
+      "allowed_actions": [],
+      "timeline": []
+    }
   }
 }

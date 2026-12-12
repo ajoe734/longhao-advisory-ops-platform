@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.recovery.http import RECOVERY_PATH, create_router as create_recovery_router
 
 
 def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
@@ -29,7 +30,10 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         request.state.correlation_id = correlation_id
         response = await call_next(request)
         world = existing_world(runtime)
-        if world is not None and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        # Provider investigations must not advance any unrelated send/expiry worker.
+        recovery_path = f"/api/v1{RECOVERY_PATH}"
+        recovery_request = request.url.path == recovery_path or request.url.path.startswith(f"{recovery_path}/")
+        if world is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and not recovery_request:
             # Development only: deliver the events this request produced to subscribed modules.
             world.tick()
         response.headers["X-Correlation-Id"] = correlation_id
@@ -119,6 +123,10 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
 
     for router in runtime.routers:
         app.include_router(router, prefix="/api/v1")
+
+    world = existing_world(runtime)
+    if world is not None:
+        app.include_router(create_recovery_router(runtime, world), prefix="/api/v1")
 
     admin_dist = runtime.config.admin_root
     if admin_dist.is_dir() and (admin_dist / "index.html").is_file():

@@ -1,0 +1,338 @@
+"""UC-21: recover three provider timeouts through the platform's original records."""
+from __future__ import annotations
+
+import hmac
+import json
+from dataclasses import replace
+from datetime import timedelta
+from hashlib import sha256
+from secrets import token_bytes
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_seed import Result, Seeder, iso, publish_research, run
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import utc_now
+from modules.finance_control.ports import RefundProviderResult
+from modules.legendflow_delivery.ports import (
+    EntitlementStatus, IntegrationKey, PublicationSnapshot, RecipientSnapshot, SendOutcome,
+)
+from workers.tasks.legendflow_delivery.tasks import DispatchWorker
+
+QUEUE = "/api/v1/operations/recovery"
+
+
+@pytest.fixture
+def platform():
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    assert runtime.readiness()[1]["broken_modules"] == []
+    with TestClient(create_app(runtime)) as client:
+        yield client, existing_world(runtime)
+
+
+def auth(name: str) -> dict[str, str]:
+    return {"Authorization": PERSONAS_BY_KEY[name].authorization}
+
+
+def get(client, kind, original_id, persona):
+    return client.get(f"{QUEUE}/{original_id}", params={"kind": kind}, headers=auth(persona))
+
+
+def act(client, kind, record, persona, action="query_original", *, key=None, reason=None, **extra):
+    data = {"action": action, **extra}
+    if reason is not None:
+        data["reason"] = reason
+    return client.post(f"{QUEUE}/{record.json()['id']}/actions", params={"kind": kind}, headers={
+        **auth(persona), "If-Match": record.headers["etag"], "Idempotency-Key": key or f"case:{uuid4()}",
+    }, json=data)
+
+
+class DeferredSignature(Seeder):
+    callback = None
+    original_correlation = None
+
+    def call(self, persona, method, path, body=None, *, headers=None, **kwargs):
+        if path.endswith("/signature") and method == "POST":
+            self.original_correlation = str(uuid4())
+            headers = {**(headers or {}), "X-Correlation-Id": self.original_correlation}
+        if path == "/webhooks/analyst-signatures":
+            self.callback = (body, headers)
+            return Result(202, {}, "")
+        return super().call(persona, method, path, body, headers=headers, **kwargs)
+
+
+def test_unknown_signature_looks_up_single_authorized_original_and_waits_for_verified_callback(platform, monkeypatch):
+    client, world = platform
+    signer = "analyst-signer"
+    provider = world.service("M07", "signature_provider")
+    create = provider.create_session
+    created = []
+    queries = []
+    timeout = True
+
+    def create_session(**kwargs):
+        result = create(**kwargs)
+        created.append(result.provider_transaction_id)
+        return result
+
+    def lookup(provider_id):
+        queries.append(provider_id)
+        if timeout:
+            raise TimeoutError("合成查詢逾時")
+        return "verified"
+
+    monkeypatch.setattr(provider, "create_session", create_session)
+    monkeypatch.setattr(provider, "lookup", lookup)
+    seed = DeferredSignature(client, world)
+    report = publish_research(seed)
+    callback, integration_headers = seed.callback
+    original_id = callback["signature_request_id"]
+    pending = get(client, "signature", original_id, signer)
+    assert pending.status_code == 200
+    assert pending.json()["state"] == "waiting"
+    assert pending.json()["related_id"] == report["report_version_id"]
+    assert pending.json()["correlation_id"] == seed.original_correlation
+    assert pending.json()["provider_ref"] == created[0]
+    assert "redirect_url" not in pending.text and "credential_id" not in pending.text
+    assert get(client, "signature", original_id, "analyst-reviewer").json()["allowed_actions"] == []
+    assert act(client, "signature", pending, "analyst-reviewer").status_code == 403
+    assert act(client, "signature", pending, signer, provider_session_ref="outside-boundary").status_code == 422
+    assert act(client, "signature", pending, signer, "handoff", reason="domain_follow_up").status_code == 409
+
+    unknown = act(client, "signature", pending, signer, key="signature-lookup-one")
+    assert unknown.status_code == 200 and unknown.json()["state"] == "unknown"
+    assert unknown.json()["last_lookup"]["unavailable"]
+    repeated = act(client, "signature", pending, signer, key="signature-lookup-one")
+    assert repeated.headers["idempotency-replayed"] == "true"
+    assert repeated.json() == unknown.json()
+    assert queries == created
+    assert act(client, "signature", pending, signer).status_code == 412
+
+    timeout = False
+    observed = act(client, "signature", unknown, signer)
+    assert observed.json()["last_lookup"]["state"] == "succeeded"
+    assert observed.json()["state"] == "unknown" and observed.json()["domain_state"] == "pending"
+    assigned = act(client, "signature", observed, signer, "handoff", reason="callback_evidence_required")
+    assert assigned.json()["responsible_role"] == "compliance_reviewer"
+    assert assigned.json()["timeline"][-1]["actor_role"] == "analyst_signer"
+    assert world.modules["M07"].repository.snapshot().signatures == {}
+
+    callback_headers = {**auth("signature-adapter"), **integration_headers, "Idempotency-Key": "original-sig-callback"}
+    response = client.post("/api/v1/webhooks/analyst-signatures", json=callback, headers=callback_headers)
+    repeated_callback = client.post("/api/v1/webhooks/analyst-signatures", json=callback, headers=callback_headers)
+    assert response.status_code == repeated_callback.status_code == 202
+    resolved = get(client, "signature", original_id, signer).json()
+    assert resolved["state"] == "succeeded" and resolved["last_receipt"]["kind"] == "callback"
+    assert resolved["last_receipt"]["ref"] == response.json()["receipt_id"]
+    assert resolved["allowed_actions"] == []
+    assert len(created) == len(world.modules["M07"].repository.snapshot().signatures) == 1
+
+
+def _dispatch_timeout(world, monkeypatch):
+    now = utc_now()
+    pub, report, signature, series, recommendation = (str(uuid4()) for _ in range(5))
+    recipient, customer, entitlement = (str(uuid4()) for _ in range(3))
+    world.service("M09", "publications").register(world.tenant_id, PublicationSnapshot(
+        pub, report, signature, series, recommendation, "entry", "合成研究", "a" * 64, (report,), now, now + timedelta(days=1),
+    ))
+    world.service("M09", "recipients").set(world.tenant_id, pub, [
+        RecipientSnapshot(recipient, customer, entitlement, 1, "active_entitlement"),
+    ])
+    world.service("M09", "entitlements").set(world.tenant_id, EntitlementStatus(
+        entitlement, customer, "active", str(uuid4()), now + timedelta(days=1),
+    ))
+    service = world.service("M09", "service")
+    adapter = world.service("M09", "channel_send")
+    provider_key = f"{pub}:{recipient}:legendflow"
+    adapter.queue(provider_key, SendOutcome("timeout"))
+    send, send_calls = adapter.send, []
+
+    def counted_send(channel, destination_fingerprint, idempotency_key, content_sha256):
+        send_calls.append(idempotency_key)
+        return send(channel, destination_fingerprint, idempotency_key, content_sha256)
+
+    monkeypatch.setattr(adapter, "send", counted_send)
+    original_correlation = str(uuid4())
+    service.dispatch_publication(world.tenant_id, pub, correlation_id=original_correlation)
+    DispatchWorker(service).run_once("synthetic-timeout", world.tenant_id)
+    (message,) = world.modules["M09"].repository.snapshot().deliveries.values()
+    assert message.status == "unknown" and send_calls == [provider_key]
+    return message, adapter, send_calls, original_correlation
+
+
+def test_delivery_query_uses_original_provider_key_and_never_requeues_or_resends(platform, monkeypatch):
+    client, world = platform
+    message, adapter, sends, correlation = _dispatch_timeout(world, monkeypatch)
+    operator = "delivery-operator"
+    pending = get(client, "delivery", message.id, operator)
+    assert pending.json()["state"] == "unknown"
+    assert pending.json()["related_id"] == message.publication_id
+    assert pending.json()["lookup_key_sha256"] == sha256(message.provider_idempotency_key.encode()).hexdigest()
+    assert pending.json()["correlation_id"] == correlation
+    assert pending.json()["last_receipt"]["kind"] == "attempt"
+    assert isinstance(pending.json()["wait_seconds"], int)
+    assert message.provider_idempotency_key not in pending.text
+    assert get(client, "delivery", message.id, "finance-operator").status_code == 403
+    assert get(client, "delivery", message.id, "platform-admin").status_code == 403
+    assert act(client, "delivery", pending, "platform-admin").status_code == 403
+
+    looked_up, ticks = [], []
+    lookup = adapter.lookup
+
+    def counted_lookup(channel, key):
+        looked_up.append((channel, key))
+        return lookup(channel, key)
+
+    monkeypatch.setattr(adapter, "lookup", counted_lookup)
+    world.add_worker("synthetic-guarantee", lambda: ticks.append("ran"))
+    first = act(client, "delivery", pending, operator, key="delivery-check-unknown")
+    assert first.status_code == 200 and first.json()["state"] == "unknown"
+    handed = act(client, "delivery", first, operator, "handoff", reason="provider_confirmation_required")
+    assert handed.json()["responsible_role"] == "delivery_operator"
+    adapter.seed_accepted(message.provider_idempotency_key, "synthetic-original-message")
+    confirmed = act(client, "delivery", handed, operator, key="delivery-query-original")
+    repeated = act(client, "delivery", handed, operator, key="delivery-query-original")
+    assert repeated.headers["idempotency-replayed"] == "true" and repeated.json() == confirmed.json()
+    assert confirmed.json()["state"] == "succeeded"
+    assert confirmed.json()["provider_ref"] == "synthetic-original-message"
+    assert looked_up == [("legendflow", message.provider_idempotency_key)] * 2
+    assert ticks == [] and sends == [message.provider_idempotency_key]
+
+    path = "/api/v1/webhooks/message-receipts"
+    integration_key = IntegrationKey("synthetic-recovery-key", world.tenant_id, token_bytes(32), "legendflow")
+    world.service("M09", "integration_keys").register(integration_key)
+    payload = json.dumps({
+        "event_id": str(uuid4()), "delivery_id": message.id, "provider_status": "delivered",
+        "provider_message_ref": "synthetic-original-message", "provider_occurred_at": iso(utc_now()),
+        "provider_receipt_asset_id": str(uuid4()),
+    }).encode()
+    for index in range(2):
+        timestamp, nonce = str(int(utc_now().timestamp())), uuid4().hex
+        signed = f"{timestamp}\n{nonce}\nPOST\n{path}\n{sha256(payload).hexdigest()}".encode()
+        receipt = client.post(path, content=payload, headers={
+            "X-Integration-Key-Id": integration_key.key_id, "X-Webhook-Timestamp": timestamp,
+            "X-Webhook-Nonce": nonce, "X-Webhook-Signature": hmac.new(integration_key.secret, signed, sha256).hexdigest(),
+            "Idempotency-Key": f"callback-original-{index}", "Content-Type": "application/json",
+        })
+        assert receipt.status_code == 202, receipt.json()
+    assert len(world.modules["M09"].repository.snapshot().receipts) == 1
+    assert sends == [message.provider_idempotency_key]
+
+
+def test_refund_timeout_queries_same_key_without_resubmitting_and_accounts_once(platform, monkeypatch):
+    client, world = platform
+    summary = run(client, world)
+    original_id = summary["finance"]["refund_id"]
+    finance = "finance-operator"
+    provider = world.service("M14", "refund_provider")
+    original = client.get(f"/api/v1/finance/refunds/{original_id}", headers=auth(finance))
+    assert original.status_code == 200
+    approved = client.post(f"/api/v1/finance/refunds/{original_id}/approval", headers={
+        **auth("finance-checker"), "Idempotency-Key": "approve-original-refund", "If-Match": original.headers["etag"],
+    }, json={"decision": "approve", "reason_code": "synthetic_approval"})
+    assert approved.status_code == 200, approved.json()
+    provider_key, correlation = f"refund-original:{original_id}", str(uuid4())
+    provider.register(provider_key, "timeout")
+    executed = client.post(f"/api/v1/finance/refunds/{original_id}/execution", headers={
+        **auth("refund-service"), "Idempotency-Key": "original-execution-key",
+        "If-Match": approved.headers["etag"], "X-Correlation-Id": correlation,
+    }, json={
+        "approval_record_id": original_id, "original_payment_id": original.json()["original_payment_id"],
+        "provider_idempotency_key": provider_key, "last_provider_status": "not_submitted",
+    })
+    assert executed.status_code == 202 and executed.json()["state"] == "reconciliation_required", executed.json()
+    pending = get(client, "refund", original_id, finance)
+    assert pending.status_code == 200 and pending.json()["state"] == "unknown"
+    assert pending.json()["correlation_id"] == correlation
+    assert pending.json()["related_id"] == original.json()["original_payment_id"]
+    assert pending.json()["provider"] and pending.json()["last_receipt"]["kind"] == "attempt"
+    assert provider_key not in pending.text and pending.json()["lookup_key_sha256"] == sha256(provider_key.encode()).hexdigest()
+    assert act(client, "refund", pending, "refund-service").status_code == 403
+
+    foreign = replace(PERSONAS_BY_KEY[finance].principal(), tenant_id=uuid4())
+
+    class TenantAuthenticator(SyntheticAuthenticator):
+        def authenticate(self, request):
+            if request.headers.get("authorization") == "synthetic-foreign-tenant":
+                return foreign
+            return super().authenticate(request)
+
+    monkeypatch.setattr(client.app.state.runtime, "authenticator", TenantAuthenticator())
+    foreign_headers = {"Authorization": "synthetic-foreign-tenant"}
+    assert client.get(QUEUE, headers=foreign_headers).json()["items"] == []
+    assert client.get(f"{QUEUE}/{original_id}", params={"kind": "refund"}, headers=foreign_headers).status_code == 404
+    assert client.get(QUEUE, headers={**auth(finance), "X-Tenant-Id": str(uuid4())}).status_code == 400
+
+    queried_keys, query = [], provider.query
+
+    def counted_query(key):
+        queried_keys.append(key)
+        return query(key)
+
+    monkeypatch.setattr(provider, "query", counted_query)
+    still_unknown = act(client, "refund", pending, finance, key="lookup-original-refund")
+    assert still_unknown.json()["last_lookup"]["state"] == "unknown"
+    repeated = act(client, "refund", pending, finance, key="lookup-original-refund")
+    assert repeated.headers["idempotency-replayed"] == "true"
+    handoff = act(client, "refund", still_unknown, finance, "handoff", reason="provider_confirmation_required")
+    assert handoff.json()["responsible_role"] == "finance_checker"
+
+    provider_ref = "synthetic-confirmed-original-refund"
+    provider.register(provider_key, RefundProviderResult("confirmed", provider_ref, utc_now()))
+    observed = act(client, "refund", handoff, "finance-checker")
+    assert observed.status_code == 200
+    assert observed.json()["last_lookup"]["state"] == "succeeded"
+    assert observed.json()["last_lookup"]["provider_ref"] == provider_ref
+    assert observed.json()["state"] == "unknown" and observed.json()["domain_state"] == "reconciliation_required"
+    assert provider.submit_calls == [provider_key] and queried_keys == [provider_key] * 2
+    repo = world.modules["M14"].repository
+    assert not any(row.source_id == original_id for row in repo.snapshot().journals.values())
+    callback_body = {
+        "event_id": str(uuid4()), "refund_id": original_id, "provider_refund_ref": provider_ref, "status": "confirmed",
+        "amount": approved.json()["approved_amount"], "provider_occurred_at": iso(utc_now()),
+        "evidence_asset_id": world.register_asset("synthetic refund callback evidence").asset_id,
+    }
+    for index in range(2):
+        receipt = client.post("/api/v1/webhooks/refunds", json=callback_body, headers={
+            **auth("payment-adapter"), "Idempotency-Key": f"duplicate-refund-callback-{index}",
+        })
+        assert receipt.status_code == 202, receipt.json()
+    closed = get(client, "refund", original_id, finance).json()
+    assert closed["state"] == "succeeded" and closed["last_receipt"]["kind"] == "callback"
+    assert closed["provider_ref"] == provider_ref
+    assert sum(row.source_id == original_id for row in repo.snapshot().journals.values()) == 1
+    assert provider.submit_calls == [provider_key]
+
+
+def test_empty_queues_and_unauthorized_principals(platform):
+    client, _world = platform
+    assert client.get(QUEUE).status_code == 401
+    assert client.get(QUEUE, headers=auth("platform-admin")).status_code == 403
+    assert client.get(QUEUE, headers=auth("member-a")).status_code == 403
+    response = client.get(QUEUE, headers=auth("delivery-operator"))
+    assert response.status_code == 200 and response.json()["items"] == []
+    assert client.get(QUEUE, params={"kind": "signature"}, headers=auth("delivery-operator")).status_code == 403
+    assert client.get(QUEUE, params={"kind": "refund", "limit": -1}, headers=auth("finance-operator")).status_code == 422
+
+
+def test_definitive_delivery_rejection_is_failed_even_if_next_lookup_is_unknown(platform, monkeypatch):
+    client, world = platform
+    original, provider, sends, _correlation = _dispatch_timeout(world, monkeypatch)
+    operator = "delivery-operator"
+    pending = get(client, "delivery", original.id, operator)
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "lookup", lambda channel, key: SendOutcome("rejected", error_code="recipient_rejected"))
+        failed = act(client, "delivery", pending, operator)
+        assert failed.status_code == 200 and failed.json()["state"] == failed.json()["last_lookup"]["state"] == "failed"
+    inconclusive = act(client, "delivery", failed, operator)
+    assert inconclusive.status_code == 200 and inconclusive.json()["state"] == "failed"
+    assert inconclusive.json()["last_lookup"]["state"] == "unknown"
+    page = client.get(QUEUE, params={"state": "failed", "q": original.id}, headers=auth(operator)).json()
+    assert len(page["items"]) == page["counts"]["failed"] == 1 and page["counts"]["unknown"] == 0
+    assert sends == [original.provider_idempotency_key]
