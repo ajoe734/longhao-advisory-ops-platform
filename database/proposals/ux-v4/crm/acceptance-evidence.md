@@ -16,24 +16,42 @@ production provider or PostgreSQL instance was used.
 | Rule lifecycle and source-generation audit/outbox atomicity | `change_source_rule` emits `crm.source_rule_changed`; `generate_source` emits `crm.source_generation_recorded` in the same repository callback that records idempotency/audit and source facts. Generated event schemas/registry are authoritative. | Restart regression asserts both event types survive recovery. | `python3 api/build_contracts.py`; event registry/schema parity validation recorded with final check results. | External event broker publish is not exercised; local world is a synthetic consumer. |
 | Fixed offers, failed upgrade preserves original service, and maintenance/facilitator/recipient separation | Existing source-case commands retain fixed offer snapshots and do not mutate upstream contract/entitlement on `close_failed`; ownership/conversion/commission refs remain distinct. | Covered by existing composed API regressions. | `python3 -m pytest -q qa/test_ux_v4_crm.py` (record final result below). | Windows/browser interaction verification remains for the approved admin UI. |
 
-## Final candidate update
+## Synchronization and final-candidate verification
 
-The exact immutable candidate SHA is recorded through the machine-status
-handoff after this closeout commit; it is deliberately not guessed before Git
-creates the commit.
+PR #76 became unmergeable only because `dev` gained the independent UX4-MEMBER
+merge. Published history was preserved: `9fab6b0231d1d331f4d2f8fc2adb9f4de57c9b68`
+is the non-rebased merge of `origin/dev` into the CRM branch. It retains both
+the CRM source-policy inputs and UX4-MEMBER inputs in `api/build_contracts.py`,
+then regenerates the contract artifacts. The closeout commit that contains
+this evidence is the final candidate recorded separately by the machine-status
+handoff; it is a documentation-only descendant of that synchronized code SHA.
 
-- Candidate SHA: recorded in the `UX4-CRM` handoff after closeout
-- Candidate branch: `codex/ux4-crm`
-- Contract/generated-artifact checks: PASS — `python3 api/build_contracts.py`,
-  `python3 scripts/check_contract_generator_parity.py`,
+- Candidate branch: `codex/ux4-crm`; final immutable SHA: machine-status
+  handoff after this closeout commit.
+- Contract/generated artifacts: PASS on `9fab6b0` — `python3
+  api/build_contracts.py` generated 274 schemas, 168 paths, 183 operations and
+  51 events; `python3 scripts/check_contract_generator_parity.py`,
   `python3 scripts/validate_contracts.py`, `python3 scripts/validate_docs.py`,
-  and `python3 scripts/validate_sql.py`.
-- Full CRM/UX v4 tests: PASS — `python3 -m pytest -q tests/modules/crm`
-  (70 passed), `python3 -m pytest -q qa/test_ux_v4_crm.py` (7 passed), and
-  `python3 -m pytest -q qa` (101 passed; one upstream FastAPI/TestClient
-  deprecation warning).
-- Runtime/admin checks: PASS — `PYTHONPATH=apps/api/src python3 -m
-  longhao_platform.main --check` (14/14 modules, 50 event contracts),
-  `npm run build --prefix apps/admin`, `python3 scripts/check_public_repository.py`,
-  and `git diff --check`.  No browser/preview server was started.
-- PostgreSQL execution: NOT_RUN — no approved database service in this VM
+  `python3 scripts/validate_sql.py`, `python3 scripts/check_public_repository.py`,
+  `git diff --exit-code --` generated outputs, and `git diff --check` all
+  passed.
+- Repair reproduction and CRM behavior: PASS on `9fab6b0` — `python3 -m
+  pytest -q qa/test_ux_v4_crm.py::test_public_api_restart_preserves_source_history_and_rejects_duplicate_replay`
+  (1 passed) and `python3 -m pytest -q qa/test_ux_v4_crm.py` (7 passed, one
+  upstream FastAPI/TestClient deprecation warning). `python3 -m pytest -q
+  tests/modules/crm` passed 70 tests.
+- Broader merge regression: PASS on `9fab6b0` — `python3 -m pytest -q
+  qa/test_ux_v4_member_portfolio.py` passed 5 tests; `node
+  apps/admin/tests/member-portfolio-client.test.mjs` passed 3 tests; and
+  `python3 -m pytest -q qa` passed 106 tests (one upstream FastAPI/TestClient
+  deprecation warning). `PYTHONPATH=apps/api/src python3 -m
+  longhao_platform.main --check` reported 14/14 loaded modules and 51 event
+  contracts.
+- Admin production build: BLOCKED, not passed — `npm run build --prefix
+  apps/admin` stopped before TypeScript compilation because this worktree has
+  no `tsc` executable (`sh: 1: tsc: not found`). The runnable Node client
+  regression above passed; no preview, browser, or production server was
+  started under the VM restriction.
+- PostgreSQL migration execution: NOT_RUN — no approved PostgreSQL service is
+  available in this VM. `002_source_policy_recovery.sql` received syntax-only
+  validation; this is not a runtime/RLS migration claim.
