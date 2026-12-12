@@ -224,6 +224,104 @@
       "evidence_asset_id": "ec4e5604-d85d-5e66-9b19-3d1b362f18e2"
     }
   },
+  "get_customer_360": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "customer": {
+        "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "version": 1,
+        "created_at": "2026-11-22T00:00:00Z",
+        "updated_at": "2026-11-22T00:00:00Z",
+        "allowed_actions": [],
+        "status": "prospect",
+        "display_name": "synthetic_display_name",
+        "masked_email": null,
+        "masked_phone": null
+      },
+      "sources": []
+    }
+  },
+  "receive_legendflow_registration": {
+    "module": "M01",
+    "request": {
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "event_version": 1,
+      "submission_state": "unsubmitted",
+      "occurred_at": "2026-11-22T00:00:00Z"
+    },
+    "response_status": 202,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "event_version": 1,
+      "submission_state": "unsubmitted",
+      "state": "unsubmitted",
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "attachments": [],
+      "consents": [],
+      "inconsistency_codes": []
+    }
+  },
+  "get_legendflow_registration": {
+    "module": "M01",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "event_id": "6ede8145-bcfa-5837-a279-fdd2d350389e",
+      "event_version": 1,
+      "submission_state": "unsubmitted",
+      "state": "unsubmitted",
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "attachments": [],
+      "consents": [],
+      "inconsistency_codes": []
+    }
+  },
+  "request_legendflow_correction": {
+    "module": "M01",
+    "request": {
+      "requested_fields": [
+        "synthetic_requested_fields"
+      ],
+      "reason_code": "synthetic_reason_code"
+    },
+    "response_status": 202,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+      "version": 1,
+      "created_at": "2026-11-22T00:00:00Z",
+      "updated_at": "2026-11-22T00:00:00Z",
+      "allowed_actions": [],
+      "registration_id": "e307e924-4074-5790-a1bf-dd089f87d719",
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "original_answers_version": null,
+      "requested_fields": [
+        "synthetic_requested_fields"
+      ],
+      "reason_code": "synthetic_reason_code",
+      "state": "queued",
+      "provider_reference": null
+    }
+  },
   "create_contract_package": {
     "module": "M02",
     "request": {

@@ -128,6 +128,7 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("member-b", "合成客戶乙", "客戶", "member", actor_type="customer"),
     # 系統服務與 adapter（無人工決策權）
     _p("research-intake-service", "研究候選接收服務", "系統服務", "research_intake_service", actor_type="service"),
+    _p("legendflow-adapter", "LegendFlow 註冊 adapter", "系統服務", "legendflow_adapter", actor_type="service"),
     _p("pantheon-adapter", "Pantheon adapter", "系統服務", "pantheon_adapter", actor_type="service"),
     _p("servant-adapter", "Servant adapter", "系統服務", "servant_adapter", actor_type="service"),
     _p("signature-adapter", "簽章 adapter", "系統服務", "signature_adapter", actor_type="service"),

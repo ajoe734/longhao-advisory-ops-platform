@@ -21,11 +21,15 @@ from .domain import (
     ForbiddenError,
     IdempotencyReceipt,
     Job,
+    LegendFlowRegistration,
     MergeCase,
     NotFoundError,
     OutboxEvent,
     PreconditionRequiredError,
     StaleVersionError,
+    RegistrationAttachment,
+    RegistrationConsentVersion,
+    RegistrationCorrectionRequest,
     UnauthorizedError,
     ValidationError,
     canonical_hash,
@@ -42,6 +46,9 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
 _PROVIDERS = {"legendflow", "line", "email", "phone"}
 _INTENTS = {"new", "renewal", "upgrade", "reactivation"}
+_REGISTRATION_SUBMISSION_STATES = {"unsubmitted", "submitted", "sync_failed"}
+_REGISTRATION_ATTACHMENT_MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
+_REGISTRATION_CONSENT_PURPOSES = {"privacy", "electronic_signing", "suitability_declaration"}
 _CONSENT_PURPOSES = {
     "privacy",
     "electronic_signing",
@@ -741,6 +748,253 @@ class CustomerIdentityApplicationService:
 
         return self._run_command(context, "record_consent", idempotency_key, {"customer_id": customer_id, **body}, correlation_id, mutate)
 
+    def receive_legendflow_registration(
+        self,
+        context: ActorContext,
+        body: dict[str, Any],
+        *,
+        idempotency_key: str,
+        correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Persist a replayable, source-versioned LegendFlow registration event.
+
+        This is an integration ingress, so a verified adapter identity may write
+        it.  It intentionally does *not* translate provider metadata into a
+        staff approval or alter an earlier answer snapshot.  The four distinct
+        non-success conditions remain queryable rather than becoming an empty
+        profile: unsubmitted, sync failure, unreadable attachment and content
+        inconsistency.
+        """
+        self._authorize_legendflow_adapter(context)
+        self._body(
+            body,
+            {
+                "event_id", "registration_id", "customer_id", "event_version", "submission_state", "occurred_at",
+                "reason_code", "answers_version", "answer_snapshot_asset_id", "answer_sha256", "attachments", "consents",
+            },
+            {"event_id", "registration_id", "customer_id", "event_version", "submission_state", "occurred_at"},
+        )
+        event_id = require_uuid(body["event_id"], "event_id")
+        registration_id = require_uuid(body["registration_id"], "registration_id")
+        customer_id = require_uuid(body["customer_id"], "customer_id")
+        if not isinstance(body["event_version"], int) or body["event_version"] < 1:
+            raise ValidationError("event_version must be a positive integer", field_name="event_version")
+        if body["submission_state"] not in _REGISTRATION_SUBMISSION_STATES:
+            raise ValidationError("submission_state is not supported", field_name="submission_state")
+        occurred_at = self._parse_time(body["occurred_at"], "occurred_at")
+        reason_code = body.get("reason_code")
+        if reason_code is not None and (not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80):
+            raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
+
+        answer_values: tuple[str | None, str | None, str | None] = (None, None, None)
+        attachments: list[RegistrationAttachment] = []
+        consents: list[RegistrationConsentVersion] = []
+        inconsistency_codes: list[str] = []
+        if body["submission_state"] == "submitted":
+            required = {"answers_version", "answer_snapshot_asset_id", "answer_sha256"}
+            missing = required - set(body)
+            if missing:
+                raise ValidationError(f"missing fields: {', '.join(sorted(missing))}", field_name=sorted(missing)[0])
+            answers_version = body["answers_version"]
+            answer_asset_id = require_uuid(body["answer_snapshot_asset_id"], "answer_snapshot_asset_id")
+            answer_sha256 = str(body["answer_sha256"])
+            if not isinstance(answers_version, str) or not 1 <= len(answers_version) <= 80:
+                raise ValidationError("answers_version must contain 1 to 80 characters", field_name="answers_version")
+            if not _SHA_RE.fullmatch(answer_sha256):
+                raise ValidationError("answer_sha256 must be lowercase SHA-256", field_name="answer_sha256")
+            answer_values = (answers_version, answer_asset_id, answer_sha256)
+            if not self.evidence.exists(context.tenant_id, answer_asset_id):
+                inconsistency_codes.append("answer_snapshot_unreadable")
+            known_answer_sha = self.evidence.content_sha256(context.tenant_id, answer_asset_id)
+            if known_answer_sha is not None and known_answer_sha != answer_sha256:
+                inconsistency_codes.append("answer_sha256_mismatch")
+
+            raw_attachments = body.get("attachments", [])
+            if not isinstance(raw_attachments, list) or len(raw_attachments) > 30:
+                raise ValidationError("attachments must be an array up to 30 items", field_name="attachments")
+            for index, item in enumerate(raw_attachments):
+                self._body(item, {"asset_id", "attachment_version", "sha256", "media_type", "readable"}, {"asset_id", "attachment_version", "sha256", "media_type", "readable"})
+                asset_id = require_uuid(item["asset_id"], f"attachments.{index}.asset_id")
+                attachment_version = item["attachment_version"]
+                if not isinstance(attachment_version, int) or attachment_version < 1:
+                    raise ValidationError("attachment_version must be a positive integer", field_name=f"attachments.{index}.attachment_version")
+                attachment_sha = str(item["sha256"])
+                if not _SHA_RE.fullmatch(attachment_sha):
+                    raise ValidationError("attachment sha256 must be lowercase SHA-256", field_name=f"attachments.{index}.sha256")
+                if item["media_type"] not in _REGISTRATION_ATTACHMENT_MEDIA_TYPES:
+                    raise ValidationError("attachment media_type is not supported", field_name=f"attachments.{index}.media_type")
+                if not isinstance(item["readable"], bool):
+                    raise ValidationError("attachment readable must be boolean", field_name=f"attachments.{index}.readable")
+                readable = item["readable"] and self.evidence.exists(context.tenant_id, asset_id)
+                if not readable:
+                    inconsistency_codes.append("attachment_unreadable")
+                known_attachment_sha = self.evidence.content_sha256(context.tenant_id, asset_id)
+                if known_attachment_sha is not None and known_attachment_sha != attachment_sha:
+                    inconsistency_codes.append("attachment_sha256_mismatch")
+                attachments.append(RegistrationAttachment(asset_id, attachment_version, attachment_sha, item["media_type"], readable))
+
+            raw_consents = body.get("consents", [])
+            if not isinstance(raw_consents, list) or len(raw_consents) > 10:
+                raise ValidationError("consents must be an array up to 10 items", field_name="consents")
+            for index, item in enumerate(raw_consents):
+                self._body(item, {"purpose", "document_version", "document_sha256", "granted", "evidence_asset_id"}, {"purpose", "document_version", "document_sha256", "granted", "evidence_asset_id"})
+                evidence_asset_id = require_uuid(item["evidence_asset_id"], f"consents.{index}.evidence_asset_id")
+                if item["purpose"] not in _REGISTRATION_CONSENT_PURPOSES:
+                    raise ValidationError("registration consent purpose is not supported", field_name=f"consents.{index}.purpose")
+                if not isinstance(item["document_version"], str) or not 1 <= len(item["document_version"]) <= 80:
+                    raise ValidationError("document_version must contain 1 to 80 characters", field_name=f"consents.{index}.document_version")
+                if not _SHA_RE.fullmatch(str(item["document_sha256"])):
+                    raise ValidationError("document_sha256 must be lowercase SHA-256", field_name=f"consents.{index}.document_sha256")
+                if not isinstance(item["granted"], bool):
+                    raise ValidationError("granted must be boolean", field_name=f"consents.{index}.granted")
+                if not self.evidence.exists(context.tenant_id, evidence_asset_id) or not self.evidence.customer_authored(context.tenant_id, evidence_asset_id, customer_id):
+                    inconsistency_codes.append("consent_evidence_unverified")
+                consents.append(RegistrationConsentVersion(item["purpose"], item["document_version"], item["document_sha256"], item["granted"], evidence_asset_id))
+
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+        request_hash = canonical_hash(body)
+        source_fingerprint = canonical_hash({
+            "customer_id": customer_id,
+            "event_version": body["event_version"],
+            "submission_state": body["submission_state"],
+            "reason_code": reason_code,
+            "answers_version": answer_values[0],
+            "answer_snapshot_asset_id": answer_values[1],
+            "answer_sha256": answer_values[2],
+            "attachments": [row.to_api() for row in attachments],
+            "consents": [row.to_api() for row in consents],
+            "inconsistency_codes": sorted(set(inconsistency_codes)),
+        })
+
+        def mutate(state: StoreState) -> _Outcome:
+            self._stored_customer(state, context.tenant_id, customer_id)
+            event_key = (context.tenant_id, event_id)
+            seen = state.registration_events.get(event_key)
+            if seen:
+                prior_id, prior_hash = seen
+                if prior_hash != request_hash:
+                    raise ConflictError("registration event_id was replayed with a different payload", code="registration_event_payload_mismatch")
+                prior_version = state.registration_latest_versions[(context.tenant_id, prior_id)]
+                prior = state.registrations[(context.tenant_id, prior_id, prior_version)]
+                return _Outcome(prior.to_api(), 202, "legendflow_registration", prior.id, prior.version)
+
+            latest_key = (context.tenant_id, registration_id)
+            latest_version = state.registration_latest_versions.get(latest_key, 0)
+            same_version = state.registrations.get((context.tenant_id, registration_id, body["event_version"]))
+            if same_version is not None:
+                if self._registration_source_fingerprint(same_version) != source_fingerprint:
+                    raise ConflictError("registration version was replayed with different source evidence", code="registration_version_conflict")
+                state.registration_events[event_key] = (registration_id, request_hash)
+                return _Outcome(same_version.to_api(), 202, "legendflow_registration", same_version.id, same_version.version)
+            if body["event_version"] < latest_version:
+                state.registration_events[event_key] = (registration_id, request_hash)
+                latest = state.registrations[(context.tenant_id, registration_id, latest_version)]
+                return _Outcome(latest.to_api(), 202, "legendflow_registration", latest.id, latest.version)
+            if latest_version and body["event_version"] > latest_version + 1:
+                raise ConflictError("registration source version has a gap", code="registration_version_gap")
+
+            if body["submission_state"] == "unsubmitted":
+                status = "unsubmitted"
+            elif body["submission_state"] == "sync_failed":
+                status = "sync_failed"
+            elif "attachment_unreadable" in inconsistency_codes or "answer_snapshot_unreadable" in inconsistency_codes:
+                status = "attachment_unreadable"
+            elif inconsistency_codes:
+                status = "data_inconsistent"
+            else:
+                status = "validated"
+            registration = LegendFlowRegistration(
+                id=registration_id,
+                tenant_id=context.tenant_id,
+                customer_id=customer_id,
+                event_id=event_id,
+                event_version=body["event_version"],
+                submission_state=body["submission_state"],
+                status=status,
+                occurred_at=occurred_at,
+                source_reason_code=reason_code,
+                answers_version=answer_values[0],
+                answer_snapshot_asset_id=answer_values[1],
+                answer_sha256=answer_values[2],
+                attachments=attachments,
+                consent_versions=consents,
+                inconsistency_codes=sorted(set(inconsistency_codes)),
+                version=body["event_version"],
+                created_at=now,
+                updated_at=now,
+            )
+            state.registrations[(context.tenant_id, registration_id, registration.event_version)] = registration
+            state.registration_latest_versions[latest_key] = registration.event_version
+            state.registration_events[event_key] = (registration_id, request_hash)
+            return _Outcome(registration.to_api(), 202, "legendflow_registration", registration.id, registration.version)
+
+        return self._run_command(context, "receive_legendflow_registration", idempotency_key, body, correlation_id, mutate)
+
+    def get_legendflow_registration(self, context: ActorContext, registration_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+        self._authorize_registration_reader(context)
+        registration_id = require_uuid(registration_id, "registration_id")
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            version = state.registration_latest_versions.get((context.tenant_id, registration_id))
+            if version is None:
+                raise NotFoundError("LegendFlow registration was not found")
+            registration = state.registrations[(context.tenant_id, registration_id, version)]
+            self._audit(state, context, "get_legendflow_registration", "legendflow_registration", registration.id, registration.version, correlation_id, "succeeded")
+            return ServiceResponse(registration.to_api(), etag=self._etag(registration.version))
+
+        return self.repository.atomic(query)
+
+    def request_legendflow_correction(
+        self,
+        context: ActorContext,
+        registration_id: str,
+        body: dict[str, Any],
+        *,
+        expected_version: int | None,
+        idempotency_key: str,
+        correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        self._authorize_staff(context, {"cms_operator"})
+        registration_id = require_uuid(registration_id, "registration_id")
+        self._body(body, {"requested_fields", "reason_code", "note"}, {"requested_fields", "reason_code"})
+        requested_fields = body["requested_fields"]
+        if not isinstance(requested_fields, list) or not 1 <= len(requested_fields) <= 20 or any(not isinstance(value, str) or not 1 <= len(value) <= 80 for value in requested_fields):
+            raise ValidationError("requested_fields must contain 1 to 20 field codes", field_name="requested_fields")
+        if len(set(requested_fields)) != len(requested_fields):
+            raise ValidationError("requested_fields cannot contain duplicates", field_name="requested_fields")
+        if not isinstance(body["reason_code"], str) or not 1 <= len(body["reason_code"]) <= 80:
+            raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
+        correlation_id = self._correlation(correlation_id)
+        now = self._clock()
+
+        def mutate(state: StoreState) -> _Outcome:
+            version = state.registration_latest_versions.get((context.tenant_id, registration_id))
+            if version is None:
+                raise NotFoundError("LegendFlow registration was not found")
+            registration = state.registrations[(context.tenant_id, registration_id, version)]
+            self._cas(registration.version, expected_version)
+            if registration.status == "unsubmitted":
+                raise ConflictError("unsubmitted registrations cannot receive a correction request", code="registration_not_submitted")
+            correction = RegistrationCorrectionRequest(
+                id=new_id(), tenant_id=context.tenant_id, registration_id=registration.id, customer_id=registration.customer_id,
+                original_answers_version=registration.answers_version, requested_fields=sorted(requested_fields),
+                reason_code=body["reason_code"], requested_by=context.actor_id, created_at=now, updated_at=now,
+            )
+            state.correction_requests[(context.tenant_id, correction.id)] = correction
+            job = Job(
+                id=new_id(), tenant_id=context.tenant_id, kind="legendflow_correction_request",
+                payload={"correction_request_id": correction.id, "registration_id": registration.id, "customer_id": registration.customer_id,
+                         "original_answers_version": registration.answers_version, "requested_fields": correction.requested_fields,
+                         "reason_code": correction.reason_code, "correlation_id": correlation_id},
+                created_at=now, updated_at=now,
+            )
+            state.jobs[(context.tenant_id, job.id)] = job
+            return _Outcome(correction.to_api(), 202, "registration_correction_request", correction.id, correction.version)
+
+        return self._run_command(context, "request_legendflow_correction", idempotency_key, {"registration_id": registration_id, **body}, correlation_id, mutate)
+
     # ---- public queries --------------------------------------------------
 
     def get_customer(self, context: ActorContext, customer_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
@@ -930,6 +1184,7 @@ class CustomerIdentityApplicationService:
 
     def get_customer_360(self, context: ActorContext, customer_id: str, *, correlation_id: str | None = None) -> dict[str, Any]:
         """Internal UI projection preserving degraded-vs-empty source semantics."""
+        self._authorize_customer_360(context, customer_id)
         customer_response = self.get_customer(context, customer_id, correlation_id=correlation_id)
         customer_id = customer_response.data["id"]
         snapshots = self.customer_sources.snapshots(context.tenant_id, customer_id)
@@ -1061,6 +1316,47 @@ class CustomerIdentityApplicationService:
         if context.principal_type == "service" and "m01:create_customer" in context.scopes:
             return
         raise ForbiddenError("actor cannot create customers")
+
+    @staticmethod
+    def _authorize_legendflow_adapter(context: ActorContext) -> None:
+        if context.principal_type == "service" and "legendflow_adapter" in context.roles:
+            return
+        raise ForbiddenError("LegendFlow registration ingress requires the LegendFlow adapter identity")
+
+    def _authorize_registration_reader(self, context: ActorContext) -> None:
+        self._authorize_staff(context, {"cms_operator", "cms_supervisor", "kyc_reviewer", "suitability_reviewer", "internal_auditor", "platform_admin"})
+
+    def _authorize_customer_360(self, context: ActorContext, customer_id: str) -> None:
+        """Protect the joined sensitive profile from ordinary CRM reads.
+
+        M01's basic customer card can be read by sales/service roles, but the
+        joined 360 includes KYC/profile and financial state.  Customer sessions
+        are never allowed to select another customer; this admin projection is
+        intentionally staff-only.
+        """
+        require_uuid(customer_id, "customer_id")
+        self._authorize_staff(
+            context,
+            {
+                "cms_operator", "cms_supervisor", "kyc_reviewer", "suitability_reviewer", "contract_operator",
+                "contract_supervisor", "company_acceptor", "finance_operator", "finance_checker", "internal_auditor", "platform_admin",
+            },
+        )
+
+    @staticmethod
+    def _registration_source_fingerprint(registration: LegendFlowRegistration) -> str:
+        return canonical_hash({
+            "customer_id": registration.customer_id,
+            "event_version": registration.event_version,
+            "submission_state": registration.submission_state,
+            "reason_code": registration.source_reason_code,
+            "answers_version": registration.answers_version,
+            "answer_snapshot_asset_id": registration.answer_snapshot_asset_id,
+            "answer_sha256": registration.answer_sha256,
+            "attachments": [row.to_api() for row in registration.attachments],
+            "consents": [row.to_api() for row in registration.consent_versions],
+            "inconsistency_codes": sorted(registration.inconsistency_codes),
+        })
 
     def _authorize_staff(self, context: ActorContext, roles: set[str]) -> None:
         if self._staff(context, roles):

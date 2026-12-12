@@ -35,7 +35,7 @@ export function Customer360Screen({ path, template, fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M01View<Customer360>>(
-    () => id ? api.getCustomer(id).then((result) => ({ kind: "ready" as const, value: { customer: result.value, sources: [] } }))
+    () => id ? api.getCustomer360(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m01Failed<Customer360>(failure)) : Promise.resolve({ kind: "empty", message: "請輸入客戶 ID。" }),
     { kind: "loading" }, [api, id],
   );

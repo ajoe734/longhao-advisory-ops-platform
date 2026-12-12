@@ -1,4 +1,4 @@
-import type { ApiProblem, Application, Customer, MergeCase, Page } from "./types";
+import type { ApiProblem, Application, Customer, Customer360, MergeCase, Page } from "./types";
 
 export class M01ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -15,6 +15,7 @@ export interface Versioned<T> {
 export interface M01Api {
   listCustomers(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<Customer>>;
   getCustomer(customerId: string): Promise<Versioned<Customer>>;
+  getCustomer360(customerId: string): Promise<Versioned<Customer360>>;
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Customer>>;
   linkIdentity(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
   createApplication(body: Record<string, unknown>, key: string): Promise<Versioned<Application>>;
@@ -34,6 +35,7 @@ export class FetchM01Api implements M01Api {
     return this.query<Page<Customer>>("/customers", params);
   }
   getCustomer(customerId: string) { return this.versioned<Customer>(`/customers/${encodeURIComponent(customerId)}`); }
+  getCustomer360(customerId: string) { return this.versioned<Customer360>(`/customers/${encodeURIComponent(customerId)}/360`); }
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Customer>("PATCH", `/customers/${encodeURIComponent(customerId)}`, body, key, etag);
   }
