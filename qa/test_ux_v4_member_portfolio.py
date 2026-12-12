@@ -14,12 +14,15 @@ from longhao_platform import synthetic_seed
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
-from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY, SYNTHETIC_TENANT_ID
 from longhao_platform.synthetic_seed import Seeder, iso, onboard_customer, seed_configuration
 from longhao_platform.synthetic_world import existing_world
 from modules.member_portfolio.ports import MemberDecisionReference, MemberSourceSnapshot
 from modules.member_portfolio.service import ANALYSIS, EVENT, POLICY_SHA256, POLICY_VERSION, REPORTING
 from modules.member_portfolio.synthetic import SYNTHETIC_MEMBER_SERVICE_CODE, SyntheticMemberEligibility
+from modules.compliance.gate import (
+    CUSTOMER_DISPLAY, DEDICATED_MEMBER_PORTFOLIO, SERVICE_ACTIVATION, VerifiedCompanyApproval,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 BASE = "/member-portfolio-workspaces"
@@ -41,10 +44,36 @@ class TwoTenantAuthenticator(SyntheticAuthenticator):
         return super().authenticate(request)
 
 
+class ApprovedMemberPortfolioAuthority:
+    """Explicit verified company approval for M02's positive UC-09/10 flows."""
+
+    def __init__(self):
+        self.rows = {}
+
+    def current(self, tenant_id, capability):
+        return self.rows.get(capability)
+
+    def approve_member_portfolio(self):
+        now = datetime.now(timezone.utc)
+        self.rows[DEDICATED_MEMBER_PORTFOLIO] = VerifiedCompanyApproval(
+            uuid4(), SYNTHETIC_TENANT_ID, DEDICATED_MEMBER_PORTFOLIO, 1,
+            frozenset({CUSTOMER_DISPLAY, SERVICE_ACTIVATION}), "a" * 64,
+            now - timedelta(hours=1), now + timedelta(hours=1),
+        )
+
+
+def approved_member_runtime(*, authenticator=None):
+    authority = ApprovedMemberPortfolioAuthority()
+    authority.approve_member_portfolio()
+    return PlatformRuntime.bootstrap(
+        PlatformConfig(environment="test"), authenticator=authenticator, company_approvals=authority,
+    )
+
+
 @pytest.fixture
 def scenario(monkeypatch):
     monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", SYNTHETIC_MEMBER_SERVICE_CODE)
-    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=TwoTenantAuthenticator())
+    runtime = approved_member_runtime(authenticator=TwoTenantAuthenticator())
     with TestClient(create_app(runtime)) as client:
         health = client.get("/health/ready")
         assert health.status_code == 200 and health.json()["loaded_modules"] == 14
@@ -293,7 +322,7 @@ def test_private_decisions_and_member_execution_evidence_are_distinct(scenario, 
 def test_standard_or_unpaid_contract_cannot_open_portfolio(monkeypatch, personal_service):
     if personal_service:
         monkeypatch.setattr(synthetic_seed, "SERVICE_CODE", SYNTHETIC_MEMBER_SERVICE_CODE)
-    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    runtime = approved_member_runtime()
     with TestClient(create_app(runtime)) as client:
         s = Seeder(client, existing_world(runtime))
         entry = onboard_customer(

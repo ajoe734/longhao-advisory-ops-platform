@@ -1,9 +1,13 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
+
+from modules.compliance.gate import (
+    CUSTOMER_DISPLAY, SERVICE_ACTIVATION, Permission, ServiceCapabilityGate, capability_for_service_code,
+)
 
 from .domain import (
     AcceptanceDecision,
@@ -95,6 +99,7 @@ class ContractsEntitlementsService:
         *,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
+        service_capabilities: ServiceCapabilityGate | None = None,
     ) -> None:
         if environment == "production" and any(
             getattr(adapter, "is_fake", False)
@@ -110,6 +115,16 @@ class ContractsEntitlementsService:
         self.signature_provider = signature_provider
         self.evidence = evidence
         self._clock = clock
+        self.service_capabilities = service_capabilities or ServiceCapabilityGate()
+
+    def _capabilities_available(self, tenant_id: str, codes: Iterable[str], permission: Permission) -> bool:
+        capabilities = {capability_for_service_code(code) for code in codes} - {None}
+        return all(self.service_capabilities.permits(tenant_id, capability, permission) for capability in capabilities)
+
+    def _require_activation(self, tenant_id: str, service_codes: Iterable[str]) -> None:
+        if not self._capabilities_available(tenant_id, service_codes, SERVICE_ACTIVATION):
+            raise ConflictError("company approval for this service capability is unavailable",
+                                code="company_capability_not_approved")
 
     # ---- contract packages ------------------------------------------------
 
@@ -182,7 +197,10 @@ class ContractsEntitlementsService:
 
         def query(state: StoreState) -> ServiceResponse:
             package = self._stored_package(state, context.tenant_id, package_version_id)
-            if context.principal_type == "customer" and package.state != "approved":
+            if context.principal_type == "customer" and (
+                package.state != "approved"
+                or not self._capabilities_available(context.tenant_id, package.service_codes, CUSTOMER_DISPLAY)
+            ):
                 raise NotFoundError("package was not found")
             if context.principal_type == "staff" and not context.roles & {"contract_operator", "compliance_reviewer"}:
                 raise ForbiddenError("actor cannot read contract packages")
@@ -214,6 +232,9 @@ class ContractsEntitlementsService:
             raise NotFoundError("contract package was not found")
         if package.state != "approved":
             raise ValidationError("only an approved package may be signed", code="package_not_approved")
+        service_codes = (*package.service_codes, *(item["service_code"] for item in application.service_selections))
+        if not self._capabilities_available(context.tenant_id, service_codes, CUSTOMER_DISPLAY):
+            raise NotFoundError("package was not found")
         if package.package_sha256 != package_sha256:
             raise ValidationError("package_sha256 does not match the approved package", code="package_hash_mismatch", field_name="package_sha256")
         if not self.evidence.exists(context.tenant_id, consent_id):
@@ -380,6 +401,9 @@ class ContractsEntitlementsService:
                 )
                 return _Outcome(decision.to_api([]), 200, "acceptance_decision", decision.id, 1)
 
+            self._require_activation(
+                context.tenant_id, (*package.service_codes, *(item["service_code"] for item in application.service_selections)),
+            )
             if state.contract_by_application.get((context.tenant_id, application_id)) is not None:
                 raise ConflictError("a contract already exists for this application", code="contract_already_exists")
             intended_effective_at = self._parse_time(body["intended_effective_at"], "intended_effective_at")
@@ -529,6 +553,9 @@ class ContractsEntitlementsService:
                 raise NotFoundError("contract package was not found")
             if new_package.state != "approved":
                 raise ValidationError("only an approved package may be used for an amendment", code="package_not_approved")
+            self._require_activation(
+                context.tenant_id, (*new_package.service_codes, *(item["service_code"] for item in body["service_selections"])),
+            )
             new_service_ids: list[str] = []
             for selection in body["service_selections"]:
                 predecessor = next(
@@ -679,14 +706,27 @@ class ContractsEntitlementsService:
         snapshot_at = as_of or self._clock()
 
         def query(state: StoreState) -> ServiceResponse:
-            rows = sorted(
-                (
-                    row for (tenant, _), row in state.entitlements.items()
-                    if tenant == context.tenant_id and row.customer_id == customer_id and row.created_at <= snapshot_at
-                    and (not state_filter or row.status == state_filter) and (not cursor or row.id > cursor)
-                ),
-                key=lambda row: row.id,
-            )
+            permissions: dict[tuple[str, Permission], bool] = {}
+
+            def permitted(feature_code: str, permission: Permission) -> bool:
+                key = (feature_code, permission)
+                if key not in permissions:
+                    permissions[key] = self._capabilities_available(context.tenant_id, (feature_code,), permission)
+                return permissions[key]
+
+            rows = []
+            for (tenant, _), row in state.entitlements.items():
+                if tenant != context.tenant_id or row.customer_id != customer_id or row.created_at > snapshot_at or (cursor and row.id <= cursor):
+                    continue
+                if context.principal_type == "customer" and not permitted(row.feature_code, CUSTOMER_DISPLAY):
+                    continue
+                if row.status in {"eligible", "active"} and not permitted(row.feature_code, SERVICE_ACTIVATION):
+                    # Project the current company gate for reads. The evaluation
+                    # command owns durable state transitions and outbox events.
+                    row = replace(row, status="locked")
+                if not state_filter or row.status == state_filter:
+                    rows.append(row)
+            rows.sort(key=lambda row: row.id)
             page = rows[:limit]
             self._audit(state, context, "list_customer_entitlements", "entitlement", None, None, correlation_id, "succeeded")
             return ServiceResponse({
@@ -730,11 +770,22 @@ class ContractsEntitlementsService:
             overall = "keep"
             went_active = False
             decision_id = new_id()
+            capability_decisions = {}
             for service_row in services:
                 entitlement_id = state.entitlement_by_service_feature.get((context.tenant_id, service_row.id, service_row.service_code))
                 entitlement = state.entitlements[(context.tenant_id, entitlement_id)]
                 target = self._compute_target(entitlement, service_row, now, contract.status, payment_ref, gates_ok)
-                word = self._transition_word(entitlement.status, target, payment_ref)
+                capability = capability_for_service_code(service_row.service_code)
+                approved, approval = True, None
+                if capability is not None:
+                    if capability not in capability_decisions:
+                        capability_decisions[capability] = self.service_capabilities.decision(
+                            context.tenant_id, capability, SERVICE_ACTIVATION,
+                        )
+                    approved, approval = capability_decisions[capability]
+                    if not approved and target in {"eligible", "active"}:
+                        target = "locked"
+                word = "deny" if not approved and target == "locked" else self._transition_word(entitlement.status, target, payment_ref)
                 if priority[word] > priority[overall]:
                     overall = word
                 if target != entitlement.status:
@@ -761,10 +812,17 @@ class ContractsEntitlementsService:
                             payload={"contract_service_id": service_row.id, "contract_id": contract_id, "customer_id": contract.customer_id, "ended_at": wire_time(now)},
                             now=now, causation_id=cause_event_id,
                         )
-                snapshots.append({
+                snapshot = {
                     "gate": "service_period", "result": "pass" if target == "active" else "pending" if target in {"eligible", "locked"} else "fail",
                     "record_id": service_row.id, "record_version": service_row.version, "evaluated_at": wire_time(now),
-                })
+                }
+                if capability is not None:
+                    snapshot["company_capability"] = {
+                        "service_scope": capability, "allowed": approved,
+                        "approval_id": str(approval.id) if approval else None,
+                        "evidence_sha256": approval.evidence_sha256 if approval else None,
+                    }
+                snapshots.append(snapshot)
             if went_active and contract.status == "accepted":
                 contract.status = "effective"
                 contract.effective_at = now
