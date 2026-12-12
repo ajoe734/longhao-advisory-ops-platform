@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { currentPath, fetchReadiness, matchScreen, screens, type Readiness } from "./platform";
 import { SCREENS } from "./screens";
 import { authorizedFetch, fetchDevIdentities, storeIdentityKey, storedIdentityKey, type DevIdentity } from "./shell/runtime";
+import { hasWorkListContext, ReturnToWorkListButton, Workbench, workspaceNavigation } from "./shell/workbench";
 import "./styles.css";
 
 type LoadState =
@@ -44,6 +45,9 @@ export function App() {
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
   const selected = matchScreen(path);
   const groups = useMemo(() => [...new Set(screens.map((screen) => screen.group))], []);
+  const workspaces = useMemo(() => workspaceNavigation(identity), [identity]);
+  const isWorkHome = path === "/work";
+  const canBrowseLegacyEntries = identity?.roles.includes("platform_admin") ?? false;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -100,33 +104,47 @@ export function App() {
         </header>
         <aside className="sidebar" aria-label="主要導覽">
           <nav>
-            {groups.map((group) => (
-              <section className="nav-group" key={group}>
-                <h2>{group}</h2>
-                {screens.filter((screen) => screen.group === group).map((screen) => (
-                  <a
-                    href={`#${screen.path.replace(":id", "synthetic-id")}`}
-                    aria-current={screen.id === selected?.id ? "page" : undefined}
-                    key={screen.id}
-                  >
-                    {screen.title}
-                  </a>
+            <section className="nav-group workspace-nav">
+              <h2>工作區</h2>
+              {workspaces.map((workspace) => (
+                <a href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : undefined} key={workspace.key}>
+                  {workspace.label}
+                </a>
+              ))}
+            </section>
+            {canBrowseLegacyEntries && (
+              <details className="legacy-nav">
+                <summary>既有功能入口</summary>
+                {groups.map((group) => (
+                  <section className="nav-group" key={group}>
+                    <h2>{group}</h2>
+                    {screens.filter((screen) => screen.group === group).map((screen) => (
+                      <a
+                        href={`#${screen.path.replace(":id", "synthetic-id")}`}
+                        aria-current={screen.id === selected?.id ? "page" : undefined}
+                        key={screen.id}
+                      >
+                        {screen.title}
+                      </a>
+                    ))}
+                  </section>
                 ))}
-              </section>
-            ))}
+              </details>
+            )}
           </nav>
         </aside>
         <main id="main" tabIndex={-1}>
           <section className="page-heading">
-            <p className="eyebrow">{selected?.id ?? "ROUTE-NOT-FOUND"}・{selected?.moduleId ?? "共用"}</p>
-            <h2>{selected?.title ?? "找不到畫面"}</h2>
+            <p className="eyebrow">{isWorkHome ? "UI-01・共用工作台" : selected?.id ?? "ROUTE-NOT-FOUND"}・{isWorkHome ? "跨模組" : selected?.moduleId ?? "共用"}</p>
+            <h2>{isWorkHome ? "我的工作" : selected?.title ?? "找不到畫面"}</h2>
           </section>
-          {!selected && (
+          {!selected && !isWorkHome && (
             <section className="panel error" role="alert">
               <h3>畫面不存在</h3>
-              <p>請從導覽選擇已定義的 34 個營運畫面之一。</p>
+              <p>請從工作區選擇畫面，或使用仍可用的既有深連結。</p>
             </section>
           )}
+          {isWorkHome && <Workbench fetcher={fetcher} identity={identity} />}
           {selected && loadState.kind === "loading" && (
             <section className="panel" aria-busy="true"><h3>模組狀態</h3><p>載入中…</p></section>
           )}
@@ -148,9 +166,12 @@ export function App() {
             </section>
           )}
           {selected && ScreenView && loadState.kind === "loaded" && moduleReady && (
-            <div className="screen" key={`${identity?.key ?? "anonymous"}:${path}`}>
-              <ScreenView path={path} template={selected.path} fetcher={fetcher} identity={identity} />
-            </div>
+            <>
+              {hasWorkListContext() && <ReturnToWorkListButton />}
+              <div className="screen" key={`${identity?.key ?? "anonymous"}:${path}`}>
+                <ScreenView path={path} template={selected.path} fetcher={fetcher} identity={identity} />
+              </div>
+            </>
           )}
           <section className="panel notice">
             <h3>安全執行模式</h3>
