@@ -1,7 +1,7 @@
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
 import { useMemo, useState } from "react";
-import { ApplicationQueue, Customer360View, CustomerSearch, FetchM01Api, failedState as m01Failed } from "../features/customer_identity_application";
-import type { Application, Customer, Customer360, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
+import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, failedState as m01Failed } from "../features/customer_identity_application";
+import type { Application, Customer, Customer360, LegendFlowRegistration, MergeCase, Page as M01Page, ViewState as M01View } from "../features/customer_identity_application/types";
 import { AcceptanceWorkbench, ContractEntitlementDetail, FetchM02Api, failedState as m02Failed } from "../features/contracts_entitlements";
 import type { CompanyAcceptance, Contract, Entitlement, ViewState as M02View } from "../features/contracts_entitlements/types";
 import type { GateSummary } from "../features/contracts_entitlements/AcceptanceWorkbench";
@@ -34,10 +34,22 @@ export function Customer360Screen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const [registrationId, setRegistrationId] = useState<string | null>(null);
+  const [mergeCaseId, setMergeCaseId] = useState<string | null>(null);
   const [state, reload] = useViewState<M01View<Customer360>>(
-    () => id ? api.getCustomer(id).then((result) => ({ kind: "ready" as const, value: { customer: result.value, sources: [] } }))
+    () => id ? api.getCustomer360(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m01Failed<Customer360>(failure)) : Promise.resolve({ kind: "empty", message: "請輸入客戶 ID。" }),
     { kind: "loading" }, [api, id],
+  );
+  const [registration, reloadRegistration] = useViewState<M01View<LegendFlowRegistration>>(
+    () => registrationId ? api.getLegendFlowRegistration(registrationId).then((result) => ({ kind: "ready" as const, value: result.value }))
+      .catch((failure) => m01Failed<LegendFlowRegistration>(failure)) : Promise.resolve({ kind: "empty" as const, message: "輸入 LegendFlow 註冊收件 ID 後可檢視來源版本與例外。" }),
+    { kind: "loading" }, [api, registrationId],
+  );
+  const [merge, reloadMerge] = useViewState<M01View<MergeCase>>(
+    () => mergeCaseId ? api.getMerge(mergeCaseId).then((result) => ({ kind: "ready" as const, value: result.value }))
+      .catch((failure) => m01Failed<MergeCase>(failure)) : Promise.resolve({ kind: "empty" as const, message: "尚未選擇疑似重複覆核案件。" }),
+    { kind: "loading" }, [api, mergeCaseId],
   );
   if (!id) return <IdLookup label="客戶 ID" base="/customers" hint="也可以從「客戶搜尋與總覽」點選客戶。" />;
   const edit = async () => {
@@ -50,7 +62,38 @@ export function Customer360Screen({ path, template, fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} /></>;
+  const requestCorrection = async (requestedFields: string[], reasonCode: string) => {
+    if (!registrationId) return;
+    try {
+      const current = await api.getLegendFlowRegistration(registrationId);
+      await api.requestLegendFlowCorrection(registrationId, current.etag, { requested_fields: requestedFields, reason_code: reasonCode }, idempotencyKey("request_legendflow_correction"));
+      setError(null);
+      reloadRegistration();
+    } catch (failure) { setError(describe(failure)); }
+  };
+  const decideMerge = async (decision: "approve" | "reject", reasonCode: string) => {
+    if (!mergeCaseId) return;
+    try {
+      const current = await api.getMerge(mergeCaseId);
+      await api.decideMerge(mergeCaseId, current.etag, { decision, reason_code: reasonCode }, idempotencyKey("decide_customer_merge"));
+      setError(null);
+      reloadMerge();
+      reloadRegistration();
+    } catch (failure) { setError(describe(failure)); }
+  };
+  const registrationPanel = <>
+    <RegistrationLookup onOpen={(registration) => { setRegistrationId(registration); setMergeCaseId(null); }} />
+    {registrationId && <LegendFlowRegistrationReceipt state={registration} onReload={reloadRegistration} onRequestCorrection={requestCorrection} onOpenMerge={setMergeCaseId} />}
+    {mergeCaseId && <MergeReview state={merge} onReload={reloadMerge} onDecision={decideMerge} />}
+  </>;
+  return <><ActionError error={error} /><Customer360View state={state} onReload={reload} onEdit={edit} registrationPanel={registrationPanel} /></>;
+}
+
+function RegistrationLookup({ onOpen }: { onOpen: (id: string) => void }) {
+  const [value, setValue] = useState("");
+  return <section className="m01-panel"><h2>註冊收件／補正與疑似重複</h2><form className="lookup" onSubmit={(event) => { event.preventDefault(); if (value.trim()) onOpen(value.trim()); }}>
+    <label>LegendFlow 註冊收件 ID<input value={value} onChange={(event) => setValue(event.target.value)} placeholder="UUID" /></label><button type="submit">開啟收件</button>
+  </form></section>;
 }
 
 export function ApplicationScreen({ fetcher }: ScreenProps) {

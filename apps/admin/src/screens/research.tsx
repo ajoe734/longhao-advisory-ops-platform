@@ -1,5 +1,7 @@
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useMemo, useState } from "react";
+import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
+import { INBOX_PATH, inboxLink } from "../features/decision/view";
 import { CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
 import { FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
@@ -35,10 +37,19 @@ export function CandidateQueueScreen({ fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><CandidateQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/research/candidates/${id}`)} onReject={reject} /></>;
+  return <><p><a href={inboxLink()}>投資決策事件佇列</a></p><ActionError error={error} /><CandidateQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/research/candidates/${id}`)} onReject={reject} /></>;
 }
 
-export function CandidateDetailScreen({ path, template, fetcher }: ScreenProps) {
+export function CandidateDetailScreen(props: ScreenProps) {
+  const [pathname, query] = props.path.split("?", 2);
+  if (pathname === INBOX_PATH) {
+    const initialCase = new URLSearchParams(query).get("case") ?? undefined;
+    return <DecisionInbox key={`${props.identity?.actor_id}:${initialCase ?? ""}`} fetcher={props.fetcher} initialCase={initialCase} />;
+  }
+  return <CandidateEvidenceScreen {...props} />;
+}
+
+function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
   const [state] = useViewState<M05View<ResearchCandidate>>(
@@ -66,7 +77,9 @@ export function ReviewQueueScreen({ fetcher }: ScreenProps) {
 export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM06Api("/api/v1", fetcher), [fetcher]);
+  const candidateApi = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const [conversation, setConversation] = useState<{ reviewId: string; actor: string | undefined; reference: string } | null>(null);
   const [state, reload] = useViewState<M06View<ReviewCaseWorkspaceModel>>(
     () => id ? api.getReviewCase(id).then((result) => ({
       kind: "ready" as const,
@@ -86,17 +99,20 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
   const openConversation = async () => {
     try {
       const current = await api.getReviewCase(id);
-      const value = current.value as unknown as { candidate_id: string; artifact_ref: Record<string, unknown> };
-      await api.openServantConversation(id, current.etag, {
-        candidate_id: value.candidate_id, artifact_ref: value.artifact_ref, existing_conversation_ref: null,
-        allowed_evidence_refs: [], purpose: "review",
+      const value = current.value;
+      const candidate = await candidateApi.getCandidate(value.candidate_id);
+      const opened = await api.openServantConversation(id, current.etag, {
+        candidate_id: value.candidate_id, artifact_ref: value.current_artifact_ref, existing_conversation_ref: null,
+        allowed_evidence_refs: candidate.value.evidence_bundle_refs, purpose: "review",
       }, idempotencyKey("open_servant_conversation"));
+      setConversation({ reviewId: id, actor: identity?.actor_id, reference: opened.value.external_conversation_ref.external_id });
       setError(null);
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
   return (
     <>
+      <DecisionReviewOrigin key={id} fetcher={fetcher} reviewId={id} />
       <p><button onClick={assignToMe}>指派給我</button></p>
       <ActionError error={error} />
       <ReviewCaseWorkspaceView
@@ -106,6 +122,8 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
         onOpenReportVersion={(reportVersionId) => navigate(`/report-versions/${reportVersionId}/sign`)}
         onReload={reload}
       />
+      {conversation?.reviewId === id && conversation.actor === identity?.actor_id &&
+        <p role="status">已開啟 Servant 對話 {conversation.reference}</p>}
     </>
   );
 }

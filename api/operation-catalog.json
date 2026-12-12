@@ -164,6 +164,85 @@
     "emits": null
   },
   {
+    "module": "M01",
+    "method": "get",
+    "path": "/customers/{customer_id}/360",
+    "operation_id": "get_customer_360",
+    "request": null,
+    "response": "Customer360",
+    "summary": "按權限彙整客戶 Profile、契約、訊號、服務與財務摘要",
+    "roles": [
+      "cms_operator",
+      "cms_supervisor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "contract_operator",
+      "contract_supervisor",
+      "company_acceptor",
+      "finance_operator",
+      "finance_checker",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "post",
+    "path": "/webhooks/legendflow/registrations",
+    "operation_id": "receive_legendflow_registration",
+    "request": "LegendFlowRegistrationIngress",
+    "response": "LegendFlowRegistration",
+    "summary": "接收可重播的 LegendFlow 註冊、授權與附件版本，並以已驗證身分建立或解析客戶",
+    "roles": [
+      "legendflow_adapter"
+    ],
+    "auth": "integration",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "get",
+    "path": "/legendflow/registrations/{registration_id}",
+    "operation_id": "get_legendflow_registration",
+    "request": null,
+    "response": "LegendFlowRegistration",
+    "summary": "取得註冊同步狀態與不可變來源版本",
+    "roles": [
+      "cms_operator",
+      "cms_supervisor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "post",
+    "path": "/legendflow/registrations/{registration_id}/correction-requests",
+    "operation_id": "request_legendflow_correction",
+    "request": "LegendFlowCorrectionRequest",
+    "response": "RegistrationCorrectionRequest",
+    "summary": "將資料不一致的更正要求安全回傳 LegendFlow，保留原始答案",
+    "roles": [
+      "cms_operator"
+    ],
+    "auth": "staff",
+    "status": 202,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
     "module": "M02",
     "method": "post",
     "path": "/contract-packages",
@@ -3083,6 +3162,75 @@
       "delivery_operator",
       "finance_operator",
       "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/decision-events",
+    "operation_id": "ingest_decision_event",
+    "request": "DecisionEventInput",
+    "response": "DecisionIntakeReceipt",
+    "summary": "驗證並接收 Pantheon 模型或會員專屬決策",
+    "roles": [
+      "pantheon_adapter"
+    ],
+    "auth": "integration",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/decision-cases",
+    "operation_id": "list_decision_cases",
+    "request": null,
+    "response": "DecisionInboxPage",
+    "summary": "查詢授權範圍內的決策事件",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/decision-cases/{decision_case_id}",
+    "operation_id": "get_decision_case",
+    "request": null,
+    "response": "DecisionCase",
+    "summary": "讀取決策、驗證證據、異常隔離與可引用正式研究",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/decision-cases/{decision_case_id}/actions",
+    "operation_id": "act_on_decision_case",
+    "request": "DecisionInboxAction",
+    "response": "DecisionCase",
+    "summary": "接案、補件、退回或交接實際覆核案件",
+    "roles": [
+      "analyst",
+      "research_supervisor"
     ],
     "auth": "staff",
     "status": 200,
