@@ -13,6 +13,7 @@ from longhao_platform.contracts import EventCatalog, PlatformConfig, ROOT
 from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import PlatformError, Principal, Request
 from longhao_platform.work_items import DEFAULT_SOURCES, WorkItemSource, register_work_item_source
+from modules.compliance.gate import CompanyApprovalPort, ServiceCapabilityGate
 from modules.people.integration import PeopleAuthenticator, build_people, register_shell_source
 
 
@@ -62,7 +63,10 @@ class ModuleStatus:
 class PlatformRuntime:
     """Composition surface used by M01-M14 ``plugin.register(runtime)`` hooks."""
 
-    def __init__(self, config: PlatformConfig, catalog: EventCatalog, authenticator: Authenticator):
+    def __init__(
+        self, config: PlatformConfig, catalog: EventCatalog, authenticator: Authenticator,
+        *, company_approvals: CompanyApprovalPort | None = None,
+    ):
         self.config = config
         self.catalog = catalog
         # Keep the verified issuer adapter separate from the policy-resolved
@@ -72,6 +76,7 @@ class PlatformRuntime:
         self.base_authenticator = authenticator
         self.people = build_people(self)
         self.authenticator = PeopleAuthenticator(authenticator, self.people) if self.people is not None else authenticator
+        self.service_capabilities = ServiceCapabilityGate(company_approvals)
         self.store = InMemoryAtomicStore(catalog)
         self.commands = CommandBus(self.store)
         self.events = EventDispatcher(self.store, catalog)
@@ -88,19 +93,25 @@ class PlatformRuntime:
         *,
         authenticator: Authenticator | None = None,
         discover_modules: bool = True,
+        company_approvals: CompanyApprovalPort | None = None,
     ) -> "PlatformRuntime":
         config = config or PlatformConfig.from_env()
         if authenticator is None:
             if config.environment == "production":
                 raise PlatformError(500, "PRODUCTION_AUTHENTICATOR_REQUIRED")
             authenticator = SyntheticAuthenticator()
-        runtime = cls(config, EventCatalog.load(config.event_registry_path), authenticator)
+        runtime = cls(config, EventCatalog.load(config.event_registry_path), authenticator,
+                      company_approvals=company_approvals)
         if discover_modules:
             runtime.discover_modules()
             from modules.audit.http import register as register_audit
+            from modules.compliance.http import register as register_compliance
 
             register_audit(runtime)
             register_shell_source(runtime)
+            # UC-18 is a control surface within M14. The safe service gate is
+            # available even when production adapters are not configured.
+            register_compliance(runtime)
         return runtime
 
     def include_router(self, router: Any) -> None:
