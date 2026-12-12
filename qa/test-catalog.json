@@ -4755,6 +4755,59 @@
       ]
     },
     {
+      "id": "UAT-UX4-DECISION-001",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "模型及會員專屬來源驗證、事件去重與隔離",
+      "given": "合成 Pantheon 已註冊來源與各自歸屬的持倉及證據",
+      "when": "送入簽署事件及相同／相異 hash，並以研究角色查詢 Inbox",
+      "expected": "維持單一原始事件；可信歸屬、權重、時點與證據通過驗證，衝突隔離且會員資料依授權範圍呈現",
+      "operation_ids": [
+        "ingest_decision_event",
+        "list_decision_cases",
+        "get_decision_case"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "TestClient request/response 與 RBAC",
+        "M05/M06 交接與操作時間線",
+        "Inbox 04 真實瀏覽器驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-DECISION-002",
+      "requirement_id": "UC-05",
+      "module": "M05",
+      "title": "從 Inbox 交接正式研究或補研",
+      "given": "已收件模型與會員專屬事件，並有簽署且有效發布的共用研究",
+      "when": "從 Inbox 接手、查詢正式版本、關聯正式研究或送補研，含退回、恢復與版本衝突",
+      "expected": "分列各來源時點、記錄交接人與角色，M06 實際收到候選；會員案例保留單一會員範圍",
+      "operation_ids": [
+        "get_decision_case",
+        "act_on_decision_case",
+        "get_review_case"
+      ],
+      "tables": [
+        "research.candidate",
+        "review.case_file"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "TestClient request/response 與 RBAC",
+        "M05/M06 交接與操作時間線",
+        "Inbox 04 真實瀏覽器驗收"
+      ]
+    },
+    {
       "id": "UAT-E2E-001",
       "requirement_id": "REQ-E2E-001",
       "module": "E2E",
@@ -5346,6 +5399,35 @@
         "受影響資料列及版本前後",
         "audit/correlation id",
         "outbox/inbox/provider receipts（如涉及外部）"
+      ]
+    },
+    {
+      "id": "UAT-M01-014",
+      "requirement_id": "UX4-PROFILE-REGISTRATION-360",
+      "module": "M01",
+      "title": "LegendFlow 來源版本可重播、更正不覆寫原始答案且 Customer 360 依用途授權",
+      "given": "合成 LegendFlow adapter 以已驗證的 LegendFlow 身分對既有或尚未建立的客戶送出未提交、同步失敗、附件不可讀、內容不一致及正常提交的連續版本；Customer 360 已由各模組安全摘要投影",
+      "when": "adapter 以相同 event/version 重送、新身分以相同聯絡指紋觸發疑似重複、授權 CMS 人員建立更正要求並讀取最新註冊版本；各目的限定 staff 角色直接讀取 Customer 360",
+      "expected": "新驗證身分只建立一位客戶，重送不重複建檔，疑似重複只建立授權人員覆核且不自動合併；原始答案、授權與附件 reference 保留；更正要求只回送含原答案版本的請求，後續資料必須由 LegendFlow 送新版本；不同異常狀態可辨識；每個角色只能收到其授權分區的不含問卷或證據內容安全摘要，未授權分區、一般業務及跨客戶 member 被拒",
+      "operation_ids": [
+        "get_customer_360",
+        "receive_legendflow_registration",
+        "get_legendflow_registration",
+        "request_legendflow_correction"
+      ],
+      "tables": [
+        "customer.customer"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "adapter request/response、actor scope與對應版本／ETag",
+        "append-only source versions與更正請求引用的原答案版本",
+        "audit/correlation id及合成 correction adapter receipt",
+        "Customer 360 各來源摘要與敏感欄位拒絕／遮罩證據；真實 LegendFlow 連線另列 NOT_CONNECTED"
       ]
     },
     {

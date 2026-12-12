@@ -19,23 +19,25 @@ production provider or PostgreSQL instance was used.
 ## Candidate synchronization and verification
 
 The status record for PR #76 reported a merge conflict after `dev` advanced to
-`e40ab478712f10dc909faa401ab33b5040863942` (UX4-CATALOG). Published CRM
-history is preserved: `9fab6b0231d1d331f4d2f8fc2adb9f4de57c9b68` is the prior
-non-rebased UX4-MEMBER synchronization, and this repair is a normal merge of
-that branch head with `e40ab47`. The only textual conflict was the generated
+`709fd0248cc4c36192ba7e34fcb3dc5531684b74` (UX4-DECISION, including the
+prior Catalog and customer/profile contracts). Published CRM history is
+preserved: `b0c2f14c284ca0cccca7202ce6157bf7c2648910` is the prior
+non-rebased candidate, and this repair is a normal merge of that branch head
+with `709fd02`. The only textual conflict was the generated
 `api/schema-index.json`. The final source of truth is the combined
-`api/build_contracts.py`; it retains both `crm.source_rule_changed` /
-`crm.source_generation_recorded` and the independent Catalog inputs. The
-generator then rebuilt the OpenAPI, operation catalog, schema index, registry,
-fixtures, schemas and examples. The exact post-merge candidate SHA is locked
-through the same `UX4-CRM` status handoff; it must be reviewed as a new SHA.
+`api/build_contracts.py`; it retains `crm.source_rule_changed` /
+`crm.source_generation_recorded` alongside the independently owned M01 and
+M05 inputs. The generator rebuilt the OpenAPI, operation catalog, schema
+index, registry, fixtures, schemas and examples. The exact post-merge
+candidate SHA is locked through the same `UX4-CRM` status handoff; it must be
+reviewed as a new SHA.
 
 | Finding / acceptance item | Source basis and merge boundary | Current candidate result | Command / evidence | Open limitation |
 | --- | --- | --- | --- | --- |
-| PR #76 mergeability and generated contract parity | Merge `origin/dev` at `e40ab47`; keep the CRM and Catalog `api/build_contracts.py` inputs, then regenerate all derived contracts rather than hand-resolving JSON output. | PASS: 288 schemas, 174 paths, 189 operations and 58 events; no generated-input drift. | `python3 api/build_contracts.py`; `python3 scripts/check_contract_generator_parity.py`; `python3 scripts/validate_contracts.py`; `python3 scripts/validate_docs.py`; `python3 scripts/validate_sql.py`; `python3 scripts/check_public_repository.py`; `git diff --check` — all exit 0. | Provider contracts remain local/synthetic. |
+| PR #76 mergeability and generated contract parity | Merge `origin/dev` at `709fd02`; retain CRM, M01 and M05 inputs in `api/build_contracts.py`, then regenerate all derived contracts rather than hand-resolving JSON output. | PASS: 314 schemas, 182 paths, 197 operations and 59 events; no generated-input drift. | `python3 api/build_contracts.py`; `python3 scripts/check_contract_generator_parity.py`; `python3 scripts/validate_contracts.py`; `python3 scripts/validate_docs.py`; `python3 scripts/validate_sql.py`; `python3 scripts/check_public_repository.py`; `git diff --check` — all exit 0. | Provider contracts remain local/synthetic. |
 | R1 recovery: historic rule / decision / cohort / assignment must survive restart and replay must not create another opportunity | `crm` durable SQLite repository plus M10 proposal and the public FastAPI recovery scenario remain unmodified by the merge. | PASS: old `3738334` probe was a failure as recorded above; repaired public-API regression passes. | `python3 -m pytest -q qa/test_ux_v4_crm.py::test_public_api_restart_preserves_source_history_and_rejects_duplicate_replay` — 1 passed. | PostgreSQL execution and RLS verification are NOT_RUN; no approved DB service exists in this VM. |
-| S01–S07 conditions / consent / exclusion / version / maturity, fair same-source assignment, fixed offer and failed-upgrade retention | Existing CRM public behavior must remain after the shared-contract merge. | PASS: normal and negative source-policy API regressions continue to pass. | `python3 -m pytest -q qa/test_ux_v4_crm.py` — 7 passed (one upstream TestClient deprecation warning); `python3 -m pytest -q tests/modules/crm` — 70 passed. | External source mappings are still synthetic/TBD. |
-| Cross-module composition on the merged application | New Catalog contracts must not prevent the operational platform from loading. | PASS: all modules load with the combined 58 event contracts; independent Catalog API regressions also pass. | `PYTHONPATH=apps/api/src python3 -m longhao_platform.main --check` — 14/14 loaded; `python3 -m pytest -q qa/test_ux_v4_catalog.py` — 6 passed; `node apps/admin/tests/member-portfolio-client.test.mjs` — 3 passed; `python3 -m pytest -q qa` — exit 0. | Full QA command completed locally; browser/Windows acceptance was not run under VM restrictions. |
+| S01–S07 conditions / consent / exclusion / version / maturity, fair same-source assignment, fixed offer and failed-upgrade retention | Existing CRM public behavior must remain after the shared-contract merge. `apps/api/src/modules/crm/README.md` now distinguishes default isolated memory tests from the opt-in recovery adapter, so it does not contradict R1. | PASS: normal and negative source-policy API regressions continue to pass. | `python3 -m pytest -q qa/test_ux_v4_crm.py tests/modules/crm` — 77 passed (one upstream TestClient deprecation warning). | External source mappings are still synthetic/TBD. |
+| Cross-module composition on the merged application | New M01/M05 contracts must compose with the durable M10 recovery behavior. | PASS: all modules load with 59 event contracts; M01/M05 regression coverage and the entire QA suite pass. | `PYTHONPATH=apps/api/src python3 -m longhao_platform.main --check` — 14/14 loaded; `python3 -m pytest -q qa/test_ux_v4_decision.py qa/test_ux_v4_profile.py` — 34 passed; `python3 -m pytest -q qa` — 146 passed. | Browser/Windows acceptance was not run under VM restrictions. |
 | Admin production compilation | The merged CRM and Catalog UI must compile with the repository's TypeScript toolchain. | BLOCKED, not passed: the workspace lacks `tsc`, before TypeScript compilation starts. | `npm run build --prefix apps/admin` — exit 127, `sh: 1: tsc: not found`. | Restore the approved frontend toolchain / hosted CI before declaring a production UI build. |
 
 No preview, browser, product server, PostgreSQL service or external provider was

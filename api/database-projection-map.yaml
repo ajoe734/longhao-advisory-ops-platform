@@ -28,6 +28,15 @@ resources:
     mappings:
       subject_hash: subject_hmac
       state: verified_at及受控撤銷決策的投影
+  LegendFlowRegistration:
+    owner: M01
+    authority: [customer.legendflow_registration, customer.legendflow_registration_attachment, customer.legendflow_registration_consent]
+    mappings: {customer_id: customer.customer.id, answer_snapshot_asset_id: core.object_asset.id, attachments: customer.legendflow_registration_attachment}
+    write_rule: 原始答案與附件版本只追加；更正要求另存 customer.legendflow_correction_request，不能覆寫先前來源版本。
+  RegistrationCorrectionRequest:
+    owner: M01
+    authority: [customer.legendflow_correction_request]
+    mappings: {registration_id: customer.legendflow_registration.id, customer_id: customer.customer.id}
   MergeCase:
     owner: M01
     authority: [customer.merge_case]

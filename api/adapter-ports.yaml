@@ -31,6 +31,13 @@ ports:
     operations: [create_application, create_customer_signature, get_application, get_contract, list_customer_entitlements]
     authentication: customer_jwt_self_scope
     staging_evidence: [customer_signs_first, company_acceptance_separate, no_premature_entitlement]
+  legendflow_registration:
+    owner: M01
+    operations: [receive_legendflow_registration, request_legendflow_correction]
+    inbound: versioned_registration_metadata_and_authorization_evidence
+    outbound: correction_request_with_original_version_reference
+    authentication: workload_identity_and_webhook_signature
+    staging_evidence: [event_replay, unsubmitted_status, sync_failure, attachment_unreadable, content_mismatch, correction_round_trip]
   legendflow_member:
     owner: M09
     operations: [get_member_feed, request_member_report_access, bind_member_channel, set_communication_preference]
