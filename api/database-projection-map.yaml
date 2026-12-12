@@ -293,6 +293,11 @@ resources:
     owner: M12
     authority: [commission.payout_batch, commission.payout_line]
     mappings: {total: total_amount加currency, export_asset_id: payroll_export_ref對應asset, control_sha256: export manifest SHA256}
+  ServiceFulfillment:
+    owner: M13
+    authority: [support.service_fulfillment]
+    evidence_refs: [contract.contract, contract.contract_service, contract.entitlement, publication.publication]
+    internal_fields: [outcome_summary, performed_by]
   ServiceCase:
     owner: M13
     authority: [support.case_file, support.interaction, support.sla_event]

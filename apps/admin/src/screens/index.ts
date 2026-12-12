@@ -13,12 +13,13 @@ import {
 import { PortfolioCatalogScreen } from "./catalog";
 import {
   AccessScreen, CommissionEntryScreen, CompanyPoolScreen,
-  FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen,
-  SupportCaseScreen, SupportQueueScreen, WorklistScreen,
+  FunnelScreen, OpportunityScreen, OperationsScreen, OwnershipTransfersScreen, WorklistScreen,
 } from "./operations";
 import {
   FinanceCloseScreen, FinanceCommissionsScreen, FinanceReconciliationScreen, FinanceRefundScreen, FinanceRevenueScreen,
 } from "./finance";
+
+import { ServiceWorkspaceCaseScreen, ServiceWorkspaceQueueScreen } from "./serviceWorkspace";
 
 export type { Screen, ScreenProps } from "./common";
 
@@ -48,8 +49,8 @@ export const SCREENS: Record<string, Screen> = {
   "UI-23": OwnershipTransfersScreen,
   "UI-24": FinanceCommissionsScreen,
   "UI-25": CommissionEntryScreen,
-  "UI-26": SupportQueueScreen,
-  "UI-27": SupportCaseScreen,
+  "UI-26": ServiceWorkspaceQueueScreen,
+  "UI-27": ServiceWorkspaceCaseScreen,
   "UI-28": FinanceReconciliationScreen,
   "UI-29": FinanceRefundScreen,
   "UI-30": FinanceRevenueScreen,
