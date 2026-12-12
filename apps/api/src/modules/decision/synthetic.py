@@ -3,9 +3,11 @@ from __future__ import annotations
 
 from datetime import timedelta
 import os
+from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS
 from longhao_platform.synthetic_world import SyntheticWorld
 from longhao_platform.types import utc_now
@@ -18,6 +20,19 @@ from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
 from .repository import SQLiteDecisionRepository
 from .research import SyntheticResearch
 from .service import DecisionInbox
+
+
+# This is deliberately repository-relative for the synthetic adapter: an
+# ordinary local reboot must recover inbox receipts, but development data must
+# remain outside the tracked source tree.  Deployments may override it with a
+# writable volume through LONGHAO_DECISION_SQLITE_PATH.
+DEFAULT_DECISION_DATABASE_PATH = ROOT / ".local" / "longhao" / "m05-decision-inbox.sqlite"
+
+
+def decision_repository_path() -> str | Path:
+    """Return the configured durable path, or the local-adapter default."""
+    configured = os.getenv("LONGHAO_DECISION_SQLITE_PATH")
+    return configured if configured else DEFAULT_DECISION_DATABASE_PATH
 
 
 class SyntheticMemberPortfolioLookup:
@@ -63,7 +78,7 @@ def register(
 
     research = SyntheticResearch(world)
     intake = DecisionIntake([model], evidence_exists, lookup, actor_id, {(world.tenant_id, member_ref): research_team})
-    repository = repository or SQLiteDecisionRepository(os.getenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:"))
+    repository = repository or SQLiteDecisionRepository(decision_repository_path())
     inbox = DecisionInbox(
         intake, research.find_shared, research.handoff, research.eligible_analysts, research.assign, repository=repository,
     )

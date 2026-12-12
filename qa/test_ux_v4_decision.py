@@ -33,7 +33,9 @@ def identity(key: str = "analyst") -> dict[str, str]:
 
 
 @pytest.fixture
-def platform():
+def platform(monkeypatch):
+    # Test isolation is explicit; the ordinary adapter default is durable.
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
     app = create_app(runtime)
     with TestClient(app) as client:
@@ -465,3 +467,27 @@ def test_sqlite_restart_preserves_case_receipts_quarantine_role_history_audit_an
         case_outbox = [row for row in snapshot.outbox.values() if row["aggregate_id"] == initial_case_id]
         assert {row["payload"]["action"] for row in case_outbox} >= {"receive", "take", "quarantine", "retain_original"}
         assert all(row["payload_sha256"] == canonical_hash(row["payload"]) for row in case_outbox)
+
+
+def test_default_development_sqlite_path_survives_restart_without_environment_override(monkeypatch):
+    """The ordinary local boot path cannot silently downgrade to volatile storage."""
+    monkeypatch.delenv("LONGHAO_DECISION_SQLITE_PATH", raising=False)
+    monkeypatch.delenv("LONGHAO_ENV", raising=False)
+    monkeypatch.delenv("LONGHAO_SYNTHETIC_PROVIDERS", raising=False)
+
+    runtime_one = PlatformRuntime.bootstrap()
+    assert runtime_one.config.environment == "development"
+    with TestClient(create_app(runtime_one)) as client_one:
+        event = event_from(client_one, "model")
+        accepted = post_event(client_one, event, key="default-path-restart-intake")
+        assert accepted.status_code == 202, accepted.text
+        case_id = accepted.json()["decision_case_id"]
+
+    runtime_two = PlatformRuntime.bootstrap()
+    with TestClient(create_app(runtime_two)) as client_two:
+        recovered = client_two.get(f"{CASES}/{case_id}", headers=identity())
+        assert recovered.status_code == 200, recovered.text
+        replay = post_event(client_two, event, key="default-path-restart-replay")
+        assert replay.status_code == 202, replay.text
+        assert replay.headers["idempotency-replayed"] == "true"
+        assert replay.json() == {**accepted.json(), "status": "duplicate"}
