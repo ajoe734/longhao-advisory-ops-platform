@@ -17176,7 +17176,7 @@ components:
           anyOf:
           - *id006
           - type: 'null'
-        state: &id044
+        state: &id057
           type: string
           enum:
           - draft
@@ -17286,7 +17286,7 @@ components:
         version: *id007
         created_at: *id005
         updated_at: *id005
-        allowed_actions: &id041
+        allowed_actions: &id054
           type: array
           items:
             type: string
@@ -17295,12 +17295,12 @@ components:
           minItems: 0
           maxItems: 40
         report_version_id: *id001
-        review_type: &id042
+        review_type: &id055
           type: string
           enum:
           - professional
           - compliance
-        decision: &id043
+        decision: &id056
           type: string
           enum:
           - approve
@@ -24516,10 +24516,10 @@ components:
         version: *id007
         created_at: *id005
         updated_at: *id005
-        allowed_actions: *id041
+        allowed_actions: *id054
         report_version_id: *id001
-        review_type: *id042
-        decision: *id043
+        review_type: *id055
+        decision: *id056
         reviewer_id: *id001
         reviewed_at: *id005
         report_content_sha256: *id006
@@ -24527,7 +24527,7 @@ components:
         checklist_result_asset_id: *id001
         disposition:
           anyOf:
-          - &id047
+          - &id060
             type: string
             enum:
             - approve
@@ -24564,7 +24564,7 @@ components:
         id: *id001
         version: *id007
         version_number: *id007
-        state: *id044
+        state: *id057
         created_at: *id005
         author_id: *id001
         change_summary:
@@ -24677,7 +24677,7 @@ components:
         allowed_upload: *id002
         allowed_reviews:
           type: array
-          items: &id046
+          items: &id059
             type: string
             enum:
             - professional
@@ -24714,7 +24714,7 @@ components:
           type: string
           minLength: 1
           maxLength: 65536
-        change_summary: &id045
+        change_summary: &id058
           type: string
           minLength: 1
           maxLength: 200
@@ -24732,7 +24732,7 @@ components:
           - type: 'null'
         title:
           anyOf:
-          - *id045
+          - *id058
           - type: 'null'
       required:
       - filename
@@ -24743,9 +24743,9 @@ components:
       type: object
       additionalProperties: false
       properties:
-        review_type: *id046
-        disposition: *id047
-        note: *id045
+        review_type: *id059
+        disposition: *id060
+        note: *id058
         checklist:
           type: object
           additionalProperties: false
