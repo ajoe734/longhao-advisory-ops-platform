@@ -12071,6 +12071,75 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ResearchWorkbenchReview'
+  /review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope:
+    post:
+      operationId: set_research_publication_scope
+      summary: 以決策事件、Portfolio、對客訊號和受眾規則建立待重新覆核的正式簽章包
+      tags:
+      - M07
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: review_case_id
+        required: true
+        schema: *id001
+      - in: path
+        name: report_version_id
+        required: true
+        schema: *id001
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/IfMatch'
+      x-module: M07
+      x-allowed-roles:
+      - analyst
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m07.set_research_publication_scope
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。 此命令以路徑主aggregate版本進行compare-and-set。
+      responses:
+        '201':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            ETag:
+              schema:
+                type: string
+                pattern: ^"[1-9][0-9]*"$
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ResearchWorkbench'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResearchPublicationScope'
 components:
   securitySchemes:
     staffBearer:
@@ -16325,6 +16394,45 @@ components:
       - required_entitlement_state
       - restriction_policy_version
       - audience_policy_sha256
+    DecisionSignatureScope:
+      type: object
+      additionalProperties: false
+      properties:
+        decision_case_id: *id001
+        event_id: *id001
+        event_sha256: *id006
+        portfolio_kind:
+          type: string
+          enum:
+          - model
+          - member
+        portfolio_ref:
+          type: string
+          maxLength: 100
+        instrument:
+          type: object
+          additionalProperties: false
+          properties:
+            market:
+              type: string
+              maxLength: 40
+            instrument_code:
+              type: string
+              maxLength: 40
+          required:
+          - market
+          - instrument_code
+        data_at: *id005
+        decided_at: *id005
+      required:
+      - decision_case_id
+      - event_id
+      - event_sha256
+      - portfolio_kind
+      - portfolio_ref
+      - instrument
+      - data_at
+      - decided_at
     ReportVersionCreate:
       type: object
       additionalProperties: false
@@ -16332,6 +16440,10 @@ components:
         source_candidate_id: *id001
         source_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
+        decision_scope:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionSignatureScope'
+          - type: 'null'
         report_asset_id: *id001
         report_content_sha256: *id006
         evidence_snapshot_asset_ids:
@@ -16391,6 +16503,10 @@ components:
         source_candidate_id: *id001
         source_artifact_ref:
           $ref: '#/components/schemas/ExternalRef'
+        decision_scope:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionSignatureScope'
+          - type: 'null'
         report_asset_id: *id001
         report_content_sha256: *id006
         bundle_manifest_asset_id:
@@ -16459,6 +16575,7 @@ components:
       - version_number
       - source_candidate_id
       - source_artifact_ref
+      - decision_scope
       - report_asset_id
       - report_content_sha256
       - bundle_manifest_asset_id
@@ -23161,6 +23278,15 @@ components:
         report_content_sha256: *id006
         bundle_manifest_sha256: *id006
         publication_scope_pending: *id002
+        decision_scope:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionSignatureScope'
+          - type: 'null'
+        recommendation_version_ids:
+          type: array
+          items: *id001
+          minItems: 1
+          maxItems: 50
         artifact:
           anyOf:
           - $ref: '#/components/schemas/ResearchArtifact'
@@ -23186,6 +23312,8 @@ components:
       - report_content_sha256
       - bundle_manifest_sha256
       - publication_scope_pending
+      - decision_scope
+      - recommendation_version_ids
       - artifact
       - channel_texts
       - reviews
@@ -23259,6 +23387,7 @@ components:
             - compliance
           minItems: 0
           maxItems: 2
+        allowed_publication_scope: *id002
       required:
       - review_case_id
       - candidate_id
@@ -23275,6 +23404,7 @@ components:
       - comparison
       - allowed_upload
       - allowed_reviews
+      - allowed_publication_scope
     ResearchWorkbenchUpload:
       type: object
       additionalProperties: false
@@ -23335,6 +23465,66 @@ components:
       - disposition
       - note
       - checklist
+    ResearchPublicationAudience:
+      type: object
+      additionalProperties: false
+      properties:
+        policy_id: *id001
+        policy_version:
+          type: string
+          maxLength: 80
+        service_codes:
+          type: array
+          items:
+            type: string
+            maxLength: 80
+          minItems: 1
+          maxItems: 30
+        restriction_policy_version:
+          type: string
+          maxLength: 80
+      required:
+      - policy_id
+      - policy_version
+      - service_codes
+      - restriction_policy_version
+    ResearchPublicationScope:
+      type: object
+      additionalProperties: false
+      properties:
+        action:
+          type: string
+          enum:
+          - entry
+          - update
+          - exit
+          - hold
+          - correction
+        rationale:
+          type: string
+          maxLength: 12000
+        signal_text:
+          type: string
+          maxLength: 12000
+        template_version:
+          type: string
+          maxLength: 80
+        audience_policy:
+          $ref: '#/components/schemas/ResearchPublicationAudience'
+        valid_from: *id005
+        valid_until: *id005
+        supersedes_recommendation_version_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - action
+      - rationale
+      - signal_text
+      - template_version
+      - audience_policy
+      - valid_from
+      - valid_until
     ResearchFileContent:
       type: string
       maxLength: 65536

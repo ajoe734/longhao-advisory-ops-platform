@@ -2132,12 +2132,13 @@
       "title": "Frame 05 研究原檔下載、修訂差異和異人覆核",
       "given": "已指派合成研究候選與同租戶研究角色",
       "when": "下載原文件、上傳新版本、比較確切版次，再以專業與法遵角色覆核",
-      "expected": "保留原檔與新版 SHA-256、憑據及覆核原因；未驗證發布範圍維持簽署阻擋",
+      "expected": "保留原檔與新版 SHA-256、憑據及覆核原因；正式範圍把決策事件、Portfolio、對客訊號與受眾規則固定進新簽章包，並要求重新覆核",
       "operation_ids": [
         "get_research_case_workbench",
         "download_research_artifact",
         "upload_research_version",
         "review_research_workbench_version",
+        "set_research_publication_scope",
         "get_report_version",
         "freeze_report_version"
       ],
@@ -2150,7 +2151,8 @@
       "required_evidence": [
         "正常入口 TestClient",
         "異人／跨租戶／版本控制",
-        "Windows 瀏覽器與鍵盤"
+        "Windows 瀏覽器與鍵盤",
+        "正式簽章包的決策／Portfolio／訊號／受眾規則與重新覆核"
       ]
     },
     {

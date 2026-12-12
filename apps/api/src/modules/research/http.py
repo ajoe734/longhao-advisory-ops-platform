@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from datetime import datetime
 from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID
@@ -52,6 +53,24 @@ class Review(StrictModel):
     disposition: Literal["approve", "request_evidence", "return", "reject"]
     checklist: Checklist
     note: ShortText
+
+
+class PublicationAudience(StrictModel):
+    policy_id: UUID
+    policy_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    service_codes: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]]
+    restriction_policy_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+
+
+class PublicationScope(StrictModel):
+    action: Literal["entry", "update", "exit", "hold", "correction"]
+    rationale: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12_000)]
+    signal_text: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=12_000)]
+    template_version: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    audience_policy: PublicationAudience
+    valid_from: datetime
+    valid_until: datetime
+    supersedes_recommendation_version_id: UUID | None = None
 
 
 class SyntheticDecisionReadPort:
@@ -169,6 +188,16 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
         version, key = _preconditions(request)
         value, etag, replayed = service.review(
             actor, _uuid(review_case_id), _uuid(report_version_id), await _payload(request, Review),
+            version, key, request.state.correlation_id,
+        )
+        return _versioned(value, etag, replayed, 201)
+
+    @router.post("/research-versions/{report_version_id}/publication-scope", operation_id="set_research_publication_scope")
+    async def set_research_publication_scope(request: Request, review_case_id: str, report_version_id: str):
+        actor = principal(request)
+        version, key = _preconditions(request)
+        value, etag, replayed = service.set_publication_scope(
+            actor, _uuid(review_case_id), _uuid(report_version_id), await _payload(request, PublicationScope),
             version, key, request.state.correlation_id,
         )
         return _versioned(value, etag, replayed, 201)

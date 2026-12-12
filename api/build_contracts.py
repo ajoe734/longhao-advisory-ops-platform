@@ -308,8 +308,9 @@ add('InstrumentRef',{'market':string(maxlen=40),'instrument_code':string(maxlen=
 resource('AdvisoryReport',{'review_case_id':U,'title':string(maxlen=200),'instrument_refs':arr(ref('InstrumentRef'),1,50),'report_type':enum('initial','update','exit','supplement','correction'),'current_version_id':nullable(U),'state':enum('draft','active','withdrawn','archived')})
 add('ChannelText',{'channel':enum('legendflow','line','sms','email'),'locale':enum('zh-TW'),'body':string(maxlen=12000),'body_sha256':SHA,'template_version':string(maxlen=80),'recommendation_version_ids':arr(U,1,50)},d='完整具實質投資建議的文字需先納入審查簽章包；簽後只可替換已核定的無實質變動傳輸欄位。')
 add('AudiencePolicy',{'policy_id':U,'policy_version':string(maxlen=80),'service_codes':arr(string(maxlen=80),1,30),'required_entitlement_state':{'type':'string','const':'active'},'restriction_policy_version':string(maxlen=80),'audience_policy_sha256':SHA})
-add('ReportVersionCreate',{'source_candidate_id':U,'source_artifact_ref':ref('ExternalRef'),'report_asset_id':U,'report_content_sha256':SHA,'evidence_snapshot_asset_ids':arr(U,1,100),'recommendation_version_ids':arr(U,1,50),'channel_texts':arr(ref('ChannelText'),1,8),'audience_policy':ref('AudiencePolicy'),'valid_from':T,'valid_until':T,'supersedes_version_id':nullable(U)},['source_candidate_id','source_artifact_ref','report_asset_id','report_content_sha256','evidence_snapshot_asset_ids','recommendation_version_ids','channel_texts','audience_policy','valid_from','valid_until'])
-resource('ReportVersion',{'report_id':U,'version_number':POS,'source_candidate_id':U,'source_artifact_ref':ref('ExternalRef'),'report_asset_id':U,'report_content_sha256':SHA,'bundle_manifest_asset_id':nullable(U),'bundle_manifest_sha256':nullable(SHA),'signed_file_sha256':nullable(SHA),'state':enum('draft','in_review','changes_requested','ready_to_sign','signature_pending','signed','superseded','withdrawn'),'channel_texts':arr(ref('ChannelText'),1,8),'audience_policy':ref('AudiencePolicy'),'valid_from':T,'valid_until':T,'frozen_at':nullable(T),'signed_at':nullable(T),'signature_id':nullable(U),'required_review_ids':arr(U,0,10)})
+add('DecisionSignatureScope',{'decision_case_id':U,'event_id':U,'event_sha256':SHA,'portfolio_kind':enum('model','member'),'portfolio_ref':string(maxlen=100),'instrument':obj({'market':string(maxlen=40),'instrument_code':string(maxlen=40)}),'data_at':T,'decided_at':T})
+add('ReportVersionCreate',{'source_candidate_id':U,'source_artifact_ref':ref('ExternalRef'),'decision_scope':nullable(ref('DecisionSignatureScope')),'report_asset_id':U,'report_content_sha256':SHA,'evidence_snapshot_asset_ids':arr(U,1,100),'recommendation_version_ids':arr(U,1,50),'channel_texts':arr(ref('ChannelText'),1,8),'audience_policy':ref('AudiencePolicy'),'valid_from':T,'valid_until':T,'supersedes_version_id':nullable(U)},['source_candidate_id','source_artifact_ref','report_asset_id','report_content_sha256','evidence_snapshot_asset_ids','recommendation_version_ids','channel_texts','audience_policy','valid_from','valid_until'])
+resource('ReportVersion',{'report_id':U,'version_number':POS,'source_candidate_id':U,'source_artifact_ref':ref('ExternalRef'),'decision_scope':nullable(ref('DecisionSignatureScope')),'report_asset_id':U,'report_content_sha256':SHA,'bundle_manifest_asset_id':nullable(U),'bundle_manifest_sha256':nullable(SHA),'signed_file_sha256':nullable(SHA),'state':enum('draft','in_review','changes_requested','ready_to_sign','signature_pending','signed','superseded','withdrawn'),'channel_texts':arr(ref('ChannelText'),1,8),'audience_policy':ref('AudiencePolicy'),'valid_from':T,'valid_until':T,'frozen_at':nullable(T),'signed_at':nullable(T),'signature_id':nullable(U),'required_review_ids':arr(U,0,10)})
 add('ReportReviewRequest',{'review_type':enum('professional','compliance'),'decision':enum('approve','request_changes','reject'),'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'review_policy_version':string(maxlen=80),'checklist_result_asset_id':U,'reason_code':string(maxlen=80)})
 resource('ReviewDecision',{'report_version_id':U,'review_type':enum('professional','compliance'),'decision':enum('approve','request_changes','reject'),'reviewer_id':U,'reviewed_at':T,'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'checklist_result_asset_id':U})
 add('FreezeReportRequest',{'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'required_review_ids':arr(U,1,10),'canonicalization':{'type':'string','const':'RFC8785'}})
@@ -740,6 +741,7 @@ add('ResearchReviewHistory',RESEARCH_HISTORY)
 add('ResearchWorkbenchVersion',{'id':U,'version':POS,'version_number':POS,'state':S['ReportVersion']['properties']['state'],
     'created_at':T,'author_id':U,'change_summary':nullable(string(maxlen=200)),
     'report_content_sha256':SHA,'bundle_manifest_sha256':SHA,'publication_scope_pending':B,
+    'decision_scope':nullable(ref('DecisionSignatureScope')),'recommendation_version_ids':arr(U,1,50),
     'artifact':nullable(ref('ResearchArtifact')),'channel_texts':arr(ref('ChannelText'),1,8),
     'reviews':{'type':'array','items':ref('ResearchReviewHistory')}})
 add('ResearchWorkbench',{'review_case_id':U,'candidate_id':U,'assignee_id':nullable(U),'source_ref':ref('ExternalRef'),
@@ -747,7 +749,7 @@ add('ResearchWorkbench',{'review_case_id':U,'candidate_id':U,'assignee_id':nulla
     'source_needs_attention':B,'report':nullable(obj({'id':U,'title':string(maxlen=200),'current_version_id':nullable(U)})),
     'versions':{'type':'array','items':ref('ResearchWorkbenchVersion')},'selected_version_id':nullable(U),
     'preview':nullable(string(maxlen=65536)),'comparison_base_asset_id':nullable(U),'comparison':nullable(ref('ResearchComparison')),
-    'allowed_upload':B,'allowed_reviews':arr(RESEARCH_TYPES,0,2)})
+    'allowed_upload':B,'allowed_reviews':arr(RESEARCH_TYPES,0,2),'allowed_publication_scope':B})
 add('ResearchWorkbenchUpload',{'filename':{'type':'string','minLength':1,'maxLength':120},
     'content':{'type':'string','minLength':1,'maxLength':65536},'change_summary':RESEARCH_NONEMPTY,
     'signal_text':{'type':'string','minLength':1,'maxLength':12000},'base_version_id':nullable(U),
@@ -755,6 +757,11 @@ add('ResearchWorkbenchUpload',{'filename':{'type':'string','minLength':1,'maxLen
     ['filename','content','change_summary','signal_text'])
 add('ResearchWorkbenchReview',{'review_type':RESEARCH_TYPES,'disposition':RESEARCH_DISPOSITIONS,'note':RESEARCH_NONEMPTY,
     'checklist':obj({'source_confirmed':B,'figures_confirmed':B,'risks_confirmed':B})})
+add('ResearchPublicationAudience',{'policy_id':U,'policy_version':string(maxlen=80),'service_codes':arr(string(maxlen=80),1,30),'restriction_policy_version':string(maxlen=80)})
+add('ResearchPublicationScope',{'action':enum('entry','update','exit','hold','correction'),'rationale':string(maxlen=12000),
+    'signal_text':string(maxlen=12000),'template_version':string(maxlen=80),'audience_policy':ref('ResearchPublicationAudience'),
+    'valid_from':T,'valid_until':T,'supersedes_recommendation_version_id':nullable(U)},
+    ['action','rationale','signal_text','template_version','audience_policy','valid_from','valid_until'])
 S['ResearchFileContent'] = string(maxlen=65536)
 RESEARCH_READ_ROLES = 'analyst,analyst_reviewer,compliance_reviewer'
 op('M07','get','/review-cases/{review_case_id}/research-workbench','get_research_case_workbench',None,'ResearchWorkbench',
@@ -768,6 +775,9 @@ op('M07','post','/review-cases/{review_case_id}/research-versions','upload_resea
 op('M07','post','/review-cases/{review_case_id}/research-versions/{report_version_id}/review','review_research_workbench_version',
    'ResearchWorkbenchReview','ResearchWorkbench','異人對確切版次確認、補證、退回或不予確認',
    'analyst_reviewer,compliance_reviewer',status=201,cas=True)
+op('M07','post','/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope','set_research_publication_scope',
+   'ResearchPublicationScope','ResearchWorkbench','以決策事件、Portfolio、對客訊號和受眾規則建立待重新覆核的正式簽章包',
+   'analyst',status=201,cas=True)
 
 # OpenAPI assembly: every command has auth, explicit resource schema, replay and conflict behavior.
 parameters={

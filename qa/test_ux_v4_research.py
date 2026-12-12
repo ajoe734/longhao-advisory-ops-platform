@@ -16,6 +16,7 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Seeder, iso, publish_research
 from longhao_platform.synthetic_world import existing_world, latest_event
 from longhao_platform.types import utc_now
+from modules.report_signature.ports import QualifiedCredential
 
 API = "/api/v1"
 
@@ -146,6 +147,101 @@ def test_frame05_reads_the_actual_decision_handoff(platform):
     assert response.json()["candidate_id"] == decision["candidate_id"]
     assert response.json()["decision"]["id"] == decision["id"]
     assert response.json()["decision"]["event_id"] == decision["event"]["event_id"]
+
+
+def test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle(platform):
+    """UC-06/07: Decision → reviewed draft → exact signing package → one publication."""
+    client, world = platform
+    decision = decision_handoff(client)
+    path = f"{API}/review-cases/{decision['review_case_id']}"
+    initial = workspace(client, path)
+    draft = upload(client, path, initial, "決策研究原稿：確認配置與風險。", key="decision-draft").json()["versions"][0]
+    professional = review(client, path, draft, "approve", key="decision-draft-professional")
+    compliance = review(
+        client, path, professional.json()["versions"][0], "approve", actor="compliance-reviewer", kind="compliance",
+        key="decision-draft-compliance",
+    )
+    reviewed = compliance.json()
+    draft = reviewed["versions"][0]
+    now = utc_now()
+    scope_body = {
+        "action": "entry", "rationale": "依已覆核研究與決策事件建立合成建議。",
+        "signal_text": "【2330】此為已確認之對客訊號，請依適用受眾規則閱覽。",
+        "template_version": "ux4-formal-signal-v1",
+        "audience_policy": {
+            "policy_id": str(uuid4()), "policy_version": "audience-ux4-v1",
+            "service_codes": ["SYNTHETIC_RESEARCH"], "restriction_policy_version": "restriction-ux4-v1",
+        },
+        "valid_from": iso(now), "valid_until": iso(now + timedelta(days=30)),
+    }
+    scoped = client.post(path + f"/research-versions/{draft['id']}/publication-scope", json=scope_body, headers={
+        **auth("analyst"), "If-Match": compliance.headers["etag"], "Idempotency-Key": "decision-publication-scope",
+    })
+    assert scoped.status_code == 201, scoped.json()
+    formal, intake = scoped.json()["versions"]
+    assert not formal["publication_scope_pending"] and intake["publication_scope_pending"]
+    assert formal["decision_scope"]["event_id"] == decision["event"]["event_id"]
+    assert formal["decision_scope"]["portfolio_ref"] == decision["event"]["portfolio"]["portfolio_ref"]
+    assert len(formal["recommendation_version_ids"]) == 1 and formal["reviews"] == []
+    replayed = client.post(path + f"/research-versions/{draft['id']}/publication-scope", json=scope_body, headers={
+        **auth("analyst"), "If-Match": compliance.headers["etag"], "Idempotency-Key": "decision-publication-scope",
+    })
+    assert replayed.status_code == 201 and replayed.headers["idempotency-replayed"] == "true"
+    assert replayed.json() == scoped.json()
+
+    exact = client.get(f"{API}/report-versions/{formal['id']}", headers=auth("analyst"))
+    assert exact.status_code == 200 and exact.json()["decision_scope"] == formal["decision_scope"]
+    stored_formal = world.modules["M07"].repository.snapshot().versions[(world.tenant_id, formal["id"])]
+    assert stored_formal.bundle_manifest["decision_scope"] == formal["decision_scope"]
+    assert stored_formal.channel_texts[0]["body"] == scope_body["signal_text"]
+
+    # Scope confirmation is material: old draft approvals cannot authorize the
+    # new exact message/audience package.  It must receive fresh reviews.
+    formal_professional = review(client, path, formal, "approve", key="formal-professional")
+    formal_compliance = review(
+        client, path, formal_professional.json()["versions"][0], "approve", actor="compliance-reviewer", kind="compliance",
+        key="formal-compliance",
+    )
+    formal = formal_compliance.json()["versions"][0]
+    frozen = client.post(f"{API}/report-versions/{formal['id']}/freeze", json={
+        "report_content_sha256": formal["report_content_sha256"],
+        "bundle_manifest_sha256": formal["bundle_manifest_sha256"],
+        "required_review_ids": [row["id"] for row in formal["reviews"]], "canonicalization": "RFC8785",
+    }, headers={**auth("analyst"), "If-Match": f'"{formal["version"]}"', "Idempotency-Key": "formal-freeze"})
+    assert frozen.status_code == 200, frozen.json()
+
+    signer_id = str(PERSONAS_BY_KEY["analyst-signer"].id)
+    credential_id = str(uuid4())
+    world.service("M07", "qualifications").register(
+        world.tenant_id, signer_id, credential_id,
+        QualifiedCredential(credential_id, signer_id, "analyst_report", utc_now() + timedelta(days=365), f"subject:{signer_id}"),
+    )
+    signed_session = client.post(f"{API}/report-versions/{formal['id']}/signature", json={
+        "report_content_sha256": formal["report_content_sha256"],
+        "bundle_manifest_sha256": formal["bundle_manifest_sha256"], "credential_id": credential_id,
+        "required_review_ids": [row["id"] for row in formal["reviews"]], "signing_intent_confirmed": True,
+    }, headers={**auth("analyst-signer"), "If-Match": frozen.headers["etag"], "Idempotency-Key": "formal-sign"})
+    assert signed_session.status_code == 202, signed_session.json()
+    signature = signed_session.json()
+    signed_asset = world.register_asset("formal signed report", classification="research_confidential")
+    verification = world.register_asset("formal signature verification", classification="research_confidential")
+    callback = client.post(f"{API}/webhooks/analyst-signatures", json={
+        "event_id": str(uuid4()), "signature_request_id": signature["id"],
+        "provider_session_ref": signature["provider_session_ref"], "report_version_id": formal["id"],
+        "report_content_sha256": formal["report_content_sha256"], "bundle_manifest_sha256": formal["bundle_manifest_sha256"],
+        "verification_result": "verified", "signed_asset_id": signed_asset.asset_id,
+        "signed_file_sha256": signed_asset.sha256, "signer_subject_ref": f"subject:{signer_id}",
+        "signed_at": iso(utc_now()), "verification_evidence_asset_id": verification.asset_id,
+    }, headers={
+        **auth("signature-adapter"), **Seeder(client, world).webhook_headers("m07-signature-provider", signature="valid"),
+        "Idempotency-Key": "formal-signature-verified",
+    })
+    assert callback.status_code == 202, callback.json()
+    world.tick()
+    publications = world.modules["M08"].repository.snapshot().publications
+    assert [row.recommendation_version_id for row in publications.values()] == formal["recommendation_version_ids"]
+    world.tick()
+    assert len(world.modules["M08"].repository.snapshot().publications) == 1
 
 
 def test_frame05_download_edit_compare_and_independent_reviews(platform):

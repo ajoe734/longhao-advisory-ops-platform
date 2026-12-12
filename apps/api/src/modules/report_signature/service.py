@@ -167,14 +167,15 @@ class ReportSignatureService:
         allowed = {
             "source_candidate_id", "source_artifact_ref", "report_asset_id", "report_content_sha256",
             "evidence_snapshot_asset_ids", "recommendation_version_ids", "channel_texts", "audience_policy",
-            "valid_from", "valid_until", "supersedes_version_id",
+            "valid_from", "valid_until", "supersedes_version_id", "decision_scope",
         }
-        required = allowed - {"supersedes_version_id"}
+        required = allowed - {"supersedes_version_id", "decision_scope"}
         self._body(body, allowed, required)
         source_candidate_id = require_uuid(body["source_candidate_id"], "source_candidate_id")
         if not self.candidates.exists(context.tenant_id, source_candidate_id):
             raise ValidationError("source_candidate_id does not exist", code="candidate_not_found", field_name="source_candidate_id")
         source_artifact_ref = self._validate_external_ref(body["source_artifact_ref"])
+        decision_scope = self._validate_decision_scope(body.get("decision_scope"))
         report_asset_id = require_uuid(body["report_asset_id"], "report_asset_id")
         if not self.assets.exists(context.tenant_id, report_asset_id):
             raise ValidationError("report_asset_id does not exist", code="evidence_not_found", field_name="report_asset_id")
@@ -221,6 +222,10 @@ class ReportSignatureService:
             "audience_policy": audience_policy,
             "recommendation_version_ids": sorted(set(recommendation_ids)),
             "evidence_snapshot_asset_ids": sorted(set(evidence_ids)),
+            # When supplied, this makes the originating Decision event and
+            # portfolio part of the same immutable package as the report,
+            # client text and audience rule.
+            **({"decision_scope": decision_scope} if decision_scope is not None else {}),
         }
         bundle_manifest_asset_id, bundle_manifest_sha256 = self.assets.write(context.tenant_id, bundle_manifest)
 
@@ -246,6 +251,7 @@ class ReportSignatureService:
                 valid_from=valid_from, valid_until=valid_until, created_by=context.actor_id,
                 supersedes_version_id=supersedes_version_id, created_at=now, updated_at=now,
                 research_intake_only=research_intake_only,
+                decision_scope=decision_scope,
             )
             state.versions[(context.tenant_id, version.id)] = version
             report.current_version_id = version.id
@@ -1001,6 +1007,45 @@ class ReportSignatureService:
         if checksum is not None:
             result["checksum_sha256"] = checksum
         return result
+
+    def _validate_decision_scope(self, item: Any) -> dict[str, Any] | None:
+        if item is None:
+            return None
+        self._body(
+            item,
+            {"decision_case_id", "event_id", "event_sha256", "portfolio_kind", "portfolio_ref", "instrument", "data_at", "decided_at"},
+            {"decision_case_id", "event_id", "event_sha256", "portfolio_kind", "portfolio_ref", "instrument", "data_at", "decided_at"},
+        )
+        decision_case_id = require_uuid(item["decision_case_id"], "decision_scope.decision_case_id")
+        event_id = require_uuid(item["event_id"], "decision_scope.event_id")
+        event_sha256 = str(item["event_sha256"])
+        if not _SHA_RE.fullmatch(event_sha256):
+            raise ValidationError("decision_scope.event_sha256 must be lowercase SHA-256", field_name="decision_scope.event_sha256")
+        if item["portfolio_kind"] not in {"model", "member"}:
+            raise ValidationError("decision_scope.portfolio_kind is not supported", field_name="decision_scope.portfolio_kind")
+        portfolio_ref = item["portfolio_ref"]
+        if not isinstance(portfolio_ref, str) or not 1 <= len(portfolio_ref) <= 100:
+            raise ValidationError("decision_scope.portfolio_ref must contain 1 to 100 characters", field_name="decision_scope.portfolio_ref")
+        raw_instrument = item["instrument"]
+        if not isinstance(raw_instrument, dict):
+            raise ValidationError("decision_scope.instrument must be an object", field_name="decision_scope.instrument")
+        for field in ("market", "instrument_code"):
+            if not isinstance(raw_instrument.get(field), str) or not 1 <= len(raw_instrument[field]) <= 40:
+                raise ValidationError(f"decision_scope.instrument.{field} must contain 1 to 40 characters", field_name=f"decision_scope.instrument.{field}")
+        data_at = self._parse_time(item["data_at"], "decision_scope.data_at")
+        decided_at = self._parse_time(item["decided_at"], "decision_scope.decided_at")
+        if decided_at < data_at:
+            raise ValidationError("decision_scope.decided_at must not precede data_at", field_name="decision_scope.decided_at")
+        return {
+            "decision_case_id": decision_case_id,
+            "event_id": event_id,
+            "event_sha256": event_sha256,
+            "portfolio_kind": item["portfolio_kind"],
+            "portfolio_ref": portfolio_ref,
+            "instrument": {"market": raw_instrument["market"], "instrument_code": raw_instrument["instrument_code"]},
+            "data_at": wire_time(data_at),
+            "decided_at": wire_time(decided_at),
+        }
 
     def _validate_channel_text(self, item: Any, index: int) -> dict[str, Any]:
         self._body(item, {"channel", "locale", "body", "body_sha256", "template_version", "recommendation_version_ids"},

@@ -3243,5 +3243,21 @@
     "status": 201,
     "compare_and_set": true,
     "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope",
+    "operation_id": "set_research_publication_scope",
+    "request": "ResearchPublicationScope",
+    "response": "ResearchWorkbench",
+    "summary": "以決策事件、Portfolio、對客訊號和受眾規則建立待重新覆核的正式簽章包",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
   }
 ]

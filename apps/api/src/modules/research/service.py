@@ -8,11 +8,13 @@ from datetime import timedelta
 from hashlib import sha256
 from threading import RLock
 from typing import Any, Protocol
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
 from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.report_signature.domain import ActorContext, DomainError, canonical_hash, wire_time
+from modules.publication.domain import ActorContext as PublicationActorContext
+from modules.publication.domain import DomainError as PublicationDomainError
 
 from .artifacts import check_file, compare, evidence, metadata, save_file, shared_asset
 
@@ -187,6 +189,10 @@ class ResearchWorkbench:
             "comparison": compare(base[0], preview[0]) if base and preview else None,
             "allowed_upload": self._editable(scope) and scope.case.assignee_id == str(principal.actor_id) and "analyst" in principal.roles,
             "allowed_reviews": self._review_types(principal, scope, current) if current and selected == current else [],
+            "allowed_publication_scope": bool(
+                current and selected == current and current.research_intake_only
+                and self._scope_ready_for_publication(principal, scope, current, reviews[current.id])
+            ),
         }
         return value, self._etag(scope, report)
 
@@ -202,6 +208,8 @@ class ResearchWorkbench:
             "author_id": version.created_by, "change_summary": summary,
             "report_content_sha256": version.report_content_sha256, "bundle_manifest_sha256": version.bundle_manifest_sha256,
             "publication_scope_pending": version.research_intake_only,
+            "decision_scope": version.decision_scope,
+            "recommendation_version_ids": version.recommendation_version_ids,
             "artifact": metadata(*file) if file else None,
             "channel_texts": version.channel_texts,
             "reviews": [
@@ -215,6 +223,34 @@ class ResearchWorkbench:
     def _note(self, asset_id: str, label: str):
         asset = self.world.assets.get(asset_id)
         return json.loads(asset.content) if asset and asset.label == label else None
+
+    def _scope_ready_for_publication(self, principal: Principal, scope: Scope, version, reviews: list) -> bool:
+        if (
+            "analyst" not in principal.roles or scope.case.assignee_id != str(principal.actor_id)
+            or not self._editable(scope) or version.status != "in_review"
+        ):
+            return False
+        approved = {
+            row.review_type for row in reviews
+            if row.decision == "approve"
+            and row.report_content_sha256 == version.report_content_sha256
+            and row.bundle_manifest_sha256 == version.bundle_manifest_sha256
+        }
+        if not {"professional", "compliance"}.issubset(approved):
+            return False
+        # A prior return/rejection is material unless a later approval by the
+        # same review discipline re-verified this exact draft and manifest.
+        for index, row in enumerate(reviews):
+            if row.decision not in {"request_changes", "reject"}:
+                continue
+            if not any(
+                later.review_type == row.review_type and later.decision == "approve"
+                and later.report_content_sha256 == version.report_content_sha256
+                and later.bundle_manifest_sha256 == version.bundle_manifest_sha256
+                for later in reviews[index + 1:]
+            ):
+                return False
+        return True
 
     def download(self, principal: Principal, case_id: str, asset_id: str):
         with self._lock:
@@ -367,3 +403,133 @@ class ResearchWorkbench:
             value, etag = self._view(principal, scope, version.id)
             self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
             return value, etag, False
+
+    def set_publication_scope(
+        self, principal: Principal, case_id: str, version_id: str, body: dict,
+        expected: int, key: str, correlation: str,
+    ):
+        """Turn a substantively reviewed intake draft into a fresh, signable package.
+
+        The draft never becomes signable in place.  This command snapshots the
+        exact Decision event/portfolio and caller-confirmed client delivery
+        scope into a *new* M07 version, then reserves its M08 recommendation
+        version.  Consequently both formal reviewers must review the new
+        manifest before an eligible signer can request a signature.
+        """
+        with self._lock:
+            scope = self._scope(principal, case_id)
+            report, versions, reviews = self._report(scope)
+            version = next((row for row in versions if row.id == version_id), None)
+            if report is None or version is None:
+                raise self._not_found()
+            if "analyst" not in principal.roles or scope.case.assignee_id != str(principal.actor_id):
+                raise PlatformError(403, "RESEARCH_AUTHOR_REQUIRED", "請由案件指派的分析師確認發布範圍。")
+            replay_key, fingerprint, prior = self._replay(
+                principal, "set_publication_scope", key, {"case_id": case_id, "report_version_id": version_id, **body},
+            )
+            if prior:
+                return deepcopy(prior[1]), prior[2], True
+            if expected != self._etag(scope, report):
+                raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
+            if report.current_version_id != version.id or not version.research_intake_only:
+                raise PlatformError(409, "RESEARCH_SCOPE_VERSION_INVALID", "僅能確認目前的研究草稿發布範圍。")
+            if not self._scope_ready_for_publication(principal, scope, version, reviews[version.id]):
+                raise PlatformError(409, "RESEARCH_SUBSTANTIVE_REVIEW_REQUIRED", "需完成來源、數值與風險的獨立實質覆核。")
+            if scope.decision is None:
+                raise PlatformError(409, "RESEARCH_DECISION_SCOPE_REQUIRED", "沒有可確認的決策事件與投組範圍。")
+            if body["action"] != "entry" and not body.get("supersedes_recommendation_version_id"):
+                raise PlatformError(422, "RESEARCH_RECOMMENDATION_LINEAGE_REQUIRED", "更新、出場、持有或更正須指定被延續的建議版本。")
+
+            decision = scope.decision
+            reserved_recommendation_id = str(uuid5(
+                NAMESPACE_URL, f"longhao:research-publication:{scope.case.id}:{version.id}:{fingerprint}",
+            ))
+            policy_base = {
+                "policy_id": body["audience_policy"]["policy_id"],
+                "policy_version": body["audience_policy"]["policy_version"],
+                "service_codes": body["audience_policy"]["service_codes"],
+                "required_entitlement_state": "active",
+                "restriction_policy_version": body["audience_policy"]["restriction_policy_version"],
+            }
+            decision_scope = {
+                "decision_case_id": decision["id"], "event_id": decision["event_id"],
+                "event_sha256": decision["event_sha256"], "portfolio_kind": decision["portfolio_kind"],
+                "portfolio_ref": decision["portfolio_ref"], "instrument": decision["instrument"],
+                "data_at": decision["data_at"], "decided_at": decision["decided_at"],
+            }
+            scope_evidence_id = str(uuid5(
+                NAMESPACE_URL, f"longhao:research-publication-evidence:{scope.case.id}:{version.id}:{fingerprint}",
+            ))
+            scope_evidence = self.world.register_asset(
+                "ux4-research-publication-scope",
+                content=json.dumps({
+                    "draft_report_version_id": version.id,
+                    "draft_report_content_sha256": version.report_content_sha256,
+                    "draft_bundle_manifest_sha256": version.bundle_manifest_sha256,
+                    "decision_scope": decision_scope,
+                    "client_signal": body["signal_text"], "audience_policy": policy_base,
+                    "recommendation_action": body["action"], "rationale": body["rationale"],
+                    "valid_from": body["valid_from"], "valid_until": body["valid_until"],
+                }, ensure_ascii=False, sort_keys=True),
+                classification="research_confidential", asset_id=scope_evidence_id,
+            )
+            report_service = self._binding("M07").services["service"]
+            publication_service = self._binding("M08").services["service"]
+            report_context = self._context(principal)
+            publication_context = PublicationActorContext(
+                str(principal.tenant_id), str(principal.actor_id), principal.roles, purpose="research_publication_scope",
+            )
+            try:
+                series = publication_service.create_recommendation_series(publication_context, {
+                    "instrument_ref": {**decision["instrument"], "instrument_type": self._report_instrument_type(report)},
+                    "strategy_scope_ref": f"{decision['portfolio_kind']}:{decision['portfolio_ref']}",
+                    "research_origin_ref": {
+                        "system": "pantheon", "external_id": decision["event_id"], "kind": "decision_event",
+                        "version": "1", "checksum_sha256": decision["event_sha256"],
+                    },
+                }, idempotency_key=f"research-publication-series:{fingerprint}", correlation_id=correlation).data
+                formal = report_service.create_report_version(report_context, report.id, {
+                    "source_candidate_id": scope.case.candidate_id,
+                    "source_artifact_ref": {
+                        "system": "pantheon", "external_id": decision["event_id"], "kind": "decision_event",
+                        "version": "1", "checksum_sha256": decision["event_sha256"],
+                    },
+                    "decision_scope": decision_scope,
+                    "report_asset_id": version.report_asset_id,
+                    "report_content_sha256": version.report_content_sha256,
+                    "evidence_snapshot_asset_ids": [*version.evidence_snapshot_asset_ids, scope_evidence.asset_id],
+                    "recommendation_version_ids": [reserved_recommendation_id],
+                    "channel_texts": [{
+                        "channel": "legendflow", "locale": "zh-TW", "body": body["signal_text"],
+                        "body_sha256": sha256(body["signal_text"].encode("utf-8")).hexdigest(),
+                        "template_version": body["template_version"],
+                        "recommendation_version_ids": [reserved_recommendation_id],
+                    }],
+                    "audience_policy": {**policy_base, "audience_policy_sha256": canonical_hash(policy_base)},
+                    "valid_from": body["valid_from"], "valid_until": body["valid_until"],
+                    "supersedes_version_id": version.id,
+                }, expected_version=report.version, idempotency_key=f"research-publication-report:{fingerprint}",
+                    correlation_id=correlation).data
+                recommendation = publication_service.create_recommendation_version(
+                    publication_context, series["id"], {
+                        "action": body["action"], "rationale": body["rationale"],
+                        "client_version_id": reserved_recommendation_id,
+                        "supporting_report_version_ids": [formal["id"]],
+                        "valid_from": body["valid_from"], "valid_until": body["valid_until"],
+                        "source_candidate_id": scope.case.candidate_id,
+                        **({"supersedes_version_id": body["supersedes_recommendation_version_id"]}
+                           if body.get("supersedes_recommendation_version_id") else {}),
+                    }, expected_version=series["version"], idempotency_key=f"research-publication-version:{fingerprint}",
+                    correlation_id=correlation,
+                ).data
+            except (DomainError, PublicationDomainError) as exc:
+                raise PlatformError(exc.status, exc.code, "正式發布範圍未被接受。", retryable=exc.retryable) from exc
+            if recommendation["id"] != reserved_recommendation_id:
+                raise PlatformError(503, "RESEARCH_PUBLICATION_LINK_UNCONFIRMED", "發布版本未保留簽章包的建議版次。", retryable=True)
+            value, etag = self._view(principal, scope, formal["id"])
+            self._replays[replay_key] = (fingerprint, deepcopy(value), etag)
+            return value, etag, False
+
+    @staticmethod
+    def _report_instrument_type(report) -> str:
+        return report.instrument_refs[0]["instrument_type"]

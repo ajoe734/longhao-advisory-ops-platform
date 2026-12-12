@@ -1,7 +1,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { ResearchApi } from "./api";
 import type { Artifact, Revision, Workspace } from "./api";
-import { ReviewForm, UploadForm } from "./ResearchForms";
+import { PublicationScopeForm, ReviewForm, UploadForm } from "./ResearchForms";
 import { dispositionLabels, errorText, reviewLabels, stateLabels, time, useWorkspace } from "./view";
 import "./styles.css";
 
@@ -92,6 +92,8 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
         {selected && workspace.allowed_reviews.length > 0 &&
           <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
             types={workspace.allowed_reviews} onChanged={reload} />}
+        {selected && workspace.allowed_publication_scope &&
+          <PublicationScopeForm key={`scope:${selected.id}:${etag}`} api={api} version={selected} etag={etag} onChanged={reload} />}
       </>;
     })()}
   </section>;
@@ -119,11 +121,16 @@ function VersionEvidence({ version }: { version: Revision }) {
   return <>
     <p><strong>v{version.version_number}</strong> · {time(version.created_at)} · {stateLabels[version.state] ?? version.state}</p>
     {version.publication_scope_pending && <p role="status">發布範圍待整合驗證，此版可編修及覆核。</p>}
+    {!version.publication_scope_pending && version.decision_scope && <p role="status">正式簽章包已固定決策事件 {version.decision_scope.event_id}、Portfolio {version.decision_scope.portfolio_ref} 與對客範圍；實質變更須重新覆核。</p>}
     <details>
       <summary>訊號、版次與覆核證據</summary>
       <dl className="research-facts">
         <dt>文件 SHA-256</dt><dd><code>{version.report_content_sha256}</code></dd>
         <dt>審查包 SHA-256</dt><dd><code>{version.bundle_manifest_sha256}</code></dd>
+        {version.decision_scope && <>
+          <dt>簽章決策事件</dt><dd>{version.decision_scope.event_id} · <code>{version.decision_scope.event_sha256}</code></dd>
+          <dt>簽章 Portfolio</dt><dd>{version.decision_scope.portfolio_kind} · {version.decision_scope.portfolio_ref}</dd>
+        </>}
         {version.channel_texts.map((row) => <div className="research-field" key={row.channel}>
           <dt>{row.channel} 訊號</dt><dd>{row.body}<br /><code>{row.body_sha256}</code></dd>
         </div>)}

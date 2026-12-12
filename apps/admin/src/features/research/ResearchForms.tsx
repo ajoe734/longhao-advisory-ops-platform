@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { FormEvent } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { ResearchApi, ResearchProblem } from "./api";
-import type { Disposition, Review, ReviewType, Revision, Upload, Workspace } from "./api";
+import type { Disposition, PublicationScope, Review, ReviewType, Revision, Upload, Workspace } from "./api";
 import { dispositionLabels, errorText, reviewLabels } from "./view";
 
 const reviewChecklist: Record<keyof Review["checklist"], string> = {
@@ -158,5 +158,64 @@ export function ReviewForm({ api, version, types, onChanged }: {
       const pending = command.retry;
       if (pending) void command.send(pending.body, pending.key, pending.success);
     }}>重試同一筆覆核</button>}
+  </section>;
+}
+
+export function PublicationScopeForm({ api, version, etag, onChanged }: {
+  api: ResearchApi; version: Revision; etag: string; onChanged: (text: string) => void;
+}) {
+  const command = useCommand((body: PublicationScope, key: string) => api.scope(version.id, body, etag, key), onChanged);
+  const signal = version.channel_texts.find((row) => row.channel === "legendflow")?.body ?? "";
+  const now = new Date();
+  const validUntil = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
+  function onSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (command.busy || command.retry) return;
+    const data = new FormData(event.currentTarget);
+    const action = String(data.get("action")) as PublicationScope["action"];
+    const continued = String(data.get("supersedes_recommendation_version_id") ?? "").trim();
+    const body: PublicationScope = {
+      action,
+      rationale: String(data.get("rationale") ?? "").trim(),
+      signal_text: String(data.get("signal_text") ?? "").trim(),
+      template_version: String(data.get("template_version") ?? "").trim(),
+      audience_policy: {
+        policy_id: String(data.get("policy_id") ?? "").trim(),
+        policy_version: String(data.get("policy_version") ?? "").trim(),
+        service_codes: String(data.get("service_codes") ?? "").split(",").map((code) => code.trim()).filter(Boolean),
+        restriction_policy_version: String(data.get("restriction_policy_version") ?? "").trim(),
+      },
+      valid_from: String(data.get("valid_from") ?? "").trim(),
+      valid_until: String(data.get("valid_until") ?? "").trim(),
+      ...(continued ? { supersedes_recommendation_version_id: continued } : {}),
+    };
+    void command.send(body, idempotencyKey("research-publication-scope"), "已建立含決策與對客範圍的正式版次；請重新完成正式覆核。 ");
+  }
+  return <section className="panel">
+    <h3>確認正式發布範圍</h3>
+    <p>此操作會把決策事件、Portfolio、對客文案與受眾規則固定進新的簽章包。它不會覆寫草稿，且新包必須重新覆核。</p>
+    <form onSubmit={onSubmit}>
+      <fieldset className="research-form" disabled={command.busy || !!command.retry}>
+        <legend>以 v{version.version_number} 建立正式簽章包</legend>
+        <label>建議動作<select name="action" defaultValue="entry"><option value="entry">進場</option><option value="update">更新</option><option value="exit">出場</option><option value="hold">持有</option><option value="correction">更正</option></select></label>
+        <label>延續的建議版本（進場以外必填）<input name="supersedes_recommendation_version_id" inputMode="text" /></label>
+        <label>建議理由<textarea name="rationale" required maxLength={12000} rows={3} /></label>
+        <label>對客訊號<textarea name="signal_text" required maxLength={12000} rows={3} defaultValue={signal} /></label>
+        <label>文案範本版本<input name="template_version" required maxLength={80} defaultValue="research-formal-v1" /></label>
+        <label>受眾政策 ID（UUID）<input name="policy_id" required /></label>
+        <label>受眾政策版本<input name="policy_version" required maxLength={80} /></label>
+        <label>服務代碼（逗號分隔）<input name="service_codes" required maxLength={2400} /></label>
+        <label>限制政策版本<input name="restriction_policy_version" required maxLength={80} /></label>
+        <label>有效起日（RFC3339）<input name="valid_from" required defaultValue={now.toISOString()} /></label>
+        <label>有效迄日（RFC3339）<input name="valid_until" required defaultValue={validUntil.toISOString()} /></label>
+        <button type="submit">建立正式簽章包</button>
+      </fieldset>
+    </form>
+    {command.error && <p role="alert">{command.error}</p>}
+    {command.busy && <p role="status">正在固定發布範圍…</p>}
+    {command.retry && <button type="button" onClick={() => {
+      const pending = command.retry;
+      if (pending) void command.send(pending.body, pending.key, pending.success);
+    }}>重試同一筆範圍確認</button>}
   </section>;
 }
