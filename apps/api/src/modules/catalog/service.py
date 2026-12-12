@@ -26,6 +26,7 @@ from .domain import (
     canonical_hash,
     new_id,
     utc_now,
+    wire_time,
 )
 from .repository import CatalogRepository, CatalogStore
 
@@ -43,6 +44,8 @@ _REVIEW_ROLE_PRIORITY = (
     "research_supervisor",
     "product_operator",
 )
+_RISK_LEVELS = frozenset({"low", "moderate", "high", "very_high"})
+_PUBLICATION_STOP_STATES = frozenset({"changes_requested", "paused"})
 
 
 @dataclass(frozen=True)
@@ -91,9 +94,19 @@ class PortfolioCatalogService:
 
             lineage_key = (context.tenant_id, normalized["portfolio"]["external_id"])
             prior_ids = state.lineage.get(lineage_key, [])
-            prior_versions = [state.records[(context.tenant_id, row_id)].snapshot_version for row_id in prior_ids]
-            snapshot_version = max(prior_versions, default=0) + 1
+            prior_records = [state.records[(context.tenant_id, row_id)] for row_id in prior_ids]
+            snapshot_version = normalized["external_version"]
+            if any(row.snapshot_version == snapshot_version for row in prior_records):
+                # The SQL proposal has the same unique source-version fence. A
+                # different event ID must not create two candidates for one
+                # Pantheon revision and make their review order ambiguous.
+                raise ConflictError(
+                    "Pantheon source version was already received for this portfolio",
+                    code="catalog_source_version_replayed",
+                )
             integrity_codes = self._integrity_codes(normalized)
+            integrity_codes.extend(self._source_order_codes(prior_records, normalized))
+            integrity_codes = sorted(set(integrity_codes))
             record = PortfolioCatalogRecord(
                 id=new_id(), tenant_id=context.tenant_id, external_event_id=normalized["external_event_id"],
                 external_portfolio_id=normalized["portfolio"]["external_id"], snapshot_version=snapshot_version,
@@ -179,7 +192,7 @@ class PortfolioCatalogService:
         self._require_staff(context, "list_portfolio_catalog")
         def read(state: CatalogStore) -> ServiceResponse:
             records = [row for (tenant, _), row in state.records.items() if tenant == context.tenant_id]
-            records.sort(key=lambda row: (row.external_portfolio_id, row.snapshot_version), reverse=True)
+            records.sort(key=lambda row: (row.external_portfolio_id, *self._source_order(row)), reverse=True)
             return ServiceResponse({"items": [self._staff_response(state, row, context) for row in records], "next_cursor": None, "as_of": self._time(), "total_estimate": len(records)})
         return self.repository.read(read)
 
@@ -193,7 +206,7 @@ class PortfolioCatalogService:
             record = self._record(state, context.tenant_id, record_id)
             ids = state.lineage[(context.tenant_id, record.external_portfolio_id)]
             rows = [state.records[(context.tenant_id, row_id)] for row_id in ids]
-            rows.sort(key=lambda row: row.snapshot_version, reverse=True)
+            rows.sort(key=self._source_order, reverse=True)
             return ServiceResponse({"items": [self._staff_response(state, row, context) for row in rows], "next_cursor": None, "as_of": self._time(), "total_estimate": len(rows)})
         return self.repository.read(read)
 
@@ -206,19 +219,9 @@ class PortfolioCatalogService:
                 if tenant != context.tenant_id:
                     continue
                 rows = [state.records[(tenant, row_id)] for row_id in ids]
-                approved = [row for row in rows if row.state in PUBLIC_CATALOG_STATES]
-                if not approved:
-                    continue
-                published = max(approved, key=lambda row: row.snapshot_version)
-                # A pause applies to the model listing, not just the source
-                # receipt on which it was entered.  Without this fence, a
-                # paused v2 would silently fall back to an old v1 approval.
-                # A later compliance approval on a newer source version is
-                # the explicit re-listing action that makes it public again.
-                paused_versions = [row.snapshot_version for row in rows if row.state == "paused"]
-                if paused_versions and max(paused_versions) >= published.snapshot_version:
-                    continue
-                latest_approved.append(published)
+                published = self._published_record(rows)
+                if published is not None:
+                    latest_approved.append(published)
             latest_approved.sort(key=lambda row: row.snapshot["portfolio"]["display_name"])
             return ServiceResponse({"items": [row.to_public_api() for row in latest_approved], "next_cursor": None, "as_of": self._time(), "total_estimate": len(latest_approved)})
         return self.repository.read(read)
@@ -249,10 +252,14 @@ class PortfolioCatalogService:
         risk = self._entity(body["risk_snapshot"], "risk_snapshot", ("as_of", "risk_level"))
         performance = self._entity(body["performance_snapshot"], "performance_snapshot", ("as_of", "period_start", "period_end", "return_bps", "verified"))
         description = self._entity(body["client_description"], "client_description", ("version", "risk_disclosure_version", "text"))
-        for name, value in (("risk_snapshot.as_of", risk["as_of"]), ("performance_snapshot.as_of", performance["as_of"]), ("performance_snapshot.period_start", performance["period_start"]), ("performance_snapshot.period_end", performance["period_end"])):
-            self._parse_time(value, name)
+        risk["as_of"] = wire_time(self._parse_time(risk["as_of"], "risk_snapshot.as_of"))
+        performance["as_of"] = wire_time(self._parse_time(performance["as_of"], "performance_snapshot.as_of"))
+        performance["period_start"] = wire_time(self._parse_time(performance["period_start"], "performance_snapshot.period_start"))
+        performance["period_end"] = wire_time(self._parse_time(performance["period_end"], "performance_snapshot.period_end"))
         if not isinstance(performance["return_bps"], int):
             raise ValidationError("performance_snapshot.return_bps must be an integer", field_name="performance_snapshot.return_bps")
+        if risk["risk_level"] not in _RISK_LEVELS:
+            raise ValidationError("risk_snapshot.risk_level is not supported", field_name="risk_snapshot.risk_level")
         if portfolio["portfolio_kind"] != "model":
             raise ValidationError("catalogue accepts model portfolios only; member portfolios use the member workspace", code="portfolio_kind_not_model", field_name="portfolio.portfolio_kind")
         return {
@@ -287,7 +294,14 @@ class PortfolioCatalogService:
         codes: list[str] = []
         for name in ("legal_entity", "pool", "agent", "portfolio", "risk_snapshot", "performance_snapshot"):
             source_ref = snapshot[name].get("source_ref")
-            if not isinstance(source_ref, dict) or source_ref.get("system") != "pantheon" or not source_ref.get("external_id"):
+            if (
+                not isinstance(source_ref, dict)
+                or source_ref.get("system") != "pantheon"
+                or not isinstance(source_ref.get("external_id"), str)
+                or not source_ref["external_id"].strip()
+                or not isinstance(source_ref.get("kind"), str)
+                or not source_ref["kind"].strip()
+            ):
                 codes.append(f"missing_or_invalid_{name}_source")
         performance = snapshot["performance_snapshot"]
         if performance.get("verified") is not True:
@@ -295,9 +309,39 @@ class PortfolioCatalogService:
         pool = snapshot["pool"]
         if pool.get("capital_owner") != "pantheon_investment_company" or pool.get("member_assets_included") is not False:
             codes.append("model_member_funds_mixed")
-        if snapshot["performance_snapshot"].get("as_of") < snapshot["risk_snapshot"].get("as_of"):
+        risk_as_of = datetime.fromisoformat(snapshot["risk_snapshot"]["as_of"].replace("Z", "+00:00"))
+        performance_as_of = datetime.fromisoformat(performance["as_of"].replace("Z", "+00:00"))
+        period_start = datetime.fromisoformat(performance["period_start"].replace("Z", "+00:00"))
+        period_end = datetime.fromisoformat(performance["period_end"].replace("Z", "+00:00"))
+        if performance_as_of < risk_as_of:
             codes.append("performance_time_before_risk_snapshot")
+        if period_start > period_end or period_end > performance_as_of:
+            codes.append("performance_period_invalid")
         return sorted(set(codes))
+
+    @staticmethod
+    def _source_order(record: PortfolioCatalogRecord) -> tuple[int, datetime]:
+        """The signed Pantheon revision order, never local receipt order."""
+        return (record.snapshot_version, record.source_occurred_at)
+
+    @staticmethod
+    def _source_order_codes(prior_records: list[PortfolioCatalogRecord], snapshot: dict[str, Any]) -> list[str]:
+        """Retain a late source receipt, but fence it from review/publication.
+
+        Pantheon supplies both the monotonically increasing source revision and
+        the time at which it occurred. Arrival order is only an audit fact and
+        must not decide which client listing is current.
+        """
+        if not prior_records:
+            return []
+        latest = max(prior_records, key=PortfolioCatalogService._source_order)
+        version = snapshot["external_version"]
+        occurred_at = snapshot["source_occurred_at"]
+        if version < latest.snapshot_version:
+            return ["source_version_stale"]
+        if version > latest.snapshot_version and occurred_at <= latest.source_occurred_at:
+            return ["source_occurred_at_stale"]
+        return []
 
     def _transition(self, context: ActorContext, record: PortfolioCatalogRecord, action: str) -> tuple[str, str]:
         if record.state == "quarantined":
