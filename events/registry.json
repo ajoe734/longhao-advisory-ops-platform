@@ -185,7 +185,7 @@
     ],
     "aggregate_type": "aml_case",
     "classification": "aml_restricted",
-    "purpose": "僅AML隔離topic可訂閱；一般CRM不見case存在與內容。",
+    "purpose": "僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。",
     "schema": "schemas/aml.case_changed.v1.schema.json",
     "example": "examples/aml.case_changed.v1.json",
     "ordering_key": "tenant_id:aggregate_type:aggregate_id",
