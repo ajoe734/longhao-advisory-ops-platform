@@ -30,6 +30,15 @@ op('M02','post','/contracts/{contract_id}/termination','terminate_contract','Ter
 op('M02','get','/customers/{customer_id}/entitlements','list_customer_entitlements',None,'EntitlementPage','列示服務權限及有效區間','contract_operator','customer')
 op('M02','post','/contracts/{contract_id}/entitlement-evaluations','evaluate_entitlements','EntitlementEvaluationRequest','EntitlementDecision','授權系統重算條件而非任意開通','entitlement_service','service',202,True)
 op('M02','post','/entitlements/{entitlement_id}/suspension','suspend_entitlement','SuspensionRequest','Entitlement','有依據的服務權限暫停','contract_supervisor',cas=True)
+# UX4-MEMBER uses M02's effective contract and entitlement, plus a dedicated member-owned authorization.
+member_workspace_roles='member,member_portfolio_advisor,member_portfolio_supervisor'
+op('M02','get','/member-portfolio-workspaces','list_member_portfolio_workspaces',None,'MemberPortfolioWorkspaceList','列出本人或授權職務可檢視的親帶工作區',member_workspace_roles,'customer',etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}])
+op('M02','get','/member-portfolio-workspaces/{contract_id}','get_member_portfolio_workspace',None,'MemberPortfolioWorkspace','親帶授權、資料時點、專屬決策與採納證據',member_workspace_roles,'customer',
+   description='首次設定前工作區版本為 1。會員只查本人，顧問限有效指派，主管限本租戶親帶服務。')
+op('M02','post','/member-portfolio-workspaces/{contract_id}/authorization','set_member_portfolio_authorization','MemberPortfolioAuthorizationRequest','MemberPortfolioCommandReceipt','會員更新專屬投組用途授權或撤回','member','customer',cas=True,event='member_portfolio.changed')
+op('M02','post','/member-portfolio-workspaces/{contract_id}/portfolio','bind_member_portfolio_source','MemberPortfolioSourceRequest','MemberPortfolioCommandReceipt','主管關聯已驗證的會員資料來源、Agent 與指定顧問','member_portfolio_supervisor',cas=True,event='member_portfolio.changed')
+op('M02','post','/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/adoption-reports','report_member_portfolio_adoption','MemberPortfolioAdoptionRequest','MemberPortfolioCommandReceipt','會員向本人已發布的專屬決策回報採納與自述執行','member','customer',cas=True,event='member_portfolio.changed')
 # M03
 op('M03','post','/applications/{application_id}/kyc-submissions','create_kyc_submission','KycDraftRequest','KycSubmission','簽署後建立線上 KYC 資料草稿','kyc_reviewer','customer',201,True)
 op('M03','post','/kyc-submissions/{submission_id}/document-uploads','request_kyc_upload','DocumentUploadRequest','UploadTicket','取得隔離區上傳票證與檔案掃描狀態','kyc_reviewer','customer',201,True)
@@ -199,6 +208,23 @@ add('EntitlementEvaluationRequest',{'cause_event_id':U,'policy_version':string(m
 resource('EntitlementDecision',{'contract_id':U,'decision':enum('grant','keep','suspend','expire','revoke','deny'),'policy_version':string(maxlen=80),'condition_snapshots':arr(ref('GateSnapshot'),1,20),'entitlement_ids':arr(U,0,20),'decided_at':T})
 add('GateSnapshot',{'gate':enum('customer_signature','company_acceptance','contract_effective','kyc','suitability','business_clearance','payment','service_period','credential','review','signature'),'result':enum('pass','pending','fail','expired'),'record_id':U,'record_version':POS,'evaluated_at':T})
 add('SuspensionRequest',{'reason_code':string(maxlen=80),'evidence_ref':U,'until':nullable(T),'customer_notice_template_version':string(maxlen=80)},['reason_code','evidence_ref'])
+# UX4-MEMBER
+MEMBER_PURPOSES=enum('member_portfolio_analysis','member_execution_reporting')
+MEMBER_SUMMARY={'contract_id':U,'customer_id':U,'member_portfolio_ref':nullable(U),'version':POS,
+                'status':enum('service_inactive','authorization_required','source_required','source_stale','active')}
+add('MemberPortfolioAuthorizationRequest',{'scopes':arr(MEMBER_PURPOSES,0,2),'policy_version':string(maxlen=80),'policy_sha256':SHA})
+S['MemberPortfolioAuthorizationRequest']['properties']['scopes']['uniqueItems']=True
+add('MemberPortfolioSourceRequest',{'source_snapshot_id':U,'advisor_id':U})
+add('MemberPortfolioAdoptionRequest',{'adoption':enum('adopted','not_adopted'),'executed_at':nullable({'type':'string','format':'date-time'})},['adoption'])
+add('MemberPortfolioCommandReceipt',{'contract_id':U,'version':POS,'adoption_report_id':nullable(U)})
+add('MemberPortfolioAuthorization',{'id':U,'version':POS,'scopes':arr(MEMBER_PURPOSES,0,2),'analysis_grant_id':nullable(U),'member_id':U,'profile_version':nullable(POS),'policy_version':string(maxlen=80),'policy_sha256':SHA,'recorded_at':T})
+add('MemberPortfolioReference',{'member_portfolio_ref':U,'advisor_id':U,'authorization_id':U,'profile_version':POS,'agent_ref':string(maxlen=160),'source_snapshot_id':U,'source_ref':string(maxlen=256),'source_kind':enum('member_self_report','authorized_member_snapshot'),'source_as_of':T,'source_received_at':T,'source_valid_until':T,'source_sha256':SHA,'investment_condition_ref':string(maxlen=256),'bound_at':T})
+add('MemberPortfolioDecision',{'decision_id':U,'decided_at':T,'research_kind':nullable(enum('shared','supplemental')),'report_version_id':nullable(U),'publication_id':nullable(U),'adoption_status':enum('unknown','adopted','not_adopted'),'execution_status':enum('unknown','member_reported')})
+add('MemberExecutionEvidence',{'id':U,'source':enum('member_self_report'),'executed_at':T})
+add('MemberAdoptionReport',{'id':U,'decision_id':U,'publication_id':U,'adoption':enum('adopted','not_adopted'),'execution_evidence':nullable(ref('MemberExecutionEvidence')),'report_version_id':U,'research_kind':enum('shared','supplemental'),'authorization_id':U,'authorization_version':POS,'member_id':U,'recorded_at':T})
+add('MemberPortfolioWorkspaceSummary',MEMBER_SUMMARY)
+add('MemberPortfolioWorkspaceList',{'items':arr(ref('MemberPortfolioWorkspaceSummary'),0,200),'next_cursor':nullable(U)})
+add('MemberPortfolioWorkspace',{**MEMBER_SUMMARY,'policy_status':enum('TBD'),'policy_version':string(maxlen=80),'policy_sha256':SHA,'policy_text':string(maxlen=500),'authorization':nullable(ref('MemberPortfolioAuthorization')),'authorization_history':{'type':'array','items':ref('MemberPortfolioAuthorization')},'portfolio':nullable(ref('MemberPortfolioReference')),'source_history':{'type':'array','items':ref('MemberPortfolioReference')},'entitlement_id':nullable(U),'entitlement_valid_until':nullable(T),'decisions':{'type':'array','items':ref('MemberPortfolioDecision')},'adoption_reports':{'type':'array','items':ref('MemberAdoptionReport')},'allowed_actions':arr(enum('set_member_portfolio_authorization','bind_member_portfolio_source','report_member_portfolio_adoption'),0,3)})
 # M03
 add('KycDraftRequest',{'form_version':string(maxlen=80),'customer_signature_id':U})
 add('QuestionAnswer',{'question_id':string(maxlen=80),'answer_type':enum('text','choice','multi_choice','number','boolean','date'),'text_value':nullable(string(maxlen=2000)),'choice_codes':arr(string(maxlen=80),0,30),'number_value':nullable(DEC),'boolean_value':nullable(B),'date_value':nullable(D)},['question_id','answer_type'])
@@ -512,6 +538,12 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
      {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
    description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
+# Member-only withdrawal discovery remains available when service display is suspended.
+op('M02','get','/member-portfolio-workspaces/withdrawable-authorizations','list_member_portfolio_withdrawable_authorizations',None,'MemberWithdrawableAuthorizations','列出本人仍可撤回的資料授權版本','member','customer',etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
+   description='僅回傳經驗證本人、同租戶、同一契約與原授權身分有效的撤回引用。撤回仍沿用原授權命令、版本檢核及冪等性，不受服務展示或權益狀態控制。')
+add('MemberWithdrawableAuthorization',{'contract_id':U,'version':POS,'authorization_version':POS,'scopes':arr(enum('member_portfolio_analysis','member_execution_reporting'),1,2)})
+add('MemberWithdrawableAuthorizations',{'items':arr(ref('MemberWithdrawableAuthorization'),0,200),'next_cursor':nullable(U),'policy_version':string(maxlen=80),'policy_sha256':SHA})
 # UX4-AUDIT extends M14 evidence authority with a separately scoped audit plan.
 audit_roles = 'internal_auditor'
 audit_owner = 'control_remediation_owner'
@@ -586,7 +618,6 @@ resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_
     'approval':nullable(ref('AuditPlanApproval')),'samples':audit_entries('AuditSample'),'workpapers':audit_entries('AuditWorkpaper'),
     'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),
     'policy_status':enum('TBD')})
-
 # UX4-FINANCE uses the existing M14 command and M12 adjustment authority.
 finance_trace_roles = 'finance_operator,finance_checker'
 op('M14','get','/finance/payments/{payment_id}/trace','get_payment_trace',None,'FinancePaymentTrace','按原付款核對應收、PSP／銀行、手續費、預收及期間收入',finance_trace_roles,etag=False)
@@ -698,6 +729,7 @@ evt('application.created','M01','M02,M10','application',{'application_id':U,'cus
 evt('application.customer_signed','M02','M01,M03,M04,M10','application',{'application_id':U,'customer_signature_id':U,'package_version_id':U,'document_sha256':SHA,'customer_signed_at':T},'customer_confidential')
 evt('application.company_decided','M02','M01,M10,M14','application',{'application_id':U,'acceptance_id':U,'decision':enum('accept','reject','request_changes'),'contract_id':nullable(U)},'customer_confidential')
 evt('contract.effective','M02','M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'effective_at':T,'service_starts_at':T,'service_ends_at':T},'customer_confidential')
+evt('member_portfolio.changed','M02','M02','member_portfolio_workspace',{'contract_id':U,'change':enum('authorization','portfolio','adoption')},'customer_confidential','親帶工作區的最小變更引用；接收端重查會員授權、Profile 與權益。')
 evt('contract.terminated','M02','M09,M10,M11,M14','contract',{'contract_id':U,'customer_id':U,'terminated_at':T,'refund_evaluation_required':B},'customer_confidential')
 evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,'customer_id':U,'contract_id':U,'state':enum('locked','eligible','active','suspended','expired','revoked'),'decision_id':U,'valid_until':T},'customer_confidential')
 evt('kyc.decision_recorded','M03','M01,M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
@@ -792,7 +824,7 @@ for e in EV:
  ex=sample(sch);ex['event_id']=str(uuid.uuid5(uuid.NAMESPACE_URL,e['event_type']))
  if e['optional_fields']:
   ex['payload']=sample(obj(e['payload_properties']))
- aggregate_keys={'kyc_submission':'submission_id','suitability_assessment':'assessment_id','aml_case':'case_id','business_clearance':'clearance_id','research_candidate':'candidate_id','maintenance_assignment':'assignment_id','commission_run':'run_id','commission_adjustment':'adjustment_id','service_case':'case_id','revenue_recognition':'recognition_id','accounting_export':'export_id','service_response':'response_id'}
+ aggregate_keys={'member_portfolio_workspace':'contract_id','kyc_submission':'submission_id','suitability_assessment':'assessment_id','aml_case':'case_id','business_clearance':'clearance_id','research_candidate':'candidate_id','maintenance_assignment':'assignment_id','commission_run':'run_id','commission_adjustment':'adjustment_id','service_case':'case_id','revenue_recognition':'recognition_id','accounting_export':'export_id','service_response':'response_id'}
  aggregate_key=aggregate_keys.get(e['aggregate_type'],e['aggregate_type']+'_id')
  if aggregate_key in ex['payload']:ex['aggregate_id']=ex['payload'][aggregate_key]
  ex['idempotency_key']=e['event_type']+':synthetic-1'
