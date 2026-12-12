@@ -32,8 +32,18 @@ export interface ScreenDefinition {
 
 export const screens = rawScreens satisfies ScreenDefinition[];
 
-if (screens.length !== 34) {
-  throw new Error("The shared UI registry must contain all 34 contracted screens.");
+const legacyScreens = screens.filter((screen) => /^UI-\d{2}$/.test(screen.id));
+const uxV4Screens = screens.filter((screen) => screen.id.startsWith("UX4-"));
+const supportedScreenCount = legacyScreens.length + uxV4Screens.length;
+
+if (legacyScreens.length !== 34 || supportedScreenCount !== screens.length) {
+  throw new Error("The shared UI registry must retain 34 UI-* screens and use UX4-* IDs for UX v4 additions.");
+}
+if (new Set(screens.map((screen) => screen.id)).size !== screens.length) {
+  throw new Error("The shared UI registry cannot contain duplicate screen IDs.");
+}
+if (new Set(screens.map((screen) => screen.path)).size !== screens.length) {
+  throw new Error("The shared UI registry cannot contain duplicate screen paths.");
 }
 
 export function currentPath(): string {
