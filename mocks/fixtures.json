@@ -4269,5 +4269,76 @@
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
     }
+  },
+  "list_analytics_metrics": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "period": {
+        "start": "2026-11-22",
+        "end": "2026-11-22",
+        "timezone": "Asia/Taipei",
+        "as_of": "2026-11-22T00:00:00Z"
+      },
+      "mode": "module_data",
+      "metric_version": "synthetic_metric_version",
+      "metrics": [],
+      "can_view_economics": false
+    }
+  },
+  "list_analytics_metric_records": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "period": {
+        "start": "2026-11-22",
+        "end": "2026-11-22",
+        "timezone": "Asia/Taipei",
+        "as_of": "2026-11-22T00:00:00Z"
+      },
+      "mode": "module_data",
+      "metric_version": "synthetic_metric_version",
+      "metric": "eligible_match_rate",
+      "source_version": "synthetic_source_version",
+      "records": [],
+      "gaps": [],
+      "total": 0,
+      "next_offset": null
+    }
+  },
+  "get_analytics_service_economics": {
+    "module": "M14",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "period": {
+        "start": "2026-11-22",
+        "end": "2026-11-22",
+        "timezone": "Asia/Taipei",
+        "as_of": "2026-11-22T00:00:00Z"
+      },
+      "mode": "module_data",
+      "metric_version": "synthetic_metric_version",
+      "currency": null,
+      "close_state": null,
+      "policy_state": "TBD",
+      "state": "complete",
+      "gaps": [],
+      "consolidated": {
+        "receivable": null,
+        "collected": null,
+        "settled": null,
+        "psp_fee": null,
+        "prepaid": null,
+        "recognized": null,
+        "refunded": null,
+        "commission_paid": null
+      },
+      "chains": [],
+      "entries": [],
+      "allocations": []
+    }
   }
 }

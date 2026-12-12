@@ -157,3 +157,6 @@ M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker
 M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,list_analytics_metrics,GET,/analytics/metrics,finance_operator|finance_checker|research_supervisor|analyst_reviewer|sales_supervisor|marketing|delivery_operator|service_agent|service_supervisor|internal_auditor|platform_admin,tenant_and_scope,verified tenant + per-metric visibility
+M14,list_analytics_metric_records,GET,/analytics/metrics/{metric_id}/records,finance_operator|finance_checker|research_supervisor|analyst_reviewer|sales_supervisor|delivery_operator|service_agent|service_supervisor|internal_auditor,tenant_and_scope,verified tenant + per-metric evidence roles + source-scope filtering
+M14,get_analytics_service_economics,GET,/analytics/service-economics,finance_operator|finance_checker,tenant_and_scope,verified tenant + finance role

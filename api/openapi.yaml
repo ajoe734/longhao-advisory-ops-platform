@@ -9760,6 +9760,283 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ServiceResponseApprovalRequest'
+  /analytics/metrics:
+    get:
+      operationId: list_analytics_metrics
+      summary: 查詢十三項指標、來源狀態與可下鑽分層
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: query
+        name: period_start
+        required: false
+        schema:
+          type: string
+          format: date
+        description: 未指定期間時使用 Asia/Taipei 當月。指定期間時須同時提供起迄日期。
+      - in: query
+        name: period_end
+        required: false
+        schema:
+          type: string
+          format: date
+        description: Asia/Taipei 期間終點，不包含當日，最長 366 天。
+      - in: query
+        name: mode
+        required: false
+        schema:
+          type: string
+          enum:
+          - module_data
+          - mock_reconciliation
+          default: module_data
+      - $ref: '#/components/parameters/AsOf'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      - research_supervisor
+      - analyst_reviewer
+      - sales_supervisor
+      - marketing
+      - delivery_operator
+      - service_agent
+      - service_supervisor
+      - internal_auditor
+      - platform_admin
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_analytics_metrics
+      x-idempotency-required: false
+      description: 按已驗證租戶與有效角色查閱。缺少完整來源時不可計算；合成對帳場景獨立選用。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsOverview'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /analytics/metrics/{metric_id}/records:
+    get:
+      operationId: list_analytics_metric_records
+      summary: 查閱期間、分母與各筆可見來源證據
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: path
+        name: metric_id
+        required: true
+        schema:
+          type: string
+          enum:
+          - eligible_match_rate
+          - recommendation_acceptance_rate
+          - signal_processing_time
+          - research_basis_completeness
+          - valid_delivery_rate
+          - same_source_upgrade_rate
+          - rule_conversion_rate
+          - renewal_rate
+          - automatic_reconciliation_rate
+          - refund_completion_time
+          - service_cost_per_customer
+          - audit_evidence_time
+          - unknown_resolution_time
+      - in: query
+        name: period_start
+        required: false
+        schema:
+          type: string
+          format: date
+        description: 未指定期間時使用 Asia/Taipei 當月。指定期間時須同時提供起迄日期。
+      - in: query
+        name: period_end
+        required: false
+        schema:
+          type: string
+          format: date
+        description: Asia/Taipei 期間終點，不包含當日，最長 366 天。
+      - in: query
+        name: mode
+        required: false
+        schema:
+          type: string
+          enum:
+          - module_data
+          - mock_reconciliation
+          default: module_data
+      - $ref: '#/components/parameters/AsOf'
+      - in: query
+        name: group
+        required: false
+        schema:
+          type: string
+          maxLength: 200
+      - in: query
+        name: offset
+        required: false
+        schema:
+          type: integer
+          minimum: 0
+      - in: query
+        name: limit
+        required: false
+        schema:
+          type: integer
+          minimum: 1
+          maximum: 100
+          default: 20
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      - research_supervisor
+      - analyst_reviewer
+      - sales_supervisor
+      - delivery_operator
+      - service_agent
+      - service_supervisor
+      - internal_auditor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.list_analytics_metric_records
+      x-idempotency-required: false
+      description: 每個指標分別驗證原始紀錄讀取權限，只回傳該租戶與相符時段的證據。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsRecordResult'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /analytics/service-economics:
+    get:
+      operationId: get_analytics_service_economics
+      summary: 查詢三條服務鏈的收現、認列、成本及貢獻
+      tags:
+      - M14
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - in: query
+        name: period_start
+        required: false
+        schema:
+          type: string
+          format: date
+        description: 未指定期間時使用 Asia/Taipei 當月。指定期間時須同時提供起迄日期。
+      - in: query
+        name: period_end
+        required: false
+        schema:
+          type: string
+          format: date
+        description: Asia/Taipei 期間終點，不包含當日，最長 366 天。
+      - in: query
+        name: mode
+        required: false
+        schema:
+          type: string
+          enum:
+          - module_data
+          - mock_reconciliation
+          default: module_data
+      - $ref: '#/components/parameters/AsOf'
+      x-module: M14
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m14.get_analytics_service_economics
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalyticsEconomics'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
 components:
   securitySchemes:
     staffBearer:
@@ -18166,3 +18443,685 @@ components:
       - field
       - code
       - message
+    AnalyticsPeriod:
+      type: object
+      additionalProperties: false
+      properties:
+        start:
+          type: string
+          format: date
+        end:
+          type: string
+          format: date
+        timezone:
+          type: string
+          enum:
+          - Asia/Taipei
+        as_of:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+      required:
+      - start
+      - end
+      - timezone
+      - as_of
+    AnalyticsGroup:
+      type: object
+      additionalProperties: false
+      properties:
+        key:
+          type: string
+          maxLength: 200
+        state:
+          type: string
+          enum:
+          - complete
+          - partial
+          - unavailable
+          - segmented
+          - restricted
+        value:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        numerator:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        denominator:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        observations:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+        pending:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+        gaps:
+          type: array
+          items:
+            type: string
+            maxLength: 400
+          minItems: 0
+          maxItems: 100
+      required:
+      - key
+      - state
+      - value
+      - numerator
+      - denominator
+      - observations
+      - pending
+      - gaps
+    AnalyticsMetric:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          enum:
+          - eligible_match_rate
+          - recommendation_acceptance_rate
+          - signal_processing_time
+          - research_basis_completeness
+          - valid_delivery_rate
+          - same_source_upgrade_rate
+          - rule_conversion_rate
+          - renewal_rate
+          - automatic_reconciliation_rate
+          - refund_completion_time
+          - service_cost_per_customer
+          - audit_evidence_time
+          - unknown_resolution_time
+        title:
+          type: string
+          maxLength: 160
+        source:
+          type: string
+          maxLength: 200
+        formula:
+          type: string
+          maxLength: 250
+        denominator_label:
+          type: string
+          maxLength: 160
+        unit:
+          type: string
+          enum:
+          - ratio
+          - minutes
+          - TWD
+        state:
+          type: string
+          enum:
+          - complete
+          - partial
+          - unavailable
+          - segmented
+          - restricted
+        value:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        numerator:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        denominator:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        observations:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+        pending:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+        gaps:
+          type: array
+          items:
+            type: string
+            maxLength: 400
+          minItems: 0
+          maxItems: 100
+        source_version:
+          anyOf:
+          - type: string
+            maxLength: 1000
+          - type: 'null'
+        groups:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalyticsGroup'
+          minItems: 0
+          maxItems: 100000
+        can_drill:
+          type: boolean
+      required:
+      - id
+      - title
+      - source
+      - formula
+      - denominator_label
+      - unit
+      - state
+      - value
+      - numerator
+      - denominator
+      - observations
+      - pending
+      - gaps
+      - source_version
+      - groups
+      - can_drill
+    AnalyticsOverview:
+      type: object
+      additionalProperties: false
+      properties:
+        period:
+          $ref: '#/components/schemas/AnalyticsPeriod'
+        mode:
+          type: string
+          enum:
+          - module_data
+          - mock_reconciliation
+        metric_version:
+          type: string
+          maxLength: 80
+        metrics:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalyticsMetric'
+          minItems: 0
+          maxItems: 13
+        can_view_economics:
+          type: boolean
+      required:
+      - period
+      - mode
+      - metric_version
+      - metrics
+      - can_view_economics
+    AnalyticsSource:
+      type: object
+      additionalProperties: false
+      properties:
+        module:
+          type: string
+          maxLength: 80
+        resource:
+          type: string
+          maxLength: 160
+        id:
+          type: string
+          maxLength: 180
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        version:
+          type: string
+          maxLength: 160
+        link:
+          anyOf:
+          - type: string
+            maxLength: 250
+          - type: 'null'
+      required:
+      - module
+      - resource
+      - id
+      - at
+      - version
+      - link
+    AnalyticsRecord:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          maxLength: 200
+        at:
+          type: string
+          format: date-time
+          pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$
+          description: UTC RFC3339；不得用來源交易時間倒填發布時間。
+        numerator:
+          type: string
+          maxLength: 120
+        denominator:
+          type: string
+          maxLength: 120
+        group:
+          anyOf:
+          - type: string
+            maxLength: 200
+          - type: 'null'
+        state:
+          type: string
+          enum:
+          - observed
+          - pending
+          - excluded
+          - diagnostic
+        sources:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalyticsSource'
+          minItems: 0
+          maxItems: 100000
+      required:
+      - id
+      - at
+      - numerator
+      - denominator
+      - group
+      - state
+      - sources
+    AnalyticsRecordResult:
+      type: object
+      additionalProperties: false
+      properties:
+        period:
+          $ref: '#/components/schemas/AnalyticsPeriod'
+        mode:
+          type: string
+          enum:
+          - module_data
+          - mock_reconciliation
+        metric_version:
+          type: string
+          maxLength: 80
+        metric:
+          type: string
+          enum:
+          - eligible_match_rate
+          - recommendation_acceptance_rate
+          - signal_processing_time
+          - research_basis_completeness
+          - valid_delivery_rate
+          - same_source_upgrade_rate
+          - rule_conversion_rate
+          - renewal_rate
+          - automatic_reconciliation_rate
+          - refund_completion_time
+          - service_cost_per_customer
+          - audit_evidence_time
+          - unknown_resolution_time
+        source_version:
+          type: string
+          maxLength: 1000
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalyticsRecord'
+          minItems: 0
+          maxItems: 100
+        gaps:
+          type: array
+          items:
+            type: string
+            maxLength: 400
+          minItems: 0
+          maxItems: 100
+        total:
+          type: integer
+          minimum: 0
+        next_offset:
+          anyOf:
+          - type: integer
+            minimum: 0
+          - type: 'null'
+      required:
+      - period
+      - mode
+      - metric_version
+      - metric
+      - source_version
+      - records
+      - gaps
+      - total
+      - next_offset
+    AnalyticsChainEconomics:
+      type: object
+      additionalProperties: false
+      properties:
+        id:
+          type: string
+          enum:
+          - online_model
+          - standard_advisory
+          - guided_member
+        flows:
+          type: object
+          additionalProperties: false
+          properties:
+            receivable:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            collected:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            settled:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            psp_fee:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            prepaid:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            recognized:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            refunded:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            commission_paid:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+          required:
+          - receivable
+          - collected
+          - settled
+          - psp_fee
+          - prepaid
+          - recognized
+          - refunded
+          - commission_paid
+        costs:
+          type: object
+          additionalProperties: false
+          properties:
+            shared_research:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            ai:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            data:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            labor:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            fulfilment:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+          required:
+          - shared_research
+          - ai
+          - data
+          - labor
+          - fulfilment
+        total_cost:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+        contribution:
+          anyOf:
+          - type: string
+            maxLength: 120
+          - type: 'null'
+      required:
+      - id
+      - flows
+      - costs
+      - total_cost
+      - contribution
+    AnalyticsLedgerEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        kind:
+          type: string
+          enum:
+          - receivable
+          - collected
+          - settled
+          - psp_fee
+          - prepaid
+          - recognized
+          - refunded
+          - commission_paid
+        chain:
+          anyOf:
+          - type: string
+            enum:
+            - online_model
+            - standard_advisory
+            - guided_member
+          - type: 'null'
+        amount:
+          type: string
+          maxLength: 120
+        currency:
+          type: string
+          maxLength: 3
+        source:
+          $ref: '#/components/schemas/AnalyticsSource'
+      required:
+      - kind
+      - chain
+      - amount
+      - currency
+      - source
+    AnalyticsAllocation:
+      type: object
+      additionalProperties: false
+      properties:
+        category:
+          type: string
+          enum:
+          - shared_research
+          - ai
+          - data
+          - labor
+          - fulfilment
+        source_cost:
+          type: string
+          maxLength: 120
+        currency:
+          type: string
+          maxLength: 3
+        shares:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              chain:
+                type: string
+                enum:
+                - online_model
+                - standard_advisory
+                - guided_member
+              amount:
+                type: string
+                maxLength: 120
+              weight:
+                type: integer
+                minimum: 1
+            required:
+            - chain
+            - amount
+            - weight
+          minItems: 0
+          maxItems: 3
+        source:
+          $ref: '#/components/schemas/AnalyticsSource'
+      required:
+      - category
+      - source_cost
+      - currency
+      - shares
+      - source
+    AnalyticsEconomics:
+      type: object
+      additionalProperties: false
+      properties:
+        period:
+          $ref: '#/components/schemas/AnalyticsPeriod'
+        mode:
+          type: string
+          enum:
+          - module_data
+          - mock_reconciliation
+        metric_version:
+          type: string
+          maxLength: 80
+        currency:
+          anyOf:
+          - type: string
+            maxLength: 3
+          - type: 'null'
+        close_state:
+          anyOf:
+          - type: string
+            maxLength: 80
+          - type: 'null'
+        policy_state:
+          type: string
+          enum:
+          - TBD
+        state:
+          type: string
+          enum:
+          - complete
+          - unavailable
+        gaps:
+          type: array
+          items:
+            type: string
+            maxLength: 400
+          minItems: 0
+          maxItems: 100
+        consolidated:
+          type: object
+          additionalProperties: false
+          properties:
+            receivable:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            collected:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            settled:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            psp_fee:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            prepaid:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            recognized:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            refunded:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+            commission_paid:
+              anyOf:
+              - type: string
+                maxLength: 120
+              - type: 'null'
+          required:
+          - receivable
+          - collected
+          - settled
+          - psp_fee
+          - prepaid
+          - recognized
+          - refunded
+          - commission_paid
+        chains:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalyticsChainEconomics'
+          minItems: 0
+          maxItems: 3
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalyticsLedgerEntry'
+          minItems: 0
+          maxItems: 100000
+        allocations:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalyticsAllocation'
+          minItems: 0
+          maxItems: 100000
+      required:
+      - period
+      - mode
+      - metric_version
+      - currency
+      - close_state
+      - policy_state
+      - state
+      - gaps
+      - consolidated
+      - chains
+      - entries
+      - allocations
