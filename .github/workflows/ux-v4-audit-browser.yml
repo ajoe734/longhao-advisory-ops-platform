@@ -89,7 +89,10 @@ jobs:
           done
           curl --fail --silent --show-error "$TARGET_URL/health/ready" >/dev/null
           cd target/apps/admin
-          npx playwright test tests/ux4-audit.browser.spec.mjs --reporter=line,html --trace=retain-on-failure --screenshot=only-on-failure
+          # The merged target pins Playwright 1.59.1, whose test CLI does not
+          # accept the newer trace/screenshot flags. The HTML reporter remains
+          # the retained browser evidence for passed and failed cases.
+          npx playwright test tests/ux4-audit.browser.spec.mjs --reporter=line,html
 
       - name: Upload browser acceptance evidence
         if: always()
