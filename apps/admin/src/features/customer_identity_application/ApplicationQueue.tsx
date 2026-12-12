@@ -1,10 +1,13 @@
 import React from "react";
 import type { Application, Page, ViewState } from "./types";
 
-export function ApplicationQueue({ state, onOpen, onReload }: {
+export function ApplicationQueue({ state, onOpen, onReload, pageNumber, onNextPage, onPreviousPage }: {
   state: ViewState<Page<Application>>;
   onOpen: (applicationId: string) => void;
   onReload: () => void;
+  pageNumber: number;
+  onNextPage: (cursor: string) => void;
+  onPreviousPage: (() => void) | null;
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">申請佇列載入中…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此佇列只會回傳已授權租戶內的申請。</p></main>;
@@ -27,5 +30,10 @@ export function ApplicationQueue({ state, onOpen, onReload }: {
         </tr>
       ))}</tbody>
     </table>
+    <nav aria-label="申請佇列分頁">
+      <span>第 {pageNumber} 頁</span>
+      {onPreviousPage && <button onClick={onPreviousPage}>上一頁</button>}
+      {page.next_cursor && <button onClick={() => onNextPage(page.next_cursor!)}>下一頁</button>}
+    </nav>
   </section>;
 }

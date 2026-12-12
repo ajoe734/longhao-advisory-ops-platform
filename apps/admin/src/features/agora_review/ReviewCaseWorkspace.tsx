@@ -2,10 +2,11 @@ import React from "react";
 import type { ReviewCaseWorkspaceModel, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
-export function ReviewCaseWorkspace({ state, onOpenConversation, onRequestRevision, onReload }: {
+export function ReviewCaseWorkspace({ state, onOpenConversation, onRequestRevision, onOpenReportVersion, onReload }: {
   state: ViewState<ReviewCaseWorkspaceModel>;
   onOpenConversation: () => void;
   onRequestRevision: () => void;
+  onOpenReportVersion: (reportVersionId: string) => void;
   onReload: () => void;
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">案件工作台載入中…</p></main>;
@@ -29,6 +30,9 @@ export function ReviewCaseWorkspace({ state, onOpenConversation, onRequestRevisi
         <dt>法遵複核</dt><dd>{reviewCase.compliance_review_required ? "需要" : "不需要"}</dd></dl>
       <button disabled={!canOpenConversation} title={!canOpenConversation ? "目前角色或狀態不允許開啟對話" : undefined} onClick={onOpenConversation}>開啟 Servant 對話</button>
       <button disabled={!canRequestRevision} title={!canRequestRevision ? "目前角色或狀態不允許送出修訂" : undefined} onClick={onRequestRevision}>送出修訂請求</button>
+      {reviewCase.current_report_version_id
+        ? <button onClick={() => onOpenReportVersion(reviewCase.current_report_version_id!)}>開啟目前報告版本</button>
+        : <p>此研究案件尚未建立可開啟的報告版本。</p>}
     </header>
     <section aria-labelledby="servant-health-title" className="m06-panel">
       <h2 id="servant-health-title">Agora／Servant 連線狀態</h2>

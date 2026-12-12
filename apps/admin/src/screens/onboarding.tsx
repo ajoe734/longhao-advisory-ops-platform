@@ -55,14 +55,23 @@ export function Customer360Screen({ path, template, fetcher }: ScreenProps) {
 
 export function ApplicationScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM01Api("/api/v1", fetcher), [fetcher]);
+  const [cursorTrail, setCursorTrail] = useState<(string | undefined)[]>([undefined]);
+  const cursor = cursorTrail[cursorTrail.length - 1];
   const [state, reload] = useViewState<M01View<M01Page<Application>>>(
-    () => api.listApplications({ limit: 50 }).then((page) => page.items.length
+    () => api.listApplications({ limit: 50, cursor }).then((page) => page.items.length
       ? { kind: "ready" as const, value: page }
       : { kind: "empty" as const, message: "目前沒有申請案件。" })
       .catch((failure) => m01Failed<M01Page<Application>>(failure)),
-    { kind: "loading" }, [api],
+    { kind: "loading" }, [api, cursor],
   );
-  return <ApplicationQueue state={state} onOpen={(id) => navigate(`/applications/${id}`)} onReload={reload} />;
+  return <ApplicationQueue
+    state={state}
+    onOpen={(id) => navigate(`/applications/${id}`)}
+    onReload={reload}
+    pageNumber={cursorTrail.length}
+    onNextPage={(nextCursor) => setCursorTrail((trail) => [...trail, nextCursor])}
+    onPreviousPage={cursorTrail.length > 1 ? () => setCursorTrail((trail) => trail.slice(0, -1)) : null}
+  />;
 }
 
 // ------------------------------------------------------------------- M02
@@ -92,7 +101,9 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
   const [state, reload, setState] = useViewState<M02View<CompanyAcceptance>>(
     () => id ? m01.getApplication(id).then((result) => {
       setApplication(result.value);
-      return { kind: "empty" as const, message: `申請狀態：${(result.value as unknown as { state: string }).state}。尚無公司承諾紀錄。` };
+      return { kind: "empty" as const, message: result.value.company_accepted_at
+        ? `申請已於 ${new Date(result.value.company_accepted_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })} 由公司承接。`
+        : `申請狀態：${result.value.state}。尚未作出公司承接決策。` };
     }).catch((failure) => m02Failed<CompanyAcceptance>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [m01, id],
   );
@@ -133,7 +144,17 @@ export function AcceptanceScreen({ path, template, fetcher }: ScreenProps) {
   return (
     <>
       <ActionError error={error} />
-      <AcceptanceWorkbench state={state} gates={gatesFrom(application)} onDecide={decide} onReload={reload} />
+      <AcceptanceWorkbench
+        state={state}
+        gates={gatesFrom(application)}
+        applicationStatus={application ? {
+          applicationState: application.state,
+          companyAcceptedAt: application.company_accepted_at,
+          contractId: application.contract_id ?? null,
+        } : null}
+        onDecide={decide}
+        onReload={reload}
+      />
       <SuitabilityHistory state={assessments} onReload={reloadAssessments} />
     </>
   );

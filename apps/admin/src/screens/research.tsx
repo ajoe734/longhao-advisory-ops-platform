@@ -98,7 +98,13 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
     <>
       <p><button onClick={assignToMe}>指派給我</button></p>
       <ActionError error={error} />
-      <ReviewCaseWorkspaceView state={state} onOpenConversation={openConversation} onRequestRevision={() => setError("請先開啟 Servant 對話；修訂請求需引用對話 ID。")} onReload={reload} />
+      <ReviewCaseWorkspaceView
+        state={state}
+        onOpenConversation={openConversation}
+        onRequestRevision={() => setError("請先開啟 Servant 對話；修訂請求需引用對話 ID。")}
+        onOpenReportVersion={(reportVersionId) => navigate(`/report-versions/${reportVersionId}/sign`)}
+        onReload={reload}
+      />
     </>
   );
 }
