@@ -8,14 +8,17 @@
 
 [開啟 UX v4 Figma 原型](https://www.figma.com/design/GSwi3e3SsSYtPKmw8ISYVe)
 
-已建立 **21 個桌面高擬真畫面**，分為三個 Figma pages：
-1. UX v4｜核心操作流程：01–08，營運總覽、Portfolio Catalog、Portfolio Matching、Decision Event、分析師研究、業務機會、業務績效、財會。
-2. UX v4｜Use Cases 09–15：服務方案、訂閱申辦、發布交付、會員專屬 Portfolio、客戶 360、服務與客服、退款。
-3. UX v4｜Use Cases 16–21：AML/CFT、法遵制度、內部稽核、人員資格與權限、系統異常、經營分析。
+已建立 **21 個桌面高擬真工作畫面**，分為三個 Figma pages（01–08、09–15、16–21），並新增一個可操作流程索引及完整 UC 狀態流程：
+- 21 個 Use Case × 5 個狀態：入口與待辦、正常完成、例外發生、退回補正、恢復完成。
+- 新增 105 個狀態畫面及 1 個 UC 操作索引。
+- 新增 231 條點擊導覽：21 條索引入口及每個 UC 的狀態轉換。
+- 每個狀態畫面呈現角色、觸發、主要操作、完成條件、例外／補正／恢復說明、證據及 KPI。
 
-已建立 152 條導覽互動（核心頁 9、第二頁 77、第三頁 66）。此數字是導覽互動數，不代表 21 個 Use Case 的完整表單、例外、恢復及跨頁 E2E 互動均已驗收。詳細畫面與 UC 對照、端到端畫面鏈、已完成／待補互動及驗收條件見 [05-prototype-map-and-coverage.md](05-prototype-map-and-coverage.md)。
+**重要界線**：這是可點擊的狀態流程原型，按鈕會切換狀態畫面；目前不連接正式資料庫、LegendFlow、Pantheon、PSP、銀行或 AML provider，也不會真的提交表單、改變客戶資料或執行付款／簽署。表單欄位驗證、真實資料狀態變更、附件上傳及外部 API 結果仍屬工程實作與後續互動驗收，不得把狀態切換宣稱為後端功能已完成。
 
-原型使用合成資料，不連接正式客戶資料、Pantheon、LegendFlow、付款或 AML 生產環境。示例價格、KPI、績效與案件資料不是正式政策或生產數據。
+詳細畫面與 UC 對照、端到端畫面鏈、操作狀態及驗收邊界見 [05-prototype-map-and-coverage.md](05-prototype-map-and-coverage.md)。
+
+原型使用合成資料，不連接生產環境。示例價格、KPI、績效及案件資料不是正式政策或生產數據。
 
 ## 文件
 1. [產品模型與系統邊界](01-product-model.md)
