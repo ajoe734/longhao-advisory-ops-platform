@@ -232,6 +232,13 @@ def project_validated_candidate_to_m07(world: SyntheticWorld, envelope: dict[str
     payload = envelope["payload"]
     if payload.get("validation_result") not in (None, "validated", "passed", "accepted"):
         return
+    from modules.decision.research import MEMBER_REVIEW_SCOPE
+
+    candidate = _read(world, "M05", lambda state: state.candidates.get((world.tenant_id, payload["candidate_id"])))
+    if candidate is not None and candidate.license_scope_ref == MEMBER_REVIEW_SCOPE:
+        # UC-05 may queue internal review. Member-scoped M07/M08 handoff needs
+        # a scoped audience contract before the report can reach publication.
+        return
     review_cases = world.service("M07", "review_cases")
     candidates = world.service("M07", "candidates")
     if review_cases is not None and payload.get("review_case_id"):
