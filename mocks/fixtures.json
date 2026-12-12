@@ -2624,6 +2624,204 @@
       "data_complete_through": "2026-11-22T00:00:00Z"
     }
   },
+  "get_crm_source": {
+    "module": "M10",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "source": "S01",
+      "as_of": "2026-11-22T00:00:00Z",
+      "policy_state": "TBD",
+      "configuration": "synthetic",
+      "active_rule": null,
+      "rules": [],
+      "preview": [],
+      "decisions": [],
+      "allowed_actions": []
+    }
+  },
+  "change_crm_source_rule": {
+    "module": "M10",
+    "request": {
+      "action": "draft",
+      "number": 1,
+      "settings": {
+        "maturity_days": 1,
+        "minimum_sample": 1,
+        "minimum_signals": 0
+      },
+      "effective_from": "2026-11-22T00:00:00Z"
+    },
+    "response_status": 200,
+    "response": {
+      "number": 1,
+      "revision": 1,
+      "status": "draft",
+      "effective_from": "2026-11-22T00:00:00Z",
+      "maker_id": null,
+      "checker_id": null,
+      "condition": "synthetic_condition",
+      "consent_purpose": "synthetic_consent_purpose",
+      "denominator": "mature_valid_assigned",
+      "settings": {
+        "maturity_days": 1,
+        "minimum_sample": 1,
+        "minimum_signals": 0
+      },
+      "simulation": null
+    }
+  },
+  "generate_crm_source": {
+    "module": "M10",
+    "request": {
+      "number": 1
+    },
+    "response_status": 201,
+    "response": {
+      "decisions": []
+    }
+  },
+  "get_crm_source_cohorts": {
+    "module": "M10",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "source": "S01",
+      "as_of": "2026-11-22T00:00:00Z",
+      "cohorts": [],
+      "screening": [],
+      "comparisons": [],
+      "data_state": "synthetic"
+    }
+  },
+  "get_crm_source_case": {
+    "module": "M10",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "opportunity": {
+        "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "version": 1,
+        "created_at": "2026-11-22T00:00:00Z",
+        "updated_at": "2026-11-22T00:00:00Z",
+        "allowed_actions": [],
+        "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+        "type": "new_subscription",
+        "service_code": "synthetic_service_code",
+        "owner_id": "fff95a62-0757-5c23-b0c2-8f7448282439",
+        "state": "open",
+        "contract_id": null,
+        "due_at": "2026-12-22T00:00:00Z",
+        "converted_at": null
+      },
+      "source": "S01",
+      "rule_number": 1,
+      "condition": "synthetic_condition",
+      "segment": "synthetic_segment",
+      "consent_purpose": "synthetic_consent_purpose",
+      "consent_evidence_id": null,
+      "outreach_exclusion": null,
+      "assigned_at": "2026-11-22T00:00:00Z",
+      "mature_at": "2026-11-22T00:00:00Z",
+      "offer": {
+        "code": "synthetic_code",
+        "version": "synthetic_version",
+        "title": "synthetic_title",
+        "amount": "100.000000",
+        "currency": "TWD",
+        "billing_interval": "month",
+        "terms": "synthetic_terms",
+        "service_code": "synthetic_service_code",
+        "status": "approved"
+      },
+      "recommended_at": null,
+      "current_service": null,
+      "current_contract_id": null,
+      "current_entitlement_id": null,
+      "original_service_active": null,
+      "failure_reason": null,
+      "outcome": "synthetic_outcome",
+      "next_step": null,
+      "maintenance_owner_id": null,
+      "current_maintenance_owner_id": null,
+      "facilitator_id": null,
+      "commission_recipient_id": null,
+      "conversion": null,
+      "activities": [],
+      "conversion_progress": {
+        "accepted": false,
+        "paid": false,
+        "active": false
+      },
+      "allowed_actions": []
+    }
+  },
+  "change_crm_source_case": {
+    "module": "M10",
+    "request": {
+      "action": "recommend"
+    },
+    "response_status": 200,
+    "response": {
+      "opportunity": {
+        "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+        "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+        "version": 1,
+        "created_at": "2026-11-22T00:00:00Z",
+        "updated_at": "2026-11-22T00:00:00Z",
+        "allowed_actions": [],
+        "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+        "type": "new_subscription",
+        "service_code": "synthetic_service_code",
+        "owner_id": "fff95a62-0757-5c23-b0c2-8f7448282439",
+        "state": "open",
+        "contract_id": null,
+        "due_at": "2026-12-22T00:00:00Z",
+        "converted_at": null
+      },
+      "source": "S01",
+      "rule_number": 1,
+      "condition": "synthetic_condition",
+      "segment": "synthetic_segment",
+      "consent_purpose": "synthetic_consent_purpose",
+      "consent_evidence_id": null,
+      "outreach_exclusion": null,
+      "assigned_at": "2026-11-22T00:00:00Z",
+      "mature_at": "2026-11-22T00:00:00Z",
+      "offer": {
+        "code": "synthetic_code",
+        "version": "synthetic_version",
+        "title": "synthetic_title",
+        "amount": "100.000000",
+        "currency": "TWD",
+        "billing_interval": "month",
+        "terms": "synthetic_terms",
+        "service_code": "synthetic_service_code",
+        "status": "approved"
+      },
+      "recommended_at": null,
+      "current_service": null,
+      "current_contract_id": null,
+      "current_entitlement_id": null,
+      "original_service_active": null,
+      "failure_reason": null,
+      "outcome": "synthetic_outcome",
+      "next_step": null,
+      "maintenance_owner_id": null,
+      "current_maintenance_owner_id": null,
+      "facilitator_id": null,
+      "commission_recipient_id": null,
+      "conversion": null,
+      "activities": [],
+      "conversion_progress": {
+        "accepted": false,
+        "paid": false,
+        "active": false
+      },
+      "allowed_actions": []
+    }
+  },
   "list_company_pool": {
     "module": "M11",
     "request": null,

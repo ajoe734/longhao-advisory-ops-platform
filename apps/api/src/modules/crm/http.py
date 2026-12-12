@@ -6,9 +6,10 @@ import inspect
 from time import perf_counter
 from typing import Any, Callable
 
-from .domain import ActorContext, DomainError, ValidationError, new_id
+from .domain import ActorContext, DependencyUnavailableError, DomainError, ValidationError, new_id
 from .service import CrmService, ServiceResponse
 from .telemetry import M10Telemetry
+from .ux_sources import SourceCrmService
 
 
 @dataclass(frozen=True)
@@ -27,6 +28,15 @@ _IDEMPOTENT_OPERATIONS = {
     "claim_conversion",
     "decide_conversion",
     "create_crm_suppression",
+    "change_crm_source_rule",
+    "generate_crm_source",
+    "change_crm_source_case",
+}
+
+
+SOURCE_OPERATIONS = {
+    "get_crm_source", "change_crm_source_rule", "generate_crm_source",
+    "get_crm_source_case", "change_crm_source_case", "get_crm_source_cohorts",
 }
 
 
@@ -133,7 +143,28 @@ class M10Controller:
             return self.service.create_crm_suppression(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_funnel_metrics":
             return self.service.get_funnel_metrics(context, correlation_id=correlation_id)
-        raise ValidationError("unknown operation_id", code="operation_not_found")
+        if operation_id not in SOURCE_OPERATIONS:
+            raise ValidationError("unknown operation_id", code="operation_not_found")
+        source_service = self.service
+        if not isinstance(source_service, SourceCrmService):
+            raise DependencyUnavailableError("CRM source policy is not configured")
+        if operation_id == "get_crm_source":
+            return source_service.list_source(context, path["source_code"], correlation_id=correlation_id)
+        if operation_id == "change_crm_source_rule":
+            return source_service.change_source_rule(
+                context, path["source_code"], body, expected_version=version, key=key, correlation_id=correlation_id,
+            )
+        if operation_id == "generate_crm_source":
+            return source_service.generate_source(
+                context, path["source_code"], body, expected_version=version, key=key, correlation_id=correlation_id,
+            )
+        if operation_id == "get_crm_source_case":
+            return source_service.get_source_case(context, path["opportunity_id"], correlation_id=correlation_id)
+        if operation_id == "change_crm_source_case":
+            return source_service.change_source_case(
+                context, path["opportunity_id"], body, expected_version=version, key=key, correlation_id=correlation_id,
+            )
+        return source_service.source_cohorts(context, path["source_code"], correlation_id=correlation_id)
 
     @staticmethod
     def _if_match(value: str | None) -> int | None:
@@ -174,6 +205,12 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/crm/conversions/{conversion_id}/decision", "decide_conversion"),
     ("POST", "/crm/suppressions", "create_crm_suppression"),
     ("GET", "/crm/funnel-metrics", "get_funnel_metrics"),
+    ("GET", "/crm/sources/{source_code}", "get_crm_source"),
+    ("POST", "/crm/sources/{source_code}/rules", "change_crm_source_rule"),
+    ("POST", "/crm/sources/{source_code}/generations", "generate_crm_source"),
+    ("GET", "/crm/sources/{source_code}/cohorts", "get_crm_source_cohorts"),
+    ("GET", "/crm/opportunities/{opportunity_id}/source-case", "get_crm_source_case"),
+    ("POST", "/crm/opportunities/{opportunity_id}/source-case", "change_crm_source_case"),
 )
 
 
