@@ -11,6 +11,10 @@ M01,create_application,POST,/applications,cms_operator,self_or_authorized_staff,
 M01,get_application,GET,/applications/{application_id},cms_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M01,withdraw_application,POST,/applications/{application_id}/withdrawal,cms_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M01,record_consent,POST,/customers/{customer_id}/consents,cms_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
+M01,get_customer_360,GET,/customers/{customer_id}/360,cms_operator|cms_supervisor|kyc_reviewer|suitability_reviewer|contract_operator|contract_supervisor|company_acceptor|finance_operator|finance_checker|internal_auditor|platform_admin,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,receive_legendflow_registration,POST,/webhooks/legendflow/registrations,legendflow_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,get_legendflow_registration,GET,/legendflow/registrations/{registration_id},cms_operator|cms_supervisor|kyc_reviewer|suitability_reviewer|internal_auditor|platform_admin,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M01,request_legendflow_correction,POST,/legendflow/registrations/{registration_id}/correction-requests,cms_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,create_contract_package,POST,/contract-packages,contract_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,approve_contract_package,POST,/contract-packages/{package_version_id}/approval,compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M02,get_contract_package,GET,/contract-packages/{package_version_id},contract_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
@@ -187,3 +191,7 @@ M14,get_reconciliation_source,GET,/finance/reconciliation-items/{item_id}/source
 M14,preview_refund,POST,/finance/refunds/preview,finance_operator|service_agent,tenant_and_scope,tenant + effective_role + original finance scope
 M14,get_refund_impact,GET,/finance/refunds/{refund_id}/impact,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + original finance scope
 M12,get_refund_commission_trace,GET,/commissions/refunds/{refund_id}/trace,finance_operator|finance_checker|commission_operator|commission_approver,tenant_and_scope,tenant + effective_role + original finance scope
+M05,ingest_decision_event,POST,/decision-events,pantheon_adapter,tenant_and_scope,signed integration + registered Portfolio owner and Evidence
+M05,list_decision_cases,GET,/decision-cases,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
+M05,get_decision_case,GET,/decision-cases/{decision_case_id},analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
+M05,act_on_decision_case,POST,/decision-cases/{decision_case_id}/actions,analyst|research_supervisor,tenant_and_scope,tenant + member Portfolio grant + case owner or supervisor + expected version
