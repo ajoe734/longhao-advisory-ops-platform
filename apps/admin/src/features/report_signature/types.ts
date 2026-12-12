@@ -128,6 +128,14 @@ export interface SignatureRevocation {
 export interface ReportWorkbench {
   report: AdvisoryReport;
   versions: (ReportVersion & { reviews: ReviewDecision[] })[];
+  version_page: Page<ReportVersion>;
+}
+
+export interface Page<T> {
+  items: T[];
+  next_cursor: string | null;
+  as_of: string;
+  total_estimate?: number | null;
 }
 
 export interface ApiProblem {
