@@ -35,6 +35,11 @@ h1 { margin-bottom: 0; font-size: 1.25rem; }
 .nav-group a:hover { background: color-mix(in srgb, var(--color-accent) 12%, var(--color-surface)); }
 .nav-group a:focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
 .nav-group a[aria-current="page"] { color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 12%, var(--color-surface)); font-weight: 700; }
+.workspace-nav { margin-bottom: .5rem; }
+.workspace-unavailable { display: block; margin: .15rem 0; padding: .58rem .65rem; color: var(--color-muted); cursor: not-allowed; font-size: .88rem; }
+.legacy-nav { margin: .75rem .65rem; color: var(--color-muted); font-size: .85rem; }
+.legacy-nav > summary { cursor: pointer; padding: .45rem 0; }
+.legacy-nav .nav-group { margin: .75rem 0; }
 main { max-width: 72rem; width: 100%; padding: 2.25rem clamp(1.2rem, 4vw, 4rem); }
 .page-heading { margin-bottom: 1.5rem; }
 .page-heading h2 { margin-bottom: .5rem; font-size: clamp(1.65rem, 3vw, 2.4rem); }
@@ -67,3 +72,32 @@ table.data caption { text-align: left; font-weight: 600; padding: 0.25rem 0; }
 table.data th, table.data td { border-bottom: 1px solid #ddd; padding: 0.35rem 0.5rem; text-align: left; }
 pre.json { overflow: auto; max-height: 28rem; background: #f6f6f6; padding: 0.75rem; }
 .screen { display: grid; gap: 1rem; }
+.return-worklist { margin: 0 0 1rem; }
+
+/* UX v4 shared workbench (UI-01), desktop-first at 1440px. */
+.workbench { display: grid; gap: 1rem; }
+.worklist-controls { display: flex; align-items: end; justify-content: space-between; gap: 1rem; padding: .85rem 1rem; border: 1px solid var(--color-border); border-radius: .5rem; background: var(--color-surface); }
+.worklist-controls label { display: grid; gap: .3rem; color: var(--color-muted); font-size: .85rem; }
+.worklist-controls select { min-width: 15rem; padding: .45rem; }
+.team-summary { display: grid; gap: .2rem; padding: .9rem 1rem; border-left: .3rem solid var(--color-accent); background: color-mix(in srgb, var(--color-accent) 8%, var(--color-surface)); }
+.team-summary small { color: var(--color-muted); }
+.work-items { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; }
+.work-item { padding: 1rem; border: 1px solid var(--color-border); border-radius: .5rem; background: var(--color-surface); }
+.work-item:focus { outline: var(--focus-width) solid var(--focus-color); outline-offset: 3px; }
+.work-item header { display: flex; justify-content: space-between; gap: .5rem; align-items: center; }
+.work-type { color: var(--color-muted); font-size: .8rem; font-weight: 700; }
+.work-item h3 { margin: .75rem 0; font-size: 1rem; }
+.work-item dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .65rem 1rem; margin: 0 0 1rem; }
+.work-item dl div { min-width: 0; }
+.work-item dt { color: var(--color-muted); font-size: .74rem; font-weight: 700; }
+.work-item dd { margin: .18rem 0 0; font-size: .88rem; overflow-wrap: anywhere; }
+.priority-urgent, .priority-high { color: var(--color-error); background: color-mix(in srgb, var(--color-error) 10%, var(--color-surface)); }
+.unknown-result { margin: 0 0 .9rem; padding: .55rem .65rem; border-left: .25rem solid var(--color-warning); background: color-mix(in srgb, var(--color-warning) 10%, var(--color-surface)); font-size: .86rem; }
+.worklist-state { max-width: 48rem; }
+@media (max-width: 1024px) {
+  .work-items { grid-template-columns: 1fr; }
+}
+@media (max-width: 760px) {
+  .worklist-controls { align-items: stretch; flex-direction: column; }
+  .work-item dl { grid-template-columns: 1fr; }
+}

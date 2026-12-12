@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
+from longhao_platform.work_items import list_work_items
 
 
 def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
@@ -134,6 +135,11 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
                 if row.classification != "aml_restricted"
             ]
         }
+
+    @app.get("/api/v1/work-items", tags=["shared-workspace"])
+    async def work_items(request: FastAPIRequest, principal: Principal = Depends(current_principal)):
+        """Role-filtered shell read model; module commands remain module-owned."""
+        return await list_work_items(runtime, request.app, principal, request.headers.get("authorization"))
 
     for router in runtime.routers:
         app.include_router(router, prefix="/api/v1")
