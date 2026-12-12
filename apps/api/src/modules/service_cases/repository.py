@@ -23,12 +23,16 @@ from .domain import (
     SlaEvent,
 )
 
+from .fulfillment import FulfillmentRecord
+
 
 @dataclass
 class StoreState:
     cases: dict[tuple[str, str], ServiceCase] = field(default_factory=dict)
     case_number_index: dict[tuple[str, str], str] = field(default_factory=dict)
     interactions: dict[tuple[str, str], CaseInteraction] = field(default_factory=dict)
+    inbound_messages: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
+    fulfillments: dict[tuple[str, str], FulfillmentRecord] = field(default_factory=dict)
     sla_events: dict[tuple[str, str], SlaEvent] = field(default_factory=dict)
     response_drafts: dict[tuple[str, str], ResponseDraft] = field(default_factory=dict)
     response_approvals: dict[tuple[str, str], ResponseApproval] = field(default_factory=dict)

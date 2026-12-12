@@ -1282,6 +1282,71 @@
       ]
     },
     {
+      "id": "UAT-M04-013",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "一般職務查詢、搜尋與匯出中性檢核狀態",
+      "given": "同租戶有合成正常、待處理和已覆核的申請",
+      "when": "業務、客服、研究及一般管理員讀取清單、依申請查詢或匯出，並嘗試讀取受限案件或其他租戶資料",
+      "expected": "狀態資料只包含申請 ID 及中性狀態；案件、附件與其他租戶資料不會出現在回應",
+      "operation_ids": [
+        "list_aml_check_statuses",
+        "list_aml_cases",
+        "get_aml_case"
+      ],
+      "tables": [
+        "customer.application",
+        "aml.business_clearance",
+        "aml.case_file"
+      ],
+      "event_types": [
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成 HTTP 場景、角色及跨租戶負向回應",
+        "中性匯出欄位檢查"
+      ]
+    },
+    {
+      "id": "UAT-M04-014",
+      "requirement_id": "UX4-AML",
+      "module": "M04",
+      "title": "財會以原付款轉介及 AML 主管覆核",
+      "given": "財會持有已確認且連到既有申請的合成付款",
+      "when": "財會以原交易 ID 轉介並重送，AML 專責調查後交獨立主管覆核",
+      "expected": "同一原付款只建立一筆關聯；轉介人只取得中性收件狀態；受限詳情保留原交易、TBD 政策版次及核決軌跡",
+      "operation_ids": [
+        "refer_third_party_payment",
+        "get_aml_case",
+        "add_aml_case_action",
+        "decide_aml_case"
+      ],
+      "tables": [
+        "finance.payment",
+        "aml.case_file",
+        "aml.case_action",
+        "aml.business_clearance"
+      ],
+      "event_types": [
+        "aml.case_changed",
+        "business_clearance.changed"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "合成付款及轉介 TestClient 場景、錯誤原交易和跨租戶負向回應",
+        "原付款關聯、去重和事件權限查核"
+      ]
+    },
+    {
       "id": "UAT-M05-001",
       "requirement_id": "REQ-M05-001",
       "module": "M05",
@@ -4134,6 +4199,67 @@
         "audit/correlation id",
         "outbox/inbox/provider receipts（如涉及外部）"
       ]
+    },
+    {
+      "id": "UAT-M13-014",
+      "title": "顧問服務雙佇列、合資格轉派及獨立申訴",
+      "given": "合成親帶或標準契約、行政請求及投資問題",
+      "when": "按來源分流、轉派至符合有效資格的人員，並模擬申訴由原處理人嘗試結案",
+      "expected": "兩個佇列依類型分離，合資格及獨立性由伺服器驗證，且原案及 SLA 接續",
+      "operation_ids": [
+        "list_service_cases",
+        "create_service_case",
+        "escalate_service_case",
+        "assign_service_case",
+        "resolve_service_case"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.interaction",
+        "support.sla_event"
+      ],
+      "required_evidence": [
+        "合成案件清單及原案 SLA",
+        "專責資格與獨立性負向回應",
+        "租戶及角色隔離"
+      ],
+      "requirement_id": "UX4-SERVICE",
+      "module": "M13",
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": []
+    },
+    {
+      "id": "UAT-M13-015",
+      "title": "標準會員研究說明的實際履約",
+      "given": "已核准發布來源、有效契約服務及具資格的指定分析師",
+      "when": "按同案記錄一次研究說明並查詢工時、研究及結果",
+      "expected": "工時、報告版本、契約服務與結果可讀取；拒絕他人契約、未核准研究及無資格記錄；重送不重計工時",
+      "operation_ids": [
+        "record_service_fulfillment",
+        "list_service_fulfillments",
+        "list_case_interactions",
+        "list_case_responses"
+      ],
+      "tables": [
+        "support.case_file",
+        "support.interaction",
+        "contract.contract_service"
+      ],
+      "required_evidence": [
+        "合成 M02 權益、M08 發布及 M13 履約 HTTP",
+        "工時與研究引用版本",
+        "對客／內部投影、回覆回執及冪等回放"
+      ],
+      "requirement_id": "UX4-SERVICE",
+      "module": "M13",
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": []
     },
     {
       "id": "UAT-M14-001",

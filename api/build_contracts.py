@@ -42,7 +42,11 @@ op('M03','post','/customers/{customer_id}/due-diligence-refreshes','request_due_
 op('M04','post','/applications/{application_id}/aml-declarations','submit_aml_declaration','AmlDeclarationRequest','AmlDeclarationReceipt','客戶線上聲明與證明資料，並非 AML 放行','aml_officer','customer',201,True)
 op('M04','post','/aml/screenings','start_aml_screening','ScreeningRequest','AmlScreening','發起身分／名單篩檢','aml_officer',status=202)
 op('M04','post','/webhooks/aml-screenings','receive_aml_screening','ScreeningCallback','CallbackReceipt','接收受限區名單比對結果','aml_adapter','integration',202)
-op('M04','get','/aml/cases','list_aml_cases',None,'AmlCasePage','受限 AML 案件工作佇列','aml_officer,aml_supervisor')
+op('M04','get','/aml/check-statuses','list_aml_check_statuses',None,'AmlCheckStatusList','查詢或依申請 ID 篩選中性檢核狀態','aml_officer,aml_supervisor,finance_operator,finance_checker,sales,sales_supervisor,cms_operator,cms_supervisor,service_agent,service_supervisor,analyst,analyst_reviewer,analyst_signer,research_supervisor,platform_admin,internal_auditor,contract_operator,contract_supervisor,company_acceptor,kyc_reviewer,suitability_reviewer,suitability_authorizer,compliance_reviewer,compliance_supervisor',etag=False,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'in':'query','name':'application_id','required':False,'schema':{'type':'string','format':'uuid'}}])
+op('M04','post','/aml/payment-referrals','refer_third_party_payment','AmlPaymentReferralRequest','AmlPaymentReferralReceipt','財會以原交易引用提出受限轉介，僅回中性收件狀態','finance_operator,finance_checker',status=202,etag=False)
+op('M04','get','/aml/cases','list_aml_cases',None,'AmlCasePage','受限 AML 案件工作佇列','aml_officer,aml_supervisor',
+   extra_params=[{'in':'query','name':'reference','required':False,'schema':{'type':'string','format':'uuid'},'description':'受限案件、申請或原付款 ID'}])
 op('M04','get','/aml/cases/{aml_case_id}','get_aml_case',None,'AmlCase','檢視 AML 證據與審查紀錄','aml_officer,aml_supervisor')
 op('M04','post','/aml/cases/{aml_case_id}/actions','add_aml_case_action','AmlActionRequest','AmlCase','要求 EDD、補件或向主管升級','aml_officer',cas=True)
 op('M04','post','/aml/cases/{aml_case_id}/decision','decide_aml_case','AmlDecisionRequest','BusinessClearance','受權人裁決與公司建立關係之 clearance','aml_supervisor',cas=True)
@@ -112,15 +116,22 @@ op('M12','post','/commissions/runs/{run_id}/approval','approve_commission_run','
 op('M12','post','/commissions/adjustments','create_commission_adjustment','CommissionAdjustmentRequest','CommissionAdjustment','原收入／原受領人連結的負向調整，不轉嫁接手人','commission_operator',status=201)
 op('M12','post','/commissions/payout-batches','create_commission_payout_batch','PayoutBatchRequest','PayoutBatch','產生核准批次的薪酬介接檔與控制總額','payroll_operator',status=202)
 # M13
+service_case_readers='service_agent,service_supervisor,analyst,compliance_reviewer'
 op('M13','post','/service-cases','create_service_case','ServiceCaseCreate','ServiceCase','線上、電話、現場、郵件與官方訊息整併案件','service_agent','customer',201)
-op('M13','get','/service-cases','list_service_cases',None,'ServiceCasePage','客服佇列及 SLA 優先順序','service_agent,service_supervisor')
-op('M13','get','/service-cases/{case_id}','get_service_case',None,'ServiceCase','客服時間軸與關聯契約／研究／退款','service_agent')
+op('M13','get','/service-cases','list_service_cases',None,'ServiceCasePage','客服與顧問雙佇列及 SLA 優先順序',service_case_readers,
+   extra_params=[{'in':'query','name':'queue','required':False,'schema':{'type':'string','enum':['advisory','support']}}],
+   description='前線及主管持原租戶範圍；專責僅讀目前已指派且資格仍有效的案件。')
+op('M13','get','/service-cases/{case_id}','get_service_case',None,'ServiceCase','客服時間軸與關聯契約／研究／退款',service_case_readers)
 op('M13','post','/service-cases/{case_id}/interactions','add_case_interaction','CaseInteractionCreate','CaseInteraction','記錄跨渠道互動與原始內容證據','service_agent','customer',201,True)
 op('M13','post','/service-cases/{case_id}/assignment','assign_service_case','AssignmentRequest','ServiceCase','客服承辦人與業務維護人分離','service_supervisor',cas=True)
 op('M13','post','/service-cases/{case_id}/escalations','escalate_service_case','CaseEscalationRequest','ServiceCase','升級分析師、財會或法遵並限制敏感資料','service_agent',cas=True)
 op('M13','post','/service-cases/{case_id}/response-drafts','draft_service_response','ResponseDraftRequest','ResponseDraft','LLM 僅使用獲准知識與既有案件資訊起草','service_agent',status=202,cas=True)
-op('M13','post','/service-cases/{case_id}/resolution','resolve_service_case','CaseResolutionRequest','ServiceCase','記錄解決方式及客戶告知證據','service_agent',cas=True)
+op('M13','post','/service-cases/{case_id}/resolution','resolve_service_case','CaseResolutionRequest','ServiceCase','記錄解決方式及客戶告知證據',service_case_readers,cas=True,
+   description='投資問題及申訴由已指派且資格有效的專責結案；一般案件沿用客服角色。')
 op('M13','post','/service-cases/{case_id}/reopen','reopen_service_case','ReasonRequest','ServiceCase','客戶回覆或未解決問題重新開案','service_agent','customer',cas=True)
+op('M13','get','/service-cases/{case_id}/fulfillments','list_service_fulfillments',None,'ServiceFulfillmentPage','查詢本案契約履約與工時證據',service_case_readers,etag=False,skip_auto_page=True,
+   extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}])
+op('M13','post','/service-cases/{case_id}/fulfillments','record_service_fulfillment','ServiceFulfillmentRequest','ServiceFulfillment','記錄實際工時、合約服務、核准研究及成果','service_agent,analyst',status=201,cas=True,event='support.service_fulfilled')
 # M14
 op('M14','post','/finance/invoices','create_invoice','InvoiceCreate','Invoice','依契約、稅務代碼與服務期建立應收','finance_operator',status=201)
 op('M14','post','/finance/payment-intents','create_payment_intent','PaymentIntentCreate','PaymentIntent','建立支付意圖；簽約前後款項保持獨立狀態','finance_operator','customer',201)
@@ -210,9 +221,18 @@ add('RefreshRequest',{'trigger':enum('scheduled','identity_change','risk_change'
 add('AmlDeclarationRequest',{'form_version':string(maxlen=80),'declaration_consent_id':U,'restricted_answer_asset_id':U,'restricted_document_ids':arr(U,0,30),'customer_signature_id':U})
 resource('AmlDeclarationReceipt',{'application_id':U,'received_at':T,'state':enum('received','requires_information'),'is_business_clearance':{'type':'boolean','const':False}})
 add('ScreeningRequest',{'application_id':U,'customer_id':U,'kyc_submission_id':U,'screening_policy_version':string(maxlen=80),'scope':arr(enum('sanctions','terrorist_financing','pep','adverse_media'),1,4),'restricted_identity_asset_id':U,'reason_code':string(maxlen=80)})
-resource('AmlScreening',{'application_id':U,'customer_id':U,'provider_ref':string(maxlen=160),'policy_version':string(maxlen=80),'list_version':nullable(string(maxlen=160)),'state':enum('pending','clear','possible_match','confirmed_match','error'),'result_asset_id':nullable(U),'screened_at':nullable(T),'expires_at':nullable(T),'case_id':nullable(U)})
-add('ScreeningCallback',{'event_id':U,'screening_id':U,'provider_ref':string(maxlen=160),'list_version':string(maxlen=160),'screened_at':T,'result':enum('clear','possible_match','confirmed_match','error'),'restricted_result_asset_id':U,'result_sha256':SHA})
-resource('AmlCase',{'customer_id':U,'application_id':U,'screening_ids':arr(U,1,50),'state':enum('open','under_review','escalated','cleared','rejected','closed'),'risk_level':enum('low','standard','high'),'assignee_id':nullable(U),'restricted_evidence_ids':arr(U,0,100),'opened_at':T,'next_review_due_at':nullable(T)})
+resource('AmlScreening',{'application_id':U,'customer_id':U,'provider_ref':string(maxlen=160),'policy_version':string(maxlen=80),'list_version':nullable(string(maxlen=160)),'state':enum('pending','clear','possible_match','confirmed_match','error','identity_conflict','edd_required'),'result_asset_id':nullable(U),'screened_at':nullable(T),'expires_at':nullable(T),'case_id':nullable(U)})
+add('ScreeningCallback',{'event_id':U,'screening_id':U,'provider_ref':string(maxlen=160),'list_version':string(maxlen=160),'screened_at':T,'result':enum('clear','possible_match','confirmed_match','error','identity_conflict','edd_required'),'restricted_result_asset_id':U,'result_sha256':SHA})
+resource('AmlCase',{'customer_id':U,'application_id':U,'screening_ids':arr(U,0,50),'state':enum('open','under_review','escalated','cleared','rejected','closed'),'risk_level':enum('low','standard','high'),'assignee_id':nullable(U),'restricted_evidence_ids':arr(U,0,100),'opened_at':T,'next_review_due_at':nullable(T)})
+add('AmlCaseScreening',{'id':U,'provider':string(maxlen=160),'list_version':nullable(string(maxlen=160)),'result':enum('possible_match','confirmed_match','identity_conflict','edd_required'),'policy_version':string(maxlen=80),'screened_at':T,'result_asset_id':nullable(U)})
+add('AmlCaseEvidencePreview',{'asset_id':U,'text':string(maxlen=4000)})
+add('AmlCaseActionEntry',{'id':U,'actor_id':U,'action':string(maxlen=80),'reason_code':string(maxlen=80),'occurred_at':T,'note_asset_id':U})
+add('AmlThirdPartyPaymentReference',{'original_payment_id':U,'policy_version':string(maxlen=80)})
+S['AmlCase']['properties'].update({'policy_status':enum('TBD'),'evidence_previews':{'type':'array','items':ref('AmlCaseEvidencePreview')},'screenings':{'type':'array','items':ref('AmlCaseScreening')},'third_party_payments':{'type':'array','items':ref('AmlThirdPartyPaymentReference')},'actions':{'type':'array','items':ref('AmlCaseActionEntry')}})
+add('AmlCheckStatus',{'application_id':U,'status':enum('pending','approved','denied')})
+add('AmlCheckStatusList',{'items':arr(ref('AmlCheckStatus'),0,200),'next_cursor':nullable(U),'allowed_actions':arr(enum('refer_third_party_payment'),0,1)})
+add('AmlPaymentReferralRequest',{'original_payment_id':U})
+add('AmlPaymentReferralReceipt',{'status':enum('received')})
 add('AmlActionRequest',{'action':enum('request_edd','request_information','escalate','record_investigation','record_filing_reference'),'reason_code':string(maxlen=80),'restricted_note_asset_id':U,'restricted_evidence_ids':arr(U,0,30),'due_at':nullable(T)},['action','reason_code','restricted_note_asset_id'])
 add('AmlDecisionRequest',{'decision':enum('approve','deny','request_information'),'risk_level':enum('low','standard','high'),'reason_code':string(maxlen=80),'restricted_evidence_ids':arr(U,1,50),'independent_reviewer_id':nullable(U),'expires_at':nullable(T)},['decision','risk_level','reason_code','restricted_evidence_ids'])
 resource('BusinessClearance',{'application_id':U,'customer_id':U,'decision':enum('pending','approved','denied','expired'),'decided_at':nullable(T),'expires_at':nullable(T),'policy_version':string(maxlen=80)})
@@ -301,6 +321,23 @@ resource('ServiceCase',{'customer_id':nullable(U),'intake_channel':enum('web','l
 add('CaseInteractionCreate',{'channel':enum('web','line','email','phone','onsite'),'direction':enum('inbound','outbound','internal'),'occurred_at':T,'content_asset_id':U,'summary':string(maxlen=4000),'publication_reference_ids':arr(U,0,20),'recording_consent_evidence_id':nullable(U)},['channel','direction','occurred_at','content_asset_id','summary'])
 resource('CaseInteraction',{'case_id':U,'channel':enum('web','line','email','phone','onsite'),'direction':enum('inbound','outbound','internal'),'occurred_at':T,'recorded_by':U,'content_asset_id':U,'summary':string(maxlen=4000),'publication_reference_ids':arr(U,0,20)})
 add('CaseEscalationRequest',{'target_queue':enum('analyst','finance','compliance','technical','service_supervisor'),'reason_code':string(maxlen=80),'due_at':T,'minimum_necessary_context_asset_id':U})
+CASE_SERVICE_ORIGIN=enum('contract_service','annual_review','professional_request','consented_event_followup')
+FULFILLMENT_OUTCOME=enum('research_explained','review_completed','request_addressed','follow_up_required')
+SERVICE_MINUTES={'type':'integer','minimum':1,'maximum':1440}
+S['ServiceCaseCreate']['properties'].update({'service_origin':nullable(CASE_SERVICE_ORIGIN),'contact_consent_id':nullable(U),'contract_service_id':nullable(U)})
+S['ServiceCase']['properties'].update({'work_queue':enum('advisory','support'),'service_origin':nullable(CASE_SERVICE_ORIGIN),
+    'contract_service_id':nullable(U),'handoff_queue':nullable(S['CaseEscalationRequest']['properties']['target_queue']),
+    'eligible_handlers':{'type':'array','items':ref('ServiceEligibleHandler')},'handoff_context_asset_id':nullable(U)})
+S['CaseEscalationRequest']['properties']['target_actor_id']=nullable(U)
+S['CaseInteractionCreate']['properties']['external_message_id']=nullable(string(maxlen=200))
+add('ServiceEligibleHandler',{'actor_id':U,'label':string(maxlen=160)})
+add('ServiceFulfillmentRequest',{'occurred_at':T,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME,'outcome_summary':string(maxlen=2000),
+    'publication_id':nullable(U),'contract_service_id':nullable(U)},['occurred_at','minutes_spent','outcome','outcome_summary'])
+add('ServiceFulfillment',{'id':U,'case_id':U,'contract_id':U,'contract_service_id':U,'entitlement_id':U,'performed_by':U,
+    'occurred_at':T,'recorded_at':T,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME,'outcome_summary':string(maxlen=2000),
+    'publication_id':nullable(U),'report_version_id':nullable(U)})
+page('ServiceFulfillmentPage','ServiceFulfillment')
+
 add('ResponseDraftRequest',{'knowledge_version':string(maxlen=80),'approved_source_refs':arr(U,1,30),'intent':enum('status','procedure','approved_report_explanation','billing_explanation'),'requested_tone':enum('professional','concise'),'model_policy_version':string(maxlen=80)})
 resource('ResponseDraft',{'case_id':U,'state':enum('queued','drafted','requires_human','blocked','failed'),'text':nullable(string(maxlen=12000)),'citations':arr(U,0,30),'model_version':string(maxlen=100),'prompt_version':string(maxlen=100),'contains_new_investment_judgment':B,'send_authorized':{'type':'boolean','const':False}})
 add('CaseResolutionRequest',{'resolution_code':string(maxlen=80),'resolution_summary':string(maxlen=4000),'customer_notice_evidence_id':U,'linked_refund_id':nullable(U),'follow_up_due_at':nullable(T)},['resolution_code','resolution_summary','customer_notice_evidence_id'])
@@ -458,15 +495,15 @@ add('CustomerCaseResponseTimelineItem',{'id':U,'case_id':U,'occurred_at':T,'chan
 S['CaseResponseTimelineItemView']={'oneOf':[ref('CaseResponseTimelineItem'),ref('CustomerCaseResponseTimelineItem')]}
 add('CaseInteractionTimelinePage',{'items':arr(ref('CaseInteractionTimelineItem'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T,'total_estimate':{'type':'integer','minimum':0}})
 add('CaseResponseTimelinePage',{'items':arr(ref('CaseResponseTimelineItemView'),0,200),'next_cursor':nullable(string(maxlen=1024)),'as_of':T,'total_estimate':{'type':'integer','minimum':0}})
-op('M13','get','/service-cases/{case_id}/interactions','list_case_interactions',None,'CaseInteractionTimelinePage','讀取案件跨通路互動時間軸','member,service_agent,service_supervisor','customer',
+op('M13','get','/service-cases/{case_id}/interactions','list_case_interactions',None,'CaseInteractionTimelinePage','讀取案件跨通路互動時間軸','member,'+service_case_readers,'customer',
    codes=[400,401,403,404,422,429,503],etag=False,skip_auto_page=True,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}],
    description='客戶僅能讀取本人案件的 inbound/outbound 摘要；internal 互動及原始內容、員工身分與研究參照不會回傳。',
    success_description='依互動實際時間升冪的游標分頁；續頁沿用首頁 as_of。')
-op('M13','get','/service-cases/{case_id}/responses','list_case_responses',None,'CaseResponseTimelinePage','讀取案件草稿、核准與回覆送達時間軸','member,service_agent,service_supervisor','customer',
+op('M13','get','/service-cases/{case_id}/responses','list_case_responses',None,'CaseResponseTimelinePage','讀取案件草稿、核准與回覆送達時間軸','member,'+service_case_readers,'customer',
    codes=[400,401,403,404,422,429,503],etag=False,skip_auto_page=True,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'}],
-   description='員工可讀草稿、核准與 dispatch 狀態；客戶只可讀本人已由 provider 確認 sent/delivered 的精確回覆文字、通路與送達時間，不會看到草稿、核准、hash 或 provider 證據。',
+   description='客服與主管可讀草稿、核准與 dispatch 狀態；指派專責採最小投影，客戶只可讀本人已由 provider 確認 sent/delivered 的精確回覆文字、通路與送達時間，不會看到草稿、核准、hash 或 provider 證據。',
    success_description='依草稿建立、核准或 dispatch 建立時間升冪的游標分頁；客戶回覆依 provider 確認寄送時間排序。')
 # GAP-M14-FINANCE-READS
 # ENG-CONTRACT-01's temporary non-required cut on these three response properties is resolved now
@@ -567,8 +604,8 @@ _catalog_fields=['module','method','path','operation_id','request','response','s
 print('schemas',len(S),'paths',len(paths),'operations',len(OPS))
 # Complete versioned event contracts. Payloads contain references, never names/documents/AML narratives.
 EV=[]
-def evt(name,producer,consumers,aggregate,fields,classification='internal',purpose=''):
- EV.append(dict(event_type=name,schema_version='1.0.0',producer=producer,consumers=consumers.split(','),aggregate_type=aggregate,payload_properties=fields,classification=classification,purpose=purpose))
+def evt(name,producer,consumers,aggregate,fields,classification='internal',purpose='',optional_fields=()):
+ EV.append(dict(event_type=name,schema_version='1.0.0',producer=producer,consumers=consumers.split(','),aggregate_type=aggregate,payload_properties=fields,classification=classification,purpose=purpose,optional_fields=optional_fields))
 evt('customer.created','M01','M10,M13','customer',{'customer_id':U,'marketing_attribution_id':nullable(U)},'customer_confidential','建立CRM主檔投影，不帶直接個資。')
 evt('customer.identity_linked','M01','M09','customer',{'customer_id':U,'identity_id':U,'provider':enum('legendflow','line','email','phone')},'customer_confidential')
 evt('application.created','M01','M02,M10','application',{'application_id':U,'customer_id':U,'package_version_id':U,'intent':enum('new','renewal','upgrade','reactivation')},'customer_confidential')
@@ -579,7 +616,7 @@ evt('contract.terminated','M02','M09,M10,M11,M14','contract',{'contract_id':U,'c
 evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,'customer_id':U,'contract_id':U,'state':enum('locked','eligible','active','suspended','expired','revoked'),'decision_id':U,'valid_until':T},'customer_confidential')
 evt('kyc.decision_recorded','M03','M01,M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
 evt('suitability.assessed','M03','M01,M02','suitability_assessment',{'assessment_id':U,'application_id':U,'state':enum('suitable','conditional','not_suitable'),'rule_version':string(maxlen=80)},'customer_confidential')
-evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；一般CRM不見case存在與內容。')
+evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。',optional_fields=('screening_id',))
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
 evt('research.candidate_validated','M05','M06','research_candidate',{'candidate_id':U,'review_case_id':U,'artifact_content_sha256':SHA,'validation_result':enum('accepted','quarantined','rejected')},'research_confidential')
@@ -603,6 +640,7 @@ evt('commission.run_approved','M12','M14','commission_run',{'run_id':U,'policy_i
 evt('commission.adjustment_recorded','M12','M14','commission_adjustment',{'adjustment_id':U,'original_entry_id':U,'refund_id':U,'original_recipient_id':nullable(U)},'internal')
 evt('support.case_opened','M13','M10,M13','service_case',{'case_id':U,'customer_id':nullable(U),'category':enum('application','contract','access','research_question','billing','refund','complaint','technical','other'),'priority':enum('normal','high','urgent')},'customer_confidential')
 evt('support.case_escalated','M13','M13','service_case',{'case_id':U,'target_queue':enum('analyst','finance','compliance','technical','service_supervisor'),'due_at':T},'customer_confidential')
+evt('support.service_fulfilled','M13','M13','service_fulfillment',{'fulfillment_id':U,'case_id':U,'contract_service_id':U,'minutes_spent':SERVICE_MINUTES,'outcome':FULFILLMENT_OUTCOME},'customer_confidential','服務單位成本可引用的履約工時，不攜帶會談內容。')
 evt('support.case_resolved','M13','M10','service_case',{'case_id':U,'customer_id':nullable(U),'resolution_record_id':U},'customer_confidential')
 evt('finance.payment_confirmed','M14','M02,M10','payment',{'payment_id':U,'application_id':U,'invoice_id':nullable(U),'confirmed_at':T,'evidence_snapshot_id':U},'customer_confidential')
 evt('finance.revenue_recognized','M14','M12','revenue_recognition',{'recognition_id':U,'contract_id':U,'contract_service_id':U,'policy_version':string(maxlen=80),'service_period_start':D,'service_period_end':D,'posted_journal_id':U},'internal')
@@ -661,12 +699,14 @@ def sample(schema,key='value',depth=0):
 import hashlib
 registry=[]
 for e in EV:
- fields={**envelope,'event_type':{'const':e['event_type'],'type':'string'},'schema_version':{'const':e['schema_version'],'type':'string'},'producer':{'const':e['producer'],'type':'string'},'aggregate_type':{'const':e['aggregate_type'],'type':'string'},'classification':{'const':e['classification'],'type':'string'},'payload':obj(e['payload_properties'])}
+ fields={**envelope,'event_type':{'const':e['event_type'],'type':'string'},'schema_version':{'const':e['schema_version'],'type':'string'},'producer':{'const':e['producer'],'type':'string'},'aggregate_type':{'const':e['aggregate_type'],'type':'string'},'classification':{'const':e['classification'],'type':'string'},'payload':obj(e['payload_properties'], [k for k in e['payload_properties'] if k not in e['optional_fields']])}
  fn=e['event_type']+'.v1.schema.json'
  sch={'$schema':'https://json-schema.org/draft/2020-12/schema','$id':'https://schemas.example.invalid/longgood/'+fn,'title':e['event_type'],**obj(fields),'description':e['purpose'] or 'LongGood內部已持久化事實；consumer不得直接相信事件即可越過自身授權與版本檢查。'}
  (ROOT/'events/schemas'/fn).write_text(json.dumps(sch,ensure_ascii=False,indent=2)+'\n')
  ex=sample(sch);ex['event_id']=str(uuid.uuid5(uuid.NAMESPACE_URL,e['event_type']))
- aggregate_keys={'kyc_submission':'submission_id','suitability_assessment':'assessment_id','aml_case':'case_id','business_clearance':'clearance_id','research_candidate':'candidate_id','maintenance_assignment':'assignment_id','commission_run':'run_id','commission_adjustment':'adjustment_id','service_case':'case_id','revenue_recognition':'recognition_id','accounting_export':'export_id','service_response':'response_id'}
+ if e['optional_fields']:
+  ex['payload']=sample(obj(e['payload_properties']))
+ aggregate_keys={'kyc_submission':'submission_id','suitability_assessment':'assessment_id','aml_case':'case_id','business_clearance':'clearance_id','research_candidate':'candidate_id','maintenance_assignment':'assignment_id','commission_run':'run_id','commission_adjustment':'adjustment_id','service_case':'case_id','service_fulfillment':'fulfillment_id','revenue_recognition':'recognition_id','accounting_export':'export_id','service_response':'response_id'}
  aggregate_key=aggregate_keys.get(e['aggregate_type'],e['aggregate_type']+'_id')
  if aggregate_key in ex['payload']:ex['aggregate_id']=ex['payload'][aggregate_key]
  ex['idempotency_key']=e['event_type']+':synthetic-1'

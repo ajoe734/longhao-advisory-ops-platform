@@ -33,6 +33,8 @@ M03,request_due_diligence_refresh,POST,/customers/{customer_id}/due-diligence-re
 M04,submit_aml_declaration,POST,/applications/{application_id}/aml-declarations,aml_officer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M04,start_aml_screening,POST,/aml/screenings,aml_officer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,receive_aml_screening,POST,/webhooks/aml-screenings,aml_adapter,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M04,list_aml_check_statuses,GET,/aml/check-statuses,aml_officer|aml_supervisor|finance_operator|finance_checker|sales|sales_supervisor|cms_operator|cms_supervisor|service_agent|service_supervisor|analyst|analyst_reviewer|analyst_signer|research_supervisor|platform_admin|internal_auditor|contract_operator|contract_supervisor|company_acceptor|kyc_reviewer|suitability_reviewer|suitability_authorizer|compliance_reviewer|compliance_supervisor,tenant_and_scope,tenant + effective_role + neutral_projection
+M04,refer_third_party_payment,POST,/aml/payment-referrals,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + confirmed_original_payment
 M04,list_aml_cases,GET,/aml/cases,aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,get_aml_case,GET,/aml/cases/{aml_case_id},aml_officer|aml_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M04,add_aml_case_action,POST,/aml/cases/{aml_case_id}/actions,aml_officer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
@@ -96,13 +98,13 @@ M12,approve_commission_run,POST,/commissions/runs/{run_id}/approval,commission_a
 M12,create_commission_adjustment,POST,/commissions/adjustments,commission_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M12,create_commission_payout_batch,POST,/commissions/payout-batches,payroll_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,create_service_case,POST,/service-cases,service_agent,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
-M13,list_service_cases,GET,/service-cases,service_agent|service_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-M13,get_service_case,GET,/service-cases/{case_id},service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M13,list_service_cases,GET,/service-cases,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M13,get_service_case,GET,/service-cases/{case_id},service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,add_case_interaction,POST,/service-cases/{case_id}/interactions,service_agent,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M13,assign_service_case,POST,/service-cases/{case_id}/assignment,service_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,escalate_service_case,POST,/service-cases/{case_id}/escalations,service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,draft_service_response,POST,/service-cases/{case_id}/response-drafts,service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-M13,resolve_service_case,POST,/service-cases/{case_id}/resolution,service_agent,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M13,resolve_service_case,POST,/service-cases/{case_id}/resolution,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M13,reopen_service_case,POST,/service-cases/{case_id}/reopen,service_agent,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M14,create_invoice,POST,/finance/invoices,finance_operator,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,create_payment_intent,POST,/finance/payment-intents,finance_operator,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
@@ -149,9 +151,11 @@ M07,list_report_versions,GET,/reports/{report_id}/versions,analyst|analyst_revie
 M11,create_company_pool_policy,POST,/ownership/company-pool-policies,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M11,approve_company_pool_policy,POST,/ownership/company-pool-policies/{policy_id}/approval,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M11,get_current_company_pool_policy,GET,/ownership/company-pool-policies/current,sales_supervisor,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
-M13,list_case_interactions,GET,/service-cases/{case_id}/interactions,member|service_agent|service_supervisor,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
-M13,list_case_responses,GET,/service-cases/{case_id}/responses,member|service_agent|service_supervisor,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
+M13,list_case_interactions,GET,/service-cases/{case_id}/interactions,member|service_agent|service_supervisor|analyst|compliance_reviewer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
+M13,list_case_responses,GET,/service-cases/{case_id}/responses,member|service_agent|service_supervisor|analyst|compliance_reviewer,self_or_authorized_staff,tenant + effective_role + record_state + applicable maker_checker
 M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M13,list_service_fulfillments,GET,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
+M13,record_service_fulfillment,POST,/service-cases/{case_id}/fulfillments,service_agent|analyst,tenant_and_scope,tenant + advisory scope + assigned role + contract evidence

@@ -880,6 +880,26 @@
       "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295"
     }
   },
+  "list_aml_check_statuses": {
+    "module": "M04",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "allowed_actions": []
+    }
+  },
+  "refer_third_party_payment": {
+    "module": "M04",
+    "request": {
+      "original_payment_id": "8f1f9901-19f7-5607-807d-e634ed83ab9f"
+    },
+    "response_status": 202,
+    "response": {
+      "status": "received"
+    }
+  },
   "list_aml_cases": {
     "module": "M04",
     "request": null,
@@ -903,9 +923,7 @@
       "allowed_actions": [],
       "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
       "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
-      "screening_ids": [
-        "c88b9be9-c041-5aaf-933b-04f2e4f3a9a7"
-      ],
+      "screening_ids": [],
       "state": "open",
       "risk_level": "low",
       "assignee_id": null,
@@ -931,9 +949,7 @@
       "allowed_actions": [],
       "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
       "application_id": "816937f0-d01c-5f35-bc3f-885a8d9a28af",
-      "screening_ids": [
-        "c88b9be9-c041-5aaf-933b-04f2e4f3a9a7"
-      ],
+      "screening_ids": [],
       "state": "open",
       "risk_level": "low",
       "assignee_id": null,
@@ -2864,6 +2880,41 @@
       "linked_contract_id": null,
       "linked_publication_id": null,
       "linked_refund_id": null
+    }
+  },
+  "list_service_fulfillments": {
+    "module": "M13",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "record_service_fulfillment": {
+    "module": "M13",
+    "request": {
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "minutes_spent": 1,
+      "outcome": "research_explained",
+      "outcome_summary": "synthetic_outcome_summary"
+    },
+    "response_status": 201,
+    "response": {
+      "id": "a8209ce5-cde9-536f-81b6-3318d417a2ec",
+      "case_id": "34c25b88-faec-5ca3-bb39-b1d3f0d33571",
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "contract_service_id": "2b4f9936-cac9-5e93-a2a7-89b591cb5a23",
+      "entitlement_id": "64779136-5834-5474-a8ad-c2da7340a8d3",
+      "performed_by": "07426423-4746-5afd-ac41-0a66f440aaca",
+      "occurred_at": "2026-11-22T00:00:00Z",
+      "recorded_at": "2026-11-22T00:00:00Z",
+      "minutes_spent": 1,
+      "outcome": "research_explained",
+      "outcome_summary": "synthetic_outcome_summary",
+      "publication_id": null,
+      "report_version_id": null
     }
   },
   "create_invoice": {

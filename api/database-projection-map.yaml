@@ -124,8 +124,17 @@ resources:
     visibility: aml_role_only
   AmlCase:
     owner: M04
-    authority: [aml.case_file, aml.case_action]
+    authority: [aml.case_file, aml.case_action, aml.case_payment_referral]
     mappings: {assignee_id: owner_actor_id, next_review_due_at: next_review_at}
+    visibility: aml_role_only
+  AmlCheckStatus:
+    owner: M04
+    authority: [customer.application, aml.business_clearance]
+    visibility: authorized_staff_neutral_fields_only
+    mappings: {application_id: customer.application.id, status: business_clearance.decision}
+  AmlThirdPartyPaymentReference:
+    owner: M04
+    authority: [aml.case_payment_referral, finance.payment]
     visibility: aml_role_only
   BusinessClearance:
     owner: M04
@@ -250,6 +259,11 @@ resources:
     owner: M12
     authority: [commission.payout_batch, commission.payout_line]
     mappings: {total: total_amount加currency, export_asset_id: payroll_export_ref對應asset, control_sha256: export manifest SHA256}
+  ServiceFulfillment:
+    owner: M13
+    authority: [support.service_fulfillment]
+    evidence_refs: [contract.contract, contract.contract_service, contract.entitlement, publication.publication]
+    internal_fields: [outcome_summary, performed_by]
   ServiceCase:
     owner: M13
     authority: [support.case_file, support.interaction, support.sla_event]

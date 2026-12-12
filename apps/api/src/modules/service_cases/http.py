@@ -21,6 +21,7 @@ class ApiResponse:
 
 _IDEMPOTENT_OPERATIONS = {
     "create_service_case",
+    "record_service_fulfillment",
     "add_case_interaction",
     "assign_service_case",
     "escalate_service_case",
@@ -110,7 +111,7 @@ class M13Controller:
             return self.service.create_service_case(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "list_service_cases":
             return self.service.list_service_cases(
-                context, state_filter=query.get("state"), cursor=query.get("cursor"),
+                context, state_filter=query.get("state"), work_queue=query.get("queue"), cursor=query.get("cursor"),
                 limit=self._limit(query.get("limit")), as_of=self._as_of(query.get("as_of")),
                 correlation_id=correlation_id,
             )
@@ -120,6 +121,15 @@ class M13Controller:
             return self.service.list_case_interactions(
                 context, path["case_id"], cursor=query.get("cursor"), limit=self._limit(query.get("limit")),
                 as_of=self._as_of(query.get("as_of")), correlation_id=correlation_id,
+            )
+        if operation_id == "list_service_fulfillments":
+            return self.service.list_service_fulfillments(
+                context, path["case_id"], cursor=query.get("cursor"), limit=self._limit(query.get("limit")),
+                as_of=self._as_of(query.get("as_of")), correlation_id=correlation_id,
+            )
+        if operation_id == "record_service_fulfillment":
+            return self.service.record_service_fulfillment(
+                context, path["case_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
             )
         if operation_id == "add_case_interaction":
             return self.service.add_case_interaction(
@@ -205,6 +215,8 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/service-cases", "create_service_case"),
     ("GET", "/service-cases", "list_service_cases"),
     ("GET", "/service-cases/{case_id}", "get_service_case"),
+    ("GET", "/service-cases/{case_id}/fulfillments", "list_service_fulfillments"),
+    ("POST", "/service-cases/{case_id}/fulfillments", "record_service_fulfillment"),
     ("POST", "/service-cases/{case_id}/interactions", "add_case_interaction"),
     ("GET", "/service-cases/{case_id}/interactions", "list_case_interactions"),
     ("POST", "/service-cases/{case_id}/assignment", "assign_service_case"),

@@ -40,11 +40,9 @@ ROOT = Path(__file__).resolve().parents[3]
 
 
 def test_all_openapi_operations_have_http_routes():
-    assert {operation for _, _, operation in ROUTES} == {
-        "create_service_case", "list_service_cases", "get_service_case", "add_case_interaction", "list_case_interactions",
-        "assign_service_case", "escalate_service_case", "draft_service_response", "resolve_service_case",
-        "reopen_service_case", "get_service_response_draft", "send_service_response", "list_case_responses", "get_service_response",
-        "receive_service_response_receipt", "approve_service_response_draft",
+    catalog = json.loads((ROOT / "api" / "operation-catalog.json").read_text(encoding="utf-8"))
+    assert {(method, path, operation) for method, path, operation in ROUTES} == {
+        (row["method"].upper(), row["path"], row["operation_id"]) for row in catalog if row["module"] == "M13"
     }
 
 

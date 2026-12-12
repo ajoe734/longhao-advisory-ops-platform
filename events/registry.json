@@ -185,7 +185,7 @@
     ],
     "aggregate_type": "aml_case",
     "classification": "aml_restricted",
-    "purpose": "僅AML隔離topic可訂閱；一般CRM不見case存在與內容。",
+    "purpose": "僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。",
     "schema": "schemas/aml.case_changed.v1.schema.json",
     "example": "examples/aml.case_changed.v1.json",
     "ordering_key": "tenant_id:aggregate_type:aggregate_id",
@@ -568,6 +568,22 @@
     "purpose": "",
     "schema": "schemas/support.case_escalated.v1.schema.json",
     "example": "examples/support.case_escalated.v1.json",
+    "ordering_key": "tenant_id:aggregate_type:aggregate_id",
+    "delivery_semantics": "at_least_once",
+    "dedup_key": "consumer:tenant_id:event_id"
+  },
+  {
+    "event_type": "support.service_fulfilled",
+    "schema_version": "1.0.0",
+    "producer": "M13",
+    "consumers": [
+      "M13"
+    ],
+    "aggregate_type": "service_fulfillment",
+    "classification": "customer_confidential",
+    "purpose": "服務單位成本可引用的履約工時，不攜帶會談內容。",
+    "schema": "schemas/support.service_fulfilled.v1.schema.json",
+    "example": "examples/support.service_fulfilled.v1.json",
     "ordering_key": "tenant_id:aggregate_type:aggregate_id",
     "delivery_semantics": "at_least_once",
     "dedup_key": "consumer:tenant_id:event_id"
