@@ -92,6 +92,16 @@ resources:
       service_selections: contract_service與terms_snapshot
       service_starts_at: 子服務最早starts_at，只供總覽，不取代逐服務授權
       service_ends_at: 子服務最晚ends_at，只供總覽，不取代逐服務授權
+  MemberPortfolioWorkspace:
+    owner: M02
+    authority: [contract.member_portfolio_workspace, contract.contract, contract.entitlement, customer.customer]
+    visibility: verified_member_or_assigned_advisor_or_tenant_supervisor
+    synthetic_decision_projection: read_only
+  MemberAdoptionReport:
+    owner: M02
+    authority: [contract.member_portfolio_workspace]
+    visibility: member_self_report_history
+    execution_evidence: member_self_report_only
   Entitlement:
     owner: M02
     authority: [contract.entitlement, contract.contract_service, contract.entitlement_decision]

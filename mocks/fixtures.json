@@ -690,6 +690,79 @@
       "restriction_codes": []
     }
   },
+  "list_member_portfolio_workspaces": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null
+    }
+  },
+  "get_member_portfolio_workspace": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "customer_id": "44bffd49-7fd0-5e7c-88d8-d9c83134c813",
+      "member_portfolio_ref": null,
+      "version": 1,
+      "status": "service_inactive",
+      "policy_status": "TBD",
+      "policy_version": "synthetic_policy_version",
+      "policy_sha256": "244cd4975fd48bba5efc79ea1b1b5f72e73843237b2d2049ce96356da4d51de2",
+      "policy_text": "synthetic_policy_text",
+      "authorization": null,
+      "authorization_history": [],
+      "portfolio": null,
+      "source_history": [],
+      "entitlement_id": null,
+      "entitlement_valid_until": null,
+      "decisions": [],
+      "adoption_reports": [],
+      "allowed_actions": []
+    }
+  },
+  "set_member_portfolio_authorization": {
+    "module": "M02",
+    "request": {
+      "scopes": [],
+      "policy_version": "synthetic_policy_version",
+      "policy_sha256": "244cd4975fd48bba5efc79ea1b1b5f72e73843237b2d2049ce96356da4d51de2"
+    },
+    "response_status": 200,
+    "response": {
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "version": 1,
+      "adoption_report_id": null
+    }
+  },
+  "bind_member_portfolio_source": {
+    "module": "M02",
+    "request": {
+      "source_snapshot_id": "0430263a-d84a-5ab0-bad8-8663d2c1d3f2",
+      "advisor_id": "0bb0474b-5d12-5d09-b7d4-b6a4202d7fe8"
+    },
+    "response_status": 200,
+    "response": {
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "version": 1,
+      "adoption_report_id": null
+    }
+  },
+  "report_member_portfolio_adoption": {
+    "module": "M02",
+    "request": {
+      "adoption": "adopted"
+    },
+    "response_status": 200,
+    "response": {
+      "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+      "version": 1,
+      "adoption_report_id": null
+    }
+  },
   "create_kyc_submission": {
     "module": "M03",
     "request": {
@@ -4368,6 +4441,17 @@
       "items": [],
       "next_cursor": null,
       "as_of": "2026-11-22T00:00:00Z"
+    }
+  },
+  "list_member_portfolio_withdrawable_authorizations": {
+    "module": "M02",
+    "request": null,
+    "response_status": 200,
+    "response": {
+      "items": [],
+      "next_cursor": null,
+      "policy_version": "synthetic_policy_version",
+      "policy_sha256": "244cd4975fd48bba5efc79ea1b1b5f72e73843237b2d2049ce96356da4d51de2"
     }
   },
   "get_audit_workspace": {
