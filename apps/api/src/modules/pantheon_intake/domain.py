@@ -117,7 +117,12 @@ class ActorContext:
     def __post_init__(self) -> None:
         require_uuid(self.tenant_id, "tenant_id")
         require_uuid(self.actor_id, "actor_id")
-        if self.principal_type not in {"staff", "service", "integration"}:
+        # M05 normally accepts staff, service and signed Pantheon integration
+        # principals.  UC-02 adds the deliberately narrow member catalogue
+        # projection: the identity is still resolved by the trusted platform
+        # boundary and the catalogue service separately checks ``member``.
+        # Do not reject it here before that resource-level authorization runs.
+        if self.principal_type not in {"staff", "service", "integration", "customer"}:
             raise ValidationError("unsupported principal_type", field_name="principal_type")
 
 

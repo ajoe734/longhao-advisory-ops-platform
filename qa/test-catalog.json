@@ -1799,6 +1799,94 @@
       ]
     },
     {
+      "id": "UAT-M05-013",
+      "requirement_id": "REQ-M05-013",
+      "module": "M05",
+      "title": "已簽名 Pantheon 型錄來源快照與歷史版本",
+      "given": "Pantheon adapter 送出法人、投資公司 Pool、Agent、模型 Portfolio、風險與已驗證績效的完整來源引用",
+      "when": "接收同一 Portfolio 的初始與更新快照，並由授權產品人員查型錄與歷史",
+      "expected": "每個來源快照保留自己的 hash、來源時間與不可變版本；新快照不可覆寫舊快照，也不把 Pantheon 模型 Pool 當成龍好或會員資產",
+      "operation_ids": [
+        "ingest_portfolio_catalog_snapshot",
+        "list_portfolio_catalog",
+        "get_portfolio_catalog",
+        "get_portfolio_catalog_history"
+      ],
+      "tables": [
+        "core.inbox",
+        "core.outbox",
+        "core.audit_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "簽名 adapter request/response、法人／Pool／Agent／Portfolio 各自來源引用及來源時間",
+        "同一 Portfolio 新舊 snapshot 版本、hash 與 history 查詢結果",
+        "catalog 投影與 audit/outbox 的 correlation id",
+        "Pantheon provider contract mock 證據；真實端點仍標示 NOT_CONNECTED"
+      ]
+    },
+    {
+      "id": "UAT-M05-014",
+      "requirement_id": "REQ-M05-014",
+      "module": "M05",
+      "title": "產品、研究、法遵依序上架且會員只讀核准版本",
+      "given": "來源完整、績效已驗證的模型型錄快照，以及產品、研究主管、法遵與會員各自可信身分",
+      "when": "產品核對、研究核對、法遵核准並以 member route 讀取；其後收到待覆核的新來源版本",
+      "expected": "角色不得跳步或越權；每個決定有 CAS、idempotency、evidence 與 audit/outbox；會員只見已核准的對客欄位，待覆核新版本不覆寫既有已上架版本",
+      "operation_ids": [
+        "review_portfolio_catalog",
+        "list_member_portfolio_catalog"
+      ],
+      "tables": [
+        "core.outbox",
+        "core.audit_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "三個角色的 command request/response、ETag、idempotency replay 與拒絕跳步案例",
+        "會員投影不含內部 source refs、review evidence、tenant 或 quarantine 原因",
+        "上架版本與待覆核更新版本的前後查詢",
+        "audit/outbox event type、aggregate version 與 correlation id"
+      ]
+    },
+    {
+      "id": "UAT-M05-015",
+      "requirement_id": "REQ-M05-015",
+      "module": "M05",
+      "title": "缺來源／未驗證績效隔離與暫停上架",
+      "given": "缺任一 Pantheon 來源引用、績效未驗證或 Pool 含會員資金的快照，以及一個已核准型錄",
+      "when": "接收異常快照，或由有權法遵人員暫停已核准型錄",
+      "expected": "異常快照 quarantined、不可覆核或交付；模型／會員資金不混同；暫停後不回退顯示較舊 approved 版本，且保留 append-only 暫停證據",
+      "operation_ids": [
+        "ingest_portfolio_catalog_snapshot",
+        "review_portfolio_catalog",
+        "list_member_portfolio_catalog"
+      ],
+      "tables": [
+        "core.outbox",
+        "core.audit_event"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "quarantine codes 與未建立公開投影的 request/response",
+        "Pool ownership／member_assets_included 邊界與拒絕 member route 證據",
+        "pause 前後 member catalog query 與 old-version fallback 拒絕",
+        "append-only review/audit/outbox evidence"
+      ]
+    },
+    {
       "id": "UAT-M06-001",
       "requirement_id": "REQ-M06-001",
       "module": "M06",

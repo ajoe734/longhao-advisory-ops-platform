@@ -101,6 +101,7 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("analyst-reviewer", "研究覆核員", "研究與交付", "analyst_reviewer"),
     _p("analyst-signer", "簽章分析師", "研究與交付", "analyst", "analyst_signer"),
     _p("research-supervisor", "研究主管", "研究與交付", "research_supervisor"),
+    _p("product-operator", "產品營運", "研究與交付", "product_operator"),
     _p("compliance-reviewer", "法遵審查員", "研究與交付", "compliance_reviewer"),
     _p("compliance-supervisor", "法遵主管", "研究與交付", "compliance_supervisor"),
     _p("delivery-operator", "交付作業員", "研究與交付", "delivery_operator"),

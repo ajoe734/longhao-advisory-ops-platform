@@ -1,0 +1,24 @@
+{
+  "event_id": "46898e84-21dc-5c89-9d02-5cbbd59a0cfe",
+  "event_type": "portfolio.catalog_snapshot_received",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M05",
+  "aggregate_type": "portfolio_catalog",
+  "aggregate_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "portfolio.catalog_snapshot_received:synthetic-1",
+  "classification": "research_confidential",
+  "payload_sha256": "5095e9e0f2690bc1087f7d792bbff687bcfa5966b9d3af3e7f099a5014163671",
+  "payload": {
+    "portfolio_catalog_id": "ac872906-2337-5263-b62d-9c7d7bc17c05",
+    "portfolio_ref": "synthetic_portfolio_ref",
+    "snapshot_version": 1,
+    "integrity_codes": []
+  }
+}
