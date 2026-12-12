@@ -17,7 +17,9 @@ from modules.aml_cft.domain import (
     SYSTEM_ACTOR_ID,
     ValidationError,
     canonical_hash,
+    case_changed_payload,
     new_id,
+    require_uuid,
     utc_now,
     wire_time,
 )
@@ -49,7 +51,7 @@ _CONTRACTS: dict[str, tuple[str, str, set[str], str]] = {
     # it idempotently without ever treating receipt as a new authorization.
     "aml.case_changed": (
         "M04", "aml_case",
-        {"case_id", "screening_id", "restricted_record_version"},
+        {"case_id", "restricted_record_version"},
         "aml_restricted",
     ),
 }
@@ -150,7 +152,7 @@ class AmlEventConsumer:
                 state, event_type="aml.case_changed", tenant_id=tenant_id, aggregate_type="aml_case", aggregate_id=case.id,
                 aggregate_version=case.version, correlation_id=envelope["correlation_id"],
                 idempotency_key=f"{envelope['event_id']}:aml.case_changed:{case.id}", classification="aml_restricted",
-                payload={"case_id": case.id, "screening_id": case.screening_ids[-1], "restricted_record_version": case.version},
+                payload=case_changed_payload(case),
                 now=now,
             )
             return "kyc_rejection_annotated"
@@ -237,7 +239,11 @@ class AmlEventConsumer:
             or envelope["classification"] != classification
         ):
             raise ValidationError("event contract metadata is invalid", code="event_schema_invalid")
-        if set(envelope["payload"]) != payload_fields:
+        actual_fields = set(envelope["payload"])
+        if envelope["event_type"] == "aml.case_changed" and "screening_id" in actual_fields:
+            require_uuid(envelope["payload"]["screening_id"], "screening_id")
+            actual_fields.remove("screening_id")  # Financial exceptions may precede any screening.
+        if actual_fields != payload_fields:
             raise ValidationError("event payload fields do not match schema", code="event_schema_invalid")
         if canonical_hash(envelope["payload"]) != envelope["payload_sha256"]:
             raise ConflictError("event payload hash is invalid", code="event_payload_hash_invalid")
