@@ -80,7 +80,17 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
     if existing_world(runtime) is not None:
         @app.get("/internal/platform/world", include_in_schema=False)
         async def world_status(_principal: Principal = Depends(operations_reader)):
-            return existing_world(runtime).status()
+            status = existing_world(runtime).status()
+            # Operations diagnostics do not convey AML case or attachment metadata.
+            status["assets"] = [asset for asset in status["assets"] if asset["classification"] != "aml_restricted"]
+            for field in ("recent_deliveries", "failures"):
+                status[field] = [
+                    row for row in status[field]
+                    if not str(row.get("event_type") or "").startswith("aml.")
+                    and not str(row.get("target") or "").startswith("worker:M04.")
+                ]
+            status["pending_retries"] = [row for row in status["pending_retries"] if row["target"] != "M04"]
+            return status
 
         @app.post("/internal/platform/world/assets", include_in_schema=False)
         async def register_synthetic_asset(request: FastAPIRequest, principal: Principal = Depends(current_principal)):
@@ -91,7 +101,14 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
             classification = str(body.get("classification") or "internal")
             if classification not in {"internal", "customer_confidential", "aml_restricted", "research_confidential"}:
                 raise PlatformError(422, "ASSET_CLASSIFICATION_INVALID")
-            record = existing_world(runtime).register_asset(
+            world = existing_world(runtime)
+            if classification == "aml_restricted":
+                allowed = (
+                    principal.actor_type == "human" and bool(principal.roles & {"aml_officer", "aml_supervisor"})
+                ) or (principal.actor_type == "service" and "aml_adapter" in principal.roles)
+                if not allowed or str(principal.tenant_id) != world.tenant_id:
+                    raise PlatformError(403, "FORBIDDEN", "Restricted evidence access is denied.")
+            record = world.register_asset(
                 f"{label} by {principal.subject} {uuid4()}", classification=classification,
                 customer_id=body.get("customer_id"), content=body.get("content"),
             )
@@ -115,6 +132,7 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
                     "last_error_code": row.last_error_code,
                 }
                 for row in runtime.store.outbox(principal.tenant_id)
+                if row.classification != "aml_restricted"
             ]
         }
 

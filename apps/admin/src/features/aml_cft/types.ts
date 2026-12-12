@@ -1,4 +1,4 @@
-export type ScreeningState = "pending" | "clear" | "possible_match" | "confirmed_match" | "error";
+export type ScreeningState = "pending" | "clear" | "possible_match" | "confirmed_match" | "identity_conflict" | "edd_required" | "error";
 export type CaseState = "open" | "under_review" | "escalated" | "cleared" | "rejected" | "closed";
 export type RiskLevel = "low" | "standard" | "high";
 export type ClearanceDecision = "pending" | "approved" | "denied" | "expired";
@@ -39,6 +39,31 @@ export interface AmlCase {
   opened_at: string;
   next_review_due_at: string | null;
 }
+
+export interface AmlCaseInvestigation extends AmlCase {
+  policy_status: "TBD";
+  evidence_previews: { asset_id: string; text: string }[];
+  screenings: {
+    id: string; provider: string; list_version: string | null; result: ScreeningState;
+    policy_version: string; screened_at: string; result_asset_id: string | null;
+  }[];
+  third_party_payments: { original_payment_id: string; policy_version: string }[];
+  actions: { id: string; actor_id: string; action: string; reason_code: string; occurred_at: string; note_asset_id: string }[];
+}
+
+export interface CheckStatus {
+  application_id: string;
+  status: "pending" | "approved" | "denied";
+}
+
+export interface CheckStatusList {
+  items: CheckStatus[];
+  next_cursor: string | null;
+  allowed_actions: string[];
+}
+
+export type InvestigationAction = "request_edd" | "record_investigation" | "escalate";
+export type ReviewAction = "approve" | "deny" | "request_information";
 
 export interface BusinessClearance {
   id: string;

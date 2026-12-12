@@ -1,4 +1,4 @@
-import type { AmlCase, AmlDeclarationReceipt, AmlScreening, ApiProblem, BusinessClearance, Page } from "./types";
+import type { AmlCase, AmlCaseInvestigation, AmlDeclarationReceipt, AmlScreening, ApiProblem, BusinessClearance, CheckStatusList, Page } from "./types";
 
 export class M04ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -15,8 +15,10 @@ export interface Versioned<T> {
 export interface M04Api {
   submitDeclaration(applicationId: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<AmlDeclarationReceipt>>;
   startScreening(body: Record<string, unknown>, key: string): Promise<Versioned<AmlScreening>>;
-  listCases(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
-  getCase(caseId: string): Promise<Versioned<AmlCase>>;
+  listCases(params?: { state?: string; reference?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
+  getCase(caseId: string): Promise<Versioned<AmlCaseInvestigation>>;
+  listCheckStatuses(params?: { application_id?: string; cursor?: string; limit?: number }): Promise<CheckStatusList>;
+  referThirdPartyPayment(originalPaymentId: string, key: string): Promise<Versioned<{ status: "received" }>>;
   addCaseAction(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<AmlCase>>;
   decideCase(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<BusinessClearance>>;
   getBusinessClearance(applicationId: string): Promise<Versioned<BusinessClearance>>;
@@ -31,11 +33,17 @@ export class FetchM04Api implements M04Api {
   startScreening(body: Record<string, unknown>, key: string) {
     return this.command<AmlScreening>("POST", "/aml/screenings", body, key);
   }
-  listCases(params: { state?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
+  listCases(params: { state?: string; reference?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<AmlCase>>("/aml/cases", params);
   }
   getCase(caseId: string) {
-    return this.versioned<AmlCase>(`/aml/cases/${encodeURIComponent(caseId)}`);
+    return this.versioned<AmlCaseInvestigation>(`/aml/cases/${encodeURIComponent(caseId)}`);
+  }
+  listCheckStatuses(params: { application_id?: string; cursor?: string; limit?: number } = {}) {
+    return this.query<CheckStatusList>("/aml/check-statuses", params);
+  }
+  referThirdPartyPayment(originalPaymentId: string, key: string) {
+    return this.command<{ status: "received" }>("POST", "/aml/payment-referrals", { original_payment_id: originalPaymentId }, key);
   }
   addCaseAction(caseId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<AmlCase>("POST", `/aml/cases/${encodeURIComponent(caseId)}/actions`, body, key, etag);

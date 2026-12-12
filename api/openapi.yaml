@@ -2347,6 +2347,141 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/ScreeningCallback'
+  /aml/check-statuses:
+    get:
+      operationId: list_aml_check_statuses
+      summary: 查詢或依申請 ID 篩選中性檢核狀態
+      tags:
+      - M04
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/Cursor'
+      - $ref: '#/components/parameters/Limit'
+      - in: query
+        name: application_id
+        required: false
+        schema:
+          type: string
+          format: uuid
+      x-module: M04
+      x-allowed-roles:
+      - aml_officer
+      - aml_supervisor
+      - finance_operator
+      - finance_checker
+      - sales
+      - sales_supervisor
+      - cms_operator
+      - cms_supervisor
+      - service_agent
+      - service_supervisor
+      - analyst
+      - analyst_reviewer
+      - analyst_signer
+      - research_supervisor
+      - platform_admin
+      - internal_auditor
+      - contract_operator
+      - contract_supervisor
+      - company_acceptor
+      - kyc_reviewer
+      - suitability_reviewer
+      - suitability_authorizer
+      - compliance_reviewer
+      - compliance_supervisor
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m04.list_aml_check_statuses
+      x-idempotency-required: false
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '200':
+          description: 成功
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AmlCheckStatusList'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+  /aml/payment-referrals:
+    post:
+      operationId: refer_third_party_payment
+      summary: 財會以原交易引用提出受限轉介，僅回中性收件狀態
+      tags:
+      - M04
+      security:
+      - staffBearer: []
+      parameters:
+      - $ref: '#/components/parameters/CorrelationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      x-module: M04
+      x-allowed-roles:
+      - finance_operator
+      - finance_checker
+      x-resource-ownership: tenant_and_scope
+      x-audit-action: m04.refer_third_party_payment
+      x-idempotency-required: true
+      description: 本平台目標契約；外部系統端點需透過adapter映射，不能假定供應商已實作。
+      responses:
+        '202':
+          description: 成功（202僅表示已持久接收，需讀取資源／事件確認完成）
+          headers:
+            X-Correlation-Id:
+              schema: *id001
+            Idempotency-Replayed:
+              schema: *id002
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AmlPaymentReferralReceipt'
+        '400':
+          $ref: '#/components/responses/Error400'
+        '401':
+          $ref: '#/components/responses/Error401'
+        '403':
+          $ref: '#/components/responses/Error403'
+        '404':
+          $ref: '#/components/responses/Error404'
+        '409':
+          $ref: '#/components/responses/Error409'
+        '412':
+          $ref: '#/components/responses/Error412'
+        '422':
+          $ref: '#/components/responses/Error422'
+        '428':
+          $ref: '#/components/responses/Error428'
+        '429':
+          $ref: '#/components/responses/Error429'
+        '503':
+          $ref: '#/components/responses/Error503'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AmlPaymentReferralRequest'
   /aml/cases:
     get:
       operationId: list_aml_cases
@@ -2367,6 +2502,13 @@ paths:
           type: string
           maxLength: 80
         description: 只允許該資源已定義state；不允許任意SQL語法。
+      - in: query
+        name: reference
+        required: false
+        schema:
+          type: string
+          format: uuid
+        description: 受限案件、申請或原付款 ID
       x-module: M04
       x-allowed-roles:
       - aml_officer
@@ -13269,6 +13411,8 @@ components:
           - possible_match
           - confirmed_match
           - error
+          - identity_conflict
+          - edd_required
         result_asset_id:
           anyOf:
           - *id001
@@ -13322,6 +13466,8 @@ components:
           - possible_match
           - confirmed_match
           - error
+          - identity_conflict
+          - edd_required
         restricted_result_asset_id: *id001
         result_sha256: *id004
       required:
@@ -13355,7 +13501,7 @@ components:
         screening_ids:
           type: array
           items: *id001
-          minItems: 1
+          minItems: 0
           maxItems: 50
         state:
           type: string
@@ -13386,6 +13532,26 @@ components:
           anyOf:
           - *id003
           - type: 'null'
+        policy_status:
+          type: string
+          enum:
+          - TBD
+        evidence_previews:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCaseEvidencePreview'
+        screenings:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCaseScreening'
+        third_party_payments:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlThirdPartyPaymentReference'
+        actions:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCaseActionEntry'
       required:
       - id
       - tenant_id
@@ -13402,6 +13568,142 @@ components:
       - restricted_evidence_ids
       - opened_at
       - next_review_due_at
+    AmlCaseScreening:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        provider:
+          type: string
+          maxLength: 160
+        list_version:
+          anyOf:
+          - type: string
+            maxLength: 160
+          - type: 'null'
+        result:
+          type: string
+          enum:
+          - possible_match
+          - confirmed_match
+          - identity_conflict
+          - edd_required
+        policy_version:
+          type: string
+          maxLength: 80
+        screened_at: *id003
+        result_asset_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+      required:
+      - id
+      - provider
+      - list_version
+      - result
+      - policy_version
+      - screened_at
+      - result_asset_id
+    AmlCaseEvidencePreview:
+      type: object
+      additionalProperties: false
+      properties:
+        asset_id: *id001
+        text:
+          type: string
+          maxLength: 4000
+      required:
+      - asset_id
+      - text
+    AmlCaseActionEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        id: *id001
+        actor_id: *id001
+        action:
+          type: string
+          maxLength: 80
+        reason_code:
+          type: string
+          maxLength: 80
+        occurred_at: *id003
+        note_asset_id: *id001
+      required:
+      - id
+      - actor_id
+      - action
+      - reason_code
+      - occurred_at
+      - note_asset_id
+    AmlThirdPartyPaymentReference:
+      type: object
+      additionalProperties: false
+      properties:
+        original_payment_id: *id001
+        policy_version:
+          type: string
+          maxLength: 80
+      required:
+      - original_payment_id
+      - policy_version
+    AmlCheckStatus:
+      type: object
+      additionalProperties: false
+      properties:
+        application_id: *id001
+        status:
+          type: string
+          enum:
+          - pending
+          - approved
+          - denied
+      required:
+      - application_id
+      - status
+    AmlCheckStatusList:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AmlCheckStatus'
+          minItems: 0
+          maxItems: 200
+        next_cursor:
+          anyOf:
+          - *id001
+          - type: 'null'
+        allowed_actions:
+          type: array
+          items:
+            type: string
+            enum:
+            - refer_third_party_payment
+          minItems: 0
+          maxItems: 1
+      required:
+      - items
+      - next_cursor
+      - allowed_actions
+    AmlPaymentReferralRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        original_payment_id: *id001
+      required:
+      - original_payment_id
+    AmlPaymentReferralReceipt:
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          type: string
+          enum:
+          - received
+      required:
+      - status
     AmlActionRequest:
       type: object
       additionalProperties: false
