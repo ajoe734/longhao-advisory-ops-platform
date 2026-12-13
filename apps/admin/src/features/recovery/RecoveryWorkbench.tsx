@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { kinds, RecoveryApi, RecoveryProblem, states } from "./api";
 import type { CaseDetail, Input, Kind, Reason, State, Summary } from "./api";
@@ -7,6 +7,14 @@ import "./styles.css";
 
 const countStates = ["waiting", "unknown", "failed", "succeeded"] as const;
 const missing = "未取得";
+
+function rowId(row: Summary) {
+  return `recovery-${row.kind}-${row.id}`;
+}
+
+function queuePosition(list: HTMLDivElement) {
+  return { left: list.scrollLeft, top: list.scrollTop, x: window.scrollX, y: window.scrollY };
+}
 
 const readRoles: Record<Kind, string[]> = {
   signature: ["analyst_signer", "analyst_reviewer", "compliance_reviewer"],
@@ -32,8 +40,18 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
   const [selected, setSelected] = useState<Summary | null>(null);
   const [revision, setRevision] = useState(0);
   const title = useRef<HTMLHeadingElement>(null);
-  const opener = useRef<HTMLButtonElement>(null);
-  const refresh = useCallback(() => setRevision((current) => current + 1), []);
+  const list = useRef<HTMLDivElement>(null);
+  const position = useRef<ReturnType<typeof queuePosition> | null>(null);
+  const returnId = useRef<string | null>(null);
+  const refresh = useCallback(() => {
+    // A command may finish after the user has already returned to the queue.
+    const active = document.activeElement;
+    if (active?.matches("button.recovery-link") && list.current?.contains(active)) {
+      returnId.current = active.id;
+      position.current = queuePosition(list.current);
+    }
+    setRevision((current) => current + 1);
+  }, []);
   const load = useCallback((signal: AbortSignal) => {
     const params = new URLSearchParams();
     if (kind) params.set("kind", kind);
@@ -44,6 +62,38 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
     return api.list(params, signal);
   }, [api, kind, state, search, cursors, revision]);
   const data = useRecoveryData(load);
+
+  // Only a refresh of the same queue may resume a pending return.
+  useLayoutEffect(() => {
+    returnId.current = null;
+    position.current = null;
+  }, [api, kind, state, query, search, cursors]);
+
+  useLayoutEffect(() => {
+    if (selected || !returnId.current) return;
+    if (data.kind === "loading") {
+      // Do not take focus back if the user navigates while the list is absent.
+      const cancel = () => { returnId.current = null; };
+      document.addEventListener("focusin", cancel, { once: true });
+      return () => document.removeEventListener("focusin", cancel);
+    }
+    const button = data.kind === "ready" && document.getElementById(returnId.current);
+    const saved = position.current;
+    returnId.current = null;
+    position.current = null;
+    if (!button || !list.current?.contains(button)) {
+      title.current?.focus();
+      return;
+    }
+    button.focus({ preventScroll: !!saved });
+    if (saved) {
+      list.current.scrollLeft = saved.left;
+      list.current.scrollTop = saved.top;
+      if (window.scrollX !== saved.x || window.scrollY !== saved.y) {
+        window.scrollTo({ left: saved.x, top: saved.y, behavior: "instant" });
+      }
+    }
+  }, [selected, data.kind]);
 
   return <div className="provider-recovery">
     <header>
@@ -77,13 +127,17 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
       {data.kind === "loading" && <p role="status">載入異常佇列中…</p>}
       {data.kind === "error" && <p role="alert">{errorText(data.error)}</p>}
       {data.kind === "ready" && <>
-        {data.value.items.length > 0 ? <div className="recovery-scroll">
+        {data.value.items.length > 0 ? <div ref={list} className="recovery-scroll">
           <table className="data" aria-label="外部 provider 異常">
             <thead><tr><th scope="col">原物件</th><th scope="col">Provider</th><th scope="col">結果</th>
               <th scope="col">等待時間</th><th scope="col">最後回執</th></tr></thead>
             <tbody>{data.value.items.map((row) => <tr key={`${row.kind}:${row.id}`}>
-              <th scope="row"><button type="button" className="recovery-link" aria-expanded={selected?.id === row.id && selected.kind === row.kind}
-                onClick={(event) => { opener.current = event.currentTarget; setSelected(row); }}>
+              <th scope="row"><button type="button" id={rowId(row)} className="recovery-link" aria-expanded={selected?.id === row.id && selected.kind === row.kind}
+                onClick={() => {
+                  returnId.current = null;
+                  position.current = list.current && queuePosition(list.current);
+                  setSelected(row);
+                }}>
                 {kindLabel[row.kind]} <small>{row.id}</small>
               </button></th>
               <td>{row.provider ?? missing}</td><td><span className={`recovery-state ${row.state}`}>{stateLabel[row.state]}</span></td>
@@ -102,8 +156,8 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
     </section>
     {selected && <Detail key={`${selected.kind}:${selected.id}`} api={api} row={selected}
       onChanged={refresh} onClose={() => {
+        returnId.current = rowId(selected);
         setSelected(null);
-        (opener.current?.isConnected ? opener.current : title.current)?.focus();
       }} />}
   </div>;
 }
