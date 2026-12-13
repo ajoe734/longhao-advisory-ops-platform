@@ -5,11 +5,13 @@ import { isAllowed } from "./viewState";
 export function CorrectionWorkspace({
   original,
   replacement,
+  onLookup,
   onReload,
   onSubmit,
 }: {
   original: ViewState<Publication>;
   replacement: ViewState<Publication> | null;
+  onLookup: (id: string) => void;
   onReload: () => void;
   onSubmit: (replacementPublicationId: string, replacementReportVersionId: string, reasonCode: string) => void;
 }) {
@@ -25,11 +27,11 @@ export function CorrectionWorkspace({
   const originalPublication = original.value;
   const canCorrect = isAllowed(originalPublication.allowed_actions, "link_publication_correction");
   const replacementPublication =
-    replacement && (replacement.kind === "ready" || replacement.kind === "stale" || replacement.kind === "conflict") ? replacement.value : null;
+    replacement?.kind === "ready" ? replacement.value : null;
   // The replacement actually looked up must still be the one visible in the
   // input; editing the id after a lookup must not let a stale lookup result
   // (a different, already-validated publication) get submitted alongside it.
-  const replacementMatchesInput = replacementPublication !== null && replacementPublicationId.trim() === replacementPublication.id;
+  const replacementMatchesInput = replacementPublication !== null && replacementPublication.state === "published" && replacementPublication.id !== originalPublication.id && replacementPublicationId.trim() === replacementPublication.id;
 
   return (
     <main className="m08-stack">
@@ -82,6 +84,11 @@ export function CorrectionWorkspace({
           onChange={(event) => setReplacementPublicationId(event.target.value)}
           disabled={!canCorrect}
         />
+        <button type="button" disabled={!canCorrect || !replacementPublicationId.trim() || replacement?.kind === "loading"}
+          onClick={() => onLookup(replacementPublicationId.trim())}>查詢替代發布</button>
+        {replacement?.kind === "loading" && <p role="status">正在核對替代版本…</p>}
+        {replacement && ["error", "denied", "empty"].includes(replacement.kind) &&
+          <p role="alert">無法讀取替代發布，請核對 ID 與權限。</p>}
         <label htmlFor="correction-reason">更正理由</label>
         <input id="correction-reason" value={reasonCode} onChange={(event) => setReasonCode(event.target.value)} disabled={!canCorrect} maxLength={80} />
         <button type="submit" disabled={!canCorrect || !replacementMatchesInput || !reasonCode.trim()}>

@@ -59,10 +59,19 @@ class FakeEvidenceStore:
 
 
 @dataclass(frozen=True)
+class FrozenAudience:
+    kind: str
+    portfolio_ref: str
+    policy_sha256: str
+    candidates: tuple[AudienceCandidate, ...]
+
+
+@dataclass(frozen=True)
 class SignedBundle:
     consistent: bool
     bundle_manifest_sha256: str
     report_content_sha256: str
+    audience: FrozenAudience | None = None
 
 
 class ReportBundlePort(Protocol):
@@ -95,6 +104,7 @@ class FakeReportBundleRegistry:
 
     def __init__(self) -> None:
         self._manifests: dict[tuple[str, str], dict[str, str]] = {}
+        self._audiences: dict[tuple[str, str], FrozenAudience] = {}
         self._covered_content: dict[tuple[str, str, str], str] = {}
         self._failures: dict[tuple[str, str, str], str] = {}
 
@@ -107,6 +117,7 @@ class FakeReportBundleRegistry:
         content_sha256: str,
         report_content_sha256: str,
         bundle_manifest_sha256: str,
+        audience: FrozenAudience | None = None,
     ) -> str:
         if not isinstance(bundle_manifest_sha256, str) or len(bundle_manifest_sha256) != 64:
             raise ValueError("bundle_manifest_sha256 must be supplied from an M07 signature result")
@@ -123,6 +134,8 @@ class FakeReportBundleRegistry:
             or manifest["bundle_manifest_sha256"] != bundle_manifest_sha256
         ):
             raise ValueError("a report version must retain the one M07-signed manifest digest")
+        if audience is not None:
+            self._audiences.setdefault(manifest_key, audience)
         self._covered_content[(tenant_id, report_version_id, recommendation_version_id)] = content_sha256
         return manifest["bundle_manifest_sha256"]
 
@@ -145,6 +158,7 @@ class FakeReportBundleRegistry:
         if manifest is None or covered_content is None:
             raise NotFoundError("signed bundle was not registered for this recommendation version")
         return SignedBundle(
+            audience=self._audiences.get((tenant_id, report_version_id)),
             consistent=covered_content == expected_content_sha256,
             bundle_manifest_sha256=manifest["bundle_manifest_sha256"],
             report_content_sha256=manifest["report_content_sha256"],
@@ -159,6 +173,7 @@ class AudienceCandidate:
     entitlement_version: int
     eligible: bool
     reason_code: str
+    source_version: str = ""
 
 
 class EntitlementAudiencePort(Protocol):

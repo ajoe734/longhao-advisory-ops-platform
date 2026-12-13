@@ -114,7 +114,9 @@ class _JobPrep:
     fingerprint: str | None = None
     idempotency_key: str | None = None
     content_sha256: str | None = None
+    publication_id: str | None = None
     message_status: str | None = None
+    customer_id: str | None = None
 
 
 class LegendflowDeliveryService:
@@ -187,11 +189,14 @@ class LegendflowDeliveryService:
                     for (tenant, message_id), message in state.deliveries.items()
                     if tenant == context.tenant_id
                     and message.customer_id == context.customer_id
+                    and message.status not in {"suppressed", "expired"} and message.expires_at > now
                     and message.channel == "legendflow"
                     and message.created_at <= snapshot_at
                     and (tenant, message.publication_id) in state.publications
+                    and state.publications[tenant, message.publication_id].state != "withdrawn"
+                    and (tenant, state.publications[tenant, message.publication_id].report_version_id) not in state.revoked_signatures
                     and (not state_filter or state.publications[(tenant, message.publication_id)].state == state_filter)
-                    and self._currently_entitled(message.entitlement_id, context.tenant_id, now)
+                    and self._currently_entitled(message, context.tenant_id, now)
                     and (not cursor or message_id > cursor)
                 ),
                 key=lambda row: row[0],
@@ -225,11 +230,13 @@ class LegendflowDeliveryService:
             if (context.tenant_id, report_version_id) in state.revoked_signatures:
                 raise ForbiddenError("report access policy denied the request", code="report_access_signature_revoked")
             eligible = any(
-                report_version_id in state.publications[(tenant, message.publication_id)].report_version_ids
-                and self._currently_entitled(message.entitlement_id, context.tenant_id, now)
+                state.publications[(tenant, message.publication_id)].state == "published"
+                and report_version_id in state.publications[(tenant, message.publication_id)].report_version_ids
+                and self._currently_entitled(message, context.tenant_id, now)
                 for (tenant, _), message in state.deliveries.items()
                 if tenant == context.tenant_id
                 and message.customer_id == context.customer_id
+                and message.status not in {"suppressed", "expired"} and message.expires_at > now
                 and (tenant, message.publication_id) in state.publications
             )
             if not eligible:
@@ -417,10 +424,29 @@ class LegendflowDeliveryService:
                 key=lambda item: item.id,
             )
             page = rows[:limit]
+            items = {}
+            for message in page:
+                actions = self._delivery_actions(state, message, context)
+                item = message.to_api(actions)
+                item.update(entitlement_id=message.entitlement_id,
+                            entitlement_version=message.checked_entitlement_version,
+                            replaces_delivery_id=message.replaces_delivery_id, receipts=[])
+                if "redrive_delivery_event" in actions:
+                    job = state.jobs[context.tenant_id, state.job_by_message[context.tenant_id, message.id]]
+                    item["dead_letter"] = {"id": job.id, "version": job.version, "event_id": job.dead_letter_event_id}
+                items[message.id] = item
+            for (tenant, _), receipt in state.receipts.items():
+                if tenant == context.tenant_id and receipt.message_id in items:
+                    items[receipt.message_id]["receipts"].append({
+                        "id": receipt.id, "event_id": receipt.provider_event_id, "state": receipt.receipt_type,
+                        "occurred_at": wire_time(receipt.provider_occurred_at), "received_at": wire_time(receipt.received_at),
+                        "asset_id": receipt.provider_receipt_asset_id, "sha256": receipt.payload_sha256,
+                        "applied": receipt.applied,
+                    })
             self._audit(state, context, "list_deliveries", "delivery", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._delivery_actions(state, item, context)) for item in page],
+                    "items": list(items.values()),
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -487,6 +513,8 @@ class LegendflowDeliveryService:
             duplicate_id = state.receipt_index.get((context.tenant_id, key.provider, event_id))
             if duplicate_id:
                 existing = state.receipts[(context.tenant_id, duplicate_id)]
+                if existing.message_id != delivery_id or existing.payload_sha256 != canonical_hash(body):
+                    raise ConflictError("receipt event already bound to different content", code="receipt_event_conflict")
                 return _Outcome(
                     {"receipt_id": existing.id, "event_id": event_id, "status": "duplicate", "received_at": wire_time(existing.received_at), "correlation_id": correlation_id},
                     202, "delivery", delivery_id, None,
@@ -497,11 +525,16 @@ class LegendflowDeliveryService:
             if CHANNEL_PROVIDER_NAME.get(message.channel) != key.provider:
                 raise ValidationError("integration key provider does not match the delivery channel", code="receipt_provider_mismatch", field_name="key_id")
             payload_sha256 = canonical_hash(body)
+            if message.provider_message_ref and message.provider_message_ref != provider_message_ref:
+                raise ConflictError("receipt does not match the original delivery", code="receipt_reference_mismatch")
             changed = message.apply_receipt(provider_status, occurred_at)
+            if changed and provider_status == "failed":
+                message.last_error_code = "provider_failed"
             receipt = DeliveryReceiptRecord(
                 id=new_id(), tenant_id=context.tenant_id, message_id=delivery_id, provider=key.provider,
                 provider_event_id=event_id, receipt_type=provider_status, provider_occurred_at=occurred_at,
                 received_at=now, payload_sha256=payload_sha256, created_at=now, updated_at=now, applied=changed,
+                provider_receipt_asset_id=receipt_asset_id,
             )
             state.receipts[(context.tenant_id, receipt.id)] = receipt
             state.receipt_index[(context.tenant_id, key.provider, event_id)] = receipt.id
@@ -633,6 +666,8 @@ class LegendflowDeliveryService:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         expected_event_id = require_uuid(body["expected_event_id"], "expected_event_id")
         approved_by = require_uuid(body["approved_by"], "approved_by")
+        if approved_by != context.actor_id:
+            raise ForbiddenError("redrive approval must belong to the authenticated supervisor")
         if body["revalidate_entitlement"] is not True or body["revalidate_content_expiry"] is not True:
             raise ValidationError("redrive must request both revalidations", field_name="revalidate_entitlement")
         correlation_id = self._correlation(correlation_id)
@@ -646,7 +681,7 @@ class LegendflowDeliveryService:
             if job.status != "dead_letter":
                 error = ConflictError("only dead-letter jobs can be redriven", code="job_not_dead_letter")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            if job.dead_letter_event_id and job.dead_letter_event_id != expected_event_id:
+            if job.dead_letter_event_id != expected_event_id:
                 error = ConflictError("expected_event_id does not match the dead-lettered event", code="expected_event_id_mismatch")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             message = state.deliveries[(context.tenant_id, job.message_id)]
@@ -654,11 +689,12 @@ class LegendflowDeliveryService:
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "content_expired", reason_code)
                 error = ConflictError("message content has expired and cannot be redriven", code="content_expired_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            entitlement = self.entitlements.current(context.tenant_id, message.entitlement_id)
-            if entitlement.state not in _ACTIVE_ENTITLEMENT_STATES or entitlement.valid_until <= now:
+            if not self._currently_entitled(message, context.tenant_id, now):
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "entitlement_not_active", reason_code)
                 error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
+            if message.status != "failed":
+                raise ConflictError("only definitively failed messages may be retried", code="delivery_not_failed")
             job.status = "retry"
             job.next_attempt_at = now
             job.lease_owner = None
@@ -715,7 +751,11 @@ class LegendflowDeliveryService:
                         continue
                     try:
                         entitlement = self.entitlements.current(tenant_id, recipient.entitlement_id)
-                        entitled = entitlement.state in _ACTIVE_ENTITLEMENT_STATES and entitlement.valid_until > now
+                        entitled = (
+                            entitlement.customer_id == recipient.customer_id
+                            and entitlement.state in _ACTIVE_ENTITLEMENT_STATES and entitlement.valid_until > now
+                            and self.publications.permits(tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id)
+                        )
                         decision_id = entitlement.decision_id
                     except DependencyUnavailableError:
                         entitled, decision_id = False, None
@@ -724,7 +764,7 @@ class LegendflowDeliveryService:
                     projection = state.entitlements.get((tenant_id, recipient.entitlement_id))
                     blocked = projection is not None and (tenant_id, recipient.customer_id, projection.contract_id) in state.terminated_customers
                     replaces_delivery_id = (
-                        self._find_replaced_delivery(state, tenant_id, original_publication_id, recipient.recipient_id, channel)
+                        self._find_replaced_delivery(state, tenant_id, original_publication_id, recipient.customer_id, channel)
                         if original_publication_id
                         else None
                     )
@@ -735,12 +775,12 @@ class LegendflowDeliveryService:
                         rendered_sha256=snapshot.body_sha256, rendered_asset_id=snapshot.report_version_id,
                         provider_idempotency_key=key, expires_at=snapshot.valid_until,
                         read_capability=CHANNEL_READ_CAPABILITY.get(channel, "unknown"),
-                        last_authorized_at=now, checked_entitlement_version=None, last_entitlement_decision_id=decision_id,
+                        last_authorized_at=now, checked_entitlement_version=recipient.entitlement_version, last_entitlement_decision_id=decision_id,
                         replaces_delivery_id=replaces_delivery_id,
                     )
                     state.deliveries[(tenant_id, message.id)] = message
                     state.delivery_by_idempotency_key[(tenant_id, key)] = message.id
-                    if entitled and not blocked:
+                    if recipient.eligible and entitled and not blocked:
                         message.status = "queued"
                         job = DispatchJob(id=new_id(), tenant_id=tenant_id, version=1, created_at=now, updated_at=now, message_id=message.id, status="pending")
                         state.jobs[(tenant_id, job.id)] = job
@@ -748,7 +788,10 @@ class LegendflowDeliveryService:
                         created += 1
                     else:
                         message.status = "suppressed"
-                        message.suppression_reason = "contract_terminated" if blocked else "entitlement_not_active"
+                        message.suppression_reason = (
+                            recipient.eligibility_reason if not recipient.eligible else
+                            "contract_terminated" if blocked else "entitlement_not_active"
+                        )
                         attempt = DeliveryAttempt(
                             id=new_id(), tenant_id=tenant_id, message_id=message.id, attempt_no=1,
                             provider=CHANNEL_PROVIDER_NAME.get(channel, channel), outcome="rejected",
@@ -824,8 +867,8 @@ class LegendflowDeliveryService:
                 return _JobPrep(JobOutcome(job.id, message.id, "expired"))
 
             publication = state.publications.get((tenant_id, message.publication_id))
-            if publication is not None and publication.state == "withdrawn":
-                self._suppress(state, message, job, "publication_withdrawn", now, final_job_status="cancelled")
+            if publication is not None and publication.state in {"withdrawn", "corrected"}:
+                self._suppress(state, message, job, f"publication_{publication.state}", now, final_job_status="cancelled")
                 return _JobPrep(JobOutcome(job.id, message.id, "suppressed"))
             if publication is not None and (tenant_id, publication.report_version_id) in state.revoked_signatures:
                 self._suppress(state, message, job, "signature_revoked", now, final_job_status="cancelled")
@@ -849,8 +892,9 @@ class LegendflowDeliveryService:
 
             return _JobPrep(
                 None, message_id=message.id, entitlement_id=message.entitlement_id, channel=message.channel,
+                publication_id=message.publication_id,
                 fingerprint=fingerprint, idempotency_key=message.provider_idempotency_key,
-                content_sha256=message.rendered_sha256, message_status=message.status,
+                content_sha256=message.rendered_sha256, message_status=message.status, customer_id=message.customer_id,
             )
 
         prep = self.repository.atomic(prepare)
@@ -871,7 +915,9 @@ class LegendflowDeliveryService:
 
             return self.repository.atomic(unavailable)
 
-        if entitlement.state not in _ACTIVE_ENTITLEMENT_STATES or entitlement.valid_until <= now:
+        if (entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
+                or entitlement.valid_until <= now
+                or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
 
             def revoked(state: StoreState) -> JobOutcome:
                 job = state.jobs.get((tenant_id, job_id))
@@ -889,12 +935,10 @@ class LegendflowDeliveryService:
         # repository, an open DB transaction).
         if prep.message_status == "unknown":
             result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
-            if result.outcome == "unknown":
-                result = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
         else:
             result = self.channel_send.send(prep.channel, prep.fingerprint, prep.idempotency_key, prep.content_sha256)
-        if result.outcome in {"timeout", "unknown"}:
-            result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
+            if result.outcome in {"timeout", "unknown"}:
+                result = self.channel_send.lookup(prep.channel, prep.idempotency_key)
 
         def finalize(state: StoreState) -> JobOutcome:
             job = state.jobs.get((tenant_id, job_id))
@@ -936,10 +980,11 @@ class LegendflowDeliveryService:
             # Never regress a status that already advanced past "accepted".
             if message.status in {"queued", "unknown", "failed"}:
                 message.status = "unknown"
+                message.last_error_code = "provider_result_unknown"
             message.version += 1
             message.updated_at = now
             dead = self._fail_job(job, "provider_result_unknown", now)
-            if dead:
+            if message.status == "unknown":
                 self._emit_status_changed(state, message, correlation_id=new_id(), causation_id=None, now=now)
             return JobOutcome(job.id, message.id, "dead_letter" if dead else "unknown")
 
@@ -1136,12 +1181,14 @@ class LegendflowDeliveryService:
     def _etag(version: int) -> str:
         return f'"{version}"'
 
-    def _currently_entitled(self, entitlement_id: str, tenant_id: str, now: datetime) -> bool:
+    def _currently_entitled(self, message: Delivery, tenant_id: str, now: datetime) -> bool:
         try:
-            status = self.entitlements.current(tenant_id, entitlement_id)
+            status = self.entitlements.current(tenant_id, message.entitlement_id)
         except DependencyUnavailableError:
             return False
-        return status.state in _ACTIVE_ENTITLEMENT_STATES and status.valid_until > now
+        return (status.customer_id == message.customer_id and status.state in _ACTIVE_ENTITLEMENT_STATES
+                and status.valid_until > now and self.publications.permits(
+                    tenant_id, message.publication_id, message.customer_id, message.entitlement_id))
 
     @staticmethod
     def _feed_item(projection: PublicationProjection) -> dict[str, Any]:
@@ -1170,7 +1217,7 @@ class LegendflowDeliveryService:
         if self._has_role(context, {"delivery_supervisor"}):
             job_id = state.job_by_message.get((message.tenant_id, message.id))
             job = state.jobs.get((message.tenant_id, job_id)) if job_id else None
-            if job is not None and job.status == "dead_letter":
+            if job is not None and job.status == "dead_letter" and message.status == "failed":
                 actions.append("redrive_delivery_event")
         return sorted(set(actions))
 
@@ -1205,11 +1252,11 @@ class LegendflowDeliveryService:
         return None
 
     @staticmethod
-    def _find_replaced_delivery(state: StoreState, tenant_id: str, original_publication_id: str | None, recipient_id: str, channel: str) -> str | None:
+    def _find_replaced_delivery(state: StoreState, tenant_id: str, original_publication_id: str | None, customer_id: str, channel: str) -> str | None:
         if not original_publication_id:
             return None
         for (tenant, _), message in state.deliveries.items():
-            if tenant == tenant_id and message.publication_id == original_publication_id and message.recipient_id == recipient_id and message.channel == channel:
+            if tenant == tenant_id and message.publication_id == original_publication_id and message.customer_id == customer_id and message.channel == channel:
                 return message.id
         return None
 
@@ -1217,7 +1264,7 @@ class LegendflowDeliveryService:
         """Backfill ``replaces_delivery_id`` when the correction event arrives
         after the replacement publication has already been dispatched."""
         originals = {
-            (message.recipient_id, message.channel): message.id
+            (message.customer_id, message.channel): message.id
             for (tenant, _), message in state.deliveries.items()
             if tenant == tenant_id and message.publication_id == original_publication_id
         }
@@ -1226,7 +1273,7 @@ class LegendflowDeliveryService:
         for (tenant, _), message in state.deliveries.items():
             if tenant != tenant_id or message.publication_id != replacement_publication_id:
                 continue
-            original_id = originals.get((message.recipient_id, message.channel))
+            original_id = originals.get((message.customer_id, message.channel))
             if original_id is not None and message.replaces_delivery_id != original_id:
                 message.replaces_delivery_id = original_id
                 message.version += 1

@@ -348,3 +348,30 @@ def test_entry_cannot_set_supersedes_and_other_actions_require_it(m08, analyst):
             analyst, series["id"], version_body(REPORT_A, action="update"),
             expected_version=1, idempotency_key="version-validation-2",
         )
+
+
+def test_exclusive_correction_requires_same_frozen_owner(m08, analyst, analyst_reviewer):
+    from modules.publication.ports import FrozenAudience
+    from conftest import M07_MANIFEST_SHA256
+
+    ids = []
+    for index, (report, signature, customer) in enumerate(zip(
+        (REPORT_A, REPORT_B), (SIGNATURE_A, SIGNATURE_B), default_candidates(2), strict=True,
+    )):
+        series = create_series(m08["service"], analyst, f"owner-series-{index}", strategy=f"member-{index}").data
+        version = m08["service"].create_recommendation_version(
+            analyst, series["id"], version_body(report), expected_version=1, idempotency_key=f"owner-version-{index}",
+        ).data
+        stored = m08["repository"].snapshot().versions[TENANT, version["id"]]
+        m08["report_bundles"].register(
+            TENANT, report, stored.id, content_sha256=stored.content_sha256, report_content_sha256="a" * 64,
+            bundle_manifest_sha256=M07_MANIFEST_SHA256, audience=FrozenAudience("member", "portfolio", "a" * 64, (customer,)),
+        )
+        _publish(m08, series["id"], stored.id, report, signature)
+        ids.append(m08["repository"].snapshot().publications_by_version[TENANT, stored.id])
+    with pytest.raises(ConflictError) as denied:
+        m08["service"].link_publication_correction(
+            analyst_reviewer, ids[0], {"replacement_publication_id": ids[1], "replacement_report_version_id": REPORT_B,
+                                      "reason_code": "wrong_owner"}, expected_version=1, idempotency_key="wrong-owner",
+        )
+    assert denied.value.code == "correction_scope_mismatch"

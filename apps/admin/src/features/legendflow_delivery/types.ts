@@ -10,6 +10,12 @@ export interface Delivery {
   updated_at: string;
   allowed_actions: string[];
   publication_id: string;
+  entitlement_id?: string;
+  entitlement_version?: number | null;
+  replaces_delivery_id?: string | null;
+  dead_letter?: { id: string; version: number; event_id: string };
+  receipts?: Array<{ id: string; event_id: string; asset_id: string; sha256: string; state: string;
+    occurred_at: string; received_at: string; applied: boolean }>;
   customer_id: string;
   channel: DeliveryChannel;
   content_sha256: string;

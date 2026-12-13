@@ -1,5 +1,5 @@
 import type { Delivery, Page, ViewState } from "./types";
-import { isAllowed } from "./viewState";
+
 
 const STATE_LABELS: Record<Delivery["state"], string> = {
   queued: "已排隊",
@@ -40,7 +40,7 @@ export function DeliveryMonitor({
       )}
       {state.kind === "stale" && <aside role="status"><strong>資料可能已過期</strong><p>{state.message}</p></aside>}
       <header className="m09-panel">
-        <p className="m09-eyebrow">投遞監控表</p>
+        <button onClick={onReload}>更新回執</button><p className="m09-eyebrow">投遞監控表</p>
         <h1>通路交付</h1>
         <p>快照時間：{new Date(page.as_of).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}・共 {page.total_estimate ?? page.items.length} 筆</p>
       </header>
@@ -68,7 +68,7 @@ export function DeliveryMonitor({
             <tbody>
               {page.items.map((delivery) => (
                 <tr key={delivery.id}>
-                  <td>{delivery.publication_id}</td>
+                  <td>{delivery.publication_id}<br />交付 {delivery.id}</td>
                   <td>{delivery.customer_id.slice(0, 8)}…</td>
                   <td>{delivery.channel}</td>
                   <td>
@@ -87,20 +87,7 @@ export function DeliveryMonitor({
                   <td>{delivery.provider_message_ref ?? "未提供"}</td>
                   <td>{delivery.last_error_code ?? "—"}</td>
                   <td>
-                    <button
-                      disabled={
-                        !isAllowed(delivery.allowed_actions, "reconcile_delivery") &&
-                        !isAllowed(delivery.allowed_actions, "redrive_delivery_event")
-                      }
-                      title={
-                        !isAllowed(delivery.allowed_actions, "reconcile_delivery") &&
-                        !isAllowed(delivery.allowed_actions, "redrive_delivery_event")
-                          ? "目前狀態或角色不允許對帳或重驅"
-                          : undefined
-                      }
-                      onClick={() => onSelect(delivery)}
-                    >
-                      查看對帳/重驅
+                    <button title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
                     </button>
                   </td>
                 </tr>
