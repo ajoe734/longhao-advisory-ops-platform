@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from dataclasses import replace
 from decimal import Decimal
 from typing import Callable, TypeVar
 
@@ -28,6 +29,21 @@ def unique(rows: tuple[T, ...], identity: Callable[[T], object]) -> tuple[list[T
         else:
             found[key] = row
     return list(found.values()), conflict
+
+
+def period_costs(inputs, period):
+    # Import row IDs can change on replay. A document revision with different
+    # economics must be reconciled before any of its allocations can be used.
+    scoped = tuple(row for row in inputs if period.contains(row.at))
+    rows, conflict = unique(scoped, lambda row: row.id)
+    documents = {}
+    for row in rows:
+        ref = row.evidence
+        key = (ref.module, ref.resource, ref.id)
+        original = documents.setdefault(key, row)
+        if original != replace(row, id=original.id) or ref.at > period.as_of:
+            conflict = True
+    return list(documents.values()), conflict
 
 
 def allocate(cost: CostInput) -> dict[str, Decimal]:
@@ -118,13 +134,11 @@ class AnalyticsService:
     def economics(self, principal: Principal, start, end, mode, as_of) -> dict:
         facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
         inputs = facts.economy(str(principal.tenant_id), period)
-        ledger, ledger_conflict = unique(inputs.ledger, lambda row: (row.kind, row.id))
-        costs, cost_conflict = unique(inputs.costs, lambda row: row.id)
+        ledger, ledger_conflict = unique(tuple(row for row in inputs.ledger if period.contains(row.at)), lambda row: (row.kind, row.id))
+        costs, cost_conflict = period_costs(inputs.costs, period)
         gaps = list(inputs.gaps)
         if ledger_conflict or cost_conflict:
             gaps.append("同一來源識別碼出現不同金額或歸屬，待對帳。")
-        ledger = [row for row in ledger if period.contains(row.at)]
-        costs = [cost for cost in costs if period.contains(cost.at)]
         currency_set = {row.currency for row in ledger} | {row.currency for row in costs}
         currency = next(iter(currency_set)) if len(currency_set) == 1 else None
         if len(currency_set) > 1:
@@ -145,6 +159,9 @@ class AnalyticsService:
         all_categories = {cost.category for cost, _ in allocations}
         if not set(CATEGORIES) <= all_categories:
             gaps.append("五類必要成本尚未完整歸集。")
+        missing_income = set(CHAINS) - {row.chain for row in ledger if row.kind == "recognized"}
+        if missing_income or "recognized" not in inputs.complete_ledger_kinds:
+            gaps.append("三條服務鏈須各有收入認列證據，零收入也需明確記錄。")
         complete = not gaps and currency is not None and "recognized" in inputs.complete_ledger_kinds
         currency_ok = currency is not None and not ledger_conflict
         consolidated = {
@@ -157,7 +174,8 @@ class AnalyticsService:
             attributable = currency_ok and (not any(row.chain is None for row in ledger) or bool(own))
             flows = {
                 kind: decimal_wire(sum((row.amount for row in own if row.kind == kind), ZERO))
-                if attributable and kind in inputs.complete_ledger_kinds and not any(
+                if attributable and kind in inputs.complete_ledger_kinds
+                and not (kind == "recognized" and chain in missing_income) and not any(
                     row.chain is None and row.kind == kind for row in ledger
                 ) else None for kind in KINDS
             }

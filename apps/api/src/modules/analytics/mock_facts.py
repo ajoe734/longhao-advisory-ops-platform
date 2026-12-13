@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 
 from .domain import CHAINS, TAIPEI, ZERO, CostInput, Dataset, EconomyInput, Evidence, LedgerRow, Period, Sample
-from .service import KINDS, allocate
+from .service import KINDS, allocate, period_costs
 
 VERSION = "mock-three-service-chains-2026-12-v1"
 START = datetime(2026, 12, 2, 9, tzinfo=TAIPEI)
@@ -92,9 +92,7 @@ class MockFacts:
         ledger = self.economy(tenant, period)
         if not period.contains(START):
             return Dataset(VERSION)
-        from .service import unique
-
-        costs, conflict = unique(ledger.costs, lambda item: item.id)
+        costs, conflict = period_costs(ledger.costs, period)
         if conflict:
             return Dataset(VERSION, gaps=("合成成本來源內容衝突。",))
         splits = [(item, allocate(item)) for item in costs]

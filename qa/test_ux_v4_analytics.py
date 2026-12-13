@@ -245,3 +245,33 @@ def test_live_m09_delivered_receipt_counts_once_and_can_be_traced(module_world):
     assert [source["resource"] for source in recipient["sources"]] == [
         "audience_recipient", "delivery_entitlement_check", "delivery", "delivery_attempt", "delivery_receipt",
     ]
+
+
+@pytest.mark.parametrize("change", ["alias", "conflicting_amount", "missing_recognition", "outside_period"])
+def test_source_identity_and_period_control_three_chain_totals(change):
+    from modules.analytics.mock_facts import MockFacts, START
+    from modules.analytics.service import AnalyticsService
+
+    class Replay(MockFacts):
+        def economy(self, tenant, period):
+            data = super().economy(tenant, period)
+            study = data.costs[0]
+            if change == "missing_recognition":
+                return replace(data, ledger=tuple(row for row in data.ledger
+                               if (row.kind, row.chain) != ("recognized", "guided_member")))
+            replay = replace(study, id="second-import")
+            if change == "conflicting_amount":
+                replay = replace(replay, amount=Decimal("1"))
+            if change == "outside_period":
+                replay = replace(study, at=START - timedelta(days=10), amount=Decimal("1"))
+            return replace(data, costs=(*data.costs, replay))
+
+    principal = PERSONAS_BY_KEY["finance-operator"].principal()
+    facts = Replay(str(principal.tenant_id))
+    result = AnalyticsService(facts, facts, clock=lambda: START + timedelta(days=31)).economics(
+        principal, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
+    if change in {"conflicting_amount", "missing_recognition"}:
+        assert result["state"] == "unavailable" and result["contribution"] is None and result["gaps"]
+    else:
+        assert result["cost_totals"]["shared_research"] == "300.01"
+        assert result["contribution"] == "4999.99"
