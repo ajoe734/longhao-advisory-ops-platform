@@ -6287,6 +6287,24 @@ def agent_dispatch_loads(
     return loads
 
 
+def _ready_dispatch_must_wait(
+    state: dict[str, Any],
+    task_id: str,
+    task: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+    agent_name: str,
+    busy_task_ids: set[str],
+) -> bool:
+    """Preemption and enqueue must respect the same task locks and retry timers."""
+    if str(task.get("status") or "").lower() == "acceptance" and task_id in busy_task_ids:
+        return True
+    # Only hash tasks with an unexpired wait. New evidence can end it early.
+    return redispatch_is_deferred(
+        state.get("workers", {}), task_id, agent_name,
+        current_fingerprint=lambda: material_task_fingerprint(task, task_map),
+    )
+
+
 def higher_priority_ready_task_exists(
     config: dict[str, Any],
     worker: dict[str, Any],
@@ -6304,9 +6322,6 @@ def higher_priority_ready_task_exists(
     current_task_id = str(worker.get("task_id") or "")
     settings = ready_dispatch_settings(config)
     policy = ReadyDispatchPolicy.from_config(config)
-    schema = config.get("schema", {})
-    owner_field = schema.get("assignee_field", "owner")
-    reviewer_field = schema.get("reviewer_field", "reviewer")
     active_task_agents: set[tuple[str, str]] = set()
     pending_task_agents: set[tuple[str, str]] = set()
     if state is not None:
@@ -6325,6 +6340,7 @@ def higher_priority_ready_task_exists(
         if lane_load < lane_capacity:
             return False
         _active_agents, active_task_agents = active_worker_indexes(state, normalized_active_statuses)
+        busy_task_ids = {task_id for task_id, _ in active_task_agents | pending_task_agents}
 
     for task_id, task in task_map.items():
         if task_id == current_task_id:
@@ -6340,15 +6356,12 @@ def higher_priority_ready_task_exists(
             continue
         if not task_is_dispatch_eligible_for_agent(task, agent_name):
             continue
-        if state is not None and task_waiting_on_chair_reassignment(
-            state,
-            task,
-            reason=candidate_reason,
-            target_agent=agent_name,
-        ):
-            continue
-        if candidate_priority < current_priority:
-            return True
+        if state is not None:
+            if _ready_dispatch_must_wait(state, task_id, task, task_map, agent_name, busy_task_ids):
+                continue
+            if task_waiting_on_chair_reassignment(state, task, reason=candidate_reason, target_agent=agent_name):
+                continue
+        return True
 
     return False
 
@@ -9245,8 +9258,7 @@ def dispatch_ready_tasks(
     pending_agents, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
     active_agent_counts = active_worker_agent_counts(state, active_statuses)
     pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-    active_task_ids = {task_id for task_id, _agent_id in active_task_agents if task_id}
-    pending_task_ids = {task_id for task_id, _agent_id in pending_task_agents if task_id}
+    busy_task_ids = {task_id for task_id, _ in active_task_agents | pending_task_agents}
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     helper_settings = helper_claim_settings(config)
     seen = state.setdefault("seen_event_keys", {})
@@ -9259,8 +9271,7 @@ def dispatch_ready_tasks(
         pending_event_keys.add(event_key)
         pending_agents.add(agent_id)
         pending_task_agents.add((task_id, agent_id))
-        pending_task_ids.add(task_id)
-        active_task_ids.add(task_id)
+        busy_task_ids.add(task_id)
         pending_agent_counts[agent_id] = pending_agent_counts.get(agent_id, 0) + 1
         priority = dispatch_reason_priority(reason)
         if priority is not None:
@@ -9302,21 +9313,13 @@ def dispatch_ready_tasks(
                 task_id = str(task.get(task_id_field) or "")
                 if not task_id:
                     continue
-                # Hash only a task for which an earlier attempt still owns a timer.
-                # Changes in evidence, scope, identity or dependencies are actionable;
-                # progress notes alone are not.
-                if redispatch_is_deferred(
-                    state.get("workers", {}), task_id, target_agent,
-                    current_fingerprint=lambda: material_task_fingerprint(task, task_map),
-                ):
-                    continue
                 task_status = str(task.get("status") or "").lower()
                 task_owner = task.get(owner_field)
                 task_reviewer = task.get(reviewer_field)
 
                 if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
                     continue
-                if task_status == "acceptance" and (task_id in active_task_ids or task_id in pending_task_ids):
+                if _ready_dispatch_must_wait(state, task_id, task, task_map, target_agent, busy_task_ids):
                     continue
                 if task.get("non_dispatchable") or task.get("dispatch_hold_reason"):
                     continue
@@ -9346,8 +9349,7 @@ def dispatch_ready_tasks(
                 helper_claim_plan = None
                 if (
                     task_status in helper_claim_allowed_statuses
-                    and task_id not in active_task_ids
-                    and task_id not in pending_task_ids
+                    and task_id not in busy_task_ids
                     and not task_waiting_on_chair_reassignment(state, task, reason=reason or "", target_agent=target_agent)
                 ):
                     helper_claim_plan = proactive_claim_plan_for_idle_agent(
