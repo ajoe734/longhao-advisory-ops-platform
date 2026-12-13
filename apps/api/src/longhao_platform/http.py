@@ -11,6 +11,10 @@ from fastapi.staticfiles import StaticFiles
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.analytics.http import analytics_router
+from modules.analytics.mock_facts import MockFacts
+from modules.analytics.module_facts import ModuleFacts
+from modules.analytics.service import AnalyticsService
 from longhao_platform.work_items import list_work_items
 from modules.compliance.entrypoints import dependency as service_capability_dependency
 from modules.people.http import people_router
@@ -155,6 +159,10 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
             ]
         }
 
+    world = existing_world(runtime)
+    analytics = AnalyticsService(ModuleFacts(lambda: existing_world(runtime), runtime.store), MockFacts(world.tenant_id if world else None))
+    app.include_router(analytics_router(analytics, current_principal), prefix="/api/v1")
+
     @app.get("/api/v1/work-items", tags=["shared-workspace"])
     async def work_items(request: FastAPIRequest, principal: Principal = Depends(current_principal)):
         """Role-filtered shell read model; module commands remain module-owned."""
@@ -171,7 +179,15 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         app.include_router(create_recovery_router(runtime, world), prefix="/api/v1")
         from modules.research.http import create_router as create_research_router
 
+        if getattr(runtime, "decision_inbox", None) is not None:
+            world.modules["M05"].services["delivery_decisions"] = runtime.decision_inbox
         app.include_router(create_research_router(runtime, world), prefix="/api/v1")
+
+    world = existing_world(runtime)
+    if world is not None and {"M01", "M02"} <= world.modules.keys():
+        from modules.subscriptions.http import install as install_subscriptions
+
+        app.include_router(install_subscriptions(runtime, world), prefix="/api/v1")
 
     admin_dist = runtime.config.admin_root
     if admin_dist.is_dir() and (admin_dist / "index.html").is_file():

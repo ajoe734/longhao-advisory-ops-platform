@@ -36,6 +36,8 @@ def _context_resolver(runtime: Any):
         principal: Principal = runtime.authenticator.authenticate(
             PlatformRequest(request.method, request.url.path, dict(request.headers))
         )
+        if not principal.enabled:
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED")
         if principal.actor_type == "service":
             principal_type = "service"
         elif principal.actor_type == "customer":
@@ -96,7 +98,9 @@ def register(runtime: Any) -> None:
         from modules.matching.synthetic import SyntheticMatchingInputs
 
         matching_inputs = SyntheticMatchingInputs(world, repository)
-        matching = MatchingService(repository, matching_inputs)
+        matching = MatchingService(
+            repository, matching_inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
+        )
         binding = world.modules[MODULE_ID]
         binding.services.update(matching_inputs=matching_inputs, matching=matching)
 

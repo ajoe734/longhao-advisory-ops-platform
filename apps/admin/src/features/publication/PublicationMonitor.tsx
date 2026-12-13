@@ -18,11 +18,13 @@ export function PublicationMonitor({
   onWithdraw,
   onLinkCorrection,
   onOpenReportVersion,
+  onDeliveries,
 }: {
   state: ViewState<Page<Publication>>;
   onReload: () => void;
   onWithdraw: (publication: Publication) => void;
   onLinkCorrection: (publication: Publication) => void;
+  onDeliveries?: (id: string) => void;
   onOpenReportVersion: (versionId: string) => void;
 }) {
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入發布監控…</p></main>;
@@ -61,12 +63,22 @@ export function PublicationMonitor({
             const canCorrect = isAllowed(publication.allowed_actions, "link_publication_correction");
             return (
               <tr key={publication.id}>
-                <td>{publication.id}</td>
+                <td>{publication.id}
+                  <details><summary>簽署與受眾快照</summary>
+                    <p>報告版本 {publication.report_version_id}</p>
+                    <p>簽署 {publication.signature_id}</p>
+                    <p>快照 {publication.audience_snapshot_id}</p>
+                    {publication.audience && <p>{publication.audience.rule_version} · {publication.audience.snapshot_sha256}</p>}
+                  </details>
+                </td>
                 <td>
                   <span className={`m08-badge ${publication.state}`}>{STATE_LABEL[publication.state]}</span>
                   {publication.withdrawal_reason_code && <span> · 理由：{publication.withdrawal_reason_code}</span>}
                 </td>
-                <td>{publication.recipient_count}</td>
+                <td>{publication.audience?.portfolio_ref || "共用研究"}
+                  <p>符合 {publication.recipient_count} 人 · 停止 {publication.audience?.stopped ?? "未提供"}</p>
+                  {onDeliveries && <button onClick={() => onDeliveries(publication.id)}>追蹤逐會員交付</button>}
+                </td>
                 <td>{publication.published_at ? new Date(publication.published_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" }) : "尚未發布"}</td>
                 <td>
                   <button onClick={() => onOpenReportVersion(publication.report_version_id)}>開啟發布報告</button>{" "}

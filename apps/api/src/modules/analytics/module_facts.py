@@ -1,0 +1,611 @@
+"""Read-only adapters for the actual module stores bound in SyntheticWorld."""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Callable
+from uuid import UUID
+
+from longhao_platform.types import Principal
+
+from .domain import (
+    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
+    Period, Sample, local_date_time,
+)
+
+from .portfolio import decisions, matching
+
+SERVICE_CHAIN = {
+    "model_signal_subscription": "online_model",
+    "STANDARD_ADVISORY": "standard_advisory",
+    "GUIDED_ADVISORY": "guided_member",
+    "dedicated_member_portfolio": "guided_member",
+}
+
+
+def invoice_chain(line):
+    # CRM's demo online offer and the standard UC04 plan share a service
+    # code. Require the fixed quote to disambiguate those two synthetic terms.
+    if line.service_code == "RESEARCH_ACCESS":
+        from modules.crm.synthetic_sources import OFFERS
+        from modules.subscriptions.service import PLANS
+
+        total = line.untaxed_amount + line.tax_amount
+        return {Decimal(OFFERS["online"].amount): "online_model",
+                Decimal(PLANS["standard_member"].amount): "standard_advisory"}.get(total)
+    return SERVICE_CHAIN.get(line.service_code)
+
+
+MISSING = {
+    "same_source_upgrade_rate": "沒有可核對的來源規則與成熟升級指派。",
+    "rule_conversion_rate": "沒有可核對的規則版本與成熟有效候選。",
+    "service_cost_per_customer": "尚缺完整成本清冊及可核對的同期有效服務戶。",
+}
+
+
+def scoped(items, tenant):
+    return [item for (owner, _), item in items.items() if owner == tenant and item.tenant_id == tenant]
+
+
+def record(module, resource, item, at=None, *, link=None, roles=frozenset()):
+    identifier = item.event_id if hasattr(item, "event_id") else item.id
+    return Evidence(module, resource, identifier, at or item.created_at, str(getattr(item, "version", 1)), link, roles)
+
+
+def mins(start, end):
+    return Decimal(str((end - start).total_seconds())) / 60
+
+
+class ModuleFacts:
+    def __init__(self, world: Callable[[], Any], store=None):
+        self.store = store
+        self.world = world
+
+    def _read(self, tenant, module, action):
+        world = self.world()
+        binding = world.modules.get(module) if world is not None and tenant == world.tenant_id else None
+        return binding.repository.read(action) if binding is not None else None
+
+    @staticmethod
+    def _absent(module):
+        return Dataset(f"{module}-unavailable", gaps=(f"{module} 尚無本租戶的可讀來源。",))
+
+    def metric(self, tenant: str, identifier: str, period: Period, principal: Principal) -> Dataset:
+        if identifier in {"eligible_match_rate", "recommendation_acceptance_rate"}:
+            workspaces = self._read(tenant, "M03", lambda state: {
+                customer: workspace for (owner, customer), workspace in state.matching_workspaces.items() if owner == tenant
+            })
+            if workspaces is None:
+                return self._absent("M03")
+            subscriptions = self.world().service("M02", "subscriptions")
+            acceptance = identifier == "recommendation_acceptance_rate"
+            if acceptance and subscriptions is None:
+                return self._absent("M02")
+            return matching(workspaces, subscriptions, tenant, period, acceptance)
+        if identifier in {"signal_processing_time", "research_basis_completeness"}:
+            world = self.world()
+            inbox = world.service("M05", "delivery_decisions") if world and world.tenant_id == tenant else None
+            if not inbox:
+                return self._absent("M05")
+            cases = inbox.repository.read(lambda state: {
+                key: case for key, case in state.cases.items() if case.source.visible_to(principal)
+            })
+            reports = self._read(tenant, "M07", lambda state: (
+                scoped(state.versions, tenant), {row.id: row for row in scoped(state.signatures, tenant)}
+            ))
+            published = self._read(tenant, "M08", lambda state: scoped(state.publications, tenant))
+            if reports is None or published is None:
+                return self._absent("M07／M08")
+            by_report = defaultdict(list)
+            for row in published:
+                by_report[row.report_version_id].append(row)
+            return decisions(cases, *reports, by_report, period, identifier == "research_basis_completeness")
+        if identifier in {"automatic_reconciliation_rate", "refund_completion_time"}:
+            read = self._reconciliation if identifier == "automatic_reconciliation_rate" else self._refunds
+            return self._read(tenant, "M14", lambda state: read(state, tenant, period)) or self._absent("M14")
+        if identifier == "valid_delivery_rate":
+            return self._delivery(tenant, period)
+        if identifier == "renewal_rate":
+            entitlements = self._read(tenant, "M02", lambda state: scoped(state.entitlements, tenant))
+            if entitlements is None:
+                return self._absent("M02")
+            return self._read(tenant, "M10", lambda state: self._renewal(
+                state, tenant, period, entitlements)) or self._absent("M10")
+        if identifier in {"same_source_upgrade_rate", "rule_conversion_rate"}:
+            return self._read(tenant, "M10", lambda state: self._crm(state, tenant, identifier, period)) or self._absent("M10")
+        if identifier == "service_cost_per_customer":
+            statement = self._statement(tenant, period)
+            if statement:
+                return self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
+            return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
+        if identifier == "audit_evidence_time" and self.store is not None:
+            return self._audit(tenant, str(principal.actor_id), period)
+        if identifier == "unknown_resolution_time":
+            return self._recovery(tenant, principal, period)
+        return self._absent("M14")
+
+    def _audit(self, tenant, actor, period):
+        from modules.audit.service import CREATE, PLAN
+
+        rows, gaps = [], set()
+        for entry in self.store.audits(UUID(tenant)):
+            if entry.action != f"m14.{CREATE}" or entry.outcome != "success":
+                continue
+            aggregate = self.store.aggregate(UUID(tenant), PLAN, entry.resource_id)
+            if not aggregate:
+                continue
+            plan = aggregate.state
+            if plan["tenant_id"] != tenant or actor not in (plan["lead_id"], plan["reviewer_id"]):
+                continue
+            start = datetime.fromisoformat(plan["created_at"])
+            if not period.contains(start):
+                continue
+            ref = Evidence("M14", PLAN, plan["id"], start, plan["scope_sha256"])
+            pack = plan["evidence_pack"]
+            ready = datetime.fromisoformat(pack["ready_at"]) if pack else None
+            if not ready or ready > period.as_of:
+                rows.append(Sample(plan["id"], start, ZERO, ZERO, (ref,), state="pending"))
+            elif (ready < start or pack["scope_sha256"] != plan["scope_sha256"]
+                  or not pack["sample_ids"] or pack["sample_ids"] != [row["id"] for row in plan["samples"]]):
+                gaps.add("證據包範圍、樣本或就緒時間不一致。")
+            else:
+                sealed = Evidence("M14", "evidence_pack", plan["id"], ready, pack["sha256"])
+                rows.append(Sample(plan["id"], start, mins(start, ready), Decimal(1), (ref, sealed)))
+        return Dataset("m14-assigned-plan-v1", tuple(rows), tuple(gaps))
+
+    @staticmethod
+    def _reconciliation(state, tenant, period):
+        samples = []
+        gaps = []
+        imports = scoped(state.settlement_imports, tenant)
+        for batch in imports:
+            at = local_date_time(batch.settlement_date)
+            if batch.created_at > period.as_of or not period.contains(at):
+                continue
+            refs = (record("M14", "settlement_import", batch, link="/finance/reconciliation",
+                           roles=frozenset({"finance_operator"})),)
+            total = batch.matched_count + batch.exception_count
+            if batch.status not in {"matched", "exceptions"} or total != batch.declared_count:
+                gaps.append("至少一筆結算匯入未完成或交易筆數待核對。")
+                samples.append(Sample(batch.id, at, ZERO, ZERO, refs, state="pending"))
+                continue
+            samples.append(Sample(batch.id, at, Decimal(batch.matched_count), Decimal(total), refs))
+        return Dataset("m14-settlement-import-v1", tuple(samples), tuple(dict.fromkeys(gaps)))
+
+    @staticmethod
+    def _refunds(state, tenant, period):
+        events = {event.payload["refund_id"]: event for event in scoped(state.outbox, tenant)
+                  if event.event_type == "finance.refund_confirmed" and event.occurred_at <= period.as_of}
+        rows = []
+        gaps = []
+        approvals = {row.aggregate_id: row for row in state.audit_events
+                     if row.tenant_id == tenant and row.aggregate_type == "refund"
+                     and row.action == "m14.approve_refund" and row.outcome == "success"
+                     and row.occurred_at <= period.as_of}
+        for item in scoped(state.refunds, tenant):
+            if not period.contains(item.created_at):
+                continue
+            source = record("M14", "refund_request", item, link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"}))
+            refs = (source,)
+            approval = approvals.get(item.id)
+            if approval and item.approved_by and item.approved_by == approval.actor_id:
+                refs += (record("M14", "refund_approval", approval, approval.occurred_at),)
+            confirmed = item.confirmed_at
+            if confirmed and confirmed <= period.as_of:
+                event = events.get(item.id)
+                if event is None or confirmed < item.created_at:
+                    gaps.append("退款完成時間或外部確認事件待核對。")
+                    rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
+                    continue
+                evidence = record("M14", "finance.refund_confirmed", event, event.occurred_at)
+                rows.append(Sample(item.id, item.created_at, mins(item.created_at, confirmed), Decimal(1), (*refs, evidence)))
+            elif item.status not in {"rejected", "failed"} or item.updated_at > period.as_of:
+                rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
+            else:
+                rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="excluded"))
+        return Dataset("m14-refund-confirmation-v2", tuple(rows), tuple(dict.fromkeys(gaps)))
+
+    def _delivery(self, tenant, period):
+        audiences = self._read(tenant, "M08", lambda state: (
+            scoped(state.publications, tenant), scoped(state.recipients, tenant), scoped(state.snapshots, tenant),
+        ))
+        delivery = self._read(tenant, "M09", lambda state: (
+            scoped(state.deliveries, tenant), scoped(state.receipts, tenant), scoped(state.attempts, tenant),
+        ))
+        if audiences is None or delivery is None:
+            return self._absent("M08／M09")
+        publications, recipients, snapshots = audiences
+        messages, receipt_rows, attempt_rows = delivery
+        grouped = defaultdict(list)
+        accepted_attempts = defaultdict(list)
+        deliveries = defaultdict(list)
+        receipts = defaultdict(list)
+        for recipient in recipients:
+            grouped[recipient.snapshot_id].append(recipient)
+        for message in messages:
+            if message.created_at <= period.as_of:
+                deliveries[message.recipient_id].append(message)
+        for attempt in attempt_rows:
+            if attempt.outcome == "accepted" and attempt.finished_at and attempt.finished_at <= period.as_of:
+                accepted_attempts[attempt.message_id].append(attempt)
+        for receipt in receipt_rows:
+            if (receipt.applied and receipt.receipt_type == "delivered"
+                    and receipt.received_at <= period.as_of and receipt.provider_occurred_at <= period.as_of):
+                receipts[receipt.message_id].append(receipt)
+        versions = set()
+        snapshots_by_id = {snapshot.id: snapshot for snapshot in snapshots}
+        rows = []
+        gaps = []
+        for publication in publications:
+            at = publication.published_at
+            if not at or not period.contains(at):
+                continue
+            snapshot = snapshots_by_id.get(publication.audience_snapshot_id)
+            members = [row for row in grouped[publication.audience_snapshot_id] if row.publication_id == publication.id]
+            if (snapshot is None or snapshot.publication_id != publication.id or snapshot.evaluated_at > period.as_of
+                    or len({row.customer_id for row in members}) != len(members)
+                    or snapshot.recipient_count != len(members) or publication.recipient_count != len(members)):
+                gaps.append("發布的應交付快照與會員數不一致，待核對。")
+                continue
+            if snapshot.rule_version == "subscription:v1":
+                expected = [(c.customer_id, c.entitlement_id, c.entitlement_version)
+                            for c in snapshot.candidates if c.eligible]
+                actual = [(m.customer_id, m.entitlement_id, m.entitlement_version) for m in members]
+                if (not publication.audience or publication.audience["snapshot_sha256"] != snapshot.snapshot_sha256
+                        or sorted(expected) != sorted(actual)):
+                    gaps.append("訂閱快照與實際應送權益版本不一致。")
+                    continue
+            versions.add(snapshot.rule_version)
+            for member in members:
+                ref = record("M08", "audience_recipient", member)
+                eligible = [message for message in deliveries[member.id] if (
+                    message.publication_id == publication.id and message.customer_id == member.customer_id
+                    and message.entitlement_id == member.entitlement_id
+                )]
+                qualified = [
+                    (message, attempt, receipt)
+                    for message in eligible for attempt in accepted_attempts[message.id] for receipt in receipts[message.id]
+                    if (message.checked_entitlement_version is not None or message.last_entitlement_decision_id)
+                    and message.last_authorized_at is not None and attempt.provider_message_id == message.provider_message_ref
+                    and at <= message.last_authorized_at <= attempt.finished_at <= receipt.provider_occurred_at <= message.expires_at
+                ]
+                if qualified:
+                    message, attempt, receipt = min(qualified, key=lambda item: (item[2].provider_occurred_at, item[2].id))
+                    authorization = Evidence(
+                        "M09", "delivery_entitlement_check", message.last_entitlement_decision_id or message.id,
+                        message.last_authorized_at, str(message.checked_entitlement_version or "m09-decision-ref-v1"),
+                    )
+                    evidence = (
+                        ref, authorization, record("M09", "delivery", message, link="/deliveries", roles=DELIVERY),
+                        record("M09", "delivery_attempt", attempt, attempt.finished_at),
+                        record("M09", "delivery_receipt", receipt, receipt.provider_occurred_at),
+                    )
+                    rows.append(Sample(member.id, at, Decimal(1), Decimal(1), evidence))
+                else:
+                    evidence = (ref,) + tuple(record("M09", "delivery", message, link="/deliveries", roles=DELIVERY) for message in eligible)
+                    pending = not eligible or any(message.status not in {"failed", "expired", "suppressed"}
+                                                  or message.updated_at > period.as_of for message in eligible)
+                    rows.append(Sample(member.id, at, ZERO, Decimal(1), evidence, state="pending" if pending else "observed"))
+        return Dataset("m08/m09:" + ("+".join(sorted(versions)) or "audience-v1"), tuple(rows), tuple(dict.fromkeys(gaps)))
+
+    @staticmethod
+    def _crm(state, tenant, identifier, period):
+        if state.source_assignments:
+            data = ModuleFacts._assigned(state, tenant, identifier, period)
+            if data.samples or data.gaps:
+                return data
+        # Legacy opportunity status is an observation, not the UX4 mature denominator.
+        kinds = {"same_source_upgrade_rate": {"upgrade"}, "rule_conversion_rate": {"new", "renewal", "upgrade"}}[identifier]
+        rows = [Sample(item.id, item.created_at, ZERO, ZERO,
+                       (record("M10", "opportunity", item, link=f"/crm/opportunities/{item.id}",
+                               roles=frozenset({"sales_supervisor"})),), group="歷史機會（未具比較口徑）", state="diagnostic")
+                for item in scoped(state.opportunities, tenant) if item.kind in kinds and period.contains(item.created_at)]
+        return Dataset("m10-legacy-opportunities", tuple(rows), (MISSING[identifier],))
+
+    @staticmethod
+    def _assigned(state, tenant, identifier, period):
+        # M10 assigns all valid candidates. Exclusions and raw leads are not
+        # opportunities. S05 alone cannot establish the full expiry cohort.
+        wins = defaultdict(list)
+        for decision in scoped(state.conversions, tenant):
+            if decision.decision_status == "approved" and decision.decision_at:
+                wins[decision.opportunity_id].append(decision)
+        rows, gaps = [], set()
+        for (owner, key), assignment in state.source_assignments.items():
+            at = assignment.assigned_at
+            if owner != tenant or not period.contains(at):
+                continue
+            source = assignment.source
+            if identifier == "same_source_upgrade_rate" and source not in {"S03", "S04"}:
+                continue
+            signal = assignment.signal
+            number = assignment.rule_number
+            rule = state.source_rules.get((tenant, source, number))
+            opportunity = state.opportunities.get((tenant, key))
+            decision = state.source_decisions.get((tenant, signal.id))
+            receipt = state.source_signal_receipts.get((tenant, source, signal.id))
+            run = state.source_generations.get((tenant, receipt))
+            if (not rule or rule.status != "approved" or rule.effective_from > signal.occurred_at
+                    or rule.settings.maturity_days != assignment.maturity_days
+                    or not opportunity or opportunity.tenant_id != tenant or opportunity.customer_id != signal.customer_id
+                    or not decision or decision.reason != "assigned" or decision.opportunity_id != key
+                    or decision.signal != signal or decision.rule_number != number or decision.offer != assignment.offer
+                    or decision.generation_id != receipt or not run or run.tenant_id != tenant
+                    or run.source != source or signal.id not in run.source_event_ids or run.generated_at != at):
+                gaps.add("指派缺少一致的來源、規則版本或產生批次。")
+                continue
+            group = "／".join(map(str, assignment.cohort))
+            if len(group) > 200:
+                gaps.add("來源分層超過可查詢長度。")
+                continue
+            refs = [Evidence("M10", "source_generation", run.id, at, f"{source}@{number}.{rule.revision}"),
+                    Evidence("M10", "source_assignment", key, at, assignment.offer.version)]
+            mature = assignment.mature_at <= period.as_of
+            approved = [row for row in wins[key] if row.customer_id == signal.customer_id
+                        and at <= row.decision_at <= min(period.as_of, assignment.mature_at)]
+            refs.extend(record("M10", "approved_conversion", row, row.decision_at) for row in approved)
+            rows.append(Sample(key, at, Decimal(int(mature and bool(approved))), Decimal(int(mature)),
+                               tuple(refs), group, "observed" if mature else "pending",
+                               minimum_sample=rule.settings.minimum_sample))
+        return Dataset("m10-source-generation-v1", tuple(rows), tuple(sorted(gaps)))
+
+    @staticmethod
+    def _renewal(state, tenant, period, entitlements):
+        # S05 is the eligibility decision, not the population. Count the
+        # expiring M02 entitlement even when no salesperson received a lead.
+        decisions = {row.signal.current_entitlement_id: row
+                     for (owner, _), row in state.source_decisions.items()
+                     if owner == tenant and row.signal.source == "S05" and row.evaluated_at <= period.as_of}
+        approved = {row.opportunity_id: row for row in scoped(state.conversions, tenant)
+                    if row.conversion_kind == "renewal" and row.decision_status == "approved"
+                    and row.decision_at and row.decision_at <= period.as_of}
+        members = {}
+        gaps = set()
+        for item in entitlements:
+            at = item.valid_until
+            if not period.contains(at) or item.created_at > period.as_of or not item.payment_condition_ref:
+                continue
+            decision = decisions.get(item.id)
+            if (not decision or decision.signal.current_contract_id != item.contract_id
+                    or decision.signal.customer_id != item.customer_id or decision.signal.service_ends_at != at
+                    or decision.signal.condition != "renewable_contract"
+                    or decision.evaluated_at > at or not decision.generation_id):
+                gaps.add("到期權益缺少相符的 S05 可續約判定。")
+                continue
+            if not decision.signal.eligible or decision.signal.service_restricted:
+                continue
+            group = f"{item.feature_code}／{at.astimezone(TAIPEI):%Y-%m}／S05@{decision.rule_number}"
+            refs = [Evidence("M02", "expiring_entitlement", item.id, at, str(item.version)),
+                    Evidence("M10", "source_generation", decision.generation_id,
+                             decision.evaluated_at, str(decision.rule_number))]
+            win = approved.get(decision.opportunity_id)
+            if win and win.customer_id == item.customer_id and decision.evaluated_at <= win.decision_at:
+                refs.append(record("M10", "approved_renewal", win, win.decision_at))
+            key = (item.customer_id, group)
+            if key not in members or len(refs) == 3:
+                members[key] = Sample(item.id, at, Decimal(int(len(refs) == 3)), Decimal(1), tuple(refs), group)
+        return Dataset("m02/m10-expiry-s05-v1", tuple(members.values()), tuple(gaps))
+
+    @staticmethod
+    def _service_cost(state, tenant, period):
+        # Diagnostics contain no client identifier, message body or case notes.
+        rows = [Sample(item.id, item.created_at, ZERO, ZERO,
+                       (record("M13", "service_case", item,
+                               link=f"/support/{item.id}", roles=frozenset({"service_supervisor"})),),
+                       group="已開立服務案件（未歸集成本）", state="diagnostic", detail_roles=frozenset({"service_supervisor"}))
+                for item in scoped(state.cases, tenant) if period.contains(item.created_at)]
+        for item in scoped(state.fulfillments, tenant):
+            case = state.cases.get((tenant, item.case_id))
+            if case and case.tenant_id == tenant and period.contains(item.occurred_at) and item.recorded_at <= period.as_of:
+                ref = record("M13", "service_fulfillment", item, item.recorded_at)
+                rows.append(Sample(item.id, item.occurred_at, ZERO, ZERO, (ref,),
+                                   group="已記錄履約（未核定工時費率）", state="diagnostic",
+                                   detail_roles=frozenset({"service_supervisor"})))
+        return Dataset("m13-fulfillment-v1", tuple(rows), (MISSING["service_cost_per_customer"],))
+
+    def _recovery(self, tenant, principal, period):
+        from modules.recovery.sources import READ_ROLES, RecoverySources
+
+        world = self.world()
+        if not world or tenant != world.tenant_id:
+            return self._absent("OPS")
+        rows = []
+        if principal.roles & READ_ROLES["delivery"]:
+            data = self._read(tenant, "M09", lambda state: self._unknown(state, tenant, period))
+            if data is None:
+                return self._absent("M09")
+            rows.extend(data.samples)
+        sources = RecoverySources(world)
+        for kind, module in (("signature", "M07"), ("refund", "M14")):
+            if not principal.roles & READ_ROLES[kind]:
+                continue
+            starts = {}
+            if kind == "refund":
+                entries = self._read(tenant, module, lambda state: [
+                    (row.response_value["id"], row.completed_at) for row in state.idempotency.values()
+                    if row.tenant_id == tenant and row.operation == "execute_refund" and not row.error
+                    and row.response_value.get("state") == "reconciliation_required"
+                ])
+                for key, at in entries or ():
+                    starts[key] = min(starts.get(key, at), at)
+            else:
+                starts = self._read(tenant, module, lambda state: {
+                    row.id: row.manual_review_flagged_at for row in scoped(state.signature_requests, tenant)
+                    if row.manual_review_flagged_at
+                }) or {}
+            for original in sources.read(principal, kind, period.as_of):
+                investigation = self.store.aggregate(principal.tenant_id, "provider_recovery", UUID(original.id))
+                if investigation and investigation.state["kind"] == kind:
+                    for entry in investigation.state["timeline"]:
+                        if entry["action"] == "query_original" and entry["observation"] == "unknown":
+                            at = datetime.fromisoformat(entry["at"])
+                            starts[original.id] = min(starts.get(original.id, at), at)
+                start = starts.get(original.id)
+                if not start or not period.contains(start):
+                    continue
+                ref = Evidence(module, kind + "_unknown", original.id, start, "original-v1")
+                receipt = original.last_receipt
+                if receipt and receipt["kind"] == "callback" and original.state in {"succeeded", "failed"}:
+                    end = max(datetime.fromisoformat(receipt["at"]), original.updated_at)
+                    if start <= end <= period.as_of:
+                        callback = Evidence(module, kind + "_callback", receipt["ref"], end, str(original.version))
+                        rows.append(Sample(original.id, start, mins(start, end), Decimal(1), (ref, callback)))
+                        continue
+                rows.append(Sample(original.id, start, ZERO, ZERO, (ref,), state="pending"))
+        return Dataset("ops-original-evidence-v1", tuple(rows))
+
+    @staticmethod
+    def _unknown(state, tenant, period):
+        # A lookup is another attempt on the same delivery. Only a terminal
+        # result applied to the original message ends the unknown interval.
+        attempts = defaultdict(list)
+        for item in scoped(state.attempts, tenant):
+            if item.finished_at and item.finished_at <= period.as_of:
+                attempts[item.message_id].append(item)
+        rows = []
+        for message in scoped(state.deliveries, tenant):
+            start = None
+            for item in sorted(attempts[message.id], key=lambda row: row.attempt_no):
+                if item.outcome == "unknown":
+                    start = start or item
+                    continue
+                if not start or start.provider != item.provider or item.finished_at < start.finished_at:
+                    continue
+                if not ((item.outcome == "accepted" and item.provider_message_id
+                         and item.provider_message_id == message.provider_message_ref)
+                        or (item.outcome == "rejected" and message.status == "failed")):
+                    continue
+                if period.contains(start.finished_at):
+                    refs = (record("M09", "unknown_delivery_attempt", start, start.finished_at),
+                            record("M09", "reconciled_attempt", item, item.finished_at))
+                    rows.append(Sample(start.id, start.finished_at, mins(start.finished_at, item.finished_at),
+                                       Decimal(1), refs))
+                start = None
+            if start and period.contains(start.finished_at):
+                ref = record("M09", "unknown_delivery_attempt", start, start.finished_at)
+                rows.append(Sample(start.id, start.finished_at, ZERO, ZERO, (ref,), state="pending"))
+        return Dataset("m09-original-lookup-v1", tuple(rows))
+
+    def _statement(self, tenant, period):
+        world = self.world()
+        if world is None or world.tenant_id != tenant or "M14" not in world.modules:
+            return None
+        statement = world.modules["M14"].services.get("analytics_cost_statement")
+        if (isinstance(statement, CostStatement) and statement.tenant == tenant
+                and (statement.start, statement.end) == (period.start, period.end)
+                and statement.version and statement.recorded_at <= period.as_of):
+            return statement
+        return None
+
+    @staticmethod
+    def _unit_cost(state, tenant, period, statement):
+        from .service import CATEGORIES, allocate, period_costs
+
+        costs, conflict = period_costs(statement.costs, period)
+        version = statement.version
+        if (conflict or {c.category for c in costs} != set(CATEGORIES)
+                or any(c.currency != "TWD" or not period.contains(c.at) for c in statement.costs)):
+            return Dataset(version, gaps=("期間成本來源不完整或相互衝突。",))
+        try:
+            splits = [(cost, allocate(cost)) for cost in costs]
+        except ValueError:
+            return Dataset(version, gaps=("分攤金額或權重無效。",))
+        members = defaultdict(dict)
+        seen = set()
+        for invoice in scoped(state.invoices, tenant):
+            snapshot = state.contracts.get((tenant, invoice.contract_id))
+            if (not snapshot or not snapshot.accepted or snapshot.customer_id != invoice.customer_id
+                    or not snapshot.effective_at or snapshot.effective_at > period.as_of
+                    or invoice.created_at > period.as_of or invoice.status == "void"):
+                continue
+            for line in invoice.lines:
+                start = max(snapshot.effective_at, local_date_time(line.service_period_start))
+                end = local_date_time(line.service_period_end)
+                for stop in (snapshot.terminated_at, snapshot.service_ends_at, snapshot.ended_services.get(line.contract_service_id)):
+                    if stop:
+                        end = min(end, stop)
+                if start > period.as_of or max(start, local_date_time(period.start)) >= min(end, local_date_time(period.end)):
+                    continue
+                chain = invoice_chain(line)
+                if not chain:
+                    return Dataset(version, gaps=("服務代碼尚未映射。",))
+                seen.add(line.contract_service_id)
+                members[chain][invoice.customer_id] = Evidence("M14", "active_contract_service",
+                                                              line.contract_service_id, start, version)
+        if seen != statement.active_service_ids or set(members) != set(CHAINS):
+            return Dataset(version, gaps=("成本清冊與期間有效服務戶未核對。",))
+        samples = []
+        for chain in CHAINS:
+            refs = tuple(members[chain].values()) + tuple(c.evidence for c, split in splits if chain in split)
+            amount = sum((split.get(chain, ZERO) for _, split in splits), ZERO)
+            samples.append(Sample(chain, max(local_date_time(period.start), min(c.at for c in costs)),
+                                  amount, Decimal(len(members[chain])), refs, chain, detail_roles=FINANCE))
+        return Dataset(version, tuple(samples))
+
+    def economy(self, tenant: str, period: Period) -> EconomyInput:
+        statement = self._statement(tenant, period)
+        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement))
+        return result if result is not None else EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset())
+
+    @staticmethod
+    def _ledger(state, tenant, period, statement):
+        rows = []
+        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
+        invoices = {}
+        services = {}
+        payments = {}
+        # Provider timestamps may be backdated. Only the committed outbox
+        # fact proves that the platform knew of the receipt at this cutoff.
+        confirmations = {(event.event_type, event.aggregate_id) for event in scoped(state.outbox, tenant)
+                         if event.occurred_at <= period.as_of}
+        for invoice in scoped(state.invoices, tenant):
+            if invoice.created_at > period.as_of or invoice.status == "void":
+                continue
+            chains = set()
+            for line in invoice.lines:
+                chain = invoice_chain(line)
+                key = (invoice.contract_id, line.contract_service_id)
+                if services.setdefault(key, chain) != chain:
+                    gaps.append("契約服務對應多條服務鏈。")
+                    services[key] = None
+                chains.add(chain)
+            invoices[(invoice.id, invoice.customer_id)] = next(iter(chains)) if len(chains) == 1 else None
+        for item in scoped(state.invoices, tenant):
+            at = local_date_time(item.invoice_date)
+            if item.created_at <= period.as_of and period.contains(at) and item.status != "void":
+                rows.append(LedgerRow("receivable", item.id, at, item.total_amount, item.currency, record("M14", "invoice", item),
+                                      invoices.get((item.id, item.customer_id))))
+        for item in scoped(state.payments, tenant):
+            payments[item.id] = invoices.get((item.invoice_id, item.customer_id))
+            if (item.paid_at and period.contains(item.paid_at)
+                    and ("finance.payment_confirmed", item.id) in confirmations):
+                rows.append(LedgerRow("collected", item.id, item.paid_at, item.amount, item.currency,
+                                      record("M14", "confirmed_payment", item, item.paid_at), payments[item.id]))
+        for item in scoped(state.settlements, tenant):
+            if item.created_at <= period.as_of and period.contains(item.settled_at):
+                ref = record("M14", "settlement", item, item.settled_at)
+                rows.append(LedgerRow("settled", item.id, item.settled_at, item.net_amount, item.currency, ref, payments.get(item.payment_id)))
+                rows.append(LedgerRow("psp_fee", item.id, item.settled_at, item.fee_amount, item.currency, ref, payments.get(item.payment_id)))
+        for item in scoped(state.revenue_recognitions, tenant):
+            if period.contains(item.recognized_at):
+                rows.append(LedgerRow("recognized", item.id, item.recognized_at, item.untaxed_amount, item.currency,
+                                      Evidence("M14", "posted_revenue", item.id, item.recognized_at, item.policy_version,
+                                               "/finance/revenue", FINANCE),
+                                      services.get((item.contract_id, item.contract_service_id))))
+        for item in scoped(state.refunds, tenant):
+            if (item.confirmed_at and item.approved_amount is not None and period.contains(item.confirmed_at)
+                    and ("finance.refund_confirmed", item.id) in confirmations):
+                rows.append(LedgerRow("refunded", item.id, item.confirmed_at, item.approved_amount, item.currency,
+                                      record("M14", "confirmed_refund", item, item.confirmed_at,
+                                             link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"})),
+                                      payments.get(item.original_payment_id)))
+        incomplete = any(batch.status in {"rejected", "exceptions"} and batch.created_at <= period.as_of
+                         and period.contains(local_date_time(batch.settlement_date)) for batch in scoped(state.settlement_imports, tenant))
+        complete = {"receivable", "collected", "recognized", "refunded"}
+        if incomplete:
+            gaps.append("結算批次仍有差異，入帳淨額及費用等待完整核對。")
+        elif any(row.kind == "settled" for row in rows):
+            complete.update({"settled", "psp_fee"})
+        return EconomyInput(tuple(rows), statement.costs if statement and not gaps else (), tuple(gaps),
+                            frozenset(complete), "synthetic_cost_statement" if statement else None)

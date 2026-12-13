@@ -115,6 +115,7 @@ class ContractsEntitlementsService:
         self.signature_provider = signature_provider
         self.evidence = evidence
         self._clock = clock
+        self.subscription_terms_guard: Callable[[Any, str, str], bool] | None = None
         self.service_capabilities = service_capabilities or ServiceCapabilityGate()
 
     def _capabilities_available(self, tenant_id: str, codes: Iterable[str], permission: Permission) -> bool:
@@ -235,6 +236,8 @@ class ContractsEntitlementsService:
         service_codes = (*package.service_codes, *(item["service_code"] for item in application.service_selections))
         if not self._capabilities_available(context.tenant_id, service_codes, CUSTOMER_DISPLAY):
             raise NotFoundError("package was not found")
+        if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "customer_display"):
+            raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
         if package.package_sha256 != package_sha256:
             raise ValidationError("package_sha256 does not match the approved package", code="package_hash_mismatch", field_name="package_sha256")
         if not self.evidence.exists(context.tenant_id, consent_id):
@@ -423,6 +426,8 @@ class ContractsEntitlementsService:
             if clearance.clearance_id != str(body["business_clearance_id"]):
                 raise StaleVersionError("a newer business clearance supersedes this reference", code="stale_assessment")
 
+            if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "service_activation"):
+                raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
             decision = AcceptanceDecision(
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
                 decision="accept", decided_by=context.actor_id, decided_at=now, safe_reason_code=reason_code,

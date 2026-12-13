@@ -2,9 +2,82 @@
   "schema_version": "1.0.0",
   "description": "全十四模組完整需求驗收；文件包不是已通過的應用程式驗收紀錄。",
   "scope": "all_fourteen_modules",
-  "module_case_count": 183,
+  "module_case_count": 186,
   "end_to_end_case_count": 14,
   "tests": [
+    {
+      "id": "UAT-UX4-KPI-012",
+      "requirement_id": "UC-12",
+      "task_id": "UX4-KPI",
+      "module": "M14",
+      "title": "同來源成熟 cohort 與 13 指標",
+      "given": "已驗證合成身分及目前可用的模組事實",
+      "when": "指定期間讀指標後下鑽相同分層及來源",
+      "expected": "分母、版本、時間及來源可追；其他來源與資料不足的批次不合併",
+      "operation_ids": [
+        "list_analytics_metrics",
+        "list_analytics_metric_records"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、來源／分母、開始與結束時間與角色範圍",
+        "PR、候選與正式整合驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-KPI-015",
+      "requirement_id": "UC-15",
+      "task_id": "UX4-KPI",
+      "module": "M14",
+      "title": "三條服務鏈收現、認列及單次研究成本分攤",
+      "given": "已驗證合成身分及目前可用的模組事實",
+      "when": "讀模組會計事實與獨立合成對帳",
+      "expected": "保留收現、入帳、認列與貢獻的不同口徑；同一研究成本重送只分攤一次",
+      "operation_ids": [
+        "get_analytics_service_economics",
+        "list_analytics_metric_records"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、來源／分母、開始與結束時間與角色範圍",
+        "PR、候選與正式整合驗收"
+      ]
+    },
+    {
+      "id": "UAT-UX4-KPI-021",
+      "requirement_id": "UC-21",
+      "task_id": "UX4-KPI",
+      "module": "M14",
+      "title": "來源不足及授權下鑽",
+      "given": "已驗證合成身分及目前可用的模組事實",
+      "when": "以異租戶、異職務及缺乏期間證據查詢",
+      "expected": "異租戶或未授權原始紀錄無法取得；來源不足的指標明示不可計算",
+      "operation_ids": [
+        "list_analytics_metrics",
+        "list_analytics_metric_records",
+        "get_analytics_service_economics"
+      ],
+      "tables": [],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "HTTP TestClient、來源／分母、開始與結束時間與角色範圍",
+        "PR、候選與正式整合驗收"
+      ]
+    },
     {
       "id": "UAT-UX4-PEOPLE-019",
       "requirement_id": "UC-19",
@@ -6134,6 +6207,40 @@
       "required_evidence": [
         "真實產品 handler 的合成 TestClient 證據，含型錄／專屬投組候選整合測試",
         "核定回執 ID／SHA-256、權益拒絕與授權撤回"
+      ]
+    },
+    {
+      "id": "UAT-UX4-SUBSCRIPTION-01",
+      "requirement_id": "REQ-UX4-SUBSCRIPTION-01",
+      "module": "M02",
+      "title": "UC04／13 固定方案、正常申辦與合成開通",
+      "given": "三層合成固定條款，會員成對的 MATCH 交接與契約版本；對客顯示及啟用依公司權威",
+      "when": "會員開啟方案並由本人建立申辦，依既有流程客簽、完成檢核、承接及付款",
+      "expected": "價格不受業務或會員報酬變更；付款前無訊號權益；只開通一次，LegendFlow 回執與原申辦可查",
+      "operation_ids": [
+        "list_subscription_plans",
+        "create_subscription_application",
+        "get_subscription_progress",
+        "create_customer_signature",
+        "decide_company_acceptance",
+        "receive_payment_webhook",
+        "list_customer_entitlements",
+        "withdraw_application"
+      ],
+      "tables": [
+        "customer.application",
+        "contract.contract",
+        "contract.entitlement",
+        "finance.payment"
+      ],
+      "level": "module_integration",
+      "status": "NOT_RUN",
+      "actual_result": null,
+      "executed_at": null,
+      "evidence_refs": [],
+      "required_evidence": [
+        "同一申辦的簽署、檢核、承接與付款引用",
+        "原權益前後及 LegendFlow 合成回執"
       ]
     }
   ]

@@ -20,7 +20,7 @@ export function RedriveReconciliation({
 }) {
   const [reasonCode, setReasonCode] = useState("");
   const [approvedBy, setApprovedBy] = useState("");
-  const [expectedEventId, setExpectedEventId] = useState("");
+  const expectedEventId = "value" in state ? state.value?.dead_letter?.event_id ?? "" : "";
 
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入投遞明細…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此資源不存在或不在你的授權範圍。</p></main>;
@@ -46,7 +46,21 @@ export function RedriveReconciliation({
         <h1>{delivery.publication_id}</h1>
         <p role="status">目前狀態：{delivery.state}・已嘗試 {delivery.attempt_count} 次・上次 provider ref：{delivery.provider_message_ref ?? "未提供"}</p>
         {delivery.last_error_code && <p role="alert">上次錯誤代碼：{delivery.last_error_code}</p>}
+        <p>會員 {delivery.customer_id} · 交付 {delivery.id}</p>
+        <p>權益 {delivery.entitlement_id} · 快照版本 {delivery.entitlement_version ?? "未提供"}</p>
+        {delivery.replaces_delivery_id && <p>更正原交付 {delivery.replaces_delivery_id}</p>}
+        {delivery.state === "unknown" && <p>結果未明，僅查詢原交付，不重送。</p>}
       </header>
+      <section className="m09-panel" style={{ overflowWrap: "anywhere" }}>
+        <h2>原始回執</h2>
+        {!delivery.receipts?.length && <p>尚未收到供應商回呼</p>}
+        {delivery.receipts?.map(row => <article key={row.id}>
+          <h3>{row.state} · {row.applied ? "已套用" : "留存未套用"}</h3>
+          <p>發生 {row.occurred_at} · 收件 {row.received_at}</p>
+          <p>回執 {row.id} · 事件 {row.event_id}</p>
+          <p>原始資產 {row.asset_id} · SHA-256 {row.sha256}</p>
+        </article>)}
+      </section>
       <section aria-labelledby="reconcile-form" className="m09-panel">
         <h2 id="reconcile-form">查詢供應商結果後再判斷是否安全重送</h2>
         <label htmlFor="m09-reason">對帳原因（必填，1–80字）</label>
@@ -61,7 +75,7 @@ export function RedriveReconciliation({
         <label htmlFor="m09-approved-by">核准者 ID</label>
         <input id="m09-approved-by" value={approvedBy} onChange={(event) => setApprovedBy(event.target.value)} />
         <label htmlFor="m09-expected-event">預期 dead-letter 事件 ID</label>
-        <input id="m09-expected-event" value={expectedEventId} onChange={(event) => setExpectedEventId(event.target.value)} />
+        <input id="m09-expected-event" value={expectedEventId} readOnly />
         <button
           disabled={redriveDisabled}
           title={redriveDisabledReason}

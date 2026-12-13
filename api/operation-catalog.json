@@ -3227,6 +3227,59 @@
   {
     "module": "M02",
     "method": "get",
+    "path": "/subscriptions/plans",
+    "operation_id": "list_subscription_plans",
+    "request": null,
+    "response": "SubscriptionPlans",
+    "summary": "列出固定服務方案、契約包及對客核定狀態",
+    "roles": [
+      "contract_operator",
+      "company_acceptor",
+      "cms_operator",
+      "sales"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/subscriptions/applications",
+    "operation_id": "create_subscription_application",
+    "request": "SubscriptionApplicationCreate",
+    "response": "SubscriptionProgress",
+    "summary": "由會員本人依固定方案或匹配交接建立 M01 申辦",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/subscriptions/applications/{application_id}",
+    "operation_id": "get_subscription_progress",
+    "request": null,
+    "response": "SubscriptionProgress",
+    "summary": "查客簽、業務檢核、公司承接、生效、收款、權益及合成回執",
+    "roles": [
+      "contract_operator",
+      "company_acceptor",
+      "cms_operator"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
     "path": "/member-portfolio-workspaces/withdrawable-authorizations",
     "operation_id": "list_member_portfolio_withdrawable_authorizations",
     "request": null,
@@ -3479,7 +3532,7 @@
     "auth": "staff",
     "status": 200,
     "compare_and_set": true,
-    "emits": null
+    "emits": "portfolio_matching.action_recorded"
   },
   {
     "module": "M03",
@@ -3511,7 +3564,7 @@
     "auth": "customer",
     "status": 200,
     "compare_and_set": true,
-    "emits": null
+    "emits": "portfolio_matching.action_recorded"
   },
   {
     "module": "M03",
@@ -4016,6 +4069,75 @@
     "auth": "staff",
     "status": 201,
     "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/analytics/metrics",
+    "operation_id": "list_analytics_metrics",
+    "request": null,
+    "response": "AnalyticsOverview",
+    "summary": "查詢十三項指標、來源狀態與可下鑽分層",
+    "roles": [
+      "finance_operator",
+      "finance_checker",
+      "research_supervisor",
+      "analyst_reviewer",
+      "suitability_reviewer",
+      "sales_supervisor",
+      "marketing",
+      "delivery_operator",
+      "service_agent",
+      "service_supervisor",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/analytics/metrics/{metric_id}/records",
+    "operation_id": "list_analytics_metric_records",
+    "request": null,
+    "response": "AnalyticsRecordResult",
+    "summary": "查閱期間、分母與各筆可見來源證據",
+    "roles": [
+      "finance_operator",
+      "finance_checker",
+      "research_supervisor",
+      "analyst_reviewer",
+      "suitability_reviewer",
+      "sales_supervisor",
+      "delivery_operator",
+      "service_agent",
+      "service_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/analytics/service-economics",
+    "operation_id": "get_analytics_service_economics",
+    "request": null,
+    "response": "AnalyticsEconomics",
+    "summary": "查詢三條服務鏈的收現、認列、成本及貢獻",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
     "emits": null
   }
 ]

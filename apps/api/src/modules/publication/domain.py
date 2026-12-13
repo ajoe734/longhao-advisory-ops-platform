@@ -213,6 +213,7 @@ class Publication:
     published_at: datetime | None = None
     correction_publication_id: str | None = None
     withdrawal_reason_code: str | None = None
+    audience: dict[str, Any] | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -229,6 +230,7 @@ class Publication:
             "state": self.state,
             "created_from_signature_event_id": self.created_from_signature_event_id,
             "audience_snapshot_id": self.audience_snapshot_id,
+            **({"audience": self.audience} if self.audience else {}),
             "recipient_count": self.recipient_count,
             "published_at": wire_time(self.published_at) if self.published_at else None,
             "valid_until": wire_time(self.valid_until),
@@ -249,6 +251,7 @@ class AudienceSnapshot:
     created_at: datetime
     updated_at: datetime
     version: int = 1
+    candidates: tuple = ()
     reason_summary: dict[str, int] = field(default_factory=dict)
 
 

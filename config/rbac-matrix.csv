@@ -184,6 +184,12 @@ M14,list_revenue_runs,GET,/finance/revenue-runs,finance_operator|finance_checker
 M14,list_refunds,GET,/finance/refunds,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_accounting_exports,GET,/finance/accounting-exports,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
 M14,list_period_closes,GET,/finance/period-closes,finance_operator|finance_checker,tenant_and_scope,tenant + effective_role + record_state + applicable maker_checker
+M14,list_analytics_metrics,GET,/analytics/metrics,finance_operator|finance_checker|research_supervisor|analyst_reviewer|suitability_reviewer|sales_supervisor|marketing|delivery_operator|service_agent|service_supervisor|internal_auditor|platform_admin,tenant_and_scope,verified tenant + per-metric visibility
+M14,list_analytics_metric_records,GET,/analytics/metrics/{metric_id}/records,finance_operator|finance_checker|research_supervisor|analyst_reviewer|suitability_reviewer|sales_supervisor|delivery_operator|service_agent|service_supervisor|internal_auditor,tenant_and_scope,verified tenant + per-metric evidence roles + source-scope filtering
+M14,get_analytics_service_economics,GET,/analytics/service-economics,finance_operator|finance_checker,tenant_and_scope,verified tenant + finance role
+M02,list_subscription_plans,GET,/subscriptions/plans,contract_operator|company_acceptor|cms_operator|sales,self_or_authorized_staff,tenant + effective_role + member identity + company display authority
+M02,create_subscription_application,POST,/subscriptions/applications,member,self_or_authorized_staff,tenant + linked customer + fixed plan + company authority
+M02,get_subscription_progress,GET,/subscriptions/applications/{application_id},contract_operator|company_acceptor|cms_operator,self_or_authorized_staff,tenant + member owner or authorized contract operations
 M13,list_service_fulfillments,GET,/service-cases/{case_id}/fulfillments,service_agent|service_supervisor|analyst|compliance_reviewer,tenant_and_scope,tenant + staff or qualified assigned specialist
 M13,record_service_fulfillment,POST,/service-cases/{case_id}/fulfillments,service_agent|analyst,tenant_and_scope,tenant + advisory scope + assigned role + contract evidence
 M02,list_member_portfolio_withdrawable_authorizations,GET,/member-portfolio-workspaces/withdrawable-authorizations,member,self,verified linked customer + original authorization identity + active scopes
@@ -223,10 +229,10 @@ M05,ingest_decision_event,POST,/decision-events,pantheon_adapter,tenant_and_scop
 M05,list_decision_cases,GET,/decision-cases,analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
 M05,get_decision_case,GET,/decision-cases/{decision_case_id},analyst|analyst_reviewer|research_supervisor,tenant_and_scope,tenant + staff role + member Portfolio grant
 M05,act_on_decision_case,POST,/decision-cases/{decision_case_id}/actions,analyst|research_supervisor,tenant_and_scope,tenant + member Portfolio grant + case owner or supervisor + expected version
-M03,get_portfolio_matching,GET,/customers/{customer_id}/portfolio-matching,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose
-M03,evaluate_portfolio_matching,POST,/customers/{customer_id}/portfolio-matching/evaluations,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version
-M03,get_member_portfolio_matching,GET,/member/portfolio-matching,member,self,verified member identity + linked customer
-M03,choose_member_portfolio_matching,POST,/member/portfolio-matching/selection,member,self,verified member identity + exact workspace version + current eligibility
+M03,get_portfolio_matching,GET,/customers/{customer_id}/portfolio-matching,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + model_signal_subscription.customer_display
+M03,evaluate_portfolio_matching,POST,/customers/{customer_id}/portfolio-matching/evaluations,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose + exact workspace version + model_signal_subscription.customer_display
+M03,get_member_portfolio_matching,GET,/member/portfolio-matching,member,self,verified member identity + linked customer + model_signal_subscription.customer_display
+M03,choose_member_portfolio_matching,POST,/member/portfolio-matching/selection,member,self,verified member identity + exact workspace version + current eligibility and model_signal_subscription.customer_display for selection + redacted decline/resume without display
 M03,get_portfolio_matching_metrics,GET,/portfolio-matching/metrics,suitability_reviewer,tenant_and_scope,tenant + suitability review purpose
 M07,get_research_case_workbench,GET,/review-cases/{review_case_id}/research-workbench,analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,tenant + case assignee or authorized reviewer
 M07,download_research_artifact,GET,/review-cases/{review_case_id}/research-artifacts/{asset_id},analyst|analyst_reviewer|compliance_reviewer,tenant_and_scope,case scope + scoped asset ID and digest

@@ -1,6 +1,7 @@
 import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
+import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
 import "../features/people/styles.css";
@@ -104,7 +105,7 @@ export function FunnelScreen({ fetcher, identity }: ScreenProps) {
   );
   const canDrill = Boolean(identity?.roles.includes("sales_supervisor"));
   const showSource = canDrill || identity?.roles.includes("marketing");
-  return <>{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} />}
+  return <><AnalyticsWorkbench fetcher={fetcher} />{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} />}
     <FunnelDashboard state={state} onReload={reload} /></>;
 }
 

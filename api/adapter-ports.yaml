@@ -31,7 +31,7 @@ ports:
     operations: [get_compliance_service_gates]
     outbound: customer_display_allowed_and_service_activation_allowed_for_each_new_service
     authority: verified_company_approval_by_tenant_scope_permission_and_validity
-    covered_entrypoints: [member_catalog_display, member_portfolio_display_and_setup, M02_contract_package_and_entitlement]
+    covered_entrypoints: [member_catalog_display, member_portfolio_display_and_setup, M02_contract_package_and_entitlement, M03_matching_display_selection_and_handoff]
     pending_entrypoints: [standalone_UX4_SUBSCRIPTION_requires_same_port]
     authentication: entitlement_service_workload_identity
     on_missing_or_unavailable: deny
@@ -178,8 +178,10 @@ ports:
     operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics]
     authoritative_inputs: [tenant_customer_assessment_version, authorized_normalized_profile, effective_model_listing_version, fixed_approved_offer_version]
     authentication: tenant_customer_purpose_bound_reference
+    display_gate: model_signal_subscription.customer_display
+    output_event: portfolio_matching.action_recorded
     handoff_reader: subscription_input
     handoff_reference: [tenant_id, customer_id, handoff_id]
     handoff_output: [evaluation_version, portfolios, package_version_id, service_selections]
     readiness: implemented_mock_verified
-    staging_evidence: [catalog_effective_listing, profile_purpose_scope, subscription_receipt, stale_handoff_denial]
+    staging_evidence: [catalog_effective_listing, profile_purpose_scope, subscription_receipt, stale_handoff_denial, revoked_display_denies_replay_and_handoff]

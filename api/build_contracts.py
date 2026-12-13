@@ -344,6 +344,7 @@ resource('RecommendationSeries',{'instrument_ref':ref('InstrumentRef'),'strategy
 add('RecommendationVersionCreate',{'action':enum('entry','update','exit','hold','correction'),'rationale':string(maxlen=12000),'supporting_report_version_ids':arr(U,1,20),'valid_from':T,'valid_until':T,'supersedes_version_id':nullable(U)},['action','rationale','supporting_report_version_ids','valid_from','valid_until'])
 resource('RecommendationVersion',{'series_id':U,'version_number':POS,'action':enum('entry','update','exit','hold','correction'),'rationale_asset_id':U,'supporting_report_version_ids':arr(U,1,20),'state':enum('draft','under_review','signed','expired','withdrawn'),'valid_from':T,'valid_until':T,'supersedes_version_id':nullable(U)})
 resource('Publication',{'report_version_id':U,'signature_id':U,'recommendation_version_ids':arr(U,1,50),'bundle_manifest_sha256':SHA,'state':enum('queued','publishing','published','partially_failed','expired','corrected','withdrawn'),'created_from_signature_event_id':U,'audience_snapshot_id':U,'recipient_count':{'type':'integer','minimum':0},'published_at':nullable(T),'valid_until':T,'correction_publication_id':nullable(U),'withdrawal_reason_code':nullable(string(maxlen=80))})
+S['Publication']['properties']['audience']=obj({'kind':enum('research','model','member'),'portfolio_ref':{'type':'string','maxLength':100},'snapshot_sha256':SHA,'rule_version':string(maxlen=80),'stopped':{'type':'integer','minimum':0}})
 add('PublicationWithdrawal',{'reason_code':string(maxlen=80),'evidence_asset_id':U,'notify_recipients':B,'notice_template_version':string(maxlen=80)})
 add('PublicationCorrection',{'replacement_publication_id':U,'replacement_report_version_id':U,'reason_code':string(maxlen=80)})
 # M09
@@ -354,6 +355,12 @@ resource('ChannelBinding',{'customer_id':U,'channel':enum('line','sms','email'),
 add('CommunicationPreferenceRequest',{'channel':enum('legendflow','line','sms','email'),'purpose':enum('service','marketing'),'enabled':B,'consent_id':U})
 resource('CommunicationPreference',{'customer_id':U,'channel':enum('legendflow','line','sms','email'),'purpose':enum('service','marketing'),'enabled':B,'consent_id':U})
 resource('Delivery',{'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'content_sha256':SHA,'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'provider_message_ref':nullable(string(maxlen=200)),'attempt_count':{'type':'integer','minimum':0},'accepted_at':nullable(T),'sent_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T),'read_capability':enum('unsupported','supported','unknown'),'last_entitlement_decision_id':nullable(U),'last_error_code':nullable(string(maxlen=100))})
+S['Delivery']['properties'].update({
+ 'entitlement_id':U,'entitlement_version':nullable(POS),'replaces_delivery_id':nullable(U),
+ 'dead_letter':obj({'id':U,'version':POS,'event_id':U}),
+ 'receipts':{'type':'array','items':obj({'id':U,'event_id':U,'state':enum('accepted','sent','delivered','failed','read'),
+   'occurred_at':T,'received_at':T,'asset_id':U,'sha256':SHA,'applied':{'type':'boolean'}})},
+})
 add('DeliveryReceiptRequest',{'event_id':U,'provider_message_ref':string(maxlen=200),'delivery_id':U,'provider_sequence':nullable({'type':'integer','minimum':0}),'provider_status':enum('accepted','sent','delivered','failed','read'),'provider_occurred_at':T,'provider_receipt_asset_id':U},['event_id','provider_message_ref','delivery_id','provider_status','provider_occurred_at','provider_receipt_asset_id'])
 add('ReconciliationRequest',{'reason_code':string(maxlen=80),'last_known_provider_message_ref':nullable(string(maxlen=200))},['reason_code'])
 add('RedriveRequest',{'reason_code':string(maxlen=80),'expected_event_id':U,'approved_by':U,'revalidate_entitlement':{'type':'boolean','const':True},'revalidate_content_expiry':{'type':'boolean','const':True}})
@@ -614,6 +621,34 @@ op('M14','get','/finance/period-closes','list_period_closes',None,'PeriodClosePa
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'},{'$ref':'#/components/parameters/AsOf'},{'$ref':'#/components/parameters/PeriodStart'},{'$ref':'#/components/parameters/PeriodEnd'},
      {'in':'query','name':'state','required':False,'schema':enum('blocked','revenue_pending','ready_for_export','export_pending','closed')}],
    description='此端點由既有收入批次、GL 匯出和未解對帳投影關帳就緒狀態；它不執行或宣告不可逆的正式關帳。')
+# UC04/13 projects the existing application, contract and payment lifecycle.
+op('M02','get','/subscriptions/plans','list_subscription_plans',None,'SubscriptionPlans','列出固定服務方案、契約包及對客核定狀態','contract_operator,company_acceptor,cms_operator,sales','customer',etag=False)
+op('M02','post','/subscriptions/applications','create_subscription_application','SubscriptionApplicationCreate','SubscriptionProgress','由會員本人依固定方案或匹配交接建立 M01 申辦','member','customer',201,etag=False)
+op('M02','get','/subscriptions/applications/{application_id}','get_subscription_progress',None,'SubscriptionProgress','查客簽、業務檢核、公司承接、生效、收款、權益及合成回執','contract_operator,company_acceptor,cms_operator','customer',etag=False)
+subscription_plan = enum('model_signal','standard_member','dedicated_member')
+subscription_check = enum('pending','passed','failed')
+add('SubscriptionApplicationCreate',{'plan_id':subscription_plan,'handoff_id':nullable(U),'preceding_contract_id':nullable(U)},['plan_id'])
+add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxlen=120)),'service_scope':nullable(string(maxlen=300)),
+    'fixed_price':nullable(ref('Money')),'billing_interval':nullable(enum('month','year','one_time')),'capacity':nullable(POS),'package_version_id':nullable(U),
+    'shared_model_ref':nullable(string(maxlen=160)),'policy_status':enum('TBD'),'pricing_mode':enum('fixed'),'simulation':B,
+    'customer_display_allowed':B,'service_activation_allowed':B,'available':B})
+add('SubscriptionPlans',{'items':arr(ref('SubscriptionPlan'),3,3)})
+add('SubscriptionSelectedPortfolio',{'portfolio_ref':string(maxlen=160),'listing_version':POS,'description_version':string(maxlen=160),'offer_version':string(maxlen=80)})
+add('SubscriptionLegendFlowReceipt',{'application_id':U,'receipt_ref':string(maxlen=160),'entitlement_ids':arr(U,1,10),'portfolio_refs':arr(string(maxlen=160),0,10),'received_at':T,'adapter':enum('synthetic')})
+add('SubscriptionProgress',{
+    'application_id':U,'state':string(maxlen=80),'application_version':POS,'plan_id':subscription_plan,'policy_status':enum('TBD'),
+    'package_version_id':U,'package_sha256':nullable(SHA),'fixed_total':nullable(ref('Money')),'portfolios':arr(ref('SubscriptionSelectedPortfolio'),0,10),
+    'shared_model_ref':nullable(string(maxlen=160)),'preceding_contract_id':nullable(U),'handoff_id':nullable(U),'evaluation_version':nullable(POS),
+    'customer_signature':obj({'state':enum('pending','verified'),'id':nullable(U),'at':nullable(T)}),
+    'checks':obj({'kyc':subscription_check,'suitability':subscription_check,'business_clearance':subscription_check}),
+    'company_acceptance':enum('pending','changes_requested','accepted','rejected'),'contract_id':nullable(U),
+    'contract_state':nullable(string(maxlen=80)),'effective_at':nullable(T),
+    'payment':obj({'state':enum('pending','confirmed'),'id':nullable(U)}),
+    'entitlement':obj({'state':enum('locked','active','closed'),'active_ids':arr(U,0,10)}),
+    'legendflow':obj({'state':enum('pending','unknown','acknowledged'),'receipt':nullable(ref('SubscriptionLegendFlowReceipt'))}),
+    'can_withdraw':B,
+})
+
 # Member-only withdrawal discovery remains available when service display is suspended.
 op('M02','get','/member-portfolio-workspaces/withdrawable-authorizations','list_member_portfolio_withdrawable_authorizations',None,'MemberWithdrawableAuthorizations','列出本人仍可撤回的資料授權版本','member','customer',etag=False,
    extra_params=[{'$ref':'#/components/parameters/Cursor'},{'$ref':'#/components/parameters/Limit'}],
@@ -695,10 +730,11 @@ resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_
     'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),
     'policy_status':enum('TBD')})
 # UC03 matching operations
+matching_event='portfolio_matching.action_recorded'
 op('M03','get','/customers/{customer_id}/portfolio-matching','get_portfolio_matching',None,'PortfolioMatchingStaffView','讀取目前或指定歷史版匹配與釐清狀態','suitability_reviewer',extra_params=[{'in':'query','name':'evaluation_version','required':False,'schema':{'type':'integer','minimum':1}}])
-op('M03','post','/customers/{customer_id}/portfolio-matching/evaluations','evaluate_portfolio_matching','PortfolioMatchingEvaluationRequest','PortfolioMatchingStaffView','用權威資料重算匹配或開啟當前版釐清','suitability_reviewer',cas=True)
+op('M03','post','/customers/{customer_id}/portfolio-matching/evaluations','evaluate_portfolio_matching','PortfolioMatchingEvaluationRequest','PortfolioMatchingStaffView','用權威資料重算匹配或開啟當前版釐清','suitability_reviewer',cas=True,event=matching_event)
 op('M03','get','/member/portfolio-matching','get_member_portfolio_matching',None,'PortfolioMatchingMemberView','本人讀取目前可比較的模型組合與核定固定方案','member','customer')
-op('M03','post','/member/portfolio-matching/selection','choose_member_portfolio_matching','PortfolioMatchingSelectionRequest','PortfolioMatchingMemberView','本人選擇、放棄或重新開啟一次匹配交接','member','customer',cas=True)
+op('M03','post','/member/portfolio-matching/selection','choose_member_portfolio_matching','PortfolioMatchingSelectionRequest','PortfolioMatchingMemberView','本人選擇、放棄或重新開啟一次匹配交接','member','customer',cas=True,event=matching_event)
 op('M03','get','/portfolio-matching/metrics','get_portfolio_matching_metrics',None,'PortfolioMatchingMetrics','讀取同期間及規則版本的匹配與推薦接受率','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':'cohort','required':False,'schema':{'type':'string','pattern':r'^[0-9]{4}-(?:0[1-9]|1[0-2])/[a-z0-9-]{1,80}$'}}])
 # UC03 matching schemas
 matching_states=enum('eligible','needs_review','no_match')
@@ -1110,11 +1146,74 @@ responses={}
 for code,description in error_descriptions.items():
  responses['Error'+str(code)]={'description':description,'headers':{'X-Correlation-Id':{'schema':U}},'content':{'application/problem+json':{'schema':ref('Problem')}}}
  if code in (429,503): responses['Error'+str(code)]['headers']['Retry-After']={'schema':{'type':'integer','minimum':1}}
+# Frame 21 analytics projects already authorized module evidence.
+METRIC_ID = enum('eligible_match_rate','recommendation_acceptance_rate','signal_processing_time','research_basis_completeness',
+    'valid_delivery_rate','same_source_upgrade_rate','rule_conversion_rate','renewal_rate','automatic_reconciliation_rate',
+    'refund_completion_time','service_cost_per_customer','audit_evidence_time','unknown_resolution_time')
+ANALYTIC_MODE = enum('module_data','mock_reconciliation')
+ANALYTIC_GROUP = string(maxlen=200)
+ANALYTIC_AMOUNT = string(maxlen=120)
+ANALYTIC_COUNT = {'type':'integer','minimum':0}
+ANALYTIC_CHAIN = enum('online_model','standard_advisory','guided_member')
+ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','recognized','refunded','commission_paid')
+ANALYTIC_CATEGORY = enum('shared_research','ai','data','labor','fulfilment')
+ANALYTIC_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,marketing,delivery_operator,service_agent,service_supervisor,internal_auditor,platform_admin'
+ANALYTIC_DETAIL_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,delivery_operator,service_agent,service_supervisor,internal_auditor'
+ANALYTIC_PARAMS = [
+    {'in':'query','name':'period_start','required':False,'schema':D,'description':'未指定期間時使用 Asia/Taipei 當月。指定期間時須同時提供起迄日期。'},
+    {'in':'query','name':'period_end','required':False,'schema':D,'description':'Asia/Taipei 期間終點，不包含當日，最長 366 天。'},
+    {'in':'query','name':'mode','required':False,'schema':{**ANALYTIC_MODE,'default':'module_data'}},
+    {'$ref':'#/components/parameters/AsOf'},
+]
+op('M14','get','/analytics/metrics','list_analytics_metrics',None,'AnalyticsOverview','查詢十三項指標、來源狀態與可下鑽分層',
+   ANALYTIC_ROLES,etag=False,extra_params=ANALYTIC_PARAMS,
+   description='按已驗證租戶與有效角色查閱。缺少完整來源時不可計算；合成對帳場景獨立選用。')
+op('M14','get','/analytics/metrics/{metric_id}/records','list_analytics_metric_records',None,'AnalyticsRecordResult','查閱期間、分母與各筆可見來源證據',
+   ANALYTIC_DETAIL_ROLES,etag=False,extra_params=ANALYTIC_PARAMS+[
+       {'in':'query','name':'group','required':False,'schema':ANALYTIC_GROUP},
+       {'in':'query','name':'offset','required':False,'schema':ANALYTIC_COUNT},
+       {'in':'query','name':'limit','required':False,'schema':{'type':'integer','minimum':1,'maximum':100,'default':20}},
+   ],description='每個指標分別驗證原始紀錄讀取權限，只回傳該租戶與相符時段的證據。')
+op('M14','get','/analytics/service-economics','get_analytics_service_economics',None,'AnalyticsEconomics','查詢三條服務鏈的收現、認列、成本及貢獻',
+   'finance_operator,finance_checker',etag=False,extra_params=ANALYTIC_PARAMS)
+add('AnalyticsPeriod',{'start':D,'end':D,'timezone':enum('Asia/Taipei'),'as_of':T})
+analytic_request={'period':ref('AnalyticsPeriod'),'mode':ANALYTIC_MODE,'metric_version':string(maxlen=80)}
+analytic_summary={
+    'state':enum('complete','partial','unavailable','segmented','restricted'),'value':nullable(ANALYTIC_AMOUNT),
+    'numerator':nullable(ANALYTIC_AMOUNT),'denominator':nullable(ANALYTIC_AMOUNT),'observations':nullable(ANALYTIC_COUNT),
+    'pending':nullable(ANALYTIC_COUNT),'gaps':arr(string(maxlen=400),0,100),
+}
+add('AnalyticsGroup',{'key':ANALYTIC_GROUP,**analytic_summary})
+add('AnalyticsMetric',{'id':METRIC_ID,'title':string(maxlen=160),'source':string(maxlen=200),'formula':string(maxlen=250),
+    'denominator_label':string(maxlen=160),'unit':enum('ratio','minutes','TWD'),**analytic_summary,
+    'source_version':nullable(string(maxlen=1000)),'groups':arr(ref('AnalyticsGroup'),0,100000),'can_drill':B})
+add('AnalyticsOverview',{**analytic_request,'metrics':arr(ref('AnalyticsMetric'),0,13),'can_view_economics':B})
+add('AnalyticsSource',{'module':string(maxlen=80),'resource':string(maxlen=160),'id':string(maxlen=180),
+    'at':T,'version':string(maxlen=160),'link':nullable(string(maxlen=250))})
+add('AnalyticsRecord',{'id':string(maxlen=200),'at':T,'numerator':ANALYTIC_AMOUNT,'denominator':ANALYTIC_AMOUNT,
+    'group':nullable(ANALYTIC_GROUP),'state':enum('observed','pending','excluded','diagnostic'),
+    'sources':arr(ref('AnalyticsSource'),0,100000)})
+add('AnalyticsRecordResult',{**analytic_request,'metric':METRIC_ID,'source_version':string(maxlen=1000),
+    'records':arr(ref('AnalyticsRecord'),0,100),'gaps':arr(string(maxlen=400),0,100),
+    'total':ANALYTIC_COUNT,'next_offset':nullable(ANALYTIC_COUNT)})
+analytic_flows=obj({kind:nullable(ANALYTIC_AMOUNT) for kind in ANALYTIC_KIND['enum']})
+analytic_costs=obj({category:nullable(ANALYTIC_AMOUNT) for category in ANALYTIC_CATEGORY['enum']})
+add('AnalyticsChainEconomics',{'id':ANALYTIC_CHAIN,'flows':analytic_flows,'costs':analytic_costs,
+    'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT)})
+add('AnalyticsLedgerEntry',{'kind':ANALYTIC_KIND,'chain':nullable(ANALYTIC_CHAIN),'amount':ANALYTIC_AMOUNT,
+    'currency':string(maxlen=3),'source':ref('AnalyticsSource')})
+add('AnalyticsAllocation',{'category':ANALYTIC_CATEGORY,'source_cost':ANALYTIC_AMOUNT,'currency':string(maxlen=3),
+    'shares':arr(obj({'chain':ANALYTIC_CHAIN,'amount':ANALYTIC_AMOUNT,'weight':POS}),0,3),'source':ref('AnalyticsSource')})
+add('AnalyticsEconomics',{**analytic_request,'currency':nullable(string(maxlen=3)),'close_state':nullable(string(maxlen=80)),
+    'policy_state':enum('TBD'),'state':enum('complete','unavailable'),'gaps':arr(string(maxlen=400),0,100),
+    'consolidated':analytic_flows,'chains':arr(ref('AnalyticsChainEconomics'),0,3),
+    'cost_totals':analytic_costs,'total_cost':nullable(ANALYTIC_AMOUNT),'contribution':nullable(ANALYTIC_AMOUNT),
+    'entries':arr(ref('AnalyticsLedgerEntry'),0,100000),'allocations':arr(ref('AnalyticsAllocation'),0,100000)})
 paths={}
 for row in OPS:
  oid=row['operation_id']; method=row['method']; auth=row['auth']; mutation=method!='get'
  params=[{'$ref':'#/components/parameters/CorrelationId'}]
- for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':CRM_SOURCE if p=='source_code' else U})
+ for p in re.findall(r'{([^}]+)}',row['path']): params.append({'in':'path','name':p,'required':True,'schema':METRIC_ID if p=='metric_id' else CRM_SOURCE if p=='source_code' else U})
  if mutation: params.append({'$ref':'#/components/parameters/IdempotencyKey'})
  if row['compare_and_set']: params.append({'$ref':'#/components/parameters/IfMatch'})
  if row['response'].endswith('Page') and not row['skip_auto_page']:
@@ -1165,6 +1264,11 @@ evt('contract.terminated','M02','M09,M10,M11,M14','contract',{'contract_id':U,'c
 evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,'customer_id':U,'contract_id':U,'state':enum('locked','eligible','active','suspended','expired','revoked'),'decision_id':U,'valid_until':T},'customer_confidential')
 evt('kyc.decision_recorded','M03','M01,M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
 evt('suitability.assessed','M03','M01,M02','suitability_assessment',{'assessment_id':U,'application_id':U,'state':enum('suitable','conditional','not_suitable'),'rule_version':string(maxlen=80)},'customer_confidential')
+evt(matching_event,'M03','','portfolio_matching',{
+ 'action':enum('evaluate','request_clarification','select','decline','resume','refresh'),
+ 'actor_id':U,'purpose':enum('suitability_review','member_choice','matching_refresh'),
+ 'evaluation_version':POS,'rule_version':string(maxlen=80),
+},'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')
 evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。',optional_fields=('screening_id',))
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
