@@ -58,6 +58,11 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
     return result.value.handoff_id;
   };
 
+  const compatible = (offer: MatchingChoice["candidates"][number]["offer"]) =>
+    !!offer && !!choice?.fixed_price && offer.currency === choice.fixed_price.currency &&
+    Number(offer.amount) === Number(choice.fixed_price.amount) && offer.term_months === 1 &&
+    offer.billing_interval === choice.billing_interval;
+
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!choice || busy) return;
@@ -104,13 +109,17 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
             <p>可選一個或多個合資格模型。</p>
             {matching.value.candidates.length === 0 && <p>目前沒有可申辦的模型。</p>}
             {matching.value.candidates.map(candidate => <label key={candidate.portfolio_ref}>
-              <input type="checkbox" checked={selected.includes(candidate.portfolio_ref)} disabled={!candidate.offer ||
+              <input type="checkbox" checked={selected.includes(candidate.portfolio_ref)} disabled={!compatible(candidate.offer) ||
                 (!selected.includes(candidate.portfolio_ref) && selected.length >= (choice.capacity ?? 0))}
                 onChange={event => setSelected(ids => event.target.checked
                   ? [...ids, candidate.portfolio_ref] : ids.filter(id => id !== candidate.portfolio_ref))} />
               {candidate.name} · {candidate.description}
               {candidate.offer && <> · {candidate.offer.amount} {candidate.offer.currency} · {candidate.offer.term_months} 個月</>}
+              {!compatible(candidate.offer) && " · 條款待確認"}
             </label>)}
+            {choice.fixed_price && selected.length > 0 && <p role="status">
+              已選 {selected.length} 個模型 · 每月合計 {(Number(choice.fixed_price.amount) * selected.length).toFixed(2)} {choice.fixed_price.currency}
+            </p>}
           </>}
         </section>}
         <button type="submit" disabled={choice.plan_id === "model_signal" && (!matching ||

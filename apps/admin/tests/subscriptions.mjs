@@ -46,6 +46,7 @@ try {
   assert.ok(button("建立申辦").disabled);
   models()[0].click();
   models()[1].click();
+  await until(() => document.body.textContent.includes("每月合計 2400.00 TWD"));
   button("建立申辦").click();
   await until(() => window.location.hash.startsWith("#/applications/"));
   assert.deepEqual(posts[0].body, { action: "select", portfolio_refs: ["model-a", "model-b"] });

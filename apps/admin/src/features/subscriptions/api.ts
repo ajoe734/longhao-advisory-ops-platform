@@ -45,7 +45,7 @@ export interface MatchingChoice {
   handoff_id: string | null;
   declined: boolean;
   candidates: Array<{ portfolio_ref: string; name: string; description: string;
-    offer: { amount: string; currency: string; term_months: number } | null }>;
+    offer: { amount: string; currency: string; billing_interval: string; term_months: number } | null }>;
 }
 
 export class SubscriptionApiError extends Error {

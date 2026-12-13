@@ -1,9 +1,13 @@
 """UC04/13 contract and application entry points with synthetic providers."""
 from dataclasses import replace
 from datetime import timedelta
+from functools import cache
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
 from fastapi.testclient import TestClient
 
 from longhao_platform import synthetic_seed
@@ -66,13 +70,24 @@ def test_fixed_catalog_and_checkout_use_actual_m01(platform):
     assert after == before and all(row["state"] == "active" for row in after)
 
 
+@cache
+def response_schema(name):
+    path = Path(__file__).resolve().parents[1] / "api/openapi.yaml"
+    components = yaml.safe_load(path.read_text())["components"]
+    return Draft202012Validator({"components": components, "$ref": "#/components/schemas/" + name},
+                                format_checker=FormatChecker())
+
+
 class SubscriptionSeeder(synthetic_seed.Seeder):
     """Ask M03 to assess both the original service and the candidate upgrade."""
 
     def call(self, persona, method, path, body=None, **kwargs):
         if method == "POST" and path.endswith("/suitability-assessments"):
             body = {**body, "service_codes": [synthetic_seed.SERVICE_CODE, MODEL_SIGNAL_SUBSCRIPTION]}
-        return super().call(persona, method, path, body, **kwargs)
+        response = super().call(persona, method, path, body, **kwargs)
+        if path.startswith("/subscriptions/") and response.status < 300:
+            response_schema("SubscriptionPlans" if path == PLANS else "SubscriptionProgress").validate(response.body)
+        return response
 
 
 def prepare_catalog(platform):
@@ -87,8 +102,8 @@ def prepare_catalog(platform):
         "documents": [{"asset_id": document.asset_id, "sha256": document.sha256, "media_type": "application/pdf",
                        "classification": "internal", "scan_status": "clean"}],
     })
-    _ = s.call("compliance-reviewer", "POST", f"/contract-packages/{package.body['id']}/approval",
-                      {"decision": "approve", "reason_code": "terms_reviewed"}, etag=package.etag)
+    s.call("compliance-reviewer", "POST", f"/contract-packages/{package.body['id']}/approval",
+           {"decision": "approve", "reason_code": "terms_reviewed"}, etag=package.etag)
 
     ready_profile(s.client, s.world, active, markets={"US"})
     listings, offers = catalog({"configuration": {"package_id": package.body["id"]}}, s.now)
@@ -275,6 +290,11 @@ def test_model_signal_payment_and_receipt(platform, delayed):
     assert pending["company_acceptance"] == "accepted" and pending["customer_signature"]["state"] == "verified"
     assert set(pending["checks"].values()) == {"passed"}
     assert pending["payment"]["state"] == "pending" and not pending["entitlement"]["active_ids"]
+    def active_model_ids():
+        items = s.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body["items"]
+        return sorted(row["id"] for row in items if row["contract_id"] == contract and row["state"] == "active")
+
+    assert active_model_ids() == []
     provider = s.service("M02", "legendflow_subscriptions")
     assert not provider.submissions
     if delayed:
@@ -289,6 +309,7 @@ def test_model_signal_payment_and_receipt(platform, delayed):
     result = s.call("member-a", "GET", path).body
     assert result["payment"]["state"] == "confirmed" and result["contract_state"] == "effective"
     assert len(result["entitlement"]["active_ids"]) == 2
+    assert active_model_ids() == result["entitlement"]["active_ids"]
     assert result["legendflow"]["receipt"]["portfolio_refs"] == refs
     assert len(provider.submissions) == 1
     assert s.service("M03", "matching_inputs").subscribed_portfolios(
@@ -315,6 +336,7 @@ def test_reject_upgrade(platform):
     s.world.tick()
     assert s.call("member-a", "GET", f"{APPLICATIONS}/{application}").body["company_acceptance"] == "rejected"
     assert s.call("contract-operator", "GET", path).body["items"] == before
+
 
 def test_disabled_and_other_tenant(platform):
     s, *_ = platform
