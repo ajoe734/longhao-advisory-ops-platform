@@ -69,6 +69,7 @@ def consume_result(
     *,
     completed_at: str,
     redispatch_after: str | None = None,
+    workers: Mapping[str, dict[str, Any]] | None = None,
 ) -> bool:
     """Apply a terminal result once. Returns ``False`` for an exact replay."""
     run_id = str(worker.get("run_id") or "").strip()
@@ -88,6 +89,8 @@ def consume_result(
         worker["redispatch_after"] = redispatch_after
     else:
         worker.pop("redispatch_after", None)
+    if workers is not None:
+        retire_superseded_redispatches(workers, completed=worker)
     return True
 
 
@@ -126,8 +129,13 @@ def retire_superseded_redispatches(
     completed: Mapping[str, Any] | None = None,
 ) -> None:
     """Retire prior timers on first consumption, or repair all pairs on reload."""
-    latest = ({_redispatch_key(completed): completed} if completed is not None
-              else _latest_completed_attempts(workers))
+    if completed is None:
+        latest = _latest_completed_attempts(workers)
+    else:
+        key = _redispatch_key(completed)
+        if not all(key):
+            return
+        latest = {key: completed}
     for worker in workers.values():
         if worker.get("status") != "completed" or "redispatch_after" not in worker:
             continue
