@@ -30,12 +30,13 @@ _ALL_OPERATIONS = {
     "execute_refund", "receive_refund_webhook", "create_accounting_export", "get_accounting_export",
     "list_accounting_exports", "list_period_closes", "acknowledge_accounting_export", "list_audit_events", "create_evidence_export", "get_evidence_export",
     "create_legal_hold", "release_legal_hold", "record_control_exception", "act_on_control_exception",
+    "get_payment_trace", "get_reconciliation_source", "preview_refund", "get_refund_impact",
 }
 
 
-def test_all_28_openapi_operations_have_http_routes():
+def test_all_openapi_operations_have_http_routes():
     assert {operation for _, _, operation in ROUTES} == _ALL_OPERATIONS
-    assert len(ROUTES) == 28
+    assert len(ROUTES) == len(_ALL_OPERATIONS)
 
 
 def test_controller_returns_etag_problem_and_replay_headers(m14, operator):
@@ -172,6 +173,7 @@ def test_finance_lists_are_paginated_filtered_and_role_isolated(m14, operator, s
             customer_id=customer_id,
             amount=Decimal("100"),
             provider_transaction_id=f"ptx-finance-list-{index}",
+            contract_id=contract_id,
         )
         refunds.append(
             service.request_refund(
@@ -362,7 +364,7 @@ def test_wire_responses_validate_against_openapi_1_0(m14, operator, checker, ser
     validate("PaymentIntent", intent)
 
     payment_id = str(uuid4())
-    seed_paid_payment(m14["repository"], tenant=TENANT, payment_id=payment_id, customer_id=customer_id, amount=Decimal("500"), provider_transaction_id="ptx-wire-001")
+    seed_paid_payment(m14["repository"], tenant=TENANT, payment_id=payment_id, customer_id=customer_id, amount=Decimal("500"), provider_transaction_id="ptx-wire-001", contract_id=contract_id)
     refund = service.request_refund(
         operator,
         {

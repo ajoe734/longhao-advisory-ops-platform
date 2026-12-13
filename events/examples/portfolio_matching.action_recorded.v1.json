@@ -1,0 +1,25 @@
+{
+  "event_id": "7df002bf-1eef-5435-82ec-0ded58f8834a",
+  "event_type": "portfolio_matching.action_recorded",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M03",
+  "aggregate_type": "portfolio_matching",
+  "aggregate_id": "cb0c27e6-b40d-5265-8933-c0962642332c",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "portfolio_matching.action_recorded:synthetic-1",
+  "classification": "customer_confidential",
+  "payload_sha256": "605de522c14729e410d1584032b948b88f85fcf77ef7f2ad2592d75896dcb384",
+  "payload": {
+    "action": "evaluate",
+    "actor_id": "4cdaa91b-f3f6-5cab-a73c-bc5b89c09cf7",
+    "purpose": "suitability_review",
+    "evaluation_version": 1,
+    "rule_version": "synthetic_rule_version"
+  }
+}

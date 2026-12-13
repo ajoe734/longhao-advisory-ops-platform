@@ -27,6 +27,7 @@ _CONTRACTS: dict[str, tuple[str, str, set[str]]] = {
     "ownership.assignment_changed": ("M11", "maintenance_assignment", {"assignment_id", "customer_id", "salesperson_id", "effective_at", "state"}),
     "finance.refund_confirmed": ("M14", "refund", {"refund_id", "contract_id", "original_payment_id", "allocation_snapshot_id", "confirmed_at"}),
     "support.case_opened": ("M13", "service_case", {"case_id", "customer_id", "category", "priority"}),
+    "support.service_fulfilled": ("M13", "service_fulfillment", {"fulfillment_id", "case_id", "contract_service_id", "minutes_spent", "outcome"}),
     "support.case_escalated": ("M13", "service_case", {"case_id", "target_queue", "due_at"}),
     "support.response_status_changed": ("M13", "service_response", {"response_id", "case_id", "state", "receipt_id"}),
 }
@@ -99,7 +100,7 @@ class M13EventConsumer:
 
         if event_type in {
             "customer.created", "delivery.status_changed",
-            "support.case_opened", "support.case_escalated", "support.response_status_changed",
+            "support.case_opened", "support.case_escalated", "support.response_status_changed", "support.service_fulfilled",
         }:
             # M13 does not maintain its own customer or delivery projection and
             # already applies case/response escalation state synchronously

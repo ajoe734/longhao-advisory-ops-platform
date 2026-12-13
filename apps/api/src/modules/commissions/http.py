@@ -123,6 +123,8 @@ class M12Controller:
             )
         if operation_id == "approve_commission_run":
             return self.service.approve_commission_run(context, path["run_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "get_refund_commission_trace":
+            return self.service.get_refund_commission_trace(context, path["refund_id"], correlation_id=correlation_id)
         if operation_id == "create_commission_adjustment":
             return self.service.create_commission_adjustment(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "create_commission_payout_batch":
@@ -171,6 +173,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/commissions/runs/{run_id}", "get_commission_run"),
     ("GET", "/commissions/entries", "list_commission_entries"),
     ("POST", "/commissions/runs/{run_id}/approval", "approve_commission_run"),
+    ("GET", "/commissions/refunds/{refund_id}/trace", "get_refund_commission_trace"),
     ("POST", "/commissions/adjustments", "create_commission_adjustment"),
     ("POST", "/commissions/payout-batches", "create_commission_payout_batch"),
     ("GET", "/commissions/payout-batches/{batch_id}", "get_commission_payout_batch"),

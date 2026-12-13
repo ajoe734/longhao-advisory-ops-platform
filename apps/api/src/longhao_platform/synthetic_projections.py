@@ -11,6 +11,7 @@ facts visible to the next module.
 from __future__ import annotations
 
 from datetime import datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Callable
 
 from longhao_platform.synthetic_world import SyntheticWorld
@@ -243,7 +244,49 @@ def project_payment_condition(world: SyntheticWorld, envelope: dict[str, Any]) -
     payload = envelope["payload"]
     payments = world.service("M02", "payments")
     if payments is not None and payload.get("application_id"):
-        payments.set_condition(world.tenant_id, payload["application_id"], payload["payment_id"])
+        subscriptions = world.service("M02", "subscriptions")
+        if subscriptions is None or subscriptions.matches_payment(world.tenant_id, payload["application_id"], payload["payment_id"]):
+            payments.set_condition(world.tenant_id, payload["application_id"], payload["payment_id"])
+
+
+def project_confirmed_refund(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
+    """Copy M14 confirmed facts before the owning M02 and M12 consumers recheck."""
+    if envelope["tenant_id"] != world.tenant_id:
+        return
+    payload = envelope["payload"]
+    refund = _read(world, "M14", lambda state: state.refunds.get((world.tenant_id, payload["refund_id"])))
+    if (refund is None or refund.confirmed_at is None
+            or refund.contract_id != payload["contract_id"] or refund.original_payment_id != payload["original_payment_id"]
+            or (refund.allocation_snapshot_id is not None and refund.allocation_snapshot_id != payload["allocation_snapshot_id"])):
+        return
+    from modules.commissions.ports import ConfirmedRefundBasis
+    from modules.finance_control.traceability import refunded_on_payment
+
+    commission_basis = world.service("M12", "revenue")
+    if commission_basis is not None:
+        reversals: dict[str, Decimal] = {}
+        for allocation in refund.allocations:
+            if allocation.recognition_id is not None and allocation.earned_reversal_amount > 0:
+                reversals[allocation.recognition_id] = (
+                    reversals.get(allocation.recognition_id, Decimal("0")) + allocation.earned_reversal_amount
+                )
+        commission_basis.add_confirmed_refund(world.tenant_id, ConfirmedRefundBasis(
+            refund.id, payload["allocation_snapshot_id"], refund.currency, tuple(sorted(reversals.items())),
+        ))
+
+    payments = world.service("M02", "payments")
+    if payments is None:
+        return
+    def fully_returned(state):
+        payment = state.payments.get((world.tenant_id, refund.original_payment_id))
+        if payment is not None and refunded_on_payment(state, payment) >= payment.amount:
+            return payment
+        return None
+
+    payment = _read(world, "M14", fully_returned)
+    if (payment is not None and payment.application_id
+            and payments.condition_ref(world.tenant_id, payment.application_id) == payment.id):
+        payments.set_condition(world.tenant_id, payment.application_id, None)
 
 
 # ------------------------------------------------- research -> publication
@@ -251,6 +294,13 @@ def project_validated_candidate_to_m07(world: SyntheticWorld, envelope: dict[str
     """M07 only drafts reports for an existing review case and a known candidate lineage."""
     payload = envelope["payload"]
     if payload.get("validation_result") not in (None, "validated", "passed", "accepted"):
+        return
+    from modules.decision.research import MEMBER_REVIEW_SCOPE
+
+    candidate = _read(world, "M05", lambda state: state.candidates.get((world.tenant_id, payload["candidate_id"])))
+    if candidate is not None and candidate.license_scope_ref == MEMBER_REVIEW_SCOPE:
+        # UC-05 may queue internal review. Member-scoped M07/M08 handoff needs
+        # a scoped audience contract before the report can reach publication.
         return
     review_cases = world.service("M07", "review_cases")
     candidates = world.service("M07", "candidates")
@@ -260,51 +310,61 @@ def project_validated_candidate_to_m07(world: SyntheticWorld, envelope: dict[str
         candidates.add(world.tenant_id, payload["candidate_id"])
 
 
-def _active_entitlements(world: SyntheticWorld) -> list[Any]:
-    return _read(world, "M02", lambda state: [
-        row for (tenant, _), row in state.entitlements.items() if tenant == world.tenant_id and row.status == "active"
-    ]) or []
-
-
 def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """Before M08 publishes: the signed bundle it verifies and the audience it resolves.
+    """Bind the tenant's exact verified package to one immutable subscription cut."""
+    from modules.publication.audience import resolve_signed_audience
+    from modules.report_signature.domain import canonical_hash
 
-    The bundle is registered for every M08 recommendation version that cites
-    the signed report version (M08's own matching rule). Audience candidates
-    are the currently active M02 entitlements.
-    """
     payload = envelope["payload"]
     bundles = world.service("M08", "report_bundles")
-    audiences = world.service("M08", "audiences")
-    if bundles is None or audiences is None:
+    report_id = payload["report_version_id"]
+    report = _read(world, "M07", lambda state: state.versions.get((world.tenant_id, report_id)))
+    if (not bundles or not report or report.status != "signed" or report.signature_id != payload["signature_id"]
+            or canonical_hash(report.bundle_manifest) != report.bundle_manifest_sha256
+            or report.decision_scope != report.bundle_manifest.get("decision_scope")
+            or report.audience_policy != report.bundle_manifest["audience_policy"]
+            or report.channel_texts != report.bundle_manifest["channel_texts"]
+            or report.recommendation_version_ids != report.bundle_manifest["recommendation_version_ids"]
+            or report.bundle_manifest_sha256 != payload["bundle_manifest_sha256"]
+            or report.report_content_sha256 != payload["report_content_sha256"]):
         return
-    from modules.publication.ports import AudienceCandidate
-
-    report_version_id = payload["report_version_id"]
-    versions, series = _read(world, "M08", lambda state: (
-        [v for (t, _), v in state.versions.items() if t == world.tenant_id and report_version_id in v.supporting_report_version_ids],
-        {k[1]: s for k, s in state.series.items() if k[0] == world.tenant_id},
-    ))
-    candidates = tuple(
-        AudienceCandidate(customer_id=row.customer_id, entitlement_id=row.id, contract_id=row.contract_id,
-                          entitlement_version=row.version, eligible=True, reason_code="active_entitlement")
-        for row in _active_entitlements(world)
-    )
-    for version in versions:
-        bundles.register(world.tenant_id, report_version_id, version.id,
-                         content_sha256=version.content_sha256, report_content_sha256=payload["report_content_sha256"],
-                         bundle_manifest_sha256=payload["bundle_manifest_sha256"])
-        instrument_ref = series[version.series_id].instrument_ref
-        audiences.set_candidates(world.tenant_id, instrument_ref, candidates)
+    candidate = _read(world, "M05", lambda state: state.candidates.get((world.tenant_id, report.source_candidate_id)))
+    if candidate is None or (candidate.license_scope_ref in {"decision_member_review_only", "decision_model_review"}
+                             and not report.decision_scope):
+        return
+    audience = resolve_signed_audience(world, report)
+    if audience is None:
+        return
+    versions = _read(world, "M08", lambda state: [
+        (v, state.series[t, v.series_id]) for (t, _), v in state.versions.items()
+        if t == world.tenant_id and v.id in report.recommendation_version_ids
+        and report_id in v.supporting_report_version_ids and report.source_candidate_id == v.source_candidate_id
+    ])
+    for version, series in versions:
+        if report.decision_scope and series.strategy_scope_ref != f"{audience.kind}:{audience.portfolio_ref}":
+            continue
+        if not any(text["channel"] == "legendflow" and version.id in text["recommendation_version_ids"]
+                   for text in report.channel_texts):
+            continue
+        bundles.register(world.tenant_id, report_id, version.id, audience=audience,
+                         content_sha256=version.content_sha256, report_content_sha256=report.report_content_sha256,
+                         bundle_manifest_sha256=report.bundle_manifest_sha256)
 
 
 def _entitlement_status(world: SyntheticWorld, entitlement_id: str) -> Any:
     from modules.legendflow_delivery.ports import EntitlementStatus
 
-    row = _read(world, "M02", lambda state: state.entitlements.get((world.tenant_id, entitlement_id)))
+    from modules.publication.audience import availability
+    from longhao_platform.types import utc_now
+
+    def read(state):
+        row = state.entitlements.get((world.tenant_id, entitlement_id))
+        return row, state.contracts.get((world.tenant_id, row.contract_id)) if row else None
+
+    row, contract = _read(world, "M02", read)
     if row is None:
         return None
-    return EntitlementStatus(entitlement_id=row.id, customer_id=row.customer_id, state=row.status,
+    return EntitlementStatus(entitlement_id=row.id, customer_id=row.customer_id, state=availability(row, contract, utc_now()) or "active",
                              decision_id=row.last_decision_id or row.id, valid_until=row.valid_until)
 
 
@@ -327,7 +387,10 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
     version = _read(world, "M08", lambda state: state.versions.get((world.tenant_id, publication.recommendation_version_id)))
     report = _read(world, "M07", lambda state: state.versions.get((world.tenant_id, publication.report_version_id)))
     texts = list(getattr(report, "channel_texts", None) or [])
-    text = next((row for row in texts if row.get("channel") == "legendflow"), texts[0] if texts else {})
+    text = next((row for row in texts if row.get("channel") == "legendflow"
+                 and version.id in row["recommendation_version_ids"]), None)
+    if not text or report.signature_id != publication.signature_id:
+        return
     publications.register(world.tenant_id, PublicationSnapshot(
         publication_id=publication.id,
         report_version_id=publication.report_version_id,
@@ -341,15 +404,33 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
         published_at=publication.published_at or publication.created_at,
         valid_until=publication.valid_until,
     ))
-    world.service("M09", "recipients").set(world.tenant_id, publication_id, [
+    if report.decision_scope and report.decision_scope["portfolio_kind"] == "member":
+        from modules.publication.audience import resolve_signed_audience
+
+        def authorized(customer_id, entitlement_id):
+            current = resolve_signed_audience(world, report)
+            return current is not None and any(
+                c.eligible and (c.customer_id, c.entitlement_id) == (customer_id, entitlement_id)
+                for c in current.candidates
+            )
+
+        publications.guard(world.tenant_id, publication_id, authorized)
+    from uuid import UUID, uuid5
+    snapshot = _read(world, "M08", lambda state: state.snapshots[world.tenant_id, publication.audience_snapshot_id])
+    stopped = [
+        RecipientSnapshot(str(uuid5(UUID(snapshot.id), c.customer_id)), c.customer_id, c.entitlement_id,
+                          c.entitlement_version, c.reason_code, eligible=False)
+        for c in snapshot.candidates if not c.eligible
+    ]
+    world.service("M09", "recipients").set(world.tenant_id, publication_id, stopped + [
         RecipientSnapshot(recipient_id=r.id, customer_id=r.customer_id, entitlement_id=r.entitlement_id,
                           entitlement_version=r.entitlement_version, eligibility_reason=r.eligibility_reason)
         for r in recipients
     ])
     for r in recipients:
-        status = _entitlement_status(world, r.entitlement_id)
-        if status is not None:
-            world.service("M09", "entitlements").set(world.tenant_id, status)
+        world.service("M09", "entitlements").track(
+            world.tenant_id, r.entitlement_id, lambda key=r.entitlement_id: _entitlement_status(world, key),
+        )
     if report is not None:
         world.service("M09", "report_access").register(
             world.tenant_id, publication.report_version_id, report.bundle_manifest.get("report_content_sha256", ""))
@@ -435,6 +516,7 @@ EARLY_PROJECTIONS: dict[str, tuple[Callable[[SyntheticWorld, dict[str, Any]], No
     "report.signature_verified": (project_signed_report_to_m08,),
     "publication.created": (project_publication_to_m09,),
     "finance.revenue_recognized": (project_recognition_to_m12,),
+    "finance.refund_confirmed": (project_confirmed_refund,),
     "ownership.assignment_changed": (project_assignment_to_m12,),
 }
 

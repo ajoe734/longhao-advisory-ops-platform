@@ -3,7 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import RLock
-from typing import Any, Callable, TypeVar
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from .domain import (
     AuditEvent,
@@ -17,6 +17,9 @@ from .domain import (
     SuitabilityAssessment,
 )
 
+if TYPE_CHECKING:
+    from modules.matching.service import Workspace
+
 
 @dataclass
 class StoreState:
@@ -29,6 +32,7 @@ class StoreState:
     outbox: dict[tuple[str, str], OutboxEvent] = field(default_factory=dict)
     inbox: dict[tuple[str, str, str, str], InboxReceipt] = field(default_factory=dict)
     idempotency: dict[tuple[str, str, str, str], IdempotencyReceipt] = field(default_factory=dict)
+    matching_workspaces: dict[tuple[str, str], Workspace] = field(default_factory=dict)
     automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
     automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)
     suitability_overrides: dict[tuple[str, str], Any] = field(default_factory=dict)

@@ -70,6 +70,8 @@ def register(runtime: Any) -> None:
     repository = InMemoryRepository()
     identity_provider = FakeIdentityProvider(_SYNTHETIC_ISSUERS, _SYNTHETIC_AUDIENCE)
     evidence = FakeEvidenceStore()
+    # Replaced below by the composed synthetic read-model adapter once the
+    # development world exists.  Keep the isolated fake for module-only tests.
     customer_sources = FakeCustomerSources()
     service = CustomerIdentityApplicationService(
         repository, identity_provider, evidence, customer_sources,
@@ -80,14 +82,25 @@ def register(runtime: Any) -> None:
     world = world_for(runtime)
     if world is not None:
         from workers.tasks.customer_identity_application.consumer import M01EventConsumer
+        from workers.tasks.customer_identity_application.tasks import LegendFlowCorrectionWorker, LocalLegendFlowCorrectionAdapter
+        from modules.profile import SyntheticCustomer360Sources
+
+        customer_sources = SyntheticCustomer360Sources(world)
+        service.customer_sources = customer_sources
+        correction_adapter = LocalLegendFlowCorrectionAdapter()
+        correction_worker = LegendFlowCorrectionWorker(repository, correction_adapter)
 
         world.bind(
             MODULE_ID,
             repository,
             consumer=M01EventConsumer(repository),
-            evidence_sink=lambda tenant, asset_id, record: evidence.add(tenant, asset_id, record.customer_id),
+            evidence_sink=lambda tenant, asset_id, record: evidence.add(
+                tenant, asset_id, record.customer_id, sha256=record.sha256,
+            ),
             service=service,
             identity_provider=identity_provider,
             customer_sources=customer_sources,
+            correction_adapter=correction_adapter,
         )
+        world.add_worker("M01.legendflow_correction", lambda: correction_worker.run_once("dev-world"))
     runtime.include_router(router)

@@ -198,7 +198,7 @@ class Delivery:
             "read_at": wire_time(self.read_at) if self.read_at else None,
             "read_capability": self.read_capability,
             "last_entitlement_decision_id": self.last_entitlement_decision_id,
-            "last_error_code": self.last_error_code,
+            "last_error_code": self.suppression_reason or self.last_error_code,
         }
 
     def apply_receipt(self, receipt_type: str, occurred_at: datetime) -> bool:
@@ -278,6 +278,7 @@ class DeliveryReceiptRecord:
     created_at: datetime
     updated_at: datetime
     applied: bool
+    provider_receipt_asset_id: str
     version: int = 1
 
 

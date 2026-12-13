@@ -52,6 +52,7 @@ from .domain import (
 )
 from .ports import EvidencePort
 from .repository import InMemoryRepository, StoreState
+from .source_policy import SOURCE_CONDITIONS, SourceInputs, SourceSignal
 
 
 _KEY_RE = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
@@ -107,12 +108,14 @@ class CrmService:
         *,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
+        source_inputs: SourceInputs | None = None,
     ) -> None:
-        if environment == "production" and any(getattr(adapter, "is_fake", False) for adapter in (repository, evidence)):
+        if environment == "production" and any(getattr(adapter, "is_fake", False) for adapter in (repository, evidence, source_inputs)):
             raise RuntimeError("fake M10 adapters are forbidden in production")
         self.repository = repository
         self.evidence = evidence
         self._clock = clock
+        self.source_inputs = source_inputs
 
     # ---- create_opportunity ----------------------------------------------
 
@@ -134,6 +137,14 @@ class CrmService:
         now = self._clock()
 
         def mutate(state: StoreState) -> _Outcome:
+            if any(
+                item.tenant_id == context.tenant_id and item.customer_id == customer_id
+                and item.target_service_code == service_code and item.status in OPPORTUNITY_OPEN_STATES
+                and (context.tenant_id, item.id) in state.source_assignments
+                for item in state.opportunities.values()
+            ):
+                raise ConflictError("a source opportunity is already open for this customer and service",
+                                    code="duplicate_open_opportunity")
             suitable, suitability_reason = self._upgrade_suitability(state, context.tenant_id, customer_id, kind)
             opportunity = Opportunity(
                 id=new_id(),
@@ -270,6 +281,7 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._authorize_opportunity_owner(context, opportunity)
             self._cas(opportunity.version, expected_version)
+            self._require_outreach(state, opportunity, now)
             two_way = body["activity_type"] not in {"proposal", "follow_up"} and customer_response_evidence_id is not None
             upstream_tx_at = self._earliest_confirmed_transaction_at(state, context.tenant_id, opportunity.customer_id, opportunity.created_at)
             late_entry = self._has_claimed_conversion(state, context.tenant_id, opportunity.id) or (upstream_tx_at is not None and upstream_tx_at <= now)
@@ -378,7 +390,13 @@ class CrmService:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._authorize_opportunity_owner(context, opportunity)
             self._cas(opportunity.version, expected_version)
+            assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and owner_id != assignment.owner_id:
+                raise ConflictError("source assignment must preserve its original assignee", code="source_assignment_fixed")
+            if assignment and opportunity.status not in OPPORTUNITY_OPEN_STATES:
+                raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
             if body["action_type"] != "resolve_issue":
+                self._require_outreach(state, opportunity, now)
                 blocked, suppression_reason = self._sales_push_blocked(state, context.tenant_id, opportunity.customer_id, now)
                 if blocked:
                     raise ConflictError("an active suppression blocks this sales outreach", code=f"suppression_blocks_action:{suppression_reason}")
@@ -449,6 +467,14 @@ class CrmService:
         def mutate(state: StoreState) -> _Outcome:
             opportunity = self._stored_opportunity(state, context.tenant_id, opportunity_id)
             self._cas(opportunity.version, expected_version)
+            assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment:
+                self._authorize_opportunity_owner(context, opportunity)
+                if not assignment.recommended_at or opportunity.status not in OPPORTUNITY_OPEN_STATES:
+                    raise ConflictError("the source opportunity needs an open fixed recommendation", code="recommendation_required")
+                expected_kind = OPPORTUNITY_KIND_FROM_DB[opportunity.kind]
+                if body["conversion_type"] != expected_kind:
+                    raise ValidationError("conversion_type must match the source opportunity")
             for activity_id in activity_ids:
                 activity = state.activities.get((context.tenant_id, activity_id))
                 if activity is None or activity.opportunity_id != opportunity.id:
@@ -457,6 +483,8 @@ class CrmService:
             claim = ClaimRecord(claimed_salesperson_id, tuple(activity_ids), now, reason_code)
             if existing_id:
                 conversion = state.conversions[(context.tenant_id, existing_id)]
+                if (assignment or (context.tenant_id, conversion.opportunity_id) in state.source_assignments) and conversion.opportunity_id != opportunity.id:
+                    raise ConflictError("transaction belongs to a different source opportunity", code="conversion_lineage_mismatch")
                 # Any decision already made here (approved/rejected/disputed/
                 # reversed) is a supervisor's considered call; a re-claim must
                 # never silently reset it back to "proposed" and wipe
@@ -572,6 +600,14 @@ class CrmService:
                 self._emit_conversion_decided(state, conversion, "rejected", None, causality_evidence_asset_id, correlation_id)
                 return self._conversion_outcome(conversion, context, 200)
 
+            assignment = state.source_assignments.get((context.tenant_id, opportunity.id))
+            if assignment and (
+                opportunity.status not in OPPORTUNITY_OPEN_STATES
+                or not self.source_inputs
+                or not self.source_inputs.conversion_matches(context.tenant_id, assignment, conversion, now)
+            ):
+                raise ConflictError("company acceptance, confirmed payment and active fixed-offer entitlement are required",
+                                    code="source_conversion_not_effective")
             candidate_ids = requested_activity_ids or list(conversion.evidence_activity_ids)
             # Independent temporal-causality check (REQ-M10-010): never trust
             # the ``qualifies_for_claim``/``late_entry`` flags alone at
@@ -591,6 +627,7 @@ class CrmService:
                 if (activity := state.activities.get((context.tenant_id, activity_id))) is not None
                 and activity.opportunity_id == conversion.opportunity_id
                 and activity.qualifies_for_claim
+                and (not assignment or approved_salesperson_id is None or activity.actor_id == approved_salesperson_id)
                 and activity.occurred_at < boundary_at
                 and (upstream_tx_at is None or activity.created_at <= upstream_tx_at or activity.late_entry_approved_at is not None)
             ]
@@ -1137,6 +1174,40 @@ class CrmService:
                 return True, suppression.reason_code
         return False, None
 
+    def _outreach_exclusion(self, state: StoreState, tenant: str, signal: SourceSignal, now: datetime) -> str | None:
+        purpose = SOURCE_CONDITIONS[signal.source][2]
+        if signal.consent_purpose != purpose or not signal.consent_granted or not signal.consent_evidence_id:
+            return "contact_consent_required"
+        current = state.consents.get((tenant, signal.consent_evidence_id))
+        if current and (current["customer_id"] != signal.customer_id or not current["granted"]):
+            return "contact_consent_revoked"
+        if self._sales_push_blocked(state, tenant, signal.customer_id, now)[0]:
+            return "outreach_suppressed"
+        if signal.service_restricted or any(
+            case.tenant_id == tenant and case.customer_id == signal.customer_id and case.open
+            and case.category == "complaint"
+            for case in state.support_cases.values()
+        ):
+            return "service_restricted"
+        if not signal.eligible:
+            return "not_suitable"
+        if signal.source in {"S03", "S04"}:
+            if not self._upgrade_suitability(state, tenant, signal.customer_id, "upgrade")[0]:
+                return "not_suitable"
+            if self.source_inputs and not self.source_inputs.current_service_active(tenant, signal, now):
+                return "prior_service_inactive"
+        return None
+
+    def _require_outreach(self, state: StoreState, opportunity: Opportunity, now: datetime) -> None:
+        assignment = state.source_assignments.get((opportunity.tenant_id, opportunity.id))
+        if not assignment:
+            return
+        if opportunity.status not in OPPORTUNITY_OPEN_STATES:
+            raise ConflictError("the opportunity is already closed", code="opportunity_terminal")
+        reason = self._outreach_exclusion(state, opportunity.tenant_id, assignment.signal, now)
+        if reason:
+            raise ConflictError("sales outreach is blocked", code=reason)
+
     # ---- command transaction helpers (shared idempotency/CAS/audit) -------
 
     def _run_command(
@@ -1158,7 +1229,7 @@ class CrmService:
             if receipt:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-                return _Outcome(receipt.response_value, receipt.response_status, "replay", None, None, receipt.error), True
+                return _Outcome(receipt.response_value, receipt.response_status, "replay", None, receipt.aggregate_version, receipt.error), True
             outcome = mutate(state)
             self._audit(
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
@@ -1167,7 +1238,7 @@ class CrmService:
             state.idempotency[receipt_key] = IdempotencyReceipt(
                 tenant_id=context.tenant_id, actor_id=context.actor_id, operation=operation, key=key,
                 request_sha256=fingerprint, response_status=outcome.status, response_value=outcome.value,
-                error=outcome.error, completed_at=self._clock(),
+                error=outcome.error, completed_at=self._clock(), aggregate_version=outcome.aggregate_version,
             )
             return outcome, False
 
@@ -1217,6 +1288,7 @@ class CrmService:
     def _emit(
         self, state: StoreState, *, event_type: str, tenant_id: str, aggregate_type: str, aggregate_id: str,
         aggregate_version: int, correlation_id: str, idempotency_key: str, payload: dict[str, Any],
+        classification: str = "customer_confidential",
     ) -> None:
         now = self._clock()
         sequence = 1 + max(
@@ -1228,7 +1300,7 @@ class CrmService:
             event_id=event_id, event_type=event_type, tenant_id=tenant_id, aggregate_type=aggregate_type,
             aggregate_id=aggregate_id, aggregate_version=aggregate_version, sequence_no=sequence,
             correlation_id=correlation_id, causation_id=None, idempotency_key=idempotency_key,
-            classification="customer_confidential", payload=payload, occurred_at=now, emitted_at=now,
+            classification=classification, payload=payload, occurred_at=now, emitted_at=now,
         )
         state.outbox[(tenant_id, event_id)] = event
 

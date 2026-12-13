@@ -49,6 +49,116 @@ class LocalEventBus:
         return "accepted" if event_id in self.envelopes else "not_found"
 
 
+class LegendFlowCorrectionPort(Protocol):
+    """Local contract for returning a correction request to the customer site."""
+
+    is_fake: bool
+
+    def request_correction(self, payload: dict[str, Any]) -> str: ...
+
+
+class LocalLegendFlowCorrectionAdapter:
+    """Synthetic adapter recording correction requests without contacting LegendFlow."""
+
+    is_fake = True
+
+    def __init__(self) -> None:
+        self.requests: dict[str, dict[str, Any]] = {}
+        self.failure_mode: str | None = None
+
+    def request_correction(self, payload: dict[str, Any]) -> str:
+        if self.failure_mode == "timeout":
+            raise RetryableTaskError("legendflow_correction_timeout")
+        correction_id = str(payload["correction_request_id"])
+        self.requests.setdefault(correction_id, dict(payload))
+        return f"synthetic-legendflow-correction:{correction_id}"
+
+
+class LegendFlowCorrectionWorker:
+    """Dispatch a queued correction request while preserving the original answers.
+
+    This worker does not mutate ``LegendFlowRegistration``.  A successful
+    callback must arrive later as a new immutable registration source version.
+    """
+
+    def __init__(self, repository: InMemoryRepository, adapter: LegendFlowCorrectionPort) -> None:
+        self.repository = repository
+        self.adapter = adapter
+
+    def run_once(self, worker_id: str, limit: int = 50) -> WorkerResult:
+        leased = self.repository.atomic(lambda state: self._lease(state, worker_id, limit))
+        processed = retried = dead = 0
+        for tenant_id, job_id in leased:
+            job = self.repository.read(lambda state: state.jobs[(tenant_id, job_id)])
+            try:
+                provider_reference = self.adapter.request_correction(job.payload)
+                self.repository.atomic(lambda state: self._complete(state, tenant_id, job_id, worker_id, provider_reference))
+                processed += 1
+            except RetryableTaskError as exc:
+                terminal = self.repository.atomic(lambda state: self._fail(state, tenant_id, job_id, worker_id, exc.code))
+                dead += int(terminal)
+                retried += int(not terminal)
+        return WorkerResult(processed, retried, dead)
+
+    @staticmethod
+    def _lease(state: StoreState, worker_id: str, limit: int) -> list[tuple[str, str]]:
+        now = utc_now()
+        leased: list[tuple[str, str]] = []
+        for (tenant_id, job_id), job in state.jobs.items():
+            if len(leased) >= limit or job.kind != "legendflow_correction_request":
+                continue
+            if job.status not in {"pending", "retry"} or (job.next_attempt_at is not None and job.next_attempt_at > now):
+                continue
+            if job.lease_until is not None and job.lease_until > now:
+                continue
+            job.status = "leased"
+            job.lease_owner = worker_id
+            job.lease_until = now + timedelta(minutes=2)
+            job.attempt_count += 1
+            job.updated_at = now
+            leased.append((tenant_id, job_id))
+        return leased
+
+    @staticmethod
+    def _correction(state: StoreState, tenant_id: str, job: Job):
+        correction_id = str(job.payload["correction_request_id"])
+        return state.correction_requests[(tenant_id, correction_id)]
+
+    def _complete(self, state: StoreState, tenant_id: str, job_id: str, worker_id: str, provider_reference: str) -> None:
+        job = state.jobs[(tenant_id, job_id)]
+        if job.status != "leased" or job.lease_owner != worker_id:
+            raise ConflictError("correction job lease is no longer owned", code="job_lease_lost")
+        now = utc_now()
+        job.status = "completed"
+        job.lease_owner = None
+        job.lease_until = None
+        job.last_error_code = None
+        job.updated_at = now
+        correction = self._correction(state, tenant_id, job)
+        correction.status = "sent"
+        correction.provider_reference = provider_reference
+        correction.version += 1
+        correction.updated_at = now
+
+    def _fail(self, state: StoreState, tenant_id: str, job_id: str, worker_id: str, code: str) -> bool:
+        job = state.jobs[(tenant_id, job_id)]
+        if job.status != "leased" or job.lease_owner != worker_id:
+            raise ConflictError("correction job lease is no longer owned", code="job_lease_lost")
+        now = utc_now()
+        terminal = job.attempt_count >= job.max_attempts
+        job.status = "manual_recovery" if terminal else "retry"
+        job.lease_owner = None
+        job.lease_until = None
+        job.last_error_code = code
+        job.next_attempt_at = None if terminal else now + timedelta(seconds=min(300, 2 ** job.attempt_count))
+        job.updated_at = now
+        correction = self._correction(state, tenant_id, job)
+        correction.status = "manual_recovery" if terminal else "retry"
+        correction.version += 1
+        correction.updated_at = now
+        return terminal
+
+
 @dataclass(frozen=True)
 class WorkerResult:
     processed: int

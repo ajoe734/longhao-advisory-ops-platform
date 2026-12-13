@@ -36,11 +36,12 @@ from conftest import (
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_all_14_openapi_operations_have_http_routes():
+def test_all_18_openapi_operations_have_http_routes():
     assert {operation for _, _, operation in ROUTES} == {
         "create_customer", "list_customers", "get_customer", "update_customer", "link_external_identity",
         "propose_customer_merge", "list_customer_merges", "get_customer_merge", "decide_customer_merge",
         "create_application", "list_applications", "get_application", "withdraw_application", "record_consent",
+        "get_customer_360", "receive_legendflow_registration", "get_legendflow_registration", "request_legendflow_correction",
     }
 
 

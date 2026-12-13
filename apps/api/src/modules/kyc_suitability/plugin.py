@@ -36,6 +36,8 @@ def _context_resolver(runtime: Any):
         principal: Principal = runtime.authenticator.authenticate(
             PlatformRequest(request.method, request.url.path, dict(request.headers))
         )
+        if not principal.enabled:
+            raise PlatformError(403, "PRINCIPAL_NOT_ALLOWED")
         if principal.actor_type == "service":
             principal_type = "service"
         elif principal.actor_type == "customer":
@@ -91,4 +93,23 @@ def register(runtime: Any) -> None:
         due_diligence = DueDiligenceWorker(repository, FakeExternalVerification())
         world.add_worker("M03.document_scan", lambda: scan.run_once("dev-world"))
         world.add_worker("M03.due_diligence", lambda: due_diligence.run_once("dev-world"))
+        from modules.matching.http import router_for
+        from modules.matching.service import MatchingService
+        from modules.matching.synthetic import SyntheticMatchingInputs
+
+        matching_inputs = SyntheticMatchingInputs(world, repository)
+        matching = MatchingService(
+            repository, matching_inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
+        )
+        binding = world.modules[MODULE_ID]
+        binding.services.update(matching_inputs=matching_inputs, matching=matching)
+
+        def refresh_matching():
+            subjects = repository.read(lambda state: {
+                (tenant, row.customer_id) for (tenant, _), row in state.assessments.items()
+            })
+            matching.refresh_tracked(subjects)
+
+        world.add_worker("M03.portfolio_matching", refresh_matching)
+        runtime.include_router(router_for(matching, _context_resolver(runtime)))
     runtime.include_router(router)

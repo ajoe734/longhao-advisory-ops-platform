@@ -1,0 +1,26 @@
+{
+  "event_id": "23b5c077-2be2-5501-8740-9bb3b4a1a243",
+  "event_type": "operations.recovery_recorded",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "provider_recovery",
+  "aggregate_id": "d70aa88f-cfe7-5dd1-a835-1454596643cc",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "operations.recovery_recorded:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "1854f1f206bdeb16f7a3719a1eeae382134c1b12fee29ed9299fd4954d1946d5",
+  "payload": {
+    "original_id": "d70aa88f-cfe7-5dd1-a835-1454596643cc",
+    "kind": "signature",
+    "action": "query_original",
+    "state": "waiting",
+    "responsible_role": null,
+    "observed_at": "2026-11-22T00:00:00Z"
+  }
+}
