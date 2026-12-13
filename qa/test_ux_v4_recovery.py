@@ -627,15 +627,50 @@ def test_definitive_delivery_rejection_is_failed_even_if_next_lookup_is_unknown(
     assert sends == [original.provider_idempotency_key]
 
 
-def transfer(seed, actor, roles):
+def transfer(seed, actor, roles, *, effective_at=None):
     path = f"/people/staff/{seed.actor(actor)}"
     current = seed.call("hr-operator", "GET", path)
     change = seed.call("hr-operator", "POST", f"{path}/changes", {
-        "kind": "transfer", "details": {"roles": roles}, "effective_at": iso(utc_now()),
+        "kind": "transfer", "details": {"roles": roles}, "effective_at": iso(effective_at or utc_now()),
         "reason": "合成調職", "evidence_id": seed.asset("recovery transfer").asset_id,
     }, etag=current.etag, expect=(201,))
     seed.call("hr-supervisor", "POST", f"/people/changes/{change.body['id']}/decision",
               {"decision": "approve", "reason": "確認新職務"}, etag=change.etag, expect=(200,))
+
+
+@pytest.mark.parametrize("actor", ["analyst-signer", "compliance-reviewer"])
+def test_signature_transfer_takes_effect_during_lookup(platform, monkeypatch, actor):
+    client, world = platform
+    runtime = client.app.state.runtime
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    uid = seed.callback[0]["signature_request_id"]
+    effective_at = utc_now() + timedelta(hours=1)
+    transfer(seed, actor, ["analyst_reviewer", "delivery_operator"], effective_at=effective_at)
+    pending = get(client, "signature", uid, actor)
+    assert pending.json()["allowed_actions"] == ["query_original"]
+    provider = world.service("M07", "signature_provider")
+    lookup = provider.lookup
+    queries = []
+
+    def lookup_across_transfer(ref):
+        queries.append(ref)
+        result = lookup(ref)
+        monkeypatch.setattr(runtime.people, "clock", lambda: effective_at)
+        return result
+
+    monkeypatch.setattr(provider, "lookup", lookup_across_transfer)
+    response = act(client, "signature", pending, actor, key="during-transfer")
+    assert queries == [pending.json()["provider_ref"]]
+    assert response.status_code == 403 and "last_lookup" not in response.text
+    assert act(client, "signature", pending, actor, key="during-transfer").status_code == 403
+    assert len(queries) == 1
+    detail = get(client, "signature", uid, actor).json()
+    assert detail["allowed_actions"] == [] and detail["timeline"] == [] and detail["last_lookup"] is None
+    tenant, resource = UUID(world.tenant_id), UUID(uid)
+    assert runtime.store.aggregate(tenant, "provider_recovery", resource) is None
+    assert not any(row.aggregate_id == resource for row in runtime.store.outbox(tenant))
+    assert [row.outcome for row in runtime.store.audits(tenant) if row.resource_id == resource] == ["denied", "denied"]
 
 
 @pytest.mark.parametrize("roles, read_status", [
