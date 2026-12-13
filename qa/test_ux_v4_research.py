@@ -159,6 +159,7 @@ def publish_decision(client, world, decision, service_code):
     instrument = decision["event"]["instrument"]["instrument_code"]
     path = f"{API}/review-cases/{decision['review_case_id']}"
     initial = workspace(client, path)
+    assert initial.status_code == 200, initial.text
     uploaded = upload(client, path, initial, "決策研究原稿：確認配置與風險。", key="decision-draft", instrument=instrument)
     assert uploaded.status_code == 201, uploaded.text
     draft = uploaded.json()["versions"][0]
