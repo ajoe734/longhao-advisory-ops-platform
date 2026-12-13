@@ -1,0 +1,10 @@
+.analytics .analytics-table { overflow-x: auto; }
+.analytics table { width: 100%; border-collapse: collapse; }
+.analytics caption { font-weight: 650; text-align: start; }
+.analytics th, .analytics td { padding: .6rem .7rem; border-bottom: 1px solid currentColor; text-align: start; vertical-align: top; }
+.analytics small { display: block; margin-block: .25rem; font-weight: normal; }
+.analytics td ul { padding-inline-start: 1.25rem; }
+.analytics code { overflow-wrap: anywhere; }
+.analytics .analytics-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
+.analytics-drill, .analytics-economics { margin-block-start: 1.5rem; }
+.analytics details { margin-block-start: .75rem; }

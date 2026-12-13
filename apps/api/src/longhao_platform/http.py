@@ -11,6 +11,10 @@ from fastapi.staticfiles import StaticFiles
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
+from modules.analytics.http import analytics_router
+from modules.analytics.mock_facts import MockFacts
+from modules.analytics.module_facts import ModuleFacts
+from modules.analytics.service import AnalyticsService
 from longhao_platform.work_items import list_work_items
 from modules.compliance.entrypoints import dependency as service_capability_dependency
 from modules.people.http import people_router
@@ -154,6 +158,10 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
                 if row.classification != "aml_restricted"
             ]
         }
+
+    world = existing_world(runtime)
+    analytics = AnalyticsService(ModuleFacts(lambda: existing_world(runtime), runtime.store), MockFacts(world.tenant_id if world else None))
+    app.include_router(analytics_router(analytics, current_principal), prefix="/api/v1")
 
     @app.get("/api/v1/work-items", tags=["shared-workspace"])
     async def work_items(request: FastAPIRequest, principal: Principal = Depends(current_principal)):

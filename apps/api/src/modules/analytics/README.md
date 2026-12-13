@@ -1,0 +1,39 @@
+# Frame 21 經營分析與單位服務經濟
+
+UC-12、15、21 的入口為 `#/crm/funnel` 和 `#/finance/revenue`。以台北日期查詢半開期間，最長 366 天。概覽、明細和財務表共用 `as_of`。來源時間與版本在明細列出。讀取沿用登入者租戶、職權及案件歸屬，不接受使用者指定租戶。載入失敗可重試，分層不足列原因，無權限的指標不提供明細。沒有新增資料表、遷移、寫入命令或事件。
+
+## 六來源相容性
+
+原 PR #70 的 `9b3712daf86d04221843029c376672d327296dc3` 保留於分支歷史。整合點 `4aab0c61b8383370e4dab79da2ffdc3b1fd2a8df` 已合併 `dev@1cf5a796f79cb334e4d4be60ecb00059b2916558`，含 OPS `74f8b31c2333977d035994ee60a502097bcd6000`。下表對應 `module_facts.py` 與 `qa/test_ux_v4_analytics.py`。
+
+| 來源 | 分母、版本與證據 | 可見範圍與限制 |
+| --- | --- | --- |
+| CRM c32b03e | M10 以 source_decisions、generation_id、assignment.cohort、rule_number、revision 核對。按指派日入期，至 mature_at 才納入有效指派，核准轉換每機會最多一次。升級只算 S03、S04。S05 按 M02 權益到期日、方案及月份去重 | 業務主管可下鑽，行銷限摘要。缺到期資格、批次或 minimum_sample 不足時保留缺口 |
+| SERVICE 73c3355 | M13 FulfillmentRecord v1 依 occurred_at 入期、recorded_at 截止，案件或工時本身無法提供單價。每戶成本以有效契約期間與同一份清冊核對，同鏈同戶一次 | 服務主管查履約，財會查成本單據，服務人員限摘要。未提供工時單價時不推估金額 |
+| FINANCE 656f2e5 | M14 settlement_import 以 matched_count 對 declared_count，退款由請求至外部確認，另列核准稽核。認列保留 policy_version 和契約服務鍵，收現及退款須有截止前確認事件 | 財會經辦與覆核。未對清批次不估結算淨額。未取得預收或發佣資料時維持空值 |
+| DELIVERY 1cf5a79 | M08 subscription:v1 快照雜湊及候選會員、權益版本對照應送清單。M09 依授權、接受嘗試、有效送達回執計算每次發布的會員數，重播不重算 | 交付操作員及客服人員。未收到回執列待確認 |
+| AUDIT 1199ea2 | M14 audit_plan 建立至 evidence_pack.ready_at 的經過分鐘。比對 scope_sha256、樣本集合與包版本，未封包不進完成分母 | 僅該案主查或複查的 internal_auditor。權責人、同租戶其他稽核員和異租戶均不能看來源 |
+| OPS e2d9eae、74f8b31 | M07 簽章、M09 交付、M14 退款按原筆追蹤。未知查詢重試合併，查詢或交接不當作成功。以原筆核對結果或已套用的回執結束 | 分別限分析覆核、交付操作、財會身分。使用 RecoverySources 及 provider_recovery 時序，不傳金鑰、查詢內容或交接原因 |
+
+另由 `portfolio.py` 讀 M03 有效評估及推薦，只有適合度審查員可讀。M02 實際訂閱須同交接、客戶、評估版本及截止前的已確認回執。研究主管及分析覆核員依 M05 visible_to 取得決策。以首個驗證通過的 M07 簽署計時，M08 正式發布再核對決策雜湊、研究版本及有效期間。未發布的決策不進正式對客分母。
+
+## 核算與修復證據
+
+- `module_data` 透過 SyntheticWorld 讀正式模組。三鏈測試使用合成 M02 公司承接及生效事件、M14 正式消費器、開票、付款回執、收入試算和覆核入帳。合成成本提供者只注入有租戶、期間、版本及有效服務清單的 CostStatement。該清冊尚無正式供應端，預設缺值。服務代碼 RESEARCH_ACCESS 在兩個合成目錄含義不同，僅依可辨認的固定報價映射。生產方案、成本動因、關帳及費率均待核定。
+- 三鏈測試收現 109200，未稅認列 104000。研究 300.01 重送後仍只分攤一次，再計 AI 150、資料 90、人工 300、履約 60。按最大餘數分配至分，三鏈貢獻 842.85、33985.71、68271.43，合計 103099.99。錯租戶、缺服務戶、錯期間、缺認列或衝突單據均不計貢獻。
+- `mock_reconciliation` 是獨立的 2026 年 12 月固定資料，來源標記 MOCK。該例貢獻 4999.99，僅供核對演算法。
+- `9b3712d → a4b72ba` 的來源別名、不同金額、期間外重播與缺收入四例由失敗轉通過。M10 在獨立上游 c32b03e 的七筆指派由零筆待處理修為七筆，整合後經 HTTP 再驗。整合點 `4aab0c6 → 4a5f4d2` 的退款缺核准、稽核空白與重試重算三例轉通過。
+- `4a5f4d2 → 924de99` 補齊三鏈原本全空的收現歸屬。`34600ff` 補匹配訂閱，`07b1fce` 補決策簽章，`8a3bbec` 補到期分母，`a8e6942` 補簽章退款復原查核。`a8e6942 → d145788` 修正晚到回執污染歷史快照，並驗回應 schema 與稽核隔離。
+
+## 重跑與驗收
+
+```sh
+python3 -m pytest -q qa/test_ux_v4_analytics.py --tb=short
+LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest -q qa/test_ux_v4_{crm,service,finance,delivery,audit,recovery}.py --tb=short
+python3 scripts/validate_docs.py
+python3 scripts/validate_contracts.py
+python3 scripts/check_contract_generator_parity.py
+npm run build --prefix apps/admin
+```
+
+PR #70 記錄候選 SHA 與執行結果。VM 僅做 in-process TestClient、合約和建置檢查。候選尚需 Antigravity 同 SHA 審查、hosted CI 及正常合併。合併後另以 merge SHA 重驗並填 operational_acceptance_sha、ux_v4_acceptance_report。Windows Edge、OPS 原驗收及真實外部供應端均不由本機測試替代。
