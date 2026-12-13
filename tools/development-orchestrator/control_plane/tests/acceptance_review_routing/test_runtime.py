@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -16,6 +17,7 @@ from control_plane.domain import worker_lifecycle
 from control_plane.domain.task_records import build_dispatch_event, task_is_dispatch_eligible_for_agent
 from control_plane.infra import runtime_repo
 from control_plane.runtime import supervisor_runtime as runtime
+from control_plane.tests.test_supervisor_tick import recording_ports
 from control_plane.usecases.task_board_commands import run_task_board_command
 from orchestrator_test_support import DispatchEnvironmentIsolation
 
@@ -62,9 +64,9 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         return runtime.start_worker_for_request(self.config, state or {"workers": {}}, {}, request,
                                                 queue_event_id="evt-original", attempt_count=1, event_id_for_log=None)
 
-    def seed_board(self, task):
+    def seed_board(self, task, *others):
         Path(self.config["paths"]["status_file"]).write_text(json.dumps({
-            "sprint": "test", "objective": "Acceptance CI", "tasks": [task], "blockers": [], "handoffs": [],
+            "sprint": "test", "objective": "Acceptance CI", "tasks": [task, *others], "blockers": [], "handoffs": [],
         }))
 
     def test_queued_owner_waits_for_reconciled_ci_and_recovers_evidence_only(self):
@@ -551,6 +553,106 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             runtime.dispatch_ready_tasks(self.config, state, provider_report={})
             queue.assert_called_once()
             self.assertEqual(queue.call_args.args[1]["reason"], "acceptance_ready_dispatch")
+
+    def test_full_lane_redispatch_across_watch_ticks(self):
+        for slots, second, change, preempt in (
+            (1, 660, None, False), (1, 662, None, False), (3, 662, None, False),
+            (1, 662, "evidence", True), (1, 662, "queued", False), (1, 840, None, True),
+            (1, 660, "evidence", False), (3, 662, "evidence", True), (3, 840, None, True),
+        ):
+            with self.subTest(slots=slots, second=second, change=change):
+                self.check_full_lane_tick(slots, second, change, preempt)
+
+    def check_full_lane_tick(self, slots, second, change, preempt):
+        config = self.config
+        config["ready_dispatcher"]["max_tasks_per_agent"] = slots
+        config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        config["schema"] = {"tasks_path": "tasks", "handoffs_path": "handoffs", "task_id_field": "id",
+                            "status_field": "status", "assignee_field": "owner", "reviewer_field": "reviewer"}
+        case = self.root / f"{slots}-{second}-{change}"
+        config["paths"].update(state_file=str(case / "state.json"), event_queue=str(case / "events.jsonl"),
+                               approval_queue=str(case / "approvals.json"))
+        task = acceptance_task()
+        dev = [dict(id=f"DEV{i}", status="in_progress", owner="Codex2", reviewer="Codex") for i in range(slots)]
+        self.seed_board(task, *dev)
+        start = datetime(2099, 1, 1, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return start + timedelta(seconds=elapsed)
+
+        # Keep the real watch scan, both polls, queue and persistence. No external automation or processes.
+        ports = replace(
+            recording_ports([], focus_mode="execution"), load_status=runtime.load_status,
+            load_runtime_state=runtime_repo.load_runtime_state, save_runtime_state=runtime_repo.save_runtime_state,
+            load_provider_report=lambda _: {"providers": {}}, run_scan=runtime.run_scan,
+            poll_workers=runtime.poll_workers, reconcile_queue_records=runtime.reconcile_queue_records,
+            prune_event_queue=runtime.prune_event_queue, dispatch_ready_tasks=runtime.dispatch_ready_tasks,
+            process_queue=runtime.process_queue,
+        )
+        runner = runtime.SupervisorTickRunner(ports)
+        options = runtime.SupervisorTickOptions(watch=True, manage_pid_file=False)
+        with (mock.patch.object(worker_lifecycle, "datetime", Clock), mock.patch.object(runtime_repo, "datetime", Clock),
+              mock.patch.object(runtime, "datetime", Clock), mock.patch.object(runtime, "utc_now", lambda: Clock.now().isoformat()),
+              mock.patch.object(runtime, "pid_is_alive", return_value=True),
+              mock.patch.object(runtime, "terminate_worker_pid") as stop, mock.patch.object(runtime, "build_adapter") as adapter):
+            for elapsed, due in ((0, 120), (120, 360), (360, 840)):
+                state = runtime_repo.load_runtime_state(config)
+                worker = dict(run_id=str(elapsed), task_id=task["id"], agent_id="codex2", status="running")
+                state["workers"][worker["run_id"]] = worker
+                self.assertTrue(runtime.consume_progress_outcome(
+                    config, worker, {"outcome": "progress"}, now=Clock.now(), state=state, task=task))
+                self.assertEqual(runtime.parse_runtime_timestamp(worker["redispatch_after"]), start + timedelta(seconds=due))
+                runtime_repo.save_runtime_state(config, state)
+
+            elapsed = 361
+            deliver = adapter.return_value.deliver
+            deliver.side_effect = lambda request: DeliveryResult(
+                True, "codex", "codex", "codex2", True, False,
+                run_id=f"codex2-{Clock.now():%Y%m%dT%H%M%SZ}-{request.task_id}")
+            self.assertTrue(runner.run(config, options).saved)
+            self.assertEqual([call.args[0].task_id for call in deliver.call_args_list], [d["id"] for d in dev])
+            stop.assert_not_called()
+            deliver.reset_mock()
+
+            elapsed = second
+            if change == "evidence":
+                task["acceptance_evidence"]["previous_gate"] = "new"
+            elif change == "queued":
+                task["ci_status"] = "queued"
+            self.seed_board(task, *dev)
+            state = runtime_repo.load_runtime_state(config)
+            for worker in state["workers"].values():
+                if worker["status"] == "running":
+                    worker["last_event_at"] = Clock.now().isoformat()
+            runtime_repo.save_runtime_state(config, state)
+            self.assertTrue(runner.run(config, options).saved)
+            sent = [call.args[0] for call in deliver.call_args_list]
+            self.assertEqual((stop.call_count, [r.task_id for r in sent]), (1, [task["id"]]) if preempt else (0, []))
+            if preempt:
+                self.assertEqual(sent[0].reason, "acceptance_ready_dispatch")
+                self.assertEqual(sent[0].metadata["dispatch_access"], "evidence_only")
+                self.assertEqual(sent[0].metadata["dispatch_merge_sha"], task["merge_sha"])
+            running = [w for w in runtime_repo.load_runtime_state(config)["workers"].values() if w["status"] == "running"]
+            self.assertEqual(len(running), slots)
+
+    def test_full_lane_cannot_preempt_for_acceptance_busy_on_another_agent(self):
+        self.config["ready_dispatcher"]["max_tasks_per_agent"] = 1
+        for task, target, other in ((acceptance_task(), "codex2", "codex"), (requested_task(), "codex", "codex2")):
+            worker = dict(task_id="DEV", agent_id=target, status="running",
+                          request_snapshot={"reason": "owned_in_progress_dispatch"})
+            state = {"workers": {"dev": worker}}
+            task_map = {task["id"]: task}
+            self.assertTrue(runtime.higher_priority_ready_task_exists(self.config, worker, task_map, state=state))
+            for busy in ("active", "pending"):
+                with self.subTest(target=target, busy=busy), mock.patch.object(runtime, "load_event_queue", return_value=[]) as queue:
+                    state = {"workers": {"dev": worker}}
+                    if busy == "active":
+                        state["workers"]["other"] = dict(task_id=task["id"], agent_id=other, status="running")
+                    else:
+                        queue.return_value = [dict(event_id="other", task_id=task["id"], target_agent=other)]
+                    self.assertFalse(runtime.higher_priority_ready_task_exists(self.config, worker, task_map, state=state))
 
     def test_redispatch_after_evidence_returns_to_a_at_b_expiry_across_ticks(self):
         self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
