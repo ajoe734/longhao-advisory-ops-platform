@@ -4,10 +4,9 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
-from uuid import UUID
 from typing import Any, Callable
+from uuid import UUID
 
-from .portfolio import decisions, matching
 from longhao_platform.types import Principal
 
 from .domain import (
@@ -15,12 +14,15 @@ from .domain import (
     Period, Sample, local_date_time,
 )
 
+from .portfolio import decisions, matching
+
 SERVICE_CHAIN = {
     "model_signal_subscription": "online_model",
     "STANDARD_ADVISORY": "standard_advisory",
     "GUIDED_ADVISORY": "guided_member",
     "dedicated_member_portfolio": "guided_member",
 }
+
 
 def invoice_chain(line):
     # CRM's demo online offer and the standard UC04 plan share a service
@@ -120,7 +122,7 @@ class ModuleFacts:
         if identifier == "audit_evidence_time" and self.store is not None:
             return self._audit(tenant, str(principal.actor_id), period)
         if identifier == "unknown_resolution_time":
-            return self._read(tenant, "M09", lambda state: self._unknown(state, tenant, period)) or self._absent("M09")
+            return self._recovery(tenant, principal, period)
         return self._absent("M14")
 
     def _audit(self, tenant, actor, period):
@@ -401,6 +403,57 @@ class ModuleFacts:
                                    group="已記錄履約（未核定工時費率）", state="diagnostic",
                                    detail_roles=frozenset({"service_supervisor"})))
         return Dataset("m13-fulfillment-v1", tuple(rows), (MISSING["service_cost_per_customer"],))
+
+    def _recovery(self, tenant, principal, period):
+        from modules.recovery.sources import READ_ROLES, RecoverySources
+
+        world = self.world()
+        if not world or tenant != world.tenant_id:
+            return self._absent("OPS")
+        rows = []
+        if principal.roles & READ_ROLES["delivery"]:
+            data = self._read(tenant, "M09", lambda state: self._unknown(state, tenant, period))
+            if data is None:
+                return self._absent("M09")
+            rows.extend(data.samples)
+        sources = RecoverySources(world)
+        for kind, module in (("signature", "M07"), ("refund", "M14")):
+            if not principal.roles & READ_ROLES[kind]:
+                continue
+            starts = {}
+            if kind == "refund":
+                entries = self._read(tenant, module, lambda state: [
+                    (row.response_value["id"], row.completed_at) for row in state.idempotency.values()
+                    if row.tenant_id == tenant and row.operation == "execute_refund" and not row.error
+                    and row.response_value.get("state") == "reconciliation_required"
+                ])
+                for key, at in entries or ():
+                    starts[key] = min(starts.get(key, at), at)
+            else:
+                starts = self._read(tenant, module, lambda state: {
+                    row.id: row.manual_review_flagged_at for row in scoped(state.signature_requests, tenant)
+                    if row.manual_review_flagged_at
+                }) or {}
+            for original in sources.read(principal, kind, period.as_of):
+                investigation = self.store.aggregate(principal.tenant_id, "provider_recovery", UUID(original.id))
+                if investigation and investigation.state["kind"] == kind:
+                    for entry in investigation.state["timeline"]:
+                        if entry["action"] == "query_original" and entry["observation"] == "unknown":
+                            at = datetime.fromisoformat(entry["at"])
+                            starts[original.id] = min(starts.get(original.id, at), at)
+                start = starts.get(original.id)
+                if not start or not period.contains(start):
+                    continue
+                ref = Evidence(module, kind + "_unknown", original.id, start, "original-v1")
+                receipt = original.last_receipt
+                if receipt and receipt["kind"] == "callback" and original.state in {"succeeded", "failed"}:
+                    end = max(datetime.fromisoformat(receipt["at"]), original.updated_at)
+                    if start <= end <= period.as_of:
+                        callback = Evidence(module, kind + "_callback", receipt["ref"], end, str(original.version))
+                        rows.append(Sample(original.id, start, mins(start, end), Decimal(1), (ref, callback)))
+                        continue
+                rows.append(Sample(original.id, start, ZERO, ZERO, (ref,), state="pending"))
+        return Dataset("ops-original-evidence-v1", tuple(rows))
 
     @staticmethod
     def _unknown(state, tenant, period):

@@ -21,6 +21,7 @@ from modules.analytics.domain import DEFINITIONS, TAIPEI, utc_now
 from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
 from modules.legendflow_delivery.ports import IntegrationKey
 from qa.test_ux_v4_research import platform as research_platform
+from qa.test_ux_v4_recovery import platform as recovery_platform
 from qa.test_ux_v4_service import scenario as fulfillment_scenario, schemas as fulfillment_schemas
 from qa.test_ux_v4_crm import crm as crm_scenario
 from qa.test_ux_v4_subscriptions import platform as subscription_platform
@@ -517,3 +518,22 @@ def test_renewal_requires_expiry_and_not_just_assignment(crm_scenario, monkeypat
     assert view(expires - timedelta(minutes=1))["state"] == "unavailable"
     group, = view(expires + timedelta(minutes=1))["groups"]
     assert (group["value"], group["denominator"]) == ("0", "1")
+
+
+@pytest.mark.parametrize("kind,actor,other", [
+    ("signature", "analyst-reviewer", "finance-operator"),
+    ("refund", "finance-operator", "analyst-reviewer"),
+])
+def test_recovery_callback_is_required_for_unknown_duration(recovery_platform, monkeypatch, kind, actor, other):
+    from qa import test_ux_v4_recovery as recovery
+
+    scenario = (recovery.test_unknown_signature_looks_up_single_authorized_original_and_waits_for_verified_callback
+                if kind == "signature" else recovery.test_refund_timeout_queries_same_key_without_resubmitting_and_accounts_once)
+    scenario(recovery_platform, monkeypatch)
+    client, _ = recovery_platform
+    path = "/metrics/unknown_resolution_time/records"
+    row, = read(client, path, actor, **live_period())["records"]
+    assert row["denominator"] == "1" and row["sources"][-1]["resource"] == kind + "_callback"
+    past = read(client, path, actor, **live_period(), as_of=row["sources"][0]["at"])
+    assert past["records"][0]["state"] == "pending" and past["records"][0]["denominator"] == "0"
+    assert read(client, path, other, **live_period())["records"] == []
