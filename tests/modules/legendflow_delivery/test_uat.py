@@ -595,3 +595,19 @@ def test_uat_m09_011_set_communication_preference_end_to_end(m09, member_a, oper
         lambda state: [m for (t, _), m in state.deliveries.items() if t == TENANT and m.customer_id == MEMBER_A and m.channel == "sms"]
     )
     assert sms_messages == []
+
+
+def test_unresolved_lookup_never_resends(m09):
+    set_entitlement(m09, state="active")
+    seed_publication(m09)
+    dispatch(m09)
+    message = _only_message(m09)
+    m09["channel_send"].queue(message.provider_idempotency_key, SendOutcome("unknown"))
+    for _ in range(2):
+        job, = m09["service"].lease_jobs("worker", TENANT)
+        assert m09["service"].process_job("worker", TENANT, job.id).result == "unknown"
+        m09["clock"].advance(30)
+    m09["channel_send"].seed_accepted(message.provider_idempotency_key, "original")
+    job, = m09["service"].lease_jobs("worker", TENANT)
+    assert m09["service"].process_job("worker", TENANT, job.id).result == "accepted"
+    assert _only_message(m09).provider_message_ref == "original"
