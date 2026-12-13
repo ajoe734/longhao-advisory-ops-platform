@@ -3,7 +3,9 @@ from __future__ import annotations
 import subprocess
 import tempfile
 import unittest
+from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -73,8 +75,94 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             self.assertEqual(self.start(request)[1], "dispatch_acceptance_review_changed")
             adapter.assert_not_called()
 
+    @contextmanager
+    def scheduled_acceptance_retry(self, role):
+        if role == "owner":
+            task = acceptance_task()
+            request = self.request(task, "codex2", "acceptance_ready_dispatch")
+            workspace = (self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")
+        else:
+            task = requested_task()
+            request = self.request(task)
+            workspace = (self.root / "reviews", task["candidate_sha"], "dev", "existing_review_worktree")
+        state = {"workers": {}}
+        with (mock.patch.object(runtime, "load_status", return_value={"tasks": [task]}),
+              mock.patch.object(runtime, "ensure_task_brief"),
+              mock.patch.object(runtime, "ensure_execution_workspace", return_value=workspace) as provision,
+              mock.patch.object(runtime, "build_adapter") as adapter):
+            deliver = adapter.return_value.deliver
+            deliver.side_effect = [
+                DeliveryResult(True, "codex", request.agent_id, "codex", True, False, run_id=run_id)
+                for run_id in ("first", "second")
+            ]
+            self.assertTrue(self.start(request, state)[0])
+            parent = state["workers"]["first"]
+            runtime.schedule_worker_retry(self.config, parent, "synthetic transient")
+            self.assertEqual(parent["status"], "retry_backoff")
+            due = datetime.fromisoformat(parent["next_retry_at"].replace("Z", "+00:00"))
+            yield task, state, due, deliver, provision
+
+    def test_due_acceptance_retry_replaces_only_its_parent_and_remains_evidence_only(self):
+        for role in ("owner", "reviewer"):
+            with self.subTest(role=role), self.scheduled_acceptance_retry(role) as (task, state, due, deliver, _):
+                parent = state["workers"]["first"]
+                self.assertFalse(runtime.retry_due_workers(self.config, state, {}, due - timedelta(seconds=1)))
+                self.assertEqual((parent["status"], deliver.call_count), ("retry_backoff", 1))
+                self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+                self.assertEqual((parent["status"], deliver.call_count), ("retried", 2), parent.get("last_error"))
+                child = state["workers"][parent["superseded_by_run_id"]]
+                self.assertEqual(child["parent_run_id"], "first")
+                self.assertEqual(child["queue_event_id"], parent["queue_event_id"])
+                self.assertEqual((child["attempt_count"], child["retry_count"]), (2, 1))
+                meta = child["request_snapshot"]["metadata"]
+                self.assertEqual(meta["dispatch_role"], role)
+                self.assertEqual(meta["dispatch_access"], "evidence_only")
+                self.assertEqual(meta["dispatch_merge_sha"], task["merge_sha"])
+                self.assertFalse(runtime.retry_due_workers(self.config, state, {}, due))
+                self.assertEqual(deliver.call_count, 2)
+
+    def test_acceptance_retry_cannot_displace_another_worker_or_backoff_sibling(self):
+        for role in ("owner", "reviewer"):
+            for status in ("running", "retry_backoff"):
+                with self.subTest(role=role, status=status), self.scheduled_acceptance_retry(role) as (
+                        task, state, due, deliver, _):
+                    parent = state["workers"]["first"]
+                    # A lower-id sibling survives the queue's newer-run check.
+                    other = {"task_id": task["id"], "status": status, "run_id": "earlier",
+                             "agent_id": "codex" if role == "owner" else "codex2",
+                             "queue_event_id": "other" if status == "running" else parent["queue_event_id"],
+                             "next_retry_at": (due + timedelta(minutes=1)).isoformat()}
+                    state["workers"]["earlier"] = other
+                    self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+                    self.assertEqual((parent["status"], parent["last_error"]), ("failed", "dispatch_original_task_active"))
+                    self.assertEqual((other["status"], deliver.call_count), (status, 1))
+
+    def test_acceptance_retry_rechecks_parent_after_workspace_io(self):
+        for role in ("owner", "reviewer"):
+            for change in ({"status": "running"}, {"queue_event_id": "replacement"}, {"run_id": "replacement"}):
+                with self.subTest(role=role, change=change), self.scheduled_acceptance_retry(role) as (
+                        _, state, due, deliver, provision):
+                    parent = state["workers"]["first"]
+                    provision.side_effect = lambda *_: parent.update(change) or mock.DEFAULT
+                    self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+                    self.assertEqual(parent["last_error"], "dispatch_original_task_active")
+                    self.assertEqual(deliver.call_count, 1)
+
+    def test_acceptance_retry_requires_current_evidence_and_dispatch_gates(self):
+        for role in ("owner", "reviewer"):
+            replacement = {**requested_task()["acceptance_review_request"], "request_id": "replacement"}
+            for change in ({"merge_sha": "a" * 40}, {"acceptance_review_request": replacement},
+                           {"dispatch_hold_reason": "operator"}, {"external_gate": True},
+                           {"reviewed_sha": "a" * 40}, {"ci_status": "failure"}):
+                with self.subTest(role=role, change=change), self.scheduled_acceptance_retry(role) as (
+                        task, state, due, deliver, _):
+                    task.update(change)
+                    self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+                    parent = state["workers"]["first"]
+                    self.assertEqual((parent["status"], parent["last_error"]), ("failed", "dispatch_acceptance_review_changed"))
+                    self.assertEqual(deliver.call_count, 1)
+
     def test_unchanged_evidence_wait_survives_reload_and_new_evidence_wakes_immediately(self):
-        from datetime import datetime, timezone
         from control_plane.infra.runtime_repo import migrate_state
 
         task = acceptance_task()
