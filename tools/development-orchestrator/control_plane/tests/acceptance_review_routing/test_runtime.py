@@ -559,6 +559,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             (1, 660, None, False), (1, 662, None, False), (3, 662, None, False),
             (1, 662, "evidence", True), (1, 662, "queued", False), (1, 840, None, True),
             (1, 660, "evidence", False), (3, 662, "evidence", True), (3, 840, None, True),
+            (3, 839, "note", False),
         ):
             with self.subTest(slots=slots, second=second, change=change):
                 self.check_full_lane_tick(slots, second, change, preempt)
@@ -584,7 +585,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
 
         # Keep the real watch scan, both polls, queue and persistence. No external automation or processes.
         ports = replace(
-            recording_ports([], focus_mode="execution"), load_status=runtime.load_status,
+            recording_ports([], focus_mode="execution"), utc_now=runtime.utc_now, load_status=runtime.load_status,
             load_runtime_state=runtime_repo.load_runtime_state, save_runtime_state=runtime_repo.save_runtime_state,
             load_provider_report=lambda _: {"providers": {}}, run_scan=runtime.run_scan,
             poll_workers=runtime.poll_workers, reconcile_queue_records=runtime.reconcile_queue_records,
@@ -594,9 +595,10 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         runner = runtime.SupervisorTickRunner(ports)
         options = runtime.SupervisorTickOptions(watch=True, manage_pid_file=False)
         with (mock.patch.object(worker_lifecycle, "datetime", Clock), mock.patch.object(runtime_repo, "datetime", Clock),
-              mock.patch.object(runtime, "datetime", Clock), mock.patch.object(runtime, "utc_now", lambda: Clock.now().isoformat()),
+              mock.patch.object(runtime, "datetime", Clock), mock.patch("common.datetime", Clock),
               mock.patch.object(runtime, "pid_is_alive", return_value=True),
-              mock.patch.object(runtime, "terminate_worker_pid") as stop, mock.patch.object(runtime, "build_adapter") as adapter):
+              mock.patch.object(runtime, "terminate_worker_pid") as stop,
+              mock.patch.object(runtime, "build_adapter") as adapter):
             for elapsed, due in ((0, 120), (120, 360), (360, 840)):
                 state = runtime_repo.load_runtime_state(config)
                 worker = dict(run_id=str(elapsed), task_id=task["id"], agent_id="codex2", status="running")
@@ -621,6 +623,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 task["acceptance_evidence"]["previous_gate"] = "new"
             elif change == "queued":
                 task["ci_status"] = "queued"
+            elif change == "note":
+                task.update(next="Still waiting", last_update=runtime.utc_now())
             self.seed_board(task, *dev)
             state = runtime_repo.load_runtime_state(config)
             for worker in state["workers"].values():
@@ -634,7 +638,9 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 self.assertEqual(sent[0].reason, "acceptance_ready_dispatch")
                 self.assertEqual(sent[0].metadata["dispatch_access"], "evidence_only")
                 self.assertEqual(sent[0].metadata["dispatch_merge_sha"], task["merge_sha"])
-            running = [w for w in runtime_repo.load_runtime_state(config)["workers"].values() if w["status"] == "running"]
+            saved = runtime_repo.load_runtime_state(config)
+            self.assertEqual(runtime.parse_runtime_timestamp(saved["last_scan_at"]), Clock.now())
+            running = [w for w in saved["workers"].values() if w["status"] == "running"]
             self.assertEqual(len(running), slots)
 
     def test_full_lane_cannot_preempt_for_acceptance_busy_on_another_agent(self):
@@ -646,13 +652,17 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             task_map = {task["id"]: task}
             self.assertTrue(runtime.higher_priority_ready_task_exists(self.config, worker, task_map, state=state))
             for busy in ("active", "pending"):
-                with self.subTest(target=target, busy=busy), mock.patch.object(runtime, "load_event_queue", return_value=[]) as queue:
+                with (self.subTest(target=target, busy=busy),
+                      mock.patch.object(runtime, "load_event_queue", return_value=[]) as queue):
                     state = {"workers": {"dev": worker}}
                     if busy == "active":
                         state["workers"]["other"] = dict(task_id=task["id"], agent_id=other, status="running")
                     else:
                         queue.return_value = [dict(event_id="other", task_id=task["id"], target_agent=other)]
                     self.assertFalse(runtime.higher_priority_ready_task_exists(self.config, worker, task_map, state=state))
+                    review = dict(id="REVIEW", status="review", reviewer=runtime.display_name_for(self.config, target))
+                    self.assertTrue(runtime.higher_priority_ready_task_exists(
+                        self.config, worker, {**task_map, review["id"]: review}, state=state))
 
     def test_redispatch_after_evidence_returns_to_a_at_b_expiry_across_ticks(self):
         self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
