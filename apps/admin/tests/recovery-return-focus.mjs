@@ -37,19 +37,21 @@ function choose(select, value) {
 
 // Exercise the built shell and recovery components. Only the HTTP boundary and
 // viewport scrolling are simulated. Hold the refresh GET independently of detail.
-async function setup(t, { status = 200, delayAction = false } = {}) {
-  const dom = new JSDOM(page, { url: "https://example.invalid/admin/?as=delivery#/operations/jobs", pretendToBeVisual: true });
+async function setup(t, { status = 200, delayAction = false, initial = row, detailStatus = 200 } = {}) {
+  const actor = initial.kind === "signature" ? "analyst-signer" : "delivery";
+  const dom = new JSDOM(page, { url: `https://example.invalid/admin/?as=${actor}#/operations/jobs`, pretendToBeVisual: true });
   t.after(() => dom.window.close());
   for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement", "Element"]) {
     globalThis[key] = dom.window[key];
   }
   window.scrollTo = (options) => { window.scrollX = options.left; window.scrollY = options.top; };
-  const identities = ["delivery", "finance"].map((key) => ({
-    key, label: key, actor_id: key, roles: [key + "_operator"], group: "test", authorization: "synthetic-" + key,
+  const identities = [actor, "finance"].map((key) => ({
+    key, label: key, actor_id: key, roles: [key === "analyst-signer" ? "analyst_signer" : key + "_operator"],
+    group: "test", authorization: "synthetic-" + key,
   }));
   const refresh = Promise.withResolvers();
   const action = Promise.withResolvers();
-  const other = { ...row, id: row.related_id };
+  const other = { ...initial, id: initial.related_id };
   let held = false;
   const requests = [];
   globalThis.fetch = async (url, options = {}) => {
@@ -59,7 +61,7 @@ async function setup(t, { status = 200, delayAction = false } = {}) {
       requests.push([url, JSON.parse(options.body), options.headers.get("If-Match")]);
       if (delayAction) await action.promise;
       held = true;
-      return Response.json({ ...row, version: 2, timeline: [] }, { status });
+      return Response.json(status === 200 ? { ...initial, version: 2, timeline: [] } : {}, { status });
     }
     if (url.startsWith(queue + "?")) {
       if (held) {
@@ -68,10 +70,14 @@ async function setup(t, { status = 200, delayAction = false } = {}) {
       }
       if (options.headers.get("Authorization") === "synthetic-finance") return list([]);
       if (url.includes("after=")) return list([other]);
-      return list([row], "delivery:" + row.id);
+      return list([initial], initial.kind + ":" + initial.id);
     }
-    const current = url.includes(other.id) ? other : row;
-    assert.equal(url, queue + "/" + current.id + "?kind=delivery");
+    const current = url.includes(other.id) ? other : initial;
+    assert.equal(url, queue + "/" + current.id + "?kind=" + current.kind);
+    if (detailStatus !== 200) {
+      held = true;
+      return Response.json({}, { status: detailStatus });
+    }
     return Response.json({ ...current, timeline: [] }, { headers: { ETag: '"1"' } });
   };
   const entry = new URL(find('script[type="module"]').src).pathname.replace("/admin/", "");
@@ -83,7 +89,8 @@ async function setup(t, { status = 200, delayAction = false } = {}) {
   window.scrollY = 530;
   find(".recovery-link").focus();
   find(".recovery-link").click();
-  await until(() => button("查詢原始結果") && document.activeElement.id === "recovery-detail");
+  await until(() => (detailStatus === 200 ? button("查詢原始結果") : find(".recovery-detail [role=alert]"))
+    && document.activeElement.id === "recovery-detail");
   window.scrollY = 920;
   const back = async () => {
     button("返回佇列").focus();
@@ -93,8 +100,8 @@ async function setup(t, { status = 200, delayAction = false } = {}) {
   const query = async () => {
     button("查詢原始結果").click();
     if (delayAction) await until(() => button("查詢原始結果").disabled);
-    else await until(() => find(".provider-recovery").textContent.includes("載入異常佇列中"));
-    t.after(() => assert.deepEqual(requests, [[queue + "/" + row.id + "/actions?kind=delivery", { action: "query_original" }, '"1"']]));
+    else await until(() => find(".provider-recovery").textContent.includes("載入異常佇列中") || find(".recovery-detail [role=alert]"));
+    t.after(() => assert.deepEqual(requests, [[queue + "/" + initial.id + "/actions?kind=" + initial.kind, { action: "query_original" }, '"1"']]));
   };
   return { back, query, finishAction: action.resolve, release: refresh.resolve };
 }
@@ -106,6 +113,28 @@ function restored() {
   assert.equal(window.scrollY, 530);
 }
 
+for (const [name, status, detailStatus] of [
+  ["query denied", 403, 200], ["binding removed before query", 404, 200], ["binding removed before detail", 200, 404],
+]) {
+  test("signature access change clears stale details and refreshes the queue: " + name, async (t) => {
+    const initial = { ...row, kind: "signature", provider_ref: "synthetic-session", domain_state: "pending" };
+    const { query, back, release } = await setup(t, { initial, status, detailStatus });
+    if (detailStatus === 200) {
+      assert.ok(find(".recovery-facts").textContent.includes(initial.provider_ref));
+      await query();
+    }
+    await until(() => find(".recovery-detail [role=alert]"));
+    assert.equal(!!find(".recovery-facts"), false, "old provider data is no longer visible");
+    assert.equal(!!find(".recovery-actions"), false, "no stale query or retry");
+    assert.equal(!!find(".recovery-link"), false, "the obsolete queue row should be removed immediately");
+    release(list([]));
+    await until(() => find(".provider-recovery").textContent.includes("目前沒有符合條件的案件"));
+    await back();
+    assert.ok(document.activeElement === find(".provider-recovery h2"));
+    assert.ok(!find(".provider-recovery").textContent.includes(initial.id));
+  });
+}
+
 test("return while the list is loading restores both scroll containers and the remounted button", async (t) => {
   const { back, query, release } = await setup(t);
   await query();
@@ -113,6 +142,21 @@ test("return while the list is loading restores both scroll containers and the r
   release(list([{ ...row, version: 2 }]));
   await until(() => find(".recovery-link"));
   restored();
+});
+
+test("a delayed denial clears the case without interrupting a new search", async (t) => {
+  const { query, finishAction, release } = await setup(t, {
+    initial: { ...row, kind: "signature" }, status: 404, delayAction: true,
+  });
+  await query();
+  const input = find(".recovery-filters input");
+  input.focus();
+  finishAction();
+  await until(() => find(".recovery-detail [role=alert]"));
+  release(list([]));
+  await until(() => find(".provider-recovery").textContent.includes("目前沒有符合條件的案件"));
+  assert.ok(document.activeElement === input);
+  assert.equal(!!find(".recovery-facts"), false);
 });
 
 test("a version conflict refreshes the list before return without repeating the action", async (t) => {
