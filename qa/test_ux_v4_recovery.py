@@ -19,17 +19,21 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Result, Seeder, iso, publish_research, run
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import utc_now
+from modules.decision.synthetic import SyntheticMemberPortfolioLookup
 from modules.finance_control.ports import RefundProviderResult
 from modules.legendflow_delivery.ports import (
     EntitlementStatus, IntegrationKey, PublicationSnapshot, RecipientSnapshot, SendOutcome,
 )
 from workers.tasks.legendflow_delivery.tasks import DispatchWorker
+from qa.test_ux_v4_decision import action, sample_case
+from qa.test_ux_v4_research import publish_decision
 
 QUEUE = "/api/v1/operations/recovery"
 
 
 @pytest.fixture
-def platform():
+def platform(monkeypatch):
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
     assert runtime.readiness()[1]["broken_modules"] == []
     with TestClient(create_app(runtime)) as client:
@@ -151,6 +155,101 @@ def test_unknown_signature_looks_up_single_authorized_original_and_waits_for_ver
     assert resolved["last_receipt"]["ref"] == response.json()["receipt_id"]
     assert resolved["allowed_actions"] == []
     assert len(created) == len(world.modules["M07"].repository.snapshot().signatures) == 1
+
+
+@pytest.fixture
+def pending_member(platform, monkeypatch):
+    """Run the actual member assignment, review, freeze and signing flow up to the provider callback."""
+    client, world = platform
+    received = action(client, action(client, sample_case(client, "member"), "take"), "supplement")
+    assigned = action(client, received, "assign_research", actor="research-supervisor",
+                      analyst_id=str(PERSONAS_BY_KEY["analyst"].id))
+    assert assigned.status_code == 200
+    post = client.post
+    provider = world.service("M07", "signature_provider")
+    lookup = provider.lookup
+    queries = []
+
+    def counted(ref):
+        queries.append(ref)
+        return lookup(ref)
+
+    class DeferredCallback(Exception):
+        pass
+
+    def defer(url, **kwargs):
+        if url.endswith("/webhooks/analyst-signatures"):
+            raise DeferredCallback(kwargs)
+        return post(url, **kwargs)
+
+    monkeypatch.setattr(provider, "lookup", counted)
+    with monkeypatch.context() as patch, pytest.raises(DeferredCallback) as callback:
+        patch.setattr(client, "post", defer)
+        publish_decision(client, world, assigned.json(), "SYNTHETIC_RESEARCH")
+    return assigned.json(), callback.value.args[0], queries
+
+
+def signature_list(client, uid, actor):
+    response = client.get(QUEUE, params={"kind": "signature", "q": uid}, headers=auth(actor))
+    assert response.status_code == 200
+    return response.json()["items"]
+
+
+def test_member_signature_query_handoff_and_callback(platform, pending_member, monkeypatch):
+    client, world = platform
+    _, callback, queries = pending_member
+    body = callback["json"]
+    uid, ref = body["signature_request_id"], body["provider_session_ref"]
+    signer, reviewer, compliance = "analyst-signer", "analyst-reviewer", "compliance-reviewer"
+    report = f"/api/v1/report-versions/{body['report_version_id']}"
+    assert client.get(report, headers=auth(signer)).status_code == 404
+    pending = get(client, "signature", uid, signer)
+    assert pending.status_code == 200 and pending.json()["state"] == "waiting"
+    assert pending.json()["related_id"] == body["report_version_id"]
+    for actor in (signer, reviewer, compliance):
+        row, = signature_list(client, uid, actor)
+        assert row["id"] == uid and row["provider_ref"] == ref
+        assert row["allowed_actions"] == get(client, "signature", uid, actor).json()["allowed_actions"]
+        assert row["allowed_actions"] == ([] if actor == reviewer else ["query_original"])
+    assert act(client, "signature", pending, reviewer).status_code == 403
+    first = act(client, "signature", pending, signer, key="member-original")
+    assert first.status_code == 200, first.text
+    assert first.json()["last_lookup"]["state"] == "waiting"
+    replay = act(client, "signature", pending, signer, key="member-original")
+    assert replay.headers["idempotency-replayed"] == "true" and replay.json() == first.json()
+    assert queries == [ref]
+    handoff = act(client, "signature", first, signer, "handoff", reason="callback_evidence_required")
+    assert handoff.json()["responsible_role"] == "compliance_reviewer"
+    assert act(client, "signature", first, reviewer, "handoff", reason="domain_follow_up").status_code == 403
+    checked = act(client, "signature", handoff, compliance)
+    assert checked.status_code == 200 and queries == [ref, ref]
+    assert [step["actor_role"] for step in checked.json()["timeline"]] == [
+        "analyst_signer", "analyst_signer", "compliance_reviewer",
+    ]
+    repo = world.modules["M07"].repository
+    assert not repo.snapshot().signatures
+    assert not world.modules["M08"].repository.snapshot().publications
+    path = "/api/v1/webhooks/analyst-signatures"
+    receipt = client.post(path, **callback)
+    assert receipt.status_code == 202
+    duplicate = client.post(path, **{**callback, "headers": {**callback["headers"], "Idempotency-Key": "member-duplicate"}})
+    assert duplicate.status_code == 202 and duplicate.json()["status"] == "duplicate"
+    assert duplicate.json()["receipt_id"] == receipt.json()["receipt_id"]
+    world.tick()
+    world.tick()
+    resolved = get(client, "signature", uid, signer).json()
+    assert resolved["state"] == "succeeded" and resolved["allowed_actions"] == []
+    assert resolved["last_receipt"]["ref"] == receipt.json()["receipt_id"]
+    assert len(world.service("M07", "signature_provider")._sessions) == len(repo.snapshot().signatures) == 1
+    assert len(world.modules["M08"].repository.snapshot().publications) == 1
+    assert client.get(report, headers=auth(signer)).status_code == 404
+    for key in ("signed_asset_id", "verification_evidence_asset_id"):
+        asset = world.assets[body[key]]
+        with monkeypatch.context() as patch:
+            patch.setitem(world.assets, asset.asset_id, replace(asset, customer_id=str(uuid4())))
+            assert signature_list(client, uid, signer) == []
+            assert get(client, "signature", uid, compliance).status_code == 404
+            assert act(client, "signature", pending, signer, key="member-original").status_code == 404
 
 
 def _dispatch_timeout(world, monkeypatch):
