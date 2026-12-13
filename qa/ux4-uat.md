@@ -2,6 +2,21 @@
 
 **同一合成租戶的標準履約、付費模型及 M02 親帶投組已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
 
+## #95 重開後的三鏈成本與台北午夜回歸
+
+[Antigravity 退修 77def3e9838947d2b42551f011d75c67](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/95#issuecomment-7675780816)。候選 `7a9256bcfb057de259d5bf6265b5828c81529f9e`，合併版 `83c17c4676c489a6495bb922d7dcc410a2219a20`。同步 dev `21b29b25152f7337a92700621193fb96571b2072` 後整合點 `d8af911aa6297b05d97b7de8cfd07bdb2390650c` 與 dev 同樹。本輪只改本報告及 qa/test_ux_v4_analytics.py。候選完整 SHA、逐項回歸結果及退出碼見本輪 PR。
+
+|項目|依據、重現與修正|結果與限制|
+|---|---|---|
+|F21 三鏈成本|舊候選在 UTC 16 時段跑 `python3 -m pytest -q qa/test_ux_v4_analytics.py -k three_chain --tb=short`，4 passed、1 failed（1），L459 得 unavailable。整合點只加本輪參數與 Seeder 時點，保留 UTC D+1 截止，以下窄測 155959Z 通過、160000Z 失敗（1）。|改用前一 UTC 日兩個固定時點，起日取 UTC，排他迄日取台北生效日加一天。窄測 2 passed（0）。兩例均走 M14 實際收款及認列核准與 analytics module_data，合成 M02 事件與成本憑證。|
+|金額與例外|沿用 test_module_three_chain_postings_reconcile_to_one_cost_statement 全部斷言，收款 109200、認列 104000、成本 900.01、貢獻 103099.99，五類分攤、三鏈貢獻與每戶成本。|兩次 as_of、錯租戶、少一服務、期間不符仍拒絕顯示未證實貢獻。|
+|operational_acceptance_sha|待新候選審查、CI 及合併後以新 merge SHA 重跑下列回歸。|舊 #95 結果不沿用。VM 禁止啟動服務、Compose 與瀏覽器測試。|
+|ux_v4_acceptance_report|待 Windows／Edge 按下方 B 欄、X1–X10、§05 和 #90 的 X6 逐項補驗，加入 F21 台北午夜前後的明細核對。|待同一 merge SHA 的 PR 報告連結。實體外部接線與政策、法遵核定另列。|
+
+Python 3.12.3、pytest 9.2.0。先設 `export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`。窄測為 `python3 -m pytest -q qa/test_ux_v4_analytics.py -k module_three_chain --tb=short`。候選逐檔執行 `python3 -m pytest -q "$suite" --tb=short`（suite 取 qa/test_ux_v4_*.py），另跑下表 A、API、Schema、SQL、Adapter、Node、Build、D、S、R 和 #90 的權限及恢復回歸。契約與 migration 無變更，SQL 語法檢查不涵蓋 PG／RLS。
+
+**交 UX4-FINANCE／UX4-KPI 核對日界，政策待定。** finance_control/service.py 的 run_revenue_recognition 以 UTC cutoff_at.date() 及 service_starts_at.date() 比對排程起日。analytics/module_facts.py 的 _unit_cost 則以台北午夜切分發票期間，與生效時間取交集。UTC 16:00 起，UTC 次日的台北零時已到，舊區間為空。只平移起日至台北日期又可能超過當下 UTC 截日。請核對同日與跨月的認列日、有效戶歸屬及排他迄日。本次僅使合成期間涵蓋兩種口徑，未變更產品。巡檢 qa/test_ux_v4_*.py、tests/e2e/ux4_uat 及 synthetic_seed、synthetic_projections 的日期與服務期間，訂閱與 seed 發票沿用契約服務列，結算、稽核與月度認列未見同樣手造單日服務區間。
+
 ## #90 重開後的 UC-07、UC-21 與 X6 驗證
 
 [退修 0eb77cc656af43a5a9fb9930eb78674d](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/90#issuecomment-7674710564) 在舊候選 `b5d24b18200f1dfd52b1c4ea837ffd910f933fe0` 及 #90 合併版 `b3ece949dc0351a977280453e26014789ffbc051` 各得 9 failed、7 passed（退出 1）。本分支合入 dev 基準 [#93](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/93) `2410282b02024755c8cdefb2e258fa67e80380ac`，整合點 `f8a48122894fa31040dbf1a540ff2d753b77380a` 與基準同樹。產品修復來自 #93，本次相對 dev 只更新 qa/ux4-uat.md。下表列整合點實測。**含本報告的候選以本次 PR 內逐項重跑結果及完整 head SHA 為準**，合併後另驗。
