@@ -378,7 +378,8 @@ def test_unknown_repeated_lookup_counts_one_episode(monkeypatch):
     assert sends == [message.provider_idempotency_key]
 
 
-def test_module_three_chain_postings_reconcile_to_one_cost_statement():
+@pytest.mark.parametrize("hour, minute, second", [(15, 59, 59), (16, 0, 0)], ids=["155959Z", "160000Z"])
+def test_module_three_chain_postings_reconcile_to_one_cost_statement(hour, minute, second):
     """M02 events and cost documents are synthetic. M14 consumes, bills, receives and posts."""
     from longhao_platform.synthetic_seed import TAX_CODE, TAX_MAPPING_VERSION
     from modules.finance_control.domain import canonical_hash
@@ -387,11 +388,14 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
     runtime = PlatformRuntime.bootstrap()
     client = TestClient(create_app(runtime))
     world = existing_world(runtime)
-    s = Seeder(client, world)
+    # Both sides of Taipei midnight must precede the real posting clock.
+    yesterday = utc_now() - timedelta(days=1)
+    s = Seeder(client, world, now=yesterday.replace(hour=hour, minute=minute, second=second, microsecond=0))
     finance = world.modules["M14"]
     s.service("M14", "tax_mappings").approve(world.tenant_id, TAX_CODE, TAX_MAPPING_VERSION)
-    today = s.now.date().isoformat()
-    tomorrow = (s.now + timedelta(days=1)).date().isoformat()
+    # Cover M14's UTC start date and the full effective Taipei day for analytics.
+    service_start = s.now.date().isoformat()
+    service_end = (s.now.astimezone(TAIPEI).date() + timedelta(days=1)).isoformat()
 
     def project(name, aggregate, payload):
         path = Path(__file__).parents[1] / "events" / "examples" / (name + ".v1.json")
@@ -414,10 +418,10 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
             "service_ends_at": iso(s.now + timedelta(days=30))})
         terms = PLANS[plan].selection()
         invoice = s.call("finance-operator", "POST", "/finance/invoices", {
-            "customer_id": customer, "contract_id": contract, "invoice_date": today, "due_date": tomorrow,
+            "customer_id": customer, "contract_id": contract, "invoice_date": service_start, "due_date": service_end,
             "invoice_type": "service", "lines": [{
                 "contract_service_id": service, "service_code": terms["service_code"], "quantity": 1,
-                "service_period_start": today, "service_period_end": tomorrow,
+                "service_period_start": service_start, "service_period_end": service_end,
                 "untaxed_service_amount": {"amount": untaxed, "currency": "TWD"},
                 "tax_amount": {"amount": tax, "currency": "TWD"}, "tax_code": TAX_CODE,
                 "tax_mapping_version": TAX_MAPPING_VERSION}]}).body
@@ -431,7 +435,7 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
         }, headers=s.webhook_headers("payment-provider-01"))
 
     run = s.call("finance-operator", "POST", "/finance/revenue-runs", {
-        "period_start": today, "period_end": tomorrow, "recognition_policy_version": "service_period_straight_line_v1",
+        "period_start": service_start, "period_end": service_end, "recognition_policy_version": "service_period_straight_line_v1",
         "cutoff_at": iso(utc_now()), "dry_run": False})
     s.call("finance-checker", "POST", f"/finance/revenue-runs/{run.body['id']}/approval", {
         "decision": "approve", "calculation_manifest_sha256": run.body["calculation_manifest_sha256"],
