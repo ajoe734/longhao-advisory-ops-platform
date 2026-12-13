@@ -152,10 +152,16 @@ def test_frame05_reads_the_actual_decision_handoff(platform):
 def test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle(platform):
     """UC-06/07: Decision → reviewed draft → exact signing package → one publication."""
     client, world = platform
-    decision = decision_handoff(client)
+    publish_decision(client, world, decision_handoff(client), "SYNTHETIC_RESEARCH")
+
+
+def publish_decision(client, world, decision, service_code):
+    instrument = decision["event"]["instrument"]["instrument_code"]
     path = f"{API}/review-cases/{decision['review_case_id']}"
     initial = workspace(client, path)
-    draft = upload(client, path, initial, "決策研究原稿：確認配置與風險。", key="decision-draft").json()["versions"][0]
+    uploaded = upload(client, path, initial, "決策研究原稿：確認配置與風險。", key="decision-draft", instrument=instrument)
+    assert uploaded.status_code == 201, uploaded.text
+    draft = uploaded.json()["versions"][0]
     professional = review(client, path, draft, "approve", key="decision-draft-professional")
     compliance = review(
         client, path, professional.json()["versions"][0], "approve", actor="compliance-reviewer", kind="compliance",
@@ -166,11 +172,11 @@ def test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle(platf
     now = utc_now()
     scope_body = {
         "action": "entry", "rationale": "依已覆核研究與決策事件建立合成建議。",
-        "signal_text": "【2330】此為已確認之對客訊號，請依適用受眾規則閱覽。",
+        "signal_text": f"【{instrument}】此為已確認之對客訊號，請依適用受眾規則閱覽。",
         "template_version": "ux4-formal-signal-v1",
         "audience_policy": {
             "policy_id": str(uuid4()), "policy_version": "audience-ux4-v1",
-            "service_codes": ["SYNTHETIC_RESEARCH"], "restriction_policy_version": "restriction-ux4-v1",
+            "service_codes": [service_code], "restriction_policy_version": "restriction-ux4-v1",
         },
         "valid_from": iso(now), "valid_until": iso(now + timedelta(days=30)),
     }
@@ -244,6 +250,7 @@ def test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle(platf
     assert [row.recommendation_version_id for row in publications.values()] == formal["recommendation_version_ids"]
     world.tick()
     assert len(world.modules["M08"].repository.snapshot().publications) == 1
+    return formal
 
 
 def test_frame05_download_edit_compare_and_independent_reviews(platform):
