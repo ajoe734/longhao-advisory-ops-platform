@@ -164,6 +164,7 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     if binding is not None and inbox is not None:
         binding.services.setdefault("decision_research_read", SyntheticDecisionReadPort(inbox))
     service = ResearchWorkbench(world)
+    runtime.research_workbench = service
 
     def principal(request: Request):
         return runtime.authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))

@@ -52,6 +52,9 @@ def register(
     research_team = frozenset(str(persona.id) for persona in PERSONAS if persona.key in {
         "analyst", "analyst-reviewer", "compliance-reviewer", "research-supervisor",
     })
+    # Purpose-specific grants are never eligible M05 analyst identities.
+    research_team |= frozenset(f"m07:{persona.id}" for persona in PERSONAS
+                               if persona.key in {"analyst-signer", "compliance-supervisor"})
     model = PortfolioSource(world.tenant_id, actor_id, "model", "MODEL-SYN-01", "AGENT-SYN-MODEL",
                             "INVESTMENT-COMPANY-SYN", "POOL-SYN-01")
     member_ref = "MEMBER-SYN-01"

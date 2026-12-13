@@ -92,15 +92,17 @@ class ResearchWorkbench:
 
     def _scope(self, principal: Principal, case_id: str) -> Scope:
         self._require_staff(principal)
-        tenant, actor = str(principal.tenant_id), str(principal.actor_id)
+        return self._case_scope(str(principal.tenant_id), str(principal.actor_id), principal.roles, case_id)
+
+    def _case_scope(self, tenant, actor, roles, case_id, *, signature=False):
         if tenant != self.world.tenant_id:
             raise self._not_found()
         case = self._binding("M06").repository.read(lambda state: state.cases.get((tenant, case_id)))
         if case is None:
             raise self._not_found()
-        professional = "analyst_reviewer" in principal.roles and case.professional_reviewer_id in (None, actor)
-        compliance = "compliance_reviewer" in principal.roles
-        if not (professional or compliance or ("analyst" in principal.roles and case.assignee_id == actor)):
+        professional = "analyst_reviewer" in roles and case.professional_reviewer_id in (None, actor)
+        compliance = "compliance_reviewer" in roles
+        if not (signature or professional or compliance or ("analyst" in roles and case.assignee_id == actor)):
             raise self._not_found()
         candidate = self._binding("M05").repository.read(lambda state: state.candidates.get((tenant, case.candidate_id)))
         if candidate is None:
@@ -139,6 +141,54 @@ class ResearchWorkbench:
             asset for asset in tuple(self.world.assets.values()) if shared_asset(asset, case.content_sha256)
         ), None)
         return Scope(case, candidate, decision, source)
+
+    def authorize_report(self, context, operation, case_id, report, versions, request, signer, store):
+        """M07 keeps RBAC and CAS. Resolve confidential lineage even for receipts."""
+        tenant = context.tenant_id
+        ids = [request.get(key) for key in (
+            "report_asset_id", "checklist_result_asset_id", "signed_asset_id", "verification_evidence_asset_id",
+            "certificate_chain_asset_id", "trusted_timestamp_asset_id", "evidence_asset_id",
+        )]
+        ids.extend(request.get("evidence_snapshot_asset_ids", []))
+        ids = [key for key in ids if key]
+        shared = self._binding("M07").services["review_cases"].exists(tenant, case_id)
+        if shared:
+            if (isinstance(store, MemberAssets) or (request.get("decision_scope") or {}).get("portfolio_kind") == "member"
+                    or any((v.decision_scope or {}).get("portfolio_kind") == "member" for v in versions)
+                    or any(self.world.assets[key].customer_id for key in ids + [v.report_asset_id for v in versions]
+                           if key in self.world.assets)):
+                raise self._not_found()
+            return
+
+        # A callback retains its authenticated service identity. Only the stored
+        # request can identify the grant to revalidate, never callback fields.
+        signature = operation in {"request_analyst_signature", "receive_analyst_signature", "revoke_signature"}
+        actor = f"m07:{signer or context.actor_id}" if signature else context.actor_id
+        scope = self._case_scope(tenant, actor, context.roles, case_id, signature=signature)
+        if not scope.customer_id or scope.case.id != case_id:
+            raise self._not_found()
+        current, history, _ = self._report(scope)
+        if report and (not current or current.id != report.id or {v.id for v in versions} != {v.id for v in history}):
+            raise self._not_found()
+        if operation in {"create_report", "create_report_version", "record_report_review"}:
+            # Only workbench writes can pin provenance and write an owned manifest.
+            if not isinstance(store, MemberAssets) or store.customer_id != scope.customer_id:
+                raise self._not_found()
+            if any(self.world.assets.get(key) != self._member_assets.get((case_id, key)) for key in ids):
+                raise self._not_found()
+        if operation == "create_report_version":
+            if request["source_candidate_id"] != scope.case.candidate_id:
+                raise self._not_found()
+            if not request.get("research_intake_only"):
+                decision = scope.decision
+                expected = {key: decision[key] for key in (
+                    "event_id", "event_sha256", "portfolio_kind", "portfolio_ref", "instrument", "data_at", "decided_at",
+                )}
+                if request.get("decision_scope") != dict(expected, decision_case_id=decision["id"]):
+                    raise self._not_found()
+        owned = MemberAssets(self.world, scope.customer_id, self._binding("M07").services["service"].assets)
+        if any(not owned.exists(tenant, key) for key in ids):
+            raise self._not_found()
 
     def _decision(self, tenant: str, case: Any, license_scope: str, raw: dict | None) -> dict[str, Any] | None:
         if raw is None:

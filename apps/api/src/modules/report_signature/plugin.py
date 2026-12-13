@@ -19,7 +19,7 @@ from typing import Any
 from longhao_platform.synthetic_world import world_for
 from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 
-from .domain import ActorContext
+from .domain import ActorContext, NotFoundError
 from .http import create_fastapi_router
 from .ports import (
     FakeCandidateLineage,
@@ -76,9 +76,19 @@ def register(runtime: Any) -> None:
     assets = FakeObjectAssetStore()
     review_cases = FakeReviewCaseDirectory()
     candidates = FakeCandidateLineage()
+    def report_access(context, operation, case_id, report, versions, request, signer, store):
+        # Research routes are composed after module discovery.
+        authority = getattr(runtime, "research_workbench", None)
+        if authority is None:
+            raise NotFoundError("report authority unavailable")
+        try:
+            authority.authorize_report(context, operation, case_id, report, versions, request, signer, store)
+        except PlatformError:
+            raise NotFoundError("report was not found") from None
+
     service = ReportSignatureService(
         repository, signature_provider, qualifications, assets, review_cases, candidates,
-        environment=env, eligibility=getattr(runtime, "people", None),
+        report_access=report_access, environment=env, eligibility=getattr(runtime, "people", None),
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
