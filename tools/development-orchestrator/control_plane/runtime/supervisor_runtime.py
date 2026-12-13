@@ -1572,17 +1572,18 @@ def attach_workspace_metadata(
             "- Do not `git switch` the canonical root for task code.\n"
             f"{vm_restriction_notice}"
         )
-    elif request.task_id and branch:
+    elif request.task_id and (branch or acceptance_review_notice):
         if workspace_root == canonical_root:
             workspace_line = (
                 f"- Worker cwd: `{workspace_root}` (canonical workspace fallback; avoid switching it to another task branch)."
             )
         else:
             workspace_line = f"- Worker cwd: `{workspace_root}` (isolated task worktree)."
+        branch_line = f"- Task branch: `{branch}` from base `{base_branch or 'dev'}`.\n" if branch else ""
         notice = (
             "\n\nSupervisor-assigned workspace:\n"
             f"{workspace_line}\n"
-            f"- Task branch: `{branch}` from base `{base_branch or 'dev'}`.\n"
+            f"{branch_line}"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
@@ -2254,6 +2255,8 @@ def start_worker_for_request(
         request_metadata.pop(name, None)
     acceptance_review_dispatch = False
     acceptance_owner_dispatch = request.reason == "acceptance_ready_dispatch"
+    if acceptance_owner_dispatch and not request.task_id:
+        return False, "dispatch_acceptance_review_changed", None
     evidence_snapshot = None
     if request.task_id and role:
         task_map = task_index_from_status(config, load_status(config))
@@ -2272,6 +2275,7 @@ def start_worker_for_request(
             if acceptance_owner_dispatch:
                 decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
                 if (decision is None or decision.reason.value != request.reason or decision.target_agent != target
+                        or (snapshot_task.get("mutates_canonical") is False) != (task.get("mutates_canonical") is False)
                         or review_request != task.get("acceptance_review_request")
                         or any(snapshot_task.get(k) != task.get(k) for k in
                                ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha"))):
@@ -2287,14 +2291,14 @@ def start_worker_for_request(
                 if not original_task_available():
                     return False, "dispatch_original_task_active", None
                 acceptance_review_dispatch = True
-            if acceptance_owner_dispatch or acceptance_review_dispatch:
+            # As in candidate_required(), only explicit reports need no Git
+            # evidence. The event carries identity, but only the live board
+            # can confirm green CI on first delivery and every retry.
+            if acceptance_review_dispatch or (acceptance_owner_dispatch and task.get("mutates_canonical") is not False):
                 evidence_snapshot = acceptance_review_snapshot(task)
-                # The queued task carries source identity. Only the live board
-                # can confirm that CI still permits evidence-only access.
-                if due_retry_parent is not None and evidence_snapshot is None:
+                if evidence_snapshot is None:
                     return False, "dispatch_acceptance_review_changed", None
-                if evidence_snapshot:
-                    request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=task["merge_sha"])
+                request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=evidence_snapshot["merge_sha"])
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
@@ -2391,6 +2395,7 @@ def start_worker_for_request(
         current_task = current_map.get(request.task_id) or {}
         current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
         if (current_task.get("acceptance_review_request") != task_payload.get("acceptance_review_request")
+                or (evidence_snapshot is None and current_task.get("mutates_canonical") is not False)
                 or acceptance_review_snapshot(current_task) != evidence_snapshot
                 or current_decision is None or current_decision.reason.value != request.reason
                 or current_decision.target_agent != request.metadata["dispatch_agent"]
@@ -9271,6 +9276,11 @@ def dispatch_ready_tasks(
                     "owner": task_owner,
                     "reviewer": task_reviewer,
                 }
+                # Routing can identify an owner from a partial record. Only
+                # enqueue Git acceptance work when it can pass admission.
+                if (task_status == "acceptance" and task.get("mutates_canonical") is not False
+                        and acceptance_review_snapshot(normalized_task) is None):
+                    continue
                 decision = resolve_domain_dispatch_target(
                     normalized_task,
                     task_map,
