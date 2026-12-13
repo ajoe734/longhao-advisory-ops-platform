@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
@@ -16,6 +16,8 @@ from modules.report_signature.domain import ActorContext, DomainError, canonical
 from modules.publication.domain import ActorContext as PublicationActorContext
 from modules.publication.domain import DomainError as PublicationDomainError
 
+from modules.decision.research import MEMBER_REVIEW_SCOPE
+from modules.report_signature.ports import FakeCandidateLineage, FakeReviewCaseDirectory
 from .artifacts import check_file, compare, evidence, metadata, save_file, shared_asset
 
 
@@ -27,7 +29,7 @@ CHECKLIST = "ux4-research-review-checklist"
 
 
 class DecisionReadPort(Protocol):
-    def get_case_for_review(self, tenant_id: str, review_case_id: str) -> dict[str, Any] | None:
+    def get_case_for_review(self, tenant_id: str, review_case_id: str, *, member_access=None) -> dict[str, Any] | None:
         """Return the authority's published DecisionCase view for this review ID."""
         ...
 
@@ -38,12 +40,14 @@ class Scope:
     candidate: Any
     decision: dict[str, Any] | None
     source: AssetRecord | None
+    customer_id: str | None = None
 
 
 class ResearchWorkbench:
     def __init__(self, world: SyntheticWorld) -> None:
         self.world = world
         self._lock = RLock()
+        self._member_assets: dict[tuple[str, str], AssetRecord] = {}
         self._replays: dict[tuple[str, str, str, str], tuple[str, dict[str, Any], int]] = {}
 
     @staticmethod
@@ -70,11 +74,36 @@ class ResearchWorkbench:
         if not (professional or compliance or ("analyst" in principal.roles and case.assignee_id == actor)):
             raise self._not_found()
         candidate = self._binding("M05").repository.read(lambda state: state.candidates.get((tenant, case.candidate_id)))
-        if candidate is None or candidate.license_scope_ref == "decision_member_review_only":
-            # A member-specific decision must remain in the scoped Decision/M06
-            # workflow until its signed audience contract is available.
+        if candidate is None:
             raise self._not_found()
-        decision = self._decision(tenant, case, candidate.license_scope_ref)
+        port: DecisionReadPort | None = self.world.service("M05", "decision_research_read")
+        license_scope = candidate.license_scope_ref
+        if license_scope == MEMBER_REVIEW_SCOPE:
+            if (not port or not case.assignee_id or case.stale or candidate.status != "ready"
+                    or candidate.review_case_id != case.id or candidate.tenant_id != tenant
+                    or candidate.id != case.candidate_id or case.tenant_id != tenant):
+                raise self._not_found()
+            try:
+                raw = port.get_case_for_review(tenant, case.id, member_access=(actor, case.assignee_id))
+            except PlatformError:
+                raise self._not_found() from None
+            if not raw or raw["id"] != candidate.external_event_id or raw["event"]["portfolio"]["kind"] != "member":
+                raise self._not_found()
+            decision = self._decision(tenant, case, license_scope, raw)
+            owner = raw["event"]["portfolio"]["owner_ref"]
+            source = self.world.assets.get(candidate.snapshot_asset_id)
+            if (not owner or not source or source.asset_id != candidate.snapshot_asset_id
+                    or source.customer_id != owner or source.classification != "customer_confidential"
+                    or source.content != decision["event_sha256"]
+                    or not (sha256(source.content.encode()).hexdigest() == source.sha256
+                            == case.content_sha256 == candidate.content_sha256)):
+                raise self._not_found()
+            scope = Scope(case, candidate, decision, source, owner)
+            # Validate the complete history even when returning an idempotent receipt.
+            self._report(scope)
+            return scope
+        raw = port.get_case_for_review(tenant, case.id) if port is not None else None
+        decision = self._decision(tenant, case, license_scope, raw)
         if decision is not None and decision["portfolio_kind"] == "member":
             raise self._not_found()
         source = next((
@@ -82,9 +111,7 @@ class ResearchWorkbench:
         ), None)
         return Scope(case, candidate, decision, source)
 
-    def _decision(self, tenant: str, case: Any, license_scope: str) -> dict[str, Any] | None:
-        port: DecisionReadPort | None = self.world.service("M05", "decision_research_read")
-        raw = port.get_case_for_review(tenant, case.id) if port is not None else None
+    def _decision(self, tenant: str, case: Any, license_scope: str, raw: dict | None) -> dict[str, Any] | None:
         if raw is None:
             if license_scope == "decision_model_review":
                 raise PlatformError(503, "RESEARCH_DECISION_SCOPE_PENDING", "決策來源的唯讀授權尚未接線。", retryable=True)
@@ -124,14 +151,47 @@ class ResearchWorkbench:
                     reviews[row.report_version_id].append(row)
             return report, versions, reviews
 
-        return self._binding("M07").repository.read(read)
+        report, versions, reviews = self._binding("M07").repository.read(read)
+        if scope.customer_id:
+            for version in versions:
+                ids = [version.report_asset_id, *version.evidence_snapshot_asset_ids,
+                       *(row.checklist_result_asset_id for row in reviews[version.id])]
+                for asset_id in ids:
+                    asset = self.world.assets.get(asset_id)
+                    if (not asset or asset.customer_id != scope.customer_id
+                            or asset != self._member_assets.get((case_id, asset_id))
+                            or asset.sha256 != sha256(asset.content.encode()).hexdigest()):
+                        raise self._not_found()
+                if version.report_content_sha256 != self.world.assets[version.report_asset_id].sha256:
+                    raise self._not_found()
+        return report, versions, reviews
+
+    def _remember(self, scope: Scope, *assets: AssetRecord) -> None:
+        if scope.customer_id:
+            for asset in assets:
+                self._member_assets[scope.case.id, asset.asset_id] = asset
+
+    def _report_service(self, scope: Scope):
+        service = self._binding("M07").services["service"]
+        if not scope.customer_id:
+            return service
+        # Only this authorized command sees these lookup entries. M07 retains
+        # its repository, command handlers, audit, outbox and signing authority.
+        scoped = copy(service)
+        scoped.review_cases = FakeReviewCaseDirectory()
+        scoped.candidates = FakeCandidateLineage()
+        scoped.review_cases.add(scope.case.tenant_id, scope.case.id)
+        scoped.candidates.add(scope.case.tenant_id, scope.case.candidate_id)
+        return scoped
 
     def _available(self, scope: Scope, versions: list) -> dict[str, tuple[AssetRecord, str]]:
         result = {}
         if scope.source is not None:
             result[scope.source.asset_id] = (scope.source, "source-research.txt")
         for version in versions:
-            asset = shared_asset(self.world.assets.get(version.report_asset_id), version.report_content_sha256)
+            asset = self.world.assets.get(version.report_asset_id)
+            if not scope.customer_id:
+                asset = shared_asset(asset, version.report_content_sha256)
             if asset is not None:
                 name = asset.label if version.research_intake_only else f"report-v{version.version_number}.txt"
                 result[asset.asset_id] = (asset, name)
@@ -309,8 +369,7 @@ class ResearchWorkbench:
             return value, etag, False
 
     def _create_version(self, principal: Principal, scope: Scope, report, body: dict, fingerprint: str, correlation: str):
-        bound = self._binding("M07")
-        service = bound.services["service"]
+        service = self._report_service(scope)
         context = self._context(principal)
         if not service.review_cases.exists(scope.case.tenant_id, scope.case.id):
             raise PlatformError(409, "RESEARCH_REVIEW_NOT_READY", "原案件尚未交給 M07 正式研究。")
@@ -326,13 +385,14 @@ class ResearchWorkbench:
             else:
                 report_id, report_version = report.id, report.version
 
-            asset = save_file(self.world, body["filename"], body["content"])
+            asset = save_file(self.world, body["filename"], body["content"], scope.customer_id)
             evidence_record = evidence(self.world, PROVENANCE, {
                 "review_case_id": scope.case.id, "source_candidate_id": scope.case.candidate_id,
                 "source": scope.case.current_artifact_ref(), "decision": scope.decision,
                 "base_version_id": body.get("base_version_id"), "summary": body["change_summary"],
                 "actor_id": str(principal.actor_id), "correlation_id": correlation,
-            })
+            }, scope.customer_id)
+            self._remember(scope, asset, evidence_record)
             # The reserved ID satisfies the existing M07 draft shape. No M08
             # signal or audience is created until the fully scoped release phase.
             reserved_id = str(uuid4())
@@ -387,7 +447,8 @@ class ResearchWorkbench:
                 "case_id": case_id, "version_id": version.id, "manifest_sha256": version.bundle_manifest_sha256,
                 "checklist": body["checklist"], "disposition": body["disposition"], "note": body["note"],
                 "reviewer_id": str(principal.actor_id), "correlation_id": correlation,
-            })
+            }, scope.customer_id)
+            self._remember(scope, checklist)
             decision = {"approve": "approve", "reject": "reject", "return": "request_changes",
                         "request_evidence": "request_changes"}[body["disposition"]]
             try:
@@ -471,9 +532,11 @@ class ResearchWorkbench:
                     "recommendation_action": body["action"], "rationale": body["rationale"],
                     "valid_from": body["valid_from"], "valid_until": body["valid_until"],
                 }, ensure_ascii=False, sort_keys=True),
-                classification="research_confidential", asset_id=scope_evidence_id,
+                classification="customer_confidential" if scope.customer_id else "research_confidential",
+                customer_id=scope.customer_id, asset_id=scope_evidence_id,
             )
-            report_service = self._binding("M07").services["service"]
+            self._remember(scope, scope_evidence)
+            report_service = self._report_service(scope)
             publication_service = self._binding("M08").services["service"]
             report_context = self._context(principal)
             publication_context = PublicationActorContext(
