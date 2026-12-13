@@ -64,6 +64,30 @@ class ServiceResponse:
     idempotency_replayed: bool = False
 
 
+@dataclass(frozen=True)
+class RecoverySession:
+    """Only fields required to locate and reconcile the original provider session."""
+    id: str
+    version: int
+    report_version_id: str
+    signer_id: str
+    provider: str
+    provider_transaction_id: str
+    status: str
+    requested_at: datetime
+    expires_at: datetime
+    updated_at: datetime
+    manual_review_flagged_at: datetime | None
+    correlation_id: str | None
+    last_receipt: dict[str, str] | None
+
+
+@dataclass(kw_only=True)
+class _CommandReceipt(IdempotencyReceipt):
+    """Keep the committed target with its receipt without altering wire responses."""
+    aggregate_id: str | None
+
+
 @dataclass
 class _Outcome:
     value: dict[str, Any]
@@ -118,9 +142,10 @@ class ReportSignatureService:
         signer = None
         report_id = request.get("report_id")
         version_id = request.get("report_version_id")
-        if operation == "receive_analyst_signature":
+        if operation in {"receive_analyst_signature", "recover_signature"}:
             session = state.signature_requests.get((tenant, request["signature_request_id"]))
-            if not session or session.tenant_id != tenant or session.report_version_id != version_id:
+            if (not session or not version_id or session.tenant_id != tenant or session.id != request["signature_request_id"]
+                    or session.report_version_id != version_id):
                 raise NotFoundError("signature request was not found")
             signer = session.signer_id
         elif operation == "revoke_signature":
@@ -129,6 +154,17 @@ class ReportSignatureService:
             version = self._stored_version(state, tenant, version_id)
             if (version.tenant_id, version.id) != (tenant, version_id):
                 raise NotFoundError("report version was not found")
+            if operation == "recover_signature":
+                if not signer or session.bundle_sha256 != version.bundle_manifest_sha256:
+                    raise NotFoundError("signature request was not found")
+                if session.status == "verified":
+                    signed = state.signatures.get((tenant, version.signature_id))
+                    if (not signed or signed.tenant_id != tenant or signed.id != version.signature_id
+                            or signed.request_id != session.id or signed.report_version_id != version_id
+                            or signed.signer_id != signer or signed.bundle_sha256 != session.bundle_sha256):
+                        raise NotFoundError("signature was not found")
+                    request = dict(request, signed_asset_id=signed.signed_asset_id,
+                                   verification_evidence_asset_id=signed.verification_asset_id)
             report_id = version.report_id
         report = self._stored_report(state, tenant, report_id) if report_id else None
         if report and (report.tenant_id, report.id) != (tenant, report_id):
@@ -779,6 +815,74 @@ class ReportSignatureService:
 
     # ---- public queries --------------------------------------------------
 
+    @staticmethod
+    def _recovery_session(state: StoreState, session: SignatureRequest) -> RecoverySession:
+        requested = next((
+            event for event in state.audit_events if event.tenant_id == session.tenant_id
+            and event.aggregate_type == "signature_request" and event.aggregate_id == session.id
+            and event.action == "m07.request_analyst_signature"
+        ), None)
+        # Correlation and provider event IDs can span multiple requests. Use
+        # the target committed by receive_analyst_signature, including failures.
+        callbacks = (
+            item.response_value for item in state.idempotency.values()
+            if item.tenant_id == session.tenant_id and item.operation == "receive_analyst_signature"
+            and isinstance(item, _CommandReceipt) and item.aggregate_id == session.id
+            and item.response_value["status"] != "duplicate"
+        )
+        latest = max(callbacks, key=lambda item: item["received_at"], default=None)
+        receipt = None
+        if latest:
+            receipt = {"kind": "callback", "ref": latest["receipt_id"], "state": latest["status"], "at": latest["received_at"]}
+        elif session.last_receipt_id and session.status == "verified":
+            receipt = {"kind": "callback", "ref": session.last_receipt_id, "state": "verified", "at": wire_time(session.updated_at)}
+        return RecoverySession(
+            session.id, session.version, session.report_version_id, session.signer_id, session.provider,
+            session.provider_transaction_id, session.status, session.requested_at, session.expires_at, session.updated_at,
+            session.manual_review_flagged_at, requested.correlation_id if requested else None, receipt,
+        )
+
+    def authorize_signature_recovery(
+        self, context: ActorContext, signature_request_id: str | None = None, *,
+        report_version_id: str | None = None, for_action: bool = False, correlation_id: str | None = None,
+    ) -> list[RecoverySession]:
+        """Resolve visible original sessions for UC-21 without granting report access."""
+        operation = "recover_signature"
+        correlation = self._correlation(correlation_id)
+        tenant = context.tenant_id
+        reviewers = {"compliance_reviewer"}
+        if not for_action:
+            reviewers.add("analyst_reviewer")
+
+        def query(state: StoreState) -> list[RecoverySession]:
+            self._authorize_staff(context, reviewers | {"analyst_signer"})
+            if for_action and not (signature_request_id and report_version_id):
+                raise NotFoundError("signature request was not found")
+            keys = state.signature_requests.keys() if signature_request_id is None else [(tenant, signature_request_id)]
+            visible = []
+            for owner, uid in keys:
+                if owner != tenant:
+                    continue
+                session = state.signature_requests.get((tenant, uid))
+                try:
+                    if not session or (session.signer_id != context.actor_id and context.roles.isdisjoint(reviewers)):
+                        raise NotFoundError("signature request was not found")
+                    self._check_access(state, context, operation, {
+                        "signature_request_id": uid, "report_version_id": report_version_id or session.report_version_id,
+                    })
+                except NotFoundError as exc:
+                    self._audit(state, context, operation, "signature_request", uid, None, correlation, "rejected", exc.code)
+                    continue
+                self._audit(state, context, operation, "signature_request", uid, session.version, correlation, "succeeded")
+                visible.append(self._recovery_session(state, session))
+            return visible
+
+        try:
+            return self.repository.atomic(query)
+        except DomainError as exc:
+            self._audit_failure(context, operation, correlation, exc.code, signature_request_id)
+            raise
+
     def get_report(self, context: ActorContext, report_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
         report_id = require_uuid(report_id, "report_id")
         correlation_id = self._correlation(correlation_id)
@@ -941,7 +1045,8 @@ class ReportSignatureService:
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
                 correlation_id, outcome.error.code if outcome.error else "succeeded", outcome.error.code if outcome.error else None,
             )
-            state.idempotency[receipt_key] = IdempotencyReceipt(
+            state.idempotency[receipt_key] = _CommandReceipt(
+                aggregate_id=outcome.aggregate_id,
                 tenant_id=context.tenant_id, actor_id=context.actor_id, operation=operation, key=key,
                 request_sha256=fingerprint, response_status=outcome.status, response_value=outcome.value,
                 error=outcome.error, completed_at=self._clock(), aggregate_version=outcome.aggregate_version,

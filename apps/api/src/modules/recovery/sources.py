@@ -14,6 +14,7 @@ from modules.legendflow_delivery.domain import (
     CHANNEL_PROVIDER_NAME, ActorContext as DeliveryActor, DomainError as DeliveryError,
 )
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
+from modules.report_signature.service import RecoverySession
 
 READ_ROLES = {
     "signature": frozenset({"analyst_signer", "analyst_reviewer", "compliance_reviewer"}),
@@ -27,7 +28,7 @@ WRITE_ROLES = {
 }
 HANDOFF_ROLES = {"signature": "compliance_reviewer", "delivery": "delivery_operator", "refund": "finance_checker"}
 MODULES = {"signature": "M07", "delivery": "M09", "refund": "M14"}
-STATE_TABLE = {"signature": "signature_requests", "delivery": "deliveries", "refund": "refunds"}
+STATE_TABLE = {"delivery": "deliveries", "refund": "refunds"}
 SAFE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}")
 
 
@@ -91,10 +92,23 @@ class RecoverySources:
             raise PlatformError(503, "RECOVERY_SOURCE_UNAVAILABLE", "原業務模組暫時無法查詢。", retryable=True)
         return binding.repository
 
+    def _service(self, kind: str):
+        service = self.world.service(MODULES[kind], "service")
+        if service is None:
+            raise PlatformError(503, "RECOVERY_SOURCE_UNAVAILABLE", "原業務模組暫時無法查詢。", retryable=True)
+        return service
+
     def read(self, principal: Principal, kind: str, now: datetime, original_id: str | None = None) -> list[Original]:
         tenant = str(principal.tenant_id)
         if principal.roles.isdisjoint(READ_ROLES[kind]) or tenant != self.world.tenant_id:
             return []
+        if kind == "signature":
+            actor = SignatureActor(tenant, str(principal.actor_id), principal.roles, purpose="signature_recovery")
+            try:
+                sessions = self._service(kind).authorize_signature_recovery(actor, original_id)
+            except SignatureError as exc:
+                raise PlatformError(exc.status, exc.code, "原業務模組未接受查詢。") from exc
+            return [self._signature(row, now) for row in sessions]
 
         def project(state: Any) -> list[Original]:
             rows = getattr(state, STATE_TABLE[kind])
@@ -107,13 +121,7 @@ class RecoverySources:
             for (owner_tenant, _), row in candidates:
                 if owner_tenant != tenant:
                     continue
-                if kind == "signature":
-                    if row.signer_id != str(principal.actor_id) and principal.roles.isdisjoint(
-                        {"analyst_reviewer", "compliance_reviewer"}
-                    ):
-                        continue
-                    output.append(self._signature(state, row, now))
-                elif kind == "delivery":
+                if kind == "delivery":
                     if original_id is not None or row.status not in {"queued", "suppressed"}:
                         output.append(self._delivery(state, row))
                 elif row.provider_idempotency_key is not None:
@@ -123,33 +131,7 @@ class RecoverySources:
         return self._repository(kind).read(project)
 
     @staticmethod
-    def _signature(state: Any, row: Any, now: datetime) -> Original:
-        audit = [
-            event for event in state.audit_events if event.tenant_id == row.tenant_id
-            and event.aggregate_type == "signature_request" and event.aggregate_id == row.id
-        ]
-        requested = next((event for event in audit if event.action == "m07.request_analyst_signature"), None)
-        received = {event.correlation_id for event in audit if event.action == "m07.receive_analyst_signature"}
-        if not row.last_receipt_id:
-            # Older failed callbacks lack a stored receipt ID. Never attribute
-            # a shared trace to one of its requests by event ID or by recency.
-            received.difference_update(
-                event.correlation_id for event in state.audit_events if event.tenant_id == row.tenant_id
-                and event.action == "m07.receive_analyst_signature" and event.aggregate_id != row.id
-            )
-        callbacks = (
-            item.response_value for item in state.idempotency.values()
-            if item.tenant_id == row.tenant_id and item.operation == "receive_analyst_signature"
-            and isinstance(item.response_value, dict) and item.response_value.get("status") != "duplicate"
-            and (item.response_value.get("receipt_id") == row.last_receipt_id if row.last_receipt_id
-                 else item.response_value.get("correlation_id") in received)
-        )
-        latest = max(callbacks, key=lambda item: item["received_at"], default=None)
-        receipt = None
-        if latest:
-            receipt = {"kind": "callback", "ref": latest["receipt_id"], "state": latest["status"], "at": latest["received_at"]}
-        elif row.last_receipt_id and row.status == "verified":
-            receipt = _receipt("callback", row.last_receipt_id, "verified", row.updated_at)
+    def _signature(row: RecoverySession, now: datetime) -> Original:
         terminal = {"verified": "succeeded", "failed": "failed", "expired": "closed"}
         status = terminal.get(row.status)
         if status is None:
@@ -157,8 +139,8 @@ class RecoverySources:
         return Original(
             "signature", row.id, row.version, row.report_version_id, safe_ref(row.provider),
             safe_ref(row.provider_transaction_id), _fingerprint(row.provider_transaction_id),
-            requested.correlation_id if requested else None, row.status, status, row.requested_at, row.updated_at,
-            receipt, bool(row.manual_review_flagged_at), row.signer_id,
+            row.correlation_id, row.status, status, row.requested_at, row.updated_at,
+            row.last_receipt, bool(row.manual_review_flagged_at), row.signer_id,
         )
 
     @staticmethod
@@ -218,10 +200,7 @@ class RecoverySources:
 
     def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
-        module_id = MODULES[original.kind]
-        service = self.world.service(module_id, "service")
-        if service is None:
-            raise PlatformError(503, "RECOVERY_SOURCE_UNAVAILABLE", "原業務模組暫時無法查詢。", retryable=True)
+        service = self._service(original.kind)
         try:
             if original.kind == "delivery":
                 adapter = self.world.service("M09", "channel_send")
@@ -241,17 +220,19 @@ class RecoverySources:
                     safe_ref(attempt.provider_message_id),
                 )
 
-            row = self._repository(original.kind).read(
-                lambda state: getattr(state, STATE_TABLE[original.kind]).get((tenant, original.id)),
-            )
-            if row is None or row.version != original.version:
-                raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
-
             if original.kind == "signature":
+                sessions = service.authorize_signature_recovery(
+                    SignatureActor(tenant, actor, principal.roles, purpose="signature_recovery"), original.id,
+                    report_version_id=original.related_id, for_action=True, correlation_id=correlation_id,
+                )
+                if not sessions:
+                    raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
+                row, = sessions
+                if (row.version != original.version or row.signer_id != original.owner_actor_id
+                        or _fingerprint(row.provider_transaction_id) != original.key_fingerprint):
+                    raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
                 adapter = self.world.service("M07", "signature_provider")
                 self._require_synthetic(adapter)
-                service.get_report_version(SignatureActor(tenant, actor, principal.roles), row.report_version_id,
-                                           correlation_id=correlation_id)
                 found = adapter.lookup(row.provider_transaction_id)
                 state = {
                     "signed": "succeeded", "completed": "succeeded", "verified": "succeeded",
@@ -259,6 +240,9 @@ class RecoverySources:
                 }.get(found, "unknown")
                 return Observation(state, safe_ref(row.provider_transaction_id))
 
+            row = self._repository("refund").read(lambda state: state.refunds.get((tenant, original.id)))
+            if row is None or row.version != original.version:
+                raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
             adapter = self.world.service("M14", "refund_provider")
             self._require_synthetic(adapter)
             service.get_refund(FinanceActor(tenant, actor, principal.roles), row.id, correlation_id=correlation_id)
