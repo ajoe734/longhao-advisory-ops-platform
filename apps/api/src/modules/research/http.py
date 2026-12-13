@@ -96,7 +96,9 @@ class SyntheticDecisionReadPort:
             if case is None:
                 return None
             if case.source.kind == "member":
-                if not member_access or case.conflict_pending:
+                if not member_access:
+                    raise PlatformError(404, "RESEARCH_SOURCE_NOT_FOUND", "會員研究需要專屬授權。")
+                if case.conflict_pending:
                     return None
                 actor, assignee = member_access
                 if not assignee or case.assigned_analyst_id != assignee:

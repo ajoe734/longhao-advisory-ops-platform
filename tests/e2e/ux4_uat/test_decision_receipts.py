@@ -1,4 +1,4 @@
-"""UX4-UAT X1/X2. Run both routes, including the open UC-10 finding."""
+"""UX4-UAT X1/X2. Run both routes, including UC-10 member isolation."""
 from uuid import uuid4
 from dataclasses import replace
 
@@ -10,6 +10,8 @@ from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import utc_now
+from modules.decision.research import SyntheticResearch
 from modules.decision.synthetic import SyntheticMemberPortfolioLookup
 from modules.subscriptions.service import Selection
 from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event, sample_case
@@ -85,4 +87,14 @@ def test_decision_to_individual_receipts(kind, monkeypatch):
                    expect=(200,) if allowed else (403,))
             feed = s.call(customer["member"], "GET", "/member/feed").body["items"]
             assert [row["publication_id"] for row in feed] == ([publication["id"]] if allowed else [])
+        if kind == "member":
+            inbox = s.service("M05", "delivery_decisions")
+            decision = inbox.repository.read(lambda store: store.cases[assigned.json()["id"]])
+            assert SyntheticResearch(world).find_shared(decision, utc_now()) == []
+            version = world.modules["M07"].repository.snapshot().versions[tenant_id, formal["id"]]
+            for asset_id in (version.report_asset_id, version.bundle_manifest_asset_id,
+                             *version.evidence_snapshot_asset_ids):
+                assert world.assets[asset_id].customer_id == owner.customer_id
+                assert world.assets[asset_id].classification == "customer_confidential"
+            assert not world.service("M07", "candidates").exists(tenant_id, version.source_candidate_id)
         assert not world.failures

@@ -99,7 +99,7 @@ def test_member_rechecks_authority_and_evidence_before_replay(member_case, monke
     state = world.modules["M07"].repository.snapshot()
     version = state.versions[world.tenant_id, draft["id"]]
     for asset_id in (first.json()["source_artifact"]["id"], case["event"]["evidence"][0]["asset_id"],
-                     version.report_asset_id, *version.evidence_snapshot_asset_ids,
+                     version.report_asset_id, version.bundle_manifest_asset_id, *version.evidence_snapshot_asset_ids,
                      *(r.checklist_result_asset_id for r in state.reviews.values())):
         original = world.assets[asset_id]
         assert original.customer_id == binding.customer_id

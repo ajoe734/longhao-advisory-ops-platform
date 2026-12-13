@@ -17,7 +17,7 @@ from modules.publication.domain import ActorContext as PublicationActorContext
 from modules.publication.domain import DomainError as PublicationDomainError
 
 from modules.decision.research import MEMBER_REVIEW_SCOPE
-from modules.report_signature.ports import FakeCandidateLineage, FakeReviewCaseDirectory
+from modules.report_signature.ports import FakeCandidateLineage, FakeReviewCaseDirectory, ObjectAssetPort
 from .artifacts import check_file, compare, evidence, metadata, save_file, shared_asset
 
 
@@ -41,6 +41,35 @@ class Scope:
     decision: dict[str, Any] | None
     source: AssetRecord | None
     customer_id: str | None = None
+
+
+@dataclass
+class MemberAssets:
+    """Command-local M07 object port. Persist the manifest under the same owner."""
+    world: SyntheticWorld
+    customer_id: str
+    store: ObjectAssetPort
+    is_fake = True
+
+    def exists(self, tenant_id: str, asset_id: str) -> bool:
+        asset = self.world.assets.get(asset_id)
+        return bool(tenant_id == self.world.tenant_id and asset and asset.customer_id == self.customer_id
+                    and asset.classification == "customer_confidential"
+                    and asset.sha256 == self.store.sha256_of(tenant_id, asset_id)
+                    and asset.sha256 == sha256(asset.content.encode()).hexdigest())
+
+    def sha256_of(self, tenant_id: str, asset_id: str) -> str | None:
+        return self.store.sha256_of(tenant_id, asset_id) if self.exists(tenant_id, asset_id) else None
+
+    def write(self, tenant_id: str, payload: dict) -> tuple[str, str]:
+        if tenant_id != self.world.tenant_id:
+            raise PlatformError(403, "RESEARCH_ACCESS_DENIED", "無法寫入其他租戶的簽署包。")
+        manifest = self.world.register_asset(
+            "ux4-member-manifest", customer_id=self.customer_id, classification="customer_confidential",
+            asset_id=str(uuid4()), content=json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                                     separators=(",", ":"), default=str),
+        )
+        return manifest.asset_id, manifest.sha256
 
 
 class ResearchWorkbench:
@@ -154,6 +183,13 @@ class ResearchWorkbench:
         report, versions, reviews = self._binding("M07").repository.read(read)
         if scope.customer_id:
             for version in versions:
+                manifest = self.world.assets.get(version.bundle_manifest_asset_id)
+                if (not manifest or manifest.customer_id != scope.customer_id
+                        or manifest.classification != "customer_confidential"
+                        or manifest.asset_id != version.bundle_manifest_asset_id
+                        or not (sha256(manifest.content.encode()).hexdigest() == manifest.sha256
+                                == version.bundle_manifest_sha256 == canonical_hash(version.bundle_manifest))):
+                    raise self._not_found()
                 ids = [version.report_asset_id, *version.evidence_snapshot_asset_ids,
                        *(row.checklist_result_asset_id for row in reviews[version.id])]
                 for asset_id in ids:
@@ -178,6 +214,7 @@ class ResearchWorkbench:
         # Only this authorized command sees these lookup entries. M07 retains
         # its repository, command handlers, audit, outbox and signing authority.
         scoped = copy(service)
+        scoped.assets = MemberAssets(self.world, scope.customer_id, service.assets)
         scoped.review_cases = FakeReviewCaseDirectory()
         scoped.candidates = FakeCandidateLineage()
         scoped.review_cases.add(scope.case.tenant_id, scope.case.id)
@@ -452,7 +489,7 @@ class ResearchWorkbench:
             decision = {"approve": "approve", "reject": "reject", "return": "request_changes",
                         "request_evidence": "request_changes"}[body["disposition"]]
             try:
-                self._binding("M07").services["service"].record_report_review(self._context(principal), version.id, {
+                self._report_service(scope).record_report_review(self._context(principal), version.id, {
                     "review_type": kind, "decision": decision, "reason_code": f"research_{body['disposition']}",
                     "report_content_sha256": version.report_content_sha256,
                     "bundle_manifest_sha256": version.bundle_manifest_sha256,

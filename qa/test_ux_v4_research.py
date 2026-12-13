@@ -232,8 +232,13 @@ def publish_decision(client, world, decision, service_code):
     }, headers={**auth("analyst-signer"), "If-Match": frozen.headers["etag"], "Idempotency-Key": "formal-sign"})
     assert signed_session.status_code == 202, signed_session.json()
     signature = signed_session.json()
-    signed_asset = world.register_asset("formal signed report", classification="research_confidential")
-    verification = world.register_asset("formal signature verification", classification="research_confidential")
+    portfolio = decision["event"]["portfolio"]
+    owner = portfolio["owner_ref"] if portfolio["kind"] == "member" else None
+    classification = "customer_confidential" if owner else "research_confidential"
+    signed_asset = world.register_asset("formal signed report", classification=classification,
+                                        customer_id=owner, asset_id=str(uuid4()))
+    verification = world.register_asset("formal signature verification", classification=classification,
+                                       customer_id=owner, asset_id=str(uuid4()))
     callback = client.post(f"{API}/webhooks/analyst-signatures", json={
         "event_id": str(uuid4()), "signature_request_id": signature["id"],
         "provider_session_ref": signature["provider_session_ref"], "report_version_id": formal["id"],
