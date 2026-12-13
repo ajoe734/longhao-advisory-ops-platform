@@ -35,16 +35,18 @@ def check_file(filename: str, content: str) -> str:
     return media_type
 
 
-def save_file(world: SyntheticWorld, filename: str, content: str) -> AssetRecord:
+def save_file(world: SyntheticWorld, filename: str, content: str, customer_id: str | None = None) -> AssetRecord:
     return world.register_asset(
-        filename, content=content, classification="research_confidential", asset_id=str(uuid4()),
+        filename, content=content, classification="customer_confidential" if customer_id else "research_confidential",
+        customer_id=customer_id, asset_id=str(uuid4()),
     )
 
 
-def evidence(world: SyntheticWorld, name: str, body: dict) -> AssetRecord:
+def evidence(world: SyntheticWorld, name: str, body: dict, customer_id: str | None = None) -> AssetRecord:
     return world.register_asset(
         name, content=json.dumps(body, ensure_ascii=False, sort_keys=True),
-        classification="research_confidential", asset_id=str(uuid4()),
+        classification="customer_confidential" if customer_id else "research_confidential",
+        customer_id=customer_id, asset_id=str(uuid4()),
     )
 
 
