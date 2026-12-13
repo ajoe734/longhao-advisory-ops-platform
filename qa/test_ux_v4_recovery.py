@@ -355,3 +355,47 @@ def test_definitive_delivery_rejection_is_failed_even_if_next_lookup_is_unknown(
     page = client.get(QUEUE, params={"state": "failed", "q": original.id}, headers=auth(operator)).json()
     assert len(page["items"]) == page["counts"]["failed"] == 1 and page["counts"]["unknown"] == 0
     assert sends == [original.provider_idempotency_key]
+
+@pytest.mark.parametrize("roles, read_status", [
+    (["delivery_operator"], 403),
+    (["delivery_operator", "analyst_reviewer"], 200),
+])
+def test_recovery_rechecks_original_permission_after_transfer(platform, roles, read_status):
+    client, world = platform
+    signer = "analyst-signer"
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    original_id = seed.callback[0]["signature_request_id"]
+    pending = get(client, "signature", original_id, signer)
+    key = "signature-before-transfer"
+    first = act(client, "signature", pending, signer, key=key)
+    assert first.status_code == 200
+    assert act(client, "signature", pending, signer, key=key).headers["idempotency-replayed"] == "true"
+
+    # The same actor keeps write access to a different recovery domain.
+    path = f"/people/staff/{seed.actor(signer)}"
+    current = seed.call("hr-operator", "GET", path)
+    change = seed.call("hr-operator", "POST", f"{path}/changes", {
+        "kind": "transfer", "details": {"roles": roles}, "effective_at": iso(utc_now()),
+        "reason": "合成調職", "evidence_id": seed.asset("recovery transfer").asset_id,
+    }, etag=current.etag, expect=(201,))
+    seed.call("hr-supervisor", "POST", f"/people/changes/{change.body['id']}/decision",
+              {"decision": "approve", "reason": "確認新職務"}, etag=change.etag, expect=(200,))
+
+    detail = get(client, "signature", original_id, signer)
+    assert detail.status_code == read_status
+    if read_status == 200:
+        assert detail.json()["allowed_actions"] == []
+    assert client.get(QUEUE, params={"kind": "delivery"}, headers=auth(signer)).status_code == 200
+    replay = act(client, "signature", pending, signer, key=key)
+    assert replay.status_code == 403
+    assert "timeline" not in replay.json()
+    assert act(client, "signature", first, signer).status_code == 403
+    assert act(client, "signature", pending, signer).status_code == 403
+    store = client.app.state.runtime.store
+    tenant, resource = UUID(world.tenant_id), UUID(original_id)
+    assert store.aggregate(tenant, "provider_recovery", resource).version == 1
+    assert len([row for row in store.outbox(tenant) if row.aggregate_id == resource]) == 1
+    assert [row.outcome for row in store.audits(tenant) if row.resource_id == resource] == [
+        "success", "denied", "denied", "denied",
+    ]

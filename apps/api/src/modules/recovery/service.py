@@ -52,6 +52,15 @@ class RecoveryWorkbench:
             raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
         return rows[0]
 
+    def _action_target(
+        self, principal: Principal, kind: str, original_id: str, now: datetime,
+    ) -> tuple[Original, str]:
+        original = self._original(principal, kind, original_id, now)
+        role = self._action_role(original, principal)
+        if role is None:
+            raise PlatformError(403, "RECOVERY_ACTION_DENIED", "此身分只可讀取原業務結果。")
+        return original, role
+
     def _investigation(self, principal: Principal, original: Original) -> tuple[Investigation, int]:
         row = self.runtime.store.aggregate(principal.tenant_id, RECOVERY_AGGREGATE, UUID(original.id))
         if row is None:
@@ -116,6 +125,9 @@ class RecoveryWorkbench:
             {"kind": kind, "action": action, "reason": reason}, UUID(correlation_id),
         )
         try:
+            # The store can return a receipt or version conflict before invoking
+            # the handler. Recheck the actor's current scope even on those paths.
+            self._action_target(principal, kind, original_id, self._clock())
             result = self.runtime.commands.execute(command, principal)
         except PlatformError as exc:
             # CommandBus already audits its own broad-role denials. The detailed
@@ -128,10 +140,7 @@ class RecoveryWorkbench:
     def _handle_command(self, state: dict[str, Any] | None, command: Command, principal: Principal) -> HandlerResult:
         kind, action, reason = command.payload["kind"], command.payload["action"], command.payload.get("reason")
         now = self._clock()
-        original = self._original(principal, kind, str(command.aggregate_id), now)
-        role = self._action_role(original, principal)
-        if role is None:
-            raise PlatformError(403, "RECOVERY_ACTION_DENIED", "此身分只可讀取原業務結果。")
+        original, role = self._action_target(principal, kind, str(command.aggregate_id), now)
         if state is not None and state.get("kind") != original.kind:
             raise PlatformError(409, "RECOVERY_ORIGINAL_KIND_CONFLICT", "原物件已被不同業務類型使用。")
         investigation = Investigation(
