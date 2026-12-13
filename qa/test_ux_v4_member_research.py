@@ -109,3 +109,21 @@ def test_member_rechecks_authority_and_evidence_before_replay(member_case, monke
                 patch.setitem(world.assets, asset_id, changed)
                 denied()
     assert workspace(client, path).status_code == 200
+
+
+def test_direct_m07_reads_require_member_assignment_and_current_binding(member_case, monkeypatch):
+    """The formal report router must enforce the same policy as the workbench."""
+    client, world, path, case, first, draft, submit = member_case
+    report = f"{API}/reports/{first.json()['report']['id']}"
+    endpoints = [report, report + "/versions", f"{API}/report-versions/{draft['id']}"]
+
+    def statuses(actor):
+        return [client.get(url, headers=auth(actor)).status_code for url in endpoints]
+
+    assert statuses("analyst") == [200, 200, 200]
+    unassigned = statuses("analyst-2")
+    intake = client.app.state.runtime.decision_inbox.intake
+    monkeypatch.setattr(intake, "_member_lookup", SyntheticMemberPortfolioLookup(()))
+    assert workspace(client, path).status_code == 404
+    revoked = statuses("analyst")
+    assert all(code in (403, 404) for code in unassigned + revoked), (unassigned, revoked)
