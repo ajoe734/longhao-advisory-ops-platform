@@ -220,10 +220,11 @@ def test_signature_receipt_stays_with_original_when_callbacks_share_a_trace(plat
     for uid, receipt in (first, second):
         response = get(client, "signature", uid, "compliance-reviewer")
         assert response.status_code == 200
-        assert response.json()["last_receipt"]["ref"] == receipt
+        latest = response.json()["last_receipt"]
+        assert latest is not None and latest["ref"] == receipt
         if verification == "failed":
             row, = signature_list(client, uid, "compliance-reviewer")
-            assert row["last_receipt"]["ref"] == receipt
+            assert row["last_receipt"] == latest
 
 
 def test_member_signature_query_handoff_and_callback(platform, pending_member, monkeypatch):

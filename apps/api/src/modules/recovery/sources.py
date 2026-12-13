@@ -125,17 +125,30 @@ class RecoverySources:
     @staticmethod
     def _signature(state: Any, row: Any, now: datetime) -> Original:
         audit = [
-            event for event in state.audit_events if event.tenant_id == row.tenant_id and event.aggregate_id == row.id
+            event for event in state.audit_events if event.tenant_id == row.tenant_id
+            and event.aggregate_type == "signature_request" and event.aggregate_id == row.id
         ]
         requested = next((event for event in audit if event.action == "m07.request_analyst_signature"), None)
         received = {event.correlation_id for event in audit if event.action == "m07.receive_analyst_signature"}
-        callback_events = {
-            item.response_value.get("event_id") for item in state.idempotency.values()
+        if not row.last_receipt_id:
+            # Older failed callbacks lack a stored receipt ID. Never attribute
+            # a shared trace to one of its requests by event ID or by recency.
+            received.difference_update(
+                event.correlation_id for event in state.audit_events if event.tenant_id == row.tenant_id
+                and event.action == "m07.receive_analyst_signature" and event.aggregate_id != row.id
+            )
+        callbacks = (
+            item.response_value for item in state.idempotency.values()
             if item.tenant_id == row.tenant_id and item.operation == "receive_analyst_signature"
-            and isinstance(item.response_value, dict) and item.response_value.get("correlation_id") in received
-        }
-        receipt = _latest_callback(state, row.tenant_id, "receive_analyst_signature", callback_events)
-        if row.last_receipt_id and receipt is None:
+            and isinstance(item.response_value, dict) and item.response_value.get("status") != "duplicate"
+            and (item.response_value.get("receipt_id") == row.last_receipt_id if row.last_receipt_id
+                 else item.response_value.get("correlation_id") in received)
+        )
+        latest = max(callbacks, key=lambda item: item["received_at"], default=None)
+        receipt = None
+        if latest:
+            receipt = {"kind": "callback", "ref": latest["receipt_id"], "state": latest["status"], "at": latest["received_at"]}
+        elif row.last_receipt_id and row.status == "verified":
             receipt = _receipt("callback", row.last_receipt_id, "verified", row.updated_at)
         terminal = {"verified": "succeeded", "failed": "failed", "expired": "closed"}
         status = terminal.get(row.status)
