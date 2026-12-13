@@ -252,6 +252,95 @@ def test_member_signature_query_handoff_and_callback(platform, pending_member, m
             assert act(client, "signature", pending, signer, key="member-original").status_code == 404
 
 
+def test_member_signature_rechecks_binding_grants_and_transfer(platform, pending_member, monkeypatch):
+    client, world = platform
+    decision, callback, queries = pending_member
+    uid = callback["json"]["signature_request_id"]
+    runtime = client.app.state.runtime
+    intake = runtime.decision_inbox.intake
+    pair = world.tenant_id, decision["event"]["portfolio"]["portfolio_ref"]
+    binding = intake._member_lookup.lookup(*pair)
+    grants = intake._member_research_grants
+    signer, reviewer, compliance = "analyst-signer", "analyst-reviewer", "compliance-reviewer"
+    pending = get(client, "signature", uid, compliance)
+    first = act(client, "signature", pending, compliance, key="member-compliance")
+    assert first.status_code == 200
+
+    def denied(actor, key="member-compliance"):
+        before = list(queries)
+        assert signature_list(client, uid, actor) == []
+        assert get(client, "signature", uid, actor).status_code == 404
+        replay = act(client, "signature", pending, actor, key=key)
+        assert replay.status_code == 404 and "timeline" not in replay.json()
+        assert act(client, "signature", first, actor).status_code == 404
+        assert act(client, "signature", first, actor, "handoff", reason="domain_follow_up").status_code == 404
+        assert queries == before
+
+    for records in ((), (replace(binding, customer_id=str(uuid4())),),
+                    (replace(binding, authorization_active=False),),
+                    (replace(binding, entitlement_active=False),),
+                    (replace(binding, profile_version=binding.profile_version + 1),)):
+        with monkeypatch.context() as patch:
+            patch.setattr(intake, "_member_lookup", SyntheticMemberPortfolioLookup(records))
+            for actor in (signer, reviewer, compliance):
+                denied(actor)
+    for actor in (signer, reviewer, compliance, "analyst"):
+        grant = str(PERSONAS_BY_KEY[actor].id)
+        if actor == signer:
+            grant = f"m07:{grant}"
+        with monkeypatch.context() as patch:
+            patch.setitem(grants, pair, grants[pair] - {grant})
+            if actor == "analyst":
+                for role in (signer, reviewer, compliance):
+                    denied(role)
+            else:
+                denied(actor)
+                unaffected = compliance if actor == signer else signer
+                assert get(client, "signature", uid, unaffected).status_code == 200
+
+    version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, callback["json"]["report_version_id"]]
+    for asset_id in (decision["event"]["evidence"][0]["asset_id"], version.report_asset_id,
+                     version.bundle_manifest_asset_id, *version.evidence_snapshot_asset_ids):
+        with monkeypatch.context() as patch:
+            patch.setitem(world.assets, asset_id, replace(world.assets[asset_id], classification="research_confidential"))
+            denied(signer)
+
+    class ForeignTenant(SyntheticAuthenticator):
+        def authenticate(self, request):
+            return replace(super().authenticate(request), tenant_id=uuid4())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "authenticator", ForeignTenant())
+        for actor in (signer, reviewer, compliance):
+            denied(actor)
+
+    seed = Seeder(client, world)
+    transfer(seed, "analyst-2", ["analyst_signer"])
+    denied("analyst-2")
+    transfer(seed, signer, ["analyst_signer"])
+    assert signature_list(client, uid, signer)[0]["allowed_actions"] == ["query_original", "handoff"]
+    pure = act(client, "signature", first, signer, key="member-signer-only")
+    assert pure.status_code == 200 and queries == [callback["json"]["provider_session_ref"]] * 2
+    with monkeypatch.context() as patch:
+        patch.setitem(grants, pair, grants[pair] - {f"m07:{seed.actor(signer)}"})
+        assert act(client, "signature", first, signer, key="member-signer-only").status_code == 404
+        denied(signer)
+    transfer(seed, signer, ["analyst_reviewer", "delivery_operator"])
+    denied(signer)
+    assert act(client, "signature", first, signer, key="member-signer-only").status_code == 404
+    assert get(client, "signature", uid, compliance).status_code == 200
+    # A reassignment must still match the decision inbox's authorized assignee.
+    case_id = decision["review_case_id"]
+    case = world.modules["M06"].repository.snapshot().cases[world.tenant_id, case_id]
+    seed.call("research-supervisor", "POST", f"/review-cases/{case_id}/assignment",
+              {"assignee_id": seed.actor("analyst-2"), "reason_code": "handover"},
+              etag=f'"{case.version}"', expect=(200,))
+    denied(compliance)
+    denied(reviewer)
+    assert len(queries) == 2
+    assert runtime.store.aggregate(UUID(world.tenant_id), "provider_recovery", UUID(uid)).version == 2
+
+
 def _dispatch_timeout(world, monkeypatch):
     now = utc_now()
     pub, report, signature, series, recommendation = (str(uuid4()) for _ in range(5))
@@ -455,6 +544,17 @@ def test_definitive_delivery_rejection_is_failed_even_if_next_lookup_is_unknown(
     assert len(page["items"]) == page["counts"]["failed"] == 1 and page["counts"]["unknown"] == 0
     assert sends == [original.provider_idempotency_key]
 
+def transfer(seed, actor, roles):
+    path = f"/people/staff/{seed.actor(actor)}"
+    current = seed.call("hr-operator", "GET", path)
+    change = seed.call("hr-operator", "POST", f"{path}/changes", {
+        "kind": "transfer", "details": {"roles": roles}, "effective_at": iso(utc_now()),
+        "reason": "合成調職", "evidence_id": seed.asset("recovery transfer").asset_id,
+    }, etag=current.etag, expect=(201,))
+    seed.call("hr-supervisor", "POST", f"/people/changes/{change.body['id']}/decision",
+              {"decision": "approve", "reason": "確認新職務"}, etag=change.etag, expect=(200,))
+
+
 @pytest.mark.parametrize("roles, read_status", [
     (["delivery_operator"], 403),
     (["delivery_operator", "analyst_reviewer"], 200),
@@ -472,14 +572,7 @@ def test_recovery_rechecks_original_permission_after_transfer(platform, roles, r
     assert act(client, "signature", pending, signer, key=key).headers["idempotency-replayed"] == "true"
 
     # The same actor keeps write access to a different recovery domain.
-    path = f"/people/staff/{seed.actor(signer)}"
-    current = seed.call("hr-operator", "GET", path)
-    change = seed.call("hr-operator", "POST", f"{path}/changes", {
-        "kind": "transfer", "details": {"roles": roles}, "effective_at": iso(utc_now()),
-        "reason": "合成調職", "evidence_id": seed.asset("recovery transfer").asset_id,
-    }, etag=current.etag, expect=(201,))
-    seed.call("hr-supervisor", "POST", f"/people/changes/{change.body['id']}/decision",
-              {"decision": "approve", "reason": "確認新職務"}, etag=change.etag, expect=(200,))
+    transfer(seed, signer, roles)
 
     detail = get(client, "signature", original_id, signer)
     assert detail.status_code == read_status
