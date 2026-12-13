@@ -94,13 +94,21 @@ def consume_result(
     return True
 
 
-def _redispatch_key(worker: Mapping[str, Any]) -> tuple[str, str]:
-    return str(worker.get("task_id") or "").strip(), str(worker.get("agent_id") or "").strip().lower()
+def _redispatch_key(worker: Mapping[str, Any]) -> tuple[str, str] | None:
+    if worker.get("status", "completed") != "completed":
+        return None
+    task_id = str(worker.get("task_id") or "").strip()
+    agent_id = str(worker.get("agent_id") or "").strip().lower()
+    return (task_id, agent_id) if task_id and agent_id else None
+
+
+def worker_event_time(worker: Mapping[str, Any]) -> datetime:
+    """Compare actual instants: a whole-second Z suffix sorts after a decimal point."""
+    return parse_iso_utc(worker.get("last_event_at")) or datetime.min.replace(tzinfo=timezone.utc)
 
 
 def _completion_time(worker: Mapping[str, Any]) -> datetime:
-    return (parse_iso_utc(worker.get("completed_at")) or parse_iso_utc(worker.get("last_event_at"))
-            or datetime.min.replace(tzinfo=timezone.utc))
+    return parse_iso_utc(worker.get("completed_at")) or worker_event_time(worker)
 
 
 def _latest_completed_attempts(
@@ -110,10 +118,8 @@ def _latest_completed_attempts(
     """Select before checking deadlines: a completion without a wait also supersedes a wait."""
     latest = {}
     for worker in workers.values():
-        if worker.get("status", "completed") != "completed":
-            continue
         key = _redispatch_key(worker)
-        if not all(key) or (target is not None and key != target):
+        if key is None or (target is not None and key != target):
             continue
         previous = latest.get(key)
         # Worker registration order survives JSON round trips. On tied timestamps
@@ -133,14 +139,14 @@ def retire_superseded_redispatches(
         latest = _latest_completed_attempts(workers)
     else:
         key = _redispatch_key(completed)
-        if not all(key):
+        if key is None:
             return
         latest = {key: completed}
     for worker in workers.values():
-        if worker.get("status") != "completed" or "redispatch_after" not in worker:
+        if "redispatch_after" not in worker:
             continue
-        owner = latest.get(_redispatch_key(worker))
-        if owner is not None and owner is not worker:
+        key = _redispatch_key(worker)
+        if key in latest and latest[key] is not worker:
             worker.pop("redispatch_after")
 
 
@@ -153,11 +159,9 @@ def redispatch_is_deferred(
     current_fingerprint: Callable[[], str] | None = None,
 ) -> bool:
     """A real change ends the prior wait. Legacy records retain their timer."""
-    target_task = str(task_id or "").strip()
-    target_agent = str(agent_id or "").strip().lower()
+    target = (str(task_id or "").strip(), str(agent_id or "").strip().lower())
     current = parse_iso_utc(now) if isinstance(now, str) else now
     current = current or datetime.now(timezone.utc)
-    target = (target_task, target_agent)
     latest = _latest_completed_attempts(workers, target).get(target)
     if latest is None or str(latest.get("terminal_outcome") or "").strip().lower() not in {"progress", "advanced"}:
         return False
@@ -277,5 +281,5 @@ def trim_worker_history(state: dict[str, Any], max_entries: int) -> None:
     workers = state.get("workers", {})
     if len(workers) <= max_entries:
         return
-    ordered = sorted(workers.items(), key=lambda item: item[1].get("last_event_at") or "")
+    ordered = sorted(workers.items(), key=lambda item: worker_event_time(item[1]))
     state["workers"] = dict(ordered[-max_entries:])

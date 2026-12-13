@@ -46,6 +46,7 @@ from control_plane.domain.worker_lifecycle import (
     heartbeat_lag_seconds,
     parse_worker_dispatched_at,
     trim_worker_history,
+    worker_event_time,
     worker_last_activity_at,
     worker_reported_outcome,
     worker_supports_approval_resume,
@@ -6041,7 +6042,7 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
             continue
         if any(worker.get("status") in active_statuses for worker in workers):
             continue
-        latest = sorted(workers, key=lambda item: item.get("last_event_at") or "", reverse=True)[0]
+        latest = max(reversed(workers), key=worker_event_time)
         next_status = "failed" if any(worker.get("status") == "failed" for worker in workers) else "completed"
         if record.get("status") != next_status:
             record["status"] = next_status

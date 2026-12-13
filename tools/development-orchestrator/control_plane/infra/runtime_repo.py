@@ -11,6 +11,7 @@ from control_plane.domain.worker_lifecycle import (
     TERMINAL_WORKER_STATUSES,
     is_active_worker,
     retire_superseded_redispatches,
+    worker_event_time,
 )
 from control_plane.infra.queue_repo import load_event_queue
 
@@ -200,7 +201,7 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
         related = [worker for worker in workers.values() if worker.get("queue_event_id") == event_id]
         if not related:
             continue
-        latest = sorted(related, key=lambda item: item.get("last_event_at") or "", reverse=True)[0]
+        latest = max(reversed(related), key=worker_event_time)
         if any(is_active_worker(worker) for worker in related):
             record["status"] = "manual_pending" if any(worker.get("status") in {"manual_pending", "waiting_approval"} for worker in related) else "started"
             continue

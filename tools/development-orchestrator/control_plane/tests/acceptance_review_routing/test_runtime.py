@@ -647,10 +647,10 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     expected_completion_statuses=set(), now=now + timedelta(seconds=1)))
                 live = runtime.load_status(self.config)["tasks"][0]
                 self.assertEqual(live["worker_outcomes"]["dev"]["command"], command)
-                self.assertEqual(new["terminal_outcome"], outcome)
                 runtime_repo.save_runtime_state(self.config, state)
                 self.assertFalse(runtime_repo.load_runtime_state(self.config)["workers"])
                 self.assertNotIn("redispatch_after", old)
+                self.assertEqual(new["terminal_outcome"], outcome)
 
     def test_redispatch_legacy_snapshots_choose_latest_before_pruning(self):
         old = {"task_id": "T", "agent_id": "Codex2", "run_id": "z-old", "status": "completed",
@@ -696,6 +696,25 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             runtime_repo.prune_worker_records(state)
             self.assertEqual(state["workers"], {"old": old, "active": active})
             self.assertFalse(runtime.redispatch_is_deferred(state["workers"], "T", "Codex2", now=clock.now()))
+
+    def test_redispatch_subsecond_completion_survives_history_limit_and_queue_rebuild(self):
+        state = {"workers": {}, "queue": {"events": {"event": {"status": "started"}}}}
+        Path(self.config["paths"]["event_queue"]).write_text(json.dumps({"event_id": "event"}) + "\n")
+        for run_id, micros in (("first", 0), ("second", 100000)):
+            now = datetime(2099, 1, 1, microsecond=micros, tzinfo=timezone.utc)
+            worker = {"run_id": run_id, "task_id": "T", "agent_id": "codex2", "queue_event_id": "event"}
+            state["workers"][run_id] = worker
+            self.assertTrue(runtime.consume_progress_outcome(
+                self.config, worker, {"outcome": "progress"}, now=now, state=state))
+        runtime.reconcile_queue_records(self.config, state)
+        runtime_repo.save_runtime_state(self.config, state)
+        restored = runtime_repo.load_runtime_state(self.config)
+        runtime.trim_worker_history(state, 1)
+        self.assertEqual(list(state["workers"]), ["second"])
+        for snapshot in (state, restored):
+            processed = snapshot["queue"]["events"]["event"]["processed_at"]
+            self.assertEqual(runtime.parse_runtime_timestamp(processed), now)
+            self.assertTrue(runtime.redispatch_is_deferred(snapshot["workers"], "T", "Codex2", now=now))
 
     def test_normal_dispatch_only_original_assigned_reviewer_with_role_eligibility(self):
         state = {"workers": {}, "queue": {"events": {}}}
