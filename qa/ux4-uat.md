@@ -1,0 +1,160 @@
+# UX4-UAT 跨模組合成驗收
+
+產品基準 dev `476eb4690720615405cdc5d3f6ccb02457263d04`。固定執行版本 `0fe8c54bc3429cc2e57f39b87745c0103577a289`，含 `c90939862d25ef3c29b96ef55aa3783195996ae4` 的三契約測試及後續財會、稽核斷言。a27e5e4 初驗後加入 A 並重跑 Q1–Q3。本報告單獨提交。PR head 以遠端及交接紀錄為準，合併後須在 merge SHA 重跑。可用 `git diff 0fe8c54 HEAD -- . ':!qa/ux4-uat.md'` 確認報告外有無變動。
+
+依據為 3089b02 的 project/ux-v4-execution.md、6f4b671b 的 docs/ux-v4/02–05、0931ca7e 的 05 更新。下表 F 使用 §05 原型編號，UI 使用 §03 工程畫面編號。所有案例只用本平台合成身分與 provider。既有契約、migration、apps/admin/tests/、catalog 及 projections 均未修改。
+
+**驗收未通過。** X2 在指派後中斷，詳見下方重現。
+
+## 固定版命令與證據
+
+自 repo 根目錄，以 Python 3.12.3、Node 22.23.5、`export PYTHONPATH=.:apps/api/src` 執行。表中短名對應 `qa/test_ux_v4_<短名>.py`，同名測試檔及下列命令為逐列重跑入口。括號內為退出碼。JUnit 輸出目錄可另指定。Q 組拆分以便重跑，測試各自注入合成情境，T 的三份契約、商機、對帳、退款及封包使用同一個 runtime。
+
+|代號|命令|結果|
+|---|---|---|
+|A|`python3 -m pytest -q tests/e2e/ux4_uat --tb=short`|1 passed、1 failed (1)，X2 阻斷 UC-10|
+|T|`python3 -m pytest -qs qa/test_ux_v4_uat.py qa/test_ux_v4_research.py qa/test_ux_v4_analytics.py::test_decision_kpis_require_signed_publication`|7 passed (0)，含 test_three_contracts_and_scoped_drills|
+|Q1|`python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_{analytics,crm,matching,audit}.py --junitxml=/tmp/ux4-uat-476eb46/q0.xml`|41 passed (0)|
+|Q2|`python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_{recovery,member_portfolio,research,decision,compliance,shell}.py --junitxml=/tmp/ux4-uat-476eb46/q1.xml`|60 passed (0)|
+|Q3|`python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_{service,subscriptions,delivery,finance,profile,catalog,people,aml}.py --junitxml=/tmp/ux4-uat-476eb46/q2.xml`|52 passed (0)|
+|API|`python3 -m longhao_platform.main --check`|14/14 ready (0)，synthetic|
+|Schema|`python3 scripts/validate_contracts.py`|240 操作、406 schema、64 事件、447 正例及 475 反例 (0)，含 adapter ports|
+|SQL|`python3 scripts/validate_sql.py`|7 檔 2600 statements 語法通過 (0)，未跑 PostgreSQL migration 或 RLS|
+|Adapter|`python3 -m pytest -q tests/modules/agora_review/test_contract_worker_http.py`|8 passed (0)，本地契約、拒絕、重放|
+|Node|`node --test apps/admin/tests/*.test.mjs`|4 passed (0)，AML 匯出與會員工作區用戶端|
+|Build|`npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --package-lock=false --fetch-retries=1` 後 `npm run build --prefix apps/admin`|相依安裝於基準，固定版 tsc、Vite 通過 (0)，JS 691.21 kB 有分包警告|
+
+本地 DOM 測試另用暫存相依，無 listener。以下 D、S、R 依序對應三行測試。D 驗證原交付對帳與更正，使用模擬 HTTP。S 透過標準輸入輸出走 TestClient。R 使用建置成品與模擬 HTTP。D、S 各通過 (0)，R 11 passed (0)。
+
+```bash
+D=$(mktemp -d)
+export NODE_PATH="$D/ui/node_modules" PYTHONPATH=.:apps/api/src
+npm install --prefix "$D/ui" --no-save --ignore-scripts --no-audit --no-fund --package-lock=false jsdom@26.1.0 tsx@4.20.6
+"$D/ui/node_modules/.bin/tsx" --tsconfig apps/admin/tsconfig.app.json apps/admin/tests/delivery.mjs
+"$D/ui/node_modules/.bin/tsx" --tsconfig apps/admin/tsconfig.app.json apps/admin/tests/subscriptions.mjs
+node --test apps/admin/tests/recovery-return-focus.mjs
+```
+
+基準另跑 `python3 -m pytest -q qa` 229 passed (0)，以及逐目錄 `for suite in tests/modules/*/; do python3 -m pytest -q -p no:cacheprovider "$suite"; done`，14 組皆退出 0，共 701 passed。基準結果不含新增的 T。
+
+## §05 三條服務鏈與業務、財會控制
+
+T 的 tenant 使用公司核准替身、合成商品及來源。甲持標準契約再申辦模型，乙持親帶契約，三份契約 ID 互異。以下「通過」限所列斷言。B 表示需在准許啟動服務的獨立桌面環境補驗，本 VM 禁止產品及瀏覽器測試伺服器。
+
+|流程與 F 路徑|命令、證據|實測|未驗原因與承接|
+|---|---|---|---|
+|模型 01/03/02/06/09/10/04/05/11/13|T subscribe_model、Q2 decision/research、Q3 subscriptions/delivery|付款前零有效權益，付款後契約生效，兩個模型出現在同步回執|T 使用目錄輸入替身，A 已驗多會員受理，尚缺訂閱至 360 同筆實機串連，見 X1、B|
+|標準 13/14/21|T fulfill_standard、Q3 service|客服轉分析師，履約引用同一研究版與契約服務，會員內容雜湊吻合交付，成本來源含履約|缺核定工時費率，金額不可推定，B|
+|親帶 01/03/09/10/12/04/05/11|T bind_dedicated、Q2 member_portfolio|授權、主管綁定、甲代報 404、乙不採納且無成交證據|工作區注入專屬決策快照，缺同筆簽署至專屬回執，見 X2、B|
+|業務 06/13/14/10/07/21|T tenant、Q1 crm|商機、轉換、歸屬與 M10 明細可追，另驗同來源歷史分群|T 無成熟升級與續約 cohort，分群操作待 B|
+|財會與控制 10/08/21/15/16–20|T recover_refund、seal_audit_sample，Q2 compliance/recovery、Q3 finance/aml/people|收入、獎金批次、對帳批號、原付款、退款逾時查原筆、兩次回調僅一次提交、稽核抽樣封包|稽核來源為另建合成控制事件，AML、法遵、人員為獨立案例，尚缺連續桌面交接 B|
+
+## 21 UC 的操作、例外及恢復
+
+每列均需 B 補齊入口、正常、例外、退回、恢復五態（共 105 態）、跨角色下一步及回執。結果限所列 API/DOM 行為。Q 後的檔名可在該組 JUnit 以 classname 篩選。無瀏覽器截圖或實機鍵盤通過紀錄。
+
+|UC|F|命令與檔名|局部實測與下一步|
+|---|---|---|---|
+|01 註冊與投資履歷|03/13|Q3 profile|註冊重放、退回更正保留答案、重複聯絡轉人工，B 核對附件|
+|02 型錄|02|Q3 catalog|來源異常隔離、覆核後暫停不回舊版，B 查上下架|
+|03 匹配|03/13|Q1 matching、S|拒絕後不可選，正向選兩項 200，B 查理由與篩選|
+|04 模型訂閱|10/13|T、Q3 subscriptions、S|申辦 201、撤回 200，延遲同步重查，B 核對客簽及權益分段|
+|05 決策接收|04|Q2 decision|同事件去重、異雜湊隔離、主管重開，B 比對持倉|
+|06 研究編修|05|Q2 research|下載、退修、新版比較、舊版 412，B 檔案操作|
+|07 簽署與發布|05/11|Q2 research/recovery|覆核至唯一自動發布、未知查原簽，B 簽前預覽|
+|08 訊號交付|11/13|Q3 delivery、Q1 analytics、D|逐會員隔離、重複回執僅計一次、原筆對帳，B 更正與撤回|
+|09 專屬投組|12|T、Q2 member_portfolio|授權綁定、撤銷與資格重查，B 核對授權歷史|
+|10 專屬決策|12|T、Q2 decision/member_portfolio、Node|補充研究、拒絕代報、不推定成交，B 與 X2|
+|11 來源及指派|06/13|Q1 crm|重複分派、同意撤銷阻擋聯絡，B 逐來源篩選|
+|12 同來源考核|07/21|Q1 crm/analytics|獨立核准、歷史規則與成熟期，B 下鑽比較|
+|13 固定方案|06/09|Q3 subscriptions、S|固定價、拒絕自行改價、停用隱藏，B 方案容量|
+|14 履約與客服|13/14|T、Q3 service|雙佇列分流、資格交接、工時與投訴獨立覆核，B 追蹤回覆|
+|15 收款與收入|08/13/21|T、Q3 finance|原應收與對帳差異、收入結帳，B 明細與審批|
+|16 退款|15|T、Q3 finance、Q2 recovery|查原付款、異人覆核、逾時恢復與獎金沖回，B 試算|
+|17 AML/CFT|16|Q3 aml、Node|一般身分拒絕、受限主管退回再核、匯出中性狀態，B 分角色遮罩|
+|18 素材與制度|17|Q2 compliance|版次、使用證據、制度與未核准服務關閉，B 保留 01–03|
+|19 人員與衝突|19|Q3 people|資格失效、迴避轉派、異人權限覆核，B 個人交易表單|
+|20 稽核與改善|18|T、Q1 audit|範圍核准、封包、缺失與獨立複查，B 底稿查閱|
+|21 營運與恢復|01/19/20/21|T、Q2 shell/recovery、Q1 analytics、R|角色待辦、查原筆、下鑽與焦點模擬，B 真鍵盤|
+
+## §05 畫面逐項驗收
+
+右欄為 B 所需的實機操作。F09、10 在 §03 沒有同名獨立編號，依業務、匹配與客戶入口驗。UI-04/05、UI-08/09 等共用同一原型的操作需分驗。
+
+|F|畫面與 UI|命令與局部證據|B 待驗|
+|---|---|---|---|
+|01|我的工作 01|Q2 shell 角色與空清單、錯誤重載|接手／退回／轉派|
+|02|型錄 04/05|Q3 catalog 快照與暫停|版本、風險與來源切換|
+|03|屬性匹配 03|Q1 matching、S 勾選及送出|鍵盤篩選、排除說明|
+|04|決策 Inbox 07|Q2 decision 去重與重開|持倉差異、指派|
+|05|研究與簽署 08/09|Q2 research 舊版不可覆核|下載、上傳、比較、簽署|
+|06|商機 11/12|Q1 crm 公平分派與同意限制|搜尋、原因、個人接手|
+|07|績效 13|Q1 crm 規則版次|同來源 cohort 切換|
+|08|財會 15|Q3 finance 批次控制總數|差異清單、核准|
+|09|方案目錄|Q3 subscriptions 禁改固定價|價格、期間、容量|
+|10|訂閱申辦|S 建立撤回、T 付款啟用|驗證錯誤、補件、回執|
+|11|發布交付 10|D 逐筆查原、更正連結|逐列回執、撤回|
+|12|專屬投組 06|T 代報遭拒、Node 版本|授權、撤銷、回報|
+|13|客戶 360 02|Q3 profile 七來源與跨客拒絕|頁籤與遮罩|
+|14|客服 14|Q3 service 投訴交接|雙佇列切換、回覆|
+|15|退款 15|T 逾時單次提交|試算、查原與會計調整|
+|16|AML 16|Q3 aml 受限、Node 匯出|一般／主管畫面差異|
+|17|法遵 17|Q2 compliance 版本證據|退修、使用及制度三案|
+|18|稽核 18|Q1 audit 抽樣、封包與複查|底稿、報告、改善|
+|19|人員 19|Q3 people 利衝轉派|有效期、迴避與覆核|
+|20|異常 20|Q2 recovery 原筆、R 返回|Edge 原列焦點及雙捲動|
+|21|分析 21|T 13 個授權明細、Q1 analytics 越權拒絕|期間、分群、來源回跳|
+
+## §04 十個跨流程案例
+
+每筆另需 B。下列符號是同檔案內 pytest 函式名稱（省略 test_ 前綴）。
+
+|案例|命令與定位|實際結果與邊界|
+|---|---|---|
+|X1 共用決策逐人交付|A decision_to_individual_receipts[model]、Q3 delivery|模型決策至簽署一份報告、一次發布、兩筆受理、兩人皆可讀；未驗外部送達|
+|X2 專屬研究只給本人|A decision_to_individual_receipts[member]、T bind_dedicated|失敗。受派分析師工作頁 404，後續專屬簽發未跑，另有工作區不採納局部通過|
+|X3 無匹配不成交|Q1 matching decline_survives_updates_and_authoritative_suitability_denial_blocks_selection|不適合時候選空，無有效上架時提交選擇 409|
+|X4 升級失敗|Q1 crm failed_upgrade_preserves_original_contract_and_entitlement、Q3 subscriptions reject_upgrade|原契約與權益保留|
+|X5 分析師退回|Q2 research frame05_download_edit_compare_and_independent_reviews|退回、拒絕、修訂，舊版 412，範圍未定凍結 409，M08 零發布|
+|X6 簽署未知|Q2 recovery unknown_signature_looks_up_single_authorized_original_and_waits_for_verified_callback|原簽查詢，等待驗證回調，無重簽|
+|X7 單人失權|Q3 delivery one_verified_publication_two_independent_deliveries、decision_subscriber_cut_and_exclusive_owner|模擬撤權後甲 403 且 feed 空，乙仍 200；另驗模型快照排除失權者|
+|X8 退款未知|T recover_refund、Q2 recovery refund_timeout_queries_same_key_without_resubmitting_and_accounts_once|查同鍵、轉交、重放回調，提交與入帳各一次|
+|X9 受限 AML|Q3 aml clean_then_match_return_and_clear_through_role_handoff|一般角色與未授權附件 403，異租戶 404|
+|X10 變更規則保留歷史|Q1 crm rule_simulation_independent_approval_and_historic_cohorts|舊案維持 v1，兩版 cohort 分母各為 7、1，行銷不可讀人員明細|
+
+## 13 項 KPI
+
+以 `LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -m pytest -qs qa/test_ux_v4_uat.py` 連跑兩次，皆 1 passed (0)，13 行輸出 diff 為空。T 預設 SQLite 可保留先前決策，原跑 signal_processing_time 有 4 筆診斷，隔離後皆為 2 筆。下表採隔離結果。T 以 module_data、台北日期前後兩天、首份 overview 的 as_of 和相同 source_version 讀取各角色 records。每個明細都檢查來源不含 MOCK，行銷查退款 403。下表是 T 的實際輸出。Q1 analytics 的 test_all_thirteen_have_period_formula_source_version_and_authorized_reference 另用 mock_reconciliation，13 項合成來源案例不能填補 T 的缺口。
+
+|指標|角色|狀態|明細筆數|核對或限制|
+|---|---|---|---:|---|
+|eligible_match_rate|suitability-reviewer|complete|1|甲的匹配|
+|recommendation_acceptance_rate|suitability-reviewer|segmented|3|分群保留，未合併比率|
+|signal_processing_time|research-supervisor|unavailable|2|缺完整決策時間鏈|
+|research_basis_completeness|research-supervisor|unavailable|0|T 共用研究未綁 Inbox 事件；另驗 Q1 decision_kpis_require_signed_publication|
+|valid_delivery_rate|delivery-operator|partial|1|原筆受理待送達，成功分子 0|
+|same_source_upgrade_rate|sales-supervisor|unavailable|0|無成熟升級群組|
+|rule_conversion_rate|sales-supervisor|unavailable|1|M10 診斷資料，缺成熟分母|
+|renewal_rate|sales-supervisor|unavailable|0|無到期 cohort|
+|automatic_reconciliation_rate|finance-operator|complete|1|原結算批號|
+|refund_completion_time|finance-operator|complete|1|原退款 ID|
+|unknown_resolution_time|finance-operator|complete|1|查詢及回調後單一事件|
+|service_cost_per_customer|service-supervisor|unavailable|3|含履約來源，缺核定成本|
+|audit_evidence_time|internal-auditor|complete|1|原計畫與封包|
+
+## 未解 X2，交回 UX4-RESEARCH
+
+2026-12-13，Codex2 於本輪整合發現。原功能卡為 Codex 的 UX4-RESEARCH（40580f6，PR #82），請 Supervisor 協調 DECISION、MEMBER 與 DELIVERY。UAT 未變更功能、核准狀態或存取條件。
+
+1. 在 b3c6badd62fb63d9efb5907ece4ce8970fadc0b3 首跑模型通過、會員因讀不到 report 中止。補上讀取狀態及受派人斷言後，在 0fe8c54 用 A 重現。單案可用 `python3 -m pytest -q 'tests/e2e/ux4_uat/test_decision_receipts.py::test_decision_to_individual_receipts[member]' --tb=short`。
+2. 兩位合成會員均有有效研究權益。模型使用 M02 合成選擇與同步回執，會員使用 M05 合成專屬 binding 與簽驗事件。這兩項是邊界輸入，未替換研究、批准、簽署、發布、交付或會員讀取邏輯。模型、會員各有隔離世界，未使用 T 的真實申辦輸出。X2 的 404 發生在讀研究來源時，尚未執行受眾篩選。
+3. 決策接收 202，接手與補充後主管指派 200。受派分析師可讀 M06 案件並核對 assignee_id。預期可在限定該會員權限的工作區建立個別研究。實際 `GET /api/v1/review-cases/{id}/research-workbench` 回 404 `RESEARCH_SOURCE_NOT_FOUND`。重現 correlation ID 為 `03ab6abb-d042-45c8-99f0-817757a124c4`。本次從未進入上傳、覆核、簽署、發布及收件人讀取。
+4. `apps/api/src/modules/decision/research.py` 的 MEMBER_REVIEW_SCOPE 對應 decision_member_review_only。`apps/api/src/modules/research/service.py` 的 _scope 第 73–79 行明確拒絕此來源及 member 決策。這是受限來源保護，尚缺可用的專屬研究交接。請原卡核對是否另有正式專屬入口，若缺少則實作帶有會員、租戶、受派人及授權版本驗證的流程，保留不相干人員拒絕。禁止將專屬資產轉為共用來繞過保護。
+5. 修後須跑 A 兩案、Q2、Q3 與 T。核對精確版本簽署、M08 唯一發布、M09 僅本人收件，另一會員 feed 空且報告存取 403，並回歸撤銷或變更綁定、拒絕代報與未成交。A 的失敗保留為正式斷言，沒有 skip 或預期失敗標記。現有 CI 的 qa 目錄未包括 tests/e2e，須獨立重跑。
+
+## 留待驗收
+
+- B 需在可啟動服務的桌面環境建置管理端，用相同合成角色執行各列並保留 SHA、畫面、鍵盤順序、焦點、捲動、表單錯誤、回執、證據雜湊。現有 `npm run test:workbench --prefix apps/admin` 會啟動伺服器與 Chrome，本 VM 未執行。OPS 另保留原版 74f8b31 的 Windows Edge 實頁，查原筆與交接後返回，核對原列、雙容器捲動、篩選失效及鍵盤移焦。jsdom、TestClient 及工具 ZIP 均不能替代。
+- COMPLIANCE-01 素材版次退修、02 使用回執與重放範圍、03 制度異人覆核與關閉閘門，均需原候選獨立瀏覽器操作，並附 HTTP 允拒、ETag、版本 SHA-256、合成證據及 audit/outbox；保留 qa/test-catalog.json 狀態。
+- KPI 卡已補 [#70 合併後紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/70#issuecomment-7671045432)，任務板兩欄指向 476eb469 與該紀錄。此處不沿用為 UAT 驗收。UX4-UAT 的 operational_acceptance_sha 與 ux_v4_acceptance_report 均待獨立審查、CI、merge 後，以 merge SHA 重跑並附 PR 報告。
+- 真實 Pantheon、LegendFlow、Agora/Servant、電子簽署、AML、付款與銀行 provider 都未接線。公司價格、風險門檻、工時成本、服務容量、法遵、會計及獎金政策待核定。PG migration/RLS、實機、正式供應商及災復演練未驗，全量 release gate 保留。
