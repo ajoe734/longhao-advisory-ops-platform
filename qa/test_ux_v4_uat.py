@@ -20,7 +20,8 @@ from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 
 
 @pytest.fixture
-def tenant():
+def tenant(monkeypatch):
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
     authority = CompanyAuthorityFixture()
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), company_approvals=authority)
     with TestClient(create_app(runtime)) as client:
