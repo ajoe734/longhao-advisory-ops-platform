@@ -3479,7 +3479,7 @@
     "auth": "staff",
     "status": 200,
     "compare_and_set": true,
-    "emits": null
+    "emits": "portfolio_matching.action_recorded"
   },
   {
     "module": "M03",
@@ -3511,7 +3511,7 @@
     "auth": "customer",
     "status": 200,
     "compare_and_set": true,
-    "emits": null
+    "emits": "portfolio_matching.action_recorded"
   },
   {
     "module": "M03",
