@@ -70,8 +70,14 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
   }, [api, kind, state, query, search, cursors]);
 
   useLayoutEffect(() => {
-    if (selected || !returnId.current || data.kind === "loading") return;
-    const button = document.getElementById(returnId.current);
+    if (selected || !returnId.current) return;
+    if (data.kind === "loading") {
+      // Do not take focus back if the user navigates while the list is absent.
+      const cancel = () => { returnId.current = null; };
+      document.addEventListener("focusin", cancel, { once: true });
+      return () => document.removeEventListener("focusin", cancel);
+    }
+    const button = data.kind === "ready" && document.getElementById(returnId.current);
     const saved = position.current;
     returnId.current = null;
     position.current = null;

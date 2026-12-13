@@ -37,7 +37,7 @@ function choose(select, value) {
 
 // Exercise the built shell and recovery components. Only the HTTP boundary and
 // viewport scrolling are simulated. Hold the refresh GET independently of detail.
-async function setup(t, status = 200) {
+async function setup(t, { status = 200, delayAction = false } = {}) {
   const dom = new JSDOM(page, { url: "https://example.invalid/admin/?as=delivery#/operations/jobs", pretendToBeVisual: true });
   t.after(() => dom.window.close());
   for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement", "Element"]) {
@@ -48,6 +48,8 @@ async function setup(t, status = 200) {
     key, label: key, actor_id: key, roles: [key + "_operator"], group: "test", authorization: "synthetic-" + key,
   }));
   const refresh = Promise.withResolvers();
+  const action = Promise.withResolvers();
+  const other = { ...row, id: row.related_id };
   let held = false;
   const requests = [];
   globalThis.fetch = async (url, options = {}) => {
@@ -55,6 +57,7 @@ async function setup(t, status = 200) {
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
     if (options.method === "POST") {
       requests.push([url, JSON.parse(options.body), options.headers.get("If-Match")]);
+      if (delayAction) await action.promise;
       held = true;
       return Response.json({ ...row, version: 2, timeline: [] }, { status });
     }
@@ -64,11 +67,12 @@ async function setup(t, status = 200) {
         return refresh.promise;
       }
       if (options.headers.get("Authorization") === "synthetic-finance") return list([]);
-      if (url.includes("after=")) return list([{ ...row, id: row.related_id }]);
+      if (url.includes("after=")) return list([other]);
       return list([row], "delivery:" + row.id);
     }
-    assert.equal(url, queue + "/" + row.id + "?kind=delivery");
-    return Response.json({ ...row, timeline: [] }, { headers: { ETag: '"1"' } });
+    const current = url.includes(other.id) ? other : row;
+    assert.equal(url, queue + "/" + current.id + "?kind=delivery");
+    return Response.json({ ...current, timeline: [] }, { headers: { ETag: '"1"' } });
   };
   const entry = new URL(find('script[type="module"]').src).pathname.replace("/admin/", "");
   await import(new URL(entry + "?test=" + encodeURIComponent(t.name), dist));
@@ -88,10 +92,11 @@ async function setup(t, status = 200) {
   };
   const query = async () => {
     button("查詢原始結果").click();
-    await until(() => find(".provider-recovery").textContent.includes("載入異常佇列中"));
-    assert.deepEqual(requests, [[queue + "/" + row.id + "/actions?kind=delivery", { action: "query_original" }, '"1"']]);
+    if (delayAction) await until(() => button("查詢原始結果").disabled);
+    else await until(() => find(".provider-recovery").textContent.includes("載入異常佇列中"));
+    t.after(() => assert.deepEqual(requests, [[queue + "/" + row.id + "/actions?kind=delivery", { action: "query_original" }, '"1"']]));
   };
-  return { back, query, release: refresh.resolve };
+  return { back, query, finishAction: action.resolve, release: refresh.resolve };
 }
 
 function restored() {
@@ -111,12 +116,35 @@ test("return while the list is loading restores both scroll containers and the r
 });
 
 test("a version conflict refreshes the list before return without repeating the action", async (t) => {
-  const { back, query, release } = await setup(t, 412);
+  const { back, query, release } = await setup(t, { status: 412 });
   await query();
   release(list([{ ...row, version: 2 }]));
   await until(() => find(".recovery-link") && find(".recovery-detail").textContent.includes("案件已有更新"));
   await back();
   restored();
+});
+
+test("a command finishing after return preserves the focused queue row", async (t) => {
+  const { back, query, finishAction, release } = await setup(t, { delayAction: true });
+  await query();
+  await back();
+  restored();
+  finishAction();
+  await until(() => !find(".recovery-link"));
+  release(list([{ ...row, version: 2 }]));
+  await until(() => find(".recovery-link"));
+  restored();
+});
+
+test("a pending return yields to keyboard navigation during loading", async (t) => {
+  const { back, query, release } = await setup(t);
+  await query();
+  await back();
+  const input = find(".recovery-filters input");
+  input.focus();
+  release(list([{ ...row, version: 2 }]));
+  await until(() => find(".recovery-link"));
+  assert.ok(document.activeElement === input);
 });
 
 for (const [name, response] of [
@@ -140,6 +168,16 @@ test("return after paging cannot focus a different case", async (t) => {
   await until(() => find(".recovery-link small")?.textContent === row.related_id);
   await back();
   assert.ok(document.activeElement === find(".provider-recovery h2"));
+});
+
+test("selecting a different case replaces the previous return target", async (t) => {
+  const { back } = await setup(t);
+  button("下一頁").click();
+  await until(() => find(".recovery-link small")?.textContent === row.related_id);
+  find(".recovery-link").click();
+  await until(() => find(".recovery-facts dd")?.textContent === row.related_id);
+  await back();
+  assert.ok(document.activeElement === find(".recovery-link"));
 });
 
 for (const [name, selector, value] of [
