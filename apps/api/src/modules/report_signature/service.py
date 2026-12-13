@@ -114,8 +114,6 @@ class ReportSignatureService:
 
     def _check_access(self, state: StoreState, context: ActorContext, operation: str, request: dict) -> None:
         """Resolve the target from stored lineage, including the original callback signer."""
-        if self.report_access is None:
-            return
         tenant = context.tenant_id
         signer = None
         report_id = request.get("report_id")
@@ -137,7 +135,23 @@ class ReportSignatureService:
             raise NotFoundError("report was not found")
         case_id = report.review_case_id if report else request["review_case_id"]
         versions = [v for v in state.versions.values() if v.tenant_id == tenant and v.report_id == report_id]
+        if self.report_access is None:
+            # Standalone M07 has only a shared directory and no member authority.
+            if (not self.review_cases.exists(tenant, case_id)
+                    or (request.get("decision_scope") or {}).get("portfolio_kind") == "member"
+                    or any((v.decision_scope or {}).get("portfolio_kind") == "member" for v in versions)):
+                raise NotFoundError("report authority unavailable")
+            return
         self.report_access(context, operation, case_id, report, versions, request, signer, self.assets)
+
+    def _preflight(self, context: ActorContext, operation: str, request: dict, correlation_id: str | None) -> None:
+        """Check the target before object lookups or provider calls, then again at commit."""
+        if self.report_access is not None:
+            try:
+                self.repository.read(lambda state: self._check_access(state, context, operation, request))
+            except DomainError as exc:
+                self._audit_failure(context, operation, correlation_id, exc.code)
+                raise
 
     # ---- public commands -------------------------------------------------
 
@@ -152,6 +166,7 @@ class ReportSignatureService:
         self._authorize_staff(context, {"analyst"})
         self._body(body, {"review_case_id", "title", "instrument_refs", "report_type", "preceding_report_id"}, {"review_case_id", "title", "instrument_refs", "report_type"})
         review_case_id = require_uuid(body["review_case_id"], "review_case_id")
+        self._preflight(context, "create_report", body, correlation_id)
         if not self.review_cases.exists(context.tenant_id, review_case_id):
             raise ValidationError("review_case_id does not exist", code="review_case_not_found", field_name="review_case_id")
         title = body["title"]
@@ -204,10 +219,15 @@ class ReportSignatureService:
         required = allowed - {"supersedes_version_id", "decision_scope"}
         self._body(body, allowed, required)
         source_candidate_id = require_uuid(body["source_candidate_id"], "source_candidate_id")
+        decision_scope = self._validate_decision_scope(body.get("decision_scope"))
+        self._preflight(context, "create_report_version", {
+            "report_id": report_id, "source_candidate_id": source_candidate_id,
+            "decision_scope": body.get("decision_scope"),
+            "research_intake_only": research_intake_only,
+        }, correlation_id)
         if not self.candidates.exists(context.tenant_id, source_candidate_id):
             raise ValidationError("source_candidate_id does not exist", code="candidate_not_found", field_name="source_candidate_id")
         source_artifact_ref = self._validate_external_ref(body["source_artifact_ref"])
-        decision_scope = self._validate_decision_scope(body.get("decision_scope"))
         report_asset_id = require_uuid(body["report_asset_id"], "report_asset_id")
         if not self.assets.exists(context.tenant_id, report_asset_id):
             raise ValidationError("report_asset_id does not exist", code="evidence_not_found", field_name="report_asset_id")
@@ -315,6 +335,7 @@ class ReportSignatureService:
             raise ValidationError("decision is not supported", field_name="decision")
         required_role = "analyst_reviewer" if body["review_type"] == "professional" else "compliance_reviewer"
         self._authorize_staff(context, {required_role})
+        self._preflight(context, "record_report_review", {"report_version_id": report_version_id}, correlation_id)
         report_content_sha256 = str(body["report_content_sha256"])
         bundle_manifest_sha256 = str(body["bundle_manifest_sha256"])
         if not _SHA_RE.fullmatch(report_content_sha256) or not _SHA_RE.fullmatch(bundle_manifest_sha256):
@@ -488,7 +509,11 @@ class ReportSignatureService:
         # original 202 even after the first call already moved the version on to
         # signature_pending (otherwise the replay sees "not ready to sign" instead
         # of the receipt). Checked before any CAS/provider/qualification side effect.
-        replay = self._idempotency_lookup(context, "request_analyst_signature", idempotency_key, request_payload)
+        try:
+            replay = self._idempotency_lookup(context, "request_analyst_signature", idempotency_key, request_payload)
+        except DomainError as exc:
+            self._audit_failure(context, "request_analyst_signature", correlation_id, exc.code, report_version_id)
+            raise
         if replay is not None:
             return replay
 
@@ -517,7 +542,7 @@ class ReportSignatureService:
             self._audit_failure(context, "request_analyst_signature", correlation_id, exc.code, report_version_id)
             raise
         credential = self._verify_qualification(context, credential_id, correlation_id)
-        self.repository.read(lambda state: self._check_access(state, context, "request_analyst_signature", request_payload))
+        self._preflight(context, "request_analyst_signature", request_payload, correlation_id)
         handle = self.signature_provider.create_session(
             report_version_id=report_version_id, bundle_sha256=bundle_manifest_sha256, signer_subject_ref=credential.subject_ref,
         )

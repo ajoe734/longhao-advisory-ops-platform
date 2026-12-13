@@ -53,7 +53,8 @@ class MemberAssets:
 
     def exists(self, tenant_id: str, asset_id: str) -> bool:
         asset = self.world.assets.get(asset_id)
-        return bool(tenant_id == self.world.tenant_id and asset and asset.customer_id == self.customer_id
+        return bool(tenant_id == self.world.tenant_id and asset and asset.asset_id == asset_id
+                    and asset.customer_id == self.customer_id
                     and asset.classification == "customer_confidential"
                     and asset.sha256 == self.store.sha256_of(tenant_id, asset_id)
                     and asset.sha256 == sha256(asset.content.encode()).hexdigest())
@@ -92,7 +93,10 @@ class ResearchWorkbench:
 
     def _scope(self, principal: Principal, case_id: str) -> Scope:
         self._require_staff(principal)
-        return self._case_scope(str(principal.tenant_id), str(principal.actor_id), principal.roles, case_id)
+        scope = self._case_scope(str(principal.tenant_id), str(principal.actor_id), principal.roles, case_id)
+        if scope.customer_id:
+            self._report(scope)  # Validate history before workbench receipt replay.
+        return scope
 
     def _case_scope(self, tenant, actor, roles, case_id, *, signature=False):
         if tenant != self.world.tenant_id:
@@ -129,10 +133,7 @@ class ResearchWorkbench:
                     or not (sha256(source.content.encode()).hexdigest() == source.sha256
                             == case.content_sha256 == candidate.content_sha256)):
                 raise self._not_found()
-            scope = Scope(case, candidate, decision, source, owner)
-            # Validate the complete history even when returning an idempotent receipt.
-            self._report(scope)
-            return scope
+            return Scope(case, candidate, decision, source, owner)
         raw = port.get_case_for_review(tenant, case.id) if port is not None else None
         decision = self._decision(tenant, case, license_scope, raw)
         if decision is not None and decision["portfolio_kind"] == "member":
@@ -153,7 +154,14 @@ class ResearchWorkbench:
         ids = [key for key in ids if key]
         shared = self._binding("M07").services["review_cases"].exists(tenant, case_id)
         if shared:
-            if (isinstance(store, MemberAssets) or (request.get("decision_scope") or {}).get("portfolio_kind") == "member"
+            case = self._binding("M06").repository.read(lambda state: state.cases.get((tenant, case_id)))
+            if not case or (case.tenant_id, case.id) != (tenant, case_id):
+                raise self._not_found()
+            candidate = self._binding("M05").repository.read(lambda state: state.candidates.get((tenant, case.candidate_id)))
+            if (not candidate or candidate.license_scope_ref == MEMBER_REVIEW_SCOPE
+                    or request.get("source_candidate_id", case.candidate_id) != case.candidate_id
+                    or any(v.source_candidate_id != case.candidate_id for v in versions)
+                    or isinstance(store, MemberAssets) or (request.get("decision_scope") or {}).get("portfolio_kind") == "member"
                     or any((v.decision_scope or {}).get("portfolio_kind") == "member" for v in versions)
                     or any(self.world.assets[key].customer_id for key in ids + [v.report_asset_id for v in versions]
                            if key in self.world.assets)):
@@ -166,6 +174,8 @@ class ResearchWorkbench:
         actor = f"m07:{signer or context.actor_id}" if signature else context.actor_id
         scope = self._case_scope(tenant, actor, context.roles, case_id, signature=signature)
         if not scope.customer_id or scope.case.id != case_id:
+            raise self._not_found()
+        if operation in {"create_report", "create_report_version", "freeze_report_version"} and actor != scope.case.assignee_id:
             raise self._not_found()
         current, history, _ = self._report(scope)
         if report and (not current or current.id != report.id or {v.id for v in versions} != {v.id for v in history}):

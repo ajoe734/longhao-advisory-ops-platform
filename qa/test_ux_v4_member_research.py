@@ -127,3 +127,117 @@ def test_direct_m07_reads_require_member_assignment_and_current_binding(member_c
     assert workspace(client, path).status_code == 404
     revoked = statuses("analyst")
     assert all(code in (403, 404) for code in unassigned + revoked), (unassigned, revoked)
+
+
+def test_direct_commands_and_owned_history(member_case, monkeypatch):
+    client, world, path, case, first, draft, submit = member_case
+    repo = world.modules["M07"].repository
+    tenant = world.tenant_id
+    url = f"{API}/report-versions/{draft['id']}"
+    assert review(client, path, draft, "approve").status_code == 201
+    before = repo.snapshot()
+    version = before.versions[tenant, draft["id"]]
+    checklist, = before.reviews.values()
+    data = version.to_api([])
+    create = {key: data[key] for key in (
+        "source_candidate_id", "source_artifact_ref", "report_asset_id", "report_content_sha256",
+        "recommendation_version_ids", "channel_texts", "audience_policy", "valid_from", "valid_until",
+    )}
+    create["evidence_snapshot_asset_ids"] = version.evidence_snapshot_asset_ids
+    approve = {key: getattr(checklist, key) for key in (
+        "review_type", "decision", "reason_code", "report_content_sha256", "bundle_manifest_sha256",
+        "checklist_result_asset_id",
+    )}
+    approve["review_policy_version"] = version.review_policy_version
+    commands = [(f"{API}/reports/{version.report_id}/versions", create, "analyst-2", "create_report_version"),
+                (url + "/reviews", approve, "analyst-reviewer", "record_report_review")]
+
+    def denied():
+        for target, body, actor, operation in commands:
+            original, = [key for _, _, op, key in before.idempotency if op == operation]
+            for key in (original, str(uuid4())):
+                response = client.post(target, json=body, headers={
+                    **auth(actor), "If-Match": '"2"', "Idempotency-Key": key,
+                })
+                assert response.status_code == 404, response.text
+        assert client.get(url, headers=auth("analyst")).status_code == 404
+
+    class ForeignTenant(SyntheticAuthenticator):
+        def authenticate(self, request):
+            return replace(super().authenticate(request), tenant_id=uuid4())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client.app.state.runtime, "authenticator", ForeignTenant())
+        denied()
+    with monkeypatch.context() as patch:
+        patch.delitem(world.modules["M05"].services, "decision_research_read")
+        denied()
+    for key in (version.report_asset_id, checklist.checklist_result_asset_id, version.bundle_manifest_asset_id):
+        with monkeypatch.context() as patch:
+            patch.setitem(world.assets, key, replace(world.assets[key], customer_id=str(uuid4())))
+            denied()
+    after = repo.snapshot()
+    assert (after.versions, after.reviews, after.outbox, after.idempotency) == (
+        before.versions, before.reviews, before.outbox, before.idempotency,
+    )
+
+
+def test_member_signing_rechecks_before_provider_and_receipt(platform, monkeypatch):
+    from qa.test_ux_v4_research import publish_decision
+
+    client, world = platform
+    opened = action(client, sample_case(client, "member"), "take")
+    received = action(client, opened, "supplement")
+    assigned = action(client, received, "assign_research", actor="research-supervisor",
+                      analyst_id=str(PERSONAS_BY_KEY["analyst"].id)).json()
+    intake = client.app.state.runtime.decision_inbox.intake
+    pair = world.tenant_id, assigned["event"]["portfolio"]["portfolio_ref"]
+    grants = intake._member_research_grants
+    signer = f"m07:{PERSONAS_BY_KEY['analyst-signer'].id}"
+    provider = world.service("M07", "signature_provider")
+    repo = world.modules["M07"].repository
+    post = client.post
+    checked = []
+
+    def effects():
+        state = repo.snapshot()
+        return (dict(provider._sessions), state.versions, state.signatures, state.signature_requests,
+                state.idempotency, state.outbox, world.modules["M08"].repository.snapshot().publications)
+
+    def probe(url, **kwargs):
+        step = url.split("/")[-1]
+        if step not in {"freeze", "signature", "analyst-signatures"}:
+            return post(url, **kwargs)
+        checked.append(step)
+
+        def revoked():
+            before = effects()
+            with monkeypatch.context() as patch:
+                patch.setattr(intake, "_member_lookup", SyntheticMemberPortfolioLookup(()))
+                assert post(url, **kwargs).status_code == 404
+            if step != "freeze":
+                with monkeypatch.context() as patch:
+                    assert signer in grants[pair]
+                    patch.setitem(grants, pair, grants[pair] - {signer})
+                    assert post(url, **kwargs).status_code == 404
+            if step == "analyst-signatures":
+                with monkeypatch.context() as patch:
+                    key = kwargs["json"]["signed_asset_id"]
+                    patch.setitem(world.assets, key, replace(world.assets[key], customer_id=str(uuid4())))
+                    assert post(url, **kwargs).status_code == 404
+            assert effects() == before
+
+        revoked()
+        result = post(url, **kwargs)
+        assert result.status_code in (200, 202), result.text
+        revoked()
+        before = effects()
+        replay = post(url, **kwargs)
+        assert replay.headers["idempotency-replayed"] == "true" and replay.json() == result.json()
+        assert effects() == before
+        return result
+
+    monkeypatch.setattr(client, "post", probe)
+    publish_decision(client, world, assigned, "SYNTHETIC_RESEARCH")
+    assert checked == ["freeze", "signature", "analyst-signatures"]
+    assert len(provider._sessions) == 1
