@@ -89,7 +89,7 @@ async function smoke(page, origin, record) {
   await unknown.getByRole("button", { name: "開啟工作" }).click();
   await page.waitForURL(url => url.hash === "#/deliveries?delivery=" + delivery);
   await page.getByText("結果未明，僅查詢原交付，不重送。", { exact: true }).waitFor();
-  await page.locator(".m09-panel p").filter({ hasText: "交付 " + delivery }).waitFor();
+  await page.locator(".m09-panel p").filter({ hasText: "交付 " + delivery }).scrollIntoViewIfNeeded();
   await record("WB-delivery", { filter: "unknown_external_result", target: "original-delivery" });
 
   const [response] = await Promise.all([page.waitForResponse(work), visit("member-a")]);
@@ -106,30 +106,33 @@ async function manual(page, origin, record) {
   try {
     for await (const line of input) {
       if (line.trim() === "finish") return;
-      const [action, id, extra] = line.trim().split(/\s+/);
-      if (extra || !Object.hasOwn(plan, id)) {
+      const [action, id, param, extra] = line.trim().split(/\s+/);
+      if (extra || !Object.hasOwn(plan, id) || (param && !(action === "open" && id === "F03"
+          && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(param)))) {
         console.log("Unknown case. Use run_windows.py --list for IDs.");
         continue;
       }
       const item = plan[id];
       console.log(id, item.check, item.frames ?? item.path, item.role ?? "");
       if (action === "show" || item.prototype) continue;
-      if (action === "open" && item.path && !item.path.includes(":")) {
-        await page.goto(origin + "/admin/?as=" + item.role + "#" + item.path);
+      if (action === "open" && item.path && (!item.path.includes(":") || param)) {
+        await page.goto(origin + "/admin/?as=" + item.role + "#" + item.path.replace(":id", param));
         assert.equal(await page.locator(".identity select").inputValue(), item.role);
       } else if (["capture", "fail", "skip"].includes(action)) {
         const pos = await page.evaluate(() => {
           const grid = document.querySelector(".recovery-scroll");
           return {
-            focus: document.activeElement.tagName, pageY: Math.round(window.scrollY),
+            focus: document.activeElement.tagName, focusVisible: document.activeElement.matches(":focus-visible"),
+            pageY: Math.round(window.scrollY),
             tableXY: grid ? [Math.round(grid.scrollLeft), Math.round(grid.scrollTop)] : null,
           };
         });
         await record(id, { ...pos, state: { capture: "captured", fail: "failed", skip: "skipped" }[action] });
       } else {
-        console.log("Open a screen by F number. For :id, follow the actual synthetic case link.");
+        console.log("Use open F01, open F03 <synthetic UUID> or open KPI-<metric>.");
       }
     }
+    process.exitCode = 130;
     throw Error("Manual capture interrupted");
   } finally {
     input.close();
@@ -177,12 +180,23 @@ async function main(origin, folder, mode) {
     const page = await context.newPage();
     page.setDefaultTimeout(12000);
     assert.match(await page.evaluate(() => navigator.userAgent), / Edg\/\d+/);
+    // CDP may return the Chromium build. Read the Edge brand on the trustworthy loopback origin.
+    await page.goto(origin + "/health/ready");
+    evidence.edge = await page.evaluate(async () => {
+      const hints = await navigator.userAgentData.getHighEntropyValues(["fullVersionList"]);
+      return hints.fullVersionList?.find(entry => entry.brand === "Microsoft Edge")?.version;
+    });
+    assert.match(evidence.edge, /^\d+\.\d+\.\d+\.\d+$/);
+    save();
     page.on("pageerror", () => { unhealthy = true; });
     page.on("crash", () => { unhealthy = true; });
     const capture = async (id, data) => {
       assert.ok(!unhealthy && new URL(page.url()).origin === origin);
       const name = data.state ? "manual-" + (evidence.manual.length + 1) + ".png" : id + ".png";
-      const png = await page.screenshot({ mask: [page.locator('input[type="password"]')] });
+      const png = await page.screenshot({ mask: [
+        page.locator('input[type="password"], input[autocomplete="one-time-code"]'),
+        page.locator('.m07-panel dt:has-text("有效資格") + dd'),
+      ] });
       writeFileSync(join(folder, name), png, { flag: "wx" });
       evidence.images[name] = createHash("sha256").update(png).digest("hex");
       if (data.state) evidence.manual.push({ id, ...data });
@@ -196,17 +210,16 @@ async function main(origin, folder, mode) {
     assert.ok(evidence.manual.every(row => row.state === "captured"));
     evidence.outcome = "finished";
   } catch (error) {
-    evidence.outcome = "failed";
+    evidence.outcome = process.exitCode === 130 ? "interrupted" : "failed";
     throw error;
   } finally {
-    save();
-    await browser?.close();
+    try { save(); } finally { await browser?.close(); }
   }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   main(...process.argv.slice(2)).catch(() => {
     console.error("Edge capture failed or interrupted. Keep partial evidence.");
-    process.exitCode = 1;
+    process.exitCode ||= 1;
   });
 }

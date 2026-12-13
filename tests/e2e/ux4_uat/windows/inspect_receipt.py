@@ -61,6 +61,8 @@ def matrix():
             and list(m["navigation_per_uc"]) == ["index"] + [f"{i:02}" for i in range(1, 11)],
             "incomplete matrix")
     cases = {**m["flows"], **m["screens"], **m["cross"], **m["interactions"]}
+    for key, screen in m["screens"].items():
+        cases[key] = {**screen, "check": screen["check"] + "。逐驗適用狀態 " + "、".join(m["screen_states"])}
     for uc, row in m["use_cases"].items():
         base = {"frames": row["frames"], "tests": row["tests"]}
         for state, action in zip(m["state_order"], row["states"], strict=True):
@@ -68,7 +70,7 @@ def matrix():
         for number, action in m["navigation_per_uc"].items():
             cases[f"{uc}.nav-{number}"] = {**base, "check": action, "prototype": True}
     for name, row in m["kpi"].items():
-        cases[f"KPI-{name}"] = {**row, "frames": ["F21"], "tests": m["kpi_tests"],
+        cases[f"KPI-{name}"] = {**row, "frames": ["F21"], "path": cases["F21"]["path"], "tests": m["kpi_tests"],
                                "check": m["kpi_check"] + "。參照 " + row["check"]}
     require(len(cases) == 390, "case ID collision")
     for row in [*cases.values(), *spec["automatic"].values()]:
@@ -131,10 +133,11 @@ def inspect(folder, receipt_sha256, tool_sha):
             and run["matrix_sha256"] == matrix_hash, "wrong tool or matrix")
     require(run["outcome"] == "smoke_only" and run["stage"] == "closed"
             and run["visual_review_required"] is True and run["acceptance"] == "pending", "incomplete run")
-    require(run["system"] == "Windows" and re.fullmatch(r"\d+\.\d+\.\d+(\.\d+)?", run["windows"])
-            and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", run["edge"])
+    require(run["system"] == "Windows" and re.fullmatch(r"[1-9]\d*\.\d+\.\d+(\.\d+)?", run["windows"])
+            and re.fullmatch(r"[1-9]\d*\.\d+\.\d+\.\d+", run["edge"])
             and re.fullmatch(r"3\.12\.\d+", run["python"]) and re.fullmatch(r"v\d+\.\d+\.\d+", run["node"]),
             "platform or browser evidence")
+    require(tuple(map(int, run["node"][1:].split("."))) >= (22, 12, 0), "unsupported Node version")
     start, end = (datetime.fromisoformat(run[k]) for k in ("started_utc", "ended_utc"))
     require(start.utcoffset() == end.utcoffset() == timedelta(0) and start < end, "run times")
     commands = run["commands"]
@@ -158,9 +161,10 @@ def inspect(folder, receipt_sha256, tool_sha):
             "coverage mismatch, failure or skip")
     images = {key + ".png" for key in SMOKE}
     for i, item in enumerate(manual, 1):
-        require(set(item) == {"id", "state", "pageY", "tableXY", "focus"}
+        require(set(item) == {"id", "state", "pageY", "tableXY", "focus", "focusVisible"}
+                and type(item["focusVisible"]) is bool
                 and type(item["pageY"]) is int and item["pageY"] >= 0
-                and (item["tableXY"] is None or (len(item["tableXY"]) == 2
+                and (item["tableXY"] is None or (isinstance(item["tableXY"], list) and len(item["tableXY"]) == 2
                      and all(type(n) is int for n in item["tableXY"])))
                 and re.fullmatch("[A-Z0-9-]{1,32}", item["focus"]), "manual measurement")
         images.add(f"manual-{i}.png")

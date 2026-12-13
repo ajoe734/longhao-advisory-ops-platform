@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import struct
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -157,7 +156,7 @@ class ReceiptTests(unittest.TestCase):
 
     def test_manual_capture_fail_and_skip_are_distinct(self):
         self.run["mode"] = "manual"
-        item = dict(id="X6", state="captured", focus="BUTTON", pageY=570, tableXY=[144, 0])
+        item = dict(id="X6", state="captured", focus="BUTTON", focusVisible=True, pageY=570, tableXY=[144, 0])
         self.evidence["manual"].append(item)
         self.add_image("manual-1.png")
         self.run["coverage"]["X6"] = "captured"
