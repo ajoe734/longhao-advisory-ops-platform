@@ -178,7 +178,7 @@ def test_uses_real_m14_batches_and_refund_evidence_without_guessing_costs(module
     assert batch["id"] == summary["finance"]["settlement_import_id"]
     refunds = read(client, "/metrics/refund_completion_time/records", "finance-operator", **live_period())["records"]
     approved = next(row for row in refunds if row["id"] == summary["finance"]["refund_id"])
-    assert [ref["resource"] for ref in approved["sources"]] == ["refund_request", "finance.refund_confirmed"]
+    assert [ref["resource"] for ref in approved["sources"]] == ["refund_request", "refund_approval", "finance.refund_confirmed"]
     economics = read(client, "/service-economics", "finance-operator", **live_period())
     assert Decimal(economics["consolidated"]["collected"]) > 0
     assert Decimal(economics["consolidated"]["recognized"]) > 0
@@ -278,7 +278,6 @@ def test_source_identity_and_period_control_three_chain_totals(change):
 
 
 def test_m10_generation_uses_assigned_cohort_and_maturity_cutoff():
-    pytest.importorskip("modules.crm.ux_sources", reason="requires merged UX4-CRM")
     runtime = PlatformRuntime.bootstrap()
     client = TestClient(create_app(runtime))
     world = existing_world(runtime)
@@ -306,3 +305,46 @@ def test_m10_generation_uses_assigned_cohort_and_maturity_cutoff():
     rows = read(client, route, "sales-supervisor", **query, group=first["key"])["records"]
     assert len(rows) == 6 and all(row["sources"][0]["resource"] == "source_generation" for row in rows)
     assert read(client, route, "sales-supervisor", **live_period())["records"] == []
+
+
+def test_audit_pack_must_be_sealed_and_assigned():
+    from qa.test_ux_v4_audit import plan_body, post, source_event
+
+    client = TestClient(create_app(PlatformRuntime.bootstrap()))
+    source = source_event(client)
+    plan = post(client, "/plans", plan_body(client, source)).json()
+    path = "/plans/" + plan["id"]
+    assert post(client, path + "/approval", {"note": "核對合成範圍"}, "audit-reviewer", version=1).status_code == 200
+    assert post(client, path + "/samples", {"source_event_id": source["id"], "selection_reason": "合成選樣",
+                                            "collection_minutes": 32}, version=2).status_code == 201
+    route = "/metrics/audit_evidence_time/records"
+    pending = read(client, route, "internal-auditor", **live_period())
+    assert pending["records"][0]["state"] == "pending"
+    assert post(client, path + "/evidence-pack", {"note": "已封存合成證據"}, version=3).status_code == 200
+    row, = read(client, route, "audit-reviewer", **live_period())["records"]
+    assert row["id"] == plan["id"] and row["denominator"] == "1"
+    assert [ref["resource"] for ref in row["sources"]] == ["audit_plan", "evidence_pack"]
+    assert read(client, route, "internal-auditor", **live_period(), as_of=pending["period"]["as_of"])["records"] == pending["records"]
+    assert client.get(PATH + route, headers=auth("audit-finance-owner")).status_code == 403
+
+
+def test_unknown_repeated_lookup_counts_one_episode(monkeypatch):
+    from qa.test_ux_v4_recovery import _dispatch_timeout, act, get
+
+    runtime = PlatformRuntime.bootstrap()
+    client = TestClient(create_app(runtime))
+    world = existing_world(runtime)
+    message, adapter, sends, _ = _dispatch_timeout(world, monkeypatch)
+    operator = "delivery-operator"
+    first = act(client, "delivery", get(client, "delivery", message.id, operator), operator)
+    assert first.json()["state"] == "unknown"
+    route = "/metrics/unknown_resolution_time/records"
+    pending = read(client, route, operator, **live_period())
+    assert pending["total"] == 1 and pending["records"][0]["state"] == "pending"
+    adapter.seed_accepted(message.provider_idempotency_key, "kpi-original")
+    assert act(client, "delivery", first, operator).json()["state"] == "succeeded"
+    result, = read(client, route, operator, **live_period())["records"]
+    assert result["denominator"] == "1" and result["sources"][-1]["resource"] == "reconciled_attempt"
+    assert read(client, route, operator, **live_period(), as_of=pending["period"]["as_of"])["records"] == pending["records"]
+    assert client.get(PATH + route, headers=auth("platform-admin")).status_code == 403
+    assert sends == [message.provider_idempotency_key]

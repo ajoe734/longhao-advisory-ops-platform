@@ -62,7 +62,7 @@ DEFINITIONS = (
                "已歸集分攤的服務成本 ÷ 同期有效服務戶", "各服務鏈的同期有效服務戶", "TWD", SERVICE | FINANCE, frozenset({"service_supervisor"}) | FINANCE, True),
     Definition("audit_evidence_time", "查核取證時間", "稽核範圍與證據包就緒紀錄",
                "請求至授權可用的總分鐘 ÷ 完成取證案件", "完成取證案件", "minutes", AUDIT, AUDIT),
-    Definition("unknown_resolution_time", "Unknown 未解時間", "跨模組 unknown／一致性核對",
+    Definition("unknown_resolution_time", "Unknown 未解時間", "M09 交付 unknown／原筆一致性核對",
                "結果變成未知至一致性核對的總分鐘 ÷ 已查明案件", "查明且完成核對案件", "minutes", OPS, frozenset({"delivery_operator"})),
 )
 BY_ID = {definition.id: definition for definition in DEFINITIONS}

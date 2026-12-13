@@ -160,7 +160,7 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         }
 
     world = existing_world(runtime)
-    analytics = AnalyticsService(ModuleFacts(lambda: existing_world(runtime)), MockFacts(world.tenant_id if world else None))
+    analytics = AnalyticsService(ModuleFacts(lambda: existing_world(runtime), runtime.store), MockFacts(world.tenant_id if world else None))
     app.include_router(analytics_router(analytics, current_principal), prefix="/api/v1")
 
     @app.get("/api/v1/work-items", tags=["shared-workspace"])

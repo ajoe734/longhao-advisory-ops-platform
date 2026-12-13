@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from datetime import datetime
 from decimal import Decimal
+from uuid import UUID
 from typing import Any, Callable
 
 from .domain import (
@@ -38,7 +40,8 @@ def mins(start, end):
 
 
 class ModuleFacts:
-    def __init__(self, world: Callable[[], Any]):
+    def __init__(self, world: Callable[[], Any], store=None):
+        self.store = store
         self.world = world
 
     def _read(self, tenant, module, action):
@@ -60,9 +63,40 @@ class ModuleFacts:
             return self._read(tenant, "M10", lambda state: self._crm(state, tenant, identifier, period)) or self._absent("M10")
         if identifier == "service_cost_per_customer":
             return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
+        if identifier == "audit_evidence_time" and self.store is not None:
+            return self._audit(tenant, actor, period)
         if identifier == "unknown_resolution_time":
             return self._read(tenant, "M09", lambda state: self._unknown(state, tenant, period)) or self._absent("M09")
         return Dataset("dependency-pending", gaps=(MISSING[identifier],))
+
+    def _audit(self, tenant, actor, period):
+        from modules.audit.service import CREATE, PLAN
+
+        rows, gaps = [], set()
+        for entry in self.store.audits(UUID(tenant)):
+            if entry.action != f"m14.{CREATE}" or entry.outcome != "success":
+                continue
+            aggregate = self.store.aggregate(UUID(tenant), PLAN, entry.resource_id)
+            if not aggregate:
+                continue
+            plan = aggregate.state
+            if plan["tenant_id"] != tenant or actor not in (plan["lead_id"], plan["reviewer_id"]):
+                continue
+            start = datetime.fromisoformat(plan["created_at"])
+            if not period.contains(start):
+                continue
+            ref = Evidence("M14", PLAN, plan["id"], start, plan["scope_sha256"])
+            pack = plan["evidence_pack"]
+            ready = datetime.fromisoformat(pack["ready_at"]) if pack else None
+            if not ready or ready > period.as_of:
+                rows.append(Sample(plan["id"], start, ZERO, ZERO, (ref,), state="pending"))
+            elif (ready < start or pack["scope_sha256"] != plan["scope_sha256"]
+                  or not pack["sample_ids"] or pack["sample_ids"] != [row["id"] for row in plan["samples"]]):
+                gaps.add("證據包範圍、樣本或就緒時間不一致。")
+            else:
+                sealed = Evidence("M14", "evidence_pack", plan["id"], ready, pack["sha256"])
+                rows.append(Sample(plan["id"], start, mins(start, ready), Decimal(1), (ref, sealed)))
+        return Dataset("m14-assigned-plan-v1", tuple(rows), tuple(gaps))
 
     @staticmethod
     def _reconciliation(state, tenant, period):
@@ -89,24 +123,32 @@ class ModuleFacts:
                   if event.event_type == "finance.refund_confirmed" and event.occurred_at <= period.as_of}
         rows = []
         gaps = []
+        approvals = {row.aggregate_id: row for row in state.audit_events
+                     if row.tenant_id == tenant and row.aggregate_type == "refund"
+                     and row.action == "m14.approve_refund" and row.outcome == "success"
+                     and row.occurred_at <= period.as_of}
         for item in scoped(state.refunds, tenant):
             if not period.contains(item.created_at):
                 continue
             source = record("M14", "refund_request", item, link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"}))
+            refs = (source,)
+            approval = approvals.get(item.id)
+            if approval and item.approved_by and item.approved_by == approval.actor_id:
+                refs += (record("M14", "refund_approval", approval, approval.occurred_at),)
             confirmed = item.confirmed_at
             if confirmed and confirmed <= period.as_of:
                 event = events.get(item.id)
                 if event is None or confirmed < item.created_at:
                     gaps.append("退款完成時間或外部確認事件待核對。")
-                    rows.append(Sample(item.id, item.created_at, ZERO, ZERO, (source,), state="pending"))
+                    rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
                     continue
                 evidence = record("M14", "finance.refund_confirmed", event, event.occurred_at)
-                rows.append(Sample(item.id, item.created_at, mins(item.created_at, confirmed), Decimal(1), (source, evidence)))
+                rows.append(Sample(item.id, item.created_at, mins(item.created_at, confirmed), Decimal(1), (*refs, evidence)))
             elif item.status not in {"rejected", "failed"} or item.updated_at > period.as_of:
-                rows.append(Sample(item.id, item.created_at, ZERO, ZERO, (source,), state="pending"))
+                rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="pending"))
             else:
-                rows.append(Sample(item.id, item.created_at, ZERO, ZERO, (source,), state="excluded"))
-        return Dataset("m14-refund-confirmation-v1", tuple(rows), tuple(dict.fromkeys(gaps)))
+                rows.append(Sample(item.id, item.created_at, ZERO, ZERO, refs, state="excluded"))
+        return Dataset("m14-refund-confirmation-v2", tuple(rows), tuple(dict.fromkeys(gaps)))
 
     def _delivery(self, tenant, period):
         audiences = self._read(tenant, "M08", lambda state: (
@@ -150,6 +192,14 @@ class ModuleFacts:
                     or snapshot.recipient_count != len(members) or publication.recipient_count != len(members)):
                 gaps.append("發布的應交付快照與會員數不一致，待核對。")
                 continue
+            if snapshot.rule_version == "subscription:v1":
+                expected = [(c.customer_id, c.entitlement_id, c.entitlement_version)
+                            for c in snapshot.candidates if c.eligible]
+                actual = [(m.customer_id, m.entitlement_id, m.entitlement_version) for m in members]
+                if (not publication.audience or publication.audience["snapshot_sha256"] != snapshot.snapshot_sha256
+                        or sorted(expected) != sorted(actual)):
+                    gaps.append("訂閱快照與實際應送權益版本不一致。")
+                    continue
             versions.add(snapshot.rule_version)
             for member in members:
                 ref = record("M08", "audience_recipient", member)
@@ -253,16 +303,46 @@ class ModuleFacts:
                                link=f"/support/{item.id}", roles=frozenset({"service_supervisor"})),),
                        group="已開立服務案件（未歸集成本）", state="diagnostic", detail_roles=frozenset({"service_supervisor"}))
                 for item in scoped(state.cases, tenant) if period.contains(item.created_at)]
-        return Dataset("m13-legacy-service-cases", tuple(rows), (MISSING["service_cost_per_customer"],))
+        for item in scoped(state.fulfillments, tenant):
+            case = state.cases.get((tenant, item.case_id))
+            if case and case.tenant_id == tenant and period.contains(item.occurred_at) and item.recorded_at <= period.as_of:
+                ref = record("M13", "service_fulfillment", item, item.recorded_at)
+                rows.append(Sample(item.id, item.occurred_at, ZERO, ZERO, (ref,),
+                                   group="已記錄履約（未核定工時費率）", state="diagnostic",
+                                   detail_roles=frozenset({"service_supervisor"})))
+        return Dataset("m13-fulfillment-v1", tuple(rows), (MISSING["service_cost_per_customer"],))
 
     @staticmethod
     def _unknown(state, tenant, period):
-        rows = [Sample(item.id, item.finished_at, ZERO, ZERO,
-                       (record("M09", "unknown_delivery_attempt", item, item.finished_at, link="/deliveries", roles=DELIVERY),),
-                       state="diagnostic", detail_roles=frozenset({"delivery_operator"}))
-                for item in scoped(state.attempts, tenant)
-                if item.outcome == "unknown" and item.finished_at and period.contains(item.finished_at)]
-        return Dataset("m09-legacy-attempts", tuple(rows), (MISSING["unknown_resolution_time"],))
+        # A lookup is another attempt on the same delivery. Only a terminal
+        # result applied to the original message ends the unknown interval.
+        attempts = defaultdict(list)
+        for item in scoped(state.attempts, tenant):
+            if item.finished_at and item.finished_at <= period.as_of:
+                attempts[item.message_id].append(item)
+        rows = []
+        for message in scoped(state.deliveries, tenant):
+            start = None
+            for item in sorted(attempts[message.id], key=lambda row: row.attempt_no):
+                if item.outcome == "unknown":
+                    start = start or item
+                    continue
+                if not start or start.provider != item.provider or item.finished_at < start.finished_at:
+                    continue
+                if not ((item.outcome == "accepted" and item.provider_message_id
+                         and item.provider_message_id == message.provider_message_ref)
+                        or (item.outcome == "rejected" and message.status == "failed")):
+                    continue
+                if period.contains(start.finished_at):
+                    refs = (record("M09", "unknown_delivery_attempt", start, start.finished_at),
+                            record("M09", "reconciled_attempt", item, item.finished_at))
+                    rows.append(Sample(start.id, start.finished_at, mins(start.finished_at, item.finished_at),
+                                       Decimal(1), refs))
+                start = None
+            if start and period.contains(start.finished_at):
+                ref = record("M09", "unknown_delivery_attempt", start, start.finished_at)
+                rows.append(Sample(start.id, start.finished_at, ZERO, ZERO, (ref,), state="pending"))
+        return Dataset("m09-original-lookup-v1", tuple(rows))
 
     def economy(self, tenant: str, period: Period) -> EconomyInput:
         result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period))
