@@ -37,7 +37,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             "agents": {name.lower(): {"id": name.lower(), "display_name": name, "provider": name.lower(), "adapter": "codex"}
                        for name in ("Codex", "Codex2")},
             "providers": {},
-            "supervisor": {"worker_worktrees": {"enabled": True}, "helper_claim": {"enabled": False}},
+            "branch_strategy": {"worker_worktrees": {"enabled": True}},
+            "supervisor": {"helper_claim": {"enabled": False}},
             "ready_dispatcher": {"max_tasks_per_agent": 3},
         }
         self.task = requested_task()
@@ -49,6 +50,11 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
     def start(self, request, state=None):
         return runtime.start_worker_for_request(self.config, state or {"workers": {}}, {}, request,
                                                 queue_event_id="evt-original", attempt_count=1, event_id_for_log=None)
+
+    def seed_board(self, task):
+        Path(self.config["paths"]["status_file"]).write_text(json.dumps({
+            "sprint": "test", "objective": "Acceptance CI", "tasks": [task], "blockers": [], "handoffs": [],
+        }))
 
     def test_queued_owner_waits_for_reconciled_ci_and_recovers_evidence_only(self):
         task = acceptance_task()
@@ -71,9 +77,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                       self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")) as provision,
                   mock.patch.object(runtime, "build_adapter") as adapter):
                 self.config["paths"]["event_queue"] = str(self.root / f"{ci_status}.jsonl")
-                Path(self.config["paths"]["status_file"]).write_text(json.dumps({
-                    "sprint": "test", "objective": "Acceptance CI", "tasks": [task], "blockers": [], "handoffs": [],
-                }))
+                self.seed_board(task)
                 state = {"workers": {}, "queue": {"events": {}}}
                 deliver = adapter.return_value.deliver
                 deliver.return_value = DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id="evidence")
@@ -103,6 +107,42 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 self.assertEqual(request.metadata["dispatch_merge_sha"], task["merge_sha"])
                 self.assertIn("Acceptance evidence only", request.message)
                 self.assertIn(task["merge_sha"], request.message)
+
+    def test_owner_without_worktrees_keeps_git_and_report_routes_distinct_on_retry(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        for canonical in (True, False):
+            with self.subTest(canonical=canonical), mock.patch.object(runtime, "build_adapter") as adapter:
+                task = acceptance_task()
+                if not canonical:
+                    task.update(mutates_canonical=False, candidate_sha="not_applicable", candidate_branch="not_applicable",
+                                reviewed_sha="not_applicable", merge_sha="not_applicable")
+                    task.pop("ci_sha")
+                    task.pop("ci_status")
+                self.seed_board(task)
+                self.config["paths"]["event_queue"] = str(self.root / f"owner-{canonical}.jsonl")
+                state = {"workers": {}, "queue": {"events": {}}}
+                deliver = adapter.return_value.deliver
+                deliver.side_effect = [
+                    DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id=run_id)
+                    for run_id in ("first", "second")
+                ]
+                self.assertTrue(runtime.dispatch_ready_tasks(self.config, state, {"providers": {}}))
+                self.assertTrue(runtime.process_queue(self.config, state, {}))
+                parent = state["workers"]["first"]
+                runtime.schedule_worker_retry(self.config, parent, "synthetic transient")
+                due = datetime.fromisoformat(parent["next_retry_at"].replace("Z", "+00:00"))
+                self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+                self.assertEqual((parent["status"], deliver.call_count), ("retried", 2), parent.get("last_error"))
+                for call in deliver.call_args_list:
+                    request = call.args[0]
+                    self.assertEqual(request.metadata["dispatch_role"], "owner")
+                    self.assertEqual(request.message.count("Acceptance evidence only"), int(canonical))
+                    if canonical:
+                        self.assertEqual(request.metadata["dispatch_access"], "evidence_only")
+                        self.assertEqual(request.metadata["dispatch_merge_sha"], task["merge_sha"])
+                    else:
+                        self.assertNotIn("dispatch_access", request.metadata)
+                        self.assertNotIn("dispatch_merge_sha", request.metadata)
 
     def test_owner_rechecks_ci_after_workspace_io(self):
         task = acceptance_task()
@@ -259,6 +299,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     ({"merge_sha": "a" * 40}, changed), ({"acceptance_review_request": replacement}, changed),
                     ({"dispatch_hold_reason": "operator"}, changed), ({"external_gate": True}, changed),
                     ({"reviewed_sha": "a" * 40}, changed), ({"ci_status": "failure"}, changed),
+                    ({"ci_status": "running"}, changed), ({"ci_status": "queued"}, changed),
+                    ({"ci_sha": "a" * 40}, changed), ({"mutates_canonical": False}, changed),
                     ({"candidate_sha": "a" * 40}, candidate_error), ({"candidate_generation": "new"}, candidate_error),
                     ({role: "Gemini"}, "dispatch_role_contract_changed"),
                     ({"eligible_agents": {"owner": [], "reviewer": []}}, "dispatch_role_contract_changed")):
@@ -400,7 +442,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             idle_agent_names=["Gemini"], agent_loads={"Codex": [0]}, helper_settings={"enabled": True, "task_statuses": ["acceptance"]}))
 
     def test_config_disabling_worktrees_cannot_deliver_acceptance_review_in_root(self):
-        self.config["supervisor"]["worker_worktrees"]["enabled"] = False
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
         with (mock.patch.object(runtime, "load_status", return_value={"tasks": [self.task]}),
               mock.patch.object(runtime, "ensure_task_brief"),
               mock.patch.object(runtime, "build_adapter") as adapter):
