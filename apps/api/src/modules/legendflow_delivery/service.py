@@ -192,6 +192,8 @@ class LegendflowDeliveryService:
                     and message.channel == "legendflow"
                     and message.created_at <= snapshot_at
                     and (tenant, message.publication_id) in state.publications
+                    and state.publications[tenant, message.publication_id].state != "withdrawn"
+                    and (tenant, state.publications[tenant, message.publication_id].report_version_id) not in state.revoked_signatures
                     and (not state_filter or state.publications[(tenant, message.publication_id)].state == state_filter)
                     and self._currently_entitled(message, context.tenant_id, now)
                     and (not cursor or message_id > cursor)
@@ -510,6 +512,8 @@ class LegendflowDeliveryService:
             duplicate_id = state.receipt_index.get((context.tenant_id, key.provider, event_id))
             if duplicate_id:
                 existing = state.receipts[(context.tenant_id, duplicate_id)]
+                if existing.message_id != delivery_id or existing.payload_sha256 != canonical_hash(body):
+                    raise ConflictError("receipt event already bound to different content", code="receipt_event_conflict")
                 return _Outcome(
                     {"receipt_id": existing.id, "event_id": event_id, "status": "duplicate", "received_at": wire_time(existing.received_at), "correlation_id": correlation_id},
                     202, "delivery", delivery_id, None,
@@ -520,7 +524,11 @@ class LegendflowDeliveryService:
             if CHANNEL_PROVIDER_NAME.get(message.channel) != key.provider:
                 raise ValidationError("integration key provider does not match the delivery channel", code="receipt_provider_mismatch", field_name="key_id")
             payload_sha256 = canonical_hash(body)
+            if message.provider_message_ref and message.provider_message_ref != provider_message_ref:
+                raise ConflictError("receipt does not match the original delivery", code="receipt_reference_mismatch")
             changed = message.apply_receipt(provider_status, occurred_at)
+            if changed and provider_status == "failed":
+                message.last_error_code = "provider_failed"
             receipt = DeliveryReceiptRecord(
                 id=new_id(), tenant_id=context.tenant_id, message_id=delivery_id, provider=key.provider,
                 provider_event_id=event_id, receipt_type=provider_status, provider_occurred_at=occurred_at,

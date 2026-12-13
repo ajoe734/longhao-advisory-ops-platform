@@ -322,6 +322,10 @@ def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]
             or report.bundle_manifest_sha256 != payload["bundle_manifest_sha256"]
             or report.report_content_sha256 != payload["report_content_sha256"]):
         return
+    candidate = _read(world, "M05", lambda state: state.candidates.get((world.tenant_id, report.source_candidate_id)))
+    if candidate is None or (candidate.license_scope_ref in {"decision_member_review_only", "decision_model_review"}
+                             and not report.decision_scope):
+        return
     audience = resolve_signed_audience(world, report)
     if audience is None:
         return
@@ -407,9 +411,9 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
         for r in recipients
     ])
     for r in recipients:
-        status = _entitlement_status(world, r.entitlement_id)
-        if status is not None:
-            world.service("M09", "entitlements").set(world.tenant_id, status)
+        world.service("M09", "entitlements").track(
+            world.tenant_id, r.entitlement_id, lambda key=r.entitlement_id: _entitlement_status(world, key),
+        )
     if report is not None:
         world.service("M09", "report_access").register(
             world.tenant_id, publication.report_version_id, report.bundle_manifest.get("report_content_sha256", ""))

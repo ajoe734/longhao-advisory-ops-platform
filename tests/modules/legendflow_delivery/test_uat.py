@@ -611,3 +611,30 @@ def test_unresolved_lookup_never_resends(m09):
     job, = m09["service"].lease_jobs("worker", TENANT)
     assert m09["service"].process_job("worker", TENANT, job.id).result == "accepted"
     assert _only_message(m09).provider_message_ref == "original"
+
+
+def test_delivery_trace_preserves_each_receipt_and_provider_evidence(m09, operator):
+    from uuid import uuid4
+    from modules.legendflow_delivery.domain import ConflictError
+
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    job, = m09["service"].lease_jobs("worker", TENANT)
+    m09["service"].process_job("worker", TENANT, job.id)
+    message = _only_message(m09)
+    assets = []
+    for status in ("accepted", "sent", "delivered", "read"):
+        assets.append(str(uuid4()))
+        body = {
+            "event_id": str(uuid4()), "provider_message_ref": message.provider_message_ref,
+            "delivery_id": message.id, "provider_status": status, "provider_occurred_at": NOW.isoformat(),
+            "provider_receipt_asset_id": assets[-1],
+        }
+        send_receipt(m09, body, idempotency_key=str(uuid4()), nonce=uuid4().hex)
+    item, = m09["service"].list_deliveries(operator).data["items"]
+    assert item["state"] == "delivered" and all(item[f"{name}_at"] for name in ("accepted", "sent", "delivered", "read"))
+    assert [row["asset_id"] for row in item["receipts"]] == assets
+    assert [row["state"] for row in item["receipts"]] == ["accepted", "sent", "delivered", "read"]
+    with pytest.raises(ConflictError):
+        send_receipt(m09, dict(body, delivery_id=str(uuid4())), idempotency_key=str(uuid4()), nonce=uuid4().hex)
