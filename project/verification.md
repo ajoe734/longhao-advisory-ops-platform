@@ -1,5 +1,7 @@
 # 本輪規格交付與實際驗證
 
+> 本文件保留2026年11月各輪交付與測試的歷史狀態；其中舊數字與「未完成」敘述不能直接代表最新dev。最新固定版本盤點見[2026-12-13現況與證據](reviews/2026-12-13/README.md)、[缺項清單](reviews/2026-12-13/gap-register.md)及[驗收計畫](reviews/2026-12-13/acceptance-plan.md)。
+
 基準日期：2026-11-22（Asia/Taipei）。本輪完成的是十四模組完整開發規格、資料與介面契約、模擬服務、驗收/協作/維運文件；不宣稱十四模組應用已完成或已在HerdR執行。
 
 ## 交付規模
@@ -59,3 +61,4 @@
 | `npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund` | 環境阻擋；npm registry 無 DNS，已終止等待，未產生 lockfile、未執行 TypeScript/Vite build |
 
 上述環境阻擋不改寫為 PASS。CI 已加入 editable FastAPI package、共用／跨模組 tests、runtime check 與 React build；目前直接相依 exact pin，但應在可連 registry 的 integration run 產生並審查 `package-lock.json`，再把 `npm install` 收斂成 `npm ci`。外部 Pantheon、LegendFlow、Agora/Servant 仍為 NOT_CONNECTED，未讀寫或修改其 repository／production。
+

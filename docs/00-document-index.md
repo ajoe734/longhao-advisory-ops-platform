@@ -2,6 +2,12 @@
 
 版本：2.0；基準日期：2026-11-22（Asia/Taipei）。這份交付用於十四模組**同時開發、全範圍完成**，不縮減為MVP。
 
+## 最新開發盤點與缺項追蹤
+
+- [2026-12-13 詳細現況盤點](../project/reviews/2026-12-13/README.md)：固定dev b3ece949，14模組、21UC、PR／CI證據及驗證邊界。
+- [缺項與具體完成條件](../project/reviews/2026-12-13/gap-register.md)：15項需求／資料／驗收／正式接線與核定待辦，附來源及建議承接角色。
+- [完整操作驗收計畫](../project/reviews/2026-12-13/acceptance-plan.md)：逐UC、服務鏈、業務財會及KPI的驗收方式；本次文件不宣稱這些驗收已完成。
+
 ## 如何交給HerdR
 
 讀[根AGENTS](../AGENTS.md)、[平行開發計畫](../agents/PARALLEL_DEVELOPMENT.md)、[HerdR手冊](../agents/HERDR_RUNBOOK.md)，再將[協調者提示詞](../agents/COORDINATOR_PROMPT.md)交給協調agent。十四工作流清單在[module-manifest](../project/module-manifest.json)，每個模組有獨立規格、任務包與Issue。
@@ -68,3 +74,4 @@
 ## 六、完成語義
 
 本文件包是可分工開發基線。正式應用、實際供應商接線、公司policy核定與production啟用分別有證據，不能用文件/假件的檢查通過聲稱全平台已上線。
+
