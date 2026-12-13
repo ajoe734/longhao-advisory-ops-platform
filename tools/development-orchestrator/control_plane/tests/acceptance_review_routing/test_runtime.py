@@ -175,8 +175,10 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
     @contextmanager
     def development_attempt(self, status, retry, *, before=None, during=None):
         """Drive the queue or its due retry, interleaving a board change with real provisioning."""
-        task = {"id": self.task["id"], "owner": "Codex2", "reviewer": "Codex", "status": status,
-                "required_acceptance": ["operational_acceptance_sha"], "execution_branch": "codex2/c123"}
+        task = {key: self.task[key] for key in ("id", "owner", "reviewer", "title", "phase", "artifacts",
+                                                "acceptance", "depends_on", "last_update", "eligible_agents")}
+        task.update(status=status, next="Develop", required_acceptance=["operational_acceptance_sha"],
+                    execution_branch="codex2/c123")
         self.seed_board(task)
         Path(self.config["paths"]["event_queue"]).unlink(missing_ok=True)
         state = {"workers": {}, "queue": {"events": {}}}
@@ -188,6 +190,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
 
         def workspace(*args):
             result = provision(*args)
+            if self.config["branch_strategy"]["worker_worktrees"]["enabled"]:
+                self.assertIn(result[3], {"created_worktree", "existing_worktree"})
             if during:
                 during()
             return result
@@ -196,7 +200,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             deliver = adapter.return_value.deliver
             deliver.side_effect = [
                 DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id=run_id)
-                for run_id in ("dev", "retry", "evidence")
+                for run_id in ("dev", "second")
             ]
             if retry:
                 self.assertTrue(runtime.process_queue(self.config, state, {}))
@@ -265,8 +269,31 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     self.assertEqual(request.reason, "acceptance_ready_dispatch")
                     self.assertEqual(request.metadata["dispatch_access"], "evidence_only")
                     self.assertEqual(request.metadata["dispatch_merge_sha"], merge)
+                    self.assertEqual(request.metadata["dispatch_candidate_sha"], sha)
                     self.assertIn("Acceptance evidence only", request.message)
                     self.assertIn(merge, request.message)
+
+    def test_development_dispatch_rechecks_locked_phases_and_assignment(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        for change in ({"status": "review"}, {"status": "integrating"}, {"status": "done"},
+                       {"status": "blocked"}, {"dispatch_hold_reason": "operator"}, {"non_dispatchable": True},
+                       {"owner": "Gemini"}, {"eligible_agents": {"owner": [], "reviewer": ["Codex"]}},
+                       {"id": "other"}):
+            def update():
+                self.seed_board({**runtime.load_status(self.config)["tasks"][0], **change})
+
+            for retry, timing in ((True, "before"), (False, "during"), (True, "during")):
+                with (self.subTest(change=change, retry=retry, timing=timing),
+                      self.development_attempt("in_progress", retry, **{timing: update}) as attempt):
+                    state, record, deliver, prepare = attempt
+                    deliver.assert_not_called()
+                    self.assertEqual(prepare.call_count, int(timing == "during"))
+                    self.assertEqual(record["status"], "failed")
+                    if retry:
+                        self.assertEqual(state["workers"]["dev"]["status"], "failed")
+                        later = datetime.now(timezone.utc) + timedelta(days=1)
+                        self.assertFalse(runtime.retry_due_workers(self.config, state, {}, later))
+                    self.assertFalse(runtime.process_queue(self.config, state, {}))
 
     def test_development_dispatch_keeps_first_and_retry_in_development(self):
         self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
