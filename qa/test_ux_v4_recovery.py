@@ -226,6 +226,63 @@ def test_signature_receipt_stays_with_original_when_callbacks_share_a_trace(plat
             row, = signature_list(client, uid, "compliance-reviewer")
             assert row["last_receipt"] == latest
 
+    if verification == "failed":
+        # A late callback is quarantined against the closed request. Replaying the
+        # earlier acceptance cannot roll back the last receipt or change its owner.
+        late = client.post("/api/v1/webhooks/analyst-signatures", json={
+            **member["json"], "event_id": str(uuid4()), "verification_result": "failed",
+        }, headers={**member["headers"], "X-Correlation-Id": correlation, "Idempotency-Key": "late-callback"})
+        assert late.status_code == 202 and late.json()["status"] == "quarantined"
+        assert receive(member["json"], member["headers"]) == first
+        row, = signature_list(client, first[0], "compliance-reviewer")
+        assert row["state"] == "failed"
+        assert row["last_receipt"] == {
+            "kind": "callback", "ref": late.json()["receipt_id"], "at": late.json()["received_at"], "state": "quarantined",
+        }
+        other = get(client, "signature", second[0], "compliance-reviewer").json()
+        assert other["last_receipt"]["ref"] == second[1]
+
+
+@pytest.mark.parametrize("actor", ["analyst-signer", "compliance-reviewer"])
+def test_member_research_grant_revoked_during_lookup(platform, pending_member, monkeypatch, actor):
+    client, world = platform
+    decision, callback, queries = pending_member
+    uid = callback["json"]["signature_request_id"]
+    ref = callback["json"]["provider_session_ref"]
+    runtime = client.app.state.runtime
+    grants = runtime.decision_inbox.intake._member_research_grants
+    pair = world.tenant_id, decision["event"]["portfolio"]["portfolio_ref"]
+    grant = str(PERSONAS_BY_KEY[actor].id)
+    if actor == "analyst-signer":
+        grant = f"m07:{grant}"
+    assert grant in grants[pair]
+    provider = world.service("M07", "signature_provider")
+    lookup = provider.lookup
+    pending = get(client, "signature", uid, actor)
+    assert pending.json()["allowed_actions"] == ["query_original"]
+
+    with monkeypatch.context() as patch:
+        def revoke_during_lookup(reference):
+            result = lookup(reference)
+            patch.setitem(grants, pair, grants[pair] - {grant})
+            return result
+
+        patch.setattr(provider, "lookup", revoke_during_lookup)
+        denied = act(client, "signature", pending, actor, key="during-revocation")
+        assert queries == [ref]
+        assert denied.status_code == 404 and uid not in denied.text and "last_lookup" not in denied.text
+        assert act(client, "signature", pending, actor, key="during-revocation").status_code == 404
+        assert queries == [ref]
+        tenant, resource = UUID(world.tenant_id), UUID(uid)
+        assert runtime.store.aggregate(tenant, "provider_recovery", resource) is None
+        assert not any(row.aggregate_id == resource for row in runtime.store.outbox(tenant))
+        assert get(client, "signature", uid, "analyst-reviewer").json()["timeline"] == []
+
+    restored = act(client, "signature", pending, actor, key="during-revocation")
+    assert restored.status_code == 200 and restored.headers["Idempotency-Replayed"] == "false"
+    assert len(restored.json()["timeline"]) == 1 and queries == [ref, ref]
+    assert len(provider._sessions) == 1 and not world.modules["M07"].repository.snapshot().signatures
+
 
 def test_member_signature_query_handoff_and_callback(platform, pending_member, monkeypatch):
     client, world = platform
