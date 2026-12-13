@@ -24,9 +24,10 @@ from modules.finance_control.ports import RefundProviderResult
 from modules.legendflow_delivery.ports import (
     EntitlementStatus, IntegrationKey, PublicationSnapshot, RecipientSnapshot, SendOutcome,
 )
-from workers.tasks.legendflow_delivery.tasks import DispatchWorker
+from modules.report_signature.domain import ActorContext as SignatureActor
 from qa.test_ux_v4_decision import action, sample_case
 from qa.test_ux_v4_research import publish_decision
+from workers.tasks.legendflow_delivery.tasks import DispatchWorker
 
 QUEUE = "/api/v1/operations/recovery"
 
@@ -206,6 +207,8 @@ def test_member_signature_query_handoff_and_callback(platform, pending_member, m
     pending = get(client, "signature", uid, signer)
     assert pending.status_code == 200 and pending.json()["state"] == "waiting"
     assert pending.json()["related_id"] == body["report_version_id"]
+    assert pending.json()["correlation_id"] and pending.json()["wait_seconds"] >= 0
+    assert "credential_id" not in pending.text and "redirect_url" not in pending.text
     for actor in (signer, reviewer, compliance):
         row, = signature_list(client, uid, actor)
         assert row["id"] == uid and row["provider_ref"] == ref
@@ -227,12 +230,18 @@ def test_member_signature_query_handoff_and_callback(platform, pending_member, m
         "analyst_signer", "analyst_signer", "compliance_reviewer",
     ]
     repo = world.modules["M07"].repository
-    assert not repo.snapshot().signatures
+    state = repo.snapshot()
+    assert not state.signatures
+    lookups = {step["correlation_id"]: step["actor_id"] for step in checked.json()["timeline"]
+               if step["action"] == "query_original"}
+    assert {row.correlation_id: row.actor_id for row in state.audit_events
+            if row.action == "m07.recover_signature" and row.aggregate_id == uid and row.result == "succeeded"
+            and row.correlation_id in lookups} == lookups
     assert not world.modules["M08"].repository.snapshot().publications
     path = "/api/v1/webhooks/analyst-signatures"
     receipt = client.post(path, **callback)
     assert receipt.status_code == 202
-    duplicate = client.post(path, **{**callback, "headers": {**callback["headers"], "Idempotency-Key": "member-duplicate"}})
+    duplicate = client.post(path, json=body, headers={**callback["headers"], "Idempotency-Key": "member-duplicate"})
     assert duplicate.status_code == 202 and duplicate.json()["status"] == "duplicate"
     assert duplicate.json()["receipt_id"] == receipt.json()["receipt_id"]
     world.tick()
@@ -315,6 +324,11 @@ def test_member_signature_rechecks_binding_grants_and_transfer(platform, pending
             denied(actor)
 
     seed = Seeder(client, world)
+    service = world.service("M07", "service")
+    context = SignatureActor(world.tenant_id, seed.actor(signer), frozenset({"analyst_signer"}))
+    assert service.authorize_signature_recovery(context, uid, report_version_id=str(uuid4()), for_action=True) == []
+    rejected = world.modules["M07"].repository.snapshot().audit_events[-1]
+    assert (rejected.action, rejected.aggregate_id, rejected.result) == ("m07.recover_signature", uid, "rejected")
     transfer(seed, "analyst-2", ["analyst_signer"])
     denied("analyst-2")
     transfer(seed, signer, ["analyst_signer"])
@@ -543,6 +557,7 @@ def test_definitive_delivery_rejection_is_failed_even_if_next_lookup_is_unknown(
     page = client.get(QUEUE, params={"state": "failed", "q": original.id}, headers=auth(operator)).json()
     assert len(page["items"]) == page["counts"]["failed"] == 1 and page["counts"]["unknown"] == 0
     assert sends == [original.provider_idempotency_key]
+
 
 def transfer(seed, actor, roles):
     path = f"/people/staff/{seed.actor(actor)}"
