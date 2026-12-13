@@ -80,18 +80,20 @@ class SyntheticLegendFlow:
     def lookup(self, tenant_id: str, application_id: str) -> dict | None:
         return self.receipts.get((tenant_id, application_id))
 
-    def submit(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...]) -> dict | None:
+    def submit(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...],
+               portfolio_refs: tuple[str, ...]) -> dict | None:
         key = (tenant_id, application_id)
         if key not in self.submissions:
             self.submissions.append(key)
             if self.mode == "acknowledged":
-                self.acknowledge(tenant_id, application_id, entitlement_ids)
+                self.acknowledge(tenant_id, application_id, entitlement_ids, portfolio_refs)
         return self.lookup(*key)
 
-    def acknowledge(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...]) -> None:
+    def acknowledge(self, tenant_id: str, application_id: str, entitlement_ids: tuple[str, ...],
+                    portfolio_refs: tuple[str, ...]) -> None:
         self.receipts.setdefault((tenant_id, application_id), {
             "application_id": application_id, "receipt_ref": f"synthetic-legendflow:{application_id}",
-            "entitlement_ids": list(entitlement_ids), "received_at": wire_time(utc_now()), "adapter": "synthetic",
+            "entitlement_ids": list(entitlement_ids), "portfolio_refs": list(portfolio_refs), "received_at": wire_time(utc_now()), "adapter": "synthetic",
         })
 
 
@@ -231,6 +233,16 @@ class Subscriptions:
             return all(row["service_code"].strip().lower() not in RESTRICTED_CODES
                        and not row["offer_version"].startswith("ux4-fixed-") for row in app.service_selections)
         plan = PLANS[record.plan_id]
+        live = self._read("M01", lambda state: state.applications.get((app.tenant_id, app.id)))
+        if live is None or live.version != app.version or live.state in {"withdrawn", "rejected"}:
+            return False
+        if permission == "customer_display" and record.handoff_id:
+            matching = self.matching or self.world.service("M03", "matching")
+            current = matching.subscription_input(app.tenant_id, app.customer_id, record.handoff_id) if matching else None
+            if (not current or tuple(current["portfolios"]) != record.portfolios
+                    or tuple(current["service_selections"]) != record.selections
+                    or current["package_version_id"] != record.package_version_id):
+                return False
         return (record.package_version_id == package_id == app.package_version_id and record.customer_id == app.customer_id
                 and record.selections == app.service_selections and app.state not in {"withdrawn", "rejected"}
                 and self._permits(app.tenant_id, plan, permission))
@@ -243,6 +255,11 @@ class Subscriptions:
         if app is None:
             raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")
         contract, entitlements = self._contract_status(record)
+        decision = self._read("M02", lambda state: max(
+            (row for (owner, _), row in state.acceptance_decisions.items()
+             if owner == tenant and row.application_id == application_id),
+            key=lambda row: (row.decided_at, row.id), default=None,
+        ))
         m02 = self.world.service("M02", "service")
         now = utc_now()
         current_payment = m02.payments.condition_ref(tenant, application_id)
@@ -250,9 +267,11 @@ class Subscriptions:
         sync = self.sync.get((tenant, application_id), {})
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
+        package = self.package(tenant, plan, record.package_version_id) if can_display else None
         return {
             "application_id": app.id, "state": app.state, "application_version": app.version,
             "plan_id": plan.id, "policy_status": "TBD", "package_version_id": record.package_version_id,
+            "package_sha256": package.package_sha256 if package else None,
             "fixed_total": {"amount": format(record.total, "f"), "currency": "TWD"} if can_display else None,
             "portfolios": list(record.portfolios) if can_display else [],
             "shared_model_ref": plan.shared_model_ref if can_display else None,
@@ -265,8 +284,9 @@ class Subscriptions:
                 "suitability": self._check(m02.suitability.current(tenant, application_id), "state", {"suitable", "conditional"}),
                 "business_clearance": self._check(m02.clearance.current(tenant, application_id), "decision", {"approved"}, now=now),
             },
-            "company_acceptance": "accepted" if contract else "rejected" if app.state == "rejected" else
-                                  "changes_requested" if app.state == "needs_information" else "pending",
+            "company_acceptance": "accepted" if contract else
+                                  {"reject": "rejected", "request_changes": "changes_requested"}.get(decision.decision, "pending")
+                                  if decision else "pending",
             "contract_id": contract.id if contract else None, "contract_state": contract.status if contract else None,
             "effective_at": wire_time(contract.effective_at) if contract and contract.effective_at else None,
             "payment": {"state": "confirmed" if current_payment else "pending", "id": current_payment},
@@ -320,11 +340,16 @@ class Subscriptions:
                 active = self._active_ids(record, contract, entitlements, payment)
                 if not active:
                     continue
+                plan = PLANS[record.plan_id]
+                portfolios = tuple(sorted(row["portfolio_ref"] for row in record.portfolios))
+                if plan.shared_model_ref:
+                    portfolios = (plan.shared_model_ref,)
                 receipt = self.legendflow.lookup(tenant, app_id)
                 if receipt is None and previous.get("state") != "unknown":
                     self.sync[key] = {"state": "unknown"}
-                    receipt = self.legendflow.submit(tenant, app_id, active)
-                if receipt and (receipt["application_id"], tuple(receipt["entitlement_ids"])) == (app_id, active):
+                    receipt = self.legendflow.submit(tenant, app_id, active, portfolios)
+                if (receipt and receipt["application_id"] == app_id and tuple(receipt["entitlement_ids"]) == active
+                        and tuple(receipt["portfolio_refs"]) == portfolios):
                     self.sync[key] = {"state": "acknowledged", "receipt": receipt}
                     match_inputs = self.world.service("M03", "matching_inputs")
                     if match_inputs and record.handoff_id:
@@ -344,5 +369,9 @@ class Subscriptions:
             invoice = state.invoices.get((tenant, payment.invoice_id))
             return (payment.application_id == app_id and payment.customer_id == record.customer_id
                     and invoice is not None and invoice.contract_id == contract.id and invoice.total_amount == record.total
-                    and {row.contract_service_id for row in invoice.lines} == {row.contract_service_id for row in entitlements})
+                    and invoice.currency == payment.currency and len(invoice.lines) == len(entitlements)
+                    and all(row.quantity == 1 for row in invoice.lines)
+                    and {row.contract_service_id for row in invoice.lines} == {row.contract_service_id for row in entitlements}
+                    and sorted(row.untaxed_amount + row.tax_amount for row in invoice.lines)
+                    == sorted(Decimal(row["quoted_price"]["amount"]) for row in record.selections))
         return self._read("M14", query) is True

@@ -1,0 +1,122 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { ActionError, describe } from "../../screens/common";
+import { idempotencyKey, navigate } from "../../shell/runtime";
+import { request, type MatchingChoice, type Plan, type Progress } from "./api";
+
+const interval = { month: "月", year: "年", one_time: "次" };
+const matchingPath = "/member/portfolio-matching";
+
+export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: boolean }) {
+  const [plans, setPlans] = useState<Plan[] | null>(null);
+  const [choice, setChoice] = useState<Plan | null>(null);
+  const [preceding, setPreceding] = useState("");
+  const [matching, setMatching] = useState<{ value: MatchingChoice; etag: string } | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState<{ request: string; key: string } | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    request<{ items: Plan[] }>(fetcher, "/subscriptions/plans").then(result => {
+      if (active) setPlans(result.value.items);
+    }).catch(failure => {
+      if (active) setError(describe(failure));
+    });
+    return () => { active = false; };
+  }, [fetcher]);
+
+  const execute = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (failure) {
+      setError(describe(failure));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const pick = (plan: Plan) => {
+    setChoice(plan);
+    setSelected([]);
+    setMatching(null);
+    setError(null);
+    if (plan.plan_id === "model_signal") {
+      void execute(async () => setMatching(await request<MatchingChoice>(fetcher, matchingPath)));
+    }
+  };
+
+  const chooseModels = async (action: "select" | "decline" | "resume") => {
+    if (!matching) return null;
+    const result = await request<MatchingChoice>(fetcher, matchingPath + "/selection", {
+      body: { action, portfolio_refs: action === "select" ? selected : [] },
+      key: idempotencyKey("choose_member_portfolio_matching"), etag: matching.etag,
+    });
+    setMatching(result);
+    return result.value.handoff_id;
+  };
+
+  const submit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!choice || busy) return;
+    void execute(async () => {
+      const handoff = choice.plan_id === "model_signal" ?
+        matching?.value.handoff_id ?? await chooseModels("select") : null;
+      if (choice.plan_id === "model_signal" && !handoff) return;
+      const body = { plan_id: choice.plan_id, handoff_id: handoff, preceding_contract_id: preceding.trim() || null };
+      const fingerprint = JSON.stringify(body);
+      const key = retry?.request === fingerprint ? retry.key : idempotencyKey("create_subscription_application");
+      setRetry({ key, request: fingerprint });
+      const { value } = await request<Progress>(fetcher, "/subscriptions/applications", { body, key });
+      navigate("/applications/" + value.application_id);
+    });
+  };
+
+  return <section className="panel" aria-labelledby="subscription-catalog">
+    <h2 id="subscription-catalog">固定服務方案</h2>
+    <p>合成方案 · 正式制度核定 TBD</p>
+    <ActionError error={error} />
+    {!plans && !error && <p role="status">載入固定方案…</p>}
+    {plans && <div className="data-grid">
+      {plans.map(plan => <section className="panel" key={plan.plan_id}>
+        <h3>{plan.title ?? "公司核定中"}</h3>
+        {plan.service_scope && <p>{plan.service_scope}</p>}
+        {plan.fixed_price && plan.billing_interval && <p>{plan.fixed_price.amount} {plan.fixed_price.currency}／{interval[plan.billing_interval]}</p>}
+        {plan.capacity && <p>容量 {plan.capacity} {plan.plan_id === "model_signal" ? "個模型" : "個服務"}</p>}
+        {plan.shared_model_ref && <p>共用模型 {plan.shared_model_ref}</p>}
+        <p>{plan.available ? "可受理合成申辦" : plan.customer_display_allowed && plan.service_activation_allowed ? "待核准契約包" : "待公司核定"}</p>
+        {member && plan.available && <button type="button" disabled={busy} onClick={() => pick(plan)}>選擇{plan.title}</button>}
+      </section>)}
+    </div>}
+    {choice && <form onSubmit={submit} className="panel">
+      <h3>訂閱申辦 · {choice.title}</h3>
+      <fieldset disabled={busy}>
+        <label>原契約 ID（僅升級填寫） <input value={preceding} onChange={event => setPreceding(event.target.value)} /></label>
+        {choice.plan_id === "model_signal" && matching && <section>
+          {matching.value.handoff_id ? <>
+            <p>模型選擇已確認 · {matching.value.handoff_id}</p>
+            <button type="button" onClick={() => void execute(async () => { await chooseModels("decline"); setSelected([]); })}>放棄模型選擇</button>
+          </> : matching.value.declined ? (
+            <button type="button" onClick={() => void execute(async () => { await chooseModels("resume"); })}>重新選擇模型</button>
+          ) : <>
+            <p>可選一個或多個合資格模型。</p>
+            {matching.value.candidates.length === 0 && <p>目前沒有可申辦的模型。</p>}
+            {matching.value.candidates.map(candidate => <label key={candidate.portfolio_ref}>
+              <input type="checkbox" checked={selected.includes(candidate.portfolio_ref)} disabled={!candidate.offer ||
+                (!selected.includes(candidate.portfolio_ref) && selected.length >= (choice.capacity ?? 0))}
+                onChange={event => setSelected(ids => event.target.checked
+                  ? [...ids, candidate.portfolio_ref] : ids.filter(id => id !== candidate.portfolio_ref))} />
+              {candidate.name} · {candidate.description}
+              {candidate.offer && <> · {candidate.offer.amount} {candidate.offer.currency} · {candidate.offer.term_months} 個月</>}
+            </label>)}
+          </>}
+        </section>}
+        <button type="submit" disabled={choice.plan_id === "model_signal" && (!matching ||
+          (!matching.value.handoff_id && selected.length === 0))}>建立申辦</button>
+        <button type="button" onClick={() => setChoice(null)}>返回方案</button>
+      </fieldset>
+    </form>}
+  </section>;
+}

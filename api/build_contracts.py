@@ -627,10 +627,10 @@ add('SubscriptionPlan',{'plan_id':subscription_plan,'title':nullable(string(maxl
     'customer_display_allowed':B,'service_activation_allowed':B,'available':B})
 add('SubscriptionPlans',{'items':arr(ref('SubscriptionPlan'),3,3)})
 add('SubscriptionSelectedPortfolio',{'portfolio_ref':string(maxlen=160),'listing_version':POS,'description_version':string(maxlen=160),'offer_version':string(maxlen=80)})
-add('SubscriptionLegendFlowReceipt',{'application_id':U,'receipt_ref':string(maxlen=160),'entitlement_ids':arr(U,1,10),'received_at':T,'adapter':enum('synthetic')})
+add('SubscriptionLegendFlowReceipt',{'application_id':U,'receipt_ref':string(maxlen=160),'entitlement_ids':arr(U,1,10),'portfolio_refs':arr(string(maxlen=160),0,10),'received_at':T,'adapter':enum('synthetic')})
 add('SubscriptionProgress',{
     'application_id':U,'state':string(maxlen=80),'application_version':POS,'plan_id':subscription_plan,'policy_status':enum('TBD'),
-    'package_version_id':U,'fixed_total':nullable(ref('Money')),'portfolios':arr(ref('SubscriptionSelectedPortfolio'),0,10),
+    'package_version_id':U,'package_sha256':nullable(SHA),'fixed_total':nullable(ref('Money')),'portfolios':arr(ref('SubscriptionSelectedPortfolio'),0,10),
     'shared_model_ref':nullable(string(maxlen=160)),'preceding_contract_id':nullable(U),'handoff_id':nullable(U),'evaluation_version':nullable(POS),
     'customer_signature':obj({'state':enum('pending','verified'),'id':nullable(U),'at':nullable(T)}),
     'checks':obj({'kyc':subscription_check,'suitability':subscription_check,'business_clearance':subscription_check}),
