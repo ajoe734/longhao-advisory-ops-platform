@@ -1,0 +1,225 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { idempotencyKey } from "../../shell/runtime";
+import { kinds, RecoveryApi, RecoveryProblem, states } from "./api";
+import type { CaseDetail, Input, Kind, Reason, State, Summary } from "./api";
+import { duration, errorText, kindLabel, nextRole, reasons, roleLabel, sourceLink, stateLabel, time, useRecoveryData } from "./view";
+import "./styles.css";
+
+const countStates = ["waiting", "unknown", "failed", "succeeded"] as const;
+const missing = "未取得";
+
+const readRoles: Record<Kind, string[]> = {
+  signature: ["analyst_signer", "analyst_reviewer", "compliance_reviewer"],
+  delivery: ["delivery_operator"],
+  refund: ["finance_operator", "finance_checker"],
+};
+
+/** Link only users that may read the corresponding original transaction. */
+export function RecoveryLink({ kind, roles }: { kind: Kind; roles?: string[] }) {
+  return roles?.some((role) => readRoles[kind].includes(role))
+    ? <p><a href="#/operations/jobs">查詢{kindLabel[kind]}原筆與安全恢復</a></p>
+    : null;
+}
+
+export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; roles: string[] }) {
+  const available = kinds.filter((source) => readRoles[source].some((role) => roles.includes(role)));
+  const api = useMemo(() => new RecoveryApi(fetcher), [fetcher]);
+  const [kind, setKind] = useState<Kind | "">("");
+  const [state, setState] = useState<State | "">("");
+  const [query, setQuery] = useState("");
+  const [search, setSearch] = useState("");
+  const [cursors, setCursors] = useState<string[]>([]);
+  const [selected, setSelected] = useState<Summary | null>(null);
+  const [revision, setRevision] = useState(0);
+  const title = useRef<HTMLHeadingElement>(null);
+  const opener = useRef<HTMLButtonElement>(null);
+  const refresh = useCallback(() => setRevision((current) => current + 1), []);
+  const load = useCallback((signal: AbortSignal) => {
+    const params = new URLSearchParams();
+    if (kind) params.set("kind", kind);
+    if (state) params.set("state", state);
+    if (search) params.set("q", search);
+    const cursor = cursors.at(-1);
+    if (cursor) params.set("after", cursor);
+    return api.list(params, signal);
+  }, [api, kind, state, search, cursors, revision]);
+  const data = useRecoveryData(load);
+
+  return <div className="provider-recovery">
+    <header>
+      <h2 ref={title} tabIndex={-1}>系統異常與安全恢復中心</h2>
+      <p>依原筆簽章、投遞及退款追蹤供應商結果與待辦。</p>
+    </header>
+    {data.kind === "ready" && <dl className="recovery-counts" aria-label="篩選結果統計">
+      {countStates.map((status) => <div key={status}><dt>{stateLabel[status]}</dt><dd>{data.value.counts[status]}</dd></div>)}
+    </dl>}
+    <section className="panel" aria-labelledby="recovery-queue">
+      <h3 id="recovery-queue">異常佇列</h3>
+      <form className="recovery-filters" onSubmit={(event) => { event.preventDefault(); setCursors([]); setSearch(query.trim()); }}>
+        <label>原物件／Correlation ID／Provider
+          <input type="search" maxLength={160} value={query} onChange={(event) => setQuery(event.target.value)} />
+        </label>
+        <label>業務
+          <select value={kind} onChange={(event) => { setCursors([]); setKind(event.target.value as Kind | ""); }}>
+            <option value="">全部可查業務</option>
+            {available.map((value) => <option key={value} value={value}>{kindLabel[value]}</option>)}
+          </select>
+        </label>
+        <label>結果
+          <select value={state} onChange={(event) => { setCursors([]); setState(event.target.value as State | ""); }}>
+            <option value="">全部結果</option>
+            {states.map((value) => <option key={value} value={value}>{stateLabel[value]}</option>)}
+          </select>
+        </label>
+        <button type="submit">搜尋</button>
+        <button type="button" onClick={() => { setCursors([]); refresh(); }}>重新載入</button>
+      </form>
+      {data.kind === "loading" && <p role="status">載入異常佇列中…</p>}
+      {data.kind === "error" && <p role="alert">{errorText(data.error)}</p>}
+      {data.kind === "ready" && <>
+        {data.value.items.length > 0 ? <div className="recovery-scroll">
+          <table className="data" aria-label="外部 provider 異常">
+            <thead><tr><th scope="col">原物件</th><th scope="col">Provider</th><th scope="col">結果</th>
+              <th scope="col">等待時間</th><th scope="col">最後回執</th></tr></thead>
+            <tbody>{data.value.items.map((row) => <tr key={`${row.kind}:${row.id}`}>
+              <th scope="row"><button type="button" className="recovery-link" aria-expanded={selected?.id === row.id && selected.kind === row.kind}
+                onClick={(event) => { opener.current = event.currentTarget; setSelected(row); }}>
+                {kindLabel[row.kind]} <small>{row.id}</small>
+              </button></th>
+              <td>{row.provider ?? missing}</td><td><span className={`recovery-state ${row.state}`}>{stateLabel[row.state]}</span></td>
+              <td>{duration(row.wait_seconds)}</td><td>{row.last_receipt ? time(row.last_receipt.at) : missing}</td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <p role="status">目前沒有符合條件的案件。</p>}
+        <div className="recovery-pagination">
+          {cursors.length > 0 && <button type="button" onClick={() => setCursors(cursors.slice(0, -1))}>上一頁</button>}
+          {data.value.next_after && <button type="button" onClick={() => {
+            const next = data.value.next_after;
+            if (next) setCursors([...cursors, next]);
+          }}>下一頁</button>}
+        </div>
+      </>}
+    </section>
+    {selected && <Detail key={`${selected.kind}:${selected.id}`} api={api} row={selected}
+      onChanged={refresh} onClose={() => {
+        setSelected(null);
+        (opener.current?.isConnected ? opener.current : title.current)?.focus();
+      }} />}
+  </div>;
+}
+
+function Detail({ api, row, onChanged, onClose }: {
+  api: RecoveryApi; row: Summary; onChanged: () => void; onClose: () => void;
+}) {
+  const [revision, setRevision] = useState(0);
+  const [notice, setNotice] = useState("");
+  const load = useCallback((signal: AbortSignal) => api.get(row.kind, row.id, signal), [api, row.kind, row.id, revision]);
+  const data = useRecoveryData(load);
+  const detailTitle = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { detailTitle.current?.focus(); }, []);
+
+  return <section className="panel recovery-detail" aria-labelledby="recovery-detail">
+    <div className="recovery-detail-title">
+      <h3 id="recovery-detail" tabIndex={-1} ref={detailTitle}>異常詳情與安全恢復</h3>
+      <button type="button" onClick={onClose}>返回佇列</button>
+    </div>
+    {notice && <p role="status">{notice}</p>}
+    {data.kind === "loading" && <p role="status">讀取原業務物件中…</p>}
+    {data.kind === "error" && <>
+      <p role="alert">{errorText(data.error)}</p>
+      <button type="button" onClick={() => setRevision((value) => value + 1)}>重新載入詳情</button>
+    </>}
+    {data.kind === "ready" && <>
+      <Facts value={data.value.value} />
+      <Actions key={data.value.etag} api={api} value={data.value.value} etag={data.value.etag}
+        onResult={(message) => { setNotice(message); onChanged(); setRevision((value) => value + 1); }} />
+    </>}
+  </section>;
+}
+
+function Facts({ value }: { value: CaseDetail }) {
+  const { last_receipt, last_lookup } = value;
+  return <>
+    <p><strong>{kindLabel[value.kind]} · {stateLabel[value.state]}</strong> · 原業務狀態 {value.domain_state}</p>
+    <dl className="recovery-facts">
+      <dt>原物件 ID</dt><dd>{value.id}</dd>
+      <dt>關聯業務物件</dt><dd><a href={sourceLink(value)}>{value.related_id}（開啟業務模組）</a></dd>
+      <dt>Provider</dt><dd>{value.provider ?? missing}</dd>
+      <dt>原 provider 參考</dt><dd>{value.provider_ref ?? missing}</dd>
+      <dt>原查詢鍵指紋</dt><dd><code>{value.lookup_key_sha256 ?? missing}</code></dd>
+      <dt>本筆 Correlation ID</dt><dd>{value.correlation_id ?? missing}</dd>
+      <dt>起始時間／等待</dt><dd>{time(value.started_at)} · {duration(value.wait_seconds)}</dd>
+      <dt>最後原業務回執</dt><dd>{last_receipt
+        ? `${last_receipt.kind === "callback" ? "供應商回呼" : "原模組處理紀錄"} · ${last_receipt.state} · ${time(last_receipt.at)} · ${last_receipt.ref}`
+        : missing}</dd>
+      <dt>最後查詢觀察</dt><dd>{last_lookup
+        ? `${last_lookup.unavailable ? "查詢服務暫時無法使用" : stateLabel[last_lookup.state]} · ${time(last_lookup.at)} · ${last_lookup.correlation_id}`
+        : "尚未查原筆"}
+        {last_lookup?.provider_ref && <small>查到的 provider 參考 {last_lookup.provider_ref}</small>}
+      </dd>
+      <dt>交接角色</dt><dd>{value.responsible_role ? roleLabel[value.responsible_role] : "待業務人員接手"}</dd>
+    </dl>
+    {last_lookup && last_lookup.state === "succeeded" && value.state !== "succeeded" &&
+      <p role="status">供應商已回報成功，待原業務模組驗證正式回執。</p>}
+    {value.timeline.length > 0 && <details>
+      <summary>查詢與交接紀錄（{value.timeline.length} 筆）</summary>
+      <ol>{value.timeline.map((item) => <li key={item.id}>
+        {time(item.at)} · {roleLabel[item.actor_role]} · {item.observation ? `查原筆：${stateLabel[item.observation]}` : `交接 ${roleLabel[item.assigned_role ?? ""]}`}
+        {item.reason && ` · ${reasons[item.reason]}`}
+        <small>處理人 {item.actor_id} · 回執 {item.correlation_id}</small>
+      </li>)}</ol>
+    </details>}
+  </>;
+}
+
+function Actions({ api, value, etag, onResult }: {
+  api: RecoveryApi; value: CaseDetail; etag: string; onResult: (message: string) => void;
+}) {
+  const [reason, setReason] = useState<Reason | "">("");
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState<{ key: string; input: Input } | null>(null);
+  const [error, setError] = useState("");
+  if (!value.allowed_actions.length) return null;
+
+  async function send(input: Input, key: string) {
+    if (busy || !etag) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.act(value.kind, value.id, input, etag, key);
+      setRetry(null);
+      onResult(input.action === "handoff" && result.responsible_role
+        ? `已記錄交接給${roleLabel[result.responsible_role]}。`
+        : "已查詢原筆，請核對供應商觀察與原業務狀態。");
+    } catch (failure) {
+      if (failure instanceof RecoveryProblem && failure.status === 412) {
+        onResult("案件已有更新，請核對新版本後再操作。");
+      } else {
+        setRetry(!(failure instanceof RecoveryProblem) || failure.status >= 500 ? { input, key } : null);
+        setError(errorText(failure));
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="recovery-actions">
+    {value.allowed_actions.includes("query_original") && <button type="button" disabled={busy || !!retry}
+      onClick={() => void send({ action: "query_original" }, idempotencyKey("lookup-original"))}>查詢原始結果</button>}
+    {value.allowed_actions.includes("handoff") && <form onSubmit={(event) => {
+      event.preventDefault();
+      if (reason && !retry) void send({ action: "handoff", reason }, idempotencyKey("recovery-handoff"));
+    }}>
+      <label>交接給{roleLabel[nextRole[value.kind]]}
+        <select required value={reason} disabled={busy || !!retry} onChange={(event) => setReason(event.target.value as Reason | "")}>
+          <option value="">選擇交接原因</option>
+          {Object.entries(reasons).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+        </select>
+      </label>
+      <button type="submit" disabled={busy || !!retry || !reason}>開啟人工核對</button>
+    </form>}
+    {busy && <p role="status">正在處理…</p>}
+    {error && <p role="alert">{error}</p>}
+    {retry && <button type="button" disabled={busy} onClick={() => void send(retry.input, retry.key)}>重試同一筆操作</button>}
+  </div>;
+}
