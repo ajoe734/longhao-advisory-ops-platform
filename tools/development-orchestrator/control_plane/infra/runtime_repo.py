@@ -38,6 +38,8 @@ def default_state() -> dict[str, Any]:
         "provider_pause_schema": 3,
         "deadlock_recovery": {},
         "failure_streaks": {},
+        # Reloading the runtime must not restart every unchanged evidence wait.
+        "progress_streaks": {},
         "chair_reassignment_guards": {},
         "governance_escalations": {},
         "dispatch_pauses": [],
@@ -116,6 +118,8 @@ def migrate_state(raw: dict[str, Any] | None) -> dict[str, Any]:
     if not isinstance(state.get("deadlock_recovery"), dict):
         state["deadlock_recovery"] = {}
     state.setdefault("failure_streaks", {})
+    if not isinstance(state["progress_streaks"], dict):
+        state["progress_streaks"] = {}
     state.setdefault("chair_reassignment_guards", {})
     state.setdefault("dispatch_pauses", [])
     state.setdefault("disk_guard", {})

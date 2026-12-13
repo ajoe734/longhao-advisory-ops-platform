@@ -2104,9 +2104,6 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
         )
     if not required_acceptance(task) or acceptance_complete(task):
         raise SystemExit("Merged acceptance resume requires outstanding required acceptance evidence")
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, dict) or request.get("state") != "declined"):
-        raise SystemExit("Merged acceptance resume cannot override an acceptance review request")
     if parse_json_env("TASK_RESUME_ACCEPTANCE_IDENTITY_JSON") != identity:
         raise SystemExit("Merged candidate identity changed before acceptance resume")
     try:
@@ -2128,10 +2125,11 @@ def validate_merged_acceptance_resume(state: dict[str, Any], task: dict[str, Any
     ):
         raise SystemExit("Merged acceptance resume cannot bypass an unfinished unblock helper")
     fingerprint, open_count = open_blocker_fingerprint(state.get("blockers"), task_id)
-    # Zero or one: with zero nothing is resolved and historical blockers stay
-    # untouched; the exact fingerprint below still binds the observation.
-    if open_count > 1:
-        raise SystemExit("Merged acceptance resume allows at most one open blocker")
+    # Legacy zero/single observations bind the whole set by fingerprint.
+    # The Supervisor sends the exact count only after verifying each blocker.
+    observed_count = os.environ.get("TASK_RESUME_OPEN_BLOCKER_COUNT")
+    if (open_count > 1 or observed_count is not None) and observed_count != str(open_count):
+        raise SystemExit("Merged acceptance resume requires the exact open blocker count")
     if os.environ.get("TASK_RESUME_BLOCKER_FINGERPRINT", "").strip() != fingerprint:
         raise SystemExit("Open blockers changed after the Supervisor observation")
 

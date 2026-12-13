@@ -35,6 +35,7 @@ from control_plane.domain.dispatch_policy import (
     DispatchDecision as DomainDispatchDecision,
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
+    acceptance_review_snapshot,
     build_dispatch_event as build_domain_dispatch_event,
     material_task_fingerprint,
     pending_acceptance_review,
@@ -1482,6 +1483,13 @@ def attach_workspace_metadata(
     task_payload = task_payload if isinstance(task_payload, dict) else {}
     review_request = task_payload.get("acceptance_review_request")
     acceptance_review_notice = ""
+    if request.metadata.get("dispatch_access") == "evidence_only" and not is_reviewer:
+        acceptance_review_notice = (
+            "\nAcceptance evidence only. The original write scopes are historical. "
+            "Do not edit product sources, create a candidate, or grant approval. "
+            f"Verify the exact merged SHA {request.metadata['dispatch_merge_sha']} "
+            "and record only observed evidence via the task CLI. Request review for source defects.\n"
+        )
     if is_reviewer and isinstance(review_request, dict) and review_request.get("state") == "pending":
         snapshot = {key: review_request[key] for key in (
             "task_id", "candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha", "reviewer"
@@ -2213,20 +2221,45 @@ def start_worker_for_request(
     attempt_count: int,
     event_id_for_log: str | None,
     parent_run_id: str | None = None,
+    due_retry_parent: dict[str, Any] | None = None,
     retry_count: int = 0,
     delivery_mode_override: str | None = None,
     activity_type: str = "worker_started",
     activity_message: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     agent = agent_config_for(config, request.agent_id)
+
+    def original_task_available() -> bool:
+        # Rotation and fallback also use parent_run_id. Only retry_due_workers
+        # supplies the actual attempt whose backoff has expired.
+        workers = state.get("workers") or {}
+        if due_retry_parent is not None and (
+            not parent_run_id or workers.get(parent_run_id) is not due_retry_parent
+            or due_retry_parent.get("run_id") != parent_run_id
+            or due_retry_parent.get("status") != "retry_backoff"
+            or due_retry_parent.get("task_id") != request.task_id
+            or due_retry_parent.get("agent_id") != agent["id"]
+            or not queue_event_id or due_retry_parent.get("queue_event_id") != queue_event_id
+        ):
+            return False
+        return not any(
+            worker is not due_retry_parent and worker.get("task_id") == request.task_id and is_active_worker(worker)
+            for worker in workers.values()
+        )
+
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
+    # A retry can retain metadata from an earlier phase. Derive access anew.
+    for name in ("dispatch_access", "dispatch_merge_sha"):
+        request_metadata.pop(name, None)
     acceptance_review_dispatch = False
+    acceptance_owner_dispatch = request.reason == "acceptance_ready_dispatch"
+    evidence_snapshot = None
     if request.task_id and role:
         task_map = task_index_from_status(config, load_status(config))
         task = task_map.get(request.task_id)
         snapshot_task = request_metadata.get("task") or {}
-        if task is None and snapshot_task.get("acceptance_review_request") is not None:
+        if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None):
             return False, "dispatch_acceptance_review_changed", None
         if task is not None:
             target = display_name_for(config, agent["id"])
@@ -2236,9 +2269,12 @@ def start_worker_for_request(
                                           for key in ("candidate_sha", "candidate_generation")):
                 return False, "dispatch_candidate_changed", None
             review_request = snapshot_task.get("acceptance_review_request")
-            if role == "owner" and request.reason == "acceptance_ready_dispatch" and task.get("acceptance_review_request") is not None:
+            if acceptance_owner_dispatch:
                 decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
-                if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
+                if (decision is None or decision.reason.value != request.reason or decision.target_agent != target
+                        or review_request != task.get("acceptance_review_request")
+                        or any(snapshot_task.get(k) != task.get(k) for k in
+                               ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha"))):
                     return False, "dispatch_acceptance_review_changed", None
             if role == "reviewer" and (task.get("status") == "acceptance" or (
                     isinstance(review_request, dict) and review_request.get("state") == "pending")):
@@ -2248,10 +2284,17 @@ def start_worker_for_request(
                 if (current_request is None or review_request != current_request or decision is None
                         or decision.reason.value != request.reason or decision.target_agent != target):
                     return False, "dispatch_acceptance_review_changed", None
-                if any(w.get("task_id") == request.task_id and is_active_worker(w)
-                       for w in (state.get("workers") or {}).values()):
+                if not original_task_available():
                     return False, "dispatch_original_task_active", None
                 acceptance_review_dispatch = True
+            if acceptance_owner_dispatch or acceptance_review_dispatch:
+                evidence_snapshot = acceptance_review_snapshot(task)
+                # The queued task carries source identity. Only the live board
+                # can confirm that CI still permits evidence-only access.
+                if due_retry_parent is not None and evidence_snapshot is None:
+                    return False, "dispatch_acceptance_review_changed", None
+                if evidence_snapshot:
+                    request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=task["merge_sha"])
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
@@ -2341,20 +2384,19 @@ def start_worker_for_request(
             or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
             or task_branch != task_payload.get("candidate_sha")):
         return False, "reviewer_workspace_unavailable:acceptance_review_requires_pinned_workspace", None
-    if acceptance_review_dispatch:
+    if acceptance_owner_dispatch or acceptance_review_dispatch:
         # Provisioning can fetch/create a worktree. Revalidate immediately at
         # delivery so a request resolved/reassigned during that I/O cannot run.
         current_map = task_index_from_status(config, load_status(config))
         current_task = current_map.get(request.task_id) or {}
-        current_request = pending_acceptance_review(current_task)
         current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
-        if (current_request is None or current_request != task_payload.get("acceptance_review_request")
+        if (current_task.get("acceptance_review_request") != task_payload.get("acceptance_review_request")
+                or acceptance_review_snapshot(current_task) != evidence_snapshot
                 or current_decision is None or current_decision.reason.value != request.reason
                 or current_decision.target_agent != request.metadata["dispatch_agent"]
-                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, "reviewer")):
+                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, role)):
             return False, "dispatch_acceptance_review_changed", None
-        if any(w.get("task_id") == request.task_id and is_active_worker(w)
-               for w in (state.get("workers") or {}).values()):
+        if not original_task_available():
             return False, "dispatch_original_task_active", None
     if (
         role == "reviewer"
@@ -4875,7 +4917,9 @@ def consume_progress_outcome(
     )
     # Only a first consumption extends the streak; an exact replay must not.
     if consumed and state is not None and task:
-        streak = record_progress_streak(state, worker, material_task_fingerprint(task, task_map or {}), current)
+        fingerprint = material_task_fingerprint(task, task_map or {})
+        worker["progress_fingerprint"] = fingerprint
+        streak = record_progress_streak(state, worker, fingerprint, current)
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
@@ -4977,6 +5021,7 @@ def retry_due_workers(
             attempt_count=int(worker.get("attempt_count", 0)) + 1,
             event_id_for_log=worker.get("queue_event_id"),
             parent_run_id=worker["run_id"],
+            due_retry_parent=worker,
             retry_count=int(worker.get("retry_count", 0)),
             activity_type="worker_retried",
             activity_message=f"Worker retry launched after backoff from {worker['run_id']}",
@@ -6481,8 +6526,8 @@ def candidate_ci_recovery_requested(record: dict[str, Any]) -> bool:
 def merged_acceptance_resume_ready(record: dict[str, Any]) -> bool:
     """Structurally explicit-positive: the record carries an eligible
     merged-acceptance context (reviewed, same-SHA green, merged, outstanding
-    required keys, no live acceptance request or open helper, exactly one
-    open blocker, no external gate or release hold). No free text is inspected."""
+    required keys, no live acceptance request or open helper, a verified blocker
+    set, no external gate or release hold). No free text is inspected."""
     return isinstance(record.get("merged_acceptance_resume"), dict)
 
 
@@ -8489,7 +8534,9 @@ def apply_chair_candidate_ci_resume_action(
     return True
 
 
-def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
+def merged_acceptance_resume_context(
+    status: dict[str, Any], task: dict[str, Any], *, verified_blockers: tuple[str, int] | None = None,
+) -> dict[str, Any] | None:
     """Structural eligibility for the Supervisor merged-acceptance resume.
 
     Separate from candidate_ci_recovery_context: the candidate is already
@@ -8505,9 +8552,6 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     # outstanding required keys, no live acceptance-review request, no open helper.
     if not set(identity["required_acceptance"]) - set(identity["recorded_acceptance"]):
         return None
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, dict) or request.get("state") != "declined"):
-        return None
     task_id = str(task.get("id") or "")
     if any(
         isinstance(row, dict) and row.get("task_class") == "unblock"
@@ -8515,12 +8559,10 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
         for row in status.get("tasks", []) or []
     ):
         return None
-    # Zero or one open blocker: a merged candidate whose runtime evidence has
-    # landed may carry no open blocker at all. The exact fingerprint (the
-    # empty-set digest for zero) still binds the Chair's view to both rereads;
-    # two or more stay rejected. candidate_ci_recovery_context keeps exactly one.
+    # A single-reason Chair action cannot clear other outstanding obligations.
+    # A Supervisor verifying each row can submit the full digest and count.
     fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), task_id)
-    if open_count > 1:
+    if (open_count > 1 or verified_blockers is not None) and verified_blockers != (fingerprint, open_count):
         return None
     return {
         "identity": identity,
@@ -8597,7 +8639,8 @@ def apply_chair_merged_acceptance_resume_action(
 
 
 def apply_supervisor_merged_acceptance_resume(
-    config: dict[str, Any], task_id: str, reason: str, *, chair_observation: dict[str, Any] | None = None
+    config: dict[str, Any], task_id: str, reason: str, *, chair_observation: dict[str, Any] | None = None,
+    verified_blockers: tuple[str, int] | None = None,
 ) -> bool:
     """Supervisor authority: return a blocked, already merged task to acceptance.
 
@@ -8622,7 +8665,9 @@ def apply_supervisor_merged_acceptance_resume(
     }
     if not dependencies_satisfied(task, task_map, dependency_done_statuses):
         return False
-    context = merged_acceptance_resume_context(status, task)
+    if chair_observation is not None and verified_blockers is not None:
+        return False
+    context = merged_acceptance_resume_context(status, task, verified_blockers=verified_blockers)
     if context is None:
         return False
     if chair_observation is not None and not merged_acceptance_observation_matches(context, chair_observation):
@@ -8638,6 +8683,7 @@ def apply_supervisor_merged_acceptance_resume(
             "TASK_RESUME_BASIS": MERGED_RUNTIME_ACCEPTANCE_READY,
             "TASK_RESUME_ACCEPTANCE_IDENTITY_JSON": json.dumps(identity),
             "TASK_RESUME_BLOCKER_FINGERPRINT": context["blocker_fingerprint"],
+            "TASK_RESUME_OPEN_BLOCKER_COUNT": str(context["open_blockers"]),
             "TASK_RESUME_DEPENDS_ON_JSON": json.dumps(list(task.get("depends_on") or [])),
             "TASK_RESUME_DEPENDENCY_DONE_STATUSES": json.dumps(sorted(dependency_done_statuses)),
         },
@@ -9198,7 +9244,13 @@ def dispatch_ready_tasks(
                 task_id = str(task.get(task_id_field) or "")
                 if not task_id:
                     continue
-                if redispatch_is_deferred(state.get("workers", {}), task_id, target_agent):
+                # Hash only a task for which an earlier attempt still owns a timer.
+                # Changes in evidence, scope, identity or dependencies are actionable;
+                # progress notes alone are not.
+                if redispatch_is_deferred(
+                    state.get("workers", {}), task_id, target_agent,
+                    current_fingerprint=lambda: material_task_fingerprint(task, task_map),
+                ):
                     continue
                 task_status = str(task.get("status") or "").lower()
                 task_owner = task.get(owner_field)
@@ -9206,7 +9258,9 @@ def dispatch_ready_tasks(
 
                 if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
                     continue
-                if pending_acceptance_review(task) and (task_id in active_task_ids or task_id in pending_task_ids):
+                if task_status == "acceptance" and (task_id in active_task_ids or task_id in pending_task_ids):
+                    continue
+                if task.get("non_dispatchable") or task.get("dispatch_hold_reason"):
                     continue
                 if not task_is_dispatch_eligible_for_agent(task, target_agent):
                     continue
