@@ -451,6 +451,28 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 self.assertFalse(runtime.retry_due_workers(self.config, state, {}, due))
                 self.assertEqual(deliver.call_count, 2)
 
+    def test_due_owner_retry_rechecks_prior_wait_and_releases_stale_event(self):
+        with self.scheduled_acceptance_retry("owner") as (task, state, due, deliver, provision):
+            parent = state["workers"]["first"]
+            record = runtime.queue_status(state, parent["queue_event_id"])
+            record["status"] = "started"
+            # New evidence allowed the first attempt, but it failed before reporting progress.
+            prior = deepcopy(task)
+            prior["acceptance_evidence"]["previous_gate"] = "A"
+            previous = dict(run_id="previous", task_id=task["id"], agent_id="codex2", status="running")
+            state["workers"]["previous"] = previous
+            self.assertTrue(runtime.consume_progress_outcome(
+                self.config, previous, {"outcome": "progress"}, now=due - timedelta(seconds=30),
+                state=state, task=prior))
+            provision.side_effect = lambda *_: task.update(prior) or mock.DEFAULT
+            with mock.patch.object(worker_lifecycle, "datetime") as clock:
+                clock.now.return_value = due
+                self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+            self.assertEqual(provision.call_count, 2)
+            deliver.assert_called_once()
+            self.assertFalse(runtime.is_active_worker(parent))
+            self.assertIn(record["status"], {"completed", "failed"})
+
     def test_parent_id_alone_cannot_bypass_acceptance_exclusion(self):
         for role in ("owner", "reviewer"):
             with self.subTest(role=role), self.scheduled_acceptance_retry(role) as (_, state, _, deliver, _):
@@ -559,6 +581,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             ("queued", 10, "B", True),
             ("queued", 10.5, "A", False),
             ("queued", 11, "A", False),
+            ("capacity", 119.5, "A", False),
             ("workspace", 11, "A", False),
             ("workspace", 11, "C", True),
             ("workspace", 120, "A", True),
@@ -605,12 +628,18 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 config, previous, {"outcome": "progress"}, now=Clock.now(), state=state, task=task))
             runtime_repo.save_runtime_state(config, state)
 
-            elapsed = 10
+            elapsed = 119 if phase == "capacity" else 10
             state = runtime_repo.load_runtime_state(config)
             publish("B")
             self.assertTrue(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
             event, = runtime.load_event_queue(config)
-            if phase == "queued":
+            if phase == "capacity":
+                # The capacity retry is later than the original evidence deadline.
+                state["resource_guard"]["memory_pressure_some_avg10"] = 90
+                self.assertTrue(runtime.process_queue(config, state, {}))
+                self.assertEqual(runtime.queue_status(state, event["event_id"])["status"], "waiting_capacity")
+                state["resource_guard"].clear()
+            if phase in ("queued", "capacity"):
                 elapsed = second
                 publish(receipt)
             self.assertTrue(runtime.process_queue(config, state, {}))
@@ -620,7 +649,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 self.assertFalse(runtime.outstanding_delivery_indexes(config, state)[1])
                 # Leave the old event on disk. It must neither run nor reserve the task on reload.
                 runtime_repo.save_runtime_state(config, state)
-                elapsed = 119
+                elapsed = 119.9
                 state = runtime_repo.load_runtime_state(config)
                 self.assertFalse(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
                 self.assertFalse(runtime.process_queue(config, state, {}))
