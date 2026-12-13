@@ -172,6 +172,185 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             self.assertEqual(deliver.call_count, 1)
             self.assertEqual(parent["last_error"], "dispatch_acceptance_review_changed")
 
+    @contextmanager
+    def development_attempt(self, status, retry, *, before=None, during=None):
+        """Drive the queue or its due retry, interleaving a board change with real provisioning."""
+        task = {key: self.task[key] for key in ("id", "owner", "reviewer", "title", "phase", "artifacts",
+                                                "acceptance", "depends_on", "last_update", "eligible_agents")}
+        task.update(status=status, next="Develop", required_acceptance=["operational_acceptance_sha"],
+                    execution_branch="codex2/c123")
+        self.seed_board(task)
+        Path(self.config["paths"]["event_queue"]).unlink(missing_ok=True)
+        state = {"workers": {}, "queue": {"events": {}}}
+        self.assertTrue(runtime.dispatch_ready_tasks(self.config, state, {"providers": {}}))
+        event, = runtime.load_event_queue(self.config)
+        reason = "owned_in_progress_dispatch" if status == "in_progress" else "owned_ready_dispatch"
+        self.assertEqual(event["reason"], reason)
+        provision = runtime.ensure_execution_workspace
+
+        def workspace(*args):
+            result = provision(*args)
+            if self.config["branch_strategy"]["worker_worktrees"]["enabled"]:
+                self.assertIn(result[3], {"created_worktree", "existing_worktree"})
+            if during:
+                during()
+            return result
+
+        with mock.patch.object(runtime, "build_adapter") as adapter:
+            deliver = adapter.return_value.deliver
+            deliver.side_effect = [
+                DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id=run_id)
+                for run_id in ("dev", "second")
+            ]
+            if retry:
+                self.assertTrue(runtime.process_queue(self.config, state, {}))
+                parent = state["workers"]["dev"]
+                runtime.schedule_worker_retry(self.config, parent, "synthetic transient")
+                due = datetime.fromisoformat(parent["next_retry_at"].replace("Z", "+00:00"))
+                deliver.reset_mock()
+            if before:
+                before()
+            with mock.patch.object(runtime, "ensure_execution_workspace", side_effect=workspace) as prepare:
+                if retry:
+                    self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+                else:
+                    self.assertTrue(runtime.process_queue(self.config, state, {}))
+            yield state, runtime.queue_status(state, event["event_id"]), deliver, prepare
+
+    def test_development_dispatch_rejects_phase_change_and_requeues_merged_evidence(self):
+        self.git(self.root, "init", "-b", "dev")
+        self.git(self.root, "commit", "--allow-empty", "-m", "candidate")
+        sha = self.git(self.root, "rev-parse", "HEAD")
+        merge = self.task["merge_sha"]
+
+        def command(name, actor, *args, **env):
+            result = run_task_board_command(self.config, name, [self.task["id"], *args],
+                                            environ={"AI_NAME": actor, **env})
+            self.assertTrue(result.ok, result.error)
+
+        def integrate():
+            command("handoff", "Codex2", "Codex", "Review", CANDIDATE_SHA=sha, CANDIDATE_BRANCH="codex2/c123")
+            command("approve", "Codex", "Approved", REVIEWED_SHA=sha)
+
+        def reconcile():
+            command("reconcile-candidate", "Supervisor", CANDIDATE_HEAD_SHA=sha,
+                    CANDIDATE_CI_STATUS="success", MERGE_SHA=merge)
+
+        def accept():
+            integrate()
+            reconcile()
+
+        for status in ("in_progress", "todo"):
+            for retry, timing in ((False, "before"), (False, "during"), (True, "before"),
+                                  (True, "during"), (True, "integrating")):
+                before, during = {"before": (accept, None), "during": (None, accept),
+                                  "integrating": (integrate, reconcile)}[timing]
+                with (self.subTest(status=status, retry=retry, timing=timing),
+                      self.development_attempt(status, retry, before=before, during=during) as attempt):
+                    state, record, deliver, prepare = attempt
+                    self.assertEqual(deliver.call_count, 0)
+                    self.assertEqual(prepare.call_count, int(timing == "during"))
+                    if retry:
+                        parent = state["workers"]["dev"]
+                        self.assertEqual((parent["status"], parent["last_error"]),
+                                         ("failed", "dispatch_acceptance_review_changed"))
+                    if not retry and timing == "before":
+                        self.assertEqual(record["skip_reason"], "stale_dispatch_event")
+                    else:
+                        self.assertEqual(record["status"], "failed")
+                    if timing == "integrating":
+                        self.assertEqual(runtime.load_status(self.config)["tasks"][0]["status"], "integrating")
+                        reconcile()
+                    self.assertEqual(runtime.load_status(self.config)["tasks"][0]["status"], "acceptance")
+                    self.assertTrue(runtime.dispatch_ready_tasks(self.config, state, {"providers": {}}))
+                    self.assertTrue(runtime.process_queue(self.config, state, {}))
+                    deliver.assert_called_once()
+                    request = deliver.call_args.args[0]
+                    self.assertEqual(request.reason, "acceptance_ready_dispatch")
+                    self.assertEqual(request.metadata["dispatch_access"], "evidence_only")
+                    self.assertEqual(request.metadata["dispatch_merge_sha"], merge)
+                    self.assertEqual(request.metadata["dispatch_candidate_sha"], sha)
+                    self.assertIn("Acceptance evidence only", request.message)
+                    self.assertIn(merge, request.message)
+
+    def test_development_dispatch_rechecks_locked_phases_and_assignment(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        for change in ({"status": "review"}, {"status": "integrating"}, {"status": "done"},
+                       {"status": "acceptance"}, {"status": "blocked"}, {"dispatch_hold_reason": "operator"},
+                       {"non_dispatchable": True}, {"owner": "Gemini"},
+                       {"eligible_agents": {"owner": [], "reviewer": ["Codex"]}},
+                       {"id": "other"}):
+            def update():
+                self.seed_board({**runtime.load_status(self.config)["tasks"][0], **change})
+
+            for retry, timing in ((True, "before"), (False, "during"), (True, "during")):
+                with (self.subTest(change=change, retry=retry, timing=timing),
+                      self.development_attempt("in_progress", retry, **{timing: update}) as attempt):
+                    state, record, deliver, prepare = attempt
+                    self.assertEqual(deliver.call_count, 0)
+                    self.assertEqual(prepare.call_count, int(timing == "during"))
+                    self.assertEqual(record["status"], "failed")
+                    if retry:
+                        self.assertEqual(state["workers"]["dev"]["status"], "failed")
+                        later = datetime.now(timezone.utc) + timedelta(days=1)
+                        self.assertFalse(runtime.retry_due_workers(self.config, state, {}, later))
+                    self.assertFalse(runtime.process_queue(self.config, state, {}))
+
+    def test_development_dispatch_cannot_treat_locked_phases_as_configured_owner_work(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        locked = ["review", "integrating", "acceptance", "done"]
+        self.config["ready_dispatcher"].update(owned_statuses=locked, review_statuses=["custom_review"],
+                                               acceptance_statuses=["custom_uat"])
+        for status in locked:
+            def lock():
+                self.seed_board({**runtime.load_status(self.config)["tasks"][0], "status": status})
+
+            with self.subTest(status=status), self.development_attempt("in_progress", True, before=lock) as attempt:
+                state, _, deliver, prepare = attempt
+                self.assertEqual(state["workers"]["dev"]["status"], "failed")
+                prepare.assert_not_called()
+                self.assertEqual(deliver.call_count, 0)
+
+    def test_development_dispatch_keeps_first_and_retry_in_development(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        for status in ("in_progress", "todo", "backlog"):
+            for retry in (False, True):
+                with self.subTest(status=status, retry=retry), self.development_attempt(status, retry) as attempt:
+                    state, _, deliver, prepare = attempt
+                    prepare.assert_called_once()
+                    deliver.assert_called_once()
+                    request = deliver.call_args.args[0]
+                    self.assertNotIn("dispatch_access", request.metadata)
+                    self.assertNotIn("dispatch_merge_sha", request.metadata)
+                    self.assertNotIn("Acceptance evidence only", request.message)
+                    if retry:
+                        self.assertEqual(state["workers"]["dev"]["status"], "retried")
+
+    def test_development_dispatch_retry_after_owner_starts_a_ready_task(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+
+        def start():
+            result = run_task_board_command(self.config, "start", [self.task["id"], "Started"],
+                                            environ={"AI_NAME": "Codex2"})
+            self.assertTrue(result.ok, result.error)
+
+        with self.development_attempt("todo", True, before=start) as (state, _, deliver, _):
+            self.assertEqual(runtime.load_status(self.config)["tasks"][0]["status"], "in_progress")
+            self.assertEqual(state["workers"]["dev"]["status"], "retried")
+            deliver.assert_called_once()
+            self.assertNotIn("dispatch_access", deliver.call_args.args[0].metadata)
+
+    def test_development_dispatch_direct_call_without_board_or_queue(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        request = self.request({"id": self.task["id"]}, "codex2", "owned_ready_dispatch")
+        with mock.patch.object(runtime, "build_adapter") as adapter:
+            adapter.return_value.deliver.return_value = DeliveryResult(
+                True, "codex", "codex2", "codex", True, False, run_id="dev")
+            started, error, _ = runtime.start_worker_for_request(
+                self.config, {"workers": {}}, {}, request, queue_event_id=None, attempt_count=1, event_id_for_log=None)
+            self.assertTrue(started, error)
+            adapter.return_value.deliver.assert_called_once()
+
     def test_owner_rechecks_ci_and_report_mode_after_workspace_io(self):
         candidate = acceptance_task()
         for task, change in ((candidate, {"ci_status": "running"}), (candidate, {"ci_status": "queued"}),
