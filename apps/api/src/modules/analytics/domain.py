@@ -187,3 +187,15 @@ class EconomyInput:
 class Facts(Protocol):
     def metric(self, tenant: str, identifier: str, period: Period, actor: str) -> Dataset: ...
     def economy(self, tenant: str, period: Period) -> EconomyInput: ...
+
+
+@dataclass(frozen=True)
+class CostStatement:
+    """Period-scoped synthetic provider input, never populated by HTTP parameters."""
+    tenant: str
+    start: date
+    end: date
+    recorded_at: datetime
+    version: str
+    active_service_ids: frozenset[str]
+    costs: tuple[CostInput, ...]

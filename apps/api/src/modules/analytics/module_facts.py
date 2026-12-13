@@ -8,9 +8,15 @@ from uuid import UUID
 from typing import Any, Callable
 
 from .domain import (
-    DELIVERY, FINANCE, ZERO, Dataset, EconomyInput, Evidence, LedgerRow,
+    CHAINS, DELIVERY, FINANCE, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
     Period, Sample, local_date_time,
 )
+
+SERVICE_CHAIN = {
+    "model_signal_subscription": "online_model",
+    "RESEARCH_ACCESS": "standard_advisory",
+    "dedicated_member_portfolio": "guided_member",
+}
 
 MISSING = {
     "eligible_match_rate": "尚未整合具有完成評估和合資格選項的 Matching 投影。",
@@ -62,6 +68,9 @@ class ModuleFacts:
         if identifier in {"same_source_upgrade_rate", "rule_conversion_rate", "renewal_rate"}:
             return self._read(tenant, "M10", lambda state: self._crm(state, tenant, identifier, period)) or self._absent("M10")
         if identifier == "service_cost_per_customer":
+            statement = self._statement(tenant, period)
+            if statement:
+                return self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
             return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
         if identifier == "audit_evidence_time" and self.store is not None:
             return self._audit(tenant, actor, period)
@@ -344,37 +353,113 @@ class ModuleFacts:
                 rows.append(Sample(start.id, start.finished_at, ZERO, ZERO, (ref,), state="pending"))
         return Dataset("m09-original-lookup-v1", tuple(rows))
 
+    def _statement(self, tenant, period):
+        world = self.world()
+        if world is None or world.tenant_id != tenant or "M14" not in world.modules:
+            return None
+        statement = world.modules["M14"].services.get("analytics_cost_statement")
+        if (isinstance(statement, CostStatement) and statement.tenant == tenant
+                and (statement.start, statement.end) == (period.start, period.end)
+                and statement.version and statement.recorded_at <= period.as_of):
+            return statement
+        return None
+
+    @staticmethod
+    def _unit_cost(state, tenant, period, statement):
+        from .service import CATEGORIES, allocate, period_costs
+
+        costs, conflict = period_costs(statement.costs, period)
+        version = statement.version
+        if (conflict or {c.category for c in costs} != set(CATEGORIES)
+                or any(c.currency != "TWD" or not period.contains(c.at) for c in statement.costs)):
+            return Dataset(version, gaps=("期間成本來源不完整或相互衝突。",))
+        try:
+            splits = [(cost, allocate(cost)) for cost in costs]
+        except ValueError:
+            return Dataset(version, gaps=("分攤金額或權重無效。",))
+        members = defaultdict(dict)
+        seen = set()
+        for invoice in scoped(state.invoices, tenant):
+            snapshot = state.contracts.get((tenant, invoice.contract_id))
+            if (not snapshot or not snapshot.accepted or snapshot.customer_id != invoice.customer_id
+                    or not snapshot.effective_at or snapshot.effective_at > period.as_of
+                    or invoice.created_at > period.as_of or invoice.status == "void"):
+                continue
+            for line in invoice.lines:
+                start = max(snapshot.effective_at, local_date_time(line.service_period_start))
+                end = local_date_time(line.service_period_end)
+                for stop in (snapshot.terminated_at, snapshot.service_ends_at, snapshot.ended_services.get(line.contract_service_id)):
+                    if stop:
+                        end = min(end, stop)
+                if start > period.as_of or max(start, local_date_time(period.start)) >= min(end, local_date_time(period.end)):
+                    continue
+                chain = SERVICE_CHAIN.get(line.service_code)
+                if not chain:
+                    return Dataset(version, gaps=("服務代碼尚未映射。",))
+                seen.add(line.contract_service_id)
+                members[chain][invoice.customer_id] = Evidence("M14", "active_contract_service",
+                                                              line.contract_service_id, start, version)
+        if seen != statement.active_service_ids or set(members) != set(CHAINS):
+            return Dataset(version, gaps=("成本清冊與期間有效服務戶未核對。",))
+        samples = []
+        for chain in CHAINS:
+            refs = tuple(members[chain].values()) + tuple(c.evidence for c, split in splits if chain in split)
+            amount = sum((split.get(chain, ZERO) for _, split in splits), ZERO)
+            samples.append(Sample(chain, max(local_date_time(period.start), min(c.at for c in costs)),
+                                  amount, Decimal(len(members[chain])), refs, chain, detail_roles=FINANCE))
+        return Dataset(version, tuple(samples))
+
     def economy(self, tenant: str, period: Period) -> EconomyInput:
-        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period))
+        statement = self._statement(tenant, period)
+        result = self._read(tenant, "M14", lambda state: self._ledger(state, tenant, period, statement))
         return result if result is not None else EconomyInput((), (), ("M14 財務來源尚未提供。",), frozenset())
 
     @staticmethod
-    def _ledger(state, tenant, period):
+    def _ledger(state, tenant, period, statement):
         rows = []
-        gaps = ["缺少跨服務鏈映射、有效服務戶、已歸集成本、預收餘額及實際獎金發放投影。"]
+        gaps = list(ModuleFacts._unit_cost(state, tenant, period, statement).gaps) if statement else ["尚缺同期間成本及有效服務戶清冊。"]
+        invoices = {}
+        services = {}
+        payments = {}
+        for invoice in scoped(state.invoices, tenant):
+            if invoice.created_at > period.as_of or invoice.status == "void":
+                continue
+            chains = set()
+            for line in invoice.lines:
+                chain = SERVICE_CHAIN.get(line.service_code)
+                key = (invoice.contract_id, line.contract_service_id)
+                if services.setdefault(key, chain) != chain:
+                    gaps.append("契約服務對應多條服務鏈。")
+                    services[key] = None
+                chains.add(chain)
+            invoices[(invoice.id, invoice.customer_id)] = next(iter(chains)) if len(chains) == 1 else None
         for item in scoped(state.invoices, tenant):
             at = local_date_time(item.invoice_date)
             if item.created_at <= period.as_of and period.contains(at) and item.status != "void":
-                rows.append(LedgerRow("receivable", item.id, at, item.total_amount, item.currency, record("M14", "invoice", item)))
+                rows.append(LedgerRow("receivable", item.id, at, item.total_amount, item.currency, record("M14", "invoice", item),
+                                      invoices.get((item.id, item.customer_id))))
         for item in scoped(state.payments, tenant):
+            payments[item.id] = invoices.get((item.invoice_id, item.customer_id))
             if item.paid_at and period.contains(item.paid_at):
                 rows.append(LedgerRow("collected", item.id, item.paid_at, item.amount, item.currency,
-                                      record("M14", "confirmed_payment", item, item.paid_at)))
+                                      record("M14", "confirmed_payment", item, item.paid_at), payments[item.id]))
         for item in scoped(state.settlements, tenant):
-            if period.contains(item.settled_at):
+            if item.created_at <= period.as_of and period.contains(item.settled_at):
                 ref = record("M14", "settlement", item, item.settled_at)
-                rows.append(LedgerRow("settled", item.id, item.settled_at, item.net_amount, item.currency, ref))
-                rows.append(LedgerRow("psp_fee", item.id, item.settled_at, item.fee_amount, item.currency, ref))
+                rows.append(LedgerRow("settled", item.id, item.settled_at, item.net_amount, item.currency, ref, payments.get(item.payment_id)))
+                rows.append(LedgerRow("psp_fee", item.id, item.settled_at, item.fee_amount, item.currency, ref, payments.get(item.payment_id)))
         for item in scoped(state.revenue_recognitions, tenant):
             if period.contains(item.recognized_at):
                 rows.append(LedgerRow("recognized", item.id, item.recognized_at, item.untaxed_amount, item.currency,
                                       Evidence("M14", "posted_revenue", item.id, item.recognized_at, item.policy_version,
-                                               "/finance/revenue", FINANCE)))
+                                               "/finance/revenue", FINANCE),
+                                      services.get((item.contract_id, item.contract_service_id))))
         for item in scoped(state.refunds, tenant):
             if item.confirmed_at and item.approved_amount is not None and period.contains(item.confirmed_at):
                 rows.append(LedgerRow("refunded", item.id, item.confirmed_at, item.approved_amount, item.currency,
                                       record("M14", "confirmed_refund", item, item.confirmed_at,
-                                             link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"}))))
+                                             link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"})),
+                                      payments.get(item.original_payment_id)))
         incomplete = any(batch.status in {"rejected", "exceptions"} and batch.created_at <= period.as_of
                          and period.contains(local_date_time(batch.settlement_date)) for batch in scoped(state.settlement_imports, tenant))
         complete = {"receivable", "collected", "recognized", "refunded"}
@@ -382,4 +467,5 @@ class ModuleFacts:
             gaps.append("結算批次仍有差異，入帳淨額及費用等待完整核對。")
         elif any(row.kind == "settled" for row in rows):
             complete.update({"settled", "psp_fee"})
-        return EconomyInput(tuple(rows), (), tuple(gaps), frozenset(complete))
+        return EconomyInput(tuple(rows), statement.costs if statement and not gaps else (), tuple(gaps),
+                            frozenset(complete), "synthetic_cost_statement" if statement else None)

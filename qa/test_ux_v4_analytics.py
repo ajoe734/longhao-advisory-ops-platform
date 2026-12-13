@@ -348,3 +348,94 @@ def test_unknown_repeated_lookup_counts_one_episode(monkeypatch):
     assert read(client, route, operator, **live_period(), as_of=pending["period"]["as_of"])["records"] == pending["records"]
     assert client.get(PATH + route, headers=auth("platform-admin")).status_code == 403
     assert sends == [message.provider_idempotency_key]
+
+
+def test_module_three_chain_postings_reconcile_to_one_cost_statement():
+    """M02 events and cost documents are synthetic. M14 consumes, bills, receives and posts."""
+    from pathlib import Path
+    from longhao_platform.synthetic_seed import TAX_CODE, TAX_MAPPING_VERSION
+    from modules.finance_control.domain import canonical_hash
+    from modules.subscriptions.service import PLANS
+
+    runtime = PlatformRuntime.bootstrap()
+    client = TestClient(create_app(runtime))
+    world = existing_world(runtime)
+    s = Seeder(client, world)
+    finance = world.modules["M14"]
+    s.service("M14", "tax_mappings").approve(world.tenant_id, TAX_CODE, TAX_MAPPING_VERSION)
+    today = s.now.date().isoformat()
+    tomorrow = (s.now + timedelta(days=1)).date().isoformat()
+
+    def project(name, aggregate, payload):
+        path = Path(__file__).parents[1] / "events" / "examples" / (name + ".v1.json")
+        envelope = json.loads(path.read_text())
+        envelope.update(tenant_id=world.tenant_id, event_id=str(uuid4()), aggregate_id=aggregate,
+                        correlation_id=str(uuid4()), idempotency_key=str(uuid4()), occurred_at=iso(s.now),
+                        emitted_at=iso(s.now), payload=payload, payload_sha256=canonical_hash(payload))
+        assert finance.consumer.consume(envelope).status == "applied"
+
+    services = []
+    for plan, untaxed, tax in (("model_signal", "1142.86", "57.14"), ("standard_member", "34285.71", "1714.29"),
+                               ("dedicated_member", "68571.43", "3428.57")):
+        customer, contract, application, service = [str(uuid4()) for _ in range(4)]
+        services.append(service)
+        project("application.company_decided", application, {
+            "application_id": application, "acceptance_id": str(uuid4()), "decision": "accept", "contract_id": contract})
+        project("contract.effective", contract, {
+            "contract_id": contract, "customer_id": customer, "effective_at": iso(s.now), "service_starts_at": iso(s.now),
+            "service_ends_at": iso(s.now + timedelta(days=30))})
+        terms = PLANS[plan].selection()
+        invoice = s.call("finance-operator", "POST", "/finance/invoices", {
+            "customer_id": customer, "contract_id": contract, "invoice_date": today, "due_date": tomorrow,
+            "invoice_type": "service", "lines": [{
+                "contract_service_id": service, "service_code": terms["service_code"], "quantity": 1,
+                "service_period_start": today, "service_period_end": tomorrow,
+                "untaxed_service_amount": {"amount": untaxed, "currency": "TWD"},
+                "tax_amount": {"amount": tax, "currency": "TWD"}, "tax_code": TAX_CODE,
+                "tax_mapping_version": TAX_MAPPING_VERSION}]}).body
+        intent = s.call("finance-operator", "POST", "/finance/payment-intents", {
+            "application_id": application, "invoice_id": invoice["id"], "amount": terms["quoted_price"],
+            "method": "card", "return_route": "application_progress"}).body
+        s.call("payment-adapter", "POST", "/webhooks/payments", {
+            "event_id": str(uuid4()), "provider_transaction_ref": "synthetic-" + intent["id"],
+            "payment_intent_id": intent["id"], "status": "paid", "amount": terms["quoted_price"],
+            "provider_occurred_at": iso(utc_now()), "evidence_asset_id": s.asset("合成入款 " + service).asset_id,
+        }, headers=s.webhook_headers("payment-provider-01"))
+
+    run = s.call("finance-operator", "POST", "/finance/revenue-runs", {
+        "period_start": today, "period_end": tomorrow, "recognition_policy_version": "service_period_straight_line_v1",
+        "cutoff_at": iso(utc_now()), "dry_run": False})
+    s.call("finance-checker", "POST", f"/finance/revenue-runs/{run.body['id']}/approval", {
+        "decision": "approve", "calculation_manifest_sha256": run.body["calculation_manifest_sha256"],
+        "reason_code": "schedule_reconciled", "review_evidence_id": s.asset("合成三鏈收入核對").asset_id,
+    }, etag=run.etag)
+    query = live_period()
+    before = read(client, "/service-economics", "finance-operator", **query)
+    assert before["consolidated"]["recognized"] == "104000" and before["contribution"] is None
+    assert [row["flows"]["collected"] for row in before["chains"]] == ["1200", "36000", "72000"]
+
+    from datetime import date
+    from modules.analytics.domain import CHAINS, CostInput, CostStatement, Evidence
+
+    weights = tuple((chain, 1) for chain in CHAINS)
+    costs = tuple(CostInput(kind, s.now, kind, Decimal(amount), "TWD", weights,
+                            Evidence("synthetic_cost_provider", "cost_document", kind, s.now, "v1"))
+                  for kind, amount in (("shared_research", "300.01"), ("ai", "150"), ("data", "90"),
+                                       ("labor", "300"), ("fulfilment", "60")))
+    statement = CostStatement(world.tenant_id, date.fromisoformat(query["period_start"]),
+                              date.fromisoformat(query["period_end"]), utc_now(), "synthetic-v1",
+                              frozenset(services), (*costs, replace(costs[0], id="study-replay")))
+    finance.services["analytics_cost_statement"] = statement
+    result = read(client, "/service-economics", "finance-operator", **query)
+    assert result["state"] == "complete", result["gaps"]
+    assert result["consolidated"]["collected"] == "109200"
+    assert result["total_cost"] == "900.01" and result["contribution"] == "103099.99"
+    assert [row["contribution"] for row in result["chains"]] == ["842.85", "33985.71", "68271.43"]
+    assert len(result["allocations"]) == 5 and all(row["source"]["module"] == "M14" for row in result["entries"])
+    units = index(read(client, "/metrics", "finance-operator", **query))["service_cost_per_customer"]
+    assert {row["key"]: row["value"] for row in units["groups"]} == dict(zip(CHAINS, ("300.01", "300", "300")))
+    assert read(client, "/service-economics", "finance-operator", **query, as_of=before["period"]["as_of"])["contribution"] is None
+    for invalid in (replace(statement, tenant=str(uuid4())), replace(statement, active_service_ids=frozenset(services[:2])),
+                    replace(statement, end=statement.end + timedelta(days=1))):
+        finance.services["analytics_cost_statement"] = invalid
+        assert read(client, "/service-economics", "finance-operator", **query)["contribution"] is None
