@@ -61,6 +61,8 @@ class M01Controller:
                 "create_application",
                 "withdraw_application",
                 "record_consent",
+                "receive_legendflow_registration",
+                "request_legendflow_correction",
             }:
                 response_headers["Idempotency-Replayed"] = str(response.idempotency_replayed).lower()
             result = ApiResponse(response.status, response.data, response_headers)
@@ -154,6 +156,17 @@ class M01Controller:
             return self.service.withdraw_application(context, path["application_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "record_consent":
             return self.service.record_consent(context, path["customer_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "get_customer_360":
+            data = self.service.get_customer_360(context, path["customer_id"], correlation_id=correlation_id)
+            return ServiceResponse(data, etag=f'"{data["customer"]["version"]}"')
+        if operation_id == "receive_legendflow_registration":
+            return self.service.receive_legendflow_registration(context, body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "get_legendflow_registration":
+            return self.service.get_legendflow_registration(context, path["registration_id"], correlation_id=correlation_id)
+        if operation_id == "request_legendflow_correction":
+            return self.service.request_legendflow_correction(
+                context, path["registration_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
+            )
         raise ValidationError("unknown operation_id", code="operation_not_found")
 
     @staticmethod
@@ -199,6 +212,10 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("GET", "/applications/{application_id}", "get_application"),
     ("POST", "/applications/{application_id}/withdrawal", "withdraw_application"),
     ("POST", "/customers/{customer_id}/consents", "record_consent"),
+    ("GET", "/customers/{customer_id}/360", "get_customer_360"),
+    ("POST", "/webhooks/legendflow/registrations", "receive_legendflow_registration"),
+    ("GET", "/legendflow/registrations/{registration_id}", "get_legendflow_registration"),
+    ("POST", "/legendflow/registrations/{registration_id}/correction-requests", "request_legendflow_correction"),
 )
 
 

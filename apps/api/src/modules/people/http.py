@@ -1,0 +1,67 @@
+"""Published People adjunct operations for the shared staff workbench."""
+from __future__ import annotations
+
+from collections.abc import Callable
+import re
+
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
+
+from longhao_platform.types import PlatformError, Principal
+
+from .inputs import invalid
+from .service import PeopleService, Result
+
+ETAG = re.compile(r'^"([1-9][0-9]{0,8})"$')
+
+
+def people_router(service: PeopleService | None, auth: Callable[..., Principal]) -> APIRouter:
+    router = APIRouter(prefix="/people", tags=["M11"])
+
+    def configured() -> PeopleService:
+        if service is None:
+            raise PlatformError(503, "PEOPLE_POLICY_NOT_CONFIGURED", "正式人員授權制度待公司核定。")
+        return service
+
+    def response(result: Result, status=200, command=False):
+        headers = {"ETag": f'"{result.revision}"'} if result.revision is not None else {}
+        if command:
+            headers["Idempotency-Replayed"] = str(result.replayed).lower()
+        return JSONResponse(result.body, status_code=status, headers=headers)
+
+    async def inputs(request: Request):
+        content = request.headers.get("if-match")
+        match = ETAG.fullmatch(content) if content is not None else None
+        if content is not None and match is None:
+            raise invalid("If-Match 須使用整數版本 ETag")
+        try:
+            body = await request.json()
+        except ValueError as exc:
+            raise invalid("請提供 JSON 命令") from exc
+        return body, int(match[1]) if match else None, request.headers.get("idempotency-key", "")
+
+    @router.get("/staff", operation_id="list_people_staff")
+    def list_staff(principal: Principal = Depends(auth)):
+        return response(configured().list_staff(principal))
+
+    @router.get("/staff/{staff_id}", operation_id="get_people_staff")
+    def get_staff(staff_id: str, principal: Principal = Depends(auth)):
+        return response(configured().get_staff(principal, staff_id))
+
+    @router.post("/staff/{staff_id}/changes", operation_id="request_people_change")
+    async def request_change(staff_id: str, request: Request, principal: Principal = Depends(auth)):
+        return response(configured().request_change(principal, staff_id, *await inputs(request)), 201, command=True)
+
+    @router.post("/changes/{change_id}/decision", operation_id="decide_people_change")
+    async def decide_change(change_id: str, request: Request, principal: Principal = Depends(auth)):
+        return response(configured().decide_change(principal, change_id, *await inputs(request)), command=True)
+
+    @router.get("/work-items", operation_id="list_people_work_items")
+    def list_work(principal: Principal = Depends(auth)):
+        return response(configured().list_work(principal))
+
+    @router.post("/work-items/{report_version_id}/actions", operation_id="change_people_work_item")
+    async def change_work(report_version_id: str, request: Request, principal: Principal = Depends(auth)):
+        return response(configured().change_work(principal, report_version_id, *await inputs(request)), command=True)
+
+    return router

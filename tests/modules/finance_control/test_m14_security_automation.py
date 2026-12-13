@@ -16,7 +16,7 @@ def test_cross_tenant_staff_cannot_read_finance_resources(m14, operator):
     customer_id, contract_id, contract_service_id = str(uuid4()), str(uuid4()), str(uuid4())
     invoice = service.create_invoice(operator, invoice_body(customer_id=customer_id, contract_id=contract_id, contract_service_id=contract_service_id), idempotency_key="tenant-inv-001").data
     payment_id = str(uuid4())
-    seed_paid_payment(m14["repository"], tenant=TENANT, payment_id=payment_id, customer_id=customer_id, amount=Decimal("500"), provider_transaction_id="ptx-tenant-001")
+    seed_paid_payment(m14["repository"], tenant=TENANT, payment_id=payment_id, customer_id=customer_id, amount=Decimal("500"), provider_transaction_id="ptx-tenant-001", contract_id=contract_id)
     m14["evidence"].add(TENANT, "00000000-0000-0000-0000-00000000c001")
     refund = service.request_refund(
         operator,

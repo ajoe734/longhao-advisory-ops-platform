@@ -101,10 +101,14 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("analyst-reviewer", "研究覆核員", "研究與交付", "analyst_reviewer"),
     _p("analyst-signer", "簽章分析師", "研究與交付", "analyst", "analyst_signer"),
     _p("research-supervisor", "研究主管", "研究與交付", "research_supervisor"),
+    _p("product-operator", "產品營運", "研究與交付", "product_operator"),
     _p("compliance-reviewer", "法遵審查員", "研究與交付", "compliance_reviewer"),
     _p("compliance-supervisor", "法遵主管", "研究與交付", "compliance_supervisor"),
     _p("delivery-operator", "交付作業員", "研究與交付", "delivery_operator"),
     _p("delivery-supervisor", "交付主管", "研究與交付", "delivery_supervisor"),
+    _p("member-portfolio-advisor", "親帶會員顧問甲", "研究與交付", "member_portfolio_advisor"),
+    _p("member-portfolio-advisor-2", "親帶會員顧問乙", "研究與交付", "member_portfolio_advisor"),
+    _p("member-portfolio-supervisor", "親帶會員主管", "研究與交付", "member_portfolio_supervisor"),
     # 業務與歸屬（M10-M11）
     _p("sales", "業務甲", "業務與歸屬", "sales"),
     _p("sales-2", "業務乙", "業務與歸屬", "sales"),
@@ -112,6 +116,8 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("sales-supervisor-2", "業務主管乙", "業務與歸屬", "sales_supervisor"),
     _p("marketing", "行銷", "業務與歸屬", "marketing"),
     _p("hr-operator", "人資作業員", "業務與歸屬", "hr_operator"),
+    _p("hr-supervisor", "人資主管", "業務與歸屬", "hr_supervisor"),
+    _p("hr-maker-checker", "跨職務人資（職責分離驗收）", "業務與歸屬", "hr_operator", "hr_supervisor"),
     # 獎金與財會（M12、M14）
     _p("commission-operator", "獎金試算員", "獎金與財會", "commission_operator"),
     _p("commission-approver", "獎金核決人", "獎金與財會", "commission_approver"),
@@ -119,6 +125,9 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("finance-operator", "財務作業員（maker）", "獎金與財會", "finance_operator"),
     _p("finance-checker", "財務覆核員（checker）", "獎金與財會", "finance_checker"),
     _p("internal-auditor", "內部稽核", "獎金與財會", "internal_auditor"),
+    _p("audit-reviewer", "內稽複查員", "獎金與財會", "internal_auditor"),
+    _p("audit-finance-owner", "財會改善責任人", "獎金與財會", "control_remediation_owner"),
+    _p("audit-service-owner", "客服改善責任人", "客服", "control_remediation_owner"),
     # 客服（M13）
     _p("service-agent", "客服人員甲", "客服", "service_agent"),
     _p("service-agent-2", "客服人員乙", "客服", "service_agent"),
@@ -128,6 +137,7 @@ PERSONAS: tuple[SyntheticPersona, ...] = (
     _p("member-b", "合成客戶乙", "客戶", "member", actor_type="customer"),
     # 系統服務與 adapter（無人工決策權）
     _p("research-intake-service", "研究候選接收服務", "系統服務", "research_intake_service", actor_type="service"),
+    _p("legendflow-adapter", "LegendFlow 註冊 adapter", "系統服務", "legendflow_adapter", actor_type="service"),
     _p("pantheon-adapter", "Pantheon adapter", "系統服務", "pantheon_adapter", actor_type="service"),
     _p("servant-adapter", "Servant adapter", "系統服務", "servant_adapter", actor_type="service"),
     _p("signature-adapter", "簽章 adapter", "系統服務", "signature_adapter", actor_type="service"),

@@ -1,0 +1,174 @@
+"""UC-18 HTTP composition on the existing M14 contract namespace."""
+from __future__ import annotations
+
+import json
+import re
+from functools import lru_cache
+from uuid import UUID, uuid5
+
+import yaml
+from fastapi import APIRouter, Query, Request
+from fastapi.responses import JSONResponse
+from jsonschema import Draft202012Validator, FormatChecker
+
+from longhao_platform.contracts import ROOT
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
+
+from .service import (
+    CREATE, DECIDE, GATE_READER, MATERIAL, MATERIAL_COMMANDS, POLICY, POLICY_COMMANDS,
+    POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService,
+)
+
+_MATERIAL_NAMESPACE = UUID("3243ebd8-dc8b-4f27-a792-0326e2dafcb3")
+_ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
+
+
+class SyntheticEvidencePort:
+    """Uses only tenant-local, classified synthetic assets. Captures a fixed digest."""
+
+    def __init__(self, world):
+        self.world = world
+
+    def get(self, actor, asset_id: str) -> tuple[dict, str]:
+        if self.world is None:
+            raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
+        key = str(UUID(asset_id))
+        asset = self.world.assets.get(key) if self.world.tenant_id == str(actor.tenant_id) else None
+        if asset is None or asset.classification != "internal" or asset.customer_id is not None:
+            raise PlatformError(422, "COMPLIANCE_EVIDENCE_UNAVAILABLE")
+        return {"asset_id": key, "sha256": asset.sha256, "label": asset.label}, asset.content
+
+
+@lru_cache(maxsize=1)
+def _components() -> dict:
+    return yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
+
+
+@lru_cache
+def _validator(schema_name: str) -> Draft202012Validator:
+    return Draft202012Validator(
+        {"$ref": f"#/components/schemas/{schema_name}", "components": _components()},
+        format_checker=FormatChecker(),
+    )
+
+
+async def _body(request: Request, schema_name: str) -> dict:
+    try:
+        value = await request.json()
+    except (ValueError, UnicodeError) as exc:
+        raise PlatformError(400, "COMPLIANCE_INVALID_JSON") from exc
+    error = next(_validator(schema_name).iter_errors(value), None)
+    if error is not None:
+        field = ".".join(map(str, error.absolute_path)) or "$"
+        raise PlatformError(422, "COMPLIANCE_INVALID_REQUEST", f"欄位 {field} 未符合契約。")
+    fields = {key: item.strip() if isinstance(item, str) else item for key, item in value.items()}
+    if any(item == "" for item in fields.values()):
+        raise PlatformError(422, "COMPLIANCE_REQUIRED_TEXT")
+    return fields
+
+
+def _expected(request: Request) -> int:
+    supplied = request.headers.get("if-match")
+    if supplied is None:
+        raise PlatformError(428, "COMPLIANCE_IF_MATCH_REQUIRED")
+    match = _ETAG.fullmatch(supplied)
+    if match is None:
+        raise PlatformError(422, "COMPLIANCE_ETAG_INVALID")
+    return int(match[1])
+
+
+def _response(body: dict, status: int = 200, replayed: bool | None = None) -> JSONResponse:
+    headers = {"ETag": f'"{body["version"]}"'} if "version" in body else {}
+    if replayed is not None:
+        headers["Idempotency-Replayed"] = str(replayed).lower()
+    return JSONResponse(body, status_code=status, headers=headers)
+
+
+def register(runtime) -> None:
+    router = APIRouter(prefix="/compliance", tags=["M14"])
+    service = ComplianceService(runtime, SyntheticEvidencePort(existing_world(runtime)))
+
+    def principal(request: Request, roles=READERS, *, actor_type="human"):
+        actor = runtime.authenticator.authenticate(
+            PlatformRequest(request.method, request.url.path, dict(request.headers))
+        )
+        runtime.require_roles(actor, roles)
+        if actor.actor_type != actor_type:
+            raise PlatformError(403, "COMPLIANCE_PRINCIPAL_TYPE_DENIED")
+        return actor
+
+    async def mutate(request, name, schema, *, material_id=None, status=200):
+        is_policy = name in POLICY_COMMANDS
+        actor = principal(request, (POLICY_COMMANDS if is_policy else MATERIAL_COMMANDS)[name])
+        if not runtime.config.synthetic_providers:
+            raise PlatformError(503, "COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE")
+        key = request.headers.get("idempotency-key", "")
+        if name == CREATE:
+            aggregate_id = uuid5(_MATERIAL_NAMESPACE, f"{actor.tenant_id}:{actor.actor_id}:{key}")
+            expected = 0
+        elif is_policy:
+            aggregate_id = actor.tenant_id
+            expected = _expected(request) - 1
+        else:
+            aggregate_id = material_id
+            if runtime.store.aggregate(actor.tenant_id, MATERIAL, aggregate_id) is None:
+                raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
+            expected = _expected(request)
+        body = await _body(request, schema)
+        cmd = Command(f"m14.{name}", POLICY if is_policy else MATERIAL, aggregate_id, expected, key,
+                      body, UUID(request.state.correlation_id))
+        try:
+            result = runtime.commands.execute(cmd, actor)
+        except PlatformError as exc:
+            if exc.status == 403:
+                runtime.store.record_denial(cmd, actor, exc.code)
+            raise
+        return _response(dict(result.response), status, result.replayed)
+
+    @router.get("/materials", operation_id="list_compliance_materials")
+    def list_materials(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
+        return service.queue(principal(request), cursor, limit)
+
+    @router.post("/materials", status_code=201, operation_id=CREATE)
+    async def create_material(request: Request):
+        return await mutate(request, CREATE, "ComplianceMaterialDraft", status=201)
+
+    @router.get("/materials/{material_id}", operation_id="get_compliance_material")
+    def get_material(request: Request, material_id: UUID):
+        return _response(service.material(principal(request), material_id))
+
+    @router.post("/materials/{material_id}/versions", status_code=201, operation_id=REVISE)
+    async def revise_material(request: Request, material_id: UUID):
+        return await mutate(request, REVISE, "ComplianceMaterialDraft", material_id=material_id, status=201)
+
+    @router.post("/materials/{material_id}/submissions", operation_id=SUBMIT)
+    async def submit_material(request: Request, material_id: UUID):
+        return await mutate(request, SUBMIT, "ComplianceMaterialTarget", material_id=material_id)
+
+    @router.post("/materials/{material_id}/decisions", operation_id=DECIDE)
+    async def decide_material(request: Request, material_id: UUID):
+        return await mutate(request, DECIDE, "ComplianceMaterialDecision", material_id=material_id)
+
+    @router.post("/materials/{material_id}/uses", status_code=201, operation_id=USE)
+    async def record_use(request: Request, material_id: UUID):
+        return await mutate(request, USE, "ComplianceMaterialUseRequest", material_id=material_id, status=201)
+
+    @router.get("/policies", operation_id="get_compliance_policies")
+    def get_policies(request: Request):
+        return _response(service.policies(principal(request)))
+
+    @router.post("/policies/versions", status_code=201, operation_id=PROPOSE)
+    async def propose_policy(request: Request):
+        return await mutate(request, PROPOSE, "CompliancePolicyProposal", status=201)
+
+    @router.post("/policies/decisions", operation_id=POLICY_DECIDE)
+    async def decide_policy(request: Request):
+        return await mutate(request, POLICY_DECIDE, "CompliancePolicyDecision")
+
+    @router.get("/service-gates", operation_id="get_compliance_service_gates")
+    def get_service_gates(request: Request):
+        actor = principal(request, GATE_READER, actor_type="service")
+        return runtime.service_capabilities.status(actor.tenant_id)
+
+    runtime.include_router(router)

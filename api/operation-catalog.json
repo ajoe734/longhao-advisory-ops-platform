@@ -164,6 +164,85 @@
     "emits": null
   },
   {
+    "module": "M01",
+    "method": "get",
+    "path": "/customers/{customer_id}/360",
+    "operation_id": "get_customer_360",
+    "request": null,
+    "response": "Customer360",
+    "summary": "按權限彙整客戶 Profile、契約、訊號、服務與財務摘要",
+    "roles": [
+      "cms_operator",
+      "cms_supervisor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "contract_operator",
+      "contract_supervisor",
+      "company_acceptor",
+      "finance_operator",
+      "finance_checker",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "post",
+    "path": "/webhooks/legendflow/registrations",
+    "operation_id": "receive_legendflow_registration",
+    "request": "LegendFlowRegistrationIngress",
+    "response": "LegendFlowRegistration",
+    "summary": "接收可重播的 LegendFlow 註冊、授權與附件版本，並以已驗證身分建立或解析客戶",
+    "roles": [
+      "legendflow_adapter"
+    ],
+    "auth": "integration",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "get",
+    "path": "/legendflow/registrations/{registration_id}",
+    "operation_id": "get_legendflow_registration",
+    "request": null,
+    "response": "LegendFlowRegistration",
+    "summary": "取得註冊同步狀態與不可變來源版本",
+    "roles": [
+      "cms_operator",
+      "cms_supervisor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "internal_auditor",
+      "platform_admin"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M01",
+    "method": "post",
+    "path": "/legendflow/registrations/{registration_id}/correction-requests",
+    "operation_id": "request_legendflow_correction",
+    "request": "LegendFlowCorrectionRequest",
+    "response": "RegistrationCorrectionRequest",
+    "summary": "將資料不一致的更正要求安全回傳 LegendFlow，保留原始答案",
+    "roles": [
+      "cms_operator"
+    ],
+    "auth": "staff",
+    "status": 202,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
     "module": "M02",
     "method": "post",
     "path": "/contract-packages",
@@ -354,6 +433,90 @@
     "status": 200,
     "compare_and_set": true,
     "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/member-portfolio-workspaces",
+    "operation_id": "list_member_portfolio_workspaces",
+    "request": null,
+    "response": "MemberPortfolioWorkspaceList",
+    "summary": "列出本人或授權職務可檢視的親帶工作區",
+    "roles": [
+      "member",
+      "member_portfolio_advisor",
+      "member_portfolio_supervisor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/member-portfolio-workspaces/{contract_id}",
+    "operation_id": "get_member_portfolio_workspace",
+    "request": null,
+    "response": "MemberPortfolioWorkspace",
+    "summary": "親帶授權、資料時點、專屬決策與採納證據",
+    "roles": [
+      "member",
+      "member_portfolio_advisor",
+      "member_portfolio_supervisor"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/member-portfolio-workspaces/{contract_id}/authorization",
+    "operation_id": "set_member_portfolio_authorization",
+    "request": "MemberPortfolioAuthorizationRequest",
+    "response": "MemberPortfolioCommandReceipt",
+    "summary": "會員更新專屬投組用途授權或撤回",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "member_portfolio.changed"
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/member-portfolio-workspaces/{contract_id}/portfolio",
+    "operation_id": "bind_member_portfolio_source",
+    "request": "MemberPortfolioSourceRequest",
+    "response": "MemberPortfolioCommandReceipt",
+    "summary": "主管關聯已驗證的會員資料來源、Agent 與指定顧問",
+    "roles": [
+      "member_portfolio_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "member_portfolio.changed"
+  },
+  {
+    "module": "M02",
+    "method": "post",
+    "path": "/member-portfolio-workspaces/{contract_id}/decisions/{decision_id}/adoption-reports",
+    "operation_id": "report_member_portfolio_adoption",
+    "request": "MemberPortfolioAdoptionRequest",
+    "response": "MemberPortfolioCommandReceipt",
+    "summary": "會員向本人已發布的專屬決策回報採納與自述執行",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "member_portfolio.changed"
   },
   {
     "module": "M03",
@@ -733,6 +896,114 @@
     "auth": "staff",
     "status": 200,
     "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/intake",
+    "operation_id": "ingest_portfolio_catalog_snapshot",
+    "request": "PortfolioCatalogIntake",
+    "response": "PortfolioCatalogRecord",
+    "summary": "接收 Pantheon 法人、Pool、Agent、Portfolio 與風險／績效快照",
+    "roles": [
+      "pantheon_adapter"
+    ],
+    "auth": "integration",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios",
+    "operation_id": "list_portfolio_catalog",
+    "request": null,
+    "response": "PortfolioCatalogPage",
+    "summary": "依產品、研究與法遵權限檢視型錄與隔離狀態",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}",
+    "operation_id": "get_portfolio_catalog",
+    "request": null,
+    "response": "PortfolioCatalogRecord",
+    "summary": "取得單一型錄快照、來源與上架覆核紀錄",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/catalog/portfolios/{portfolio_id}/history",
+    "operation_id": "get_portfolio_catalog_history",
+    "request": null,
+    "response": "PortfolioCatalogPage",
+    "summary": "取得同一 Pantheon Portfolio 的歷史快照與上架版本",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/catalog/portfolios/{portfolio_id}/reviews",
+    "operation_id": "review_portfolio_catalog",
+    "request": "PortfolioCatalogReviewRequest",
+    "response": "PortfolioCatalogRecord",
+    "summary": "產品、研究與法遵依序核對、退修、核准或暫停上架",
+    "roles": [
+      "product_operator",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/member/catalog/portfolios",
+    "operation_id": "list_member_portfolio_catalog",
+    "request": null,
+    "response": "MemberPortfolioCatalogPage",
+    "summary": "會員端只讀取仍在上架的已核准模型 Portfolio 版本",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
     "emits": null
   },
   {
@@ -1328,6 +1599,105 @@
     "emits": null
   },
   {
+    "module": "M10",
+    "method": "get",
+    "path": "/crm/sources/{source_code}",
+    "operation_id": "get_crm_source",
+    "request": null,
+    "response": "CrmSourceView",
+    "summary": "查詢單一來源的版本、預覽及可見商機",
+    "roles": [
+      "sales",
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "post",
+    "path": "/crm/sources/{source_code}/rules",
+    "operation_id": "change_crm_source_rule",
+    "request": "CrmSourceRuleCommand",
+    "response": "CrmSourceRule",
+    "summary": "建立草稿、模擬、退回及獨立核准來源版本",
+    "roles": [
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "post",
+    "path": "/crm/sources/{source_code}/generations",
+    "operation_id": "generate_crm_source",
+    "request": "CrmSourceGenerate",
+    "response": "CrmSourceGeneration",
+    "summary": "使用來源事件時點有效版本篩選及公平分派",
+    "roles": [
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "get",
+    "path": "/crm/sources/{source_code}/cohorts",
+    "operation_id": "get_crm_source_cohorts",
+    "request": null,
+    "response": "CrmSourceCohorts",
+    "summary": "比較同來源、方案、版本及期間客群的成熟樣本",
+    "roles": [
+      "sales_supervisor",
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "get",
+    "path": "/crm/opportunities/{opportunity_id}/source-case",
+    "operation_id": "get_crm_source_case",
+    "request": null,
+    "response": "CrmSourceCase",
+    "summary": "查詢來源商機、固定方案、原契約及歸因",
+    "roles": [
+      "sales",
+      "sales_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M10",
+    "method": "post",
+    "path": "/crm/opportunities/{opportunity_id}/source-case",
+    "operation_id": "change_crm_source_case",
+    "request": "CrmSourceCaseCommand",
+    "response": "CrmSourceCase",
+    "summary": "記錄固定方案、聯絡結果或結束本次商機",
+    "roles": [
+      "sales"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
     "module": "M11",
     "method": "get",
     "path": "/ownership/company-pool",
@@ -1422,6 +1792,200 @@
     "auth": "service",
     "status": 202,
     "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "get",
+    "path": "/people/staff",
+    "operation_id": "list_people_staff",
+    "request": null,
+    "response": "PeopleStaffList",
+    "summary": "列出本人或合資格主管範圍內的人員",
+    "roles": [
+      "platform_admin",
+      "internal_auditor",
+      "cms_operator",
+      "cms_supervisor",
+      "contract_operator",
+      "contract_supervisor",
+      "company_acceptor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "suitability_authorizer",
+      "aml_officer",
+      "aml_supervisor",
+      "analyst",
+      "analyst_reviewer",
+      "analyst_signer",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "delivery_operator",
+      "delivery_supervisor",
+      "sales",
+      "sales_supervisor",
+      "marketing",
+      "hr_operator",
+      "hr_supervisor",
+      "commission_operator",
+      "commission_approver",
+      "payroll_operator",
+      "finance_operator",
+      "finance_checker",
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "get",
+    "path": "/people/staff/{staff_id}",
+    "operation_id": "get_people_staff",
+    "request": null,
+    "response": "PeopleStaffDetail",
+    "summary": "查看人員職權、申報與版本歷史",
+    "roles": [
+      "platform_admin",
+      "internal_auditor",
+      "cms_operator",
+      "cms_supervisor",
+      "contract_operator",
+      "contract_supervisor",
+      "company_acceptor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "suitability_authorizer",
+      "aml_officer",
+      "aml_supervisor",
+      "analyst",
+      "analyst_reviewer",
+      "analyst_signer",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "delivery_operator",
+      "delivery_supervisor",
+      "sales",
+      "sales_supervisor",
+      "marketing",
+      "hr_operator",
+      "hr_supervisor",
+      "commission_operator",
+      "commission_approver",
+      "payroll_operator",
+      "finance_operator",
+      "finance_checker",
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "post",
+    "path": "/people/staff/{staff_id}/changes",
+    "operation_id": "request_people_change",
+    "request": "PeopleChangeRequest",
+    "response": "PeopleChange",
+    "summary": "提出任職、資格、訓練、代理、職權、申報或迴避異動",
+    "roles": [
+      "platform_admin",
+      "internal_auditor",
+      "cms_operator",
+      "cms_supervisor",
+      "contract_operator",
+      "contract_supervisor",
+      "company_acceptor",
+      "kyc_reviewer",
+      "suitability_reviewer",
+      "suitability_authorizer",
+      "aml_officer",
+      "aml_supervisor",
+      "analyst",
+      "analyst_reviewer",
+      "analyst_signer",
+      "research_supervisor",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "delivery_operator",
+      "delivery_supervisor",
+      "sales",
+      "sales_supervisor",
+      "marketing",
+      "hr_operator",
+      "hr_supervisor",
+      "commission_operator",
+      "commission_approver",
+      "payroll_operator",
+      "finance_operator",
+      "finance_checker",
+      "service_agent",
+      "service_supervisor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "post",
+    "path": "/people/changes/{change_id}/decision",
+    "operation_id": "decide_people_change",
+    "request": "PeopleChangeDecision",
+    "response": "PeopleChange",
+    "summary": "由獨立人員核准或退回人員異動",
+    "roles": [
+      "hr_supervisor",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "get",
+    "path": "/people/work-items",
+    "operation_id": "list_people_work_items",
+    "request": null,
+    "response": "PeopleWorkList",
+    "summary": "依實際簽署資格、利益衝突與承辦狀態讀取 M07 待辦",
+    "roles": [
+      "analyst",
+      "analyst_signer",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M11",
+    "method": "post",
+    "path": "/people/work-items/{report_version_id}/actions",
+    "operation_id": "change_people_work_item",
+    "request": "PeopleWorkCommand",
+    "response": "PeopleWorkItem",
+    "summary": "記錄自行迴避或改派至有權處理的研究承辦人",
+    "roles": [
+      "analyst",
+      "analyst_signer",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
     "emits": null
   },
   {
@@ -1594,10 +2158,12 @@
     "operation_id": "list_service_cases",
     "request": null,
     "response": "ServiceCasePage",
-    "summary": "客服佇列及 SLA 優先順序",
+    "summary": "客服與顧問雙佇列及 SLA 優先順序",
     "roles": [
       "service_agent",
-      "service_supervisor"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,
@@ -1613,7 +2179,10 @@
     "response": "ServiceCase",
     "summary": "客服時間軸與關聯契約／研究／退款",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,
@@ -1693,7 +2262,10 @@
     "response": "ServiceCase",
     "summary": "記錄解決方式及客戶告知證據",
     "roles": [
-      "service_agent"
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "staff",
     "status": 200,
@@ -1715,6 +2287,42 @@
     "status": 200,
     "compare_and_set": true,
     "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "get",
+    "path": "/service-cases/{case_id}/fulfillments",
+    "operation_id": "list_service_fulfillments",
+    "request": null,
+    "response": "ServiceFulfillmentPage",
+    "summary": "查詢本案契約履約與工時證據",
+    "roles": [
+      "service_agent",
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M13",
+    "method": "post",
+    "path": "/service-cases/{case_id}/fulfillments",
+    "operation_id": "record_service_fulfillment",
+    "request": "ServiceFulfillmentRequest",
+    "response": "ServiceFulfillment",
+    "summary": "記錄實際工時、合約服務、核准研究及成果",
+    "roles": [
+      "service_agent",
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "support.service_fulfilled"
   },
   {
     "module": "M14",
@@ -2215,7 +2823,9 @@
     "summary": "查詢退款、對帳與收入沖回進度",
     "roles": [
       "finance_operator",
-      "service_agent"
+      "service_agent",
+      "finance_checker",
+      "refund_service"
     ],
     "auth": "staff",
     "status": 200,
@@ -2517,7 +3127,9 @@
     "roles": [
       "member",
       "service_agent",
-      "service_supervisor"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "customer",
     "status": 200,
@@ -2535,7 +3147,9 @@
     "roles": [
       "member",
       "service_agent",
-      "service_supervisor"
+      "service_supervisor",
+      "analyst",
+      "compliance_reviewer"
     ],
     "auth": "customer",
     "status": 200,
@@ -2661,6 +3275,800 @@
     "auth": "customer",
     "status": 200,
     "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M02",
+    "method": "get",
+    "path": "/member-portfolio-workspaces/withdrawable-authorizations",
+    "operation_id": "list_member_portfolio_withdrawable_authorizations",
+    "request": null,
+    "response": "MemberWithdrawableAuthorizations",
+    "summary": "列出本人仍可撤回的資料授權版本",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/workspace",
+    "operation_id": "get_audit_workspace",
+    "request": null,
+    "response": "AuditWorkspace",
+    "summary": "檢視本人稽核計畫或被指派的缺失",
+    "roles": [
+      "internal_auditor",
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans",
+    "operation_id": "create_audit_plan",
+    "request": "AuditPlanRequest",
+    "response": "AuditPlanDetail",
+    "summary": "建立年度／專案計畫並提出精確資料範圍",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}",
+    "operation_id": "get_audit_plan",
+    "request": null,
+    "response": "AuditPlanDetail",
+    "summary": "查詢授權計畫、樣本、底稿、缺失與董事會報告",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/approval",
+    "operation_id": "approve_audit_plan",
+    "request": "AuditReason",
+    "response": "AuditPlanDetail",
+    "summary": "指定的異人內稽核定精確資料範圍",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/source-events",
+    "operation_id": "list_audit_plan_source_events",
+    "request": null,
+    "response": "AuditScopedSourceList",
+    "summary": "在核准主體及期間內找可抽樣的原始稽核事件",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/samples",
+    "operation_id": "sample_audit_evidence",
+    "request": "AuditSamplingRequest",
+    "response": "AuditPlanDetail",
+    "summary": "選樣並保存原始事件快照與實際工時",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/audit/plans/{plan_id}/samples/{sample_id}/evidence",
+    "operation_id": "read_audit_sample_evidence",
+    "request": null,
+    "response": "AuditSourceSnapshot",
+    "summary": "唯讀查閱核准範圍內的精確版本證據",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/evidence-pack",
+    "operation_id": "seal_audit_evidence_pack",
+    "request": "AuditReason",
+    "response": "AuditPlanDetail",
+    "summary": "封存證據索引、工時與查核範圍",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/workpapers",
+    "operation_id": "create_audit_workpaper",
+    "request": "AuditWorkpaperRequest",
+    "response": "AuditPlanDetail",
+    "summary": "新增底稿並連到計畫中已選取的證據",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings",
+    "operation_id": "create_audit_finding",
+    "request": "AuditFindingRequest",
+    "response": "AuditPlanDetail",
+    "summary": "指派有期限的分級缺失並連結底稿",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/remediation",
+    "operation_id": "submit_audit_remediation",
+    "request": "AuditRemediationRequest",
+    "response": "AuditFindingReceipt",
+    "summary": "責任單位提交或補正其缺失證據",
+    "roles": [
+      "control_remediation_owner"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/findings/{finding_id}/review",
+    "operation_id": "review_audit_finding",
+    "request": "AuditFindingReview",
+    "response": "AuditPlanDetail",
+    "summary": "由指定獨立內稽依精確證據退修或結案",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/audit/plans/{plan_id}/reports",
+    "operation_id": "issue_audit_report",
+    "request": "AuditReason",
+    "response": "AuditPlanDetail",
+    "summary": "留存可回溯範圍、樣本、底稿、缺失及工時的董事會報告",
+    "roles": [
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "audit.plan_changed"
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/customers/{customer_id}/portfolio-matching",
+    "operation_id": "get_portfolio_matching",
+    "request": null,
+    "response": "PortfolioMatchingStaffView",
+    "summary": "讀取目前或指定歷史版匹配與釐清狀態",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "post",
+    "path": "/customers/{customer_id}/portfolio-matching/evaluations",
+    "operation_id": "evaluate_portfolio_matching",
+    "request": "PortfolioMatchingEvaluationRequest",
+    "response": "PortfolioMatchingStaffView",
+    "summary": "用權威資料重算匹配或開啟當前版釐清",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "portfolio_matching.action_recorded"
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/member/portfolio-matching",
+    "operation_id": "get_member_portfolio_matching",
+    "request": null,
+    "response": "PortfolioMatchingMemberView",
+    "summary": "本人讀取目前可比較的模型組合與核定固定方案",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M03",
+    "method": "post",
+    "path": "/member/portfolio-matching/selection",
+    "operation_id": "choose_member_portfolio_matching",
+    "request": "PortfolioMatchingSelectionRequest",
+    "response": "PortfolioMatchingMemberView",
+    "summary": "本人選擇、放棄或重新開啟一次匹配交接",
+    "roles": [
+      "member"
+    ],
+    "auth": "customer",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "portfolio_matching.action_recorded"
+  },
+  {
+    "module": "M03",
+    "method": "get",
+    "path": "/portfolio-matching/metrics",
+    "operation_id": "get_portfolio_matching_metrics",
+    "request": null,
+    "response": "PortfolioMatchingMetrics",
+    "summary": "讀取同期間及規則版本的匹配與推薦接受率",
+    "roles": [
+      "suitability_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/payments/{payment_id}/trace",
+    "operation_id": "get_payment_trace",
+    "request": null,
+    "response": "FinancePaymentTrace",
+    "summary": "按原付款核對應收、PSP／銀行、手續費、預收及期間收入",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/reconciliation-items/{item_id}/source",
+    "operation_id": "get_reconciliation_source",
+    "request": null,
+    "response": "FinanceReconciliationSource",
+    "summary": "從差異追到清算行及原付款，如已配對",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/finance/refunds/preview",
+    "operation_id": "preview_refund",
+    "request": "RefundCreate",
+    "response": "FinanceRefundPreview",
+    "summary": "按原付款與發票期間驗證並試算分配，保存可重驗的 SHA-256",
+    "roles": [
+      "finance_operator",
+      "service_agent"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/finance/refunds/{refund_id}/impact",
+    "operation_id": "get_refund_impact",
+    "request": null,
+    "response": "FinanceRefundImpact",
+    "summary": "查退款原款、制度版本、核准證據、外退回執及調帳",
+    "roles": [
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M12",
+    "method": "get",
+    "path": "/commissions/refunds/{refund_id}/trace",
+    "operation_id": "get_refund_commission_trace",
+    "request": null,
+    "response": "FinanceRefundCommissionTrace",
+    "summary": "依已確認退款追原所得、原獎金批次及補正紀錄",
+    "roles": [
+      "finance_operator",
+      "finance_checker",
+      "commission_operator",
+      "commission_approver"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/materials",
+    "operation_id": "list_compliance_materials",
+    "request": null,
+    "response": "ComplianceMaterialQueue",
+    "summary": "列出廣告／活動素材與目前版本",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials",
+    "operation_id": "create_compliance_material",
+    "request": "ComplianceMaterialDraft",
+    "response": "ComplianceMaterial",
+    "summary": "建立首版素材",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": false,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/materials/{material_id}",
+    "operation_id": "get_compliance_material",
+    "request": null,
+    "response": "ComplianceMaterial",
+    "summary": "查看版次、覆核歷程、使用證據與來源成本",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/versions",
+    "operation_id": "revise_compliance_material",
+    "request": "ComplianceMaterialDraft",
+    "response": "ComplianceMaterial",
+    "summary": "另立不可覆寫版本",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/submissions",
+    "operation_id": "submit_compliance_material",
+    "request": "ComplianceMaterialTarget",
+    "response": "ComplianceMaterial",
+    "summary": "按版次及雜湊送法遵覆核",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/decisions",
+    "operation_id": "decide_compliance_material",
+    "request": "ComplianceMaterialDecision",
+    "response": "ComplianceMaterial",
+    "summary": "獨立法遵退修、核准或主管撤回",
+    "roles": [
+      "compliance_reviewer",
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/materials/{material_id}/uses",
+    "operation_id": "record_compliance_material_use",
+    "request": "ComplianceMaterialUseRequest",
+    "response": "ComplianceMaterial",
+    "summary": "只允許依核准範圍使用的合成回執；關聯來源與成本",
+    "roles": [
+      "marketing"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "compliance.material_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/policies",
+    "operation_id": "get_compliance_policies",
+    "request": null,
+    "response": "CompliancePolicyBoard",
+    "summary": "查看 v25、內控、契約與揭露差異、責任人及版本證據",
+    "roles": [
+      "marketing",
+      "compliance_reviewer",
+      "compliance_supervisor",
+      "internal_auditor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/versions",
+    "operation_id": "propose_compliance_policy",
+    "request": "CompliancePolicyProposal",
+    "response": "CompliancePolicyBoard",
+    "summary": "另立制度版本並送獨立覆核",
+    "roles": [
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/compliance/policies/decisions",
+    "operation_id": "decide_compliance_policy",
+    "request": "CompliancePolicyDecision",
+    "response": "CompliancePolicyBoard",
+    "summary": "記錄合成制度覆核與補正要求",
+    "roles": [
+      "compliance_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": "compliance.policy_changed"
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/compliance/service-gates",
+    "operation_id": "get_compliance_service_gates",
+    "request": null,
+    "response": "ComplianceServiceGates",
+    "summary": "對客顯示與服務啟用的最小安全投影，未公司核定時均關閉",
+    "roles": [
+      "entitlement_service"
+    ],
+    "auth": "service",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/recovery",
+    "operation_id": "list_provider_recovery_cases",
+    "request": null,
+    "response": "RecoveryInboxPage",
+    "summary": "分域查詢原簽章、投遞及退款的外部狀態",
+    "roles": [
+      "analyst_signer",
+      "analyst_reviewer",
+      "compliance_reviewer",
+      "delivery_operator",
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "get",
+    "path": "/operations/recovery/{original_id}",
+    "operation_id": "get_provider_recovery_case",
+    "request": null,
+    "response": "RecoveryCase",
+    "summary": "查詢原業務狀態、回執及異常處理紀錄",
+    "roles": [
+      "analyst_signer",
+      "analyst_reviewer",
+      "compliance_reviewer",
+      "delivery_operator",
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M14",
+    "method": "post",
+    "path": "/operations/recovery/{original_id}/actions",
+    "operation_id": "act_on_provider_recovery_case",
+    "request": "RecoveryAction",
+    "response": "RecoveryCase",
+    "summary": "查詢原筆 provider 結果或交接人工核對",
+    "roles": [
+      "analyst_signer",
+      "compliance_reviewer",
+      "delivery_operator",
+      "finance_operator",
+      "finance_checker"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/decision-events",
+    "operation_id": "ingest_decision_event",
+    "request": "DecisionEventInput",
+    "response": "DecisionIntakeReceipt",
+    "summary": "驗證並接收 Pantheon 模型或會員專屬決策",
+    "roles": [
+      "pantheon_adapter"
+    ],
+    "auth": "integration",
+    "status": 202,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/decision-cases",
+    "operation_id": "list_decision_cases",
+    "request": null,
+    "response": "DecisionInboxPage",
+    "summary": "查詢授權範圍內的決策事件",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "get",
+    "path": "/decision-cases/{decision_case_id}",
+    "operation_id": "get_decision_case",
+    "request": null,
+    "response": "DecisionCase",
+    "summary": "讀取決策、驗證證據、異常隔離與可引用正式研究",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M05",
+    "method": "post",
+    "path": "/decision-cases/{decision_case_id}/actions",
+    "operation_id": "act_on_decision_case",
+    "request": "DecisionInboxAction",
+    "response": "DecisionCase",
+    "summary": "接案、補件、退回或交接實際覆核案件",
+    "roles": [
+      "analyst",
+      "research_supervisor"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/review-cases/{review_case_id}/research-workbench",
+    "operation_id": "get_research_case_workbench",
+    "request": null,
+    "response": "ResearchWorkbench",
+    "summary": "讀取研究來源、文件、版本及差異",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "get",
+    "path": "/review-cases/{review_case_id}/research-artifacts/{asset_id}",
+    "operation_id": "download_research_artifact",
+    "request": null,
+    "response": "ResearchFileContent",
+    "summary": "下載授權範圍內的原研究或不可變版次",
+    "roles": [
+      "analyst",
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 200,
+    "compare_and_set": false,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions",
+    "operation_id": "upload_research_version",
+    "request": "ResearchWorkbenchUpload",
+    "response": "ResearchWorkbench",
+    "summary": "上傳外部編修文件及建立新 M07 草案版次",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions/{report_version_id}/review",
+    "operation_id": "review_research_workbench_version",
+    "request": "ResearchWorkbenchReview",
+    "response": "ResearchWorkbench",
+    "summary": "異人對確切版次確認、補證、退回或不予確認",
+    "roles": [
+      "analyst_reviewer",
+      "compliance_reviewer"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
+    "emits": null
+  },
+  {
+    "module": "M07",
+    "method": "post",
+    "path": "/review-cases/{review_case_id}/research-versions/{report_version_id}/publication-scope",
+    "operation_id": "set_research_publication_scope",
+    "request": "ResearchPublicationScope",
+    "response": "ResearchWorkbench",
+    "summary": "以決策事件、Portfolio、對客訊號和受眾規則建立待重新覆核的正式簽章包",
+    "roles": [
+      "analyst"
+    ],
+    "auth": "staff",
+    "status": 201,
+    "compare_and_set": true,
     "emits": null
   }
 ]

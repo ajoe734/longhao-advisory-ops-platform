@@ -203,12 +203,13 @@ def test_uat_m01_012_degraded_source_is_not_rendered_as_empty(m01, operator):
     customer = create_customer(m01["service"], operator, PROOF_A, "customer-create-111").data
     m01["sources"].set(TENANT, customer["id"], [
         SourceSnapshot("contracts", "degraded", NOW - timedelta(minutes=5), None, "m02_unavailable"),
-        SourceSnapshot("payments", "available", NOW, [], None),
+        SourceSnapshot("finance", "available", NOW, [], None),
     ])
-    summary = m01["service"].get_customer_360(operator, customer["id"])
-    contracts, payments = summary["sources"]
+    auditor = ActorContext(TENANT, SUPERVISOR, frozenset({"internal_auditor"}), principal_type="staff")
+    summary = m01["service"].get_customer_360(auditor, customer["id"])
+    contracts, finance = summary["sources"]
     assert contracts["source_status"] == "degraded" and contracts["items"] is None and contracts["last_success_at"]
-    assert payments["source_status"] == "available" and payments["items"] == []
+    assert finance["source_status"] == "available" and finance["items"] == []
 
 
 def test_idempotency_key_reuse_with_different_payload_is_409(m01, operator):

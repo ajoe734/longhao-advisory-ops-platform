@@ -12,6 +12,30 @@ rules:
   credentials: secret_manager_references_only
   mock_is_production: false
 ports:
+  audit_scoped_source:
+    owner: M14
+    operations: [list_audit_events, list_audit_plan_source_events, sample_audit_evidence, read_audit_sample_evidence]
+    authentication: tenant_internal_auditor_and_approved_plan_assignment
+    inbound: approved_subject_type_id_and_half_open_period
+    outbound: frozen_internal_event_snapshot_and_digest
+    staging_evidence: [exact_scope_and_snapshot, cross_tenant_denied, aml_restricted_excluded]
+  compliance_synthetic_use:
+    owner: M14
+    operations: [record_compliance_material_use]
+    outbound: synthetic_receipt_bound_to_revision_digest_placement_and_evidence
+    output_event: compliance.material_changed
+    authentication: tenant_staff_marketing_and_effective_approval
+    staging_evidence: [exact_version_and_scope, audited_source_cost_and_conversion, replay_and_stale_version]
+  compliance_service_gate:
+    owner: M14
+    operations: [get_compliance_service_gates]
+    outbound: customer_display_allowed_and_service_activation_allowed_for_each_new_service
+    authority: verified_company_approval_by_tenant_scope_permission_and_validity
+    covered_entrypoints: [member_catalog_display, member_portfolio_display_and_setup, M02_contract_package_and_entitlement, M03_matching_display_selection_and_handoff]
+    pending_entrypoints: [standalone_UX4_SUBSCRIPTION_requires_same_port]
+    authentication: entitlement_service_workload_identity
+    on_missing_or_unavailable: deny
+    staging_evidence: [TBD_blocks_display_and_activation, simulation_never_grants_company_approval]
   legendflow_identity:
     owner: M01
     operations: [create_customer, link_external_identity, update_customer]
@@ -24,11 +48,33 @@ ports:
     operations: [create_application, create_customer_signature, get_application, get_contract, list_customer_entitlements]
     authentication: customer_jwt_self_scope
     staging_evidence: [customer_signs_first, company_acceptance_separate, no_premature_entitlement]
+  legendflow_registration:
+    owner: M01
+    operations: [receive_legendflow_registration, request_legendflow_correction]
+    inbound: versioned_registration_metadata_and_authorization_evidence
+    outbound: correction_request_with_original_version_reference
+    authentication: workload_identity_and_webhook_signature
+    staging_evidence: [event_replay, unsubmitted_status, sync_failure, attachment_unreadable, content_mismatch, correction_round_trip]
   legendflow_member:
     owner: M09
     operations: [get_member_feed, request_member_report_access, bind_member_channel, set_communication_preference]
     authentication: customer_jwt_self_scope
     staging_evidence: [cross_customer_denial, entitlement_recheck, corrected_and_withdrawn_versions]
+  crm_source_inputs:
+    owner: M10
+    operations: [get_crm_source, generate_crm_source, get_crm_source_cohorts, get_crm_source_case, change_crm_source_case]
+    capabilities: [list_source_signals, resolve_fixed_offer, list_eligible_salespeople, current_service_active]
+    input_events: [customer.consent_changed, contract.effective, entitlement.changed, support.case_opened]
+    provider_selection: pending_approved_source_system_mapping
+    staging_evidence: [source_event_identity, consent_and_exclusion, fixed_offer_only, same_source_fair_assignment]
+  crm_source_policy_store:
+    owner: M10
+    operations: [change_crm_source_rule, generate_crm_source, get_crm_source, get_crm_source_cohorts]
+    capabilities: [persist_rule_lifecycle, persist_source_generation, recover_historic_cohort]
+    production_authority: crm.source_rule_version_and_related_m10_projection
+    development_adapter: opt_in_sqlite_synthetic_state
+    output_events: [crm.source_rule_changed, crm.source_generation_recorded]
+    staging_evidence: [atomic_audit_outbox, source_event_uniqueness, public_api_restart_recovery]
   pantheon_candidate:
     owner: M05
     operations: [ingest_research_candidate, get_research_candidate, validate_research_candidate]
@@ -36,6 +82,15 @@ ports:
     output_schema: ResearchCandidate
     upstream_native_endpoint: not_yet_verified
     staging_evidence: [persona_autonomous, analyst_initiated, checksum_conflict, duplicate, stale_version, evidence_license]
+  pantheon_portfolio_catalog:
+    owner: M05
+    operations: [ingest_portfolio_catalog_snapshot, list_portfolio_catalog, get_portfolio_catalog_history]
+    input_schema: PortfolioCatalogIntake
+    output_schema: PortfolioCatalogRecord
+    upstream_native_endpoint: not_yet_verified
+    authentication: integration_signature_then_pantheon_adapter_principal
+    external_repository_changes: prohibited
+    staging_evidence: [legal_entity_pool_agent_portfolio_source, snapshot_timestamp, unverified_performance_quarantine, model_member_fund_separation, immutable_listing_history]
   agora_servant:
     owner: M06
     operations: [open_servant_conversation, request_servant_revision, receive_servant_revision]
@@ -43,6 +98,27 @@ ports:
     output_schema: RevisionCallback
     upstream_native_endpoint: not_yet_verified
     staging_evidence: [scoped_context, stale_result, immutable_new_artifact, no_signing_scope]
+  service_fulfillment_authority:
+    owner: M13
+    operations: [create_service_case, escalate_service_case, record_service_fulfillment]
+    lookups: [effective_contract_service, current_contact_consent, qualified_handler, publication_recipient]
+    provider_selection: synthetic_only
+    policy_approval: TBD
+  member_portfolio_binding:
+    owner: M02
+    consumers: [UX4-DECISION]
+    query: lookup_binding(tenant_id, member_portfolio_ref)
+    fields: [tenant_id, member_portfolio_ref, contract_id, member_id, customer_id, agent_ref, authorization_id, authorization_record_id, authorization_version, profile_version, entitlement_id, entitlement_version, entitlement_valid_until, source_snapshot_id, source_as_of, source_valid_until, bound_at]
+    active_only: true
+    unavailable_result: null
+    formal_offer_mapping: TBD
+  member_portfolio_inputs:
+    owner: M02
+    operations: [bind_member_portfolio_source, report_member_portfolio_adoption]
+    provider_selection: synthetic_only
+    source_query: source(tenant_id, source_snapshot_id)
+    decision_query: decisions(tenant_id, member_portfolio_ref)
+    values: [verified_member_source, private_decision_reference, shared_or_supplemental_research, owner_scoped_publication]
   customer_signature_provider:
     owner: M02
     operations: [create_customer_signature, receive_customer_signature]
@@ -71,11 +147,11 @@ ports:
     owner: M14
     operations: [create_payment_intent, receive_payment_webhook, execute_refund, receive_refund_webhook]
     provider_selection: pending_payment_agreement
-    staging_evidence: [currency_amount_match, replay, refund_approval, provider_lookup, partial_refund]
+    staging_evidence: [currency_amount_match, replay, refund_approval, provider_lookup, partial_refund, original_payment_trace, confirmed_receipt_once]
   bank_settlement:
     owner: M14
     operations: [import_settlement, list_reconciliation_items, resolve_reconciliation_item]
-    staging_evidence: [gross_fee_net, control_count, duplicate_file, unmatched_transaction]
+    staging_evidence: [gross_fee_net, control_count, duplicate_file, unmatched_transaction, statement_line_and_review_evidence]
   accounting_provider:
     owner: M14
     operations: [create_accounting_export, acknowledge_accounting_export]
@@ -97,3 +173,15 @@ ports:
     implementation_location: this_repository_only
     external_repository_changes: prohibited
     staging_evidence: [exact_draft_hash, verified_channel_binding, approval_scope, accepted_not_delivered, timeout_query_first]
+  portfolio_matching_inputs:
+    owner: M03
+    operations: [get_portfolio_matching, evaluate_portfolio_matching, get_member_portfolio_matching, choose_member_portfolio_matching, get_portfolio_matching_metrics]
+    authoritative_inputs: [tenant_customer_assessment_version, authorized_normalized_profile, effective_model_listing_version, fixed_approved_offer_version]
+    authentication: tenant_customer_purpose_bound_reference
+    display_gate: model_signal_subscription.customer_display
+    output_event: portfolio_matching.action_recorded
+    handoff_reader: subscription_input
+    handoff_reference: [tenant_id, customer_id, handoff_id]
+    handoff_output: [evaluation_version, portfolios, package_version_id, service_selections]
+    readiness: implemented_mock_verified
+    staging_evidence: [catalog_effective_listing, profile_purpose_scope, subscription_receipt, stale_handoff_denial, revoked_display_denies_replay_and_handoff]

@@ -28,6 +28,15 @@ resources:
     mappings:
       subject_hash: subject_hmac
       state: verified_at及受控撤銷決策的投影
+  LegendFlowRegistration:
+    owner: M01
+    authority: [customer.legendflow_registration, customer.legendflow_registration_attachment, customer.legendflow_registration_consent]
+    mappings: {customer_id: customer.customer.id, answer_snapshot_asset_id: core.object_asset.id, attachments: customer.legendflow_registration_attachment}
+    write_rule: 原始答案與附件版本只追加；更正要求另存 customer.legendflow_correction_request，不能覆寫先前來源版本。
+  RegistrationCorrectionRequest:
+    owner: M01
+    authority: [customer.legendflow_correction_request]
+    mappings: {registration_id: customer.legendflow_registration.id, customer_id: customer.customer.id}
   MergeCase:
     owner: M01
     authority: [customer.merge_case]
@@ -83,6 +92,16 @@ resources:
       service_selections: contract_service與terms_snapshot
       service_starts_at: 子服務最早starts_at，只供總覽，不取代逐服務授權
       service_ends_at: 子服務最晚ends_at，只供總覽，不取代逐服務授權
+  MemberPortfolioWorkspace:
+    owner: M02
+    authority: [contract.member_portfolio_workspace, contract.contract, contract.entitlement, customer.customer]
+    visibility: verified_member_or_assigned_advisor_or_tenant_supervisor
+    synthetic_decision_projection: read_only
+  MemberAdoptionReport:
+    owner: M02
+    authority: [contract.member_portfolio_workspace]
+    visibility: member_self_report_history
+    execution_evidence: member_self_report_only
   Entitlement:
     owner: M02
     authority: [contract.entitlement, contract.contract_service, contract.entitlement_decision]
@@ -152,6 +171,21 @@ resources:
       source_available_at: lineage及evidence.available_time
       evidence_bundle_refs: candidate_evidence.evidence_ref
       review_case_id: M06從candidate驗證事件建立後的關聯
+  PortfolioCatalogRecord:
+    owner: M05
+    authority: [catalog.portfolio_snapshot, catalog.portfolio_listing_review, core.inbox, core.outbox, core.audit_event]
+    mappings:
+      portfolio_ref: Pantheon portfolio external_id；不是會員專屬投組或券商帳戶
+      pool_ref: Pantheon investment-company pool external_id
+      pool_legal_entity_name: 已驗證的法人來源快照
+      snapshot_version: 同一 Pantheon portfolio 的遞增不可變快照版次
+      published_listing_version: 最新仍為 approved 的快照版次；新來源版本待覆核時不覆寫既有已核准版
+      source_snapshot_sha256: 收件時的標準化 Pantheon 快照雜湊
+      source_refs: 各法人／Pool／Agent／Portfolio／風險／績效的 Pantheon 來源引用
+      reviews: 產品、研究、法遵覆核及退修／暫停的 append-only 證據
+    invariant: >-
+      未驗證績效或缺少任何必要 Pantheon 來源引用一律quarantined；會員端只投影approved。
+      pool.capital_owner必須為pantheon_investment_company且member_assets_included=false，禁止把模型資金映射成會員資金。
   ReviewCase:
     owner: M06
     authority: [review.case_file, review.conversation, review.revision_request, review.revision_result]
@@ -216,6 +250,33 @@ resources:
     owner: M10
     authority: [crm.opportunity]
     mappings: {type: kind, service_code: target_service_code, owner_id: owner_actor_id, contract_id: contract_service_id對應contract}
+  CrmSourceRule:
+    owner: M10
+    authority: [crm.source_rule_version, core.audit_event, core.outbox]
+    mappings:
+      number: source_rule_version.rule_number
+      revision: source_rule_version.version
+      settings: source_rule_version.settings
+      simulation: source_rule_version.simulation
+      maker_id: source_rule_version.maker_id
+      checker_id: source_rule_version.checker_id
+    invariant: >-
+      S01–S07 初始及後續版次先固定在 M10；模擬、異人核准與 rule lifecycle outbox
+      和規則狀態同一交易提交，歷史 cohort 不從目前 provider 設定重建。
+  CrmSourceGeneration:
+    owner: M10
+    authority: [crm.source_generation, crm.source_signal_receipt, crm.source_decision, crm.source_assignment, core.outbox]
+    mappings:
+      source_event_id: source_signal_receipt.source_event_id
+      source_signal_snapshot: source_signal_receipt.signal_snapshot
+      rule_number: source_decision.rule_number
+      decision_reason: source_decision.decision_reason
+      opportunity_id: source_decision.opportunity_id
+      owner_id: source_assignment.owner_actor_id
+      mature_at: source_assignment.assigned_at加source_assignment.maturity_days
+    invariant: >-
+      `(tenant_id, source_code, source_event_id)` 唯一；同一來源事件重播只回原決策，不能新建
+      opportunity。固定方案、分派、成熟期與客群分層是評估時快照；維護人、促成人及獎金受領人各自由 M11/M10/M12 保存。
   SalesActivity:
     owner: M10
     authority: [crm.activity]
@@ -259,6 +320,11 @@ resources:
     owner: M12
     authority: [commission.payout_batch, commission.payout_line]
     mappings: {total: total_amount加currency, export_asset_id: payroll_export_ref對應asset, control_sha256: export manifest SHA256}
+  ServiceFulfillment:
+    owner: M13
+    authority: [support.service_fulfillment]
+    evidence_refs: [contract.contract, contract.contract_service, contract.entitlement, publication.publication]
+    internal_fields: [outcome_summary, performed_by]
   ServiceCase:
     owner: M13
     authority: [support.case_file, support.interaction, support.sla_event]
@@ -306,6 +372,26 @@ resources:
     owner: M14
     authority: [finance.refund, finance.refund_allocation]
     mappings: {original_payment_id: payment_id, contract_id: payment/invoice/contract關聯, approved_amount: amount加currency且approved_by存在, allocations: refund_allocation依unearned/earned/tax分類投影}
+  FinancePaymentTrace:
+    owner: M14
+    authority: [finance.payment, finance.invoice, finance.invoice_line, finance.settlement, finance.service_schedule, finance.revenue_recognition, finance.refund_allocation]
+    projection: 原款及清算追到發票、履約期間及原認列；預收為原發票餘額，累計退款及收入沖回按原款顯示。
+  FinanceReconciliationSource:
+    owner: M14
+    authority: [finance.reconciliation_item, finance.settlement, core.object_asset]
+    projection: 清算行、覆核證據及配對付款只讀；歷史差異無附件索引時仍可查原差異。
+  FinanceRefundPreview:
+    owner: M14
+    authority: [finance.payment, finance.invoice_line, finance.revenue_recognition, finance.refund_allocation]
+    invariant: 試算只讀原款與分配餘額；送覆核時重驗摘要，新政策核定為 TBD。
+  FinanceRefundImpact:
+    owner: M14
+    authority: [finance.refund, finance.refund_allocation, finance.journal, finance.journal_line, core.audit_event, core.object_asset]
+    projection: 查原款、快照、核決證據及外退回執；分錄僅在外退確認後存在。
+  FinanceRefundCommissionTrace:
+    owner: M12
+    authority: [commission.calculation_run, commission.entry, commission.adjustment]
+    projection: 以 M14 確認的分配快照匹配原認列與獎金批次，不從當前歸屬重建受領人。
   AccountingExport:
     owner: M14
     authority: [finance.accounting_export, finance.journal, finance.journal_line, core.object_asset]
@@ -327,6 +413,30 @@ resources:
     owner: callback_authority
     authority: [core.inbox]
     mappings: {receipt_id: inbox.id, received_at: inbox.received_at, status: inbox outcome安全摘要}
+  AuditPlanDetail:
+    owner: M14
+    authority: [internal_audit.plan, internal_audit.scope, internal_audit.sample, internal_audit.record, core.object_asset]
+    mappings:
+      samples: 固定版的 M14 稽核事件參照與 SHA-256
+      findings: 底稿、責任單位與異人複查依計畫保存
+      evidence_pack: 選樣索引、核定範圍、查核人員登錄工時與證據可查耗時
+      report: 董事會查核報告留存引用，待授權傳遞接線
+    invariant: 受限證據維持隔離，改善承辦只取本人缺失投影。
+  ComplianceMaterial:
+    owner: M14
+    authority: [compliance.aggregate, compliance.revision, compliance.transition, compliance.material_use, core.object_asset]
+    mappings:
+      effective_revision: 同一素材最近核准且未撤回／取代的固定版
+      uses: 固定版次雜湊、用途／受眾／通路及來源的合成使用證據
+      metrics_by_source: 同一素材的使用回執依來源彙總，TWD 分及整數機會／轉換數
+    invariant: 版本原件及稽核／使用證據持續可讀，內容異動須新增 revision。
+  CompliancePolicyBoard:
+    owner: M14
+    authority: [compliance.aggregate, compliance.revision, compliance.transition, core.object_asset]
+    mappings:
+      lines: 每個服務的 v25、內控、契約及揭露版本分流
+      service_gates: 正式核定待 TBD，對客顯示及服務啟用皆關閉
+    invariant: 合成核准不作正式公司授權；任何新正式權威須經獨立驗證後另行接入。
 critical_event_mapping:
   report.signature_verified:
     schema_version: 1.0.0

@@ -1,0 +1,25 @@
+{
+  "event_id": "213b56bd-c4ab-59da-b5aa-8e60207f17aa",
+  "event_type": "compliance.material_changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M14",
+  "aggregate_type": "compliance_material",
+  "aggregate_id": "80b5d626-6054-5149-be57-cb507204884f",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "compliance.material_changed:synthetic-1",
+  "classification": "internal",
+  "payload_sha256": "87d5080a2e0ebbba14831479ea82602be595839f410f5c29d8ddd31884ec7b84",
+  "payload": {
+    "compliance_material_id": "80b5d626-6054-5149-be57-cb507204884f",
+    "revision": 1,
+    "revision_sha256": "603156def38249315b46f3edda0962d6a2aae9a319f55621d1cdba4d3d5c3d73",
+    "action": "create",
+    "use_id": null
+  }
+}

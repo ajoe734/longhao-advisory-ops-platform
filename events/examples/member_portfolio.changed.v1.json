@@ -1,0 +1,22 @@
+{
+  "event_id": "386c9247-e751-596a-9ac4-9e7742dd3197",
+  "event_type": "member_portfolio.changed",
+  "schema_version": "1.0.0",
+  "tenant_id": "3e624789-e990-5c6b-bf39-82de2afce2c8",
+  "producer": "M02",
+  "aggregate_type": "member_portfolio_workspace",
+  "aggregate_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+  "aggregate_version": 1,
+  "sequence_no": 1,
+  "occurred_at": "2026-11-22T00:00:00Z",
+  "emitted_at": "2026-11-22T00:00:00Z",
+  "correlation_id": "cddd12b3-39b8-5ff2-8d91-8affe3b00295",
+  "causation_id": null,
+  "idempotency_key": "member_portfolio.changed:synthetic-1",
+  "classification": "customer_confidential",
+  "payload_sha256": "345d7ce356f07054c20bd8453022dab67d1da110e58dd62f553c7b23e22fc031",
+  "payload": {
+    "contract_id": "f0392b34-676a-5749-8883-a3a8299fc185",
+    "change": "authorization"
+  }
+}

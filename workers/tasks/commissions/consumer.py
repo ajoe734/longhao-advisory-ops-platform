@@ -130,23 +130,34 @@ class CommissionEventConsumer:
         payload = envelope["payload"]
         tenant_id = envelope["tenant_id"]
         if event_type == "finance.refund_confirmed":
-            fact = self.revenue_port.refund_allocation(tenant_id, payload["refund_id"])
-            if fact is None:
-                return "refund_allocation_not_yet_available"
-            dedupe_key = canonical_hash({"original_entry_id": fact.original_entry_id, "refund_id": fact.refund_id})
-            draft_key = (tenant_id, dedupe_key)
-            if draft_key in state.pending_adjustment_drafts or draft_key in {
-                (tenant_id, adj.dedupe_key) for adj in state.adjustments.values()
-            }:
-                return "pending_adjustment_already_drafted"
-            state.pending_adjustment_drafts[draft_key] = PendingAdjustmentDraft(
-                tenant_id=tenant_id,
-                original_entry_id=fact.original_entry_id,
-                refund_id=fact.refund_id,
-                dedupe_key=dedupe_key,
-                prepared_by=SERVICE_ACTOR_ID,
-            )
-            return "pending_adjustment_drafted"
+            refund_id = payload["refund_id"]
+            lookup = getattr(self.revenue_port, "confirmed_refund", None)
+            basis = lookup(tenant_id, refund_id) if lookup is not None else None
+            if basis is not None:
+                earned = dict(basis.earned_reversals)
+                original_ids = [
+                    row.id for (tenant, _), row in state.entries.items()
+                    if tenant == tenant_id and row.recognition_id in earned and row.currency == basis.currency
+                    and row.beneficiary_actor_id is not None and row.award_amount > 0
+                    and state.runs[(tenant_id, row.run_id)].state == "approved"
+                ]
+            else:
+                fact = self.revenue_port.refund_allocation(tenant_id, refund_id)
+                if fact is None:
+                    return "refund_allocation_not_yet_available"
+                original_ids = [fact.original_entry_id]
+            created = False
+            for original_id in original_ids:
+                dedupe_key = canonical_hash({"original_entry_id": original_id, "refund_id": refund_id})
+                draft_key = (tenant_id, dedupe_key)
+                if draft_key in state.pending_adjustment_drafts or draft_key in state.adjustment_dedupe:
+                    continue
+                state.pending_adjustment_drafts[draft_key] = PendingAdjustmentDraft(
+                    tenant_id=tenant_id, original_entry_id=original_id, refund_id=refund_id,
+                    dedupe_key=dedupe_key, prepared_by=SERVICE_ACTOR_ID,
+                )
+                created = True
+            return "pending_adjustment_drafted" if created else "pending_adjustment_already_drafted"
         if event_type == "crm.conversion_decided":
             return f"conversion_projection_noted:{payload['decision']}"
         if event_type == "ownership.assignment_changed":

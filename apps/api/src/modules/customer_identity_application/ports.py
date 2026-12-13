@@ -37,6 +37,8 @@ class EvidencePort(Protocol):
 
     def merge_allowed(self, tenant_id: str, customer_ids: tuple[str, str]) -> bool: ...
 
+    def content_sha256(self, tenant_id: str, asset_id: str) -> str | None: ...
+
 
 @dataclass(frozen=True)
 class SourceSnapshot:
@@ -93,12 +95,22 @@ class FakeEvidenceStore:
     def __init__(self) -> None:
         self._assets: set[tuple[str, str]] = set()
         self._customer_authors: dict[tuple[str, str], str] = {}
+        self._content_sha256: dict[tuple[str, str], str] = {}
         self.blocked_merges: set[tuple[str, str, str]] = set()
 
-    def add(self, tenant_id: str, asset_id: str, customer_id: str | None = None) -> None:
+    def add(
+        self,
+        tenant_id: str,
+        asset_id: str,
+        customer_id: str | None = None,
+        *,
+        sha256: str | None = None,
+    ) -> None:
         self._assets.add((tenant_id, asset_id))
         if customer_id:
             self._customer_authors[(tenant_id, asset_id)] = customer_id
+        if sha256:
+            self._content_sha256[(tenant_id, asset_id)] = sha256
 
     def exists(self, tenant_id: str, asset_id: str) -> bool:
         return (tenant_id, asset_id) in self._assets
@@ -108,6 +120,9 @@ class FakeEvidenceStore:
 
     def merge_allowed(self, tenant_id: str, customer_ids: tuple[str, str]) -> bool:
         return (tenant_id, *customer_ids) not in self.blocked_merges
+
+    def content_sha256(self, tenant_id: str, asset_id: str) -> str | None:
+        return self._content_sha256.get((tenant_id, asset_id))
 
 
 class FakeCustomerSources:

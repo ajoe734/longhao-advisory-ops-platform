@@ -78,7 +78,7 @@ def register(runtime: Any) -> None:
     candidates = FakeCandidateLineage()
     service = ReportSignatureService(
         repository, signature_provider, qualifications, assets, review_cases, candidates,
-        environment=env,
+        environment=env, eligibility=getattr(runtime, "people", None),
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 

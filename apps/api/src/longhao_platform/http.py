@@ -12,9 +12,16 @@ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError, Principal, Request
 from longhao_platform.work_items import list_work_items
+from modules.compliance.entrypoints import dependency as service_capability_dependency
+from modules.people.http import people_router
 
 
 def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
+    # The recovery sources import the normal domain modules; defer this route
+    # wiring until the application boundary is being built to avoid a module
+    # initialization cycle with the shared work-item projection.
+    from modules.recovery.http import RECOVERY_PATH, create_router as create_recovery_router
+
     runtime = runtime or PlatformRuntime.bootstrap()
     app = FastAPI(
         title="Longhao Advisory Operations Platform",
@@ -30,7 +37,10 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         request.state.correlation_id = correlation_id
         response = await call_next(request)
         world = existing_world(runtime)
-        if world is not None and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        # Provider investigations must not advance any unrelated send/expiry worker.
+        recovery_path = f"/api/v1{RECOVERY_PATH}"
+        recovery_request = request.url.path == recovery_path or request.url.path.startswith(f"{recovery_path}/")
+        if world is not None and request.method not in {"GET", "HEAD", "OPTIONS"} and not recovery_request:
             # Development only: deliver the events this request produced to subscribed modules.
             world.tick()
         response.headers["X-Correlation-Id"] = correlation_id
@@ -71,11 +81,20 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         status, body = runtime.readiness(disclose_modules=runtime.config.environment != "production")
         return JSONResponse(status_code=status, content=body)
 
-    if runtime.config.environment != "production" and isinstance(runtime.authenticator, SyntheticAuthenticator):
+    if runtime.config.environment != "production" and isinstance(runtime.base_authenticator, SyntheticAuthenticator):
         # Local/development only: the fixed synthetic markers the admin shell can act as.
         @app.get("/internal/platform/dev-identities", include_in_schema=False)
         async def dev_identities():
-            return {"tenant_id": str(runtime.authenticator.tenant_id()), "items": runtime.authenticator.personas()}
+            authenticator = runtime.base_authenticator
+            identities = authenticator.personas()
+            if runtime.people is not None:
+                for identity in identities:
+                    principal = authenticator.authenticate(Request("GET", "/internal/platform/dev-identities", {
+                        "authorization": identity["authorization"],
+                    }))
+                    current = runtime.people.access_principal(principal)
+                    identity["roles"] = sorted(current.roles)
+            return {"tenant_id": str(authenticator.tenant_id()), "items": identities}
 
     if existing_world(runtime) is not None:
         @app.get("/internal/platform/world", include_in_schema=False)
@@ -141,8 +160,18 @@ def create_app(runtime: PlatformRuntime | None = None) -> FastAPI:
         """Role-filtered shell read model; module commands remain module-owned."""
         return await list_work_items(runtime, request.app, principal, request.headers.get("authorization"))
 
+    app.include_router(people_router(runtime.people, current_principal), prefix="/api/v1")
+
+    capability_gate = Depends(service_capability_dependency(runtime))
     for router in runtime.routers:
-        app.include_router(router, prefix="/api/v1")
+        app.include_router(router, prefix="/api/v1", dependencies=[capability_gate])
+
+    world = existing_world(runtime)
+    if world is not None:
+        app.include_router(create_recovery_router(runtime, world), prefix="/api/v1")
+        from modules.research.http import create_router as create_research_router
+
+        app.include_router(create_research_router(runtime, world), prefix="/api/v1")
 
     world = existing_world(runtime)
     if world is not None and {"M01", "M02"} <= world.modules.keys():

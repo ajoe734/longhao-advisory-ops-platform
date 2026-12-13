@@ -1,6 +1,14 @@
+import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
+import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
+import "../features/people/styles.css";
+import { SourceWorkbench, SourceError } from "../features/crm/SourceWorkbench";
+import { SourcePerformance } from "../features/crm/SourcePerformance";
+import { SourceCasePanel } from "../features/crm/SourceCasePanel";
+import { useSourceQuery, type SourceCase } from "../features/crm/sourceApi";
+import { M10ApiError } from "../features/crm/api";
 import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page as M10Page, ViewState as M10View } from "../features/crm/types";
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
@@ -32,37 +40,72 @@ export function WorklistScreen({ fetcher, identity }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); throw failure; }
   };
-  return <><ActionError error={error} /><SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={reload} onAssign={assign} /></>;
+  const showSource = identity?.roles.some((role) => role === "sales" || role === "sales_supervisor");
+  return <>{showSource && <SourceWorkbench fetcher={fetcher} actorId={identity?.actor_id ?? ""} />}
+    <ActionError error={error} /><SalesWorkbench state={state} currentActorId={identity?.actor_id ?? ""} onReload={reload} onAssign={assign} /></>;
 }
 
 export function OpportunityScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
+  if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從業務機會中心開啟。" />;
+  return <OpportunityRoute id={id} fetcher={fetcher} />;
+}
+
+function OpportunityRoute({ id, fetcher }: { id: string; fetcher: typeof fetch }) {
+  const path = `/crm/opportunities/${encodeURIComponent(id)}/source-case`;
+  const { result, reload } = useSourceQuery<SourceCase>(fetcher, path);
+  if (result.state === "loading") return <p role="status">載入業務機會中…</p>;
+  if (result.state === "error") {
+    if (result.error instanceof M10ApiError && result.error.problem.status === 404) return <OpportunityForms id={id} fetcher={fetcher} />;
+    return <SourceError error={result.error} reload={reload} />;
+  }
+  return <><SourceCasePanel entry={result.data} fetcher={fetcher} reload={reload} />
+    <OpportunityForms id={id} fetcher={fetcher} source={result.data} refreshSource={reload} /></>;
+}
+
+function OpportunityForms({ id, fetcher, source, refreshSource }: {
+  id: string; fetcher: typeof fetch; source?: SourceCase; refreshSource?: () => void;
+}) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
+  const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M10View<Opportunity>>(
-    () => id ? api.getOpportunity(id).then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m10Failed<Opportunity>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
-    { kind: "loading" }, [api, id],
+    () => source ? Promise.resolve({ kind: "ready", value: source.opportunity })
+      : api.getOpportunity(id).then((result) => ({ kind: "ready" as const, value: result.value }))
+        .catch((failure) => m10Failed<Opportunity>(failure)),
+    { kind: "loading" }, [api, id, source],
   );
-  if (!id) return <IdLookup label="業務機會 ID" base="/crm/opportunities" hint="也可以從 CRM 工作清單開啟。" />;
-  const withEtag = async (run: (etag: string) => Promise<unknown>) => {
-    const current = await api.getOpportunity(id);
-    await run(current.etag);
-    reload();
-  };
-  return <OpportunityDetail state={state} conversion={null} onReload={reload}
+  async function submit(run: () => Promise<unknown>) {
+    try {
+      await run();
+      setError(null);
+      (refreshSource ?? reload)();
+    } catch (failure) { setError(describe(failure)); }
+  }
+  const withEtag = (run: (etag: string) => Promise<unknown>) => submit(async () => {
+    const etag = source ? etagOf(source.opportunity) : (await api.getOpportunity(id)).etag;
+    await run(etag);
+  });
+  return <><ActionError error={error} /><OpportunityDetail state={state} conversion={source?.conversion ?? null}
+    closeLabel={source ? "本次商機已結束" : undefined} onReload={refreshSource ?? reload}
     onRecordActivity={(body) => withEtag((etag) => api.recordSalesActivity(id, etag, body, idempotencyKey("record_sales_activity")))}
     onSetNextAction={(body) => withEtag((etag) => api.setNextAction(id, etag, body, idempotencyKey("set_next_action")))}
     onClaimConversion={(body) => withEtag((etag) => api.claimConversion(id, etag, body, idempotencyKey("claim_conversion")))}
-    onDecideConversion={async () => undefined} />;
+    onDecideConversion={async (body) => {
+      const conversion = source?.conversion;
+      if (conversion) await submit(() => api.decideConversion(conversion.id, etagOf(conversion), body, idempotencyKey("decide_conversion")));
+    }} /></>;
 }
 
-export function FunnelScreen({ fetcher }: ScreenProps) {
+export function FunnelScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [state, reload] = useViewState<M10View<FunnelMetrics>>(
     () => api.getFunnelMetrics().then((value) => ({ kind: "ready" as const, value })).catch((failure) => m10Failed<FunnelMetrics>(failure)),
     { kind: "loading" }, [api],
   );
-  return <FunnelDashboard state={state} onReload={reload} />;
+  const canDrill = Boolean(identity?.roles.includes("sales_supervisor"));
+  const showSource = canDrill || identity?.roles.includes("marketing");
+  return <>{showSource && <SourcePerformance fetcher={fetcher} canDrill={canDrill} />}
+    <FunnelDashboard state={state} onReload={reload} /></>;
 }
 
 // ------------------------------------------------------------------- M11
@@ -248,7 +291,7 @@ function latestResponse(entries: CaseResponseTimelineItem[]): ServiceResponse | 
 }
 
 // ------------------------------------------------------------------- M14
-export function ReconciliationScreen({ fetcher }: ScreenProps) {
+export function ReconciliationScreen({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M14View<M14Page<ReconciliationItem>>>(
@@ -264,10 +307,10 @@ export function ReconciliationScreen({ fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
+  return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><FinanceWorkbench state={state} onResolve={resolve} onReload={reload} /></>;
 }
 
-export function RefundScreen({ path, template, fetcher }: ScreenProps) {
+export function RefundScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM14Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
@@ -293,7 +336,7 @@ export function RefundScreen({ path, template, fetcher }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><RefundList
+  return <><ActionError error={error} /><RecoveryLink kind="refund" roles={identity?.roles} /><RefundList
     state={list}
     onOpen={(refundId) => navigate(`/finance/refunds/${refundId}`)}
     onReload={reloadList}
@@ -366,14 +409,18 @@ export function AuditEvidenceScreen({ fetcher }: ScreenProps) {
 }
 
 // --------------------------------------------------------------- platform
-export function AccessScreen(_props: ScreenProps) {
+export function AccessScreen({ fetcher, identity }: ScreenProps) {
+  return <><PeopleWorkbench fetcher={fetcher} identity={identity} /><LegacyAccessDirectory /></>;
+}
+
+function LegacyAccessDirectory() {
   const [identities, setIdentities] = useState<DevIdentity[] | null>(null);
   useEffect(() => { fetchDevIdentities().then(setIdentities).catch(() => setIdentities(null)); }, []);
   if (!identities) return <section className="panel"><p>此環境未提供開發身分；存取由正式身分提供者管理。</p></section>;
   const groups = [...new Set(identities.map((row) => row.group))];
   return (
-    <section className="panel">
-      <h3>開發用合成身分（{identities.length}）</h3>
+    <details className="panel">
+      <summary>開發用合成身分（{identities.length}）</summary>
       <p>右上角可切換身分；每個身分只具備表列角色，職責分離由各模組在伺服器端檢查。</p>
       {groups.map((group) => (
         <table key={group} className="data">
@@ -384,7 +431,7 @@ export function AccessScreen(_props: ScreenProps) {
           ))}</tbody>
         </table>
       ))}
-    </section>
+    </details>
   );
 }
 
@@ -394,10 +441,21 @@ interface WorldStatus {
   relayed_events: number;
   pending_retries: { event_id: string; target: string; attempts: number }[];
   recent_deliveries: { event_type: string; producer: string; target: string; status: string; code: string; at: string }[];
-  failures: { event_type: string | null; target: string; error: string }[];
+  failures: { event_type: string | null; target: string }[];
 }
 
-export function OperationsScreen({ fetcher }: ScreenProps) {
+export function OperationsScreen({ fetcher, identity }: ScreenProps) {
+  const showTelemetry = identity?.roles.some((role) => ["platform_admin", "internal_auditor", "platform_worker"].includes(role));
+  return <>
+    <RecoveryWorkbench key={identity?.actor_id} fetcher={fetcher} roles={identity?.roles ?? []} />
+    {showTelemetry && <details className="panel">
+      <summary>平台事件與背景作業</summary>
+      <OperationsTelemetry fetcher={fetcher} />
+    </details>}
+  </>;
+}
+
+function OperationsTelemetry({ fetcher }: { fetcher: typeof fetch }) {
   const [status, setStatus] = useState<WorldStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const load = () => fetcher("/internal/platform/world").then(async (response) => {
@@ -416,7 +474,7 @@ export function OperationsScreen({ fetcher }: ScreenProps) {
         <button onClick={() => void load()}>重新整理</button>
       </section>
       {status.failures.length > 0 && (
-        <section className="panel error"><h3>失敗</h3><ul>{status.failures.map((row, index) => <li key={index}>{row.target}：{row.error}</li>)}</ul></section>
+        <section className="panel error"><h3>失敗</h3><ul>{status.failures.map((row, index) => <li key={index}>{row.target} · {row.event_type ?? "背景作業"}</li>)}</ul></section>
       )}
       <section className="panel">
         <h3>最近投遞</h3>

@@ -1,0 +1,112 @@
+from __future__ import annotations
+
+import inspect
+from dataclasses import dataclass, field
+from time import perf_counter
+from typing import Any, Callable
+
+from modules.pantheon_intake.domain import ActorContext, DomainError, ValidationError, new_id
+
+from .service import PortfolioCatalogService, ServiceResponse
+
+
+@dataclass(frozen=True)
+class ApiResponse:
+    status: int
+    body: dict[str, Any]
+    headers: dict[str, str] = field(default_factory=dict)
+
+
+class CatalogController:
+    def __init__(self, service: PortfolioCatalogService) -> None:
+        self.service = service
+
+    def handle(self, operation_id: str, context: ActorContext, *, body: dict[str, Any] | None = None, path: dict[str, str] | None = None, headers: dict[str, str] | None = None) -> ApiResponse:
+        body, path = body or {}, path or {}
+        lowered = {key.lower(): value for key, value in (headers or {}).items()}
+        correlation_id = lowered.get("x-correlation-id") or new_id()
+        started = perf_counter()
+        try:
+            response = self._dispatch(operation_id, context, body, path, lowered, correlation_id)
+            response_headers = {"X-Correlation-Id": correlation_id}
+            if response.etag:
+                response_headers["ETag"] = response.etag
+            if operation_id in {"ingest_portfolio_catalog_snapshot", "review_portfolio_catalog"}:
+                response_headers["Idempotency-Replayed"] = str(response.idempotency_replayed).lower()
+            return ApiResponse(response.status, response.data, response_headers)
+        except DomainError as exc:
+            field_errors = [] if not exc.field_name else [{"field": exc.field_name, "code": exc.code, "message": exc.detail}]
+            return ApiResponse(exc.status, {
+                "type": f"https://problems.example.invalid/catalog/{exc.code}", "title": exc.code.replace("_", " ").title(),
+                "status": exc.status, "detail": exc.detail, "instance": f"urn:longhao:correlation:{correlation_id}",
+                "code": exc.code, "correlation_id": correlation_id, "retryable": exc.retryable,
+                "field_errors": field_errors, "current_version": exc.current_version,
+            }, {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"})
+        finally:
+            _ = started  # controller deliberately keeps no high-cardinality catalogue metric labels.
+
+    def _dispatch(self, operation_id: str, context: ActorContext, body: dict[str, Any], path: dict[str, str], headers: dict[str, str], correlation_id: str) -> ServiceResponse:
+        key = headers.get("idempotency-key", "")
+        if operation_id == "ingest_portfolio_catalog_snapshot":
+            return self.service.ingest_snapshot(context, body, idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "list_portfolio_catalog":
+            return self.service.list_staff(context)
+        if operation_id == "get_portfolio_catalog":
+            return self.service.get_staff(context, path["portfolio_id"])
+        if operation_id == "get_portfolio_catalog_history":
+            return self.service.history(context, path["portfolio_id"])
+        if operation_id == "review_portfolio_catalog":
+            return self.service.review(context, path["portfolio_id"], body, expected_version=self._if_match(headers.get("if-match")), idempotency_key=key, correlation_id=correlation_id)
+        if operation_id == "list_member_portfolio_catalog":
+            return self.service.list_public(context)
+        raise ValidationError("unknown catalogue operation", code="operation_not_found")
+
+    @staticmethod
+    def _if_match(value: str | None) -> int | None:
+        if value is None:
+            return None
+        if len(value) < 3 or not value.startswith('"') or not value.endswith('"') or not value[1:-1].isdigit() or int(value[1:-1]) < 1:
+            raise ValidationError("If-Match must be a strong integer ETag", field_name="If-Match")
+        return int(value[1:-1])
+
+
+ROUTES: tuple[tuple[str, str, str], ...] = (
+    ("POST", "/catalog/intake", "ingest_portfolio_catalog_snapshot"),
+    ("GET", "/catalog/portfolios", "list_portfolio_catalog"),
+    ("GET", "/catalog/portfolios/{portfolio_id}/history", "get_portfolio_catalog_history"),
+    ("POST", "/catalog/portfolios/{portfolio_id}/reviews", "review_portfolio_catalog"),
+    ("GET", "/catalog/portfolios/{portfolio_id}", "get_portfolio_catalog"),
+    ("GET", "/member/catalog/portfolios", "list_member_portfolio_catalog"),
+)
+
+
+def create_fastapi_router(service: PortfolioCatalogService, context_resolver: Callable[[Any], ActorContext]) -> Any:
+    try:
+        from fastapi import APIRouter, Request
+        from fastapi.responses import JSONResponse
+    except ImportError as exc:  # pragma: no cover
+        raise RuntimeError("FastAPI must be supplied by the shared application build") from exc
+
+    controller = CatalogController(service)
+    router = APIRouter(tags=["M05", "catalog"])
+
+    def endpoint_for(operation_id: str, method: str) -> Callable[..., Any]:
+        async def endpoint(request: Request) -> JSONResponse:
+            context = context_resolver(request)
+            if inspect.isawaitable(context):
+                context = await context
+            request_body: dict[str, Any] = {}
+            if method not in {"GET", "HEAD"}:
+                try:
+                    request_body = await request.json()
+                except Exception:
+                    request_body = {}
+            result = controller.handle(operation_id, context, body=request_body, path=dict(request.path_params), headers=dict(request.headers))
+            return JSONResponse(result.body, status_code=result.status, headers=result.headers)
+        endpoint.__name__ = operation_id
+        endpoint.__annotations__ = {"request": Request, "return": JSONResponse}
+        return endpoint
+
+    for method, path, operation_id in ROUTES:
+        router.add_api_route(path, endpoint_for(operation_id, method), methods=[method], operation_id=operation_id)
+    return router
