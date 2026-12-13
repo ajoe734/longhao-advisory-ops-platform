@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 import re
 from typing import Any, Callable
@@ -614,8 +614,11 @@ class PublicationService:
                     return reject("dead_letter", "bundle_hash_mismatch", dead_letter=True)
                 bundles_by_report[row.report_version_id] = bundle
 
+            audience = bundles_by_report[verified_rows[0].report_version_id].audience
+            if any(bundle.audience != audience for bundle in bundles_by_report.values()):
+                return reject("dead_letter", "audience_scope_mismatch", dead_letter=True)
             try:
-                candidates = self.entitlements.resolve(tenant_id, self._instrument_ref_for(state, tenant_id, version), now)
+                candidates = audience.candidates if audience else self.entitlements.resolve(tenant_id, self._instrument_ref_for(state, tenant_id, version), now)
             except DependencyUnavailableError as exc:
                 return self._schedule_retry(job, now, exc)
 
@@ -646,15 +649,22 @@ class PublicationService:
                 id=new_id(),
                 tenant_id=tenant_id,
                 publication_id=publication.id,
-                rule_version=_AUDIENCE_RULE_VERSION,
+                rule_version="subscription:v1" if audience else _AUDIENCE_RULE_VERSION,
                 evaluated_at=now,
-                snapshot_sha256=canonical_hash([candidate.customer_id for candidate in eligible]),
+                snapshot_sha256=canonical_hash(asdict(audience) if audience else [asdict(c) for c in candidates]),
+                candidates=tuple(candidates),
                 recipient_count=len(eligible),
                 created_at=now,
                 updated_at=now,
                 reason_summary=dict(Counter(item.reason_code for item in excluded)),
             )
             publication.audience_snapshot_id = snapshot.id
+            if audience:
+                publication.audience = {
+                    "kind": audience.kind, "portfolio_ref": audience.portfolio_ref,
+                    "snapshot_sha256": snapshot.snapshot_sha256, "rule_version": snapshot.rule_version,
+                    "stopped": len(excluded),
+                }
             publication.recipient_count = len(eligible)
             publication.state = "published"
             publication.published_at = now

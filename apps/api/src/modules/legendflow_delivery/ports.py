@@ -55,6 +55,7 @@ class RecipientSnapshot:
     entitlement_id: str
     entitlement_version: int
     eligibility_reason: str
+    eligible: bool = True
 
 
 class PublicationRecipientPort(Protocol):

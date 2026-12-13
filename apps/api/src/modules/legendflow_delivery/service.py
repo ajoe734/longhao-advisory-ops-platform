@@ -744,7 +744,7 @@ class LegendflowDeliveryService:
                     )
                     state.deliveries[(tenant_id, message.id)] = message
                     state.delivery_by_idempotency_key[(tenant_id, key)] = message.id
-                    if entitled and not blocked:
+                    if recipient.eligible and entitled and not blocked:
                         message.status = "queued"
                         job = DispatchJob(id=new_id(), tenant_id=tenant_id, version=1, created_at=now, updated_at=now, message_id=message.id, status="pending")
                         state.jobs[(tenant_id, job.id)] = job
@@ -752,7 +752,10 @@ class LegendflowDeliveryService:
                         created += 1
                     else:
                         message.status = "suppressed"
-                        message.suppression_reason = "contract_terminated" if blocked else "entitlement_not_active"
+                        message.suppression_reason = (
+                            recipient.eligibility_reason if not recipient.eligible else
+                            "contract_terminated" if blocked else "entitlement_not_active"
+                        )
                         attempt = DeliveryAttempt(
                             id=new_id(), tenant_id=tenant_id, message_id=message.id, attempt_no=1,
                             provider=CHANNEL_PROVIDER_NAME.get(channel, channel), outcome="rejected",

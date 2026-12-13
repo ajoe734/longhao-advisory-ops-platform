@@ -310,51 +310,51 @@ def project_validated_candidate_to_m07(world: SyntheticWorld, envelope: dict[str
         candidates.add(world.tenant_id, payload["candidate_id"])
 
 
-def _active_entitlements(world: SyntheticWorld) -> list[Any]:
-    return _read(world, "M02", lambda state: [
-        row for (tenant, _), row in state.entitlements.items() if tenant == world.tenant_id and row.status == "active"
-    ]) or []
-
-
 def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
-    """Before M08 publishes: the signed bundle it verifies and the audience it resolves.
+    """Bind the tenant's exact verified package to one immutable subscription cut."""
+    from modules.publication.audience import resolve_signed_audience
 
-    The bundle is registered for every M08 recommendation version that cites
-    the signed report version (M08's own matching rule). Audience candidates
-    are the currently active M02 entitlements.
-    """
     payload = envelope["payload"]
     bundles = world.service("M08", "report_bundles")
-    audiences = world.service("M08", "audiences")
-    if bundles is None or audiences is None:
+    report_id = payload["report_version_id"]
+    report = _read(world, "M07", lambda state: state.versions.get((world.tenant_id, report_id)))
+    if (not bundles or not report or report.status != "signed" or report.signature_id != payload["signature_id"]
+            or report.bundle_manifest_sha256 != payload["bundle_manifest_sha256"]
+            or report.report_content_sha256 != payload["report_content_sha256"]):
         return
-    from modules.publication.ports import AudienceCandidate
-
-    report_version_id = payload["report_version_id"]
-    versions, series = _read(world, "M08", lambda state: (
-        [v for (t, _), v in state.versions.items() if t == world.tenant_id and report_version_id in v.supporting_report_version_ids],
-        {k[1]: s for k, s in state.series.items() if k[0] == world.tenant_id},
-    ))
-    candidates = tuple(
-        AudienceCandidate(customer_id=row.customer_id, entitlement_id=row.id, contract_id=row.contract_id,
-                          entitlement_version=row.version, eligible=True, reason_code="active_entitlement")
-        for row in _active_entitlements(world)
-    )
-    for version in versions:
-        bundles.register(world.tenant_id, report_version_id, version.id,
-                         content_sha256=version.content_sha256, report_content_sha256=payload["report_content_sha256"],
-                         bundle_manifest_sha256=payload["bundle_manifest_sha256"])
-        instrument_ref = series[version.series_id].instrument_ref
-        audiences.set_candidates(world.tenant_id, instrument_ref, candidates)
+    audience = resolve_signed_audience(world, report)
+    if audience is None:
+        return
+    versions = _read(world, "M08", lambda state: [
+        (v, state.series[t, v.series_id]) for (t, _), v in state.versions.items()
+        if t == world.tenant_id and v.id in report.recommendation_version_ids
+        and report_id in v.supporting_report_version_ids and report.source_candidate_id == v.source_candidate_id
+    ])
+    for version, series in versions:
+        if report.decision_scope and series.strategy_scope_ref != f"{audience.kind}:{audience.portfolio_ref}":
+            continue
+        if not any(text["channel"] == "legendflow" and version.id in text["recommendation_version_ids"]
+                   for text in report.channel_texts):
+            continue
+        bundles.register(world.tenant_id, report_id, version.id, audience=audience,
+                         content_sha256=version.content_sha256, report_content_sha256=report.report_content_sha256,
+                         bundle_manifest_sha256=report.bundle_manifest_sha256)
 
 
 def _entitlement_status(world: SyntheticWorld, entitlement_id: str) -> Any:
     from modules.legendflow_delivery.ports import EntitlementStatus
 
-    row = _read(world, "M02", lambda state: state.entitlements.get((world.tenant_id, entitlement_id)))
+    from modules.publication.audience import availability
+    from longhao_platform.types import utc_now
+
+    def read(state):
+        row = state.entitlements.get((world.tenant_id, entitlement_id))
+        return row, state.contracts.get((world.tenant_id, row.contract_id)) if row else None
+
+    row, contract = _read(world, "M02", read)
     if row is None:
         return None
-    return EntitlementStatus(entitlement_id=row.id, customer_id=row.customer_id, state=row.status,
+    return EntitlementStatus(entitlement_id=row.id, customer_id=row.customer_id, state=availability(row, contract, utc_now()) or "active",
                              decision_id=row.last_decision_id or row.id, valid_until=row.valid_until)
 
 
@@ -377,7 +377,10 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
     version = _read(world, "M08", lambda state: state.versions.get((world.tenant_id, publication.recommendation_version_id)))
     report = _read(world, "M07", lambda state: state.versions.get((world.tenant_id, publication.report_version_id)))
     texts = list(getattr(report, "channel_texts", None) or [])
-    text = next((row for row in texts if row.get("channel") == "legendflow"), texts[0] if texts else {})
+    text = next((row for row in texts if row.get("channel") == "legendflow"
+                 and version.id in row["recommendation_version_ids"]), None)
+    if not text or report.signature_id != publication.signature_id:
+        return
     publications.register(world.tenant_id, PublicationSnapshot(
         publication_id=publication.id,
         report_version_id=publication.report_version_id,
@@ -391,7 +394,14 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
         published_at=publication.published_at or publication.created_at,
         valid_until=publication.valid_until,
     ))
-    world.service("M09", "recipients").set(world.tenant_id, publication_id, [
+    from uuid import UUID, uuid5
+    snapshot = _read(world, "M08", lambda state: state.snapshots[world.tenant_id, publication.audience_snapshot_id])
+    stopped = [
+        RecipientSnapshot(str(uuid5(UUID(snapshot.id), c.customer_id)), c.customer_id, c.entitlement_id,
+                          c.entitlement_version, c.reason_code, eligible=False)
+        for c in snapshot.candidates if not c.eligible
+    ]
+    world.service("M09", "recipients").set(world.tenant_id, publication_id, stopped + [
         RecipientSnapshot(recipient_id=r.id, customer_id=r.customer_id, entitlement_id=r.entitlement_id,
                           entitlement_version=r.entitlement_version, eligibility_reason=r.eligibility_reason)
         for r in recipients
