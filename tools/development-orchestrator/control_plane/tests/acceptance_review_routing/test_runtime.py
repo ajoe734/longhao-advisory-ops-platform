@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from adapters.base import DeliveryRequest, DeliveryResult
 from common import apply_worker_unit_env
 from control_plane.domain.task_records import build_dispatch_event, task_is_dispatch_eligible_for_agent
 from control_plane.runtime import supervisor_runtime as runtime
+from control_plane.usecases.task_board_commands import run_task_board_command
 from orchestrator_test_support import DispatchEnvironmentIsolation
 
 from .fixtures import acceptance_task, requested_task, snapshot
@@ -30,7 +32,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             "paths": {"status_file": str(self.root / "ai-status.json"),
                       "event_queue": str(self.root / "events.jsonl"),
                       "activity_log": str(self.root / "activity.jsonl"),
-                      "task_brief_dir": str(self.root / "briefs"),
+                      "task_briefs_dir": str(self.root / "briefs"),
                       "state_file": str(self.root / "state.json")},
             "agents": {name.lower(): {"id": name.lower(), "display_name": name, "provider": name.lower(), "adapter": "codex"}
                        for name in ("Codex", "Codex2")},
@@ -47,6 +49,75 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
     def start(self, request, state=None):
         return runtime.start_worker_for_request(self.config, state or {"workers": {}}, {}, request,
                                                 queue_event_id="evt-original", attempt_count=1, event_id_for_log=None)
+
+    def test_queued_owner_waits_for_reconciled_ci_and_recovers_evidence_only(self):
+        task = acceptance_task()
+        task.pop("mutates_canonical")  # Git candidates are required by default.
+        report = {"providers": {}}
+
+        def reconcile(ci_status):
+            result = run_task_board_command(self.config, "reconcile-candidate", [task["id"]], environ={
+                "AI_NAME": "Supervisor", "CANDIDATE_HEAD_SHA": task["candidate_sha"],
+                "CANDIDATE_CI_STATUS": ci_status, "MERGE_SHA": "",
+            })
+            self.assertTrue(result.ok, result.error)
+            live = runtime.load_status(self.config)["tasks"][0]
+            self.assertEqual((live["ci_sha"], live["ci_status"]), (task["candidate_sha"], ci_status))
+            self.assertEqual(live["status"], "in_progress" if ci_status == "failure" else "acceptance")
+
+        for ci_status in ("running", "queued", "failure"):
+            with (self.subTest(ci_status=ci_status),
+                  mock.patch.object(runtime, "ensure_execution_workspace", return_value=(
+                      self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")) as provision,
+                  mock.patch.object(runtime, "build_adapter") as adapter):
+                self.config["paths"]["event_queue"] = str(self.root / f"{ci_status}.jsonl")
+                Path(self.config["paths"]["status_file"]).write_text(json.dumps({
+                    "sprint": "test", "objective": "Acceptance CI", "tasks": [task], "blockers": [], "handoffs": [],
+                }))
+                state = {"workers": {}, "queue": {"events": {}}}
+                deliver = adapter.return_value.deliver
+                deliver.return_value = DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id="evidence")
+                reconcile("success")
+                self.assertTrue(runtime.dispatch_ready_tasks(self.config, state, report))
+                event, = runtime.load_event_queue(self.config)
+                self.assertEqual(event["reason"], "acceptance_ready_dispatch")
+                reconcile(ci_status)
+                self.assertTrue(runtime.process_queue(self.config, state, report))
+                self.assertEqual(deliver.call_count, 0)
+                provision.assert_not_called()
+                record = runtime.queue_status(state, event["event_id"])
+                if ci_status == "failure":
+                    self.assertEqual(record["skip_reason"], "stale_dispatch_event")
+                    continue
+                self.assertEqual(record["error"], "dispatch_acceptance_review_changed")
+                for _ in range(2):
+                    self.assertFalse(runtime.dispatch_ready_tasks(self.config, state, report))
+                    self.assertFalse(runtime.process_queue(self.config, state, report))
+                self.assertEqual(len(runtime.load_event_queue(self.config)), 1)
+                reconcile("success")
+                self.assertTrue(runtime.dispatch_ready_tasks(self.config, state, report))
+                self.assertTrue(runtime.process_queue(self.config, state, report))
+                deliver.assert_called_once()
+                request = deliver.call_args.args[0]
+                self.assertEqual(request.metadata["dispatch_access"], "evidence_only")
+                self.assertEqual(request.metadata["dispatch_merge_sha"], task["merge_sha"])
+                self.assertIn("Acceptance evidence only", request.message)
+                self.assertIn(task["merge_sha"], request.message)
+
+    def test_owner_rechecks_ci_after_workspace_io(self):
+        task = acceptance_task()
+        for ci_status in ("running", "queued"):
+            current = {**task, "ci_status": ci_status}
+            with (self.subTest(ci_status=ci_status),
+                  mock.patch.object(runtime, "load_status", side_effect=[{"tasks": [task]}, {"tasks": [current]}]),
+                  mock.patch.object(runtime, "ensure_task_brief"),
+                  mock.patch.object(runtime, "ensure_execution_workspace", return_value=(
+                      self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")) as provision,
+                  mock.patch.object(runtime, "build_adapter") as adapter):
+                request = self.request(task, "codex2", "acceptance_ready_dispatch")
+                self.assertEqual(self.start(request)[1], "dispatch_acceptance_review_changed")
+                provision.assert_called_once()
+                adapter.assert_not_called()
 
     def test_frozen_owner_is_evidence_only_and_cannot_run_after_a_source_change(self):
         task = acceptance_task()
