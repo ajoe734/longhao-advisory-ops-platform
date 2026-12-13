@@ -171,6 +171,10 @@ class ResearchWorkbench:
         # A callback retains its authenticated service identity. Only the stored
         # request can identify the grant to revalidate, never callback fields.
         signature = operation in {"request_analyst_signature", "receive_analyst_signature", "revoke_signature"}
+        if operation == "recover_signature":
+            # Only the original signer may use the signing grant. Reviewers
+            # must possess their own current member research authorization.
+            signature = "analyst_signer" in context.roles and signer == context.actor_id
         actor = f"m07:{signer or context.actor_id}" if signature else context.actor_id
         scope = self._case_scope(tenant, actor, context.roles, case_id, signature=signature)
         if not scope.customer_id or scope.case.id != case_id:
