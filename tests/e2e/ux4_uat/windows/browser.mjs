@@ -1,0 +1,212 @@
+// Headed Edge adaptation of apps/admin/tests/workbench.e2e.mjs. The runner owns the fixture.
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+
+export function localOrigin(value) {
+  const port = /^http:\/\/127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(value)?.[1];
+  if (!port || +port < 1024 || +port > 65535 || value !== "http://127.0.0.1:" + port) {
+    throw Error("Only the runner's IPv4 loopback listener is allowed");
+  }
+  return value;
+}
+
+async function readiness(origin) {
+  for (let i = 0; i < 60; i++) {
+    const response = await fetch(origin + "/health/ready", {
+      redirect: "manual", signal: AbortSignal.timeout(2000),
+    }).catch(() => null);
+    if (!response) {
+      await delay(250);
+      continue;
+    }
+    assert.equal(response.status, 200);
+    const { status, environment, provider_mode, loaded_modules } = await response.json();
+    assert.equal(status, "ready");
+    const ready = { environment, provider_mode, loaded_modules };
+    assert.deepEqual(ready, { environment: "test", provider_mode: "synthetic", loaded_modules: 14 });
+    return ready;
+  }
+  throw Error("Synthetic fixture unavailable");
+}
+
+async function smoke(page, origin, record) {
+  const work = origin + "/api/v1/work-items";
+  const visit = async role => {
+    await page.goto(origin + "/admin/?as=" + role + "#/work");
+    assert.equal(await page.locator(".identity select").inputValue(), role);
+  };
+  await page.route(work, route => route.fulfill({
+    status: 503, json: { code: "SYNTHETIC_WORKBENCH_FAULT", correlation_id: "workbench-browser-retry" },
+  }), { times: 1 });
+  await visit("service-agent");
+  await page.getByRole("heading", { name: "工作清單載入失敗", exact: true }).waitFor();
+  assert.equal(await page.getByText("目前沒有符合條件的工作", { exact: true }).count(), 0);
+  await page.getByRole("button", { name: "重新載入", exact: true }).click();
+  const filter = page.getByRole("combobox", { name: "顯示狀態" });
+  await filter.selectOption("completed");
+  const cards = page.getByRole("article").filter({ hasText: "合成瀏覽器驗收案件 " });
+  await cards.nth(11).waitFor();
+  assert.equal(await cards.count(), 12);
+  await record("WB-retry", { fault: 503, completed: await cards.count() });
+
+  const row = cards.last();
+  const target = await row.getAttribute("id");
+  assert.ok(target?.startsWith("support:"));
+  await row.getByRole("button", { name: "開啟工作" }).focus();
+  const before = await page.evaluate(() => Math.round(window.scrollY));
+  assert.ok(before > 500);
+  await page.keyboard.press("Enter");
+  const detail = "#/support/" + target.slice("support:".length);
+  await page.waitForURL(url => url.hash === detail);
+  await page.getByRole("link", { name: "跳到主要內容", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(() => document.activeElement?.id === "main");
+  assert.equal(new URL(page.url()).hash, detail);
+  await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+  await page.waitForURL(url => url.hash === "#/work");
+  await page.waitForFunction(({ target, before }) =>
+    document.activeElement?.id === target && Math.abs(window.scrollY - before) <= 2, { target, before });
+  assert.equal(await filter.inputValue(), "completed");
+  await record("WB-return", {
+    before, after: await page.evaluate(() => Math.round(window.scrollY)),
+    filter: await filter.inputValue(), focus: "original-row", keys: ["Enter", "Enter"],
+  });
+
+  await visit("delivery-operator");
+  await filter.selectOption("unknown_external_result");
+  const unknown = page.getByRole("article").filter({ hasText: "確認訊號交付結果" });
+  await unknown.waitFor();
+  assert.match(await unknown.innerText(), /查詢原交付/);
+  const id = await unknown.getAttribute("id");
+  assert.ok(id?.startsWith("delivery:"));
+  const delivery = id.slice("delivery:".length);
+  await unknown.getByRole("button", { name: "開啟工作" }).click();
+  await page.waitForURL(url => url.hash === "#/deliveries?delivery=" + delivery);
+  await page.getByText("結果未明，僅查詢原交付，不重送。", { exact: true }).waitFor();
+  await page.locator(".m09-panel p").filter({ hasText: "交付 " + delivery }).waitFor();
+  await record("WB-delivery", { filter: "unknown_external_result", target: "original-delivery" });
+
+  const [response] = await Promise.all([page.waitForResponse(work), visit("member-a")]);
+  assert.equal(response.status(), 403);
+  await page.getByRole("heading", { name: "沒有工作台權限", exact: true }).waitFor();
+  await record("WB-denied", { identity: "member-a", status: response.status() });
+}
+
+async function manual(page, origin, record) {
+  const plan = JSON.parse(readFileSync("plan.json", "utf8"));
+  const input = createInterface({ input: process.stdin });
+  input.on("SIGINT", () => input.close());
+  console.log("show ID | open F01 | capture ID | fail ID | skip ID | finish");
+  try {
+    for await (const line of input) {
+      if (line.trim() === "finish") return;
+      const [action, id, extra] = line.trim().split(/\s+/);
+      if (extra || !Object.hasOwn(plan, id)) {
+        console.log("Unknown case. Use run_windows.py --list for IDs.");
+        continue;
+      }
+      const item = plan[id];
+      console.log(id, item.check, item.frames ?? item.path, item.role ?? "");
+      if (action === "show" || item.prototype) continue;
+      if (action === "open" && item.path && !item.path.includes(":")) {
+        await page.goto(origin + "/admin/?as=" + item.role + "#" + item.path);
+        assert.equal(await page.locator(".identity select").inputValue(), item.role);
+      } else if (["capture", "fail", "skip"].includes(action)) {
+        const pos = await page.evaluate(() => {
+          const grid = document.querySelector(".recovery-scroll");
+          return {
+            focus: document.activeElement.tagName, pageY: Math.round(window.scrollY),
+            tableXY: grid ? [Math.round(grid.scrollLeft), Math.round(grid.scrollTop)] : null,
+          };
+        });
+        await record(id, { ...pos, state: { capture: "captured", fail: "failed", skip: "skipped" }[action] });
+      } else {
+        console.log("Open a screen by F number. For :id, follow the actual synthetic case link.");
+      }
+    }
+    throw Error("Manual capture interrupted");
+  } finally {
+    input.close();
+  }
+}
+
+async function main(origin, folder, mode) {
+  localOrigin(origin);
+  assert.equal(process.platform, "win32");
+  assert.ok(["manual", "smoke"].includes(mode));
+  const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
+  const evidence = {
+    origin, channel: "msedge", platform: process.platform, viewport: [1440, 900],
+    outcome: "running", checks: {}, manual: [], images: {},
+  };
+  const save = () => {
+    const name = join(folder, "browser.json");
+    writeFileSync(name + ".tmp", JSON.stringify(evidence, null, 2));
+    renameSync(name + ".tmp", name);
+  };
+  let browser;
+  let unhealthy = false;
+  try {
+    evidence.ready = await readiness(origin);
+    browser = await chromium.launch({ channel: "msedge", headless: false, args: ["--no-proxy-server"] });
+    evidence.edge = browser.version();
+    save();
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 }, locale: "zh-TW", serviceWorkers: "block", acceptDownloads: false,
+    });
+    // Do not let the browser follow redirects or carry synthetic headers off-origin.
+    await context.route("**/*", async route => {
+      try {
+        const url = new URL(route.request().url());
+        assert.ok(url.origin === origin && !url.username && !url.password);
+        const response = await route.fetch({ maxRedirects: 0 });
+        assert.ok(response.status() < 300 || response.status() >= 400);
+        await route.fulfill({ response });
+      } catch {
+        unhealthy = true;
+        await route.abort().catch(() => {});
+      }
+    });
+    await context.routeWebSocket("**/*", socket => socket.close());
+    const page = await context.newPage();
+    page.setDefaultTimeout(12000);
+    assert.match(await page.evaluate(() => navigator.userAgent), / Edg\/\d+/);
+    page.on("pageerror", () => { unhealthy = true; });
+    page.on("crash", () => { unhealthy = true; });
+    const capture = async (id, data) => {
+      assert.ok(!unhealthy && new URL(page.url()).origin === origin);
+      const name = data.state ? "manual-" + (evidence.manual.length + 1) + ".png" : id + ".png";
+      const png = await page.screenshot({ mask: [page.locator('input[type="password"]')] });
+      writeFileSync(join(folder, name), png, { flag: "wx" });
+      evidence.images[name] = createHash("sha256").update(png).digest("hex");
+      if (data.state) evidence.manual.push({ id, ...data });
+      else evidence.checks[id] = data;
+      save();
+      console.log(name);
+    };
+    await smoke(page, origin, capture);
+    if (mode === "manual") await manual(page, origin, capture);
+    assert.ok(!unhealthy && !page.isClosed());
+    assert.ok(evidence.manual.every(row => row.state === "captured"));
+    evidence.outcome = "finished";
+  } catch (error) {
+    evidence.outcome = "failed";
+    throw error;
+  } finally {
+    save();
+    await browser?.close();
+  }
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  main(...process.argv.slice(2)).catch(() => {
+    console.error("Edge capture failed or interrupted. Keep partial evidence.");
+    process.exitCode = 1;
+  });
+}
