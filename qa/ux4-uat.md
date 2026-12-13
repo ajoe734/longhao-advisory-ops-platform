@@ -1,8 +1,27 @@
 # UX4-UAT 跨模組合成驗收
 
-**PR #87 的 X2 合成簽發與 M07 直接入口已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
+**同一合成租戶的標準履約、付費模型及 M02 親帶投組已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
 
-## 2026-12-13 接續 Antigravity 退修與 M07 交接
+## 2026-12-13 真實 M02 合成綁定交接
+
+Antigravity 退修 8a89c7d2780148058a7631e7e5053a1c，原候選 `daf9d296abf16aec1dbd3b3321c75dc433d6a4fa` 經 [#87](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/87) 合入 dev。本輪以該 merge `241cb17ad3b53e838762cba110ff4824f176a9a4` 為基線，保留原分支歷史。產品及測試 head `ed3e5995f9ebab2a73ecc54ae41477d031eae68c`，其後只改本報告。核對方式為 `git diff --exit-code ed3e599 HEAD -- . ':!qa/ux4-uat.md'`。完整候選 SHA 見同分支 PR head 與 handoff，合併後另驗。
+
+先執行 `export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`。下表 C 為 `python3 -m pytest -q tests/e2e/ux4_uat/test_bound_receipts.py --tb=short -x`。下方舊輪命令及結果按各自 SHA 留存。
+
+|觸發情境與驗收項|原始碼與證據|結果及限制|
+|---|---|---|
+|X2 有效親帶投組收件遭隔離|原 reviewer 腳本未留在此工作樹。0dda611b45ab58bca00e83ffd90de65f7eeab3ce 僅加重現，C 在 bind_dedicated 取得 M02 綁定後，正式 POST /api/v1/decision-events 回 409 DECISION_MEMBER_BINDING_MISSING，1 failed（1）。最初準備資料缺方案核准及時間格式錯誤已校正，均未計入重現。|apps/api/src/modules/decision/synthetic.py 的 SyntheticMemberPortfolioLookup.lookup 每次以租戶和 UUID 延遲取得 M02 member_portfolio_binding。非 UUID 保留既有 demo，未知引用隔離。b58f65c76a8a601899f0e2cba63c0773abbe3160 同一 C 回 202，1 passed（0）。27c8eb4 起沿用原 lookup 入口，維持 demo 回歸。|
+|授權與有效期|decision/member_portfolio.py 保存來源快照與授權紀錄 ID，原 SQLite JSON 可讀。M02 MemberPortfolioService._binding 核定客戶、會員、分析權限、Profile 與權益。M01 以 customer_id 識別 Profile。有效起點取 bound_at、source_as_of 較晚者，終點取 entitlement_valid_until、source_valid_until 較早者，終點不含。|ed3e599 的 C 共 3 passed（0）。含跨租戶查無、錯客戶、Agent、版本、未知引用、綁定前決策拒絕，終點以 usable_at 驗證。實際 PATCH Profile 或停用權益後新事件 409，原案補研 409。M02 無獨立 Agent 版次，本地僅接受 synthetic-member-agent-01 的 1 版，未知版拒絕。正式版次來源待供應商合約。|
+|研究交接、簽署與 M07 直接入口|decision/intake.py 的 _grants 對有來源快照的 M02 綁定套用合成研究團隊，單投組限制優先。authorize_research 仍核對原始及現行授權、受派人、證據及綁定。qa/test_ux_v4_research.py 的 publish_decision 依案件區分冪等鍵，重放沿用同鍵，核對既有發布保留且僅新增一筆。|C 的 test_three_services_same_world 使用 qa/test_ux_v4_uat.py 的 tenant、fulfill_standard、subscribe_model、bind_dedicated。甲完成標準履約及付款同步，乙授權親帶。模型及會員分別簽驗收件 202、接手、補研、指派、重新覆核、簽章驗證、自動發布及本人單筆受理。對方報告 403，feed 無該筆。analyst-2 在 M05、M07 被拒，乙撤權後受派人直接讀取 M07 被拒。|
+|替身邊界|C 只把合成目錄 model-a 的 listing 與 offer 對齊 MODEL-SYN-01，沿用合成公司核准、會員來源、付款與外部服務。未替換 M05 lookup、M02 選擇或同步結果。|bind_dedicated 另有獨立合成採納回報，未作為發布或交付證明。M09 回執取自本次正式版本的 publication_id。未驗 Pantheon 回寫、券商成交或真實外送。|
+|API、Schema、SQL、Adapter、Node、Build|ed3e599 依下方固定版命令表執行。npm install 已於 e634408 的相同 admin 樹安裝相依，ed3e599 再跑 build。|均退出 0。14/14、240 操作、406 schema、64 事件、447 正例、475 反例、7 檔 2600 條 SQL 語法、8 adapter、4 Node、tsc 和 Vite。JS 691.22 kB 分包警告。無 OpenAPI、事件、migration 改動，未跑 PG/RLS。|
+|RBAC 與簽署|ed3e599 執行 `python3 -m pytest -q qa/test_platform_runtime.py tests/modules/report_signature --tb=short`|67 passed（0）。涵蓋拒絕稽核及租戶隔離。TestClient 有 Starlette 棄用警告。|
+|指定回歸|27c8eb4be75a21c988d10732483f9025c38f9de6 執行 `python3 -m pytest -q qa/test_ux_v4_{decision,member_portfolio,member_research,research,uat}.py tests/e2e/ux4_uat/test_decision_receipts.py --tb=short`。其後 ed3e599 只擴充未列入此命令的 C，`git diff --exit-code 27c8eb4 ed3e599 -- . ':!tests/e2e/ux4_uat/test_bound_receipts.py'` 退出 0。|39 passed（0），含 M07 單筆、版本、清單、簽章撤權與回執重放。原 A 的兩個替身案例仍保留。|
+|同版三鏈、業務、財會控制與 KPI|ed3e599 依固定版命令表執行 A、T。將 T 輸出前 13 行與下方 KPI 表的指標、狀態及筆數逐行 diff。|A 5 passed、T 7 passed、diff 皆退出 0，預設 SQLite 檔不存在。C 為 A 的子集。T 包含退款查原筆和稽核封包，與 C 分開建立租戶。6 項 unavailable 未補值。|
+|其餘跨流程|ed3e599 逐一執行 `python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_$suite.py --tb=short`。suite 依序取 analytics、crm、matching、audit、recovery、compliance、shell、service、subscriptions、delivery、finance、profile、catalog、people、aml。|依序 21、7、8、5、7、13、9、4、5、2、6、13、6、12、4，共 122 passed（各退出 0）。本輪各命令無失敗或跳過，重複覆蓋不累計。|
+|operational_acceptance_sha、ux_v4_acceptance_report|本輪本機證據見本節與下方矩陣。待 Antigravity 審查、同候選 hosted CI、合併後依實際 merge SHA 重跑與登錄。|兩項均待驗。VM 禁止啟動伺服器、Playwright 及 Compose。Windows/Edge、鍵盤、可操作表單、法遵、政策、真實供應商、災復等保留「留待驗收」全部門檻。|
+
+## 前輪紀錄 2026-12-13 接續 Antigravity 退修與 M07 交接
 
 dev 與 merge-base 為 `476eb4690720615405cdc5d3f6ccb02457263d04`。沿用 PR #87 的 `codex2/ux4-uat` 與起始 head `2eb5a64b5a425ca90979dc62805dd81f2156f681`，保留 Antigravity 退回的 `b4d38ed006ffc6b29bce4c9a972ceedc4fcfe630` 及歷次修補。授權修補 `78ceb1a81f4cd6c801440223bda06ec60f7ca9ca`，本輪產品與整體回歸 head `88c19f50a3ab24ccb6c866380d8004212888d9ba`。重啟測試隔離版 `2b05e8d399ac6cb6d235d22162237e8a5125b2e8` 僅改 qa/test_ux_v4_decision.py。之後只提交本報告，以 `git diff --exit-code 2b05e8d HEAD -- . ':!qa/ux4-uat.md'` 核對。候選完整 SHA 以 PR head 和 handoff 同值為準，合併後另驗 merge SHA。
 
@@ -89,9 +108,9 @@ T 的 tenant 使用公司核准替身、合成商品及來源。甲持標準契�
 
 |流程與 F 路徑|命令、證據|實測|未驗原因與承接|
 |---|---|---|---|
-|模型 01/03/02/06/09/10/04/05/11/13|T subscribe_model、Q2 decision/research、Q3 subscriptions/delivery|付款前零有效權益，付款後契約生效，兩個模型出現在同步回執|T 使用目錄輸入替身，A 已驗多會員受理，尚缺訂閱至 360 同筆實機串連，見 X1、B|
+|模型 01/03/02/06/09/10/04/05/11/13|T subscribe_model、Q2 decision/research、Q3 subscriptions/delivery|付款前零有效權益，付款後契約生效，兩個模型出現在同步回執|C 對齊合成目錄並驗證付費甲收件，A 另驗多會員受理，尚缺訂閱至 360 同筆實機串連，見 X1、B|
 |標準 13/14/21|T fulfill_standard、Q3 service|客服轉分析師，履約引用同一研究版與契約服務，會員內容雜湊吻合交付，成本來源含履約|缺核定工時費率，金額不可推定，B|
-|親帶 01/03/09/10/12/04/05/11|T bind_dedicated、Q2 member_portfolio|授權、主管綁定、甲代報 404、乙不採納且無成交證據|T 注入專屬決策快照，A 另驗合成簽署至專屬回執。直接隔離見本輪 M07，B 待補|
+|親帶 01/03/09/10/12/04/05/11|T bind_dedicated、Q2 member_portfolio|授權、主管綁定、甲代報 404、乙不採納且無成交證據|T 注入採納回報用快照，C 以 M02 同筆綁定另送決策並取得乙的專屬回執。直接隔離見本輪 M07，B 待補|
 |業務 06/13/14/10/07/21|T tenant、Q1 crm|商機、轉換、歸屬與 M10 明細可追，另驗同來源歷史分群|T 無成熟升級與續約 cohort，分群操作待 B|
 |財會與控制 10/08/21/15/16–20|T recover_refund、seal_audit_sample，Q2 compliance/recovery、Q3 finance/aml/people|收入、獎金批次、對帳批號、原付款、退款逾時查原筆、兩次回調僅一次提交、稽核抽樣封包|稽核來源為另建合成控制事件，AML、法遵、人員為獨立案例，尚缺連續桌面交接 B|
 
@@ -109,8 +128,8 @@ T 的 tenant 使用公司核准替身、合成商品及來源。甲持標準契�
 |06 研究編修|05|Q2 research|下載、退修、新版比較、舊版 412，B 檔案操作|
 |07 簽署與發布|05/11|Q2 research/recovery|覆核至唯一自動發布、未知查原簽，B 簽前預覽|
 |08 訊號交付|11/13|Q3 delivery、Q1 analytics、D|逐會員隔離、重複回執僅計一次、原筆對帳，B 更正與撤回|
-|09 專屬投組|12|T、Q2 member_portfolio|授權綁定、撤銷與資格重查，B 核對授權歷史|
-|10 專屬決策|12|T、Q2 decision/member_portfolio、Node|補充研究、拒絕代報、不推定成交，B 與 X2|
+|09 專屬投組|12|C、T、Q2 member_portfolio|授權綁定、撤銷與資格重查，B 核對授權歷史|
+|10 專屬決策|12|C、T、Q2 decision/member_portfolio、Node|補充研究、拒絕代報、不推定成交，B 與 X2|
 |11 來源及指派|06/13|Q1 crm|重複分派、同意撤銷阻擋聯絡，B 逐來源篩選|
 |12 同來源考核|07/21|Q1 crm/analytics|獨立核准、歷史規則與成熟期，B 下鑽比較|
 |13 固定方案|06/09|Q3 subscriptions、S|固定價、拒絕自行改價、停用隱藏，B 方案容量|
@@ -157,8 +176,8 @@ T 的 tenant 使用公司核准替身、合成商品及來源。甲持標準契�
 
 |案例|命令與定位|實際結果與邊界|
 |---|---|---|
-|X1 共用決策逐人交付|A decision_to_individual_receipts[model]、Q3 delivery|模型決策至簽署一份報告、一次發布、兩筆受理、兩人皆可讀；未驗外部送達|
-|X2 專屬研究只給本人|A decision_to_individual_receipts[member]、T bind_dedicated|88c19f5 通過合成簽發、個別交付及 M07 直接隔離，仍待 B|
+|X1 共用決策逐人交付|C、A decision_to_individual_receipts[model]、Q3 delivery|C 付費模型僅甲受理。A 的雙訂閱替身另驗一次發布、兩筆受理、兩人皆可讀；未驗外部送達|
+|X2 專屬研究只給本人|C test_three_services_same_world、T bind_dedicated|ed3e599 同一綁定完成補研、簽發與乙單筆受理，甲 403，撤權後 M07 拒絕，仍待 B|
 |X3 無匹配不成交|Q1 matching decline_survives_updates_and_authoritative_suitability_denial_blocks_selection|不適合時候選空，無有效上架時提交選擇 409|
 |X4 升級失敗|Q1 crm failed_upgrade_preserves_original_contract_and_entitlement、Q3 subscriptions reject_upgrade|原契約與權益保留|
 |X5 分析師退回|Q2 research frame05_download_edit_compare_and_independent_reviews|退回、拒絕、修訂，舊版 412，範圍未定凍結 409，M08 零發布|
