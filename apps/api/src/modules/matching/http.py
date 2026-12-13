@@ -1,0 +1,119 @@
+"""Purpose-bound M03 staff routes and member self-service routes."""
+import re
+from uuid import UUID
+
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
+
+from longhao_platform.types import PlatformError
+
+
+def _staff(context):
+    if context.principal_type != "staff" or "suitability_reviewer" not in context.roles:
+        raise PlatformError(403, "matching_staff_required", "需要適合度審查人員權限。")
+
+
+def _member(context):
+    if context.principal_type != "customer" or "member" not in context.roles or not context.customer_id:
+        raise PlatformError(403, "matching_member_required", "需要本人會員身分。")
+
+
+def _customer_id(value):
+    try:
+        normalized = str(UUID(value))
+    except ValueError as exc:
+        raise PlatformError(422, "matching_invalid_customer", "客戶 ID 格式錯誤。") from exc
+    if normalized != value.lower():
+        raise PlatformError(422, "matching_invalid_customer", "客戶 ID 格式錯誤。")
+    return normalized
+
+
+def _positive(value):
+    if not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+        raise PlatformError(422, "matching_invalid_version", "評估版本格式錯誤。")
+    return int(value)
+
+
+async def _command(request):
+    key = request.headers.get("Idempotency-Key", "")
+    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
+        raise PlatformError(422, "matching_invalid_idempotency_key", "重試鍵格式錯誤。")
+    etag = request.headers.get("If-Match")
+    if not etag:
+        raise PlatformError(428, "matching_version_required", "請提供畫面載入時的版本。")
+    if not re.fullmatch(r'"[1-9][0-9]{0,17}"', etag):
+        raise PlatformError(422, "matching_invalid_version", "版本格式錯誤。")
+    try:
+        payload = await request.json()
+    except ValueError as exc:
+        raise PlatformError(422, "matching_invalid_payload", "請提供 JSON 物件。") from exc
+    if not isinstance(payload, dict):
+        raise PlatformError(422, "matching_invalid_payload", "請提供 JSON 物件。")
+    return key, int(etag[1:-1]), payload
+
+
+def _response(result, replayed=None):
+    headers = {"ETag": f'"{result["version"]}"'}
+    if replayed is not None:
+        headers["Idempotency-Replayed"] = str(replayed).lower()
+    return JSONResponse(result, headers=headers)
+
+
+def router_for(service, resolve_context):
+    router = APIRouter(tags=["M03"])
+    staff_path = "/customers/{customer_id}/portfolio-matching"
+    member_path = "/member/portfolio-matching"
+
+    @router.get(staff_path, operation_id="get_portfolio_matching")
+    def staff_view(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _staff(context)
+        version = request.query_params.get("evaluation_version")
+        result = service.get((context.tenant_id, _customer_id(customer_id)), run_version=None if version is None else _positive(version))
+        return _response(result)
+
+    @router.post(staff_path + "/evaluations", operation_id="evaluate_portfolio_matching")
+    async def evaluate_matching(request: Request, customer_id: str):
+        context = resolve_context(request)
+        _staff(context)
+        key, expected, payload = await _command(request)
+        action = payload.get("action")
+        if set(payload) != {"action"} or action not in ("evaluate", "request_clarification"):
+            raise PlatformError(422, "matching_invalid_action", "請選擇評估或請求釐清。")
+        result, replayed = service.staff_command((context.tenant_id, _customer_id(customer_id)), context.actor_id, key, expected, action)
+        return _response(result, replayed)
+
+    @router.get(member_path, operation_id="get_member_portfolio_matching")
+    def member_view(request: Request):
+        context = resolve_context(request)
+        _member(context)
+        return _response(service.get((context.tenant_id, context.customer_id), member=True))
+
+    @router.post(member_path + "/selection", operation_id="choose_member_portfolio_matching")
+    async def member_choice(request: Request):
+        context = resolve_context(request)
+        _member(context)
+        key, expected, payload = await _command(request)
+        action = payload.get("action")
+        refs = payload.get("portfolio_refs")
+        if action not in ("select", "decline", "resume") or set(payload) != {"action", "portfolio_refs"}:
+            raise PlatformError(422, "matching_invalid_action", "請選擇組合、放棄或重新開啟。")
+        if not isinstance(refs, list) or len(refs) > 10 or any(not isinstance(ref, str) or not 1 <= len(ref) <= 256 for ref in refs):
+            raise PlatformError(422, "matching_invalid_selection", "組合引用格式錯誤。")
+        if len(set(refs)) != len(refs) or bool(refs) != (action == "select"):
+            raise PlatformError(422, "matching_invalid_selection", "組合引用必須唯一，且只有選擇時可提供。")
+        result, replayed = service.member_command(
+            (context.tenant_id, context.customer_id), context.actor_id, key, expected, action, refs,
+        )
+        return _response(result, replayed)
+
+    @router.get("/portfolio-matching/metrics", operation_id="get_portfolio_matching_metrics")
+    def metrics(request: Request):
+        context = resolve_context(request)
+        _staff(context)
+        cohort = request.query_params.get("cohort")
+        if cohort is not None and not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])/[a-z0-9-]{1,80}", cohort):
+            raise PlatformError(422, "matching_invalid_cohort", "請提供期間與規則版本。")
+        return service.metrics(context.tenant_id, cohort)
+
+    return router

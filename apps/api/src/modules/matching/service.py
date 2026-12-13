@@ -1,0 +1,285 @@
+"""UC03 evaluation, member choice, and read-only subscription handoff."""
+from dataclasses import dataclass, field
+from datetime import datetime
+from uuid import uuid4
+
+from longhao_platform.types import PlatformError
+from modules.kyc_suitability.domain import utc_now, wire_time
+
+from .domain import MatchingInputs
+from .rules import RULE_VERSION, Decision, evaluate
+
+
+@dataclass(frozen=True)
+class Run:
+    version: int
+    decision: Decision
+    evaluated_at: datetime
+
+    @property
+    def cohort(self):
+        return f"{self.evaluated_at:%Y-%m}/{self.decision.rule_version}"
+
+
+@dataclass(frozen=True)
+class Handoff:
+    id: str
+    run: Run
+    portfolio_refs: tuple[str, ...]
+
+    def to_subscription_input(self, customer_id):
+        rows = [self.run.decision.eligible[ref] for ref in self.portfolio_refs]
+        return {
+            "handoff_id": self.id, "customer_id": customer_id, "evaluation_version": self.run.version,
+            "portfolios": [
+                {"portfolio_ref": row.listing.portfolio_ref, "listing_version": row.listing.listing_version,
+                 "description_version": row.listing.description_version, "offer_version": row.offer.offer_version}
+                for row in rows
+            ],
+            "package_version_id": rows[0].offer.package_version_id,
+            "service_selections": [
+                {"service_code": row.offer.service_code, "offer_version": row.offer.offer_version, "quantity": 1,
+                 "billing_interval": row.offer.billing_interval,
+                 "quoted_price": {"amount": row.offer.amount, "currency": row.offer.currency},
+                 "tax_mapping_version": row.offer.tax_mapping_version}
+                for row in rows
+            ],
+        }
+
+
+@dataclass
+class Workspace:
+    version: int = 1
+    runs: list[Run] = field(default_factory=list)
+    declined: bool = False
+    pending_handoff: str | None = None
+    handoffs: dict[str, Handoff] = field(default_factory=dict)
+    closed_handoffs: dict[str, frozenset[str]] = field(default_factory=dict)
+    clarifications: list[tuple[int, str, datetime]] = field(default_factory=list)
+    receipts: dict[tuple[str, str, str], tuple[tuple, dict]] = field(default_factory=dict)
+    activity: list[tuple[int, str, str, datetime]] = field(default_factory=list)
+
+
+class MatchingService:
+    def __init__(self, repository, sources: MatchingInputs, clock=utc_now):
+        self.repository = repository
+        self.sources = sources
+        self.clock = clock
+
+    def _inputs(self, subject):
+        inputs = self.sources.read(*subject)
+        if not inputs.exists:
+            raise PlatformError(404, "matching_subject_not_found", "找不到客戶。")
+        return inputs
+
+    def get(self, subject, *, member=False, run_version=None):
+        inputs = self.sources.read(*subject) if member else self._inputs(subject)
+        if not inputs.exists:
+            return self._pending(member)
+        workspace = self.repository.read(lambda state: state.matching_workspaces.get(subject))
+        if workspace is None:
+            if run_version is not None:
+                raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
+            return self._pending(member)
+        return self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
+
+    def staff_command(self, subject, actor_id, key, expected, action):
+        def act(workspace, live, now):
+            if action == "request_clarification":
+                has_exception = live.state == "needs_review" or any(row.state == "needs_review" for row in live.candidates)
+                if not has_exception or not workspace.runs or workspace.runs[-1].decision != live:
+                    raise PlatformError(409, "matching_clarification_unavailable", "重新整理匹配結果後再送出釐清。")
+                run = workspace.runs[-1]
+                if not any(item[0] == run.version for item in workspace.clarifications):
+                    workspace.version += 1
+                    workspace.clarifications.append((run.version, actor_id, now))
+                return
+            self._update(subject[0], workspace, live, now)
+
+        return self._command(subject, actor_id, key, expected, "staff", (action,), act)
+
+    def member_command(self, subject, actor_id, key, expected, action, refs):
+        refs = tuple(sorted(refs))
+
+        def act(workspace, live, now):
+            if not workspace.runs:
+                raise PlatformError(409, "matching_not_started", "尚無可處理的匹配結果。")
+            if workspace.pending_handoff and self.sources.subscribed_portfolios(subject[0], workspace.pending_handoff):
+                raise PlatformError(409, "matching_already_subscribed", "訂閱已成立，請使用既有契約流程。")
+            if action == "decline":
+                if not workspace.declined:
+                    workspace.declined = True
+                    self._close_handoff(subject[0], workspace)
+                    workspace.version += 1
+                return
+            if action == "resume":
+                if workspace.declined:
+                    workspace.declined = False
+                    workspace.version += 1
+                return
+            if workspace.declined or workspace.runs[-1].decision != live:
+                raise PlatformError(409, "matching_selection_blocked", "本次匹配已放棄或有資料更新。")
+            eligible = live.eligible
+            if not refs or not set(refs) <= eligible.keys():
+                raise PlatformError(409, "matching_selection_ineligible", "只能選擇目前符合資格的模型組合。")
+            packages = {eligible[ref].offer.package_version_id for ref in refs}
+            if len(packages) != 1:
+                raise PlatformError(409, "matching_incompatible_offers", "所選組合須使用同一核准契約文件包。")
+            if workspace.pending_handoff:
+                handoff = workspace.handoffs[workspace.pending_handoff]
+                if handoff.portfolio_refs == refs:
+                    return
+                raise PlatformError(409, "matching_handoff_pending", "請先結束已選擇的交接，再重新選擇。")
+            handoff = Handoff(str(uuid4()), workspace.runs[-1], refs)
+            workspace.handoffs[handoff.id] = handoff
+            workspace.pending_handoff = handoff.id
+            workspace.version += 1
+
+        return self._command(subject, actor_id, key, expected, "member", (action, refs), act)
+
+    def subscription_input(self, tenant_id, customer_id, handoff_id):
+        """UC04 owner reads exact eligible selections and fixed prices at its own acceptance boundary."""
+        subject = (tenant_id, customer_id)
+        inputs = self.sources.read(*subject)
+        workspace = self.repository.read(lambda state: state.matching_workspaces.get(subject))
+        if not inputs.exists or workspace is None or workspace.pending_handoff != handoff_id or workspace.declined:
+            return None
+        handoff = workspace.handoffs[handoff_id]
+        if handoff.run.decision != evaluate(inputs, self.clock()):
+            return None
+        return handoff.to_subscription_input(customer_id)
+
+    def refresh_tracked(self, assessed_subjects=()):
+        """Handle completed assessments, material changes and expiry without operator override."""
+        subjects = self.repository.read(lambda state: set(state.matching_workspaces))
+        for subject in sorted(subjects | set(assessed_subjects)):
+            current = self.repository.read(lambda state: state.matching_workspaces.get(subject))
+            inputs = self.sources.read(*subject)
+            if current is None and not inputs.exists:
+                continue
+            now = self.clock()
+            live = evaluate(inputs, now)
+            if current and current.runs and current.runs[-1].decision == live:
+                continue
+
+            def update(state):
+                observed = self.sources.read(*subject)
+                now = self.clock()
+                workspace = state.matching_workspaces.setdefault(subject, Workspace())
+                self._update(subject[0], workspace, evaluate(observed, now), now)
+
+            self.repository.atomic(update)
+
+    def metrics(self, tenant_id, cohort=None):
+        now = self.clock()
+        cohort = cohort or f"{now:%Y-%m}/{RULE_VERSION}"
+        workspaces = self.repository.read(lambda state: {
+            customer: workspace for (tenant, customer), workspace in state.matching_workspaces.items() if tenant == tenant_id
+        })
+        evaluated, matched, recommended, subscribed = set(), set(), set(), set()
+        for customer, workspace in workspaces.items():
+            for run in workspace.runs:
+                if run.cohort != cohort or not run.decision.valid_evaluation:
+                    continue
+                evaluated.add(customer)
+                if run.decision.eligible:
+                    matched.add(customer)
+                    recommended.update((customer, ref) for ref in run.decision.eligible)
+            for handoff in workspace.handoffs.values():
+                if handoff.run.cohort != cohort:
+                    continue
+                confirmed = workspace.closed_handoffs.get(handoff.id)
+                if confirmed is None and workspace.pending_handoff == handoff.id:
+                    confirmed = self.sources.subscribed_portfolios(tenant_id, handoff.id)
+                subscribed.update((customer, ref) for ref in (confirmed or frozenset()) & set(handoff.portfolio_refs))
+        accepted = len(subscribed & recommended)
+        return {
+            "cohort": cohort, "as_of": wire_time(now),
+            "evaluated_members": len(evaluated), "matched_members": len(matched),
+            "recommended_portfolios": len(recommended), "subscribed_portfolios": accepted,
+            "match_rate": len(matched) / len(evaluated) if evaluated else None,
+            "acceptance_rate": accepted / len(recommended) if recommended else None,
+        }
+
+    def _command(self, subject, actor_id, key, expected, mode, payload, act):
+        receipt = (actor_id, mode, key)
+
+        def run(state):
+            inputs = self._inputs(subject)
+            workspace = state.matching_workspaces.setdefault(subject, Workspace())
+            if receipt in workspace.receipts:
+                previous, response = workspace.receipts[receipt]
+                if previous != payload:
+                    raise PlatformError(409, "matching_idempotency_conflict", "此重試鍵已用於其他操作。")
+                return response, True
+            if workspace.version != expected:
+                raise PlatformError(412, "matching_version_conflict", "匹配版本已更新，請重新載入。")
+            now = self.clock()
+            live = evaluate(inputs, now)
+            act(workspace, live, now)
+            workspace.activity.append((workspace.version, actor_id, payload[0], now))
+            response = self._view(workspace, live, member=mode == "member")
+            workspace.receipts[receipt] = (payload, response)
+            return response, False
+
+        return self.repository.atomic(run)
+
+    def _close_handoff(self, tenant_id, workspace):
+        handoff_id = workspace.pending_handoff
+        if handoff_id is not None:
+            workspace.closed_handoffs[handoff_id] = self.sources.subscribed_portfolios(tenant_id, handoff_id)
+            workspace.pending_handoff = None
+
+    def _update(self, tenant_id, workspace, decision, now):
+        if workspace.runs and workspace.runs[-1].decision == decision:
+            return
+        workspace.version += 1
+        workspace.runs.append(Run(len(workspace.runs) + 1, decision, now))
+        self._close_handoff(tenant_id, workspace)
+
+    @staticmethod
+    def _pending(member):
+        result = {
+            "version": 1, "evaluation_version": None, "evaluated_at": None, "rule_version": None,
+            "state": "needs_review", "reason": "evaluation_pending", "declined": False, "handoff_id": None,
+            "candidates": [],
+        }
+        if not member:
+            result.update(assessment_ref=None, profile_version=None, cohort=None, stale=False, clarification_requested=False, history=[])
+        return result
+
+    def _view(self, workspace, live, *, member, run_version=None):
+        if not workspace.runs:
+            return self._pending(member)
+        current = workspace.runs[-1]
+        run = current if run_version is None else next((row for row in workspace.runs if row.version == run_version), None)
+        if run is None:
+            raise PlatformError(404, "matching_evaluation_not_found", "找不到該次評估。")
+        stale = current.decision != live
+        decision = run.decision
+        safe_state = "needs_review" if stale else decision.state
+        reason = "evaluation_stale" if stale else decision.reason
+        rows = decision.candidates
+        if member:
+            rows = () if stale or workspace.declined else tuple(decision.eligible.values())
+            if reason not in {"eligible_listings", "evaluation_stale"}:
+                reason = "no_eligible_listing" if safe_state == "no_match" else "evaluation_pending"
+        result = {
+            "version": workspace.version, "evaluation_version": run.version,
+            "evaluated_at": wire_time(run.evaluated_at), "rule_version": decision.rule_version,
+            "state": safe_state if member or run is current else decision.state,
+            "reason": reason if member or run is current else decision.reason,
+            "declined": workspace.declined, "handoff_id": workspace.pending_handoff if not stale else None,
+            "candidates": [row.to_api() for row in rows],
+        }
+        if not member:
+            result.update(
+                assessment_ref=decision.assessment_ref, profile_version=decision.profile_version,
+                cohort=run.cohort, stale=stale, clarification_requested=any(item[0] == run.version for item in workspace.clarifications),
+                history=[
+                    {"evaluation_version": old.version, "evaluated_at": wire_time(old.evaluated_at),
+                     "state": old.decision.state, "rule_version": old.decision.rule_version}
+                    for old in reversed(workspace.runs[-20:])
+                ],
+            )
+        return result
