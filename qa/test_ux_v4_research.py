@@ -13,7 +13,7 @@ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
-from longhao_platform.synthetic_seed import Seeder, iso, publish_research
+from longhao_platform.synthetic_seed import Seeder, iso, provision_signer_eligibility, publish_research
 from longhao_platform.synthetic_world import existing_world, latest_event
 from longhao_platform.types import utc_now
 from modules.report_signature.ports import QualifiedCredential
@@ -216,6 +216,8 @@ def test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle(platf
         world.tenant_id, signer_id, credential_id,
         QualifiedCredential(credential_id, signer_id, "analyst_report", utc_now() + timedelta(days=365), f"subject:{signer_id}"),
     )
+    approvals = provision_signer_eligibility(Seeder(client, world), credential_id)
+    assert len(approvals) == 3
     signed_session = client.post(f"{API}/report-versions/{formal['id']}/signature", json={
         "report_content_sha256": formal["report_content_sha256"],
         "bundle_manifest_sha256": formal["bundle_manifest_sha256"], "credential_id": credential_id,
