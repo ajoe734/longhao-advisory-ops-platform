@@ -37,6 +37,7 @@ def install(runtime, world) -> APIRouter:
 
     def authorize(request: Request, *, member_only: bool = False):
         actor = runtime.authenticator.authenticate(PrincipalRequest(request.method, request.url.path, dict(request.headers)))
+        runtime.require_roles(actor, frozenset({"member", "contract_operator", "company_acceptor", "cms_operator", "sales"}))
         tenant = str(actor.tenant_id)
         if tenant != world.tenant_id:
             raise PlatformError(404, "subscription_not_found", "找不到訂閱申辦。")

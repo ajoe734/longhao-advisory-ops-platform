@@ -11,6 +11,7 @@ from typing import Protocol
 from longhao_platform.types import PlatformError, utc_now
 from modules.contracts_entitlements.domain import wire_time
 from modules.customer_identity_application.domain import ActorContext
+from modules.matching.rules import evaluate
 
 
 @dataclass(frozen=True)
@@ -104,7 +105,7 @@ class Subscriptions:
         self.legendflow = legendflow
         self.matching: MatchingPort | None = None
         self.records: dict[tuple[str, str], Selection] = {}
-        self.requests: dict[tuple[str, str, str], tuple[tuple, str]] = {}
+        self.requests: dict[tuple[str, str, str, str], tuple[tuple, str]] = {}
         self.handoffs: dict[tuple[str, str, str], str] = {}
         self.sync: dict[tuple[str, str], dict] = {}
         self._lock = RLock()
@@ -182,7 +183,7 @@ class Subscriptions:
     def create(self, tenant: str, customer: str, actor: str, *, plan_id: str, handoff: str | None,
                preceding: str | None, key: str, correlation: str) -> tuple[str, bool]:
         fingerprint = (plan_id, handoff, preceding)
-        request_key = (tenant, actor, key)
+        request_key = (tenant, actor, customer, key)
         with self._lock:
             previous = self.requests.get(request_key)
             if previous:
@@ -226,6 +227,31 @@ class Subscriptions:
                 self.handoffs[(tenant, customer, handoff)] = app_id
             return app_id, False
 
+    def _eligible_after_review(self, record: Selection) -> bool:
+        # A fresh M03 assessment closes the pre-signature handoff. Re-evaluate
+        # the signed set against that assessment without changing any terms.
+        source = self.world.service("M03", "matching_inputs")
+        suitability = self.world.service("M02", "service").suitability.current(record.tenant_id, record.application_id)
+        if not source or not suitability:
+            return False
+        decision = evaluate(source.read(record.tenant_id, record.customer_id), utc_now())
+        if decision.assessment_ref != suitability.assessment_id:
+            return False
+        for row, selected in zip(record.portfolios, record.selections, strict=True):
+            candidate = decision.eligible.get(row["portfolio_ref"])
+            if not candidate or not candidate.offer:
+                return False
+            offer = candidate.offer
+            if (candidate.listing.listing_version != row["listing_version"]
+                    or candidate.listing.description_version != row["description_version"]
+                    or offer.package_version_id != record.package_version_id or offer.term_months != 1
+                    or offer.currency != selected["quoted_price"]["currency"]
+                    or offer.amount != selected["quoted_price"]["amount"]
+                    or any(getattr(offer, key) != selected[key] for key in
+                           ("offer_version", "service_code", "tax_mapping_version", "billing_interval"))):
+                return False
+        return True
+
     def guard_terms(self, app, package_id: str, permission: str) -> bool:
         """Used by the existing M02 signing and company acceptance handlers."""
         record = self.records.get((app.tenant_id, app.id))
@@ -235,6 +261,8 @@ class Subscriptions:
         plan = PLANS[record.plan_id]
         live = self._read("M01", lambda state: state.applications.get((app.tenant_id, app.id)))
         if live is None or live.version != app.version or live.state in {"withdrawn", "rejected"}:
+            return False
+        if permission == "service_activation" and record.handoff_id and not self._eligible_after_review(record):
             return False
         if permission == "customer_display" and record.handoff_id:
             matching = self.matching or self.world.service("M03", "matching")
@@ -268,6 +296,9 @@ class Subscriptions:
         plan = PLANS[record.plan_id]
         can_display = customer is None or self._permits(tenant, plan, "customer_display")
         package = self.package(tenant, plan, record.package_version_id) if can_display else None
+        receipt = sync.get("receipt")
+        if receipt and not can_display:
+            receipt = {**receipt, "portfolio_refs": []}
         return {
             "application_id": app.id, "state": app.state, "application_version": app.version,
             "plan_id": plan.id, "policy_status": "TBD", "package_version_id": record.package_version_id,
@@ -292,7 +323,7 @@ class Subscriptions:
             "payment": {"state": "confirmed" if current_payment else "pending", "id": current_payment},
             "entitlement": {"state": "active" if active else "closed" if app.state in {"withdrawn", "rejected"} else "locked",
                             "active_ids": list(active)},
-            "legendflow": {"state": sync.get("state", "pending"), "receipt": sync.get("receipt")},
+            "legendflow": {"state": sync.get("state", "pending"), "receipt": receipt},
             "can_withdraw": customer is not None and app.state not in {"accepted", "withdrawn", "rejected"},
         }
 

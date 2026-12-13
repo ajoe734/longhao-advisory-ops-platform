@@ -404,8 +404,6 @@ class ContractsEntitlementsService:
                 )
                 return _Outcome(decision.to_api([]), 200, "acceptance_decision", decision.id, 1)
 
-            if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "service_activation"):
-                raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
             self._require_activation(
                 context.tenant_id, (*package.service_codes, *(item["service_code"] for item in application.service_selections)),
             )
@@ -428,6 +426,8 @@ class ContractsEntitlementsService:
             if clearance.clearance_id != str(body["business_clearance_id"]):
                 raise StaleVersionError("a newer business clearance supersedes this reference", code="stale_assessment")
 
+            if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "service_activation"):
+                raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
             decision = AcceptanceDecision(
                 id=new_id(), tenant_id=context.tenant_id, application_id=application_id, customer_signature_id=customer_signature_id,
                 decision="accept", decided_by=context.actor_id, decided_at=now, safe_reason_code=reason_code,
