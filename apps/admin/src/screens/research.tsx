@@ -210,7 +210,7 @@ export function SignScreen({ path, template, fetcher, identity }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M08
-export function PublicationScreen({ path, template, fetcher }: ScreenProps) {
+export function PublicationScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM08Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
@@ -237,6 +237,7 @@ export function PublicationScreen({ path, template, fetcher }: ScreenProps) {
   if (!id) {
     return <><ActionError error={error} /><PublicationMonitor
       state={list} onReload={reloadList} onWithdraw={withdraw}
+      onDeliveries={identity?.roles.includes("service_agent") ? (publication) => navigate(`/deliveries?publication=${encodeURIComponent(publication)}`) : undefined}
       onOpenReportVersion={(versionId) => navigate(`/report-versions/${encodeURIComponent(versionId)}/sign`)}
       onLinkCorrection={(publication) => navigate(`/publications/${publication.id}`)}
     /></>;
@@ -257,6 +258,8 @@ export function PublicationScreen({ path, template, fetcher }: ScreenProps) {
 
 // ------------------------------------------------------------------- M09
 export function DeliveriesScreen({ fetcher, search, identity }: ScreenProps) {
+  const publication = new URLSearchParams(search).get("publication");
+  const [member, setMember] = useState("");
   const originalDeliveryId = new URLSearchParams(search).get("delivery");
   const api = useMemo(() => new FetchM09Api("/api/v1", fetcher), [fetcher]);
   const [selectedId, setSelectedId] = useState(originalDeliveryId);
@@ -266,18 +269,24 @@ export function DeliveriesScreen({ fetcher, search, identity }: ScreenProps) {
       try {
         let page = await api.listDeliveries({ limit: 50 });
         const asOf = page.as_of;
-        while (originalDeliveryId && page.next_cursor && !page.items.some((item) => item.id === originalDeliveryId)) {
+        const items = [...page.items];
+        while (page.next_cursor && (!originalDeliveryId || !items.some(item => item.id === originalDeliveryId))) {
           page = await api.listDeliveries({ limit: 50, cursor: page.next_cursor, asOf });
+          items.push(...page.items);
         }
+        page = { ...page, items: items.filter(row => !publication || row.publication_id === publication) };
+        page.total_estimate = page.items.length;
         if (originalDeliveryId && !page.items.some((item) => item.id === originalDeliveryId)) {
           return { kind: "empty", message: "目前查無這筆交付，請返回原工作清單確認。" };
         }
         return page.items.length ? { kind: "ready", value: page } : { kind: "empty", message: "尚無交付紀錄。" };
       } catch (failure) { return m09Failed<M09Page<Delivery>>(failure); }
     },
-    { kind: "loading" }, [api, originalDeliveryId],
+    { kind: "loading" }, [api, originalDeliveryId, publication],
   );
-  const selected = "value" in state ? state.value?.items.find((item) => item.id === selectedId) : undefined;
+  const visible = state.kind === "ready" ? state.value.items.filter(row =>
+    row.customer_id.startsWith(member.trim().toLowerCase())) : [];
+  const selected = visible.find(item => item.id === selectedId);
   const reconcile = async (reasonCode: string) => {
     if (!selected) return;
     try {
@@ -290,9 +299,9 @@ export function DeliveriesScreen({ fetcher, search, identity }: ScreenProps) {
   const redrive = async (reasonCode: string, approvedBy: string, expectedEventId: string) => {
     if (!selected) return;
     try {
-      const value = selected as unknown as { dead_letter_id?: string; version: number };
-      if (!value.dead_letter_id) throw new Error("此交付沒有 dead letter，可不需重送。");
-      await api.redriveDeadLetter(value.dead_letter_id, `"${value.version}"`, { reason_code: reasonCode, approved_by: approvedBy, expected_event_id: expectedEventId, revalidate_entitlement: true, revalidate_content_expiry: true }, idempotencyKey("redrive_delivery_event"));
+      const value = selected.dead_letter;
+      if (!value) throw new Error("此交付沒有 dead letter，可不需重送。");
+      await api.redriveDeadLetter(value.id, `"${value.version}"`, { reason_code: reasonCode, approved_by: approvedBy, expected_event_id: expectedEventId, revalidate_entitlement: true, revalidate_content_expiry: true }, idempotencyKey("redrive_delivery_event"));
       setError(null);
       reload();
     } catch (failure) { setError(describe(failure)); }
@@ -301,8 +310,15 @@ export function DeliveriesScreen({ fetcher, search, identity }: ScreenProps) {
     <>
       <ActionError error={error} />
       <RecoveryLink kind="delivery" roles={identity?.roles} />
-      <DeliveryMonitor state={state} onReload={reload} onSelect={(delivery) => setSelectedId(delivery.id)} />
-      {selected && <RedriveReconciliation state={{ kind: "ready", value: selected }} onReconcile={reconcile} onRedrive={redrive} />}
+      <section className="panel">
+        {publication && <p>發布 {publication}</p>}
+        <label>會員 ID<input value={member} onChange={event => setMember(event.target.value)} /></label>
+        {state.kind === "ready" && <p>共 {visible.length} 筆 · 未知 {visible.filter(row => row.state === "unknown").length} ·
+          失敗 {visible.filter(row => row.state === "failed").length} · 停止 {visible.filter(row => row.state === "suppressed").length} ·
+          已送達 {visible.filter(row => row.delivered_at).length}</p>}
+      </section>
+      <DeliveryMonitor state={state.kind === "ready" ? { ...state, value: { ...state.value, items: visible, total_estimate: visible.length } } : state} onReload={reload} onSelect={(delivery) => setSelectedId(delivery.id)} />
+      {selected && <RedriveReconciliation key={selected.id} state={{ kind: "ready", value: selected }} onReconcile={reconcile} onRedrive={redrive} />}
     </>
   );
 }

@@ -344,6 +344,7 @@ resource('RecommendationSeries',{'instrument_ref':ref('InstrumentRef'),'strategy
 add('RecommendationVersionCreate',{'action':enum('entry','update','exit','hold','correction'),'rationale':string(maxlen=12000),'supporting_report_version_ids':arr(U,1,20),'valid_from':T,'valid_until':T,'supersedes_version_id':nullable(U)},['action','rationale','supporting_report_version_ids','valid_from','valid_until'])
 resource('RecommendationVersion',{'series_id':U,'version_number':POS,'action':enum('entry','update','exit','hold','correction'),'rationale_asset_id':U,'supporting_report_version_ids':arr(U,1,20),'state':enum('draft','under_review','signed','expired','withdrawn'),'valid_from':T,'valid_until':T,'supersedes_version_id':nullable(U)})
 resource('Publication',{'report_version_id':U,'signature_id':U,'recommendation_version_ids':arr(U,1,50),'bundle_manifest_sha256':SHA,'state':enum('queued','publishing','published','partially_failed','expired','corrected','withdrawn'),'created_from_signature_event_id':U,'audience_snapshot_id':U,'recipient_count':{'type':'integer','minimum':0},'published_at':nullable(T),'valid_until':T,'correction_publication_id':nullable(U),'withdrawal_reason_code':nullable(string(maxlen=80))})
+S['Publication']['properties']['audience']=obj({'kind':enum('research','model','member'),'portfolio_ref':{'type':'string','maxLength':100},'snapshot_sha256':SHA,'rule_version':string(maxlen=80),'stopped':{'type':'integer','minimum':0}})
 add('PublicationWithdrawal',{'reason_code':string(maxlen=80),'evidence_asset_id':U,'notify_recipients':B,'notice_template_version':string(maxlen=80)})
 add('PublicationCorrection',{'replacement_publication_id':U,'replacement_report_version_id':U,'reason_code':string(maxlen=80)})
 # M09
@@ -354,6 +355,12 @@ resource('ChannelBinding',{'customer_id':U,'channel':enum('line','sms','email'),
 add('CommunicationPreferenceRequest',{'channel':enum('legendflow','line','sms','email'),'purpose':enum('service','marketing'),'enabled':B,'consent_id':U})
 resource('CommunicationPreference',{'customer_id':U,'channel':enum('legendflow','line','sms','email'),'purpose':enum('service','marketing'),'enabled':B,'consent_id':U})
 resource('Delivery',{'publication_id':U,'customer_id':U,'channel':enum('legendflow','line','sms','email'),'content_sha256':SHA,'state':enum('queued','accepted','sent','delivered','failed','expired','suppressed','unknown'),'provider_message_ref':nullable(string(maxlen=200)),'attempt_count':{'type':'integer','minimum':0},'accepted_at':nullable(T),'sent_at':nullable(T),'delivered_at':nullable(T),'read_at':nullable(T),'read_capability':enum('unsupported','supported','unknown'),'last_entitlement_decision_id':nullable(U),'last_error_code':nullable(string(maxlen=100))})
+S['Delivery']['properties'].update({
+ 'entitlement_id':U,'entitlement_version':nullable(POS),'replaces_delivery_id':nullable(U),
+ 'dead_letter':obj({'id':U,'version':POS,'event_id':U}),
+ 'receipts':{'type':'array','items':obj({'id':U,'event_id':U,'state':enum('accepted','sent','delivered','failed','read'),
+   'occurred_at':T,'received_at':T,'asset_id':U,'sha256':SHA,'applied':{'type':'boolean'}})},
+})
 add('DeliveryReceiptRequest',{'event_id':U,'provider_message_ref':string(maxlen=200),'delivery_id':U,'provider_sequence':nullable({'type':'integer','minimum':0}),'provider_status':enum('accepted','sent','delivered','failed','read'),'provider_occurred_at':T,'provider_receipt_asset_id':U},['event_id','provider_message_ref','delivery_id','provider_status','provider_occurred_at','provider_receipt_asset_id'])
 add('ReconciliationRequest',{'reason_code':string(maxlen=80),'last_known_provider_message_ref':nullable(string(maxlen=200))},['reason_code'])
 add('RedriveRequest',{'reason_code':string(maxlen=80),'expected_event_id':U,'approved_by':U,'revalidate_entitlement':{'type':'boolean','const':True},'revalidate_content_expiry':{'type':'boolean','const':True}})

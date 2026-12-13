@@ -421,10 +421,29 @@ class LegendflowDeliveryService:
                 key=lambda item: item.id,
             )
             page = rows[:limit]
+            items = {}
+            for message in page:
+                actions = self._delivery_actions(state, message, context)
+                item = message.to_api(actions)
+                item.update(entitlement_id=message.entitlement_id,
+                            entitlement_version=message.checked_entitlement_version,
+                            replaces_delivery_id=message.replaces_delivery_id, receipts=[])
+                if "redrive_delivery_event" in actions:
+                    job = state.jobs[context.tenant_id, state.job_by_message[context.tenant_id, message.id]]
+                    item["dead_letter"] = {"id": job.id, "version": job.version, "event_id": job.dead_letter_event_id}
+                items[message.id] = item
+            for (tenant, _), receipt in state.receipts.items():
+                if tenant == context.tenant_id and receipt.message_id in items:
+                    items[receipt.message_id]["receipts"].append({
+                        "id": receipt.id, "event_id": receipt.provider_event_id, "state": receipt.receipt_type,
+                        "occurred_at": wire_time(receipt.provider_occurred_at), "received_at": wire_time(receipt.received_at),
+                        "asset_id": receipt.provider_receipt_asset_id, "sha256": receipt.payload_sha256,
+                        "applied": receipt.applied,
+                    })
             self._audit(state, context, "list_deliveries", "delivery", None, None, correlation_id, "succeeded")
             return ServiceResponse(
                 {
-                    "items": [item.to_api(self._delivery_actions(state, item, context)) for item in page],
+                    "items": list(items.values()),
                     "next_cursor": page[-1].id if len(rows) > limit else None,
                     "as_of": wire_time(snapshot_at),
                     "total_estimate": len(rows),
@@ -506,6 +525,7 @@ class LegendflowDeliveryService:
                 id=new_id(), tenant_id=context.tenant_id, message_id=delivery_id, provider=key.provider,
                 provider_event_id=event_id, receipt_type=provider_status, provider_occurred_at=occurred_at,
                 received_at=now, payload_sha256=payload_sha256, created_at=now, updated_at=now, applied=changed,
+                provider_receipt_asset_id=receipt_asset_id,
             )
             state.receipts[(context.tenant_id, receipt.id)] = receipt
             state.receipt_index[(context.tenant_id, key.provider, event_id)] = receipt.id
@@ -637,6 +657,8 @@ class LegendflowDeliveryService:
             raise ValidationError("reason_code must contain 1 to 80 characters", field_name="reason_code")
         expected_event_id = require_uuid(body["expected_event_id"], "expected_event_id")
         approved_by = require_uuid(body["approved_by"], "approved_by")
+        if approved_by != context.actor_id:
+            raise ForbiddenError("redrive approval must belong to the authenticated supervisor")
         if body["revalidate_entitlement"] is not True or body["revalidate_content_expiry"] is not True:
             raise ValidationError("redrive must request both revalidations", field_name="revalidate_entitlement")
         correlation_id = self._correlation(correlation_id)
@@ -650,7 +672,7 @@ class LegendflowDeliveryService:
             if job.status != "dead_letter":
                 error = ConflictError("only dead-letter jobs can be redriven", code="job_not_dead_letter")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            if job.dead_letter_event_id and job.dead_letter_event_id != expected_event_id:
+            if job.dead_letter_event_id != expected_event_id:
                 error = ConflictError("expected_event_id does not match the dead-lettered event", code="expected_event_id_mismatch")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
             message = state.deliveries[(context.tenant_id, job.message_id)]
@@ -663,6 +685,8 @@ class LegendflowDeliveryService:
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "entitlement_not_active", reason_code)
                 error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
+            if message.status != "failed":
+                raise ConflictError("only definitively failed messages may be retried", code="delivery_not_failed")
             job.status = "retry"
             job.next_attempt_at = now
             job.lease_owner = None
@@ -1176,7 +1200,7 @@ class LegendflowDeliveryService:
         if self._has_role(context, {"delivery_supervisor"}):
             job_id = state.job_by_message.get((message.tenant_id, message.id))
             job = state.jobs.get((message.tenant_id, job_id)) if job_id else None
-            if job is not None and job.status == "dead_letter":
+            if job is not None and job.status == "dead_letter" and message.status == "failed":
                 actions.append("redrive_delivery_event")
         return sorted(set(actions))
 

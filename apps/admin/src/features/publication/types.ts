@@ -53,6 +53,7 @@ export interface Publication {
   state: PublicationState;
   created_from_signature_event_id: string;
   audience_snapshot_id: string;
+  audience?: { kind: "model" | "member" | "research"; portfolio_ref: string; rule_version: string; snapshot_sha256: string; stopped: number };
   recipient_count: number;
   published_at: string | null;
   valid_until: string;

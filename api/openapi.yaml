@@ -19582,6 +19582,32 @@ components:
           - type: string
             maxLength: 80
           - type: 'null'
+        audience:
+          type: object
+          additionalProperties: false
+          properties:
+            kind:
+              type: string
+              enum:
+              - research
+              - model
+              - member
+            portfolio_ref:
+              type: string
+              maxLength: 100
+            snapshot_sha256: *id009
+            rule_version:
+              type: string
+              maxLength: 80
+            stopped:
+              type: integer
+              minimum: 0
+          required:
+          - kind
+          - portfolio_ref
+          - snapshot_sha256
+          - rule_version
+          - stopped
       required:
       - id
       - tenant_id
@@ -19909,6 +19935,57 @@ components:
           - type: string
             maxLength: 100
           - type: 'null'
+        entitlement_id: *id001
+        entitlement_version:
+          anyOf:
+          - *id010
+          - type: 'null'
+        replaces_delivery_id:
+          anyOf:
+          - *id001
+          - type: 'null'
+        dead_letter:
+          type: object
+          additionalProperties: false
+          properties:
+            id: *id001
+            version: *id010
+            event_id: *id001
+          required:
+          - id
+          - version
+          - event_id
+        receipts:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              id: *id001
+              event_id: *id001
+              state:
+                type: string
+                enum:
+                - accepted
+                - sent
+                - delivered
+                - failed
+                - read
+              occurred_at: *id008
+              received_at: *id008
+              asset_id: *id001
+              sha256: *id009
+              applied:
+                type: boolean
+            required:
+            - id
+            - event_id
+            - state
+            - occurred_at
+            - received_at
+            - asset_id
+            - sha256
+            - applied
       required:
       - id
       - tenant_id
