@@ -154,11 +154,16 @@ class RecoveryWorkbench:
         if action == "query_original":
             digest = sha256(f"{principal.tenant_id}:{kind}:{principal.actor_id}:{command.idempotency_key}".encode()).hexdigest()
             result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id)
+            # A scheduled transfer can take effect while the provider is answering.
+            # The original acting role must still be valid, even if read access remains.
+            if self.runtime.people is not None:
+                current = self.runtime.people.access_principal(principal)
+                if not current.enabled or role not in current.roles:
+                    raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+            # Recheck the original's scope and include any receipt applied by delivery.
+            original = self._original(principal, kind, str(command.aggregate_id), self._clock())
             investigation.last_lookup = self._observation(result, self._clock(), correlation_id)
             investigation.observed_ambiguity |= result.state != "waiting"
-            # Delivery lookups can apply a receipt in the owning module. Re-read it
-            # before rendering and never recreate the original delivery.
-            original = self._original(principal, kind, str(command.aggregate_id), self._clock())
         else:
             investigation.handed_off = True
 

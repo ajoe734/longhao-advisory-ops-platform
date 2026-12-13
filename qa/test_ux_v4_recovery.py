@@ -19,17 +19,22 @@ from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Result, Seeder, iso, publish_research, run
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import utc_now
+from modules.decision.synthetic import SyntheticMemberPortfolioLookup
 from modules.finance_control.ports import RefundProviderResult
 from modules.legendflow_delivery.ports import (
     EntitlementStatus, IntegrationKey, PublicationSnapshot, RecipientSnapshot, SendOutcome,
 )
+from modules.report_signature.domain import ActorContext as SignatureActor
+from qa.test_ux_v4_decision import action, sample_case
+from qa.test_ux_v4_research import publish_decision
 from workers.tasks.legendflow_delivery.tasks import DispatchWorker
 
 QUEUE = "/api/v1/operations/recovery"
 
 
 @pytest.fixture
-def platform():
+def platform(monkeypatch):
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
     assert runtime.readiness()[1]["broken_modules"] == []
     with TestClient(create_app(runtime)) as client:
@@ -151,6 +156,328 @@ def test_unknown_signature_looks_up_single_authorized_original_and_waits_for_ver
     assert resolved["last_receipt"]["ref"] == response.json()["receipt_id"]
     assert resolved["allowed_actions"] == []
     assert len(created) == len(world.modules["M07"].repository.snapshot().signatures) == 1
+
+
+@pytest.fixture
+def pending_member(platform, monkeypatch):
+    """Run the actual member assignment, review, freeze and signing flow up to the provider callback."""
+    client, world = platform
+    received = action(client, action(client, sample_case(client, "member"), "take"), "supplement")
+    assigned = action(client, received, "assign_research", actor="research-supervisor",
+                      analyst_id=str(PERSONAS_BY_KEY["analyst"].id))
+    assert assigned.status_code == 200
+    post = client.post
+    provider = world.service("M07", "signature_provider")
+    lookup = provider.lookup
+    queries = []
+
+    def counted(ref):
+        queries.append(ref)
+        return lookup(ref)
+
+    class DeferredCallback(Exception):
+        pass
+
+    def defer(url, **kwargs):
+        if url.endswith("/webhooks/analyst-signatures"):
+            raise DeferredCallback(kwargs)
+        return post(url, **kwargs)
+
+    monkeypatch.setattr(provider, "lookup", counted)
+    with monkeypatch.context() as patch, pytest.raises(DeferredCallback) as callback:
+        patch.setattr(client, "post", defer)
+        publish_decision(client, world, assigned.json(), "SYNTHETIC_RESEARCH")
+    return assigned.json(), callback.value.args[0], queries
+
+
+def signature_list(client, uid, actor):
+    response = client.get(QUEUE, params={"kind": "signature", "q": uid}, headers=auth(actor))
+    assert response.status_code == 200
+    return response.json()["items"]
+
+
+@pytest.mark.parametrize("verification", ["verified", "failed"])
+def test_signature_receipt_stays_with_original_when_callbacks_share_a_trace(platform, pending_member, verification):
+    client, world = platform
+    _, member, _ = pending_member
+    correlation = str(uuid4())
+
+    def receive(body, headers):
+        result = client.post("/api/v1/webhooks/analyst-signatures",
+                             json={**body, "verification_result": verification},
+                             headers={**headers, "X-Correlation-Id": correlation})
+        assert result.status_code == 202 and result.json()["status"] == "accepted", result.text
+        assert result.json()["correlation_id"] == correlation
+        return body["signature_request_id"], result.json()["receipt_id"]
+
+    # The same provider trace can span a confidential member case and a shared report.
+    first = receive(member["json"], member["headers"])
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    callback, integration_headers = seed.callback
+    second = receive(callback, {**auth("signature-adapter"), **integration_headers, "Idempotency-Key": "shared-trace"})
+    assert first[0] != second[0] and first[1] != second[1]
+    for uid, receipt in (first, second):
+        response = get(client, "signature", uid, "compliance-reviewer")
+        assert response.status_code == 200
+        latest = response.json()["last_receipt"]
+        assert latest is not None and latest["ref"] == receipt
+        if verification == "failed":
+            row, = signature_list(client, uid, "compliance-reviewer")
+            assert row["last_receipt"] == latest
+
+    if verification == "failed":
+        # A late callback is quarantined against the closed request. Replaying the
+        # earlier acceptance cannot roll back the last receipt or change its owner.
+        late = client.post("/api/v1/webhooks/analyst-signatures", json={
+            **member["json"], "event_id": str(uuid4()), "verification_result": "failed",
+        }, headers={**member["headers"], "X-Correlation-Id": correlation, "Idempotency-Key": "late-callback"})
+        assert late.status_code == 202 and late.json()["status"] == "quarantined"
+        assert receive(member["json"], member["headers"]) == first
+        row, = signature_list(client, first[0], "compliance-reviewer")
+        assert row["state"] == "failed"
+        assert row["last_receipt"] == {
+            "kind": "callback", "ref": late.json()["receipt_id"], "at": late.json()["received_at"], "state": "quarantined",
+        }
+        other = get(client, "signature", second[0], "compliance-reviewer").json()
+        assert other["last_receipt"]["ref"] == second[1]
+
+
+@pytest.mark.parametrize("actor", ["analyst-signer", "compliance-reviewer"])
+def test_member_research_grant_revoked_during_lookup(platform, pending_member, monkeypatch, actor):
+    client, world = platform
+    decision, callback, queries = pending_member
+    uid = callback["json"]["signature_request_id"]
+    ref = callback["json"]["provider_session_ref"]
+    runtime = client.app.state.runtime
+    grants = runtime.decision_inbox.intake._member_research_grants
+    pair = world.tenant_id, decision["event"]["portfolio"]["portfolio_ref"]
+    grant = str(PERSONAS_BY_KEY[actor].id)
+    if actor == "analyst-signer":
+        grant = f"m07:{grant}"
+    assert grant in grants[pair]
+    provider = world.service("M07", "signature_provider")
+    lookup = provider.lookup
+    pending = get(client, "signature", uid, actor)
+    assert pending.json()["allowed_actions"] == ["query_original"]
+
+    with monkeypatch.context() as patch:
+        def revoke_during_lookup(reference):
+            result = lookup(reference)
+            patch.setitem(grants, pair, grants[pair] - {grant})
+            return result
+
+        patch.setattr(provider, "lookup", revoke_during_lookup)
+        denied = act(client, "signature", pending, actor, key="during-revocation")
+        assert queries == [ref]
+        assert denied.status_code == 404 and uid not in denied.text and "last_lookup" not in denied.text
+        assert act(client, "signature", pending, actor, key="during-revocation").status_code == 404
+        assert queries == [ref]
+        tenant, resource = UUID(world.tenant_id), UUID(uid)
+        assert runtime.store.aggregate(tenant, "provider_recovery", resource) is None
+        assert not any(row.aggregate_id == resource for row in runtime.store.outbox(tenant))
+        assert get(client, "signature", uid, "analyst-reviewer").json()["timeline"] == []
+
+    restored = act(client, "signature", pending, actor, key="during-revocation")
+    assert restored.status_code == 200 and restored.headers["Idempotency-Replayed"] == "false"
+    assert len(restored.json()["timeline"]) == 1 and queries == [ref, ref]
+    assert len(provider._sessions) == 1 and not world.modules["M07"].repository.snapshot().signatures
+
+
+def test_member_signature_query_handoff_and_callback(platform, pending_member, monkeypatch):
+    client, world = platform
+    _, callback, queries = pending_member
+    body = callback["json"]
+    uid, ref = body["signature_request_id"], body["provider_session_ref"]
+    signer, reviewer, compliance = "analyst-signer", "analyst-reviewer", "compliance-reviewer"
+    report = f"/api/v1/report-versions/{body['report_version_id']}"
+    assert client.get(report, headers=auth(signer)).status_code == 404
+    pending = get(client, "signature", uid, signer)
+    assert pending.status_code == 200 and pending.json()["state"] == "waiting"
+    assert pending.json()["related_id"] == body["report_version_id"]
+    assert pending.json()["correlation_id"] and pending.json()["wait_seconds"] >= 0
+    assert "credential_id" not in pending.text and "redirect_url" not in pending.text
+    for actor in (signer, reviewer, compliance):
+        row, = signature_list(client, uid, actor)
+        assert row["id"] == uid and row["provider_ref"] == ref
+        assert row["allowed_actions"] == get(client, "signature", uid, actor).json()["allowed_actions"]
+        assert row["allowed_actions"] == ([] if actor == reviewer else ["query_original"])
+    assert act(client, "signature", pending, reviewer).status_code == 403
+    first = act(client, "signature", pending, signer, key="member-original")
+    assert first.status_code == 200, first.text
+    assert first.json()["last_lookup"]["state"] == "waiting"
+    replay = act(client, "signature", pending, signer, key="member-original")
+    assert replay.headers["idempotency-replayed"] == "true" and replay.json() == first.json()
+    assert queries == [ref]
+    handoff = act(client, "signature", first, signer, "handoff", reason="callback_evidence_required")
+    assert handoff.json()["responsible_role"] == "compliance_reviewer"
+    assert act(client, "signature", first, reviewer, "handoff", reason="domain_follow_up").status_code == 403
+    checked = act(client, "signature", handoff, compliance)
+    assert checked.status_code == 200 and queries == [ref, ref]
+    assert [step["actor_role"] for step in checked.json()["timeline"]] == [
+        "analyst_signer", "analyst_signer", "compliance_reviewer",
+    ]
+    repo = world.modules["M07"].repository
+    state = repo.snapshot()
+    assert not state.signatures
+    lookups = {step["correlation_id"]: step["actor_id"] for step in checked.json()["timeline"]
+               if step["action"] == "query_original"}
+    assert {row.correlation_id: row.actor_id for row in state.audit_events
+            if row.action == "m07.recover_signature" and row.aggregate_id == uid and row.result == "succeeded"
+            and row.correlation_id in lookups} == lookups
+    assert not world.modules["M08"].repository.snapshot().publications
+    path = "/api/v1/webhooks/analyst-signatures"
+    receipt = client.post(path, **callback)
+    assert receipt.status_code == 202
+    duplicate = client.post(path, json=body, headers={**callback["headers"], "Idempotency-Key": "member-duplicate"})
+    assert duplicate.status_code == 202 and duplicate.json()["status"] == "duplicate"
+    assert duplicate.json()["receipt_id"] == receipt.json()["receipt_id"]
+    world.tick()
+    world.tick()
+    resolved = get(client, "signature", uid, signer).json()
+    assert resolved["state"] == "succeeded" and resolved["allowed_actions"] == []
+    assert resolved["last_receipt"]["ref"] == receipt.json()["receipt_id"]
+    assert len(world.service("M07", "signature_provider")._sessions) == len(repo.snapshot().signatures) == 1
+    assert len(world.modules["M08"].repository.snapshot().publications) == 1
+    assert client.get(report, headers=auth(signer)).status_code == 404
+    for key in ("signed_asset_id", "verification_evidence_asset_id"):
+        asset = world.assets[body[key]]
+        with monkeypatch.context() as patch:
+            patch.setitem(world.assets, asset.asset_id, replace(asset, customer_id=str(uuid4())))
+            assert signature_list(client, uid, signer) == []
+            assert get(client, "signature", uid, compliance).status_code == 404
+            assert act(client, "signature", pending, signer, key="member-original").status_code == 404
+
+
+def test_member_signature_rechecks_binding_grants_and_transfer(platform, pending_member, monkeypatch):
+    client, world = platform
+    decision, callback, queries = pending_member
+    uid = callback["json"]["signature_request_id"]
+    runtime = client.app.state.runtime
+    intake = runtime.decision_inbox.intake
+    pair = world.tenant_id, decision["event"]["portfolio"]["portfolio_ref"]
+    binding = intake._member_lookup.lookup(*pair)
+    grants = intake._member_research_grants
+    signer, reviewer, compliance = "analyst-signer", "analyst-reviewer", "compliance-reviewer"
+    pending = get(client, "signature", uid, compliance)
+    first = act(client, "signature", pending, compliance, key="member-compliance")
+    assert first.status_code == 200
+
+    def denied(actor, key="member-compliance"):
+        before = list(queries)
+        assert signature_list(client, uid, actor) == []
+        assert get(client, "signature", uid, actor).status_code == 404
+        replay = act(client, "signature", pending, actor, key=key)
+        assert replay.status_code == 404 and "timeline" not in replay.json()
+        assert act(client, "signature", first, actor).status_code == 404
+        assert act(client, "signature", first, actor, "handoff", reason="domain_follow_up").status_code == 404
+        assert queries == before
+
+    for records in ((), (replace(binding, customer_id=str(uuid4())),),
+                    (replace(binding, authorization_active=False),),
+                    (replace(binding, entitlement_active=False),),
+                    (replace(binding, profile_version=binding.profile_version + 1),)):
+        with monkeypatch.context() as patch:
+            patch.setattr(intake, "_member_lookup", SyntheticMemberPortfolioLookup(records))
+            for actor in (signer, reviewer, compliance):
+                denied(actor)
+    for actor in (signer, reviewer, compliance, "analyst"):
+        grant = str(PERSONAS_BY_KEY[actor].id)
+        if actor == signer:
+            grant = f"m07:{grant}"
+        with monkeypatch.context() as patch:
+            patch.setitem(grants, pair, grants[pair] - {grant})
+            if actor == "analyst":
+                for role in (signer, reviewer, compliance):
+                    denied(role)
+            else:
+                denied(actor)
+                unaffected = compliance if actor == signer else signer
+                assert get(client, "signature", uid, unaffected).status_code == 200
+
+    version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, callback["json"]["report_version_id"]]
+    for asset_id in (decision["event"]["evidence"][0]["asset_id"], version.report_asset_id,
+                     version.bundle_manifest_asset_id, *version.evidence_snapshot_asset_ids):
+        with monkeypatch.context() as patch:
+            patch.setitem(world.assets, asset_id, replace(world.assets[asset_id], classification="research_confidential"))
+            denied(signer)
+
+    class ForeignTenant(SyntheticAuthenticator):
+        def authenticate(self, request):
+            return replace(super().authenticate(request), tenant_id=uuid4())
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime, "authenticator", ForeignTenant())
+        for actor in (signer, reviewer, compliance):
+            denied(actor)
+
+    seed = Seeder(client, world)
+    service = world.service("M07", "service")
+    context = SignatureActor(world.tenant_id, seed.actor(signer), frozenset({"analyst_signer"}))
+    assert service.authorize_signature_recovery(context, uid, report_version_id=str(uuid4()), for_action=True) == []
+    rejected = world.modules["M07"].repository.snapshot().audit_events[-1]
+    assert (rejected.action, rejected.aggregate_id, rejected.result) == ("m07.recover_signature", uid, "rejected")
+    transfer(seed, "analyst-2", ["analyst_signer"])
+    denied("analyst-2")
+    transfer(seed, signer, ["analyst_signer"])
+    assert signature_list(client, uid, signer)[0]["allowed_actions"] == ["query_original", "handoff"]
+    pure = act(client, "signature", first, signer, key="member-signer-only")
+    assert pure.status_code == 200 and queries == [callback["json"]["provider_session_ref"]] * 2
+    with monkeypatch.context() as patch:
+        patch.setitem(grants, pair, grants[pair] - {f"m07:{seed.actor(signer)}"})
+        assert act(client, "signature", first, signer, key="member-signer-only").status_code == 404
+        denied(signer)
+    transfer(seed, signer, ["analyst_reviewer", "delivery_operator"])
+    denied(signer)
+    assert act(client, "signature", first, signer, key="member-signer-only").status_code == 404
+    assert get(client, "signature", uid, compliance).status_code == 200
+    # A reassignment must still match the decision inbox's authorized assignee.
+    case_id = decision["review_case_id"]
+    case = world.modules["M06"].repository.snapshot().cases[world.tenant_id, case_id]
+    seed.call("research-supervisor", "POST", f"/review-cases/{case_id}/assignment",
+              {"assignee_id": seed.actor("analyst-2"), "reason_code": "handover"},
+              etag=f'"{case.version}"', expect=(200,))
+    denied(compliance)
+    denied(reviewer)
+    assert len(queries) == 2
+    assert runtime.store.aggregate(UUID(world.tenant_id), "provider_recovery", UUID(uid)).version == 2
+
+
+def test_member_signature_unknown_metric_rechecks_reviewer_grant(platform, pending_member, monkeypatch):
+    """The analytics drill-down also consumes RecoverySources.read, including historical periods."""
+    client, world = platform
+    decision, callback, queries = pending_member
+    uid = callback["json"]["signature_request_id"]
+    reviewer = "analyst-reviewer"
+    compliance = "compliance-reviewer"
+
+    def unavailable(ref):
+        queries.append(ref)
+        raise TimeoutError("合成查詢逾時")
+
+    monkeypatch.setattr(world.service("M07", "signature_provider"), "lookup", unavailable)
+    pending = get(client, "signature", uid, compliance)
+    result = act(client, "signature", pending, compliance)
+    assert result.status_code == 200 and result.json()["state"] == "unknown"
+
+    def records(**params):
+        response = client.get("/api/v1/analytics/metrics/unknown_resolution_time/records",
+                              headers=auth(reviewer), params=params)
+        assert response.status_code == 200
+        return response.json()
+
+    visible = records()
+    row, = visible["records"]
+    assert row["id"] == uid and row["state"] == "pending"
+    assert row["sources"][0]["resource"] == "signature_unknown"
+    grants = client.app.state.runtime.decision_inbox.intake._member_research_grants
+    pair = world.tenant_id, decision["event"]["portfolio"]["portfolio_ref"]
+    monkeypatch.setitem(grants, pair, grants[pair] - {str(PERSONAS_BY_KEY[reviewer].id)})
+    views = (records(), records(as_of=visible["period"]["as_of"]))
+    assert [data["total"] for data in views] == [0, 0]
+    assert all(not data["records"] for data in views)
+    assert get(client, "signature", uid, compliance).status_code == 200
+    assert queries == [callback["json"]["provider_session_ref"]]
 
 
 def _dispatch_timeout(world, monkeypatch):
@@ -356,6 +683,53 @@ def test_definitive_delivery_rejection_is_failed_even_if_next_lookup_is_unknown(
     assert len(page["items"]) == page["counts"]["failed"] == 1 and page["counts"]["unknown"] == 0
     assert sends == [original.provider_idempotency_key]
 
+
+def transfer(seed, actor, roles, *, effective_at=None):
+    path = f"/people/staff/{seed.actor(actor)}"
+    current = seed.call("hr-operator", "GET", path)
+    change = seed.call("hr-operator", "POST", f"{path}/changes", {
+        "kind": "transfer", "details": {"roles": roles}, "effective_at": iso(effective_at or utc_now()),
+        "reason": "合成調職", "evidence_id": seed.asset("recovery transfer").asset_id,
+    }, etag=current.etag, expect=(201,))
+    seed.call("hr-supervisor", "POST", f"/people/changes/{change.body['id']}/decision",
+              {"decision": "approve", "reason": "確認新職務"}, etag=change.etag, expect=(200,))
+
+
+@pytest.mark.parametrize("actor", ["analyst-signer", "compliance-reviewer"])
+def test_signature_transfer_takes_effect_during_lookup(platform, monkeypatch, actor):
+    client, world = platform
+    runtime = client.app.state.runtime
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    uid = seed.callback[0]["signature_request_id"]
+    effective_at = utc_now() + timedelta(hours=1)
+    transfer(seed, actor, ["analyst_reviewer", "delivery_operator"], effective_at=effective_at)
+    pending = get(client, "signature", uid, actor)
+    assert pending.json()["allowed_actions"] == ["query_original"]
+    provider = world.service("M07", "signature_provider")
+    lookup = provider.lookup
+    queries = []
+
+    def lookup_across_transfer(ref):
+        queries.append(ref)
+        result = lookup(ref)
+        monkeypatch.setattr(runtime.people, "clock", lambda: effective_at)
+        return result
+
+    monkeypatch.setattr(provider, "lookup", lookup_across_transfer)
+    response = act(client, "signature", pending, actor, key="during-transfer")
+    assert queries == [pending.json()["provider_ref"]]
+    assert response.status_code == 403 and "last_lookup" not in response.text
+    assert act(client, "signature", pending, actor, key="during-transfer").status_code == 403
+    assert len(queries) == 1
+    detail = get(client, "signature", uid, actor).json()
+    assert detail["allowed_actions"] == [] and detail["timeline"] == [] and detail["last_lookup"] is None
+    tenant, resource = UUID(world.tenant_id), UUID(uid)
+    assert runtime.store.aggregate(tenant, "provider_recovery", resource) is None
+    assert not any(row.aggregate_id == resource for row in runtime.store.outbox(tenant))
+    assert [row.outcome for row in runtime.store.audits(tenant) if row.resource_id == resource] == ["denied", "denied"]
+
+
 @pytest.mark.parametrize("roles, read_status", [
     (["delivery_operator"], 403),
     (["delivery_operator", "analyst_reviewer"], 200),
@@ -373,14 +747,7 @@ def test_recovery_rechecks_original_permission_after_transfer(platform, roles, r
     assert act(client, "signature", pending, signer, key=key).headers["idempotency-replayed"] == "true"
 
     # The same actor keeps write access to a different recovery domain.
-    path = f"/people/staff/{seed.actor(signer)}"
-    current = seed.call("hr-operator", "GET", path)
-    change = seed.call("hr-operator", "POST", f"{path}/changes", {
-        "kind": "transfer", "details": {"roles": roles}, "effective_at": iso(utc_now()),
-        "reason": "合成調職", "evidence_id": seed.asset("recovery transfer").asset_id,
-    }, etag=current.etag, expect=(201,))
-    seed.call("hr-supervisor", "POST", f"/people/changes/{change.body['id']}/decision",
-              {"decision": "approve", "reason": "確認新職務"}, etag=change.etag, expect=(200,))
+    transfer(seed, signer, roles)
 
     detail = get(client, "signature", original_id, signer)
     assert detail.status_code == read_status

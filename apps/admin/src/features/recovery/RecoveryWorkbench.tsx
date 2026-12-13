@@ -12,6 +12,10 @@ function rowId(row: Summary) {
   return `recovery-${row.kind}-${row.id}`;
 }
 
+function accessLost(error: unknown): error is RecoveryProblem {
+  return error instanceof RecoveryProblem && [401, 403, 404].includes(error.status);
+}
+
 function queuePosition(list: HTMLDivElement) {
   return { left: list.scrollLeft, top: list.scrollTop, x: window.scrollX, y: window.scrollY };
 }
@@ -62,6 +66,10 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
     return api.list(params, signal);
   }, [api, kind, state, search, cursors, revision]);
   const data = useRecoveryData(load);
+
+  useLayoutEffect(() => {
+    if (data.kind === "error" && accessLost(data.error)) setSelected(null);
+  }, [data]);
 
   // Only a refresh of the same queue may resume a pending return.
   useLayoutEffect(() => {
@@ -122,7 +130,7 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
           </select>
         </label>
         <button type="submit">搜尋</button>
-        <button type="button" onClick={() => { setCursors([]); refresh(); }}>重新載入</button>
+        <button type="button" onClick={() => { setSelected(null); setCursors([]); refresh(); }}>重新載入</button>
       </form>
       {data.kind === "loading" && <p role="status">載入異常佇列中…</p>}
       {data.kind === "error" && <p role="alert">{errorText(data.error)}</p>}
@@ -167,25 +175,42 @@ function Detail({ api, row, onChanged, onClose }: {
 }) {
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState("");
+  const [denial, setDenial] = useState<RecoveryProblem | null>(null);
   const load = useCallback((signal: AbortSignal) => api.get(row.kind, row.id, signal), [api, row.kind, row.id, revision]);
-  const data = useRecoveryData(load);
+  const detail = useRecoveryData(load);
+  const data = denial ? { kind: "error" as const, error: denial } : detail;
   const detailTitle = useRef<HTMLHeadingElement>(null);
   useEffect(() => { detailTitle.current?.focus(); }, []);
+  useLayoutEffect(() => {
+    // A grant can disappear between the queue response and opening the detail.
+    if (detail.kind === "error" && accessLost(detail.error)) onChanged();
+  }, [detail, onChanged]);
 
   return <section className="panel recovery-detail" aria-labelledby="recovery-detail">
     <div className="recovery-detail-title">
       <h3 id="recovery-detail" tabIndex={-1} ref={detailTitle}>異常詳情與安全恢復</h3>
       <button type="button" onClick={onClose}>返回佇列</button>
     </div>
-    {notice && <p role="status">{notice}</p>}
+    {notice && data.kind !== "error" && <p role="status">{notice}</p>}
     {data.kind === "loading" && <p role="status">讀取原業務物件中…</p>}
     {data.kind === "error" && <>
       <p role="alert">{errorText(data.error)}</p>
-      <button type="button" onClick={() => setRevision((value) => value + 1)}>重新載入詳情</button>
+      <button type="button" onClick={() => {
+        setNotice("");
+        setDenial(null);
+        setRevision((value) => value + 1);
+      }}>重新載入詳情</button>
     </>}
     {data.kind === "ready" && <>
       <Facts value={data.value.value} />
       <Actions key={data.value.etag} api={api} value={data.value.value} etag={data.value.etag}
+        onDenied={(error) => {
+          setDenial(error);
+          onChanged();
+          // Restore focus only if the denied action is about to remove its target.
+          const active = document.activeElement;
+          if (active === document.body || active?.closest(".recovery-actions")) detailTitle.current?.focus();
+        }}
         onResult={(message) => { setNotice(message); onChanged(); setRevision((value) => value + 1); }} />
     </>}
   </section>;
@@ -226,8 +251,9 @@ function Facts({ value }: { value: CaseDetail }) {
   </>;
 }
 
-function Actions({ api, value, etag, onResult }: {
+function Actions({ api, value, etag, onResult, onDenied }: {
   api: RecoveryApi; value: CaseDetail; etag: string; onResult: (message: string) => void;
+  onDenied: (error: RecoveryProblem) => void;
 }) {
   const [reason, setReason] = useState<Reason | "">("");
   const [busy, setBusy] = useState(false);
@@ -246,7 +272,9 @@ function Actions({ api, value, etag, onResult }: {
         ? `已記錄交接給${roleLabel[result.responsible_role]}。`
         : "已查詢原筆，請核對供應商觀察與原業務狀態。");
     } catch (failure) {
-      if (failure instanceof RecoveryProblem && failure.status === 412) {
+      if (accessLost(failure)) {
+        onDenied(failure);
+      } else if (failure instanceof RecoveryProblem && failure.status === 412) {
         onResult("案件已有更新，請核對新版本後再操作。");
       } else {
         setRetry(!(failure instanceof RecoveryProblem) || failure.status >= 500 ? { input, key } : null);
