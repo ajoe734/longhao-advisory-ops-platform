@@ -7,7 +7,9 @@ from decimal import Decimal
 from uuid import UUID
 from typing import Any, Callable
 
-from .portfolio import matching
+from .portfolio import decisions, matching
+from longhao_platform.types import Principal
+
 from .domain import (
     CHAINS, DELIVERY, FINANCE, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
     Period, Sample, local_date_time,
@@ -60,7 +62,7 @@ class ModuleFacts:
     def _absent(module):
         return Dataset(f"{module}-unavailable", gaps=(f"{module} 尚無本租戶的可讀來源。",))
 
-    def metric(self, tenant: str, identifier: str, period: Period, actor: str) -> Dataset:
+    def metric(self, tenant: str, identifier: str, period: Period, principal: Principal) -> Dataset:
         if identifier in {"eligible_match_rate", "recommendation_acceptance_rate"}:
             workspaces = self._read(tenant, "M03", lambda state: {
                 customer: workspace for (owner, customer), workspace in state.matching_workspaces.items() if owner == tenant
@@ -72,6 +74,24 @@ class ModuleFacts:
             if acceptance and subscriptions is None:
                 return self._absent("M02")
             return matching(workspaces, subscriptions, tenant, period, acceptance)
+        if identifier in {"signal_processing_time", "research_basis_completeness"}:
+            world = self.world()
+            inbox = world.service("M05", "delivery_decisions") if world and world.tenant_id == tenant else None
+            if not inbox:
+                return self._absent("M05")
+            cases = inbox.repository.read(lambda state: {
+                key: case for key, case in state.cases.items() if case.source.visible_to(principal)
+            })
+            reports = self._read(tenant, "M07", lambda state: (
+                scoped(state.versions, tenant), {row.id: row for row in scoped(state.signatures, tenant)}
+            ))
+            published = self._read(tenant, "M08", lambda state: scoped(state.publications, tenant))
+            if reports is None or published is None:
+                return self._absent("M07／M08")
+            by_report = defaultdict(list)
+            for row in published:
+                by_report[row.report_version_id].append(row)
+            return decisions(cases, *reports, by_report, period, identifier == "research_basis_completeness")
         if identifier in {"automatic_reconciliation_rate", "refund_completion_time"}:
             read = self._reconciliation if identifier == "automatic_reconciliation_rate" else self._refunds
             return self._read(tenant, "M14", lambda state: read(state, tenant, period)) or self._absent("M14")
@@ -85,7 +105,7 @@ class ModuleFacts:
                 return self._read(tenant, "M14", lambda state: self._unit_cost(state, tenant, period, statement))
             return self._read(tenant, "M13", lambda state: self._service_cost(state, tenant, period)) or self._absent("M13")
         if identifier == "audit_evidence_time" and self.store is not None:
-            return self._audit(tenant, actor, period)
+            return self._audit(tenant, str(principal.actor_id), period)
         if identifier == "unknown_resolution_time":
             return self._read(tenant, "M09", lambda state: self._unknown(state, tenant, period)) or self._absent("M09")
         return Dataset("dependency-pending", gaps=(MISSING[identifier],))

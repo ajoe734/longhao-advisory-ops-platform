@@ -4,6 +4,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+from longhao_platform.types import Principal
+
 from .domain import CHAINS, TAIPEI, ZERO, CostInput, Dataset, EconomyInput, Evidence, LedgerRow, Period, Sample
 from .service import KINDS, allocate, period_costs
 
@@ -65,7 +67,7 @@ class MockFacts:
     def __init__(self, tenant: str | None):
         self.tenant = tenant
 
-    def metric(self, tenant: str, identifier: str, period: Period, actor: str) -> Dataset:
+    def metric(self, tenant: str, identifier: str, period: Period, principal: Principal) -> Dataset:
         if tenant != self.tenant:
             return Dataset(VERSION, gaps=("目前租戶未啟用合成對帳場景。",))
         if identifier in RATIOS:

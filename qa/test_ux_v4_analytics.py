@@ -463,3 +463,24 @@ def test_matching_receipt_and_cutoff(subscription_platform):
     assert all(row["sources"][-1]["resource"] == "subscription_receipt" for row in rows if row["numerator"] == "1")
     old = read(s.client, route, reviewer, **live_period(), as_of=before["period"]["as_of"])["records"]
     assert old and all(row["numerator"] == "0" for row in old)
+
+
+from qa.test_ux_v4_research import platform as research_platform
+
+
+def test_decision_kpis_require_signed_publication(research_platform):
+    from qa.test_ux_v4_research import test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle
+
+    client, _ = research_platform
+    role = "research-supervisor"
+    before = read(client, "/metrics", role, **live_period())
+    assert index(before)["signal_processing_time"]["pending"] >= 1
+    assert index(before)["research_basis_completeness"]["value"] is None
+    test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle(research_platform)
+    after = index(read(client, "/metrics", role, **live_period()))
+    assert after["signal_processing_time"]["denominator"] == "1"
+    assert after["research_basis_completeness"]["value"] == "1"
+    path = "/metrics/research_basis_completeness/records"
+    row, = read(client, path, role, **live_period())["records"]
+    assert [ref["module"] for ref in row["sources"]] == ["M05", "M07", "M08"]
+    assert not read(client, path, role, **live_period(), as_of=before["period"]["as_of"])["records"]

@@ -7,7 +7,7 @@ from decimal import Decimal
 from typing import Literal, Protocol
 from zoneinfo import ZoneInfo
 
-from longhao_platform.types import PlatformError
+from longhao_platform.types import PlatformError, Principal
 
 TAIPEI = ZoneInfo("Asia/Taipei")
 ZERO = Decimal(0)
@@ -186,7 +186,7 @@ class EconomyInput:
 
 
 class Facts(Protocol):
-    def metric(self, tenant: str, identifier: str, period: Period, actor: str) -> Dataset: ...
+    def metric(self, tenant: str, identifier: str, period: Period, principal: Principal) -> Dataset: ...
     def economy(self, tenant: str, period: Period) -> EconomyInput: ...
 
 

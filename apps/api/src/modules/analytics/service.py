@@ -224,7 +224,7 @@ class AnalyticsService:
 
     @staticmethod
     def _read(facts, principal, definition, period):
-        data = facts.metric(str(principal.tenant_id), definition.id, period, str(principal.actor_id))
+        data = facts.metric(str(principal.tenant_id), definition.id, period, principal)
         rows, conflict = unique(tuple(row for row in data.samples if period.contains(row.at)), lambda row: row.id)
         gaps = data.gaps
         if conflict:
