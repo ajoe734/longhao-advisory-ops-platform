@@ -3,12 +3,20 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from uuid import uuid4
 
+from longhao_platform.contracts import EventCatalog
 from longhao_platform.types import PlatformError
 from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, ServiceCapabilityGate
-from modules.kyc_suitability.domain import utc_now, wire_time
+from modules.kyc_suitability.domain import AuditEvent, OutboxEvent, new_id, utc_now, wire_time
 
 from .domain import MatchingInputs
 from .rules import RULE_VERSION, Decision, evaluate
+
+_SYSTEM_ACTOR_ID = "00000000-0000-0000-0000-000000000001"
+_OPERATIONS = {
+    "staff": ("m03.evaluate_portfolio_matching", "suitability_review"),
+    "member": ("m03.choose_member_portfolio_matching", "member_choice"),
+    "worker": ("m03.refresh_portfolio_matching", "matching_refresh"),
+}
 
 
 @dataclass(frozen=True)
@@ -62,10 +70,14 @@ class Workspace:
 
 
 class MatchingService:
-    def __init__(self, repository, sources: MatchingInputs, *, service_capabilities: ServiceCapabilityGate, clock=utc_now):
+    def __init__(
+        self, repository, sources: MatchingInputs, *, service_capabilities: ServiceCapabilityGate,
+        catalog: EventCatalog, clock=utc_now,
+    ):
         self.repository = repository
         self.sources = sources
         self.service_capabilities = service_capabilities
+        self.catalog = catalog
         self.clock = clock
 
     def _check_display(self, tenant_id, *, required=True):
@@ -92,7 +104,7 @@ class MatchingService:
             return self._pending(member)
         return self._view(workspace, evaluate(inputs, self.clock()), member=member, run_version=run_version)
 
-    def staff_command(self, subject, actor_id, key, expected, action):
+    def staff_command(self, subject, actor_id, key, expected, action, *, correlation_id):
         def act(workspace, live, now):
             if action == "request_clarification":
                 has_exception = live.state == "needs_review" or any(row.state == "needs_review" for row in live.candidates)
@@ -105,9 +117,9 @@ class MatchingService:
                 return
             self._update(subject[0], workspace, live, now)
 
-        return self._command(subject, actor_id, key, expected, "staff", (action,), act)
+        return self._command(subject, actor_id, key, expected, "staff", (action,), act, correlation_id)
 
-    def member_command(self, subject, actor_id, key, expected, action, refs):
+    def member_command(self, subject, actor_id, key, expected, action, refs, *, correlation_id):
         refs = tuple(sorted(refs))
 
         def act(workspace, live, now):
@@ -144,7 +156,7 @@ class MatchingService:
             workspace.pending_handoff = handoff.id
             workspace.version += 1
 
-        return self._command(subject, actor_id, key, expected, "member", (action, refs), act)
+        return self._command(subject, actor_id, key, expected, "member", (action, refs), act, correlation_id)
 
     def subscription_input(self, tenant_id, customer_id, handoff_id):
         """UC04 owner reads exact eligible selections and fixed prices at its own acceptance boundary."""
@@ -177,7 +189,8 @@ class MatchingService:
                 observed = self.sources.read(*subject)
                 now = self.clock()
                 workspace = state.matching_workspaces.setdefault(subject, Workspace())
-                self._update(subject[0], workspace, evaluate(observed, now), now)
+                if self._update(subject[0], workspace, evaluate(observed, now), now):
+                    self._record(state, subject, workspace, "worker", _SYSTEM_ACTOR_ID, "refresh", new_id(), now)
 
             self.repository.atomic(update)
 
@@ -212,7 +225,7 @@ class MatchingService:
             "acceptance_rate": accepted / len(recommended) if recommended else None,
         }
 
-    def _command(self, subject, actor_id, key, expected, mode, payload, act):
+    def _command(self, subject, actor_id, key, expected, mode, payload, act, correlation_id):
         receipt = (actor_id, mode, key)
 
         def run(state):
@@ -232,7 +245,7 @@ class MatchingService:
             now = self.clock()
             live = evaluate(inputs, now)
             act(workspace, live, now)
-            workspace.activity.append((workspace.version, actor_id, payload[0], now))
+            self._record(state, subject, workspace, mode, actor_id, payload[0], correlation_id, now)
             response = self._view(workspace, live, member=mode == "member")
             if not display:
                 response = self._exit_view(response)
@@ -240,6 +253,34 @@ class MatchingService:
             return response, False
 
         return self.repository.atomic(run)
+
+    def _record(self, state, subject, workspace, mode, actor_id, action, correlation_id, now):
+        """Record one accepted command or material automatic re-evaluation in the caller's transaction."""
+        tenant_id, customer_id = subject
+        operation, purpose = _OPERATIONS[mode]
+        current = workspace.runs[-1]
+        workspace.activity.append((workspace.version, actor_id, action, now))
+        # A new command can confirm an unchanged evaluation. Sequence actions
+        # independently of CAS versions, using the tenant/customer activity log.
+        sequence = len(workspace.activity)
+        state.audit_events.append(AuditEvent(
+            id=new_id(), tenant_id=tenant_id, actor_id=actor_id, purpose=purpose, action=operation,
+            aggregate_type="portfolio_matching", aggregate_id=customer_id, aggregate_version=workspace.version,
+            correlation_id=correlation_id, result="succeeded", reason_code=action, recorded_at=now,
+        ))
+        event = OutboxEvent(
+            event_id=new_id(), event_type="portfolio_matching.action_recorded", tenant_id=tenant_id,
+            aggregate_type="portfolio_matching", aggregate_id=customer_id, aggregate_version=workspace.version,
+            sequence_no=sequence, correlation_id=correlation_id, causation_id=None,
+            idempotency_key=f"portfolio_matching:{customer_id}:{sequence}", classification="customer_confidential",
+            payload={
+                "action": action, "actor_id": actor_id, "purpose": purpose,
+                "evaluation_version": current.version, "rule_version": current.decision.rule_version,
+            },
+            occurred_at=now, emitted_at=now,
+        )
+        self.catalog.validate(event.envelope())
+        state.outbox[(tenant_id, event.event_id)] = event
 
     def _exit_view(self, response):
         return self._pending(member=True) | {"version": response["version"], "declined": response["declined"]}
@@ -250,12 +291,13 @@ class MatchingService:
             workspace.closed_handoffs[handoff_id] = self.sources.subscribed_portfolios(tenant_id, handoff_id)
             workspace.pending_handoff = None
 
-    def _update(self, tenant_id, workspace, decision, now):
+    def _update(self, tenant_id, workspace, decision, now) -> bool:
         if workspace.runs and workspace.runs[-1].decision == decision:
-            return
+            return False
         workspace.version += 1
         workspace.runs.append(Run(len(workspace.runs) + 1, decision, now))
         self._close_handoff(tenant_id, workspace)
+        return True
 
     @staticmethod
     def _pending(member):

@@ -98,7 +98,9 @@ def register(runtime: Any) -> None:
         from modules.matching.synthetic import SyntheticMatchingInputs
 
         matching_inputs = SyntheticMatchingInputs(world, repository)
-        matching = MatchingService(repository, matching_inputs, service_capabilities=runtime.service_capabilities)
+        matching = MatchingService(
+            repository, matching_inputs, service_capabilities=runtime.service_capabilities, catalog=runtime.catalog,
+        )
         binding = world.modules[MODULE_ID]
         binding.services.update(matching_inputs=matching_inputs, matching=matching)
 

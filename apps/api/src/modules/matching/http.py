@@ -80,7 +80,10 @@ def router_for(service, resolve_context):
         action = payload.get("action")
         if set(payload) != {"action"} or action not in ("evaluate", "request_clarification"):
             raise PlatformError(422, "matching_invalid_action", "請選擇評估或請求釐清。")
-        result, replayed = service.staff_command((context.tenant_id, _customer_id(customer_id)), context.actor_id, key, expected, action)
+        result, replayed = service.staff_command(
+            (context.tenant_id, _customer_id(customer_id)), context.actor_id, key, expected, action,
+            correlation_id=request.state.correlation_id,
+        )
         return _response(result, replayed)
 
     @router.get(member_path, operation_id="get_member_portfolio_matching")
@@ -104,6 +107,7 @@ def router_for(service, resolve_context):
             raise PlatformError(422, "matching_invalid_selection", "組合引用必須唯一，且只有選擇時可提供。")
         result, replayed = service.member_command(
             (context.tenant_id, context.customer_id), context.actor_id, key, expected, action, refs,
+            correlation_id=request.state.correlation_id,
         )
         return _response(result, replayed)
 

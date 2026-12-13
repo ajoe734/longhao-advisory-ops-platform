@@ -3,9 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import RLock
-from typing import Any, Callable, TypeVar
-
-from modules.matching.service import Workspace
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 
 from .domain import (
     AuditEvent,
@@ -18,6 +16,9 @@ from .domain import (
     SubmissionDocument,
     SuitabilityAssessment,
 )
+
+if TYPE_CHECKING:
+    from modules.matching.service import Workspace
 
 
 @dataclass
