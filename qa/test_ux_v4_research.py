@@ -156,17 +156,20 @@ def test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle(platf
 
 
 def publish_decision(client, world, decision, service_code):
+    case_id = decision["review_case_id"]
+    repo = world.modules["M08"].repository
+    previous = set(repo.snapshot().publications)
     instrument = decision["event"]["instrument"]["instrument_code"]
     path = f"{API}/review-cases/{decision['review_case_id']}"
     initial = workspace(client, path)
     assert initial.status_code == 200, initial.text
-    uploaded = upload(client, path, initial, "決策研究原稿：確認配置與風險。", key="decision-draft", instrument=instrument)
+    uploaded = upload(client, path, initial, "決策研究原稿：確認配置與風險。", key=f"decision-draft-{case_id}", instrument=instrument)
     assert uploaded.status_code == 201, uploaded.text
     draft = uploaded.json()["versions"][0]
-    professional = review(client, path, draft, "approve", key="decision-draft-professional")
+    professional = review(client, path, draft, "approve", key=f"decision-draft-professional-{case_id}")
     compliance = review(
         client, path, professional.json()["versions"][0], "approve", actor="compliance-reviewer", kind="compliance",
-        key="decision-draft-compliance",
+        key=f"decision-draft-compliance-{case_id}",
     )
     reviewed = compliance.json()
     draft = reviewed["versions"][0]
@@ -182,7 +185,7 @@ def publish_decision(client, world, decision, service_code):
         "valid_from": iso(now), "valid_until": iso(now + timedelta(days=30)),
     }
     scoped = client.post(path + f"/research-versions/{draft['id']}/publication-scope", json=scope_body, headers={
-        **auth("analyst"), "If-Match": compliance.headers["etag"], "Idempotency-Key": "decision-publication-scope",
+        **auth("analyst"), "If-Match": compliance.headers["etag"], "Idempotency-Key": f"decision-publication-scope-{case_id}",
     })
     assert scoped.status_code == 201, scoped.json()
     formal, intake = scoped.json()["versions"]
@@ -191,7 +194,7 @@ def publish_decision(client, world, decision, service_code):
     assert formal["decision_scope"]["portfolio_ref"] == decision["event"]["portfolio"]["portfolio_ref"]
     assert len(formal["recommendation_version_ids"]) == 1 and formal["reviews"] == []
     replayed = client.post(path + f"/research-versions/{draft['id']}/publication-scope", json=scope_body, headers={
-        **auth("analyst"), "If-Match": compliance.headers["etag"], "Idempotency-Key": "decision-publication-scope",
+        **auth("analyst"), "If-Match": compliance.headers["etag"], "Idempotency-Key": f"decision-publication-scope-{case_id}",
     })
     assert replayed.status_code == 201 and replayed.headers["idempotency-replayed"] == "true"
     assert replayed.json() == scoped.json()
@@ -204,17 +207,17 @@ def publish_decision(client, world, decision, service_code):
 
     # Scope confirmation is material: old draft approvals cannot authorize the
     # new exact message/audience package.  It must receive fresh reviews.
-    formal_professional = review(client, path, formal, "approve", key="formal-professional")
+    formal_professional = review(client, path, formal, "approve", key=f"formal-professional-{case_id}")
     formal_compliance = review(
         client, path, formal_professional.json()["versions"][0], "approve", actor="compliance-reviewer", kind="compliance",
-        key="formal-compliance",
+        key=f"formal-compliance-{case_id}",
     )
     formal = formal_compliance.json()["versions"][0]
     frozen = client.post(f"{API}/report-versions/{formal['id']}/freeze", json={
         "report_content_sha256": formal["report_content_sha256"],
         "bundle_manifest_sha256": formal["bundle_manifest_sha256"],
         "required_review_ids": [row["id"] for row in formal["reviews"]], "canonicalization": "RFC8785",
-    }, headers={**auth("analyst"), "If-Match": f'"{formal["version"]}"', "Idempotency-Key": "formal-freeze"})
+    }, headers={**auth("analyst"), "If-Match": f'"{formal["version"]}"', "Idempotency-Key": f"formal-freeze-{case_id}"})
     assert frozen.status_code == 200, frozen.json()
 
     signer_id = str(PERSONAS_BY_KEY["analyst-signer"].id)
@@ -229,7 +232,7 @@ def publish_decision(client, world, decision, service_code):
         "report_content_sha256": formal["report_content_sha256"],
         "bundle_manifest_sha256": formal["bundle_manifest_sha256"], "credential_id": credential_id,
         "required_review_ids": [row["id"] for row in formal["reviews"]], "signing_intent_confirmed": True,
-    }, headers={**auth("analyst-signer"), "If-Match": frozen.headers["etag"], "Idempotency-Key": "formal-sign"})
+    }, headers={**auth("analyst-signer"), "If-Match": frozen.headers["etag"], "Idempotency-Key": f"formal-sign-{case_id}"})
     assert signed_session.status_code == 202, signed_session.json()
     signature = signed_session.json()
     portfolio = decision["event"]["portfolio"]
@@ -248,14 +251,16 @@ def publish_decision(client, world, decision, service_code):
         "signed_at": iso(utc_now()), "verification_evidence_asset_id": verification.asset_id,
     }, headers={
         **auth("signature-adapter"), **Seeder(client, world).webhook_headers("m07-signature-provider", signature="valid"),
-        "Idempotency-Key": "formal-signature-verified",
+        "Idempotency-Key": f"formal-signature-verified-{case_id}",
     })
     assert callback.status_code == 202, callback.json()
     world.tick()
     publications = world.modules["M08"].repository.snapshot().publications
-    assert [row.recommendation_version_id for row in publications.values()] == formal["recommendation_version_ids"]
+    added, = set(publications) - previous
+    assert previous <= set(publications)
+    assert [publications[added].recommendation_version_id] == formal["recommendation_version_ids"]
     world.tick()
-    assert len(world.modules["M08"].repository.snapshot().publications) == 1
+    assert set(repo.snapshot().publications) == previous | {added}
     return formal
 
 
