@@ -196,6 +196,36 @@ def signature_list(client, uid, actor):
     return response.json()["items"]
 
 
+@pytest.mark.parametrize("verification", ["verified", "failed"])
+def test_signature_receipt_stays_with_original_when_callbacks_share_a_trace(platform, pending_member, verification):
+    client, world = platform
+    _, member, _ = pending_member
+    correlation = str(uuid4())
+
+    def receive(body, headers):
+        result = client.post("/api/v1/webhooks/analyst-signatures",
+                             json={**body, "verification_result": verification},
+                             headers={**headers, "X-Correlation-Id": correlation})
+        assert result.status_code == 202 and result.json()["status"] == "accepted", result.text
+        assert result.json()["correlation_id"] == correlation
+        return body["signature_request_id"], result.json()["receipt_id"]
+
+    # The same provider trace can span a confidential member case and a shared report.
+    first = receive(member["json"], member["headers"])
+    seed = DeferredSignature(client, world)
+    publish_research(seed)
+    callback, integration_headers = seed.callback
+    second = receive(callback, {**auth("signature-adapter"), **integration_headers, "Idempotency-Key": "shared-trace"})
+    assert first[0] != second[0] and first[1] != second[1]
+    for uid, receipt in (first, second):
+        response = get(client, "signature", uid, "compliance-reviewer")
+        assert response.status_code == 200
+        assert response.json()["last_receipt"]["ref"] == receipt
+        if verification == "failed":
+            row, = signature_list(client, uid, "compliance-reviewer")
+            assert row["last_receipt"]["ref"] == receipt
+
+
 def test_member_signature_query_handoff_and_callback(platform, pending_member, monkeypatch):
     client, world = platform
     _, callback, queries = pending_member
