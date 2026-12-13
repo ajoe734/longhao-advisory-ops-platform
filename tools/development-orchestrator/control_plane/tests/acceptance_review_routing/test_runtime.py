@@ -554,6 +554,84 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             queue.assert_called_once()
             self.assertEqual(queue.call_args.args[1]["reason"], "acceptance_ready_dispatch")
 
+    def test_owner_redispatch_rechecks_evidence_at_delivery(self):
+        for phase, second, receipt, send in (
+            ("queued", 10, "B", True),
+            ("queued", 10.5, "A", False),
+            ("queued", 11, "A", False),
+            ("workspace", 11, "A", False),
+            ("workspace", 11, "C", True),
+            ("workspace", 120, "A", True),
+        ):
+            with self.subTest(phase=phase, second=second, receipt=receipt):
+                self.check_owner_redispatch(phase, second, receipt, send)
+
+    def check_owner_redispatch(self, phase, second, receipt, send):
+        task = acceptance_task()
+        config = self.config
+        Path(config["paths"]["event_queue"]).unlink(missing_ok=True)
+        start = datetime(2099, 1, 1, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return start + timedelta(seconds=elapsed)
+
+        def publish(value):
+            task["acceptance_evidence"]["previous_gate"] = value
+            # The board timestamp has only second precision, even for distinct receipts.
+            task["last_update"] = Clock.now().replace(microsecond=0).isoformat()
+            self.seed_board(task)
+
+        def provision(*args):
+            nonlocal elapsed
+            if phase == "workspace" and elapsed == 10:
+                elapsed = second
+                publish(receipt)
+            return self.root / "uat", task["candidate_branch"], "dev", "existing_worktree"
+
+        with (mock.patch.object(worker_lifecycle, "datetime", Clock), mock.patch.object(runtime_repo, "datetime", Clock),
+              mock.patch.object(runtime, "datetime", Clock),
+              mock.patch.object(runtime, "ensure_execution_workspace", side_effect=provision),
+              mock.patch.object(runtime, "build_adapter") as adapter):
+            deliver = adapter.return_value.deliver
+            deliver.return_value = DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id="next")
+            elapsed = 0
+            publish("A")
+            state = runtime_repo.default_state()
+            previous = dict(run_id="previous", task_id=task["id"], agent_id="codex2", status="running")
+            state["workers"]["previous"] = previous
+            self.assertTrue(runtime.consume_progress_outcome(
+                config, previous, {"outcome": "progress"}, now=Clock.now(), state=state, task=task))
+            runtime_repo.save_runtime_state(config, state)
+
+            elapsed = 10
+            state = runtime_repo.load_runtime_state(config)
+            publish("B")
+            self.assertTrue(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
+            event, = runtime.load_event_queue(config)
+            if phase == "queued":
+                elapsed = second
+                publish(receipt)
+            self.assertTrue(runtime.process_queue(config, state, {}))
+            if not send:
+                deliver.assert_not_called()
+                self.assertIn(runtime.queue_status(state, event["event_id"])["status"], {"completed", "failed"})
+                self.assertFalse(runtime.outstanding_delivery_indexes(config, state)[1])
+                # Leave the old event on disk. It must neither run nor reserve the task on reload.
+                runtime_repo.save_runtime_state(config, state)
+                elapsed = 119
+                state = runtime_repo.load_runtime_state(config)
+                self.assertFalse(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
+                self.assertFalse(runtime.process_queue(config, state, {}))
+                elapsed = 120
+                self.assertTrue(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
+                self.assertTrue(runtime.process_queue(config, state, {}))
+                self.assertNotEqual(state["workers"]["next"]["queue_event_id"], event["event_id"])
+            deliver.assert_called_once()
+            meta = deliver.call_args.args[0].metadata
+            self.assertEqual((meta["dispatch_access"], meta["dispatch_merge_sha"]), ("evidence_only", task["merge_sha"]))
+
     def test_full_lane_redispatch_across_watch_ticks(self):
         for slots, second, change, preempt in (
             (1, 660, None, False), (1, 662, None, False), (3, 662, None, False),
