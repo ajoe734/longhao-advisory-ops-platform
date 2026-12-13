@@ -1,14 +1,16 @@
 """Exercise the real synthetic M02 read port, without substituting M05 bindings."""
 from dataclasses import replace
-from qa.test_ux_v4_decision import action, sample_case
-from qa.test_ux_v4_research import publish_decision
-from qa.test_ux_v4_uat import fulfill_standard, subscribe_model, subscription
-from modules.pantheon_intake.domain import wire_time
+from datetime import timedelta
+from uuid import uuid4
+
+import pytest
 
 from longhao_platform.types import utc_now
+from modules.pantheon_intake.domain import wire_time
 from qa import test_ux_v4_member_portfolio as private
-from qa.test_ux_v4_decision import CASES, event_from, identity, post_event
-from qa.test_ux_v4_uat import bind_dedicated, tenant
+from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event
+from qa.test_ux_v4_research import publish_decision
+from qa.test_ux_v4_uat import bind_dedicated, fulfill_standard, subscribe_model, subscription, tenant
 
 
 def bound_event(s, monkeypatch):
@@ -27,12 +29,49 @@ def bound_event(s, monkeypatch):
     return route, binding, event
 
 
-def test_bound_intake(tenant, monkeypatch):
-    (s, *_), _ = tenant
-    subscribe_model(tenant[0])
-    route, binding, event = bound_event(s, monkeypatch)
+@pytest.mark.parametrize("change", ["profile", "suspension"])
+def test_bound_intake(tenant, monkeypatch, change):
+    (s, authority, _, customer), _ = tenant
+    for capability in subscription.CAPABILITIES:
+        authority.approve(capability, subscription.CUSTOMER_DISPLAY, subscription.SERVICE_ACTIVATION)
+    _, binding, event = bound_event(s, monkeypatch)
     accepted = post_event(s.client, event)
     assert accepted.status_code == 202, accepted.text
+    ref = str(binding.member_portfolio_ref)
+    lookup = s.service("M05", "delivery_decisions").intake._member_lookup
+    assert lookup.lookup(str(uuid4()), ref) is None
+    current = lookup.lookup(s.world.tenant_id, ref)
+    assert current.effective_from == binding.bound_at
+    assert current.effective_until == min(binding.entitlement_valid_until, binding.source_valid_until)
+    assert not current.usable_at(binding.bound_at, current.effective_until)
+    assert current.authorization_id == str(binding.authorization_id)
+    assert current.entitlement_id == str(binding.entitlement_id)
+    assert current.profile_version == binding.profile_version
+
+    def rejected(code, **updates):
+        response = post_event(s.client, dict(event, event_id=str(uuid4()), **updates))
+        assert response.status_code == 409 and response.json()["code"] == "DECISION_MEMBER_BINDING_" + code
+
+    rejected("INACTIVE", decided_at=wire_time(binding.bound_at - timedelta(microseconds=1)))
+    for field, value in (("owner_ref", customer["customer_id"]), ("agent_ref", "unknown"),
+                         ("agent_ref_version", "2"), ("portfolio_ref", "unregistered-demo")):
+        rejected("MISSING" if field == "portfolio_ref" else "MISMATCH",
+                 portfolio={**event["portfolio"], field: value})
+    path = f"{CASES}/{accepted.json()['decision_case_id']}"
+    opened = action(s.client, s.client.get(path, headers=identity()), "take")
+    assert opened.status_code == 200
+    if change == "profile":
+        profile = f"/customers/{binding.customer_id}"
+        before = s.call("cms-operator", "GET", profile)
+        s.call("cms-operator", "PATCH", profile, {"display_name": "合成更新乙"}, etag=before.etag)
+    else:
+        s.call("contract-supervisor", "POST", f"/entitlements/{binding.entitlement_id}/suspension", {
+            "reason_code": "synthetic_check", "evidence_ref": s.asset("UAT suspension").asset_id,
+        }, etag=f'"{binding.entitlement_version}"')
+    assert private.get_binding(s, ref) is None
+    rejected("MISSING")
+    blocked = action(s.client, opened, "supplement")
+    assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_CHANGED"
 
 
 def publish_and_check(s, record, service_code, recipient, other):
@@ -71,7 +110,10 @@ def test_three_services_same_world(tenant, monkeypatch):
         patch.setattr(subscription, "catalog", model_catalog)
         subscribe_model(platform, refs=["MODEL-SYN-01", "model-b"])
     route, binding, event = bound_event(s, monkeypatch)
-    publish_and_check(s, sample_case(s.client, "model"), subscription.MODEL_SIGNAL_SUBSCRIPTION, customer, "member-b")
+    model = post_event(s.client, event_from(s.client, "model"))
+    assert model.status_code == 202, model.text
+    model_case = s.client.get(f"{CASES}/{model.json()['decision_case_id']}", headers=identity())
+    publish_and_check(s, model_case, subscription.MODEL_SIGNAL_SUBSCRIPTION, customer, "member-b")
     accepted = post_event(s.client, event)
     assert accepted.status_code == 202, accepted.text
     path = f"{CASES}/{accepted.json()['decision_case_id']}"
