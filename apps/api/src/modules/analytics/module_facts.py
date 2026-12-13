@@ -11,27 +11,34 @@ from .portfolio import decisions, matching
 from longhao_platform.types import Principal
 
 from .domain import (
-    CHAINS, DELIVERY, FINANCE, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
+    CHAINS, DELIVERY, FINANCE, TAIPEI, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
     Period, Sample, local_date_time,
 )
 
 SERVICE_CHAIN = {
     "model_signal_subscription": "online_model",
-    "RESEARCH_ACCESS": "standard_advisory",
+    "STANDARD_ADVISORY": "standard_advisory",
+    "GUIDED_ADVISORY": "guided_member",
     "dedicated_member_portfolio": "guided_member",
 }
 
+def invoice_chain(line):
+    # CRM's demo online offer and the standard UC04 plan share a service
+    # code. Require the fixed quote to disambiguate those two synthetic terms.
+    if line.service_code == "RESEARCH_ACCESS":
+        from modules.crm.synthetic_sources import OFFERS
+        from modules.subscriptions.service import PLANS
+
+        total = line.untaxed_amount + line.tax_amount
+        return {Decimal(OFFERS["online"].amount): "online_model",
+                Decimal(PLANS["standard_member"].amount): "standard_advisory"}.get(total)
+    return SERVICE_CHAIN.get(line.service_code)
+
+
 MISSING = {
-    "eligible_match_rate": "尚未整合具有完成評估和合資格選項的 Matching 投影。",
-    "recommendation_acceptance_rate": "尚未整合推薦與實際訂閱的同 cohort 對照。",
-    "signal_processing_time": "尚未整合 Decision Event 與確認／簽署的原始時間鏈。",
-    "research_basis_completeness": "現有發布紀錄尚不足以確認全部正式對客 Decision Event 的分母。",
-    "same_source_upgrade_rate": "既有 CRM 機會缺少可驗證的來源、規則版本與有效成熟指派。",
-    "rule_conversion_rate": "尚未整合規則版本、有效候選與成熟轉換的完整映射。",
-    "renewal_rate": "尚未整合可續約到期分母與成立續約的同批次對照。",
-    "service_cost_per_customer": "服務案件已有來源紀錄，尚缺已歸集的成本及有效服務戶分母。",
-    "audit_evidence_time": "尚未整合完整稽核請求及證據可供授權者使用的時間。",
-    "unknown_resolution_time": "目前僅有部分交付嘗試，尚缺各模組完成一致性核對的證據。",
+    "same_source_upgrade_rate": "沒有可核對的來源規則與成熟升級指派。",
+    "rule_conversion_rate": "沒有可核對的規則版本與成熟有效候選。",
+    "service_cost_per_customer": "尚缺完整成本清冊及可核對的同期有效服務戶。",
 }
 
 
@@ -97,7 +104,13 @@ class ModuleFacts:
             return self._read(tenant, "M14", lambda state: read(state, tenant, period)) or self._absent("M14")
         if identifier == "valid_delivery_rate":
             return self._delivery(tenant, period)
-        if identifier in {"same_source_upgrade_rate", "rule_conversion_rate", "renewal_rate"}:
+        if identifier == "renewal_rate":
+            entitlements = self._read(tenant, "M02", lambda state: scoped(state.entitlements, tenant))
+            if entitlements is None:
+                return self._absent("M02")
+            return self._read(tenant, "M10", lambda state: self._renewal(
+                state, tenant, period, entitlements)) or self._absent("M10")
+        if identifier in {"same_source_upgrade_rate", "rule_conversion_rate"}:
             return self._read(tenant, "M10", lambda state: self._crm(state, tenant, identifier, period)) or self._absent("M10")
         if identifier == "service_cost_per_customer":
             statement = self._statement(tenant, period)
@@ -108,7 +121,7 @@ class ModuleFacts:
             return self._audit(tenant, str(principal.actor_id), period)
         if identifier == "unknown_resolution_time":
             return self._read(tenant, "M09", lambda state: self._unknown(state, tenant, period)) or self._absent("M09")
-        return Dataset("dependency-pending", gaps=(MISSING[identifier],))
+        return self._absent("M14")
 
     def _audit(self, tenant, actor, period):
         from modules.audit.service import CREATE, PLAN
@@ -276,13 +289,12 @@ class ModuleFacts:
 
     @staticmethod
     def _crm(state, tenant, identifier, period):
-        if identifier != "renewal_rate" and getattr(state, "source_assignments", None):
+        if state.source_assignments:
             data = ModuleFacts._assigned(state, tenant, identifier, period)
             if data.samples or data.gaps:
                 return data
         # Legacy opportunity status is an observation, not the UX4 mature denominator.
-        kinds = {"same_source_upgrade_rate": {"upgrade"}, "rule_conversion_rate": {"new", "renewal", "upgrade"},
-                 "renewal_rate": {"renewal"}}[identifier]
+        kinds = {"same_source_upgrade_rate": {"upgrade"}, "rule_conversion_rate": {"new", "renewal", "upgrade"}}[identifier]
         rows = [Sample(item.id, item.created_at, ZERO, ZERO,
                        (record("M10", "opportunity", item, link=f"/crm/opportunities/{item.id}",
                                roles=frozenset({"sales_supervisor"})),), group="歷史機會（未具比較口徑）", state="diagnostic")
@@ -335,6 +347,43 @@ class ModuleFacts:
                                tuple(refs), group, "observed" if mature else "pending",
                                minimum_sample=rule.settings.minimum_sample))
         return Dataset("m10-source-generation-v1", tuple(rows), tuple(sorted(gaps)))
+
+    @staticmethod
+    def _renewal(state, tenant, period, entitlements):
+        # S05 is the eligibility decision, not the population. Count the
+        # expiring M02 entitlement even when no salesperson received a lead.
+        decisions = {row.signal.current_entitlement_id: row
+                     for (owner, _), row in state.source_decisions.items()
+                     if owner == tenant and row.signal.source == "S05" and row.evaluated_at <= period.as_of}
+        approved = {row.opportunity_id: row for row in scoped(state.conversions, tenant)
+                    if row.conversion_kind == "renewal" and row.decision_status == "approved"
+                    and row.decision_at and row.decision_at <= period.as_of}
+        members = {}
+        gaps = set()
+        for item in entitlements:
+            at = item.valid_until
+            if not period.contains(at) or item.created_at > period.as_of or not item.payment_condition_ref:
+                continue
+            decision = decisions.get(item.id)
+            if (not decision or decision.signal.current_contract_id != item.contract_id
+                    or decision.signal.customer_id != item.customer_id or decision.signal.service_ends_at != at
+                    or decision.signal.condition != "renewable_contract"
+                    or decision.evaluated_at > at or not decision.generation_id):
+                gaps.add("到期權益缺少相符的 S05 可續約判定。")
+                continue
+            if not decision.signal.eligible or decision.signal.service_restricted:
+                continue
+            group = f"{item.feature_code}／{at.astimezone(TAIPEI):%Y-%m}／S05@{decision.rule_number}"
+            refs = [Evidence("M02", "expiring_entitlement", item.id, at, str(item.version)),
+                    Evidence("M10", "source_generation", decision.generation_id,
+                             decision.evaluated_at, str(decision.rule_number))]
+            win = approved.get(decision.opportunity_id)
+            if win and win.customer_id == item.customer_id and decision.evaluated_at <= win.decision_at:
+                refs.append(record("M10", "approved_renewal", win, win.decision_at))
+            key = (item.customer_id, group)
+            if key not in members or len(refs) == 3:
+                members[key] = Sample(item.id, at, Decimal(int(len(refs) == 3)), Decimal(1), tuple(refs), group)
+        return Dataset("m02/m10-expiry-s05-v1", tuple(members.values()), tuple(gaps))
 
     @staticmethod
     def _service_cost(state, tenant, period):
@@ -425,7 +474,7 @@ class ModuleFacts:
                         end = min(end, stop)
                 if start > period.as_of or max(start, local_date_time(period.start)) >= min(end, local_date_time(period.end)):
                     continue
-                chain = SERVICE_CHAIN.get(line.service_code)
+                chain = invoice_chain(line)
                 if not chain:
                     return Dataset(version, gaps=("服務代碼尚未映射。",))
                 seen.add(line.contract_service_id)
@@ -458,7 +507,7 @@ class ModuleFacts:
                 continue
             chains = set()
             for line in invoice.lines:
-                chain = SERVICE_CHAIN.get(line.service_code)
+                chain = invoice_chain(line)
                 key = (invoice.contract_id, line.contract_service_id)
                 if services.setdefault(key, chain) != chain:
                     gaps.append("契約服務對應多條服務鏈。")

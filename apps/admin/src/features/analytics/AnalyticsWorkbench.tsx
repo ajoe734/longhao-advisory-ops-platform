@@ -149,6 +149,7 @@ function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: S
         {metric.groups.length > 0 && <ul>{metric.groups.map((group) => <li key={group.key}>
           {group.key} · {group.value === null ? labels[group.state] : amount(group.value, metric.unit)}
           {" · "}分母 {amount(group.denominator)}
+          <Gaps gaps={group.gaps} />
           {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
         </li>)}</ul>}
       </td>
@@ -167,7 +168,7 @@ function ServiceEconomics({ fetcher, filters, at }: { fetcher: typeof fetch; fil
   const data = result.value;
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
-    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {labels[data.state]}</p>
+    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {labels[data.state]}</p>
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
       <thead><tr><th scope="col">項目</th><th scope="col">全體</th>

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import hmac
@@ -20,6 +20,10 @@ from longhao_platform.synthetic_world import existing_world
 from modules.analytics.domain import DEFINITIONS, TAIPEI, utc_now
 from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
 from modules.legendflow_delivery.ports import IntegrationKey
+from qa.test_ux_v4_research import platform as research_platform
+from qa.test_ux_v4_service import scenario as fulfillment_scenario, schemas as fulfillment_schemas
+from qa.test_ux_v4_crm import crm as crm_scenario
+from qa.test_ux_v4_subscriptions import platform as subscription_platform
 
 
 QUERY = {"period_start": "2026-12-01", "period_end": "2027-01-01", "mode": "mock_reconciliation"}
@@ -415,7 +419,6 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
     assert before["consolidated"]["recognized"] == "104000" and before["contribution"] is None
     assert [row["flows"]["collected"] for row in before["chains"]] == ["1200", "36000", "72000"]
 
-    from datetime import date
     from modules.analytics.domain import CHAINS, CostInput, CostStatement, Evidence
 
     weights = tuple((chain, 1) for chain in CHAINS)
@@ -442,8 +445,6 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
         assert read(client, "/service-economics", "finance-operator", **query)["contribution"] is None
 
 
-from qa.test_ux_v4_subscriptions import platform as subscription_platform
-
 
 def test_matching_receipt_and_cutoff(subscription_platform):
     from qa.test_ux_v4_subscriptions import check_and_accept, model_checkout, pay
@@ -465,8 +466,6 @@ def test_matching_receipt_and_cutoff(subscription_platform):
     assert old and all(row["numerator"] == "0" for row in old)
 
 
-from qa.test_ux_v4_research import platform as research_platform
-
 
 def test_decision_kpis_require_signed_publication(research_platform):
     from qa.test_ux_v4_research import test_research_scope_rebuilds_a_formal_signed_and_auto_published_bundle
@@ -484,3 +483,37 @@ def test_decision_kpis_require_signed_publication(research_platform):
     row, = read(client, path, role, **live_period())["records"]
     assert [ref["module"] for ref in row["sources"]] == ["M05", "M07", "M08"]
     assert not read(client, path, role, **live_period(), as_of=before["period"]["as_of"])["records"]
+
+
+def test_fulfillment_is_evidence_without_inventing_labor_rate(fulfillment_scenario, fulfillment_schemas):
+    from qa.test_ux_v4_service import test_qualified_analyst_and_published_standard_member_fulfillment
+
+    test_qualified_analyst_and_published_standard_member_fulfillment(fulfillment_scenario, fulfillment_schemas)
+    s, _ = fulfillment_scenario
+    path = "/metrics/service_cost_per_customer/records"
+    data = read(s.client, path, "service-supervisor", **live_period())
+    assert data["gaps"]
+    logged, = [row for row in data["records"] if row["sources"][0]["resource"] == "service_fulfillment"]
+    assert logged["state"] == "diagnostic" and logged["denominator"] == "0"
+    assert read(s.client, path, "finance-checker", **live_period())["records"] == []
+
+
+def test_renewal_requires_expiry_and_not_just_assignment(crm_scenario, monkeypatch):
+    from qa.test_ux_v4_crm import test_standard_upgrade_renewal_and_annual_review_apply_separate_source_rules
+    from modules.analytics.service import AnalyticsService
+    from modules.analytics.module_facts import ModuleFacts
+
+    test_standard_upgrade_renewal_and_annual_review_apply_separate_source_rules(crm_scenario, monkeypatch)
+    runtime, _, s, _ = crm_scenario
+    entitlement, = s.world.modules["M02"].repository.snapshot().entitlements.values()
+    expires = entitlement.valid_until
+    day = expires.astimezone(TAIPEI).date()
+    facts = ModuleFacts(lambda: existing_world(runtime), runtime.store)
+    def view(at):
+        return index(AnalyticsService(facts, facts, clock=lambda: at).view(
+            PERSONAS_BY_KEY["sales-supervisor"].principal(), day.isoformat(), (day + timedelta(days=1)).isoformat(),
+            "module_data"))["renewal_rate"]
+
+    assert view(expires - timedelta(minutes=1))["state"] == "unavailable"
+    group, = view(expires + timedelta(minutes=1))["groups"]
+    assert (group["value"], group["denominator"]) == ("0", "1")
