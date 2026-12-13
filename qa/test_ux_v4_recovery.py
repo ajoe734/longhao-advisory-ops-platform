@@ -355,6 +355,43 @@ def test_member_signature_rechecks_binding_grants_and_transfer(platform, pending
     assert runtime.store.aggregate(UUID(world.tenant_id), "provider_recovery", UUID(uid)).version == 2
 
 
+def test_member_signature_unknown_metric_rechecks_reviewer_grant(platform, pending_member, monkeypatch):
+    """The analytics drill-down also consumes RecoverySources.read, including historical periods."""
+    client, world = platform
+    decision, callback, queries = pending_member
+    uid = callback["json"]["signature_request_id"]
+    reviewer = "analyst-reviewer"
+    compliance = "compliance-reviewer"
+
+    def unavailable(ref):
+        queries.append(ref)
+        raise TimeoutError("合成查詢逾時")
+
+    monkeypatch.setattr(world.service("M07", "signature_provider"), "lookup", unavailable)
+    pending = get(client, "signature", uid, compliance)
+    result = act(client, "signature", pending, compliance)
+    assert result.status_code == 200 and result.json()["state"] == "unknown"
+
+    def records(**params):
+        response = client.get("/api/v1/analytics/metrics/unknown_resolution_time/records",
+                              headers=auth(reviewer), params=params)
+        assert response.status_code == 200
+        return response.json()
+
+    visible = records()
+    row, = visible["records"]
+    assert row["id"] == uid and row["state"] == "pending"
+    assert row["sources"][0]["resource"] == "signature_unknown"
+    grants = client.app.state.runtime.decision_inbox.intake._member_research_grants
+    pair = world.tenant_id, decision["event"]["portfolio"]["portfolio_ref"]
+    monkeypatch.setitem(grants, pair, grants[pair] - {str(PERSONAS_BY_KEY[reviewer].id)})
+    views = (records(), records(as_of=visible["period"]["as_of"]))
+    assert [data["total"] for data in views] == [0, 0]
+    assert all(not data["records"] for data in views)
+    assert get(client, "signature", uid, compliance).status_code == 200
+    assert queries == [callback["json"]["provider_session_ref"]]
+
+
 def _dispatch_timeout(world, monkeypatch):
     now = utc_now()
     pub, report, signature, series, recommendation = (str(uuid4()) for _ in range(5))
