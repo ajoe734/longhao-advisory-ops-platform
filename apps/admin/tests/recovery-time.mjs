@@ -1,10 +1,13 @@
 // From apps/admin, build and install jsdom as in recovery-return-focus.mjs.
 // node --test tests/recovery-time.mjs
+// On the Windows acceptance host set LONGHAO_EDGE_EVIDENCE to a new screenshot directory.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 const dist = new URL("../dist/", import.meta.url);
 const url = "https://synthetic.invalid/admin/?as=delivery-operator#/operations/jobs";
@@ -24,6 +27,8 @@ const rows = Array.from({ length: 52 }, () => ({
 }));
 const target = rows[39];
 const cursor = "delivery:" + rows[49].id;
+const taipeiOffset = /GMT\+0?8\b/;
+
 function response(path) {
   if (path === "/health/ready") return { status: "ready" };
   if (path === "/internal/platform/dev-identities") return { items: [actor] };
@@ -44,7 +49,7 @@ function response(path) {
 function timestamps() {
   const facts = Object.fromEntries([...document.querySelectorAll(".recovery-facts dt")]
     .map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
-  const cells = document.querySelector(".recovery-scroll tbody tr:nth-child(40)").cells;
+  const cells = document.querySelector('.recovery-link[aria-expanded="true"]').closest("tr").cells;
   return {
     wait: cells[3].textContent, queue: cells[4].textContent, start: facts["起始時間／等待"],
     receipt: facts["最後原業務回執"], lookup: facts["最後查詢觀察"],
@@ -60,18 +65,21 @@ function checkTimes({ wait, ...fields }) {
   assert.match(fields.lookup, /2026\/12\/31\D+12:00:14/);
   assert.match(fields.timeline, /2026\/12\/31\D+12:00:12/);
   for (const [name, value] of Object.entries(fields)) {
-    assert.match(value, /GMT\+0?8\b/, name + " needs a visible Taipei offset: " + value);
+    assert.match(value, taipeiOffset, name + " needs a visible Taipei offset: " + value);
   }
 }
 
+const evidence = process.env.LONGHAO_EDGE_EVIDENCE;
 test("queue, start, receipt, lookup and expanded history show Taipei time across midnight", async t => {
   const { JSDOM } = createRequire(import.meta.url)("jsdom");
   const dom = new JSDOM(await readFile(new URL("index.html", dist), "utf8"), { url, pretendToBeVisual: true });
   t.after(() => dom.window.close());
   for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement", "Element"]) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key);
+    t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
     globalThis[key] = dom.window[key];
   }
-  globalThis.fetch = async path => Response.json(response(path));
+  t.mock.method(globalThis, "fetch", async path => Response.json(response(path)));
   const entry = document.querySelector("script[type=module]").getAttribute("src");
   await import(new URL(entry.replace("/admin/", ""), dist));
   async function waitFor(selector) {
@@ -86,11 +94,54 @@ test("queue, start, receipt, lookup and expanded history show Taipei time across
   (await waitFor(".recovery-detail summary")).click();
   const firstPage = timestamps();
   checkTimes(firstPage);
-  assert.equal(document.querySelectorAll(".recovery-link").length, 50);
+  function checkPage(count) {
+    const cells = document.querySelectorAll(".recovery-scroll tbody td:last-child");
+    assert.equal(cells.length, count);
+    for (const cell of cells) assert.equal(cell.textContent, firstPage.queue);
+  }
+  checkPage(50);
   document.querySelector(".recovery-pagination button").click();
   await waitFor("#recovery-delivery-" + rows[51].id);
-  assert.equal(document.querySelectorAll(".recovery-link").length, 2);
-  for (const cell of document.querySelectorAll(".recovery-scroll tbody td:last-child")) {
-    assert.equal(cell.textContent, firstPage.queue);
+  checkPage(2);
+});
+
+test("Windows Edge: both pages of 52 receipts fit at 1440px", {
+  skip: !evidence && "requires Windows Edge and LONGHAO_EDGE_EVIDENCE",
+}, async t => {
+  assert.equal(process.platform, "win32");
+  const { chromium } = await import("playwright");
+  const browser = await chromium.launch({ channel: "msedge", headless: false });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, timezoneId: "UTC" });
+  await page.route("**/*", route => {
+    const { origin, pathname, search } = new URL(route.request().url());
+    if (origin !== new URL(url).origin || route.request().method() !== "GET") return route.abort();
+    if (pathname === "/admin/" || /^\/admin\/assets\/[\w.-]+\.(css|js)$/.test(pathname)) {
+      const asset = pathname === "/admin/" ? "index.html" : pathname.slice("/admin/".length);
+      return route.fulfill({ path: fileURLToPath(new URL(asset, dist)) });
+    }
+    if (pathname === "/favicon.ico") return route.abort();
+    return route.fulfill({ json: response(pathname + search) });
+  });
+  await mkdir(evidence, { recursive: true });
+  await page.goto(url);
+  await page.locator("#recovery-delivery-" + target.id).click();
+  await page.locator(".recovery-detail summary").click();
+  await page.locator(".recovery-detail details[open] li").waitFor();
+  for (const count of [50, 2]) {
+    if (count === 2) {
+      await page.getByRole("button", { name: "下一頁" }).click();
+      await page.locator("#recovery-delivery-" + rows[51].id).waitFor();
+    }
+    const table = page.locator(".recovery-scroll");
+    const cells = table.locator("tbody td:last-child");
+    await page.screenshot({ path: join(evidence, "recovery-" + count + ".png"), fullPage: true });
+    if (count === 50) checkTimes(await page.evaluate(timestamps));
+    assert.equal(await cells.count(), count);
+    for (const text of await cells.allInnerTexts()) assert.match(text, taipeiOffset);
+    const widths = await table.evaluate(grid => [document.documentElement, grid, ...grid.querySelectorAll("th, td")]
+      .map(el => [el.clientWidth, el.scrollWidth]));
+    t.diagnostic(JSON.stringify({ edge: browser.version(), count, page: widths[0], table: widths[1], columns: widths.slice(2, 7) }));
+    for (const [visible, content] of widths) assert.ok(visible > 0 && content <= visible, content + "px in " + visible + "px");
   }
 });

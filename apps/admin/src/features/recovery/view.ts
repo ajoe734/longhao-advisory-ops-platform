@@ -15,8 +15,12 @@ export const reasons: Record<Reason, string> = {
   callback_evidence_required: "待核對原始回執", provider_confirmation_required: "待供應商確認", domain_follow_up: "交業務負責人續查",
 };
 
+const taipeiTime = new Intl.DateTimeFormat("zh-TW", {
+  dateStyle: "short", timeStyle: "long", timeZone: "Asia/Taipei",
+});
+
 export function time(value: string): string {
-  return new Intl.DateTimeFormat("zh-TW", { dateStyle: "short", timeStyle: "medium", timeZone: "Asia/Taipei" }).format(new Date(value));
+  return taipeiTime.format(new Date(value));
 }
 
 export function duration(seconds: number): string {
