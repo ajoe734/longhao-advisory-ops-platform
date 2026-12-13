@@ -51,12 +51,14 @@ class DecisionIntake:
         member_lookup: MemberPortfolioLookup,
         member_integration_actor: str,
         member_research_grants: dict[tuple[str, str], frozenset[str]],
+    *, bound_research_team: frozenset[str] = frozenset(),
     ) -> None:
         self._sources = {(source.tenant_id, source.portfolio_ref): source for source in model_sources}
         self._evidence_exists = evidence_exists
         self._member_lookup = member_lookup
         self._member_integration_actor = member_integration_actor
         self._member_research_grants = member_research_grants
+        self._bound_research_team = bound_research_team
 
     @staticmethod
     def verify_payload_hash(event: dict[str, Any]) -> None:
@@ -89,6 +91,9 @@ class DecisionIntake:
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISMATCH", "會員／Agent 歸屬或版本不符，事件已隔離。")
         if not binding.usable_at(decided_at, now):
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。")
+        if binding.source_snapshot_id and self._bound_research_team:
+            # Explicit portfolio restrictions (including an empty grant) win.
+            self._member_research_grants.setdefault((tenant, portfolio_ref), self._bound_research_team)
         return PortfolioSource(
             tenant, actor, "member", portfolio_ref, binding.approved_agent_ref, binding.customer_id, None,
             self._member_research_grants.get((tenant, portfolio_ref), frozenset()), binding,

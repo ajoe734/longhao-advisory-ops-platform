@@ -25,6 +25,11 @@ class MemberPortfolioBinding:
     effective_from: datetime
     effective_until: datetime | None
 
+    # Persist the authority snapshot with the case for later equality checks.
+    # Older demo receipts predate these M02 fields.
+    source_snapshot_id: str | None = None
+    authorization_record_id: str | None = None
+
     def usable_at(self, decided_at: datetime, now: datetime) -> bool:
         return (
             self.authorization_active and self.entitlement_active
