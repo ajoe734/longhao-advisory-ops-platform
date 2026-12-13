@@ -51,7 +51,7 @@ class DecisionIntake:
         member_lookup: MemberPortfolioLookup,
         member_integration_actor: str,
         member_research_grants: dict[tuple[str, str], frozenset[str]],
-    *, bound_research_team: frozenset[str] = frozenset(),
+        *, bound_research_team: frozenset[str] = frozenset(),
     ) -> None:
         self._sources = {(source.tenant_id, source.portfolio_ref): source for source in model_sources}
         self._evidence_exists = evidence_exists

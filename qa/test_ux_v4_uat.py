@@ -56,9 +56,9 @@ def fulfill_standard(s, customer):
     return delivery["id"]
 
 
-def subscribe_model(world):
+def subscribe_model(world, refs=None):
     s, _, _, customer = world
-    refs = ["model-a", "model-b"]
+    refs = refs or ["model-a", "model-b"]
     initial = subscription.model_checkout(world, refs)
     contract = subscription.check_and_accept(s, customer["customer_id"], initial)
     s.world.tick()
