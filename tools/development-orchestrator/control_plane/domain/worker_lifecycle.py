@@ -10,7 +10,7 @@ import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 # The moved readers name this for what the timestamp is rather than what format
 # it is in; parse_iso_utc above is the same function under its other reading.
@@ -97,8 +97,9 @@ def redispatch_is_deferred(
     agent_id: str,
     *,
     now: datetime | str | None = None,
+    current_fingerprint: Callable[[], str] | None = None,
 ) -> bool:
-    """Whether the latest matching progress attempt still owns a cooldown."""
+    """A real change ends the prior wait. Legacy records retain their timer."""
     target_task = str(task_id or "").strip()
     target_agent = str(agent_id or "").strip().lower()
     current = parse_iso_utc(now) if isinstance(now, str) else now
@@ -117,7 +118,10 @@ def redispatch_is_deferred(
         key=lambda worker: str(worker.get("completed_at") or worker.get("last_event_at") or ""),
     )
     resume_at = parse_iso_utc(latest.get("redispatch_after"))
-    return resume_at is not None and resume_at > current
+    if resume_at is None or resume_at <= current:
+        return False
+    prior = latest.get("progress_fingerprint")
+    return not prior or current_fingerprint is None or prior == current_fingerprint()
 
 
 # Reading an attempt record: when it was dispatched, when it last moved, what

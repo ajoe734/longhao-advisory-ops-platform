@@ -1,6 +1,7 @@
 """Decide whether a completed helper still covers a parent's open blocker."""
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -50,6 +51,29 @@ def parent_resume_blocker(
 MERGED_RUNTIME_ACCEPTANCE_READY = "merged_runtime_acceptance_ready"
 
 
+def _review_allows_merged_resume(task: dict[str, Any]) -> bool:
+    """A reopened source stays rejected. A later independent merge can resume."""
+    request = task.get("acceptance_review_request")
+    if request is None:
+        return True
+    if not isinstance(request, dict):
+        return False
+    if request.get("state") == "declined":
+        return True
+    return (
+        request.get("state") == "reopened"
+        and request.get("task_id") == task.get("id")
+        and request.get("reviewer") == request.get("resolved_by") == task.get("reviewer")
+        and _timestamp(request.get("resolved_at")) is not None
+        and all(isinstance(request.get(k), str) and request[k].strip()
+                for k in ("request_id", "resolution", "candidate_generation"))
+        and all(isinstance(request.get(k), str) and re.fullmatch("[0-9a-f]{40}", request[k])
+                for k in ("candidate_sha", "merge_sha"))
+        and request["candidate_sha"] == request.get("reviewed_sha")
+        and all(request[k] != task.get(k) for k in ("candidate_sha", "candidate_generation", "merge_sha"))
+    )
+
+
 def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | None:
     """Frozen identity a blocked task must keep to re-enter its acceptance phase.
 
@@ -60,7 +84,8 @@ def merged_acceptance_resume_identity(task: dict[str, Any]) -> dict[str, Any] | 
     if task.get("status") != "blocked":
         return None
     snapshot = acceptance_review_snapshot({**task, "status": "acceptance"})
-    if snapshot is None:
+    if (snapshot is None or not _review_allows_merged_resume(task)
+            or task.get("external_gate") or task.get("dispatch_hold_reason") or task.get("non_dispatchable")):
         return None
     required = task.get("required_acceptance")
     evidence = task.get("acceptance_evidence") or {}
