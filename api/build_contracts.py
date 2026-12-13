@@ -695,10 +695,11 @@ resource('AuditPlanDetail',{**S['AuditPlanRequest']['properties'],'state':audit_
     'findings':audit_entries('AuditPlanFinding'),'evidence_pack':nullable(ref('AuditEvidencePack')),'report':nullable(ref('AuditBoardReport')),
     'policy_status':enum('TBD')})
 # UC03 matching operations
+matching_event='portfolio_matching.action_recorded'
 op('M03','get','/customers/{customer_id}/portfolio-matching','get_portfolio_matching',None,'PortfolioMatchingStaffView','讀取目前或指定歷史版匹配與釐清狀態','suitability_reviewer',extra_params=[{'in':'query','name':'evaluation_version','required':False,'schema':{'type':'integer','minimum':1}}])
-op('M03','post','/customers/{customer_id}/portfolio-matching/evaluations','evaluate_portfolio_matching','PortfolioMatchingEvaluationRequest','PortfolioMatchingStaffView','用權威資料重算匹配或開啟當前版釐清','suitability_reviewer',cas=True)
+op('M03','post','/customers/{customer_id}/portfolio-matching/evaluations','evaluate_portfolio_matching','PortfolioMatchingEvaluationRequest','PortfolioMatchingStaffView','用權威資料重算匹配或開啟當前版釐清','suitability_reviewer',cas=True,event=matching_event)
 op('M03','get','/member/portfolio-matching','get_member_portfolio_matching',None,'PortfolioMatchingMemberView','本人讀取目前可比較的模型組合與核定固定方案','member','customer')
-op('M03','post','/member/portfolio-matching/selection','choose_member_portfolio_matching','PortfolioMatchingSelectionRequest','PortfolioMatchingMemberView','本人選擇、放棄或重新開啟一次匹配交接','member','customer',cas=True)
+op('M03','post','/member/portfolio-matching/selection','choose_member_portfolio_matching','PortfolioMatchingSelectionRequest','PortfolioMatchingMemberView','本人選擇、放棄或重新開啟一次匹配交接','member','customer',cas=True,event=matching_event)
 op('M03','get','/portfolio-matching/metrics','get_portfolio_matching_metrics',None,'PortfolioMatchingMetrics','讀取同期間及規則版本的匹配與推薦接受率','suitability_reviewer',etag=False,extra_params=[{'in':'query','name':'cohort','required':False,'schema':{'type':'string','pattern':r'^[0-9]{4}-(?:0[1-9]|1[0-2])/[a-z0-9-]{1,80}$'}}])
 # UC03 matching schemas
 matching_states=enum('eligible','needs_review','no_match')
@@ -1165,6 +1166,11 @@ evt('contract.terminated','M02','M09,M10,M11,M14','contract',{'contract_id':U,'c
 evt('entitlement.changed','M02','M08,M09,M10','entitlement',{'entitlement_id':U,'customer_id':U,'contract_id':U,'state':enum('locked','eligible','active','suspended','expired','revoked'),'decision_id':U,'valid_until':T},'customer_confidential')
 evt('kyc.decision_recorded','M03','M01,M02,M04','kyc_submission',{'submission_id':U,'application_id':U,'decision':enum('approved','rejected','incomplete'),'next_review_due_at':nullable(T)},'customer_confidential')
 evt('suitability.assessed','M03','M01,M02','suitability_assessment',{'assessment_id':U,'application_id':U,'state':enum('suitable','conditional','not_suitable'),'rule_version':string(maxlen=80)},'customer_confidential')
+evt(matching_event,'M03','','portfolio_matching',{
+ 'action':enum('evaluate','request_clarification','select','decline','resume','refresh'),
+ 'actor_id':U,'purpose':enum('suitability_review','member_choice','matching_refresh'),
+ 'evaluation_version':POS,'rule_version':string(maxlen=80),
+},'customer_confidential','UC-03 匹配操作與自動重評紀錄。不得據此取得交接資料或啟用訂閱。')
 evt('aml.case_changed','M04','M04','aml_case',{'case_id':U,'screening_id':U,'restricted_record_version':POS},'aml_restricted','僅AML隔離topic可訂閱；財會轉介尚未篩檢時省略 screening_id。',optional_fields=('screening_id',))
 evt('business_clearance.changed','M04','M01,M02','business_clearance',{'clearance_id':U,'application_id':U,'decision':enum('pending','approved','denied','expired'),'expires_at':nullable(T)},'customer_confidential','安全摘要不含名單命中、申報或調查原因。')
 evt('research.candidate_received','M05','M05','research_candidate',{'candidate_id':U,'external_event_id':U,'artifact_content_sha256':SHA,'origin':enum('persona_autonomous','analyst_initiated')},'research_confidential')
