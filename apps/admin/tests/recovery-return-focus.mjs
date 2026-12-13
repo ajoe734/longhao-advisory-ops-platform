@@ -144,6 +144,21 @@ test("return while the list is loading restores both scroll containers and the r
   restored();
 });
 
+test("a delayed denial clears the case without interrupting a new search", async (t) => {
+  const { query, finishAction, release } = await setup(t, {
+    initial: { ...row, kind: "signature" }, status: 404, delayAction: true,
+  });
+  await query();
+  const input = find(".recovery-filters input");
+  input.focus();
+  finishAction();
+  await until(() => find(".recovery-detail [role=alert]"));
+  release(list([]));
+  await until(() => find(".provider-recovery").textContent.includes("目前沒有符合條件的案件"));
+  assert.ok(document.activeElement === input);
+  assert.equal(!!find(".recovery-facts"), false);
+});
+
 test("a version conflict refreshes the list before return without repeating the action", async (t) => {
   const { back, query, release } = await setup(t, { status: 412 });
   await query();

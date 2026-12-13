@@ -207,7 +207,9 @@ function Detail({ api, row, onChanged, onClose }: {
         onDenied={(error) => {
           setDenial(error);
           onChanged();
-          detailTitle.current?.focus();
+          // Restore focus only if the denied action is about to remove its target.
+          const active = document.activeElement;
+          if (active === document.body || active?.closest(".recovery-actions")) detailTitle.current?.focus();
         }}
         onResult={(message) => { setNotice(message); onChanged(); setRevision((value) => value + 1); }} />
     </>}
