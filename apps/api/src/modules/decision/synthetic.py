@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 import os
+from hashlib import sha256
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -49,8 +50,11 @@ def register(
 ) -> None:
     actor_id = str(uuid5(NAMESPACE_URL, f"longhao:pantheon-adapter:{key_id}"))
     research_team = frozenset(str(persona.id) for persona in PERSONAS if persona.key in {
-        "analyst", "analyst-reviewer", "research-supervisor",
+        "analyst", "analyst-reviewer", "compliance-reviewer", "research-supervisor",
     })
+    # Purpose-specific grants are never eligible M05 analyst identities.
+    research_team |= frozenset(f"m07:{persona.id}" for persona in PERSONAS
+                               if persona.key in {"analyst-signer", "compliance-supervisor"})
     model = PortfolioSource(world.tenant_id, actor_id, "model", "MODEL-SYN-01", "AGENT-SYN-MODEL",
                             "INVESTMENT-COMPANY-SYN", "POOL-SYN-01")
     member_ref = "MEMBER-SYN-01"
@@ -70,7 +74,8 @@ def register(
 
     def evidence_exists(source: PortfolioSource, ref: dict[str, str]) -> bool:
         asset = world.assets.get(ref["asset_id"])
-        if asset is None or asset.sha256 != ref["sha256"]:
+        if (asset is None or asset.asset_id != ref["asset_id"] or asset.sha256 != ref["sha256"]
+                or sha256(asset.content.encode()).hexdigest() != asset.sha256):
             return False
         if source.kind == "member":
             return asset.classification == "customer_confidential" and asset.customer_id == source.owner_ref

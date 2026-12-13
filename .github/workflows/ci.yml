@@ -24,6 +24,7 @@ jobs:
       - run: python scripts/validate_contracts.py
       - run: python scripts/validate_sql.py
       - run: python -m pytest -q mocks/test_server.py
+      - run: PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short
       - run: python -m pytest -q qa
       - name: Module test suites (each directory separately; test file names repeat across modules)
         run: |

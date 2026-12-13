@@ -107,6 +107,17 @@ class DecisionIntake:
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
 
+    def authorize_research(self, source: PortfolioSource, event: dict, now: datetime,
+                           actor_id: str, assignee_id: str) -> None:
+        grants = self._member_research_grants.get((source.tenant_id, source.portfolio_ref), frozenset())
+        if (source.kind != "member" or not source.member_binding or not source.owner_ref
+                or source.reference() != event["portfolio"] or not event["evidence"]
+                or not {actor_id, assignee_id} <= (grants & source.research_actor_ids)):
+            raise PlatformError(403, "DECISION_RESEARCH_DENIED", "會員研究授權不足。")
+        self.verify_payload_hash(event)
+        self.verify_current_member(source, event, now)
+        self.verify_evidence(source, event)
+
     def verify_evidence(self, source: PortfolioSource, event: dict[str, Any]) -> None:
         refs = event["evidence"]
         if (

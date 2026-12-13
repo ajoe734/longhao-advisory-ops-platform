@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, StrictBool, StringConstraints, ValidationError
 
 from longhao_platform.synthetic_world import SyntheticWorld
-from longhao_platform.types import PlatformError, Request as PlatformRequest
+from longhao_platform.types import PlatformError, Request as PlatformRequest, utc_now
 
 from .artifacts import metadata
 from .service import ResearchWorkbench
@@ -86,7 +86,7 @@ class SyntheticDecisionReadPort:
     def __init__(self, inbox) -> None:
         self._inbox = inbox
 
-    def get_case_for_review(self, tenant_id: str, review_case_id: str) -> dict | None:
+    def get_case_for_review(self, tenant_id: str, review_case_id: str, *, member_access=None) -> dict | None:
         def read(store):
             case = next((row for row in store.cases.values()
                          if row.source.tenant_id == tenant_id
@@ -94,6 +94,17 @@ class SyntheticDecisionReadPort:
                          and row.state == "handed_off"
                          and row.candidate_id is not None), None)
             if case is None:
+                return None
+            if case.source.kind == "member":
+                if not member_access:
+                    raise PlatformError(404, "RESEARCH_SOURCE_NOT_FOUND", "會員研究需要專屬授權。")
+                if case.conflict_pending:
+                    return None
+                actor, assignee = member_access
+                if not assignee or case.assigned_analyst_id != assignee:
+                    return None
+                self._inbox.intake.authorize_research(case.source, case.event, utc_now(), actor, assignee)
+            elif member_access:
                 return None
             return {
                 "id": case.id,
@@ -153,6 +164,7 @@ def create_router(runtime, world: SyntheticWorld) -> APIRouter:
     if binding is not None and inbox is not None:
         binding.services.setdefault("decision_research_read", SyntheticDecisionReadPort(inbox))
     service = ResearchWorkbench(world)
+    runtime.research_workbench = service
 
     def principal(request: Request):
         return runtime.authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
