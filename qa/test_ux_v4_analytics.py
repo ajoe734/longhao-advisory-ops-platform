@@ -4,12 +4,16 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+from functools import cache
 from hashlib import sha256
+from pathlib import Path
 import hmac
 import json
 from uuid import uuid4
 
 import pytest
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
@@ -35,10 +39,19 @@ def auth(persona: str):
     return {"Authorization": PERSONAS_BY_KEY[persona].authorization}
 
 
+@cache
+def response_contract():
+    spec = yaml.safe_load((Path(__file__).parents[1] / "api/openapi.yaml").read_text())
+    return Draft202012Validator(spec, format_checker=FormatChecker())
+
+
 def read(client, route, persona, **params):
     response = client.get(PATH + route, params=params, headers=auth(persona))
     assert response.status_code == 200, response.text
-    return response.json()
+    data = response.json()
+    name = {"/metrics": "AnalyticsOverview", "/service-economics": "AnalyticsEconomics"}.get(route, "AnalyticsRecordResult")
+    response_contract().evolve(schema={"$ref": f"#/components/schemas/{name}"}).validate(data)
+    return data
 
 
 @pytest.fixture(scope="module")
@@ -316,7 +329,13 @@ def test_m10_generation_uses_assigned_cohort_and_maturity_cutoff():
 def test_audit_pack_must_be_sealed_and_assigned():
     from qa.test_ux_v4_audit import plan_body, post, source_event
 
-    client = TestClient(create_app(PlatformRuntime.bootstrap()))
+    class ExtraAuditors(SyntheticAuthenticator):
+        lead = PERSONAS_BY_KEY["internal-auditor"].principal()
+        _principals = {**SyntheticAuthenticator._principals,
+                       "Bearer synthetic-unassigned": replace(lead, actor_id=uuid4()),
+                       "Bearer synthetic-foreign": replace(lead, tenant_id=uuid4())}
+
+    client = TestClient(create_app(PlatformRuntime.bootstrap(authenticator=ExtraAuditors())))
     source = source_event(client)
     plan = post(client, "/plans", plan_body(client, source)).json()
     path = "/plans/" + plan["id"]
@@ -332,6 +351,9 @@ def test_audit_pack_must_be_sealed_and_assigned():
     assert [ref["resource"] for ref in row["sources"]] == ["audit_plan", "evidence_pack"]
     assert read(client, route, "internal-auditor", **live_period(), as_of=pending["period"]["as_of"])["records"] == pending["records"]
     assert client.get(PATH + route, headers=auth("audit-finance-owner")).status_code == 403
+    for outsider in ("unassigned", "foreign"):
+        denied = client.get(PATH + route, params=live_period(), headers={"Authorization": "Bearer synthetic-" + outsider})
+        assert denied.status_code == 200 and denied.json()["total"] == 0 and plan["id"] not in denied.text
 
 
 def test_unknown_repeated_lookup_counts_one_episode(monkeypatch):
@@ -358,7 +380,6 @@ def test_unknown_repeated_lookup_counts_one_episode(monkeypatch):
 
 def test_module_three_chain_postings_reconcile_to_one_cost_statement():
     """M02 events and cost documents are synthetic. M14 consumes, bills, receives and posts."""
-    from pathlib import Path
     from longhao_platform.synthetic_seed import TAX_CODE, TAX_MAPPING_VERSION
     from modules.finance_control.domain import canonical_hash
     from modules.subscriptions.service import PLANS
@@ -381,6 +402,7 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
         assert finance.consumer.consume(envelope).status == "applied"
 
     services = []
+    cutoff = iso(utc_now())
     for plan, untaxed, tax in (("model_signal", "1142.86", "57.14"), ("standard_member", "34285.71", "1714.29"),
                                ("dedicated_member", "68571.43", "3428.57")):
         customer, contract, application, service = [str(uuid4()) for _ in range(4)]
@@ -405,7 +427,7 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
         s.call("payment-adapter", "POST", "/webhooks/payments", {
             "event_id": str(uuid4()), "provider_transaction_ref": "synthetic-" + intent["id"],
             "payment_intent_id": intent["id"], "status": "paid", "amount": terms["quoted_price"],
-            "provider_occurred_at": iso(utc_now()), "evidence_asset_id": s.asset("合成入款 " + service).asset_id,
+            "provider_occurred_at": iso(s.now), "evidence_asset_id": s.asset("合成入款 " + service).asset_id,
         }, headers=s.webhook_headers("payment-provider-01"))
 
     run = s.call("finance-operator", "POST", "/finance/revenue-runs", {
@@ -416,6 +438,8 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
         "reason_code": "schedule_reconciled", "review_evidence_id": s.asset("合成三鏈收入核對").asset_id,
     }, etag=run.etag)
     query = live_period()
+    prior = read(client, "/service-economics", "finance-operator", **query, as_of=cutoff)
+    assert not prior["entries"] and prior["consolidated"]["collected"] is None
     before = read(client, "/service-economics", "finance-operator", **query)
     assert before["consolidated"]["recognized"] == "104000" and before["contribution"] is None
     assert [row["flows"]["collected"] for row in before["chains"]] == ["1200", "36000", "72000"]

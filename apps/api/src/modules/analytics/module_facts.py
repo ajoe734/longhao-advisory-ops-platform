@@ -555,6 +555,10 @@ class ModuleFacts:
         invoices = {}
         services = {}
         payments = {}
+        # Provider timestamps may be backdated. Only the committed outbox
+        # fact proves that the platform knew of the receipt at this cutoff.
+        confirmations = {(event.event_type, event.aggregate_id) for event in scoped(state.outbox, tenant)
+                         if event.occurred_at <= period.as_of}
         for invoice in scoped(state.invoices, tenant):
             if invoice.created_at > period.as_of or invoice.status == "void":
                 continue
@@ -574,7 +578,8 @@ class ModuleFacts:
                                       invoices.get((item.id, item.customer_id))))
         for item in scoped(state.payments, tenant):
             payments[item.id] = invoices.get((item.invoice_id, item.customer_id))
-            if item.paid_at and period.contains(item.paid_at):
+            if (item.paid_at and period.contains(item.paid_at)
+                    and ("finance.payment_confirmed", item.id) in confirmations):
                 rows.append(LedgerRow("collected", item.id, item.paid_at, item.amount, item.currency,
                                       record("M14", "confirmed_payment", item, item.paid_at), payments[item.id]))
         for item in scoped(state.settlements, tenant):
@@ -589,7 +594,8 @@ class ModuleFacts:
                                                "/finance/revenue", FINANCE),
                                       services.get((item.contract_id, item.contract_service_id))))
         for item in scoped(state.refunds, tenant):
-            if item.confirmed_at and item.approved_amount is not None and period.contains(item.confirmed_at):
+            if (item.confirmed_at and item.approved_amount is not None and period.contains(item.confirmed_at)
+                    and ("finance.refund_confirmed", item.id) in confirmations):
                 rows.append(LedgerRow("refunded", item.id, item.confirmed_at, item.approved_amount, item.currency,
                                       record("M14", "confirmed_refund", item, item.confirmed_at,
                                              link=f"/finance/refunds/{item.id}", roles=frozenset({"finance_operator"})),
