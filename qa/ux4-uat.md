@@ -6,6 +6,17 @@
 
 **驗收未通過。** X2 在指派後中斷，詳見下方重現。
 
+## PR #87 退修追蹤（2026-12-13）
+
+Antigravity 退回 `b4d38ed006ffc6b29bce4c9a972ceedc4fcfe630`。本輪以相同 dev 基準驗證修補 `acc853a72ced964fee72402e69bcd2a4730d2fa2`。下節 A、T 為命令索引，原固定版數據保留供比較。Python 3.12.3、pytest 9.2.0，先設 `export PYTHONPATH=.:apps/api/src`。
+
+|項目|實作依據與重跑方式|實測與剩餘條件|
+|---|---|---|
+|M05 污染|每版各用新目錄，執行 `D=$(mktemp -d)`、`LONGHAO_DECISION_SQLITE_PATH="$D/probe.sqlite" python3 -m pytest -qs qa/test_ux_v4_uat.py`、`test ! -e "$D/probe.sqlite"`。正式路徑為 modules/decision/synthetic.py 的 register → SQLiteDecisionRepository(decision_repository_path())。|舊版 1 passed (0)，建立 65536 bytes，檔案不存在檢查失敗 (1)。新版 qa/test_ux_v4_uat.py 的 tenant 在 bootstrap 前以 monkeypatch 設 :memory:，1 passed (0)，無檔 (0)。未改正式持久化、契約或 migration。|
+|KPI 與研究回歸|新版 `env -u LONGHAO_DECISION_SQLITE_PATH python3 -m pytest -qs qa/test_ux_v4_uat.py` 連跑兩次，另以全新暫存檔路徑覆寫 LONGHAO_DECISION_SQLITE_PATH 執行 T。|兩次各 1 passed (0)，預設 .local/longhao/m05-decision-inbox.sqlite 均未建立，前 13 行 diff (0)，與下方 KPI 表一致。T 7 passed (0)，未建立指定檔。各次均有 Starlette TestClient 棄用警告。|
+|X2／UC-10|新舊版均執行 A。test_decision_to_individual_receipts → publish_decision → research-workbench → _scope，詳見下方未解 X2。|兩版均 1 passed、1 failed (1)。新版 member 404 RESEARCH_SOURCE_NOT_FOUND，correlation_id `a9b65755-b1c3-400b-b61a-28b153bde211`。待 Supervisor 協調 Claude2 重開 UX4-RESEARCH，由 Codex 補專屬交接，核對 customer_id、asset、assignee、binding 及 find_shared 排除專屬資料。|
+|operational_acceptance_sha 與 ux_v4_acceptance_report|兩項皆待驗。dev 476eb469 仍拒絕專屬來源。|待修補合入 dev 後評估將 A 加入 CI，重跑 A、T、Q1–Q3 並交審。此輪未重跑 Q1–Q3，未在受限 VM 啟動瀏覽器或服務。合併後仍須依下方清單補證。|
+
 ## 固定版命令與證據
 
 自 repo 根目錄，以 Python 3.12.3、Node 22.23.5、`export PYTHONPATH=.:apps/api/src` 執行。表中短名對應 `qa/test_ux_v4_<短名>.py`，同名測試檔及下列命令為逐列重跑入口。括號內為退出碼。JUnit 輸出目錄可另指定。Q 組拆分以便重跑，測試各自注入合成情境，T 的三份契約、商機、對帳、退款及封包使用同一個 runtime。
