@@ -471,7 +471,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             self.assertEqual(provision.call_count, 2)
             deliver.assert_called_once()
             self.assertFalse(runtime.is_active_worker(parent))
-            self.assertIn(record["status"], {"completed", "failed"})
+            self.assertEqual((record["status"], record["error"]), ("failed", "acceptance_redispatch_deferred"))
 
     def test_parent_id_alone_cannot_bypass_acceptance_exclusion(self):
         for role in ("owner", "reviewer"):
@@ -643,9 +643,12 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 elapsed = second
                 publish(receipt)
             self.assertTrue(runtime.process_queue(config, state, {}))
+            self.assertEqual(elapsed, second)
             if not send:
-                deliver.assert_not_called()
-                self.assertIn(runtime.queue_status(state, event["event_id"])["status"], {"completed", "failed"})
+                self.assertEqual(deliver.call_count, 0)
+                record = runtime.queue_status(state, event["event_id"])
+                self.assertEqual((record["status"], record["skip_reason"]), ("completed", "stale_dispatch_event"))
+                self.assertFalse({"error", "blocked_reason", "next_retry_at"}.intersection(record))
                 self.assertFalse(runtime.outstanding_delivery_indexes(config, state)[1])
                 # Leave the old event on disk. It must neither run nor reserve the task on reload.
                 runtime_repo.save_runtime_state(config, state)
