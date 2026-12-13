@@ -224,12 +224,19 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
       .catch((failure) => m08Failed<Publication>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
+  const [replacement, setReplacement] = useState<M08View<Publication> | null>(null);
+  const lookup = async (replacementId: string) => {
+    setReplacement({ kind: "loading" });
+    try {
+      const response = await api.getPublication(replacementId);
+      setReplacement({ kind: "ready", value: response.value });
+    } catch (failure) { setReplacement(m08Failed<Publication>(failure)); }
+  };
   const withdraw = async (publication: Publication) => {
     try {
-      const publicationId = (publication as unknown as { id: string }).id;
-      const current = await api.getPublication(publicationId);
+      const publicationId = publication.id;
       const evidence = await attachSyntheticEvidence(fetcher, `withdrawal ${publicationId}`);
-      await api.withdrawPublication(publicationId, current.etag, { reason_code: "analyst_withdrawal", evidence_asset_id: evidence, notify_recipients: true, notice_template_version: "withdrawal-notice-v1" }, idempotencyKey("withdraw_publication"));
+      await api.withdrawPublication(publicationId, `"${publication.version}"`, { reason_code: "analyst_withdrawal", evidence_asset_id: evidence, notify_recipients: true, notice_template_version: "withdrawal-notice-v1" }, idempotencyKey("withdraw_publication"));
       setError(null);
       reloadList();
     } catch (failure) { setError(describe(failure)); }
@@ -244,15 +251,15 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
   }
   const correct = async (replacementPublicationId: string, replacementReportVersionId: string, reasonCode: string) => {
     try {
-      const current = await api.getPublication(id);
-      await api.linkCorrection(id, current.etag, { replacement_publication_id: replacementPublicationId, replacement_report_version_id: replacementReportVersionId, reason_code: reasonCode }, idempotencyKey("link_publication_correction"));
+      if (original.kind !== "ready" || original.value.id !== id) return;
+      await api.linkCorrection(id, `"${original.value.version}"`, { replacement_publication_id: replacementPublicationId, replacement_report_version_id: replacementReportVersionId, reason_code: reasonCode }, idempotencyKey("link_publication_correction"));
       setError(null);
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
   return <><ActionError error={error} />
     {original.kind === "ready" && <p><button onClick={() => navigate(`/report-versions/${encodeURIComponent(original.value.report_version_id)}/sign`)}>開啟發布報告</button></p>}
-    <CorrectionWorkspace original={original} replacement={null} onReload={reload} onSubmit={correct} />
+    <CorrectionWorkspace key={id} original={original} replacement={replacement} onLookup={lookup} onReload={reload} onSubmit={correct} />
   </>;
 }
 

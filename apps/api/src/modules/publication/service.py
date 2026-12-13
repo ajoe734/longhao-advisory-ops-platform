@@ -347,6 +347,14 @@ class PublicationService:
                 raise ValidationError("replacement_publication_id does not reference an existing publication", code="replacement_not_found", field_name="replacement_publication_id")
             if replacement.report_version_id != replacement_report_version_id:
                 raise ValidationError("replacement_report_version_id does not match the replacement publication", field_name="replacement_report_version_id")
+            before, after = original.audience or {}, replacement.audience or {}
+            if any(before.get(key) != after.get(key) for key in ("kind", "portfolio_ref")):
+                raise ConflictError("replacement targets another portfolio", code="correction_scope_mismatch")
+            if before.get("kind") == "member":
+                old = state.snapshots[context.tenant_id, original.audience_snapshot_id]
+                new = state.snapshots[context.tenant_id, replacement.audience_snapshot_id]
+                if len(old.candidates) != 1 or len(new.candidates) != 1 or old.candidates[0].customer_id != new.candidates[0].customer_id:
+                    raise ConflictError("exclusive owner changed", code="correction_scope_mismatch")
             if replacement.state != "published":
                 raise ConflictError("replacement publication must itself be published", code="replacement_not_published")
             if any(

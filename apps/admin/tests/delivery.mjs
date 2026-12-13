@@ -72,5 +72,30 @@ assert.equal(commands[0].url, "/api/v1/deliveries/" + first.id + "/reconciliatio
 assert.equal(commands[0].init.headers["If-Match"], '"4"');
 assert.ok(commands[0].init.headers["Idempotency-Key"]);
 assert.deepEqual(JSON.parse(commands[0].init.body), { reason_code: "check original" });
+const original = { ...publication, version: 3, allowed_actions: ["link_publication_correction"] };
+const replacement = { ...publication, id: crypto.randomUUID(), report_version_id: crypto.randomUUID() };
+const lookup = async (url, init) => {
+  if (init.method === "POST") commands.push({ url, init });
+  if (url.includes("limit=")) return Response.json({ items: [original], as_of: now });
+  return Response.json(url.endsWith(replacement.id) ? replacement : original);
+};
+root.render(createElement(PublicationScreen, { ...props, fetcher: lookup, template: "/publications/:id",
+  identity: { roles: ["analyst", "analyst_reviewer"] }, path: "/publications/" + original.id }));
+await wait(() => document.querySelector("#replacement-publication-id"));
+const field = document.querySelector("#replacement-publication-id");
+enter(field, replacement.id);
+enter(document.querySelector("#correction-reason"), "correct");
+await wait(() => !buttons("查詢替代發布")[0].disabled);
+buttons("查詢替代發布")[0].click();
+await wait(() => !buttons("建立更正連結")[0].disabled);
+enter(field, original.id);
+await wait(() => buttons("建立更正連結")[0].disabled);
+enter(field, replacement.id);
+await wait(() => !buttons("建立更正連結")[0].disabled);
+buttons("建立更正連結")[0].click();
+await wait(() => commands.length === 2);
+assert.equal(commands[1].url, "/api/v1/publications/" + original.id + "/correction-links");
+assert.equal(commands[1].init.headers["If-Match"], '"3"');
+assert.equal(JSON.parse(commands[1].init.body).replacement_report_version_id, replacement.report_version_id);
 root.unmount();
-console.log("PASS publication -> member -> original receipt and scoped reconciliation (jsdom)");
+console.log("PASS publication -> member -> original receipt and scoped reconciliation, correction lookup (jsdom)");
