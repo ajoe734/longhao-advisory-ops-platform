@@ -10,6 +10,7 @@ from control_plane.domain.worker_lifecycle import (
     ACTIVE_WORKER_STATUSES,
     TERMINAL_WORKER_STATUSES,
     is_active_worker,
+    retire_superseded_redispatches,
 )
 from control_plane.infra.queue_repo import load_event_queue
 
@@ -218,17 +219,20 @@ def _rebuild_queue_records(state: dict[str, Any], queued_events: list[dict[str, 
 def prune_worker_records(state: dict[str, Any]) -> None:
     queue_events = state.setdefault("queue", {}).setdefault("events", {})
     workers = state.setdefault("workers", {})
+    # Old snapshots can contain several waits. Retire stale ones even when
+    # an outstanding queue event keeps the corresponding worker in history.
+    retire_superseded_redispatches(workers)
+    now = datetime.now(timezone.utc)
     keep: dict[str, Any] = {}
     for run_id, worker in workers.items():
         status = str(worker.get("status") or "")
-        task_id = str(worker.get("task_id") or "")
         event_id = worker.get("queue_event_id")
         if is_active_worker(worker):
             keep[run_id] = worker
             continue
         if status == "completed" and str(worker.get("redispatch_after") or "").strip():
             resume_at = parse_iso_utc(worker.get("redispatch_after"))
-            if resume_at is not None and resume_at > datetime.now(timezone.utc):
+            if resume_at is not None and resume_at > now:
                 keep[run_id] = worker
                 continue
         if event_id and event_id in queue_events and queue_events[event_id].get("status") not in {"completed", "failed", "done"}:

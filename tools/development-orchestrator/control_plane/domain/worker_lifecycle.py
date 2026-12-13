@@ -91,6 +91,51 @@ def consume_result(
     return True
 
 
+def _redispatch_key(worker: Mapping[str, Any]) -> tuple[str, str]:
+    return str(worker.get("task_id") or "").strip(), str(worker.get("agent_id") or "").strip().lower()
+
+
+def _completion_time(worker: Mapping[str, Any]) -> datetime:
+    return (parse_iso_utc(worker.get("completed_at")) or parse_iso_utc(worker.get("last_event_at"))
+            or datetime.min.replace(tzinfo=timezone.utc))
+
+
+def _latest_completed_attempts(
+    workers: Mapping[str, Mapping[str, Any]],
+    target: tuple[str, str] | None = None,
+) -> dict[tuple[str, str], Mapping[str, Any]]:
+    """Select before checking deadlines: a completion without a wait also supersedes a wait."""
+    latest = {}
+    for worker in workers.values():
+        if worker.get("status", "completed") != "completed":
+            continue
+        key = _redispatch_key(worker)
+        if not all(key) or (target is not None and key != target):
+            continue
+        previous = latest.get(key)
+        # Worker registration order survives JSON round trips. On tied timestamps
+        # the later entry wins, regardless of the random suffix of its run ID.
+        if previous is None or _completion_time(worker) >= _completion_time(previous):
+            latest[key] = worker
+    return latest
+
+
+def retire_superseded_redispatches(
+    workers: Mapping[str, dict[str, Any]],
+    *,
+    completed: Mapping[str, Any] | None = None,
+) -> None:
+    """Retire prior timers on first consumption, or repair all pairs on reload."""
+    latest = ({_redispatch_key(completed): completed} if completed is not None
+              else _latest_completed_attempts(workers))
+    for worker in workers.values():
+        if worker.get("status") != "completed" or "redispatch_after" not in worker:
+            continue
+        owner = latest.get(_redispatch_key(worker))
+        if owner is not None and owner is not worker:
+            worker.pop("redispatch_after")
+
+
 def redispatch_is_deferred(
     workers: Mapping[str, Mapping[str, Any]],
     task_id: str,
@@ -104,19 +149,10 @@ def redispatch_is_deferred(
     target_agent = str(agent_id or "").strip().lower()
     current = parse_iso_utc(now) if isinstance(now, str) else now
     current = current or datetime.now(timezone.utc)
-    matching = [
-        worker
-        for worker in workers.values()
-        if str(worker.get("task_id") or "").strip() == target_task
-        and str(worker.get("agent_id") or "").strip().lower() == target_agent
-        and str(worker.get("terminal_outcome") or "").strip().lower() in {"progress", "advanced"}
-    ]
-    if not matching:
+    target = (target_task, target_agent)
+    latest = _latest_completed_attempts(workers, target).get(target)
+    if latest is None or str(latest.get("terminal_outcome") or "").strip().lower() not in {"progress", "advanced"}:
         return False
-    latest = max(
-        matching,
-        key=lambda worker: str(worker.get("completed_at") or worker.get("last_event_at") or ""),
-    )
     resume_at = parse_iso_utc(latest.get("redispatch_after"))
     if resume_at is None or resume_at <= current:
         return False
