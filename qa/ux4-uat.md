@@ -2,6 +2,29 @@
 
 **同一合成租戶的標準履約、付費模型及 M02 親帶投組已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
 
+## #90 重開後的 UC-07、UC-21 與 X6 驗證
+
+[退修 0eb77cc656af43a5a9fb9930eb78674d](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/90#issuecomment-7674710564) 在舊候選 `b5d24b18200f1dfd52b1c4ea837ffd910f933fe0` 及 #90 合併版 `b3ece949dc0351a977280453e26014789ffbc051` 各得 9 failed、7 passed（退出 1）。本分支合入 dev 基準 [#93](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/93) `2410282b02024755c8cdefb2e258fa67e80380ac`，整合點 `f8a48122894fa31040dbf1a540ff2d753b77380a` 與基準同樹。產品修復來自 #93，本次相對 dev 只更新 qa/ux4-uat.md。下表列整合點實測。**含本報告的候選以本次 PR 內逐項重跑結果及完整 head SHA 為準**，合併後另驗。
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5、npm 10.9.9。先設 `export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`。以 `sha256sum qa/test_ux_v4_recovery.py` 核對檔案為 `0810beff6325420e65341f69b5ab748319c6325edf16450c2e3da843f2fabbaa`。執行 `python3 -m pytest -q qa/test_ux_v4_recovery.py --tb=short` 得 16 passed（0）。下列行號均屬該檔。
+
+|原觸發情境|正式路徑與斷言|舊版 → 整合點|
+|---|---|---|
+|簽署人查原簽 L307|recovery/sources.py 的 RecoverySources.read 交給 report_signature/service.py 的 authorize_signature_recovery 核對原簽與現行授權|404 → 200、waiting，覆核者直接操作仍 403|
+|簽署人或法遵查詢中撤權 L272–273|RecoverySources.lookup 與 recovery/service.py 的 _handle_command 查後重驗|未查或回 200 → 只查原鍵一次、404，重播仍拒絕，無恢復事件或 outbox|
+|授權失效 L368、477|M07 的 _check_access 過濾清單與 signature_unknown 明細|殘留原筆及 [1,1] → 空清單、原筆 404、兩個明細總數 [0,0]|
+|查詢中調職 L722|簽署人及法遵在查詢返回時重驗身分|200 → 403，未寫入查詢結果，重播不再呼叫供應商|
+|共用 trace L224|M07 的 _recovery_session 按租戶、操作及原請求 aggregate_id 選取回執|兩案 ref 錯置 → verified、failed 各對應原請求|
+|返回清單與鍵盤焦點|下方 Build 後執行 R，RecoveryWorkbench.tsx 使用模擬 HTTP 與 jsdom|15 passed（0），含 403／404 移除過期資料、雙容器定位、使用者改變焦點與切換身分。實機仍待 B|
+
+### 回歸範圍與交接
+
+- 下方固定版命令表的 API、Schema、SQL、Adapter、Node、Build 及 D、S 在整合點均退出 0。14 模組、240 操作、406 schema、64 事件、447 正例及 475 反例、7 檔 2600 條 SQL 語法、8 adapter、4 Node。Vite 8.3.8 的 JS 691.69 kB 有分包警告。契約與 migration 未改，PG/RLS 待 hosted CI。
+- M06 與 M07 同一 pytest 行程會因同名 conftest 匯入錯誤中止收集（2）。按 CI 分開執行 Adapter 及 `python3 -m pytest -q qa/test_platform_runtime.py tests/modules/report_signature --tb=short`（67 passed，0）。`python3 -m pytest -q qa/test_{cross_module_runtime,event_ordering,synthetic_world,ui_registry}.py --tb=short` 得 37 passed（0）。Starlette TestClient 有棄用警告。
+- A 在整合點 5 passed（0），含 C 的 test_three_services_same_world。同租戶標準履約、付費模型與親帶專屬研究核對逐人回執及拒絕跨會員讀取。業務與財會控制依下方 §05、X1–X10、KPI 表分辨同租戶斷言與獨立案例。候選重跑全部 `qa/test_ux_v4_*.py`，按檔分行程，另跑兩次 `python3 -m pytest -qs qa/test_ux_v4_uat.py` 比對前 13 行。恢復、KPI 複跑不重複計數。
+- **operational_acceptance_sha 待驗**。Antigravity 審查及 CI 通過後，須使用新 merge SHA 重跑。VM 禁止啟動服務、瀏覽器測試及 Compose。Windows／Edge 依 `0931ca7e4a5a62f2fe278617810eb6d373ec976d` 的 §05 及下方 B 欄逐項記錄 21 UC 五態、21 畫面與操作交接。X6 加驗 F05 → F20 → F21，查詢中撤權後不可見舊原件，返回清單驗證焦點及捲動，再以原角色核對 KPI 與回執。
+- **ux_v4_acceptance_report 待驗**。在新 PR 附同一 merge SHA 的實機證據、各案例結果和缺口，再登錄報告連結。原型 105 態、231 條導覽均未在此 VM 點驗。外部接線、公司政策及法遵核定另列於文末。
+
 ## 2026-12-13 真實 M02 合成綁定交接
 
 Antigravity 退修 8a89c7d2780148058a7631e7e5053a1c，原候選 `daf9d296abf16aec1dbd3b3321c75dc433d6a4fa` 經 [#87](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/87) 合入 dev。本輪以該 merge `241cb17ad3b53e838762cba110ff4824f176a9a4` 為基線，保留原分支歷史。產品及測試 head `ed3e5995f9ebab2a73ecc54ae41477d031eae68c`，其後只改本報告。核對方式為 `git diff --exit-code ed3e599 HEAD -- . ':!qa/ux4-uat.md'`。完整候選 SHA 見同分支 PR head 與 handoff，合併後另驗。
