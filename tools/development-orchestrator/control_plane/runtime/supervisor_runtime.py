@@ -2256,15 +2256,25 @@ def start_worker_for_request(
     acceptance_review_dispatch = False
     acceptance_owner_dispatch = request.reason == "acceptance_ready_dispatch"
     development_owner_dispatch = role == "owner" and not acceptance_owner_dispatch
-    if acceptance_owner_dispatch and not request.task_id:
+    if role == "owner" and not request.task_id:
         return False, "dispatch_acceptance_review_changed", None
 
-    def dispatch_contract_error(task: dict[str, Any], task_map: dict[str, dict[str, Any]], target: str) -> str | None:
+    def dispatch_contract_error(task_map: dict[str, dict[str, Any]], target: str) -> str | None:
+        task = task_map.get(request.task_id)
+        if task is None:
+            # Allow direct calls without a board. A queued, retried or already
+            # bound development request must not outlive its board entry.
+            if development_owner_dispatch and (
+                    queue_event_id or parent_run_id or task_map or request_metadata.get("dispatch_task_id")):
+                return "dispatch_acceptance_review_changed"
+            return None
         if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
             return "dispatch_role_contract_changed"
         if development_owner_dispatch:
-            # An owner may have started a queued todo before a transient failure.
-            # Either development route is valid, but a later phase needs a new event.
+            # A todo can become in_progress before retry. Configuration may
+            # narrow these routes, but cannot unlock a later lifecycle phase.
+            if task.get("status") not in ("backlog", "todo", "in_progress"):
+                return "dispatch_acceptance_review_changed"
             decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
             if (decision is None or decision.target_agent != target
                     or decision.reason not in (DomainDispatchReason.OWNED_READY, DomainDispatchReason.OWNED_IN_PROGRESS)):
@@ -2276,16 +2286,13 @@ def start_worker_for_request(
         task_map = task_index_from_status(config, load_status(config))
         task = task_map.get(request.task_id)
         snapshot_task = request_metadata.get("task") or {}
-        # Direct workspace calls can have no board. Queue and retry attempts
-        # must never fall back to that path after their task disappears.
-        if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None
-                             or (development_owner_dispatch and (queue_event_id or parent_run_id or task_map))):
+        if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None):
             return False, "dispatch_acceptance_review_changed", None
+        target = display_name_for(config, agent["id"])
+        error = dispatch_contract_error(task_map, target)
+        if error:
+            return False, error, None
         if task is not None:
-            target = display_name_for(config, agent["id"])
-            error = dispatch_contract_error(task, task_map, target)
-            if error:
-                return False, error, None
             if role == "reviewer" and any(snapshot_task.get(key) != task.get(key)
                                           for key in ("candidate_sha", "candidate_generation")):
                 return False, "dispatch_candidate_changed", None
@@ -2466,14 +2473,9 @@ def start_worker_for_request(
         # Worktree I/O can outlast handoff, review and even merge. Never
         # convert a development prompt into a collection attempt in place.
         current_map = task_index_from_status(config, load_status(config))
-        current_task = current_map.get(request.task_id)
-        if current_task is None:
-            if queue_event_id or parent_run_id or task is not None or current_map:
-                return False, "dispatch_acceptance_review_changed", None
-        else:
-            error = dispatch_contract_error(current_task, current_map, display_name_for(config, agent["id"]))
-            if error:
-                return False, error, None
+        error = dispatch_contract_error(current_map, target)
+        if error:
+            return False, error, None
 
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
@@ -5090,7 +5092,8 @@ def retry_due_workers(
                 worker["last_error"] = outcome
                 # A started queue record would still reserve the task for the
                 # old attempt when the dispatcher next looks for evidence work.
-                finalize_queue_event_record(config, state, worker, "failed", outcome)
+                if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed"):
+                    finalize_queue_event_record(config, state, worker, "failed", outcome)
         changed = True
     return changed
 
