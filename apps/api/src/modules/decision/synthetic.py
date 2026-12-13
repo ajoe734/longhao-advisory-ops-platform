@@ -36,29 +36,20 @@ def decision_repository_path() -> str | Path:
     return configured if configured else DEFAULT_DECISION_DATABASE_PATH
 
 
-class SyntheticMemberPortfolioLookup:
-    def __init__(self, records: tuple[MemberPortfolioBinding, ...]) -> None:
-        self._records = {(row.tenant_id, row.member_portfolio_ref): row for row in records}
-
-    def lookup(self, tenant_id: str, member_portfolio_ref: str) -> MemberPortfolioBinding | None:
-        return self._records.get((tenant_id, member_portfolio_ref))
-
-
 # M02 approves the Agent reference. Its synthetic source has no separate
 # Agent version field, so pin known revisions locally, never from the event.
 SYNTHETIC_AGENT_VERSIONS = {"synthetic-member-agent-01": "1"}
 
 
-class WorldMemberLookup:
-    def __init__(self, world: SyntheticWorld, demo: MemberPortfolioBinding) -> None:
+class SyntheticMemberPortfolioLookup:
+    def __init__(self, records: tuple[MemberPortfolioBinding, ...], world: SyntheticWorld | None = None) -> None:
+        self._records = {(row.tenant_id, row.member_portfolio_ref): row for row in records}
         self.world = world
-        self.demo = demo
 
     def lookup(self, tenant_id: str, member_portfolio_ref: str) -> MemberPortfolioBinding | None:
-        if tenant_id != self.world.tenant_id:
-            return None
-        if member_portfolio_ref == self.demo.member_portfolio_ref:
-            return self.demo
+        demo = self._records.get((tenant_id, member_portfolio_ref))
+        if demo is not None or self.world is None or tenant_id != self.world.tenant_id:
+            return demo
         try:
             tenant, ref = UUID(tenant_id), UUID(member_portfolio_ref)
         except ValueError:
@@ -114,7 +105,7 @@ def register(
         authorization_active=True, entitlement_active=True,
         effective_from=utc_now() - timedelta(days=1), effective_until=None,
     )
-    lookup = member_lookup if member_lookup is not None else WorldMemberLookup(world, demo_binding)
+    lookup = member_lookup if member_lookup is not None else SyntheticMemberPortfolioLookup((demo_binding,), world)
 
     def evidence_exists(source: PortfolioSource, ref: dict[str, str]) -> bool:
         asset = world.assets.get(ref["asset_id"])

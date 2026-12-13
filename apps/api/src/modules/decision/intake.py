@@ -91,13 +91,17 @@ class DecisionIntake:
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISMATCH", "會員／Agent 歸屬或版本不符，事件已隔離。")
         if not binding.usable_at(decided_at, now):
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。")
-        if binding.source_snapshot_id and self._bound_research_team:
-            # Explicit portfolio restrictions (including an empty grant) win.
-            self._member_research_grants.setdefault((tenant, portfolio_ref), self._bound_research_team)
         return PortfolioSource(
             tenant, actor, "member", portfolio_ref, binding.approved_agent_ref, binding.customer_id, None,
-            self._member_research_grants.get((tenant, portfolio_ref), frozenset()), binding,
+            self._grants(binding), binding,
         )
+
+    def _grants(self, binding: MemberPortfolioBinding | None) -> frozenset[str]:
+        if binding is None:
+            return frozenset()
+        # A per-portfolio restriction, including an empty set, takes precedence.
+        default = self._bound_research_team if binding.source_snapshot_id else frozenset()
+        return self._member_research_grants.get((binding.tenant_id, binding.member_portfolio_ref), default)
 
     def verify_current_member(self, source: PortfolioSource, event: dict[str, Any], now: datetime) -> None:
         if source.member_binding is None:
@@ -114,7 +118,7 @@ class DecisionIntake:
 
     def authorize_research(self, source: PortfolioSource, event: dict, now: datetime,
                            actor_id: str, assignee_id: str) -> None:
-        grants = self._member_research_grants.get((source.tenant_id, source.portfolio_ref), frozenset())
+        grants = self._grants(source.member_binding)
         if (source.kind != "member" or not source.member_binding or not source.owner_ref
                 or source.reference() != event["portfolio"] or not event["evidence"]
                 or not {actor_id, assignee_id} <= (grants & source.research_actor_ids)):
