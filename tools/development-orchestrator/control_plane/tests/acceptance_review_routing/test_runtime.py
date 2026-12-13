@@ -46,6 +46,64 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         return runtime.start_worker_for_request(self.config, state or {"workers": {}}, {}, request,
                                                 queue_event_id="evt-original", attempt_count=1, event_id_for_log=None)
 
+    def test_frozen_owner_is_evidence_only_and_cannot_run_after_a_source_change(self):
+        task = acceptance_task()
+        task["write_scopes"] = ["service.py"]
+        request = self.request(task, "codex2", "acceptance_ready_dispatch")
+        result = DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id="evidence")
+        state = {"workers": {}}
+        with (mock.patch.object(runtime, "load_status", return_value={"tasks": [task]}),
+              mock.patch.object(runtime, "ensure_task_brief"),
+              mock.patch.object(runtime, "ensure_execution_workspace", return_value=(
+                  self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")),
+              mock.patch.object(runtime, "build_adapter") as adapter):
+            adapter.return_value.deliver.return_value = result
+            self.assertTrue(self.start(request, state)[0])
+        meta = state["workers"]["evidence"]["request_snapshot"]["metadata"]
+        self.assertEqual(meta["dispatch_access"], "evidence_only")
+        self.assertEqual(meta["dispatch_merge_sha"], task["merge_sha"])
+        self.assertEqual(meta["dispatch_role"], "owner")
+        self.assertIn("Do not edit product sources", request.message)
+        changed = {**task, "merge_sha": "9" * 40}
+        with (mock.patch.object(runtime, "load_status", side_effect=[{"tasks": [task]}, {"tasks": [changed]}]),
+              mock.patch.object(runtime, "ensure_task_brief"),
+              mock.patch.object(runtime, "ensure_execution_workspace", return_value=(
+                  self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")),
+              mock.patch.object(runtime, "build_adapter") as adapter):
+            self.assertEqual(self.start(request)[1], "dispatch_acceptance_review_changed")
+            adapter.assert_not_called()
+
+    def test_unchanged_evidence_wait_survives_reload_and_new_evidence_wakes_immediately(self):
+        from datetime import datetime, timezone
+        from control_plane.infra.runtime_repo import migrate_state
+
+        task = acceptance_task()
+        state = {"workers": {}, "queue": {"events": {}}}
+        for attempt in range(2):
+            state = migrate_state(state)
+            worker = {"run_id": str(attempt), "task_id": task["id"], "agent_id": "codex2", "status": "running"}
+            state["workers"][worker["run_id"]] = worker
+            task["next"] = f"Still waiting, attempt {attempt}"
+            self.assertTrue(runtime.consume_progress_outcome(
+                self.config, worker, {"outcome": "progress", "summary": task["next"]},
+                now=datetime(2099, 1, 1, 0, attempt * 3, tzinfo=timezone.utc),
+                state=state, task=task, task_map={task["id"]: task}))
+            self.assertEqual(worker["progress_streak"], attempt + 1)
+        with (mock.patch.object(runtime, "load_status", return_value={"tasks": [task]}),
+              mock.patch.object(runtime, "load_event_queue", return_value=[]),
+              mock.patch.object(runtime, "queue_delivery_event", return_value=True) as queue):
+            task["last_update"] = "2099-01-01T00:04:00Z"
+            runtime.dispatch_ready_tasks(self.config, state, provider_report={})
+            queue.assert_not_called()
+            task["acceptance_evidence"]["previous_gate"] = "new-receipt"
+            task["dispatch_hold_reason"] = "operator"
+            runtime.dispatch_ready_tasks(self.config, state, provider_report={})
+            queue.assert_not_called()
+            task.pop("dispatch_hold_reason")
+            runtime.dispatch_ready_tasks(self.config, state, provider_report={})
+            queue.assert_called_once()
+            self.assertEqual(queue.call_args.args[1]["reason"], "acceptance_ready_dispatch")
+
     def test_normal_dispatch_only_original_assigned_reviewer_with_role_eligibility(self):
         state = {"workers": {}, "queue": {"events": {}}}
         with (mock.patch.object(runtime, "load_status", return_value={"tasks": [self.task]}),
@@ -184,6 +242,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         self.assertTrue(started[0], started[1])
         adapter.return_value.deliver.assert_called_once()
         worker = state["workers"]["test-review-run"]
+        self.assertEqual(worker["request_snapshot"]["metadata"]["dispatch_access"], "evidence_only")
         workspace = Path(worker["workspace_root"])
         self.assertNotEqual(workspace, owner)
         self.assertNotEqual(workspace, self.root)
