@@ -2325,10 +2325,6 @@ def start_worker_for_request(
                 if evidence_snapshot is None:
                     return False, "dispatch_acceptance_review_changed", None
                 request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=evidence_snapshot["merge_sha"])
-            # A receipt can revert within the queue key's one-second timestamp.
-            # Retire that wake before resource pressure can turn it into a capacity wait.
-            if acceptance_owner_dispatch and _ready_dispatch_must_wait(state, request.task_id, task, task_map, target):
-                return False, "acceptance_redispatch_deferred", None
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
@@ -2586,7 +2582,16 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
         record = queue_status(state, event_id)
         if record.get("status") in {"started", "manual_pending", "completed", "failed"}:
             continue
-        if record.get("status") == "waiting_capacity":
+        # Receipts can revert within the queue key's one-second timestamp.
+        # A capacity retry may be later than the original evidence deadline.
+        task_id = str(event.get("task_id") or "")
+        task = task_map.get(task_id)
+        evidence_wait = (
+            event.get("reason") == DomainDispatchReason.ACCEPTANCE_READY.value
+            and task is not None
+            and _ready_dispatch_must_wait(state, task_id, task, task_map, event.get("target_agent"))
+        )
+        if record.get("status") == "waiting_capacity" and not evidence_wait:
             next_retry = parse_runtime_timestamp(record.get("next_retry_at"))
             if next_retry is not None and next_retry > datetime.now(timezone.utc):
                 continue
@@ -2607,10 +2612,15 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 changed = True
             continue
         skip_message = stale_dispatch_skip_message(config, event, task_map)
+        if evidence_wait:
+            skip_message = f"Skipped queued evidence collection for {task_id}: the previous wait still applies."
         if skip_message:
             record["status"] = "completed"
             record["processed_at"] = utc_now()
             record["skip_reason"] = "stale_dispatch_event"
+            record.pop("error", None)
+            record.pop("blocked_reason", None)
+            record.pop("next_retry_at", None)
             write_activity_log(
                 config,
                 {
