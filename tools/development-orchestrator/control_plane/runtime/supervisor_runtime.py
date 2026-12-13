@@ -2268,6 +2268,10 @@ def start_worker_for_request(
             target = display_name_for(config, agent["id"])
             if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
                 return False, "dispatch_role_contract_changed", None
+            # A development attempt can outlive its phase while in backoff.
+            if (role == "owner" and not acceptance_owner_dispatch and task.get("status") == "acceptance"
+                    and task.get("mutates_canonical") is not False):
+                return False, "dispatch_acceptance_review_changed", None
             if role == "reviewer" and any(snapshot_task.get(key) != task.get(key)
                                           for key in ("candidate_sha", "candidate_generation")):
                 return False, "dispatch_candidate_changed", None
@@ -4138,6 +4142,17 @@ def prune_completed_dispatch_pauses(
     return True
 
 
+def _ready_dispatch_target(
+    task: dict[str, Any], task_map: dict[str, dict[str, Any]], policy: ReadyDispatchPolicy,
+) -> DomainDispatchDecision | None:
+    """Filter new work without changing role resolution or existing event keys."""
+    decision = resolve_domain_dispatch_target(task, task_map, policy)
+    if (decision is not None and decision.reason == DomainDispatchReason.ACCEPTANCE_READY
+            and task.get("mutates_canonical") is not False and acceptance_review_snapshot(task) is None):
+        return None
+    return decision
+
+
 def proactive_claim_plan_for_idle_agent(
     config: dict[str, Any],
     *,
@@ -4158,7 +4173,7 @@ def proactive_claim_plan_for_idle_agent(
     task_status = str(task.get("status") or "").lower()
     if task_status not in allowed_statuses:
         return None
-    decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
+    decision = _ready_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     if decision is None or decision.target_agent == idle_agent_name:
         return None
     reason = decision.reason.value
@@ -6278,7 +6293,7 @@ def higher_priority_ready_task_exists(
             continue
         if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
             continue
-        decision = resolve_domain_dispatch_target(task, task_map, policy)
+        decision = _ready_dispatch_target(task, task_map, policy)
         if decision is None or decision.target_agent != agent_name:
             continue
         candidate_priority = dispatch_reason_priority(decision.reason.value)
@@ -7779,7 +7794,7 @@ def chair_dispatch_action_reason(
     task: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
 ) -> tuple[str, str] | None:
-    decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
+    decision = _ready_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     if decision is None:
         return None
     return decision.target_agent, decision.reason.value
@@ -9276,12 +9291,7 @@ def dispatch_ready_tasks(
                     "owner": task_owner,
                     "reviewer": task_reviewer,
                 }
-                # Routing can identify an owner from a partial record. Only
-                # enqueue Git acceptance work when it can pass admission.
-                if (task_status == "acceptance" and task.get("mutates_canonical") is not False
-                        and acceptance_review_snapshot(normalized_task) is None):
-                    continue
-                decision = resolve_domain_dispatch_target(
+                decision = _ready_dispatch_target(
                     normalized_task,
                     task_map,
                     domain_policy,

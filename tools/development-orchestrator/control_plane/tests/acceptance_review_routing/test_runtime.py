@@ -169,7 +169,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             due = datetime.fromisoformat(parent["next_retry_at"].replace("Z", "+00:00"))
             self.seed_board(task)
             self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
-            deliver.assert_called_once()
+            self.assertEqual(deliver.call_count, 1)
             self.assertEqual(parent["last_error"], "dispatch_acceptance_review_changed")
 
     def test_owner_rechecks_ci_and_report_mode_after_workspace_io(self):
@@ -184,6 +184,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                       self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")) as provision,
                   mock.patch.object(runtime, "build_adapter") as adapter):
                 request = self.request(task, "codex2", "acceptance_ready_dispatch")
+                adapter.return_value.deliver.return_value = DeliveryResult(
+                    True, "codex", "codex2", "codex", True, False, run_id="stale")
                 self.assertEqual(self.start(request)[1], "dispatch_acceptance_review_changed")
                 provision.assert_called_once()
                 adapter.assert_not_called()
