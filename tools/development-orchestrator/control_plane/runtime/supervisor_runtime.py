@@ -46,6 +46,7 @@ from control_plane.domain.worker_lifecycle import (
     heartbeat_lag_seconds,
     parse_worker_dispatched_at,
     trim_worker_history,
+    worker_event_time,
     worker_last_activity_at,
     worker_reported_outcome,
     worker_supports_approval_resume,
@@ -4947,7 +4948,7 @@ def consume_progress_outcome(
     task: dict[str, Any] | None = None,
     task_map: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
-    """Persist one completed progress attempt and its immutable redispatch time.
+    """Persist one completed progress attempt and replace its predecessor's wait.
 
     Given the runtime state and the task as the attempt left it, the wait
     doubles for each consecutive attempt that changed nothing material, up to
@@ -4955,14 +4956,15 @@ def consume_progress_outcome(
     progress_retry_seconds.
     """
     current = now or datetime.now(timezone.utc)
-    completed_at = current.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    completed_at = current.isoformat().replace("+00:00", "Z")
     delay = worker_progress_retry_seconds(config)
     retry_after = current + timedelta(seconds=delay)
     consumed = consume_worker_result(
         worker,
         outcome,
         completed_at=completed_at,
-        redispatch_after=retry_after.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        redispatch_after=retry_after.isoformat().replace("+00:00", "Z"),
+        workers=state.get("workers") if state is not None else None,
     )
     # Only a first consumption extends the streak; an exact replay must not.
     if consumed and state is not None and task:
@@ -4972,7 +4974,7 @@ def consume_progress_outcome(
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
-        worker["redispatch_after"] = retry_after.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        worker["redispatch_after"] = retry_after.isoformat().replace("+00:00", "Z")
     return consumed
 
 
@@ -5350,7 +5352,9 @@ def finalize_exited_worker(
                 config, worker, receipt, now=now, state=state, task=fresh_task, task_map=fresh_tasks
             )
         else:
-            consume_worker_result(worker, receipt, completed_at=utc_now())
+            consume_worker_result(
+                worker, receipt, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
+            )
         finalize_queue_event_record(config, state, worker, "completed")
         clear_lane_failure(state, worker.get("agent_id") or worker.get("provider"))
         write_activity_log(config, {"type": "worker_completed", "task_id": worker.get("task_id"),
@@ -5404,8 +5408,9 @@ def finalize_exited_worker(
     else:
         outcome = worker_reported_outcome(worker)
         if outcome and outcome.get("outcome") == "blocked" and apply_worker_reported_block(config, worker, outcome):
-            worker["status"] = "completed"
-            worker["last_event_at"] = utc_now()
+            consume_worker_result(
+                worker, outcome, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
+            )
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -6037,7 +6042,7 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
             continue
         if any(worker.get("status") in active_statuses for worker in workers):
             continue
-        latest = sorted(workers, key=lambda item: item.get("last_event_at") or "", reverse=True)[0]
+        latest = max(reversed(workers), key=worker_event_time)
         next_status = "failed" if any(worker.get("status") == "failed" for worker in workers) else "completed"
         if record.get("status") != next_status:
             record["status"] = next_status

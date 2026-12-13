@@ -12,7 +12,9 @@ from unittest import mock
 
 from adapters.base import DeliveryRequest, DeliveryResult
 from common import apply_worker_unit_env
+from control_plane.domain import worker_lifecycle
 from control_plane.domain.task_records import build_dispatch_event, task_is_dispatch_eligible_for_agent
+from control_plane.infra import runtime_repo
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.usecases.task_board_commands import run_task_board_command
 from orchestrator_test_support import DispatchEnvironmentIsolation
@@ -523,12 +525,10 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     self.assertEqual(deliver.call_count, 1)
 
     def test_unchanged_evidence_wait_survives_reload_and_new_evidence_wakes_immediately(self):
-        from control_plane.infra.runtime_repo import migrate_state
-
         task = acceptance_task()
         state = {"workers": {}, "queue": {"events": {}}}
         for attempt in range(2):
-            state = migrate_state(state)
+            state = runtime_repo.migrate_state(state)
             worker = {"run_id": str(attempt), "task_id": task["id"], "agent_id": "codex2", "status": "running"}
             state["workers"][worker["run_id"]] = worker
             task["next"] = f"Still waiting, attempt {attempt}"
@@ -551,6 +551,170 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             runtime.dispatch_ready_tasks(self.config, state, provider_report={})
             queue.assert_called_once()
             self.assertEqual(queue.call_args.args[1]["reason"], "acceptance_ready_dispatch")
+
+    def test_redispatch_after_evidence_returns_to_a_at_b_expiry_across_ticks(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        task = acceptance_task()
+        self.seed_board(task)
+        start = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        with (mock.patch.object(runtime_repo, "datetime") as storage_clock,
+              mock.patch.object(worker_lifecycle, "datetime") as dispatch_clock,
+              mock.patch.object(runtime, "build_adapter") as adapter):
+            deliver = adapter.return_value.deliver
+            deliver.side_effect = [
+                DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id=str(i)) for i in range(4)
+            ]
+            ticks = ((0, "A", 120), (120, None, 240), (140, "B", 120), (260, "A", None))
+            for i, (second, evidence, delay) in enumerate(ticks):
+                now = start + timedelta(seconds=second)
+                storage_clock.now.return_value = dispatch_clock.now.return_value = now
+                if evidence:
+                    result = run_task_board_command(self.config, "record-acceptance", [task["id"], "receipt"], environ={
+                        "AI_NAME": "Codex2", "ACCEPTANCE_EVIDENCE_JSON": json.dumps({"previous_gate": evidence}),
+                    })
+                    self.assertTrue(result.ok, result.error)
+                state = runtime_repo.load_runtime_state(self.config)
+                runtime.dispatch_ready_tasks(self.config, state, {"providers": {}})
+                runtime.process_queue(self.config, state, {})
+                self.assertEqual(deliver.call_count, i + 1, second)
+                worker = state["workers"][str(i)]
+                metadata = worker["request_snapshot"]["metadata"]
+                self.assertEqual(metadata["dispatch_access"], "evidence_only")
+                if delay is None:
+                    break
+                env = {"AI_NAME": "Codex2"}
+                apply_worker_unit_env(env, self.config, str(i), metadata)
+                result = run_task_board_command(self.config, "progress", [task["id"], "waiting"], environ=env)
+                self.assertTrue(result.ok, result.error)
+                self.assertTrue(runtime.finalize_exited_worker(
+                    self.config, state, worker, current_mode="execution", task_status="acceptance",
+                    expected_completion_statuses=set(), now=now))
+                self.assertEqual(runtime.parse_runtime_timestamp(worker["redispatch_after"]),
+                                 now + timedelta(seconds=delay))
+                runtime.reconcile_queue_records(self.config, state)
+                runtime.prune_event_queue(self.config, state)
+                runtime_repo.save_runtime_state(self.config, state)
+
+    def test_redispatch_same_second_progress_replaces_only_its_own_timer_once(self):
+        task = acceptance_task()
+        now = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        state = runtime_repo.default_state()
+        workers = state["workers"]
+        receipt = {"outcome": "progress", "summary": "waiting"}
+        for run_id, evidence in (("z-first", "A"), ("a-second", "B")):
+            task["acceptance_evidence"]["previous_gate"] = evidence
+            worker = {"run_id": run_id, "task_id": task["id"], "agent_id": "codex2"}
+            workers[run_id] = worker
+            self.assertTrue(runtime.consume_progress_outcome(
+                self.config, worker, receipt, now=now, state=state, task=task))
+            if evidence == "A":
+                workers["peer"] = dict(worker, run_id="peer", agent_id="codex")
+                workers["other"] = dict(worker, run_id="other", task_id="other")
+        self.assertFalse(runtime.consume_progress_outcome(
+            self.config, workers["z-first"], receipt, now=now, state=state, task=task))
+        self.assertTrue(runtime.redispatch_is_deferred(
+            workers, task["id"], "Codex2", now=now, current_fingerprint=lambda: worker["progress_fingerprint"]))
+        self.assertEqual({key for key, value in workers.items() if "redispatch_after" in value},
+                         {"peer", "other", "a-second"})
+
+    def test_redispatch_committed_advance_or_block_retires_progress_before_reload(self):
+        self.git(self.root, "init", "-b", "dev")
+        self.git(self.root, "commit", "--allow-empty", "-m", "candidate")
+        sha = self.git(self.root, "rev-parse", "HEAD")
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
+        now = datetime(2099, 1, 1, tzinfo=timezone.utc)
+        for command, args, outcome in (("handoff", ["Codex", "Review"], "advanced"),
+                                       ("blocker", ["Need input", "Codex"], "blocked"),
+                                       ("system-block", [], "blocked")):
+            with self.subTest(command=command), self.development_attempt("in_progress", False) as (state, _, _, _):
+                new = state["workers"]["dev"]
+                old = {"task_id": new["task_id"], "agent_id": "Codex2", "run_id": "old"}
+                state["workers"]["old"] = old
+                self.assertTrue(runtime.consume_progress_outcome(
+                    self.config, old, {"outcome": "progress"}, now=now, state=state))
+                if command == "system-block":
+                    path = self.root / "result.json"
+                    path.write_text(json.dumps({"outcome": "blocked", "summary": "Need input", "blocker": "Need input",
+                                                "task_status_written": None, "verification": None}))
+                    new["result_path"] = str(path)
+                else:
+                    env = {"AI_NAME": "Codex2", "CANDIDATE_SHA": sha, "CANDIDATE_BRANCH": "codex2/c123"}
+                    apply_worker_unit_env(env, self.config, "dev", new["request_snapshot"]["metadata"])
+                    result = run_task_board_command(self.config, command, [new["task_id"], *args], environ=env)
+                    self.assertTrue(result.ok, result.error)
+                self.assertTrue(runtime.finalize_exited_worker(
+                    self.config, state, new, current_mode="execution", task_status="in_progress",
+                    expected_completion_statuses=set(), now=now + timedelta(seconds=1)))
+                live = runtime.load_status(self.config)["tasks"][0]
+                self.assertEqual(live["worker_outcomes"]["dev"]["command"], command)
+                runtime_repo.save_runtime_state(self.config, state)
+                self.assertFalse(runtime_repo.load_runtime_state(self.config)["workers"])
+                self.assertNotIn("redispatch_after", old)
+                self.assertEqual(new["terminal_outcome"], outcome)
+
+    def test_redispatch_legacy_snapshots_choose_latest_before_pruning(self):
+        old = {"task_id": "T", "agent_id": "Codex2", "run_id": "z-old", "status": "completed",
+               "terminal_outcome": "progress", "completed_at": "2099-01-01T00:00:00Z",
+               "redispatch_after": "2099-01-01T01:00:00Z"}
+        now = datetime(2099, 1, 1, 0, 2, tzinfo=timezone.utc)
+
+        def deferred(workers):
+            return runtime.redispatch_is_deferred(workers, "T", "codex2", now=now, current_fingerprint=lambda: "B")
+
+        with mock.patch.object(runtime_repo, "datetime") as clock:
+            clock.now.return_value = now
+            runtime_repo.save_runtime_state(self.config, {"workers": {"z-old": old}})
+            self.assertTrue(deferred(runtime_repo.load_runtime_state(self.config)["workers"]))
+            for outcome, deadline in (("progress", now.isoformat()), ("advanced", None), ("blocked", None)):
+                with self.subTest(outcome=outcome):
+                    new = dict(old, run_id="a-new", agent_id="codex2", terminal_outcome=outcome)
+                    new.pop("redispatch_after")
+                    if deadline:
+                        new["redispatch_after"] = deadline
+                    workers = {"z-old": old.copy(), "a-new": new}
+                    runtime_repo.save_runtime_state(self.config, {"workers": workers})
+                    self.assertFalse(deferred(workers))
+                    self.assertFalse(runtime_repo.load_runtime_state(self.config)["workers"])
+
+    def test_redispatch_keeps_queue_history_without_reviving_its_timer(self):
+        old = {"task_id": "T", "agent_id": "codex2", "status": "completed", "terminal_outcome": "progress",
+               "queue_event_id": "pending", "last_event_at": "2099-01-01T00:00:00Z",
+               "redispatch_after": "2099-01-01T01:00:00Z"}
+        # The newer completion is first in storage, only a fraction of a second later.
+        new = dict(old, completed_at="2099-01-01T00:00:00.100Z", redispatch_after="2099-01-01T00:02:00Z",
+                   queue_event_id=None)
+        active = {"task_id": "T", "agent_id": "codex2", "status": "running", "queue_event_id": "pending",
+                  "last_event_at": "2099-01-01T00:00:01Z"}
+        state = {"queue": {"events": {"pending": {"status": "started"}}},
+                 "workers": {"new": new, "old": old, "active": active}}
+        with mock.patch.object(runtime_repo, "datetime") as clock:
+            clock.now.return_value = datetime(2099, 1, 1, 0, 1, tzinfo=timezone.utc)
+            runtime_repo.prune_worker_records(state)
+            self.assertIn("redispatch_after", new)
+            self.assertNotIn("redispatch_after", old)
+            clock.now.return_value += timedelta(minutes=1)
+            runtime_repo.prune_worker_records(state)
+            self.assertEqual(state["workers"], {"old": old, "active": active})
+            self.assertFalse(runtime.redispatch_is_deferred(state["workers"], "T", "Codex2", now=clock.now()))
+
+    def test_redispatch_subsecond_completion_survives_history_limit_and_queue_rebuild(self):
+        state = {"workers": {}, "queue": {"events": {"event": {"status": "started"}}}}
+        Path(self.config["paths"]["event_queue"]).write_text(json.dumps({"event_id": "event"}) + "\n")
+        for run_id, micros in (("first", 0), ("second", 100000)):
+            now = datetime(2099, 1, 1, microsecond=micros, tzinfo=timezone.utc)
+            worker = {"run_id": run_id, "task_id": "T", "agent_id": "codex2", "queue_event_id": "event"}
+            state["workers"][run_id] = worker
+            self.assertTrue(runtime.consume_progress_outcome(
+                self.config, worker, {"outcome": "progress"}, now=now, state=state))
+        runtime.reconcile_queue_records(self.config, state)
+        runtime_repo.save_runtime_state(self.config, state)
+        restored = runtime_repo.load_runtime_state(self.config)
+        runtime.trim_worker_history(state, 1)
+        self.assertEqual(list(state["workers"]), ["second"])
+        for snapshot in (state, restored):
+            processed = snapshot["queue"]["events"]["event"]["processed_at"]
+            self.assertEqual(runtime.parse_runtime_timestamp(processed), now)
+            self.assertTrue(runtime.redispatch_is_deferred(snapshot["workers"], "T", "Codex2", now=now))
 
     def test_normal_dispatch_only_original_assigned_reviewer_with_role_eligibility(self):
         state = {"workers": {}, "queue": {"events": {}}}
