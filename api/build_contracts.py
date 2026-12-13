@@ -1157,8 +1157,8 @@ ANALYTIC_COUNT = {'type':'integer','minimum':0}
 ANALYTIC_CHAIN = enum('online_model','standard_advisory','guided_member')
 ANALYTIC_KIND = enum('receivable','collected','settled','psp_fee','prepaid','recognized','refunded','commission_paid')
 ANALYTIC_CATEGORY = enum('shared_research','ai','data','labor','fulfilment')
-ANALYTIC_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,sales_supervisor,marketing,delivery_operator,service_agent,service_supervisor,internal_auditor,platform_admin'
-ANALYTIC_DETAIL_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,sales_supervisor,delivery_operator,service_agent,service_supervisor,internal_auditor'
+ANALYTIC_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,marketing,delivery_operator,service_agent,service_supervisor,internal_auditor,platform_admin'
+ANALYTIC_DETAIL_ROLES = 'finance_operator,finance_checker,research_supervisor,analyst_reviewer,suitability_reviewer,sales_supervisor,delivery_operator,service_agent,service_supervisor,internal_auditor'
 ANALYTIC_PARAMS = [
     {'in':'query','name':'period_start','required':False,'schema':D,'description':'未指定期間時使用 Asia/Taipei 當月。指定期間時須同時提供起迄日期。'},
     {'in':'query','name':'period_end','required':False,'schema':D,'description':'Asia/Taipei 期間終點，不包含當日，最長 366 天。'},

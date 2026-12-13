@@ -355,13 +355,13 @@ export function RevenueScreen({ fetcher }: ScreenProps) {
       : { kind: "empty" as const, message: "目前沒有收入認列批次。" }).catch((failure) => m14Failed<M14Page<RevenueRun>>(failure)),
     { kind: "loading" }, [api, revenuePagination.cursor, revenuePagination.asOf],
   );
-  return <><AnalyticsWorkbench fetcher={fetcher} /><RevenueRunList
+  return <RevenueRunList
     state={state}
     onReload={reload}
     pageNumber={revenuePagination.pageNumber}
     onNextPage={revenuePagination.next}
     onPreviousPage={revenuePagination.canGoPrevious ? revenuePagination.previous : null}
-  /></>;
+  />;
 }
 
 export function CloseScreen({ fetcher }: ScreenProps) {

@@ -59,7 +59,8 @@ def index(data):
 def test_all_thirteen_have_period_formula_source_version_and_authorized_reference(frozen_mock):
     client = frozen_mock
     by_role = {
-        "research-supervisor": {"eligible_match_rate", "recommendation_acceptance_rate", "signal_processing_time", "research_basis_completeness"},
+        "suitability-reviewer": {"eligible_match_rate", "recommendation_acceptance_rate"},
+        "research-supervisor": {"signal_processing_time", "research_basis_completeness"},
         "delivery-operator": {"valid_delivery_rate", "unknown_resolution_time"},
         "sales-supervisor": {"same_source_upgrade_rate", "rule_conversion_rate", "renewal_rate"},
         "finance-operator": {"automatic_reconciliation_rate", "refund_completion_time", "service_cost_per_customer"},
@@ -439,3 +440,26 @@ def test_module_three_chain_postings_reconcile_to_one_cost_statement():
                     replace(statement, end=statement.end + timedelta(days=1))):
         finance.services["analytics_cost_statement"] = invalid
         assert read(client, "/service-economics", "finance-operator", **query)["contribution"] is None
+
+
+from qa.test_ux_v4_subscriptions import platform as subscription_platform
+
+
+def test_matching_receipt_and_cutoff(subscription_platform):
+    from qa.test_ux_v4_subscriptions import check_and_accept, model_checkout, pay
+
+    s, _, _, active = subscription_platform
+    initial = model_checkout(subscription_platform, ["model-a", "model-b"])
+    reviewer = "suitability-reviewer"
+    before = read(s.client, "/metrics", reviewer, **live_period())
+    assert index(before)["eligible_match_rate"]["value"] == "1"
+    route = "/metrics/recommendation_acceptance_rate/records"
+    assert s.client.get(PATH + route, headers=auth("research-supervisor")).status_code == 403
+    contract = check_and_accept(s, active["customer_id"], initial)
+    s.world.tick()
+    pay(s, active["customer_id"], contract, initial["application_id"], "2400.00")
+    rows = read(s.client, route, reviewer, **live_period())["records"]
+    assert sum(int(row["numerator"]) for row in rows) == 2
+    assert all(row["sources"][-1]["resource"] == "subscription_receipt" for row in rows if row["numerator"] == "1")
+    old = read(s.client, route, reviewer, **live_period(), as_of=before["period"]["as_of"])["records"]
+    assert old and all(row["numerator"] == "0" for row in old)

@@ -1,3 +1,4 @@
+import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ActionError, describe, IdLookup, type ScreenProps } from "./common";
 import { CommissionsScreen } from "./operations";
@@ -287,7 +288,7 @@ export function FinanceRevenueScreen({ fetcher }: ScreenProps) {
   const [id, setId] = useState("");
   const path = "/finance/revenue-runs/" + encodeURIComponent(id);
   const { record, error, reload } = useFinanceRecord<RevenueRun>(fetcher, id ? path : null);
-  return <><FinanceWorkspaceNavigation current="revenue" /><section className="panel">
+  return <><FinanceWorkspaceNavigation current="revenue" /><AnalyticsWorkbench fetcher={fetcher} /><section className="panel">
     <h2>期間收入認列</h2>
     <Lookup label="認列批次 ID" load={value => value === id ? reload() : setId(value)} />
     <List<RevenueRun> fetcher={fetcher} path="/finance/revenue-runs">{items => <ul>

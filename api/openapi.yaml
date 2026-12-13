@@ -14729,6 +14729,7 @@ paths:
       - finance_checker
       - research_supervisor
       - analyst_reviewer
+      - suitability_reviewer
       - sales_supervisor
       - marketing
       - delivery_operator
@@ -14829,6 +14830,7 @@ paths:
       - finance_checker
       - research_supervisor
       - analyst_reviewer
+      - suitability_reviewer
       - sales_supervisor
       - delivery_operator
       - service_agent

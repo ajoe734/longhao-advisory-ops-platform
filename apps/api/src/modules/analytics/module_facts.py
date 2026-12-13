@@ -7,6 +7,7 @@ from decimal import Decimal
 from uuid import UUID
 from typing import Any, Callable
 
+from .portfolio import matching
 from .domain import (
     CHAINS, DELIVERY, FINANCE, ZERO, CostStatement, Dataset, EconomyInput, Evidence, LedgerRow,
     Period, Sample, local_date_time,
@@ -60,6 +61,17 @@ class ModuleFacts:
         return Dataset(f"{module}-unavailable", gaps=(f"{module} 尚無本租戶的可讀來源。",))
 
     def metric(self, tenant: str, identifier: str, period: Period, actor: str) -> Dataset:
+        if identifier in {"eligible_match_rate", "recommendation_acceptance_rate"}:
+            workspaces = self._read(tenant, "M03", lambda state: {
+                customer: workspace for (owner, customer), workspace in state.matching_workspaces.items() if owner == tenant
+            })
+            if workspaces is None:
+                return self._absent("M03")
+            subscriptions = self.world().service("M02", "subscriptions")
+            acceptance = identifier == "recommendation_acceptance_rate"
+            if acceptance and subscriptions is None:
+                return self._absent("M02")
+            return matching(workspaces, subscriptions, tenant, period, acceptance)
         if identifier in {"automatic_reconciliation_rate", "refund_completion_time"}:
             read = self._reconciliation if identifier == "automatic_reconciliation_rate" else self._refunds
             return self._read(tenant, "M14", lambda state: read(state, tenant, period)) or self._absent("M14")

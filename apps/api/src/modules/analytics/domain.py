@@ -12,6 +12,7 @@ from longhao_platform.types import PlatformError
 TAIPEI = ZoneInfo("Asia/Taipei")
 ZERO = Decimal(0)
 FINANCE = frozenset({"finance_operator", "finance_checker"})
+MATCHING = frozenset({"suitability_reviewer"})
 SALES = frozenset({"sales_supervisor", "marketing"})
 RESEARCH = frozenset({"research_supervisor", "analyst_reviewer"})
 DELIVERY = frozenset({"delivery_operator", "service_agent"})
@@ -21,7 +22,7 @@ OPS = frozenset({"platform_admin", "delivery_operator"})
 SCENARIOS = ("module_data", "mock_reconciliation")
 CHAINS = ("online_model", "standard_advisory", "guided_member")
 ECON_ROLES = FINANCE
-EVIDENCE_ROLES = FINANCE | RESEARCH | SALES | AUDIT | DELIVERY | SERVICE | OPS
+EVIDENCE_ROLES = MATCHING | FINANCE | RESEARCH | SALES | AUDIT | DELIVERY | SERVICE | OPS
 
 
 @dataclass(frozen=True)
@@ -39,9 +40,9 @@ class Definition:
 
 DEFINITIONS = (
     Definition("eligible_match_rate", "合資格匹配率", "匹配完成評估", "至少一組合資格的會員 ÷ 完成有效評估的會員",
-               "完成有效評估會員", "ratio", RESEARCH, RESEARCH),
+               "完成有效評估會員", "ratio", MATCHING, MATCHING),
     Definition("recommendation_acceptance_rate", "推薦接受率", "匹配建議與實際訂閱",
-               "實際訂閱組合 ÷ 有效推薦組合", "有效推薦組合", "ratio", RESEARCH, RESEARCH, True),
+               "實際訂閱組合 ÷ 有效推薦組合", "有效推薦組合", "ratio", MATCHING, MATCHING, True),
     Definition("signal_processing_time", "訊號處理時間", "Decision Event／分析師確認或簽署",
                "事件到確認或簽署的總分鐘 ÷ 已完成處理事件", "已處理事件", "minutes", RESEARCH, RESEARCH),
     Definition("research_basis_completeness", "研究依據完整率", "正式對客決策與研究版本",
