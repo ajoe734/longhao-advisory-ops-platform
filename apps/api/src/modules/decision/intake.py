@@ -51,12 +51,14 @@ class DecisionIntake:
         member_lookup: MemberPortfolioLookup,
         member_integration_actor: str,
         member_research_grants: dict[tuple[str, str], frozenset[str]],
+        *, bound_research_team: frozenset[str] = frozenset(),
     ) -> None:
         self._sources = {(source.tenant_id, source.portfolio_ref): source for source in model_sources}
         self._evidence_exists = evidence_exists
         self._member_lookup = member_lookup
         self._member_integration_actor = member_integration_actor
         self._member_research_grants = member_research_grants
+        self._bound_research_team = bound_research_team
 
     @staticmethod
     def verify_payload_hash(event: dict[str, Any]) -> None:
@@ -91,8 +93,15 @@ class DecisionIntake:
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。")
         return PortfolioSource(
             tenant, actor, "member", portfolio_ref, binding.approved_agent_ref, binding.customer_id, None,
-            self._member_research_grants.get((tenant, portfolio_ref), frozenset()), binding,
+            self._grants(binding), binding,
         )
+
+    def _grants(self, binding: MemberPortfolioBinding | None) -> frozenset[str]:
+        if binding is None:
+            return frozenset()
+        # A per-portfolio restriction, including an empty set, takes precedence.
+        default = self._bound_research_team if binding.source_snapshot_id else frozenset()
+        return self._member_research_grants.get((binding.tenant_id, binding.member_portfolio_ref), default)
 
     def verify_current_member(self, source: PortfolioSource, event: dict[str, Any], now: datetime) -> None:
         if source.member_binding is None:
@@ -106,6 +115,17 @@ class DecisionIntake:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "目前會員來源綁定無法驗證，交接暫停。") from exc
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
+
+    def authorize_research(self, source: PortfolioSource, event: dict, now: datetime,
+                           actor_id: str, assignee_id: str) -> None:
+        grants = self._grants(source.member_binding)
+        if (source.kind != "member" or not source.member_binding or not source.owner_ref
+                or source.reference() != event["portfolio"] or not event["evidence"]
+                or not {actor_id, assignee_id} <= (grants & source.research_actor_ids)):
+            raise PlatformError(403, "DECISION_RESEARCH_DENIED", "會員研究授權不足。")
+        self.verify_payload_hash(event)
+        self.verify_current_member(source, event, now)
+        self.verify_evidence(source, event)
 
     def verify_evidence(self, source: PortfolioSource, event: dict[str, Any]) -> None:
         refs = event["evidence"]

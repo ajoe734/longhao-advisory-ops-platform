@@ -52,10 +52,12 @@ class SyntheticResearch:
 
         eligible = []
         for version, report in results:
+            if (version.decision_scope or {}).get("portfolio_kind") == "member":
+                continue
             if not any(all(ref.get(field) == value for field, value in target.items()) for ref in report.instrument_refs):
                 continue
             source = m05.read(lambda state: state.candidates.get((tenant, version.source_candidate_id)))
-            if not source or not source.customer_distribution_allowed or source.status != "ready":
+            if not source or source.license_scope_ref == MEMBER_REVIEW_SCOPE or not source.customer_distribution_allowed or source.status != "ready":
                 continue
             if not shared_assets([version.report_asset_id, *version.evidence_snapshot_asset_ids]):
                 continue
@@ -78,7 +80,9 @@ class SyntheticResearch:
         # Only an opaque digest crosses into the unscoped legacy review queue.
         # The original event, member scope and evidence remain in Decision Inbox.
         asset = self.world.register_asset(
-            key, content=case.event["payload_sha256"], classification="research_confidential",
+            key, content=case.event["payload_sha256"],
+            classification="customer_confidential" if case.source.kind == "member" else "research_confidential",
+            customer_id=case.source.owner_ref if case.source.kind == "member" else None,
         )
         integration = ActorContext(
             tenant, case.source.integration_actor_id, frozenset({"pantheon_adapter"}), principal_type="integration",

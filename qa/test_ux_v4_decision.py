@@ -469,14 +469,22 @@ def test_sqlite_restart_preserves_case_receipts_quarantine_role_history_audit_an
         assert all(row["payload_sha256"] == canonical_hash(row["payload"]) for row in case_outbox)
 
 
-def test_default_development_sqlite_path_survives_restart_without_environment_override(monkeypatch):
+def test_default_development_sqlite_path_survives_restart_without_environment_override(monkeypatch, tmp_path):
     """The ordinary local boot path cannot silently downgrade to volatile storage."""
+    from modules.decision import synthetic
+
     monkeypatch.delenv("LONGHAO_DECISION_SQLITE_PATH", raising=False)
     monkeypatch.delenv("LONGHAO_ENV", raising=False)
     monkeypatch.delenv("LONGHAO_SYNTHETIC_PROVIDERS", raising=False)
 
+    # Verify the real default before redirecting only its storage location.
+    relative = ".local/longhao/m05-decision-inbox.sqlite"
+    assert synthetic.decision_repository_path() == synthetic.ROOT / relative
+    isolated = tmp_path / relative
+    monkeypatch.setattr(synthetic, "DEFAULT_DECISION_DATABASE_PATH", isolated)
     runtime_one = PlatformRuntime.bootstrap()
     assert runtime_one.config.environment == "development"
+    assert isolated.is_file()
     with TestClient(create_app(runtime_one)) as client_one:
         seed_page = client_one.get(CASES, params={"portfolio_kind": "model"}, headers=identity())
         assert seed_page.status_code == 200

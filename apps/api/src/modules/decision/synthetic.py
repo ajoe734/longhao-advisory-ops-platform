@@ -3,8 +3,9 @@ from __future__ import annotations
 
 from datetime import timedelta
 import os
+from hashlib import sha256
 from pathlib import Path
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import ROOT
@@ -35,12 +36,47 @@ def decision_repository_path() -> str | Path:
     return configured if configured else DEFAULT_DECISION_DATABASE_PATH
 
 
+# M02 approves the Agent reference. Its synthetic source has no separate
+# Agent version field, so pin known revisions locally, never from the event.
+SYNTHETIC_AGENT_VERSIONS = {"synthetic-member-agent-01": "1"}
+
+
 class SyntheticMemberPortfolioLookup:
-    def __init__(self, records: tuple[MemberPortfolioBinding, ...]) -> None:
+    def __init__(self, records: tuple[MemberPortfolioBinding, ...], world: SyntheticWorld | None = None) -> None:
         self._records = {(row.tenant_id, row.member_portfolio_ref): row for row in records}
+        self.world = world
 
     def lookup(self, tenant_id: str, member_portfolio_ref: str) -> MemberPortfolioBinding | None:
-        return self._records.get((tenant_id, member_portfolio_ref))
+        demo = self._records.get((tenant_id, member_portfolio_ref))
+        if demo is not None or self.world is None or tenant_id != self.world.tenant_id:
+            return demo
+        try:
+            tenant, ref = UUID(tenant_id), UUID(member_portfolio_ref)
+        except ValueError:
+            return None
+        reader = self.world.service("M02", "member_portfolio_binding")
+        if reader is None:
+            return None
+        row = reader.lookup_binding(tenant, ref)
+        if row is None or (str(row.tenant_id), str(row.member_portfolio_ref)) != (tenant_id, member_portfolio_ref):
+            return None
+        version = SYNTHETIC_AGENT_VERSIONS.get(row.agent_ref)
+        if version is None:
+            return None
+        # M02 only returns active analysis grants and effective entitlements.
+        # Profile versions belong to the M01 customer aggregate.
+        return MemberPortfolioBinding(
+            tenant_id=tenant_id, member_portfolio_ref=member_portfolio_ref,
+            member_id=str(row.member_id), customer_id=str(row.customer_id),
+            approved_agent_ref=row.agent_ref, approved_agent_version=version,
+            authorization_id=str(row.authorization_id), authorization_version=row.authorization_version,
+            authorization_record_id=str(row.authorization_record_id),
+            profile_id=str(row.customer_id), profile_version=row.profile_version,
+            entitlement_id=str(row.entitlement_id), entitlement_version=row.entitlement_version,
+            authorization_active=True, entitlement_active=True, source_snapshot_id=str(row.source_snapshot_id),
+            effective_from=max(row.bound_at, row.source_as_of),
+            effective_until=min(row.entitlement_valid_until, row.source_valid_until),
+        )
 
 
 def register(
@@ -49,8 +85,11 @@ def register(
 ) -> None:
     actor_id = str(uuid5(NAMESPACE_URL, f"longhao:pantheon-adapter:{key_id}"))
     research_team = frozenset(str(persona.id) for persona in PERSONAS if persona.key in {
-        "analyst", "analyst-reviewer", "research-supervisor",
+        "analyst", "analyst-reviewer", "compliance-reviewer", "research-supervisor",
     })
+    # Purpose-specific grants are never eligible M05 analyst identities.
+    research_team |= frozenset(f"m07:{persona.id}" for persona in PERSONAS
+                               if persona.key in {"analyst-signer", "compliance-supervisor"})
     model = PortfolioSource(world.tenant_id, actor_id, "model", "MODEL-SYN-01", "AGENT-SYN-MODEL",
                             "INVESTMENT-COMPANY-SYN", "POOL-SYN-01")
     member_ref = "MEMBER-SYN-01"
@@ -66,18 +105,22 @@ def register(
         authorization_active=True, entitlement_active=True,
         effective_from=utc_now() - timedelta(days=1), effective_until=None,
     )
-    lookup = member_lookup if member_lookup is not None else SyntheticMemberPortfolioLookup((demo_binding,))
+    lookup = member_lookup if member_lookup is not None else SyntheticMemberPortfolioLookup((demo_binding,), world)
 
     def evidence_exists(source: PortfolioSource, ref: dict[str, str]) -> bool:
         asset = world.assets.get(ref["asset_id"])
-        if asset is None or asset.sha256 != ref["sha256"]:
+        if (asset is None or asset.asset_id != ref["asset_id"] or asset.sha256 != ref["sha256"]
+                or sha256(asset.content.encode()).hexdigest() != asset.sha256):
             return False
         if source.kind == "member":
             return asset.classification == "customer_confidential" and asset.customer_id == source.owner_ref
         return asset.classification == "research_confidential" and asset.customer_id is None
 
     research = SyntheticResearch(world)
-    intake = DecisionIntake([model], evidence_exists, lookup, actor_id, {(world.tenant_id, member_ref): research_team})
+    intake = DecisionIntake(
+        [model], evidence_exists, lookup, actor_id, {(world.tenant_id, member_ref): research_team},
+        bound_research_team=research_team if member_lookup is None else frozenset(),
+    )
     repository = repository or SQLiteDecisionRepository(decision_repository_path())
     inbox = DecisionInbox(
         intake, research.find_shared, research.handoff, research.eligible_analysts, research.assign, repository=repository,
