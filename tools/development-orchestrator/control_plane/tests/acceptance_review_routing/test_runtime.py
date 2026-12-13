@@ -20,6 +20,15 @@ from orchestrator_test_support import DispatchEnvironmentIsolation
 from .fixtures import acceptance_task, requested_task, snapshot
 
 
+def report_task():
+    task = acceptance_task()
+    task.update(mutates_canonical=False, candidate_sha="not_applicable", candidate_branch="not_applicable",
+                reviewed_sha="not_applicable", merge_sha="not_applicable")
+    task.pop("ci_sha")
+    task.pop("ci_status")
+    return task
+
+
 class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.TestCase):
     """Actual policy/queue/admission/workspace/fence metadata; process delivery is mocked."""
 
@@ -94,6 +103,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     self.assertEqual(record["skip_reason"], "stale_dispatch_event")
                     continue
                 self.assertEqual(record["error"], "dispatch_acceptance_review_changed")
+                action = {"action": "dispatch_now", "task_id": task["id"], "reason": "Collect evidence"}
+                self.assertFalse(runtime.apply_chair_task_action(self.config, state, action, report))
                 for _ in range(2):
                     self.assertFalse(runtime.dispatch_ready_tasks(self.config, state, report))
                     self.assertFalse(runtime.process_queue(self.config, state, report))
@@ -112,12 +123,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
         for canonical in (True, False):
             with self.subTest(canonical=canonical), mock.patch.object(runtime, "build_adapter") as adapter:
-                task = acceptance_task()
-                if not canonical:
-                    task.update(mutates_canonical=False, candidate_sha="not_applicable", candidate_branch="not_applicable",
-                                reviewed_sha="not_applicable", merge_sha="not_applicable")
-                    task.pop("ci_sha")
-                    task.pop("ci_status")
+                task = acceptance_task() if canonical else report_task()
                 self.seed_board(task)
                 self.config["paths"]["event_queue"] = str(self.root / f"owner-{canonical}.jsonl")
                 state = {"workers": {}, "queue": {"events": {}}}
@@ -144,11 +150,34 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                         self.assertNotIn("dispatch_access", request.metadata)
                         self.assertNotIn("dispatch_merge_sha", request.metadata)
 
-    def test_owner_rechecks_ci_after_workspace_io(self):
+    def test_stale_development_retry_cannot_start_an_acceptance_owner(self):
+        self.config["branch_strategy"]["worker_worktrees"]["enabled"] = False
         task = acceptance_task()
-        for ci_status in ("running", "queued"):
-            current = {**task, "ci_status": ci_status}
-            with (self.subTest(ci_status=ci_status),
+        self.seed_board({"id": task["id"], "owner": task["owner"], "reviewer": task["reviewer"], "status": "in_progress"})
+        state = {"workers": {}, "queue": {"events": {}}}
+        with mock.patch.object(runtime, "build_adapter") as adapter:
+            deliver = adapter.return_value.deliver
+            deliver.side_effect = [
+                DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id=run_id)
+                for run_id in ("dev", "stale")
+            ]
+            self.assertTrue(runtime.dispatch_ready_tasks(self.config, state, {"providers": {}}))
+            self.assertTrue(runtime.process_queue(self.config, state, {}))
+            parent = state["workers"]["dev"]
+            self.assertEqual(parent["request_snapshot"]["reason"], "owned_in_progress_dispatch")
+            runtime.schedule_worker_retry(self.config, parent, "synthetic transient")
+            due = datetime.fromisoformat(parent["next_retry_at"].replace("Z", "+00:00"))
+            self.seed_board(task)
+            self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+            deliver.assert_called_once()
+            self.assertEqual(parent["last_error"], "dispatch_acceptance_review_changed")
+
+    def test_owner_rechecks_ci_and_report_mode_after_workspace_io(self):
+        candidate = acceptance_task()
+        for task, change in ((candidate, {"ci_status": "running"}), (candidate, {"ci_status": "queued"}),
+                             (report_task(), {"mutates_canonical": True})):
+            current = {**task, **change}
+            with (self.subTest(change=change),
                   mock.patch.object(runtime, "load_status", side_effect=[{"tasks": [task]}, {"tasks": [current]}]),
                   mock.patch.object(runtime, "ensure_task_brief"),
                   mock.patch.object(runtime, "ensure_execution_workspace", return_value=(
