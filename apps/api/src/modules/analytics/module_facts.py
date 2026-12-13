@@ -185,6 +185,10 @@ class ModuleFacts:
 
     @staticmethod
     def _crm(state, tenant, identifier, period):
+        if identifier != "renewal_rate" and getattr(state, "source_assignments", None):
+            data = ModuleFacts._assigned(state, tenant, identifier, period)
+            if data.samples or data.gaps:
+                return data
         # Legacy opportunity status is an observation, not the UX4 mature denominator.
         kinds = {"same_source_upgrade_rate": {"upgrade"}, "rule_conversion_rate": {"new", "renewal", "upgrade"},
                  "renewal_rate": {"renewal"}}[identifier]
@@ -193,6 +197,53 @@ class ModuleFacts:
                                roles=frozenset({"sales_supervisor"})),), group="歷史機會（未具比較口徑）", state="diagnostic")
                 for item in scoped(state.opportunities, tenant) if item.kind in kinds and period.contains(item.created_at)]
         return Dataset("m10-legacy-opportunities", tuple(rows), (MISSING[identifier],))
+
+    @staticmethod
+    def _assigned(state, tenant, identifier, period):
+        # M10 assigns all valid candidates. Exclusions and raw leads are not
+        # opportunities. S05 alone cannot establish the full expiry cohort.
+        wins = defaultdict(list)
+        for decision in scoped(state.conversions, tenant):
+            if decision.decision_status == "approved" and decision.decision_at:
+                wins[decision.opportunity_id].append(decision)
+        rows, gaps = [], set()
+        for (owner, key), assignment in state.source_assignments.items():
+            at = assignment.assigned_at
+            if owner != tenant or not period.contains(at):
+                continue
+            source = assignment.source
+            if identifier == "same_source_upgrade_rate" and source not in {"S03", "S04"}:
+                continue
+            signal = assignment.signal
+            number = assignment.rule_number
+            rule = state.source_rules.get((tenant, source, number))
+            opportunity = state.opportunities.get((tenant, key))
+            decision = state.source_decisions.get((tenant, signal.id))
+            receipt = state.source_signal_receipts.get((tenant, source, signal.id))
+            run = state.source_generations.get((tenant, receipt))
+            if (not rule or rule.status != "approved" or rule.effective_from > signal.occurred_at
+                    or rule.settings.maturity_days != assignment.maturity_days
+                    or not opportunity or opportunity.tenant_id != tenant or opportunity.customer_id != signal.customer_id
+                    or not decision or decision.reason != "assigned" or decision.opportunity_id != key
+                    or decision.signal != signal or decision.rule_number != number or decision.offer != assignment.offer
+                    or decision.generation_id != receipt or not run or run.tenant_id != tenant
+                    or run.source != source or signal.id not in run.source_event_ids or run.generated_at != at):
+                gaps.add("指派缺少一致的來源、規則版本或產生批次。")
+                continue
+            group = "／".join(map(str, assignment.cohort))
+            if len(group) > 200:
+                gaps.add("來源分層超過可查詢長度。")
+                continue
+            refs = [Evidence("M10", "source_generation", run.id, at, f"{source}@{number}.{rule.revision}"),
+                    Evidence("M10", "source_assignment", key, at, assignment.offer.version)]
+            mature = assignment.mature_at <= period.as_of
+            approved = [row for row in wins[key] if row.customer_id == signal.customer_id
+                        and at <= row.decision_at <= min(period.as_of, assignment.mature_at)]
+            refs.extend(record("M10", "approved_conversion", row, row.decision_at) for row in approved)
+            rows.append(Sample(key, at, Decimal(int(mature and bool(approved))), Decimal(int(mature)),
+                               tuple(refs), group, "observed" if mature else "pending",
+                               minimum_sample=rule.settings.minimum_sample))
+        return Dataset("m10-source-generation-v1", tuple(rows), tuple(sorted(gaps)))
 
     @staticmethod
     def _service_cost(state, tenant, period):

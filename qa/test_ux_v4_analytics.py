@@ -275,3 +275,34 @@ def test_source_identity_and_period_control_three_chain_totals(change):
     else:
         assert result["cost_totals"]["shared_research"] == "300.01"
         assert result["contribution"] == "4999.99"
+
+
+def test_m10_generation_uses_assigned_cohort_and_maturity_cutoff():
+    pytest.importorskip("modules.crm.ux_sources", reason="requires merged UX4-CRM")
+    runtime = PlatformRuntime.bootstrap()
+    client = TestClient(create_app(runtime))
+    world = existing_world(runtime)
+    seeder = Seeder(client, world)
+    crm = world.service("M10", "service")
+    assigned = utc_now() - timedelta(days=12)
+    crm._clock = lambda: assigned
+    from modules.crm.synthetic_sources import SyntheticSourceInputs
+    crm.source_inputs = SyntheticSourceInputs(world, assigned)
+    for code in ("S01", "S02"):
+        seeder.call("sales-supervisor", "POST", f"/crm/sources/{code}/generations",
+                    {"number": 1}, etag='"1"')
+    query = {"period_start": assigned.astimezone(TAIPEI).date().isoformat(),
+             "period_end": (assigned.astimezone(TAIPEI).date() + timedelta(days=1)).isoformat()}
+    route = "/metrics/rule_conversion_rate/records"
+    assert len(crm.repository.snapshot().source_assignments) == 7
+    early = index(read(client, "/metrics", "marketing", **query,
+                       as_of=iso(assigned + timedelta(days=6))))["rule_conversion_rate"]
+    assert early["pending"] == 7 and early["value"] is None
+    result = index(read(client, "/metrics", "sales-supervisor", **query))["rule_conversion_rate"]
+    first, second = result["groups"]
+    assert first["key"].startswith("S01") and (first["denominator"], first["value"]) == ("6", "0")
+    assert second["key"].startswith("S02") and second["value"] is None and second["gaps"]
+    assert client.get(PATH + route, params=query, headers=auth("marketing")).status_code == 403
+    rows = read(client, route, "sales-supervisor", **query, group=first["key"])["records"]
+    assert len(rows) == 6 and all(row["sources"][0]["resource"] == "source_generation" for row in rows)
+    assert read(client, route, "sales-supervisor", **live_period())["records"] == []

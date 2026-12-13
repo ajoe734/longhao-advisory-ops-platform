@@ -143,6 +143,7 @@ class Sample:
     group: str | None = None
     state: str = "observed"
     detail_roles: frozenset[str] | None = None
+    minimum_sample: int = 0
 
 
 @dataclass(frozen=True)

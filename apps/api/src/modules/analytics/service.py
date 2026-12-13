@@ -13,7 +13,7 @@ from .domain import (
     CostInput, Dataset, Facts, Period, Sample, decimal_wire, utc_now, wire,
 )
 
-VERSION = "ux4-kpi-v1"
+VERSION = "ux4-kpi-v2"
 KINDS = ("receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid")
 CATEGORIES = ("shared_research", "ai", "data", "labor", "fulfilment")
 T = TypeVar("T")
@@ -65,6 +65,9 @@ def allocate(cost: CostInput) -> dict[str, Decimal]:
 
 
 def summarize(rows: list[Sample], gaps: tuple[str, ...]) -> dict:
+    floor = max((row.minimum_sample for row in rows), default=0)
+    if floor and sum(row.denominator for row in rows) < floor:
+        gaps = (*gaps, f"成熟有效樣本未達規則門檻 {floor} 筆。")
     if gaps:
         return {"state": "unavailable", "value": None, "numerator": None, "denominator": None,
                 "observations": len(rows), "pending": sum(row.state == "pending" for row in rows), "gaps": list(gaps)}
