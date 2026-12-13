@@ -2325,6 +2325,10 @@ def start_worker_for_request(
                 if evidence_snapshot is None:
                     return False, "dispatch_acceptance_review_changed", None
                 request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=evidence_snapshot["merge_sha"])
+            # A receipt can revert within the queue key's one-second timestamp.
+            # Retire that wake before resource pressure can turn it into a capacity wait.
+            if acceptance_owner_dispatch and _ready_dispatch_must_wait(state, request.task_id, task, task_map, target):
+                return False, "acceptance_redispatch_deferred", None
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
@@ -2429,6 +2433,11 @@ def start_worker_for_request(
             return False, "dispatch_acceptance_review_changed", None
         if not original_task_available():
             return False, "dispatch_original_task_active", None
+        # Worktree I/O can outlast the wait or another evidence update. Compare
+        # with the last completed attempt, not the receipt that triggered enqueue.
+        if acceptance_owner_dispatch and _ready_dispatch_must_wait(
+                state, request.task_id, current_task, current_map, current_decision.target_agent):
+            return False, "acceptance_redispatch_deferred", None
     if (
         role == "reviewer"
         and workspace_source in ("unresolvable_pinned_candidate", "fallback_canonical")
@@ -5094,7 +5103,8 @@ def retry_due_workers(
                 worker["last_error"] = outcome
                 # A started queue record would still reserve the task for the
                 # old attempt when the dispatcher next looks for evidence work.
-                if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed"):
+                if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed",
+                               "acceptance_redispatch_deferred"):
                     finalize_queue_event_record(config, state, worker, "failed", outcome)
         changed = True
     return changed
@@ -6293,10 +6303,12 @@ def _ready_dispatch_must_wait(
     task: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
     agent_name: str,
-    busy_task_ids: set[str],
+    busy_task_ids: set[str] | None = None,
 ) -> bool:
-    """Preemption and enqueue must respect the same task locks and retry timers."""
-    if str(task.get("status") or "").lower() == "acceptance" and task_id in busy_task_ids:
+    """Share the timer across preemption, enqueue and delivery. At delivery
+    original_task_available checks ownership without counting this event itself.
+    """
+    if busy_task_ids and task_id in busy_task_ids and str(task.get("status") or "").lower() == "acceptance":
         return True
     # Only hash tasks with an unexpired wait. New evidence can end it early.
     return redispatch_is_deferred(
