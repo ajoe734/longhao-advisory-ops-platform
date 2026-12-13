@@ -79,12 +79,15 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
     def scheduled_acceptance_retry(self, role):
         if role == "owner":
             task = acceptance_task()
-            request = self.request(task, "codex2", "acceptance_ready_dispatch")
+            reason = "acceptance_ready_dispatch"
             workspace = (self.root / "uat", task["candidate_branch"], "dev", "existing_worktree")
         else:
             task = requested_task()
-            request = self.request(task)
+            reason = "review_ready_dispatch"
             workspace = (self.root / "reviews", task["candidate_sha"], "dev", "existing_review_worktree")
+        # Real queue events carry a projection, not the full board or its CI fields.
+        event = build_dispatch_event(task, task[role], reason, {task["id"]: task})
+        request = self.request(event["task"], event["target_agent"].lower(), event["reason"])
         state = {"workers": {}}
         with (mock.patch.object(runtime, "load_status", return_value={"tasks": [task]}),
               mock.patch.object(runtime, "ensure_task_brief"),
@@ -118,8 +121,35 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 self.assertEqual(meta["dispatch_role"], role)
                 self.assertEqual(meta["dispatch_access"], "evidence_only")
                 self.assertEqual(meta["dispatch_merge_sha"], task["merge_sha"])
+                self.assertEqual(meta["dispatch_candidate_sha"], task["candidate_sha"])
+                self.assertEqual(meta["dispatch_candidate_generation"], task["candidate_generation"])
                 self.assertFalse(runtime.retry_due_workers(self.config, state, {}, due))
                 self.assertEqual(deliver.call_count, 2)
+
+    def test_parent_id_alone_cannot_bypass_acceptance_exclusion(self):
+        for role in ("owner", "reviewer"):
+            with self.subTest(role=role), self.scheduled_acceptance_retry(role) as (_, state, _, deliver, _):
+                parent = state["workers"]["first"]
+                request = runtime.request_for_worker(self.config, parent)
+                started, error, _ = runtime.start_worker_for_request(
+                    self.config, state, {}, request, queue_event_id=parent["queue_event_id"],
+                    attempt_count=2, event_id_for_log=None, parent_run_id=parent["run_id"],
+                    delivery_mode_override="file_inbox", activity_type="worker_fallback_started")
+                self.assertFalse(started)
+                self.assertEqual(error, "dispatch_original_task_active")
+                self.assertEqual((parent["status"], deliver.call_count), ("retry_backoff", 1))
+
+    def test_due_acceptance_retry_still_defers_under_resource_pressure(self):
+        for role in ("owner", "reviewer"):
+            with self.subTest(role=role), self.scheduled_acceptance_retry(role) as (_, state, due, deliver, _):
+                state["resource_guard"] = {"memory_pressure_some_avg10": 90}
+                self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+                parent = state["workers"]["first"]
+                self.assertEqual((parent["status"], deliver.call_count), ("retry_backoff", 1))
+                state["resource_guard"].clear()
+                resume = datetime.fromisoformat(parent["next_retry_at"].replace("Z", "+00:00"))
+                self.assertTrue(runtime.retry_due_workers(self.config, state, {}, resume))
+                self.assertEqual((parent["status"], deliver.call_count), ("retried", 2))
 
     def test_acceptance_retry_cannot_displace_another_worker_or_backoff_sibling(self):
         for role in ("owner", "reviewer"):
@@ -139,7 +169,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
 
     def test_acceptance_retry_rechecks_parent_after_workspace_io(self):
         for role in ("owner", "reviewer"):
-            for change in ({"status": "running"}, {"queue_event_id": "replacement"}, {"run_id": "replacement"}):
+            for change in ({"status": "running"}, {"queue_event_id": "replacement"}, {"run_id": "replacement"},
+                           {"task_id": "other"}, {"agent_id": "other"}):
                 with self.subTest(role=role, change=change), self.scheduled_acceptance_retry(role) as (
                         _, state, due, deliver, provision):
                     parent = state["workers"]["first"]
@@ -151,15 +182,21 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
     def test_acceptance_retry_requires_current_evidence_and_dispatch_gates(self):
         for role in ("owner", "reviewer"):
             replacement = {**requested_task()["acceptance_review_request"], "request_id": "replacement"}
-            for change in ({"merge_sha": "a" * 40}, {"acceptance_review_request": replacement},
-                           {"dispatch_hold_reason": "operator"}, {"external_gate": True},
-                           {"reviewed_sha": "a" * 40}, {"ci_status": "failure"}):
+            changed = "dispatch_acceptance_review_changed"
+            candidate_error = "dispatch_candidate_changed" if role == "reviewer" else changed
+            for change, error in (
+                    ({"merge_sha": "a" * 40}, changed), ({"acceptance_review_request": replacement}, changed),
+                    ({"dispatch_hold_reason": "operator"}, changed), ({"external_gate": True}, changed),
+                    ({"reviewed_sha": "a" * 40}, changed), ({"ci_status": "failure"}, changed),
+                    ({"candidate_sha": "a" * 40}, candidate_error), ({"candidate_generation": "new"}, candidate_error),
+                    ({role: "Gemini"}, "dispatch_role_contract_changed"),
+                    ({"eligible_agents": {"owner": [], "reviewer": []}}, "dispatch_role_contract_changed")):
                 with self.subTest(role=role, change=change), self.scheduled_acceptance_retry(role) as (
                         task, state, due, deliver, _):
                     task.update(change)
                     self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
                     parent = state["workers"]["first"]
-                    self.assertEqual((parent["status"], parent["last_error"]), ("failed", "dispatch_acceptance_review_changed"))
+                    self.assertEqual((parent["status"], parent["last_error"]), ("failed", error))
                     self.assertEqual(deliver.call_count, 1)
 
     def test_unchanged_evidence_wait_survives_reload_and_new_evidence_wakes_immediately(self):

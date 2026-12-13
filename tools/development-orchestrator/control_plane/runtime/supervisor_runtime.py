@@ -2233,16 +2233,19 @@ def start_worker_for_request(
         # Rotation and fallback also use parent_run_id. Only retry_due_workers
         # supplies the actual attempt whose backoff has expired.
         workers = state.get("workers") or {}
-        if due_retry_parent is not None:
-            if (not parent_run_id or workers.get(parent_run_id) is not due_retry_parent
-                    or due_retry_parent.get("run_id") != parent_run_id
-                    or due_retry_parent.get("status") != "retry_backoff"
-                    or due_retry_parent.get("task_id") != request.task_id
-                    or due_retry_parent.get("agent_id") != agent["id"]
-                    or not queue_event_id or due_retry_parent.get("queue_event_id") != queue_event_id):
-                return False
-        return not any(worker is not due_retry_parent and worker.get("task_id") == request.task_id
-                       and is_active_worker(worker) for worker in workers.values())
+        if due_retry_parent is not None and (
+            not parent_run_id or workers.get(parent_run_id) is not due_retry_parent
+            or due_retry_parent.get("run_id") != parent_run_id
+            or due_retry_parent.get("status") != "retry_backoff"
+            or due_retry_parent.get("task_id") != request.task_id
+            or due_retry_parent.get("agent_id") != agent["id"]
+            or not queue_event_id or due_retry_parent.get("queue_event_id") != queue_event_id
+        ):
+            return False
+        return not any(
+            worker is not due_retry_parent and worker.get("task_id") == request.task_id and is_active_worker(worker)
+            for worker in workers.values()
+        )
 
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
@@ -2286,8 +2289,9 @@ def start_worker_for_request(
                 acceptance_review_dispatch = True
             if acceptance_owner_dispatch or acceptance_review_dispatch:
                 evidence_snapshot = acceptance_review_snapshot(task)
-                if due_retry_parent is not None and (
-                        evidence_snapshot is None or evidence_snapshot != acceptance_review_snapshot(snapshot_task)):
+                # The queued task carries source identity. Only the live board
+                # can confirm that CI still permits evidence-only access.
+                if due_retry_parent is not None and evidence_snapshot is None:
                     return False, "dispatch_acceptance_review_changed", None
                 if evidence_snapshot:
                     request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=task["merge_sha"])
