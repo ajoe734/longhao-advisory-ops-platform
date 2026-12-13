@@ -30,11 +30,22 @@ class PublicationPort(Protocol):
     def get(self, tenant_id: str, publication_id: str) -> PublicationSnapshot: ...
 
 
+    def permits(self, tenant_id: str, publication_id: str, customer_id: str, entitlement_id: str) -> bool: ...
+
+
 class FakePublicationPort:
     is_fake = True
 
     def __init__(self) -> None:
         self._snapshots: dict[tuple[str, str], PublicationSnapshot] = {}
+        self._guards: dict[tuple[str, str], Callable[[str, str], bool]] = {}
+
+    def guard(self, tenant_id: str, publication_id: str, check: Callable[[str, str], bool]) -> None:
+        self._guards[tenant_id, publication_id] = check
+
+    def permits(self, tenant_id: str, publication_id: str, customer_id: str, entitlement_id: str) -> bool:
+        check = self._guards.get((tenant_id, publication_id))
+        return check(customer_id, entitlement_id) if check else (tenant_id, publication_id) in self._snapshots
 
     def register(self, tenant_id: str, snapshot: PublicationSnapshot) -> None:
         self._snapshots[(tenant_id, snapshot.publication_id)] = snapshot

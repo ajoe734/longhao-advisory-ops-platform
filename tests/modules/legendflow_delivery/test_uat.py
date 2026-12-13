@@ -445,7 +445,7 @@ def test_uat_m09_010_correction_links_replacement_delivery_to_original_either_or
     original_a = _only_message(env)
     replacement_a = "50000000-0000-0000-0000-000000000005"
     correct(PUBLICATION_X, replacement_a, "60000000-0000-0000-0000-000000000005", "e2100000-0000-0000-0000-000000000001")
-    seed_publication(env, publication_id=replacement_a, report_version_id="60000000-0000-0000-0000-000000000005", body_sha256="c" * 64)
+    seed_publication(env, publication_id=replacement_a, recipient_id="30000000-0000-0000-0000-000000000005", report_version_id="60000000-0000-0000-0000-000000000005", body_sha256="c" * 64)
     dispatch(env, replacement_a)
     linked_a = env["repository"].read(
         lambda state: next(m for (t, _), m in state.deliveries.items() if t == TENANT and m.publication_id == replacement_a)
@@ -462,7 +462,7 @@ def test_uat_m09_010_correction_links_replacement_delivery_to_original_either_or
         lambda state: next(m for (t, _), m in state.deliveries.items() if t == TENANT and m.publication_id == original_publication_b)
     )
     replacement_b = "50000000-0000-0000-0000-000000000007"
-    seed_publication(env, publication_id=replacement_b, report_version_id="60000000-0000-0000-0000-000000000007", recipient_id="30000000-0000-0000-0000-000000000006", customer_id=MEMBER_B, entitlement_id="40000000-0000-0000-0000-000000000006", body_sha256="e" * 64)
+    seed_publication(env, publication_id=replacement_b, report_version_id="60000000-0000-0000-0000-000000000007", recipient_id="30000000-0000-0000-0000-000000000007", customer_id=MEMBER_B, entitlement_id="40000000-0000-0000-0000-000000000006", body_sha256="e" * 64)
     dispatch(env, replacement_b)  # dispatched BEFORE the correction event
     correct(original_publication_b, replacement_b, "60000000-0000-0000-0000-000000000007", "e2100000-0000-0000-0000-000000000002")
     linked_b = env["repository"].read(
@@ -638,3 +638,30 @@ def test_delivery_trace_preserves_each_receipt_and_provider_evidence(m09, operat
     assert [row["state"] for row in item["receipts"]] == ["accepted", "sent", "delivered", "read"]
     with pytest.raises(ConflictError):
         send_receipt(m09, dict(body, delivery_id=str(uuid4())), idempotency_key=str(uuid4()), nonce=uuid4().hex)
+
+
+def test_changed_exclusive_binding_blocks_queued_send_and_access(m09, member_a):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    m09["publications"].guard(TENANT, PUBLICATION_X, lambda customer, entitlement: False)
+    job, = m09["service"].lease_jobs("worker", TENANT)
+    assert m09["service"].process_job("worker", TENANT, job.id).result == "suppressed"
+    with pytest.raises(ForbiddenError):
+        m09["service"].request_member_report_access(member_a, REPORT_VERSION_X)
+
+
+def test_rejected_retry_preserves_original_delivery_key(m09):
+    set_entitlement(m09)
+    seed_publication(m09)
+    dispatch(m09)
+    initial = _only_message(m09)
+    key = initial.provider_idempotency_key
+    m09["channel_send"].queue(key, SendOutcome("rejected", error_code="temporary"), SendOutcome("accepted", "retried"))
+    for expected in ("failed", "accepted"):
+        job, = m09["service"].lease_jobs("worker", TENANT)
+        assert m09["service"].process_job("worker", TENANT, job.id).result == expected
+        m09["clock"].advance(30)
+    dispatch(m09)
+    final = _only_message(m09)
+    assert (final.id, final.provider_idempotency_key, final.provider_message_ref) == (initial.id, key, "retried")

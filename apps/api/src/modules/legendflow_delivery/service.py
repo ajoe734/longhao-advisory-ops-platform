@@ -114,6 +114,7 @@ class _JobPrep:
     fingerprint: str | None = None
     idempotency_key: str | None = None
     content_sha256: str | None = None
+    publication_id: str | None = None
     message_status: str | None = None
     customer_id: str | None = None
 
@@ -688,8 +689,7 @@ class LegendflowDeliveryService:
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "content_expired", reason_code)
                 error = ConflictError("message content has expired and cannot be redriven", code="content_expired_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
-            entitlement = self.entitlements.current(context.tenant_id, message.entitlement_id)
-            if entitlement.customer_id != message.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES or entitlement.valid_until <= now:
+            if not self._currently_entitled(message, context.tenant_id, now):
                 self._audit(state, context, "redrive_delivery_event", "dispatch_job", job.id, job.version, correlation_id, "denied", "entitlement_not_active", reason_code)
                 error = ConflictError("entitlement is not currently active and cannot be redriven", code="entitlement_not_active_cannot_redrive")
                 return _Outcome({}, error.status, "dispatch_job", job.id, job.version, error)
@@ -751,7 +751,11 @@ class LegendflowDeliveryService:
                         continue
                     try:
                         entitlement = self.entitlements.current(tenant_id, recipient.entitlement_id)
-                        entitled = entitlement.customer_id == recipient.customer_id and entitlement.state in _ACTIVE_ENTITLEMENT_STATES and entitlement.valid_until > now
+                        entitled = (
+                            entitlement.customer_id == recipient.customer_id
+                            and entitlement.state in _ACTIVE_ENTITLEMENT_STATES and entitlement.valid_until > now
+                            and self.publications.permits(tenant_id, publication_id, recipient.customer_id, recipient.entitlement_id)
+                        )
                         decision_id = entitlement.decision_id
                     except DependencyUnavailableError:
                         entitled, decision_id = False, None
@@ -888,6 +892,7 @@ class LegendflowDeliveryService:
 
             return _JobPrep(
                 None, message_id=message.id, entitlement_id=message.entitlement_id, channel=message.channel,
+                publication_id=message.publication_id,
                 fingerprint=fingerprint, idempotency_key=message.provider_idempotency_key,
                 content_sha256=message.rendered_sha256, message_status=message.status, customer_id=message.customer_id,
             )
@@ -910,7 +915,9 @@ class LegendflowDeliveryService:
 
             return self.repository.atomic(unavailable)
 
-        if entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES or entitlement.valid_until <= now:
+        if (entitlement.customer_id != prep.customer_id or entitlement.state not in _ACTIVE_ENTITLEMENT_STATES
+                or entitlement.valid_until <= now
+                or not self.publications.permits(tenant_id, prep.publication_id, prep.customer_id, prep.entitlement_id)):
 
             def revoked(state: StoreState) -> JobOutcome:
                 job = state.jobs.get((tenant_id, job_id))
@@ -1179,7 +1186,9 @@ class LegendflowDeliveryService:
             status = self.entitlements.current(tenant_id, message.entitlement_id)
         except DependencyUnavailableError:
             return False
-        return status.customer_id == message.customer_id and status.state in _ACTIVE_ENTITLEMENT_STATES and status.valid_until > now
+        return (status.customer_id == message.customer_id and status.state in _ACTIVE_ENTITLEMENT_STATES
+                and status.valid_until > now and self.publications.permits(
+                    tenant_id, message.publication_id, message.customer_id, message.entitlement_id))
 
     @staticmethod
     def _feed_item(projection: PublicationProjection) -> dict[str, Any]:

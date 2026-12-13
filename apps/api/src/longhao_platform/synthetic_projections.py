@@ -313,12 +313,18 @@ def project_validated_candidate_to_m07(world: SyntheticWorld, envelope: dict[str
 def project_signed_report_to_m08(world: SyntheticWorld, envelope: dict[str, Any]) -> None:
     """Bind the tenant's exact verified package to one immutable subscription cut."""
     from modules.publication.audience import resolve_signed_audience
+    from modules.report_signature.domain import canonical_hash
 
     payload = envelope["payload"]
     bundles = world.service("M08", "report_bundles")
     report_id = payload["report_version_id"]
     report = _read(world, "M07", lambda state: state.versions.get((world.tenant_id, report_id)))
     if (not bundles or not report or report.status != "signed" or report.signature_id != payload["signature_id"]
+            or canonical_hash(report.bundle_manifest) != report.bundle_manifest_sha256
+            or report.decision_scope != report.bundle_manifest.get("decision_scope")
+            or report.audience_policy != report.bundle_manifest["audience_policy"]
+            or report.channel_texts != report.bundle_manifest["channel_texts"]
+            or report.recommendation_version_ids != report.bundle_manifest["recommendation_version_ids"]
             or report.bundle_manifest_sha256 != payload["bundle_manifest_sha256"]
             or report.report_content_sha256 != payload["report_content_sha256"]):
         return
@@ -398,6 +404,17 @@ def project_publication_to_m09(world: SyntheticWorld, envelope: dict[str, Any]) 
         published_at=publication.published_at or publication.created_at,
         valid_until=publication.valid_until,
     ))
+    if report.decision_scope and report.decision_scope["portfolio_kind"] == "member":
+        from modules.publication.audience import resolve_signed_audience
+
+        def authorized(customer_id, entitlement_id):
+            current = resolve_signed_audience(world, report)
+            return current is not None and any(
+                c.eligible and (c.customer_id, c.entitlement_id) == (customer_id, entitlement_id)
+                for c in current.candidates
+            )
+
+        publications.guard(world.tenant_id, publication_id, authorized)
     from uuid import UUID, uuid5
     snapshot = _read(world, "M08", lambda state: state.snapshots[world.tenant_id, publication.audience_snapshot_id])
     stopped = [
