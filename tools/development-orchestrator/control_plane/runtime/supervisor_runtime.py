@@ -2221,12 +2221,32 @@ def start_worker_for_request(
     attempt_count: int,
     event_id_for_log: str | None,
     parent_run_id: str | None = None,
+    due_retry_parent: dict[str, Any] | None = None,
     retry_count: int = 0,
     delivery_mode_override: str | None = None,
     activity_type: str = "worker_started",
     activity_message: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     agent = agent_config_for(config, request.agent_id)
+
+    def original_task_available() -> bool:
+        # Rotation and fallback also use parent_run_id. Only retry_due_workers
+        # supplies the actual attempt whose backoff has expired.
+        workers = state.get("workers") or {}
+        if due_retry_parent is not None and (
+            not parent_run_id or workers.get(parent_run_id) is not due_retry_parent
+            or due_retry_parent.get("run_id") != parent_run_id
+            or due_retry_parent.get("status") != "retry_backoff"
+            or due_retry_parent.get("task_id") != request.task_id
+            or due_retry_parent.get("agent_id") != agent["id"]
+            or not queue_event_id or due_retry_parent.get("queue_event_id") != queue_event_id
+        ):
+            return False
+        return not any(
+            worker is not due_retry_parent and worker.get("task_id") == request.task_id and is_active_worker(worker)
+            for worker in workers.values()
+        )
+
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
     # A retry can retain metadata from an earlier phase. Derive access anew.
@@ -2264,12 +2284,15 @@ def start_worker_for_request(
                 if (current_request is None or review_request != current_request or decision is None
                         or decision.reason.value != request.reason or decision.target_agent != target):
                     return False, "dispatch_acceptance_review_changed", None
-                if any(w.get("task_id") == request.task_id and is_active_worker(w)
-                       for w in (state.get("workers") or {}).values()):
+                if not original_task_available():
                     return False, "dispatch_original_task_active", None
                 acceptance_review_dispatch = True
             if acceptance_owner_dispatch or acceptance_review_dispatch:
                 evidence_snapshot = acceptance_review_snapshot(task)
+                # The queued task carries source identity. Only the live board
+                # can confirm that CI still permits evidence-only access.
+                if due_retry_parent is not None and evidence_snapshot is None:
+                    return False, "dispatch_acceptance_review_changed", None
                 if evidence_snapshot:
                     request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=task["merge_sha"])
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
@@ -2373,8 +2396,7 @@ def start_worker_for_request(
                 or current_decision.target_agent != request.metadata["dispatch_agent"]
                 or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, role)):
             return False, "dispatch_acceptance_review_changed", None
-        if any(w.get("task_id") == request.task_id and is_active_worker(w)
-               for w in (state.get("workers") or {}).values()):
+        if not original_task_available():
             return False, "dispatch_original_task_active", None
     if (
         role == "reviewer"
@@ -4999,6 +5021,7 @@ def retry_due_workers(
             attempt_count=int(worker.get("attempt_count", 0)) + 1,
             event_id_for_log=worker.get("queue_event_id"),
             parent_run_id=worker["run_id"],
+            due_retry_parent=worker,
             retry_count=int(worker.get("retry_count", 0)),
             activity_type="worker_retried",
             activity_message=f"Worker retry launched after backoff from {worker['run_id']}",
