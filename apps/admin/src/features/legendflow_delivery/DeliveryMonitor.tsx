@@ -87,7 +87,7 @@ export function DeliveryMonitor({
                   <td>{delivery.provider_message_ref ?? "未提供"}</td>
                   <td>{delivery.last_error_code ?? "—"}</td>
                   <td>
-                    <button onClick={() => onSelect(delivery)}>查看原始回執與對帳
+                    <button title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
                     </button>
                   </td>
                 </tr>
