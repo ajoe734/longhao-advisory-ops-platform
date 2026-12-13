@@ -4,6 +4,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from longhao_platform.types import PlatformError
+from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, ServiceCapabilityGate
 from modules.kyc_suitability.domain import utc_now, wire_time
 
 from .domain import MatchingInputs
@@ -61,10 +62,17 @@ class Workspace:
 
 
 class MatchingService:
-    def __init__(self, repository, sources: MatchingInputs, clock=utc_now):
+    def __init__(self, repository, sources: MatchingInputs, *, service_capabilities: ServiceCapabilityGate, clock=utc_now):
         self.repository = repository
         self.sources = sources
+        self.service_capabilities = service_capabilities
         self.clock = clock
+
+    def _check_display(self, tenant_id, *, required=True):
+        allowed = self.service_capabilities.permits(tenant_id, MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+        if required and not allowed:
+            raise PlatformError(403, "COMPANY_CAPABILITY_NOT_APPROVED", "目前無法展示模型組合。")
+        return allowed
 
     def _inputs(self, subject):
         inputs = self.sources.read(*subject)
@@ -73,6 +81,7 @@ class MatchingService:
         return inputs
 
     def get(self, subject, *, member=False, run_version=None):
+        self._check_display(subject[0])
         inputs = self.sources.read(*subject) if member else self._inputs(subject)
         if not inputs.exists:
             return self._pending(member)
@@ -139,6 +148,8 @@ class MatchingService:
 
     def subscription_input(self, tenant_id, customer_id, handoff_id):
         """UC04 owner reads exact eligible selections and fixed prices at its own acceptance boundary."""
+        if not handoff_id or not self._check_display(tenant_id, required=False):
+            return None
         subject = (tenant_id, customer_id)
         inputs = self.sources.read(*subject)
         workspace = self.repository.read(lambda state: state.matching_workspaces.get(subject))
@@ -205,13 +216,17 @@ class MatchingService:
         receipt = (actor_id, mode, key)
 
         def run(state):
+            # Receipts can contain approved descriptions, prices and a handoff ID.
+            # A previous success is never authority to disclose them again.
+            exit_action = mode == "member" and payload[0] in {"decline", "resume"}
+            display = self._check_display(subject[0], required=not exit_action)
             inputs = self._inputs(subject)
             workspace = state.matching_workspaces.setdefault(subject, Workspace())
             if receipt in workspace.receipts:
                 previous, response = workspace.receipts[receipt]
                 if previous != payload:
                     raise PlatformError(409, "matching_idempotency_conflict", "此重試鍵已用於其他操作。")
-                return response, True
+                return response if display else self._exit_view(response), True
             if workspace.version != expected:
                 raise PlatformError(412, "matching_version_conflict", "匹配版本已更新，請重新載入。")
             now = self.clock()
@@ -219,10 +234,15 @@ class MatchingService:
             act(workspace, live, now)
             workspace.activity.append((workspace.version, actor_id, payload[0], now))
             response = self._view(workspace, live, member=mode == "member")
+            if not display:
+                response = self._exit_view(response)
             workspace.receipts[receipt] = (payload, response)
             return response, False
 
         return self.repository.atomic(run)
+
+    def _exit_view(self, response):
+        return self._pending(member=True) | {"version": response["version"], "declined": response["declined"]}
 
     def _close_handoff(self, tenant_id, workspace):
         handoff_id = workspace.pending_handoff

@@ -149,6 +149,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
           "Idempotency-Key": idempotencyKey("portfolio-matching") },
         body: JSON.stringify({ action }),
       });
+      if (response.status === 401 || response.status === 403) setView(null);
       setView(await readResponse<MatchingView>(response));
     } catch (failure) {
       setError(describe(failure));

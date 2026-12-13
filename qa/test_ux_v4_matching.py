@@ -14,7 +14,9 @@ from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import seed_app
 from longhao_platform.synthetic_world import existing_world
+from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION, SERVICE_ACTIVATION
 from modules.matching.domain import Listing, Offer
+from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 
 
 MEMBER = "/api/v1/member/portfolio-matching"
@@ -35,8 +37,15 @@ class TwoTenantAuthenticator(SyntheticAuthenticator):
 
 
 @pytest.fixture
-def scenario():
-    runtime = PlatformRuntime.bootstrap(authenticator=TwoTenantAuthenticator())
+def authority():
+    current = CompanyAuthorityFixture()
+    current.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+    return current
+
+
+@pytest.fixture
+def scenario(authority):
+    runtime = PlatformRuntime.bootstrap(authenticator=TwoTenantAuthenticator(), company_approvals=authority)
     app = create_app(runtime)
     with TestClient(app) as client:
         readiness = client.get("/health/ready")
@@ -108,7 +117,7 @@ def catalog(summary, now):
     return listings, offers
 
 
-def test_comparison_is_deterministic_and_member_projection_is_minimal(scenario, schema):
+def test_comparison_is_deterministic_and_member_projection_is_minimal(scenario, schema, authority):
     client, world, summary = scenario
     first, second = summary["customers"]
     path = staff_path(first)
@@ -145,7 +154,12 @@ def test_comparison_is_deterministic_and_member_projection_is_minimal(scenario, 
     assert client.get(MEMBER, headers=auth("member-b")).json()["candidates"] == []
     assert client.get(path, headers=auth("member-b")).status_code == 403
     assert client.get(path, headers=auth("sales")).status_code == 403
-    assert client.get(path, headers=auth(REVIEWER, "qa-other-tenant ")).status_code == 404
+    other = auth(REVIEWER, "qa-other-tenant ")
+    assert client.get(path, headers=other).status_code == 403
+    approval = authority.rows[MODEL_SIGNAL_SUBSCRIPTION]
+    authority.rows[MODEL_SIGNAL_SUBSCRIPTION] = replace(approval, tenant_id=OTHER_TENANT)
+    assert client.get(path, headers=other).status_code == 404
+    authority.rows[MODEL_SIGNAL_SUBSCRIPTION] = approval
     assert client.get(staff_path(second), headers=auth(REVIEWER)).json()["evaluation_version"] is None
 
     world.service("M03", "matching_inputs").set_catalog(reversed(listings), reversed(offers))
@@ -155,6 +169,72 @@ def test_comparison_is_deterministic_and_member_projection_is_minimal(scenario, 
     ready_profile(client, world, first, markets={"US", "JP"})
     world.tick()
     assert client.get(path, headers=auth(REVIEWER)).json()["evaluation_version"] == staff["evaluation_version"] + 1
+
+
+@pytest.mark.parametrize("loss", ["withdrawn", "activation_only", "unavailable"])
+def test_display_is_rechecked_before_reads_replays_and_handoff(scenario, authority, schema, loss):
+    client, world, summary = scenario
+    first, second = summary["customers"]
+    path = staff_path(first)
+    ready_profile(client, world, first)
+    world.service("M03", "matching_inputs").set_catalog(*catalog(summary, datetime.now(timezone.utc)))
+    initial = client.get(path, headers=auth(REVIEWER))
+
+    def evaluate():
+        return command(client, path + "/evaluations", REVIEWER, initial, {"action": "evaluate"}, key="staff-eval")
+
+    assert evaluate().json()["candidates"]
+    member = client.get(MEMBER, headers=auth("member-a"))
+
+    def choice(view, action, key):
+        refs = ["model-a"] if action == "select" else []
+        return command(client, MEMBER + "/selection", "member-a", view, {"action": action, "portfolio_refs": refs}, key=key)
+
+    declined = choice(member, "decline", "first-decline")
+    resumed = choice(declined, "resume", "first-resume")
+    assert resumed.json()["candidates"]
+    selected = choice(resumed, "select", "first-select")
+    handoff = selected.json()["handoff_id"]
+    lookup = world.service("M03", "matching").subscription_input
+    assert lookup(world.tenant_id, first["customer_id"], handoff)
+    assert lookup(world.tenant_id, second["customer_id"], handoff) is None
+
+    if loss == "withdrawn":
+        authority.rows.clear()
+    elif loss == "activation_only":
+        authority.approve(MODEL_SIGNAL_SUBSCRIPTION, SERVICE_ACTIVATION)
+    else:
+        authority.unavailable = True
+    # No worker tick or cache invalidation should be necessary.
+    assert lookup(world.tenant_id, first["customer_id"], handoff) is None
+    history = {"evaluation_version": initial.json()["evaluation_version"]}
+    for response in (
+        client.get(MEMBER, headers=auth("member-a")),
+        client.get(path, headers=auth(REVIEWER)),
+        client.get(path, headers=auth(REVIEWER), params=history),
+        evaluate(),
+        command(client, path + "/evaluations", REVIEWER, selected, {"action": "evaluate"}),
+        choice(resumed, "select", "first-select"),
+        choice(selected, "select", "new-select"),
+    ):
+        assert response.status_code == 403 and response.json()["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+        assert "model-a" not in response.text and handoff not in response.text
+
+    replay = choice(declined, "resume", "first-resume")
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    released = choice(selected, "decline", "release-selection")
+    reopened = choice(released, "resume", "reopen-selection")
+    for response in (replay, released, reopened):
+        body = validated(response, schema, "PortfolioMatchingMemberView")
+        assert body["candidates"] == [] and body["handoff_id"] is None and body["state"] == "needs_review"
+    assert released.json()["declined"] and not reopened.json()["declined"]
+    assert choice(reopened, "select", "blocked-first").status_code == 403
+    authority.unavailable = False
+    authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+    assert client.get(path, headers=auth(REVIEWER), params=history).status_code == 200
+    assert lookup(world.tenant_id, first["customer_id"], handoff) is None
+    replacement = choice(reopened, "select", "blocked-first").json()["handoff_id"]
+    assert replacement != handoff and lookup(world.tenant_id, first["customer_id"], replacement)
 
 
 def test_handoff_uses_fixed_prices_and_counts_confirmed_subscription_separately(scenario, schema):
