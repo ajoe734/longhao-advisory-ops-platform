@@ -233,11 +233,11 @@ class ContractsEntitlementsService:
             raise NotFoundError("contract package was not found")
         if package.state != "approved":
             raise ValidationError("only an approved package may be signed", code="package_not_approved")
-        if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "customer_display"):
-            raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
         service_codes = (*package.service_codes, *(item["service_code"] for item in application.service_selections))
         if not self._capabilities_available(context.tenant_id, service_codes, CUSTOMER_DISPLAY):
             raise NotFoundError("package was not found")
+        if self.subscription_terms_guard and not self.subscription_terms_guard(application, package_version_id, "customer_display"):
+            raise ConflictError("subscription terms cannot be verified", code="subscription_terms_unavailable")
         if package.package_sha256 != package_sha256:
             raise ValidationError("package_sha256 does not match the approved package", code="package_hash_mismatch", field_name="package_sha256")
         if not self.evidence.exists(context.tenant_id, consent_id):

@@ -4,7 +4,7 @@ import { idempotencyKey } from "../../shell/runtime";
 import { request, SubscriptionApiError, type Progress } from "./api";
 
 const labels: Record<string, string> = {
-  pending: "待處理", verified: "已驗證", passed: "通過", failed: "未通過", accepted: "已承接", rejected: "拒絕",
+  withdrawn: "已放棄", draft: "草稿", pending: "待處理", verified: "已驗證", passed: "通過", failed: "未通過", accepted: "已承接", rejected: "拒絕",
   changes_requested: "待補件", locked: "尚未開通", active: "已開通", closed: "已關閉", unknown: "待查原回執",
   acknowledged: "已收到合成回執", confirmed: "已確認", effective: "已生效",
 };
@@ -25,10 +25,10 @@ export function ProgressPanel({ id, fetcher, member }: { id: string; fetcher: ty
     request<Progress>(fetcher, "/subscriptions" + path).then(result => {
       if (active) setProgress(result.value);
     }).catch(failure => {
-      if (active && !(failure instanceof SubscriptionApiError && failure.status === 404)) setError(describe(failure));
+      if (active && (member || !(failure instanceof SubscriptionApiError && failure.status === 404))) setError(describe(failure));
     });
     return () => { active = false; };
-  }, [fetcher, path, reload]);
+  }, [fetcher, path, reload, member]);
 
   if (!progress) return <ActionError error={error} />;
   const invoke = async (action: () => Promise<void>) => {
@@ -62,11 +62,12 @@ export function ProgressPanel({ id, fetcher, member }: { id: string; fetcher: ty
     <ActionError error={error} />
     <button type="button" onClick={() => setReload(value => value + 1)}>重新查詢</button>
     <dl>
+      <dt>申辦狀態</dt><dd>{label(progress.state)}</dd>
       <dt>方案成交總額</dt><dd>{progress.fixed_total ? progress.fixed_total.amount + " " + progress.fixed_total.currency : "待核定"}</dd>
       <dt>客簽</dt><dd>{label(progress.customer_signature.state)} {progress.customer_signature.at}</dd>
       <dt>KYC</dt><dd>{label(progress.checks.kyc)}</dd>
       <dt>適合度</dt><dd>{label(progress.checks.suitability)}</dd>
-      <dt>業務檢核</dt><dd>{label(progress.checks.business_clearance)}</dd>
+      <dt>AML 業務准入</dt><dd>{label(progress.checks.business_clearance)}</dd>
       <dt>公司承接</dt><dd>{label(progress.company_acceptance)}</dd>
       <dt>契約生效</dt><dd>{progress.contract_id ?
         <a href={"#/contracts/" + progress.contract_id}>{label(progress.contract_state ?? "pending")}</a> : "待處理"} {progress.effective_at}</dd>

@@ -256,8 +256,16 @@ class Subscriptions:
         """Used by the existing M02 signing and company acceptance handlers."""
         record = self.records.get((app.tenant_id, app.id))
         if record is None:
-            return all(row["service_code"].strip().lower() not in RESTRICTED_CODES
-                       and not row["offer_version"].startswith("ux4-fixed-") for row in app.service_selections)
+            # Preserve the pre-UC04 annual demo package used by compliance.
+            # Its fixed terms cannot be used to quote arbitrary model offers.
+            if any(row["service_code"].strip().lower() in RESTRICTED_CODES for row in app.service_selections):
+                package = self._read("M02", lambda state: state.packages.get((app.tenant_id, package_id)))
+                legacy = dict(PLANS["standard_member"].selection(), service_code="MODEL_SIGNAL_SUBSCRIPTION",
+                              offer_version="offer-2026.11")
+                return (package is not None and package_id == app.package_version_id
+                        and package.package_code == "ADVISORY-STD" and package.version_label == "2026.11"
+                        and legacy["service_code"] in package.service_codes and app.service_selections == (legacy,))
+            return all(not row["offer_version"].startswith("ux4-fixed-") for row in app.service_selections)
         plan = PLANS[record.plan_id]
         live = self._read("M01", lambda state: state.applications.get((app.tenant_id, app.id)))
         if live is None or live.version != app.version or live.state in {"withdrawn", "rejected"}:

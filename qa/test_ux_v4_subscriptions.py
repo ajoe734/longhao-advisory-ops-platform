@@ -75,7 +75,7 @@ class SubscriptionSeeder(synthetic_seed.Seeder):
         return super().call(persona, method, path, body, **kwargs)
 
 
-def model_checkout(platform, refs):
+def prepare_catalog(platform):
     s, authority, _, active = platform
     for capability in CAPABILITIES:
         authority.approve(capability, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
@@ -90,12 +90,17 @@ def model_checkout(platform, refs):
     _ = s.call("compliance-reviewer", "POST", f"/contract-packages/{package.body['id']}/approval",
                       {"decision": "approve", "reason_code": "terms_reviewed"}, etag=package.etag)
 
-    ready_profile(s.client, s.world, active)
+    ready_profile(s.client, s.world, active, markets={"US"})
     listings, offers = catalog({"configuration": {"package_id": package.body["id"]}}, s.now)
     offers = tuple(replace(row, service_code=MODEL_SIGNAL_SUBSCRIPTION, amount="1200.00",
                            billing_interval="month", term_months=1) for row in offers)
     s.service("M03", "matching_inputs").set_catalog(listings, offers)
     s.world.tick()
+
+
+def model_checkout(platform, refs):
+    prepare_catalog(platform)
+    s, _, _, active = platform
     path = "/member/portfolio-matching"
     view = s.call("member-a", "GET", path)
     assert view.body["state"] == "eligible", view.body
@@ -256,7 +261,8 @@ def pay(s, customer, contract_id, application, total):
         s.world.tick()
 
 
-def test_model_signal_payment_and_receipt(platform):
+@pytest.mark.parametrize("delayed", [False, True])
+def test_model_signal_payment_and_receipt(platform, delayed):
     s, _, _, active = platform
     refs = ["model-a", "model-b"]
     initial = model_checkout(platform, refs)
@@ -271,12 +277,26 @@ def test_model_signal_payment_and_receipt(platform):
     assert pending["payment"]["state"] == "pending" and not pending["entitlement"]["active_ids"]
     provider = s.service("M02", "legendflow_subscriptions")
     assert not provider.submissions
+    if delayed:
+        provider.mode = "unknown"
     pay(s, customer, contract, application, "2400.00")
+    if delayed:
+        unknown = s.call("member-a", "GET", path).body
+        assert unknown["legendflow"] == {"state": "unknown", "receipt": None}
+        assert len(provider.submissions) == 1
+        provider.acknowledge(s.world.tenant_id, application, tuple(unknown["entitlement"]["active_ids"]), tuple(refs))
+        s.world.tick()
     result = s.call("member-a", "GET", path).body
     assert result["payment"]["state"] == "confirmed" and result["contract_state"] == "effective"
     assert len(result["entitlement"]["active_ids"]) == 2
     assert result["legendflow"]["receipt"]["portfolio_refs"] == refs
     assert len(provider.submissions) == 1
+    assert s.service("M03", "matching_inputs").subscribed_portfolios(
+        s.world.tenant_id, initial["handoff_id"]) == frozenset(refs)
+    platform[1].rows.clear()
+    hidden = s.call("member-a", "GET", path).body
+    assert hidden["portfolios"] == [] and hidden["legendflow"]["receipt"]["portfolio_refs"] == []
+    assert hidden["entitlement"]["active_ids"] == []
 
 
 def test_reject_upgrade(platform):

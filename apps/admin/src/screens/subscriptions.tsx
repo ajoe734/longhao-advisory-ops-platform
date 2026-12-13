@@ -19,6 +19,6 @@ export function SubscriptionApplicationScreen(props: ScreenProps) {
   const member = props.identity?.actor_type === "customer";
   return <>
     {id && <ProgressPanel key={id + ":" + props.identity?.actor_id} id={id} fetcher={props.fetcher} member={member} />}
-    {!member && <AcceptanceScreen {...props} />}
+    {!member && <AcceptanceScreen key={id + ":" + props.identity?.actor_id} {...props} />}
   </>;
 }
