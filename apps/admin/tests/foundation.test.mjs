@@ -832,13 +832,13 @@ for (const race of [true, false]) {
     const writes = [];
     await mount(t, ["analyst"], "/work", (url, init) => {
       if (url === "/work-items") return Response.json({ items: [{ ...researchItem, review_case_id: "r1",
-        assignee: null, assigned_to_other: false, status: "waiting_person" }] });
+        assignee: "未指派", assigned_to_other: false, status: "waiting_person" }] });
       if (url === "/review-cases/r1/assignment") {
         writes.push(init);
         if (init.headers.get("If-Match") !== '"' + row.version + '"') return stale();
         row = { ...row, version: row.version + 1, state: "assigned", assignee_id: JSON.parse(init.body).assignee_id };
       }
-      if (url.startsWith("/review-cases/r1")) return Response.json(row, { headers: { ETag: '"' + row.version + '"' } });
+      if (url === "/review-cases/r1" || url === "/review-cases/r1/assignment") return Response.json(row, { headers: { ETag: '"' + row.version + '"' } });
       return Response.json({}, { status: 404 });
     }, ["analyst", "research_supervisor"]);
     await until(() => find(".work-item"));

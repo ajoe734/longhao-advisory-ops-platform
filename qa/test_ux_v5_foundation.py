@@ -501,3 +501,43 @@ def test_research_join_requires_both_authorized_sources_and_exact_references():
         page[:] = [case]
         row = research_work(client, "analyst", "c1")
         assert row["assigned_to_other"] and row["review_case_id"] == "r1"
+
+
+@pytest.mark.parametrize("race", [False, True])
+def test_research_self_assignment_uses_queued_version(research_platform, monkeypatch, race):
+    from dataclasses import replace
+    from longhao_platform.app import SyntheticAuthenticator
+    from longhao_platform.synthetic_world import latest_event
+
+    client, world = research_platform
+    with pytest.raises(CandidateReady):
+        publish_research(CandidateSeeder(client, world), instrument="2330")
+    case = latest_event(world, "research.candidate_validated")["payload"]["review_case_id"]
+    path = f"/api/v1/review-cases/{case}"
+    actor = PERSONAS_BY_KEY["analyst"].principal()
+
+    class SupervisorAnalyst(SyntheticAuthenticator):
+        def authenticate(self, request):
+            if request.headers.get("authorization") == "qa-supervising-analyst":
+                return replace(actor, roles=actor.roles | {"research_supervisor"})
+            return super().authenticate(request)
+
+    monkeypatch.setattr(client.app.state.runtime, "authenticator", SupervisorAnalyst())
+    headers = {"Authorization": "qa-supervising-analyst"}
+    queued = client.get(path, headers=headers)
+    assert queued.json()["assignee_id"] is None and queued.headers["etag"] == '"1"'
+    assert "assign_review_case" in queued.json()["allowed_actions"]
+    other = str(PERSONAS_BY_KEY["analyst-2"].id)
+    if race:
+        assigned = client.post(path + "/assignment", headers={
+            **auth("research-supervisor"), "If-Match": '"1"', "Idempotency-Key": "other-assignment",
+        }, json={"assignee_id": other, "reason_code": "external_assignment"})
+        assert assigned.status_code == 200
+    result = client.post(path + "/assignment", headers={
+        **headers, "If-Match": queued.headers["etag"], "Idempotency-Key": "self-assignment",
+    }, json={"assignee_id": str(actor.actor_id), "reason_code": "self_assigned"})
+    assert result.status_code == (412 if race else 200)
+    if race:
+        assert result.json()["code"] == "stale_version"
+    current = client.get(path, headers=headers).json()
+    assert current["version"] == 2 and current["assignee_id"] == (other if race else str(actor.actor_id))

@@ -1,5 +1,5 @@
 import { canReadResearchCandidates } from "../shell/workbench";
-import { confirmImpact } from "../shell/states";
+import { confirmImpact, StatePanel } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useMemo, useState } from "react";
@@ -7,7 +7,7 @@ import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/Decisi
 import { INBOX_PATH, inboxLink } from "../features/decision/view";
 import { CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
-import { FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
+import { M06ApiError, FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
 import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
 import { FetchM07Api, ReportWorkbenchView, SignatureConfirmation, failedState as m07Failed } from "../features/report_signature";
 import type { ReportVersion, ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
@@ -103,14 +103,25 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
     })).catch((failure) => m06Failed<ReviewCaseWorkspaceModel>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
+  const [assigning, setAssigning] = useState(false);
+  const [conflict, setConflict] = useState<ReviewCase | null>(null);
   if (!id) return <IdLookup label="覆核案件 ID" base="/reviews" />;
+  const current = state.kind === "ready" && state.value.case.id === id ? state.value.case : null;
   const assignToMe = async () => {
+    if (!current || current.assignee_id || !identity || assigning || !current.allowed_actions.includes("assign_review_case")) return;
+    setAssigning(true);
+    setError(null);
     try {
-      const current = await api.getReviewCase(id);
-      await api.assignReviewCase(id, current.etag, { assignee_id: identity?.actor_id, reason_code: "self_assigned" }, idempotencyKey("assign_review_case"));
-      setError(null);
+      await api.assignReviewCase(id, `"${current.version}"`, { assignee_id: identity.actor_id, reason_code: "self_assigned" },
+        idempotencyKey("assign_review_case"));
+      setConflict(null);
       reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) {
+      if (failure instanceof M06ApiError && failure.problem.status === 412) {
+        setConflict(current);
+        reload();
+      } else setError(describe(failure));
+    } finally { setAssigning(false); }
   };
   const openConversation = async () => {
     try {
@@ -129,8 +140,13 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
   return (
     <>
       <DecisionReviewOrigin key={id} fetcher={fetcher} reviewId={id} />
-      {state.kind === "ready" && state.value.case.allowed_actions.includes("assign_review_case") &&
-        !state.value.case.assignee_id && <p><button onClick={assignToMe}>指派給我</button></p>}
+      {current && conflict?.id === id && <>
+        <StatePanel kind="changed" viewed={`v${conflict.version}`} current={`v${current.version}`}
+          differences={<p>承辦人：未指派 → {current.assignee_id ?? "未指派"}。階段：{conflict.state} → {current.state}</p>} />
+        <button type="button" onClick={reload}>重新載入案件</button>
+      </>}
+      {current && identity && current.allowed_actions.includes("assign_review_case") && !current.assignee_id &&
+        conflict?.id !== id && <p>案件版本 v{current.version} <button disabled={assigning} onClick={assignToMe}>指派給我</button></p>}
       <ActionError error={error} />
       <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
       <ReviewCaseWorkspaceView
