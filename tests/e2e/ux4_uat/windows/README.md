@@ -3,7 +3,7 @@
 本工具接回 [UX4-UAT 的 PR #97 合併後紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/97#issuecomment-7676512350) 和 [qa/ux4-uat.md 的 B 欄](../../../../qa/ux4-uat.md)。**最多確認四項工作台煙霧斷言與證據完整性。人工看圖、跨模組桌面驗收和原卡兩項登錄仍待辦。**
 
 - 產品只接受 `aac0ca10cd5289f4028e986dd6cdf77168df2b08`。PR #97 的 `42e091fb0cf678e94d8e98531d78f3434486ccea` 即使同樹也不接受。#97 已補 UTC 日界的合成對帳，未交 Windows 桌面回件。
-- 工具版本取本工具所在 checkout 的完整 HEAD，逐檔比對六個 Git 物件。取證和檢查均使用同一份受信任的工具提交。工具 SHA、產品 SHA、工具 PR 合併 SHA 分列，請勿用新 dev 替換。
+- 工具版本取本工具所在 checkout 的完整 HEAD，逐檔比對八個 Git 物件。取證和檢查均使用同一份受信任的工具提交。工具 SHA、產品 SHA、工具 PR 合併 SHA 分列，請勿用新 dev 替換。
 - 沿用 OPS [#93](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/93#issuecomment-7674814304) 的獨立暫存區、失敗留件、清單及人工審圖原則。OPS 原包的版本、五案、52 筆與雙容器檢查不能移作本版結果。
 - 重用產品的 [serve-workbench.py](../../../../apps/admin/tests/serve-workbench.py) 原始播種與 API。依 [workbench.e2e.mjs](../../../../apps/admin/tests/workbench.e2e.mjs) 改接有視窗的已安裝 Edge。原入口固定 Chrome 並自行啟服務，因此不直接呼叫。只有首筆工作清單的 503 由頁面注入，交付 timeout 由原合成 provider 提供。
 
@@ -25,7 +25,7 @@ $LASTEXITCODE
 
 1. `preflight` 核對平台與工具。命令鍵 `node`、`npm` 分別執行版本查詢，`product` 解析固定 commit，`archive` 執行 Git ZIP 匯出並核對 ZIP 的 commit 註記。產品來源不含工具工作樹或其未追蹤檔案。
 2. `venv`、`dependencies` 建立獨立 Python 環境並依產品 pyproject、PyYAML 與 tzdata 安裝。`admin` 執行 npm install --ignore-scripts，`build` 依產品 script 建置。沿用原專案相依條件，未另鎖傳遞依賴。
-3. `fixture` 使用 test、合成身分、記憶體 M05、原 Workbench 同一租戶及全新程序。僅調整 Uvicorn 啟停，以系統分配的獨占 127.0.0.1 埠啟動。沒有產品 URL 參數。`browser` 要求 test、synthetic、14 模組 ready 才啟 Edge，限制同來源、停用服務工作者及阻擋重新導向。Edge 須能回報 Microsoft Edge 完整品牌版本。
+3. `fixture` 使用 test、合成身分、記憶體 M05、原 Workbench 同一租戶及全新程序。人工模式另以 pytest 9.2.0 載入 #97 的 QA helper，追加下述兩案。以系統分配的獨占 127.0.0.1 埠啟動。沒有產品 URL 參數。`browser` 要求 test、synthetic、14 模組 ready 才啟 Edge，限制同來源、停用服務工作者及阻擋重新導向。Edge 須能回報 Microsoft Edge 完整品牌版本。
 4. 讓 Edge 完成自動操作後再碰鍵盤。1440×900、zh-TW 的四張圖依次核對 `WB-retry` 重載後 12 筆、`WB-return` Enter 開啟與跳至主內容再返回原列、`WB-delivery` 未知結果查原筆、`WB-denied` 會員 403。前兩個 Enter 使用程式聚焦，完整 Tab 順序仍須手測。
 5. 煙霧完成後依模式結束或進入人工操作。正常或例外退出時關閉 Edge、以管線 EOF 通知 fixture 結束、必要時終止該子程序樹並清除暫存區。中斷或斷電可能只留最後寫入的部分檔，保留原封目錄和去識別的失敗階段，另開新目錄重跑。
 
@@ -59,7 +59,33 @@ finish
 
 - `open F03 <UUID>` 使用同輪合成評估 ID。其餘畫面用 `open Fxx`。切換角色在管理端「目前身分」或用 open 重新導向，檢查身分及原件 ID。測返回焦點時沿畫面連結操作，勿用 open 取代返回。重複 capture 同一 ID 會依序存多張圖。
 - `fail ID`、`skip ID` 保留現況並使該輪非零退出，後拍不能洗掉失敗。用 `finish` 收尾。原型導覽只可 show，請在原卡報告另附原型實測。禁止用產品截圖代替導覽。
-- Workbench seed 只準備煙霧所需的合成世界。它沒有自動把 C、T、跨午夜、查詢中撤權或各受限案例灌入桌面。遇到缺核定、角色、資料或無法觸發的狀態，記缺口及對應既有測試，維持未驗，勿繞過產品閘門。切換不同種子跑出的結果不得拼作同一條成功流程。
+- 純煙霧模式沿用原 Workbench。人工模式也沒有灌入完整 C、T 或各受限案例。遇到缺核定、角色、資料或無法觸發的狀態，記缺口及對應既有測試，維持未驗，勿繞過產品閘門。切換不同種子跑出的結果不得拼作同一條成功流程。
+
+## UX4-UAT-DEV-2 同輪操演
+
+從 #99 接回 UX4-UAT，工具基準 `88a16db5103f870f33fdc5fbf57e40d974b81a9e`。用上方 `--manual` 等四項煙霧完成。以下各行在原終端依序操作，切換前等待畫面載入、逐圖確認。每輪用全新程序，ID 每次更新。兩案與原工作台共用同一個 app、租戶和角色表。要重做撤權就整輪重跑。
+
+### X6 原件與查原
+
+1. 輸入 `scenario X6`。以合成法遵審查員從 F05 的簽署確認頁核對終端列出的 version、內容與訊息包雜湊、簽署停用。輸入 `capture X6`。不要輸入憑證或重簽。M05 會員示例經接案、補研、主管指派、兩輪覆核及凍結，合資格合成簽署人的一次請求停在回調前。合成供應商第一次逾時由正式查原命令留下 unknown。
+2. 沿頁面查原連結到 F20，找出 signature 那列。先試返回佇列、焦點、移焦與雙容器捲動，再進同筆，核對 related version、先前逾時與回執狀態，`capture X6`。勿先讓其他人查這筆。若資料不足以捲動，記未驗並保留 #93 原門檻。
+3. 按一次「查詢原始結果」。該原鍵進入 fake provider.lookup 才撤除此租戶與會員組合的法遵研究授權。這沿用 #97 recovery 測試的合成授權來源，沒有新增撤權 HTTP 路由或代替 M02 會員撤回。終端核對 actions POST 404，畫面不得殘留詳情、操作或原列。用 `capture X6` 記錄拒絕與返回。再輸入 `scenario X6` 重讀同一版，核對 GET 404 並取圖。若仍可見，輸入 `fail X6`。
+4. `scenario kpi` 以原角色開 F21，核對無權下鑽 Unknown 未解時間並取圖。該角色本來就沒有這項明細權，直接 GET records 為 403。`scenario reviewer` 另以分析覆核員查同期間 Unknown 來源及原件，核對原逾時、無新查詢結果、無新回調。分別 `capture X6`，勿把換角結果算作原角色可讀。
+
+### F21 與 M14
+
+`scenario` 指令列出同輪日期、收款 ID 和批次。D 取啟動 UTC 日往前第三天，避開 Workbench 本日收款。前三個入口以財務操作員設定 module_data 並按套用。確認快照的日期已切換，展開「財務紀錄與分攤依據」，捲到來源時間與 ID。每次用 `capture midnight` 留圖。
+
+|指令|台北期間（迄日不含）或批次|逐筆核對|
+|---|---|---|
+|`scenario before`|D 至 D+1|UTC 15:59:59 即 23:59:59，模型 1200|
+|`scenario after`|D+1 至 D+2|UTC 16:00:00 即次日 00:00:00，標準 36000、專屬 72000，共 108000|
+|`scenario midnight`|D 至 D+2|三個收款 ID 各一次，共 109200，五類合成成本 900.01|
+|`scenario revenue`|在「期間收入認列」逐一輸入 trials 的三個 ID，再查 approved|D 15:59:59Z、16:00:00Z、D+1 00:00:00Z 依序 calculated 1 筆 1142.86、2 筆 35428.57、3 筆 104000。異人核准批次 posted 3 筆 104000，核對總帳索引|
+
+標準與專屬同時生效，專屬排程起日刻意設 D+1。M14 `run_revenue_recognition` 以 UTC 截日比排程，並逐筆比生效時刻。畫面沒有 cutoff_at 欄，按同輪 trials 的 ID 對照。合成 M02 事件進正式 consumer，發票、意向、付款回調、試算與異人核准走 M14 API。實際認列時間是當下核准時間，歷史兩日貢獻應缺值。#97 原三鏈測試單獨核對 103099.99，不能拿來補本輪畫面。跨月政策仍依 qa/ux4-uat.md 待定。
+
+操作完輸入 `finish`。人工 browser.json 的 scenarios 只記合成參照與試算，檢查日期、截點與 ID，無法證明實際點擊或圖面。未拍攝仍為 not_run。沿用下方回件步驟與原卡兩項門檻。
 
 ## 回件檢查與接回原卡
 
@@ -96,3 +122,20 @@ python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_shell.py qa/test_ux_v4_re
 |遠端站台、錯環境|environment、serve_fixture、browser.mjs localOrigin / readiness，test_platform_and_loopback、test_isolated_environment|離線拒絕測試通過。實際 Windows 啟停、Edge 版本與畫面待驗|
 |矩陣、漏項、空清單、無法取代人工|matrix、results、check_smoke，test_expanded_matrix_links_to_the_actual_tests_and_product、test_smoke_is_never_acceptance|核對既有測試及角色、路由、KPI。未宣告 B 欄通過|
 |竄改、缺件、失敗、跳過、中斷|inspect、collect，ReceiptTests、RunnerTests|測試用 PNG、JSON 及前置中斷替身，實際走檢查函式。Linux 離線測試無實體 Edge、無產品 listener|
+
+### UX4-UAT-DEV-2 驗證紀錄
+
+|觸發情境|正式入口與回歸|結果與範圍|
+|---|---|---|
+|#99 缺同輪查原|scenario_fixture.pending_signature、RecoverySources.lookup、M07 authorize_signature_recovery、test_revocation_after_lookup|初版 357dee7 用簽章人讀版本即 404，保留拒絕。改用既有法遵角色，撤前 200，查中及重播 404，僅一次原鍵查詢。aggregate、outbox、簽章與時間線不變。|
+|#99 缺同輪跨日|scenario_fixture.midnight、M14 run_revenue_recognition、ModuleFacts._ledger、test_taipei_periods_and_recognition|走兩段單日與合併期間、三次試算、核准及會員拒絕。未改契約、migration 或核定設定。|
+|原煙霧及版本|test_workbench_survives_extra_seeds、test_receipt.py、inspect_receipt.check_scenarios|TestClient 查工作清單、未知交付及 403。離線拒絕錯版、漏件、混用時點與假通過。Edge、鍵盤及畫面待 Windows。|
+
+候選完整 SHA、命令、退出碼和回歸原始摘要見本工具 dev PR。沿用上方開發驗證命令，另可從固定產品匯出重現三個 TestClient 案例，無需啟動伺服器。
+
+```bash
+w="$PWD/tests/e2e/ux4_uat/windows"
+product=$(mktemp -d)
+git archive aac0ca10cd5289f4028e986dd6cdf77168df2b08 | tar -x -C "$product"
+(cd "$product" && PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q -p no:cacheprovider "$w/test_scenario_fixture.py" --tb=short)
+```

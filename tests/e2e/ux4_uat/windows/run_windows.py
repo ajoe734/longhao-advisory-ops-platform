@@ -50,8 +50,8 @@ def preflight():
             "Clear LONGHAO_* overrides. No existing product URL is accepted.")
 
 
-def serve_fixture():
-    """Venv child. Reuse all Workbench seeding. Adapt only listener allocation and shutdown."""
+def serve_fixture(manual):
+    """Venv child. Reuse all Workbench seeding. Add the two scenarios only for manual capture."""
     import runpy
     import socket
     import threading
@@ -59,6 +59,9 @@ def serve_fixture():
 
     def listen(app, *, host, port, log_config):
         require(host == "127.0.0.1" and port == 0, "unexpected listener")
+        if manual:
+            from scenario_fixture import prepare
+            save(Path("scenarios.json"), prepare(app))
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             sock.bind((host, port))
@@ -128,6 +131,9 @@ def capture(repo, output, env, report, receipt, cases):
     run("venv", sys.executable, "-m", "venv", venv)
     python = venv / "Scripts/python.exe"
     deps = tomllib.loads((repo / "apps/api/pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+    manual = report["mode"] == "manual"
+    if manual:
+        deps.append("pytest==9.2.0")  # #97's QA decision and research helpers
     run("dependencies", python, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
         *deps, "PyYAML==6.0.3", "tzdata==2026.6")
     run("admin", "npm.cmd", "install", "--prefix", "apps/admin", "--ignore-scripts", "--no-package-lock",
@@ -139,7 +145,7 @@ def capture(repo, output, env, report, receipt, cases):
                LONGHAO_ADMIN_ROOT=str(repo / "apps/admin/dist"))
     report["stage"] = "fixture"
     save(receipt, report)
-    server = subprocess.Popen([python, "-B", "-c", "from run_windows import serve_fixture; serve_fixture()"],
+    server = subprocess.Popen([python, "-B", "-c", f"from run_windows import serve_fixture; serve_fixture({manual})"],
                               cwd=repo, env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

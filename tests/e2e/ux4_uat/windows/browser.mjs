@@ -98,15 +98,53 @@ async function smoke(page, origin, record) {
   await record("WB-denied", { identity: "member-a", status: response.status() });
 }
 
-async function manual(page, origin, record) {
+async function scenario(page, origin, key, data) {
+  const { X6, midnight } = data;
+  const [first, second, end] = midnight.dates;
+  const routes = new Map([
+    ["X6", ["compliance-reviewer", "/report-versions/" + X6.version + "/sign"]],
+    ["kpi", ["compliance-reviewer", "/crm/funnel"]],
+    ["reviewer", ["analyst-reviewer", "/crm/funnel"]],
+    ["before", ["finance-operator", "/crm/funnel", first, second]],
+    ["after", ["finance-operator", "/crm/funnel", second, end]],
+    ["midnight", ["finance-operator", "/crm/funnel", first, end]],
+    ["revenue", ["finance-operator", "/finance/revenue"]],
+  ]);
+  if (!routes.has(key)) return console.log("scenario", [...routes.keys()].join(" | "));
+  const [role, path, start, stop] = routes.get(key);
+  console.log(role, path, role === "finance-operator" ? midnight : X6);
+  await page.goto(origin + "/admin/?as=" + role + "#" + path);
+  assert.equal(await page.locator(".identity select").inputValue(), role);
+  if (start) {
+    const controls = page.locator(".analytics-controls");
+    await controls.getByLabel("資料模式").selectOption("module_data");
+    await controls.getByLabel("起始日").fill(start);
+    await controls.getByLabel("結束日（不含）").fill(stop);
+    await controls.getByRole("button", { name: "套用" }).click();
+    console.log(start, "至", stop, "（不含）。等待快照更新後展開財務紀錄與分攤依據。");
+  }
+}
+
+async function manual(page, origin, record, scenarios) {
   const plan = JSON.parse(readFileSync("plan.json", "utf8"));
+  const recovery = "/api/v1/operations/recovery/" + scenarios.X6.signature;
+  const paths = new Set([recovery, recovery + "/actions", "/api/v1/report-versions/" + scenarios.X6.version]);
+  page.on("response", response => {
+    const path = new URL(response.url()).pathname;
+    if (paths.has(path)) console.log("X6", response.request().method(), path, response.status());
+  });
   const input = createInterface({ input: process.stdin });
   input.on("SIGINT", () => input.close());
+  console.log("scenario X6 | scenario before | scenario after | scenario midnight | scenario revenue");
   console.log("show ID | open F01 | capture ID | fail ID | skip ID | finish");
   try {
     for await (const line of input) {
       if (line.trim() === "finish") return;
       const [action, id, param, extra] = line.trim().split(/\s+/);
+      if (action === "scenario" && !param) {
+        await scenario(page, origin, id, scenarios);
+        continue;
+      }
       if (extra || !Object.hasOwn(plan, id) || (param && !(action === "open" && id === "F03"
           && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(param)))) {
         console.log("Unknown case. Use run_windows.py --list for IDs.");
@@ -205,7 +243,11 @@ async function main(origin, folder, mode) {
       console.log(name);
     };
     await smoke(page, origin, capture);
-    if (mode === "manual") await manual(page, origin, capture);
+    if (mode === "manual") {
+      evidence.scenarios = JSON.parse(readFileSync("scenarios.json", "utf8"));
+      save();
+      await manual(page, origin, capture, evidence.scenarios);
+    }
     assert.ok(!unhealthy && !page.isClosed());
     assert.ok(evidence.manual.every(row => row.state === "captured"));
     evidence.outcome = "finished";
