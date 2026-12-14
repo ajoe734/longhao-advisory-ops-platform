@@ -18,6 +18,11 @@ const root = createRoot(document.querySelector("main"));
 const bridge = spawn("python3", ["apps/admin/tests/subscription_bridge.py"], { stdio: ["pipe", "pipe", "inherit"] });
 const exit = new Promise(resolve => bridge.on("close", resolve));
 const lines = createInterface({ input: bridge.stdout })[Symbol.asyncIterator]();
+// jsdom has no layout. Record scroll requests and leave viewport checks to Edge.
+const scrolls = [];
+window.HTMLElement.prototype.scrollIntoView = function (options) {
+  scrolls.push([this.id, options.block]);
+};
 const posts = [];
 globalThis.fetch = async (path, options = {}) => {
   const headers = Object.fromEntries(new Headers(options.headers));
@@ -46,11 +51,15 @@ try {
   await until(() => button("選擇模型訊號訂閱"));
   const lookup = document.querySelector(".lookup input");
   fill(lookup, "   ");
+  button("開啟").focus();
   button("開啟").click();
   const lookupError = () => document.getElementById(lookup.getAttribute("aria-describedby"));
   await until(lookupError);
   assert.match(lookupError().textContent, /請輸入訂閱申辦 ID/);
   assert.equal(window.location.hash, "");
+  const lookupFocused = document.activeElement === lookup;
+  const lookupErrorId = lookupError().id;
+  lookup.blur();
   fill(lookup, "application-1");
   await until(() => !lookupError());
   button("開啟").click();
@@ -64,6 +73,9 @@ try {
   models()[1].click();
   await until(() => document.body.textContent.includes("每月合計 2400.00 TWD"));
   const preceding = document.querySelector("fieldset input");
+  // Edge drops focus to BODY when the submitting fieldset becomes disabled.
+  document.activeElement.blur();
+  assert.equal(document.activeElement, document.body);
   fill(preceding, "bad-contract");
   button("建立申辦").click();
   const alert = () => document.querySelector('[role="alert"]');
@@ -75,26 +87,43 @@ try {
   assert.equal(preceding.getAttribute("aria-invalid"), "true");
   assert.equal(document.getElementById(preceding.getAttribute("aria-describedby")), alert());
 
+  assert.deepEqual({
+    lookupFocused, precedingFocused: document.activeElement === preceding, scrolls,
+  }, {
+    lookupFocused: true, precedingFocused: true,
+    scrolls: [[lookupErrorId, "center"], ["preceding-contract-error", "center"]],
+  });
+
+  fill(preceding, "still-invalid");
+  await until(() => !alert());
+  button("建立申辦").click();
+  lookup.focus();
+  await until(alert);
+  assert.equal(posts[2].status, 422);
+  assert.equal(document.activeElement, lookup);
+  assert.equal(scrolls.length, 2);
+
   const unknown = "12345678-1234-4234-8234-123456789abc";
   fill(preceding, " " + unknown + " ");
   await until(() => !alert());
   button("建立申辦").click();
   await until(alert);
-  assert.equal(posts[2].body.preceding_contract_id, unknown);
-  assert.equal(posts[2].status, 404);
+  assert.equal(posts[3].body.preceding_contract_id, unknown);
+  assert.equal(posts[3].status, 404);
   assert.match(alert().textContent, /preceding_contract_unavailable：找不到可升級的現有契約。（[0-9a-f-]+）/);
   assert.notEqual(preceding.getAttribute("aria-invalid"), "true");
 
   fill(preceding, "   ");
+  await until(() => !alert());
   button("建立申辦").click();
   await until(() => window.location.hash.startsWith("#/applications/"));
   assert.deepEqual(posts[0].body, { action: "select", portfolio_refs: ["model-a", "model-b"] });
   assert.match(posts[0].headers["if-match"], /^"\d+"$/);
-  assert.equal(posts[3].status, 201);
-  assert.equal(posts[3].body.preceding_contract_id, null);
+  assert.equal(posts[4].status, 201);
+  assert.equal(posts[4].body.preceding_contract_id, null);
   assert.ok(posts[1].body.handoff_id);
-  assert.equal(posts[3].body.handoff_id, posts[1].body.handoff_id);
-  assert.equal(new Set(posts.slice(1).map(post => post.headers["idempotency-key"])).size, 3);
+  assert.equal(posts[4].body.handoff_id, posts[1].body.handoff_id);
+  assert.equal(new Set(posts.slice(1).map(post => post.headers["idempotency-key"])).size, 4);
   assert.deepEqual(Object.keys(posts[1].body).sort(), ["handoff_id", "plan_id", "preceding_contract_id"]);
   root.render(createElement(SCREENS["UI-04"], { ...props, path: window.location.hash.slice(1), template: "/applications/:id" }));
   await until(() => button("放棄本次申辦"));
@@ -102,9 +131,9 @@ try {
   assert.ok(button("建立契約客簽"));
   button("放棄本次申辦").click();
   await until(() => document.body.textContent.includes("已放棄"));
-  assert.match(posts[4].headers["if-match"], /^"\d+"$/);
+  assert.match(posts[5].headers["if-match"], /^"\d+"$/);
   assert.ok(posts.every(post => post.headers["idempotency-key"]));
-  assert.deepEqual(posts.map(post => post.status), [200, 422, 404, 201, 200]);
+  assert.deepEqual(posts.map(post => post.status), [200, 422, 422, 404, 201, 200]);
   const { request } = await import("../src/features/subscriptions/api.ts");
   const { describe } = await import("../src/screens/common.tsx");
   await assert.rejects(request(props.fetcher, "/subscriptions/applications", {

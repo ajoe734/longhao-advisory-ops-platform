@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { ActionError, describe } from "../../screens/common";
 import { idempotencyKey, navigate } from "../../shell/runtime";
 import { request, SubscriptionApiError, type MatchingChoice, type Plan, type Progress } from "./api";
@@ -14,6 +14,7 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
   const [selected, setSelected] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [precedingError, setPrecedingError] = useState<string | null>(null);
+  const precedingInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState<{ request: string; key: string } | null>(null);
 
@@ -26,6 +27,15 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
     });
     return () => { active = false; };
   }, [fetcher]);
+
+  useLayoutEffect(() => {
+    const input = precedingInput.current;
+    if (busy || !precedingError || !input) return;
+    // Disabling the fieldset can leave focus on BODY. Respect moves to another form.
+    if (document.activeElement !== document.body && !input.form?.contains(document.activeElement)) return;
+    input.focus({ preventScroll: true });
+    document.getElementById("preceding-contract-error")?.scrollIntoView?.({ block: "center" });
+  }, [busy, precedingError]);
 
   const execute = async (action: () => Promise<void>) => {
     setBusy(true);
@@ -106,9 +116,9 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
       <h3>訂閱申辦 · {choice.title}</h3>
       <fieldset disabled={busy}>
         <label>原契約 ID（僅升級填寫）
-          <input value={preceding} aria-invalid={!!precedingError}
+          <input ref={precedingInput} value={preceding} aria-invalid={!!precedingError}
             aria-describedby={precedingError ? "preceding-contract-error" : undefined}
-            onChange={event => { setPreceding(event.target.value); setPrecedingError(null); }} />
+            onChange={event => { setPreceding(event.target.value); setPrecedingError(null); setError(null); }} />
         </label>
         {precedingError && <p id="preceding-contract-error" role="alert" className="action-error">{precedingError}</p>}
         {choice.plan_id === "model_signal" && matching && <section>
