@@ -180,6 +180,8 @@ test("single role landing pages follow source permissions", async t => {
     assert.ok(visible(path), role);
     assert.equal(visible("/catalog"), ["product_operator", "compliance_supervisor"].includes(role), role);
     assert.equal(visible("/aml/cases"), false);
+    assert.equal(visible("/research/candidates"), ["analyst", "analyst_reviewer"].includes(role));
+    assert.equal(visible("/research/candidates/decision-inbox"), false);
     if (role === "member") assert.equal(document.querySelectorAll(".workspace-nav a").length, 1);
   }
 });
@@ -407,9 +409,7 @@ function decisionReads(requests) {
     }
     const row = cases.find(item => url === "/decision-cases/" + item.id);
     if (row) return Response.json({ id: row.id, state: row.state, allowed_actions: ["take"],
-      event: { ...row, evidence: [], before: [], after: [] }, changes: [row.primary_change].map(change => ({
-        ...change, instrument: row.instrument,
-      })), conflicts: [], timeline: [], eligible_analysts: [], formal_research: [],
+      event: { ...row, evidence: [], before: [], after: [] }, changes: [{ ...row.primary_change, instrument: row.instrument }], conflicts: [], timeline: [], eligible_analysts: [], formal_research: [],
     }, { headers: { ETag: '"1"' } });
     return Response.json({ code: "unavailable" }, { status: url.endsWith("/denied") ? 403 : 404 });
   };
@@ -448,3 +448,42 @@ test("decision source links select only the requested case across hash changes a
   assert.deepEqual(requests.filter(url => url.startsWith("/decision-cases/")),
     ["second", "first", "denied", "missing"].map(id => "/decision-cases/" + id));
 });
+
+for (const role of ["marketing", "sales", "sales_supervisor"]) {
+  test("company pool card and action bar respect " + role, async t => {
+    const requests = [];
+    const readonly = role === "marketing";
+    const pool = { ...item, work_type: "company_pool", status: "in_progress", assigned_to_other: false,
+      title: readonly ? "公司名單摘要（唯讀）" : "CRM 待辦：call",
+      next_step: readonly ? "僅供查閱" : "call", open_path: readonly ? "/crm/worklists" : "/ownership/pool" };
+    await mount(t, [role], "/work", url => {
+      requests.push(url);
+      if (url === "/work-items") return Response.json({ items: [pool] });
+      if (url.includes("policies")) return Response.json({ policy_version: "1" });
+      return Response.json({ items: [] });
+    });
+    await until(() => find(".work-actions"));
+    if (readonly) {
+      assert.ok(!find("article > button, .work-actions button"));
+      assert.match(find(".work-actions").textContent, /唯讀/);
+      assert.doesNotMatch(find(".work-layout").textContent, /call|認領/);
+      location.hash = "/ownership/pool";
+      await until(() => find('[data-state="denied"]'));
+      assert.deepEqual(requests, ["/work-items"]);
+      return;
+    }
+    for (const selector of ["article > button", ".work-actions button"]) {
+      await until(() => find(selector));
+      requests.length = 0;
+      find(selector).click();
+      await until(() => document.body.textContent.includes("公司 Pool 目前沒有客戶"));
+      assert.equal(location.hash, "#/ownership/pool");
+      const expected = ["/ownership/company-pool?limit=50"];
+      if (role === "sales_supervisor") expected.push("/ownership/company-pool-policies/current");
+      assert.deepEqual(requests.sort(), expected.sort());
+      assert.equal(Boolean(find("#policy-preview-title")), role === "sales_supervisor");
+      location.hash = "/work";
+      await until(() => find(".work-actions"));
+    }
+  });
+}

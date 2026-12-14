@@ -106,3 +106,55 @@ def test_catalog_stale_request_changes_is_still_permitted_after_product_review(c
     now = current()
     assert now["version"] == 2 and "request_changes" in now["allowed_actions"]
     assert review(catalog_client, record_id, 2, "research-supervisor", "request_changes", "fresh").status_code == 200
+
+
+def test_decision_and_pool_workbench_read_boundaries(monkeypatch):
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+    from qa.test_ux_v4_shell import auth, read, seed_company_pool
+
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime)) as client:
+        def status(actor, path):
+            return client.get("/api/v1/" + path, headers=auth(actor)).status_code
+
+        assert status("research-supervisor", "research-candidates") == 403
+        assert status("marketing", "decision-cases") == 403
+        for actor in ("analyst", "analyst-reviewer", "research-supervisor"):
+            if actor != "research-supervisor":
+                assert status(actor, "research-candidates") == 200
+            cases = read(client, actor, "/api/v1/decision-cases")["items"]
+            path = "/api/v1/decision-cases/" + cases[1]["id"]
+            detail = read(client, actor, path)
+            assert detail["id"] == cases[1]["id"]
+            assert status("marketing", path.removeprefix("/api/v1/")) == 403
+            assert status(actor, f"decision-cases/{uuid4()}") == 404
+
+        customer, foreign = uuid4(), uuid4()
+        seed_company_pool(runtime, SYNTHETIC_TENANT_ID, customer)
+        seed_company_pool(runtime, uuid4(), foreign)
+        for actor in ("sales", "sales-supervisor", "marketing"):
+            rows = read(client, actor, "/api/v1/crm/worklists")["items"]
+            source, = [row for row in rows if row["customer_id"] == str(customer)]
+            assert source["worklist"] == "company_pool"
+            items = read(client, actor)["items"]
+            assert str(foreign) not in str(items)
+            item, = [row for row in items if row["work_item_id"] == "crm:" + source["id"]]
+            pool = status(actor, "ownership/company-pool?limit=50")
+            policy = status(actor, "ownership/company-pool-policies/current")
+            # No approved policy in this fixture. Only the supervisor reaches the lookup.
+            assert policy == (404 if actor == "sales-supervisor" else 403)
+            if actor == "marketing":
+                assert source["allowed_actions"] == [] and pool == 403
+                assert item["open_path"] == "/crm/worklists"
+                assert "唯讀" in item["title"] and "call" not in item["next_step"]
+            else:
+                assert pool == 200 and item["open_path"] == "/ownership/pool"
+                assert "set_next_action" in source["allowed_actions"]
+        assert status("analyst", "crm/worklists") == 403
+        assert str(customer) not in str(read(client, "analyst")["items"])

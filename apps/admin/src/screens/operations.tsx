@@ -1,3 +1,5 @@
+import { StatePanel } from "../shell/states";
+import { canReadCompanyPool } from "../shell/workbench";
 import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
@@ -117,15 +119,16 @@ function SalesFunnel({ fetcher, identity }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M11
-export function CompanyPoolScreen({ fetcher, identity }: ScreenProps) {
+export function CompanyPoolScreen(props: ScreenProps) {
+  if (!canReadCompanyPool(props.identity)) {
+    return <StatePanel kind="denied" title="公司名單限業務或業務主管查閱" reference="M11" />;
+  }
+  return <CompanyPoolContent {...props} />;
+}
+
+function CompanyPoolContent({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
-  const [preview, setPreview] = useState<M11View<PoolEvaluationResult>>({ kind: "empty", message: "選擇政策版本與基準時間後試算。" });
-  const [policy] = useViewState<M11View<CompanyPoolPolicyVersion>>(
-    () => api.getCurrentCompanyPoolPolicy().then((result) => ({ kind: "ready" as const, value: result.value }))
-      .catch((failure) => m11Failed<CompanyPoolPolicyVersion>(failure)),
-    { kind: "loading" }, [api],
-  );
   const [state, reload] = useViewState<M11View<PoolEntry[]>>(
     () => api.listCompanyPool({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
       : { kind: "empty" as const, message: "公司 Pool 目前沒有客戶。" }).catch((failure) => m11Failed<PoolEntry[]>(failure)),
@@ -138,13 +141,24 @@ export function CompanyPoolScreen({ fetcher, identity }: ScreenProps) {
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
+  return <><ActionError error={error} /><CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} />
+    {identity?.roles.includes("sales_supervisor") && <CompanyPoolPolicy api={api} />}</>;
+}
+
+function CompanyPoolPolicy({ api }: { api: FetchM11Api }) {
+  const [preview, setPreview] = useState<M11View<PoolEvaluationResult>>({ kind: "empty", message: "選擇政策版本與基準時間後試算。" });
+  const [policy] = useViewState<M11View<CompanyPoolPolicyVersion>>(
+    () => api.getCurrentCompanyPoolPolicy().then((result) => ({ kind: "ready" as const, value: result.value }))
+      .catch((failure) => m11Failed<CompanyPoolPolicyVersion>(failure)),
+    { kind: "loading" }, [api],
+  );
   const runPreview = async (policyVersion: string, asOf: string) => {
     try {
       const result = await api.evaluateCompanyPool({ as_of: asOf, policy_version: policyVersion, dry_run: true }, idempotencyKey("evaluate_company_pool"));
       setPreview({ kind: "ready", value: result.value });
     } catch (failure) { setPreview(m11Failed<PoolEvaluationResult>(failure)); }
   };
-  return <><ActionError error={error} /><CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} /><PolicyPreview policyState={policy} state={preview} onPreview={runPreview} /></>;
+  return <PolicyPreview policyState={policy} state={preview} onPreview={runPreview} />;
 }
 
 export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {

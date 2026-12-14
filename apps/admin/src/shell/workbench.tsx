@@ -188,6 +188,10 @@ const filters: Record<Filter, string> = {
 // Queries can contain identifiers. Keep them out of URLs and web storage.
 const searches = new WeakMap<DevIdentity, string>();
 
+export function canReadCompanyPool(identity: DevIdentity | null) {
+  return identity?.roles.some(role => role === "sales" || role === "sales_supervisor") ?? false;
+}
+
 export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identity: DevIdentity | null }) {
   const identityKey = identity?.key ?? "anonymous";
   const initialContext = useMemo(() => loadContext(identityKey), [identityKey]);
@@ -258,9 +262,14 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     setSelected(null);
     preserveWorkListContext(identityKey, next, null, order);
   };
-  const open = (item: WorkItem) => {
-    preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
-    navigate(item.open_path);
+  const openAction = (item: WorkItem) => {
+    if (item.work_type === "company_pool" && (item.open_path === "/crm/worklists" || !canReadCompanyPool(identity))) {
+      return undefined;
+    }
+    return () => {
+      preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
+      navigate(item.open_path);
+    };
   };
   const reload = () => setRequest(value => value + 1);
   if (!identity || state.kind === "loading") return <StatePanel kind="loading" title="正在載入我的工作" />;
@@ -301,28 +310,31 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
         updated={updated} clear={() => update("all", "source", "")} /> :
         <div className="work-layout">
           <div className="work-items" aria-label="角色工作清單">
-            {visible.map(item => <article className="work-item" key={item.work_item_id} tabIndex={-1} id={item.work_item_id}>
-              <header><span className="work-type">{item.workspace}・{item.work_type}</span>
-                <span className={`badge priority-${item.priority}`}>{statusLabel(item.status)}</span></header>
-              <h3><button type="button" aria-pressed={item === current} onClick={() => setSelected(item.work_item_id)}>{item.title}</button></h3>
-              <dl>
-                <div><dt>來源</dt><dd>{item.source}</dd></div><div><dt>對象</dt><dd>{item.subject}</dd></div>
-                <div><dt>原因</dt><dd>{item.reason}</dd></div><div><dt>負責人</dt><dd>{item.assignee}</dd></div>
-                <div><dt>期限</dt><dd>{dueAt(item.due_at)}</dd></div><div><dt>下一步</dt><dd>{item.next_step}</dd></div>
-              </dl>
-              {item.safe_recovery && <p>{item.safe_recovery}</p>}
-              <button type="button" onClick={() => open(item)}>開啟工作</button>
-            </article>)}
+            {visible.map(item => {
+              const open = openAction(item);
+              return <article className="work-item" key={item.work_item_id} tabIndex={-1} id={item.work_item_id}>
+                <header><span className="work-type">{item.workspace}・{item.work_type}</span>
+                  <span className={`badge priority-${item.priority}`}>{statusLabel(item.status)}</span></header>
+                <h3><button type="button" aria-pressed={item === current} onClick={() => setSelected(item.work_item_id)}>{item.title}</button></h3>
+                <dl>
+                  <div><dt>來源</dt><dd>{item.source}</dd></div><div><dt>對象</dt><dd>{item.subject}</dd></div>
+                  <div><dt>原因</dt><dd>{item.reason}</dd></div><div><dt>負責人</dt><dd>{item.assignee}</dd></div>
+                  <div><dt>期限</dt><dd>{dueAt(item.due_at)}</dd></div><div><dt>下一步</dt><dd>{item.next_step}</dd></div>
+                </dl>
+                {item.safe_recovery && <p>{item.safe_recovery}</p>}
+                {open && <button type="button" onClick={open}>開啟工作</button>}
+              </article>;
+            })}
           </div>
           <WorkDetails key={current.work_item_id} item={current}
-            open={() => open(current)} summary={state.value.team_summary} />
+            open={openAction(current)} summary={state.value.team_summary} />
         </div>}
     </section>
   );
 }
 
 function WorkDetails({ item, open, summary }: {
-  item: WorkItem; open: () => void; summary?: WorklistResponse["team_summary"];
+  item: WorkItem; open?: () => void; summary?: WorklistResponse["team_summary"];
 }) {
   const other = item.status !== "completed" && item.assigned_to_other;
   const request = {
@@ -350,8 +362,8 @@ function WorkDetails({ item, open, summary }: {
     <details className="work-drawer" onKeyDown={event => {
       if (event.key === "Escape") event.currentTarget.open = false;
     }}><summary>查看本案上下文</summary><aside className="panel">{context}</aside></details>
-    <ActionBar primary={{ label: other ? "查看權責狀態" :
+    <ActionBar primary={open && { label: other ? "查看權責狀態" :
       ["waiting_external", "unknown_external_result"].includes(item.status) ? "查看原筆" : "開啟工作", run: open }}
-      condition="僅可開啟授權範圍內的工作" />
+      condition="此摘要為唯讀，須具備業務權限及來源授權才能開啟工作" />
   </div>;
 }
