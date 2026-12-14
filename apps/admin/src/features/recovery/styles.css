@@ -6,6 +6,7 @@
 .recovery-counts dt { font-size: .82rem; }
 .recovery-counts dd { font-size: 1.4rem; font-weight: 700; margin: .3rem 0 0; }
 .recovery-filters, .recovery-pagination, .recovery-actions, .recovery-actions form, .recovery-detail-title { display: flex; flex-wrap: wrap; align-items: end; gap: .7rem; }
+.recovery-filters label, .recovery-actions label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .recovery-detail-title { justify-content: space-between; align-items: center; }
 .recovery-actions { margin-top: .8rem; }
 .recovery-scroll { overflow: auto; margin-top: .65rem; }
