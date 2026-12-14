@@ -1,3 +1,5 @@
+import { useDraft } from "../shell/drafts";
+import { StatePanel, confirmImpact } from "../shell/states";
 import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ActionError, describe, IdLookup, type ScreenProps } from "./common";
@@ -65,25 +67,39 @@ function PaymentLookup({ fetcher, draft }: { fetcher: typeof fetch; draft?: bool
   </section>;
 }
 
-function FinanceCommandForm({ children, label, run }: {
+function FinanceCommandForm({ children, label, run, draftKey, impact }: {
+  draftKey?: string;
+  impact?: Parameters<typeof confirmImpact>[0];
   children: ReactNode; label: string; run: (body: FormData) => Promise<unknown>;
 }) {
   const [error, setError] = useState<string | null>(null);
+  const [draft, saveDraft] = useDraft(draftKey ?? label);
   const [busy, setBusy] = useState(false);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const body = new FormData(event.currentTarget);
+    if (impact && !confirmImpact(impact)) return;
     setBusy(true);
     setError(null);
     try {
       await run(body);
+      saveDraft("");
     } catch (failure) {
       setError(describe(failure));
     } finally {
       setBusy(false);
     }
   };
-  return <form onSubmit={submit}>
+  return <form onSubmit={submit} onChange={event => {
+    if (draftKey) saveDraft(JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))));
+  }} ref={form => {
+    if (!form || !draftKey || !draft || busy) return;
+    const saved: Record<string, string> = JSON.parse(draft);
+    for (const field of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input[name], select[name]")) {
+      const value = saved[field.name];
+      if (typeof value === "string") field.value = value;
+    }
+  }}>
     <ActionError error={error} />
     <fieldset disabled={busy}>{children}<button type="submit">{label}</button></fieldset>
   </form>;
@@ -129,7 +145,7 @@ export function FinanceReconciliationScreen({ fetcher }: ScreenProps) {
         {source.statement_line ? <StatementDetails line={source.statement_line} /> : <p>無清算來源索引。</p>}
         {source.original_payment && <PaymentDetails trace={source.original_payment} />}
         {source.item.allowed_actions.includes("resolve_reconciliation_item") &&
-          <FinanceCommandForm key={source.item.id} label="儲存差異覆核" run={async form => {
+          <FinanceCommandForm key={source.item.id} draftKey={`resolution:${source.item.id}:${record.etag}`} label="儲存差異覆核" run={async form => {
             const paymentId = String(form.get("payment")).trim();
             await financeRequest(fetcher, path + "/resolution", {
               etag: record.etag, key: idempotencyKey("resolve_reconciliation_item"),
@@ -169,7 +185,7 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
     <h2>退款 {id}</h2>
     <button onClick={reload}>重查進度</button>
     <ActionError error={error} />
-    {!refund && !error && <p role="status">載入退款中…</p>}
+    {!refund && !error && <StatePanel kind="loading" title="載入退款中…" />}
     {refund && <>
       <dl>
         <dt>目前進度</dt><dd>{refundStates[refund.state]}</dd>
@@ -178,6 +194,10 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         <dt>原付款</dt><dd>{refund.original_payment_id}</dd>
         <dt>外部退款編號／確認時間</dt><dd>{refund.provider_refund_ref ?? "—"} ／ {refund.confirmed_at ?? "待確認"}</dd>
       </dl>
+      {refund.state === "submitted" && <StatePanel kind="pending" request={refund.provider_refund_ref ?? id}
+        owner={refund.prepared_by} sent="未提供" last="未提供" next="等待 PSP 回執或重查原單" query={reload} />}
+      {refund.state === "reconciliation_required" && <StatePanel kind="unknown" request={refund.provider_refund_ref ?? id}
+        owner={refund.prepared_by} sent="未提供" last="未提供" guidance="請查核原付款。" query={reload} />}
       {unknown && <p><a href="#/operations/jobs">前往作業與事件查原單</a></p>}
       <AllocationTable rows={refund.allocations} />
       {impact && <>
@@ -198,7 +218,7 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         </table>}
         {refund.confirmed_at && <RefundCommissionLedger fetcher={fetcher} id={id} canAdjust={false} />}
       </>}
-      {refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm label="送出覆核決定" run={async form => {
+      {refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm key={refund.version} draftKey={`approval:${id}:${refund.version}`} label="送出覆核決定" run={async form => {
         await financeRequest(fetcher, path + "/approval", {
           body: { decision: form.get("decision"), reason_code: form.get("reason"), evidence_asset_ids: [form.get("evidence")] },
           key: idempotencyKey("approve_refund"), etag: record.etag,
@@ -210,7 +230,10 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         <label>覆核證據 ID <input name="evidence" required /></label>
       </FinanceCommandForm>}
       {refund.state === "approved" && refund.allowed_actions.includes("execute_refund") &&
-        <FinanceCommandForm label="向 PSP 送出已核准退款" run={async () => {
+        <FinanceCommandForm label="向 PSP 送出已核准退款" impact={{
+          subject: `退款 ${id}・原付款 ${refund.original_payment_id}`, version: refund.version,
+          amount: money(refund.approved_amount), effective: "待 PSP 確認", consequence: "向 PSP 提交退款，結果未明前請勿重送",
+        }} run={async () => {
           await financeRequest(fetcher, path + "/execution", {
             body: { approval_record_id: id, original_payment_id: refund.original_payment_id,
               provider_idempotency_key: "refund:" + id, last_provider_status: "not_submitted" },

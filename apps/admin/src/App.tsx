@@ -1,3 +1,4 @@
+import { StatePanel } from "./shell/states";
 import { Drafts } from "./shell/drafts";
 import { useEffect, useMemo, useState } from "react";
 import { currentPath, fetchReadiness, matchScreen, screens, type Readiness } from "./platform";
@@ -47,6 +48,7 @@ export function App() {
   const location = useHashPath();
   const [path = "/work", search] = location.split("?", 2);
   const [loadState, setLoadState] = useState<LoadState>({kind: "loading"});
+  const [retry, setRetry] = useState(0);
   const [identities, identity, chooseIdentity] = useDevIdentity();
   const drafts = useMemo(() => new Map<string, string>(), [identity]);
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
@@ -68,7 +70,7 @@ export function App() {
         }
       });
     return () => controller.abort();
-  }, []);
+  }, [retry]);
 
   const moduleStatus =
     selected?.moduleId === "SHARED" || loadState.kind !== "loaded"
@@ -120,7 +122,7 @@ export function App() {
               <h2>工作區</h2>
               {workspaces.map((workspace) => (
                 workspace.path ? (
-                  <a data-frames={workspace.frames?.join(" ")} title={workspace.frames?.join("、")} href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : undefined} key={workspace.key}>
+                  <a data-frames={workspace.frames?.join(" ")} title={workspace.frames?.join("、")} href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : selected?.workspace === workspace.key ? "location" : undefined} key={workspace.key}>
                     {workspace.label}
                   </a>
                 ) : (
@@ -164,10 +166,11 @@ export function App() {
           )}
           {isWorkHome && <Workbench key={identity?.key} fetcher={fetcher} identity={identity} />}
           {selected && loadState.kind === "loading" && (
-            <section className="panel" aria-busy="true"><h3>模組狀態</h3><p>載入中…</p></section>
+            <StatePanel kind="loading" title="模組狀態" />
           )}
           {selected && loadState.kind === "error" && (
-            <section className="panel error" role="alert"><h3>無法載入</h3><p>這不是空資料。參考代碼：{loadState.reference}</p></section>
+            <StatePanel kind="failed" title="無法載入模組狀態" reference={loadState.reference}
+              retry={() => { setLoadState({kind: "loading"}); setRetry(n => n + 1); }} />
           )}
           {selected && loadState.kind === "loaded" && !moduleReady && (
             <section className="panel">

@@ -26,6 +26,7 @@ export interface ScreenDefinition {
   id: string;
   moduleId: string;
   group: string;
+  workspace?: string;
   path: string;
   title: string;
 }

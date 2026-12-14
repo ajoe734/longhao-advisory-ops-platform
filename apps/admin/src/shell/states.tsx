@@ -6,7 +6,7 @@ type RequestInfo = { request: string; owner: string; sent: string; last: string;
 export type SharedState =
   | { kind: "loading"; title: string }
   | { kind: "empty"; scope: string; updated: string; clear: Action }
-  | { kind: "failed"; reference: string; retry: Action; previous?: { at: string; content: ReactNode } }
+  | { kind: "failed"; title?: string; reference: string; retry: Action; previous?: { at: string; content: ReactNode } }
   | { kind: "invalid"; issues: readonly [{ id: string; message: string }, ...{ id: string; message: string }[]] }
   | { kind: "denied"; title?: string; reference: string; transfer?: Action }
   | { kind: "changed"; viewed: string; current: string; differences: ReactNode; reapplyValid?: Action }
@@ -27,7 +27,7 @@ export function StatePanel(props: SharedState) {
     case "empty": return panel("目前沒有符合條件的工作", <>
       <p>範圍：{props.scope}・無待辦・資料更新 {props.updated}</p>
       <button type="button" onClick={props.clear}>清除篩選</button></>);
-    case "failed": return panel("工作清單載入失敗", <>
+    case "failed": return panel(props.title ?? "工作清單載入失敗", <>
       <p>此區資料無法取得。參考代碼：{props.reference}</p>
       <button type="button" onClick={props.retry}>重新載入</button>
       {props.previous && <><p>舊資料・最後成功載入 {props.previous.at}</p><div inert>{props.previous.content}</div></>}</>, true);

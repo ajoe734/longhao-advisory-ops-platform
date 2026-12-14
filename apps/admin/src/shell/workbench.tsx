@@ -119,8 +119,9 @@ export function workspaceNavigation(identity: DevIdentity | null, isMounted: (pa
   if (!identity) return WORKSPACE_NAVIGATION.filter((entry) => entry.key === "work");
   const admin = identity.roles.includes("platform_admin");
   return WORKSPACE_NAVIGATION
-    .filter((entry) => entry.key === "aml" ? hasAmlRole(identity)
+    .filter((entry) => entry.key === "aml" ? entry.requiredRoles.some(role => identity.roles.includes(role))
       : admin || entry.requiredRoles.length === 0 || entry.requiredRoles.some((role) => identity.roles.includes(role)))
+    .map(entry => entry.key === "aml" && !hasAmlRole(identity) ? { ...entry, path: "/compliance" } : entry)
     .map((entry) => entry.path && !isMounted(entry.path) ? { ...entry, path: null } : entry);
 }
 
@@ -130,7 +131,7 @@ function statusLabel(status: WorkItem["status"]): string {
     ready_for_decision: "待我決定",
     waiting_person: "等待人員",
     waiting_external: "等待外部結果",
-    blocked: "逾期或阻塞",
+    blocked: "阻塞",
     unknown_external_result: "外部結果未知",
     completed: "近期完成",
   }[status];
@@ -172,7 +173,7 @@ const filters: Record<Filter, string> = {
 };
 
 // Queries can contain identifiers. Keep them out of URLs and web storage.
-const searches = new Map<string, string>();
+const searches = new WeakMap<DevIdentity, string>();
 
 export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identity: DevIdentity | null }) {
   const identityKey = identity?.key ?? "anonymous";
@@ -180,7 +181,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const [filter, setFilter] = useState<Filter>(initialContext.filter);
   const [state, setState] = useState<ViewState>({ kind: "loading" });
   const [sort, setSort] = useState<Sort>(initialContext.sort ?? "source");
-  const [query, setQuery] = useState(() => searches.get(identityKey) ?? "");
+  const [query, setQuery] = useState(() => identity ? searches.get(identity) ?? "" : "");
   const [selected, setSelected] = useState(initialContext.focusId);
   const [snapshot, setSnapshot] = useState<{ at: string; items: WorkItem[] }>();
   const [request, setRequest] = useState(0);
@@ -199,7 +200,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
         if (controller.signal.aborted) return;
         if (error instanceof WorklistLoadError && error.kind === "denied") {
           setSnapshot(undefined);
-          searches.delete(identityKey);
+          searches.delete(identity);
           setQuery("");
         }
         if (error instanceof WorklistLoadError) setState({ kind: error.kind, reference: error.reference });
@@ -239,7 +240,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     setFilter(next);
     setSort(order);
     setQuery(text);
-    searches.set(identityKey, text);
+    if (identity) searches.set(identity, text);
     setSelected(null);
     preserveWorkListContext(identityKey, next, null, order);
   };

@@ -69,7 +69,7 @@ h1 { margin-bottom: 0; font-size: 20px; }
 .nav-group a { display: block; margin: var(--space-1) 0; padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); text-decoration: none; font-size: 14px; }
 .nav-group a:hover { background: var(--primary-bg); }
 .nav-group a:focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
-.nav-group a[aria-current="page"] { color: var(--color-accent); background: var(--primary-bg); font-weight: 700; }
+.nav-group a[aria-current] { color: var(--color-accent); background: var(--primary-bg); font-weight: 700; }
 .workspace-nav { margin-bottom: var(--space-2); }
 .workspace-unavailable { display: block; margin: var(--space-1) 0; padding: var(--space-2) var(--space-3); color: var(--color-muted); cursor: not-allowed; font-size: 14px; }
 .legacy-nav { margin: var(--space-3) var(--space-3); color: var(--color-muted); font-size: 14px; }
@@ -116,7 +116,7 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: 0.
 .worklist-controls select { min-width: 15rem; padding: var(--space-2); }
 .team-summary { display: grid; gap: var(--space-1); padding: var(--space-4) var(--space-4); border-left: var(--space-1) solid var(--color-accent); background: var(--primary-bg); }
 .team-summary small { color: var(--color-muted); }
-.work-items { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); }
+.work-items { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
 .work-item { padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-lg); background: var(--color-surface); }
 .work-item:focus { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
 .work-item header { display: flex; justify-content: space-between; gap: var(--space-2); align-items: center; }
@@ -155,7 +155,6 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: 0.
 .workbench button[aria-pressed="true"] { color: var(--primary); background: var(--primary-bg); border-color: var(--primary); }
 .work-layout, .work-detail { display: grid; align-items: start; gap: var(--space-4); overflow-wrap: anywhere; }
 .work-layout { grid-template-columns: minmax(0, 360px) minmax(0, 1fr); }
-.work-items { grid-template-columns: minmax(0, 1fr); }
 .work-detail { position: sticky; top: var(--space-4); grid-template-columns: minmax(0, 1fr) 280px; }
 .work-detail .panel { margin: 0; min-width: 0; }
 .work-drawer { display: none; }
