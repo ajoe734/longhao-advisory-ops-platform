@@ -2,10 +2,10 @@ import { canReadResearchCandidates } from "../shell/workbench";
 import { confirmImpact, StatePanel } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
 import { INBOX_PATH, inboxLink } from "../features/decision/view";
-import { CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
+import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
 import { M06ApiError, FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
 import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
@@ -21,19 +21,73 @@ import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination 
 import { RecoveryLink } from "../features/recovery/RecoveryWorkbench";
 
 // ------------------------------------------------------------------- M05
+const candidateStage = { received: "已收件", validating: "驗證中", accepted: "通過", quarantined: "隔離", rejected: "已拒絕" };
+
+function canReject(row: ResearchCandidate) {
+  return row.state !== "rejected" && row.allowed_actions.includes("reject_research_candidate");
+}
+
+function CandidateConflict({ api, viewed, reject }: {
+  api: FetchM05Api; viewed: ResearchCandidate; reject: (row: ResearchCandidate) => void;
+}) {
+  const [state, reload] = useViewState<M05View<ResearchCandidate>>(
+    () => api.getCandidate(viewed.id).then(({ value }) => ({ kind: "ready" as const, value }))
+      .catch(failure => m05Failed<ResearchCandidate>(failure)), { kind: "loading" }, [api, viewed.id],
+  );
+  if (state.kind === "denied") return <p role="alert">已無權查看此候選。</p>;
+  if (state.kind === "loading") return <p role="status">正在重讀候選權限與版本…</p>;
+  if (state.kind !== "ready" || state.value.id !== viewed.id || state.value.version <= viewed.version)
+    return <StatePanel kind="failed" reference={viewed.id} retry={reload} />;
+  const current = state.value;
+  return <section>
+    <p>候選 {current.id}・{candidateStage[current.state]}・{canReject(current) ? "比較後可重新決定" : "不可拒絕"}</p>
+    <StatePanel kind="changed" viewed={`v${viewed.version}`} current={`v${current.version}`} differences={<>
+      <p>狀態：{candidateStage[viewed.state]} → {candidateStage[current.state]}。
+        驗證旗標：{viewed.validation_failure_codes.join("、") || "無"} → {current.validation_failure_codes.join("、") || "無"}。
+        拒絕權限：可拒絕 → {canReject(current) ? "可拒絕" : "不可拒絕"}</p>
+      {canReject(current) && <button type="button" onClick={() => reject(current)}>拒絕</button>}
+    </>} />
+    <button type="button" onClick={reload}>重新載入候選</button>
+  </section>;
+}
+
 function useCandidateRejection(api: FetchM05Api, reload: () => void) {
   const [error, setError] = useState<string | null>(null);
+  const pending = useRef(new Set<string>());
+  const [decisions, setDecisions] = useState<Record<string, "pending" | ResearchCandidate>>({});
   const reject = async (candidate: ResearchCandidate) => {
-    if (!confirmImpact({ subject: `研究候選 ${candidate.id}`, version: candidate.version,
+    const { id, version } = candidate;
+    if (!canReject(candidate) || pending.current.has(id)) return;
+    if (!confirmImpact({ subject: `研究候選 ${id}`, version,
       amount: "不適用", effective: "拒絕生效時", consequence: "拒絕此版本，停止後續候選驗證" })) return;
+    pending.current.add(id);
+    setDecisions(rows => ({ ...rows, [id]: "pending" }));
+    setError(null);
+    let conflict = false;
     try {
-      await api.rejectCandidate(candidate.id, `"${candidate.version}"`, { reason_code: "analyst_rejected" },
+      await api.rejectCandidate(id, `"${version}"`, { reason_code: "analyst_rejected" },
         idempotencyKey("reject_research_candidate"));
-      setError(null);
+    } catch (failure) {
+      conflict = failure instanceof M05ApiError && failure.problem.status === 412;
+      if (!conflict) setError(describe(failure));
+    } finally {
+      pending.current.delete(id);
+      setDecisions(rows => {
+        const next = { ...rows };
+        if (conflict) next[id] = candidate;
+        else delete next[id];
+        return next;
+      });
       reload();
-    } catch (failure) { setError(describe(failure)); }
+    }
   };
-  return { reject, error };
+  const feedback = <>
+    <ActionError error={error} />
+    {Object.entries(decisions).map(([id, decision]) => decision === "pending"
+      ? <p key={id} role="status">候選 {id} 拒絕送出中…</p>
+      : <CandidateConflict key={id} api={api} viewed={decision} reject={reject} />)}
+  </>;
+  return { reject, feedback, available: (row: ResearchCandidate) => canReject(row) && !decisions[row.id] };
 }
 
 export function CandidateQueueScreen({ fetcher }: ScreenProps) {
@@ -45,8 +99,15 @@ export function CandidateQueueScreen({ fetcher }: ScreenProps) {
       .catch((failure) => m05Failed<ResearchCandidate[]>(failure)),
     { kind: "loading" }, [api, filter],
   );
-  const { reject, error } = useCandidateRejection(api, reload);
-  return <><p><a href={inboxLink()}>投資決策事件佇列</a></p><ActionError error={error} /><CandidateQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/research/candidates/${id}`)} onReject={reject} /></>;
+  const { reject, feedback, available } = useCandidateRejection(api, reload);
+  const queue = state.kind === "ready" ? { ...state, value: state.value.map(row => available(row) ? row :
+    { ...row, allowed_actions: row.allowed_actions.filter(action => action !== "reject_research_candidate") }) } : state;
+  return <>
+    <p><a href={inboxLink()}>投資決策事件佇列</a></p>
+    {feedback}
+    <CandidateQueue state={queue} onSearch={filters => filters.state === filter ? reload() : setFilter(filters.state)}
+      onOpen={id => navigate(`/research/candidates/${id}`)} onReject={reject} />
+  </>;
 }
 
 export function CandidateDetailScreen(props: ScreenProps) {
@@ -67,12 +128,12 @@ function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
       .catch((failure) => m05Failed<ResearchCandidate>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
-  const { reject, error } = useCandidateRejection(api, reload);
+  const { reject, feedback, available } = useCandidateRejection(api, reload);
   if (!id) return <IdLookup label="候選 ID" base="/research/candidates" />;
   return <>
     <EvidenceInspector state={state} />
-    <ActionError error={error} />
-    {state.kind === "ready" && state.value.id === id && state.value.allowed_actions.includes("reject_research_candidate") &&
+    {feedback}
+    {state.kind === "ready" && state.value.id === id && available(state.value) &&
       <button type="button" onClick={() => reject(state.value)}>拒絕</button>}
   </>;
 }

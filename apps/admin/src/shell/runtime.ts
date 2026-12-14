@@ -1,5 +1,5 @@
 // Shared admin-shell runtime: development identity, authorized fetch, async view state.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 
 export interface DevIdentity {
   key: string;
@@ -74,12 +74,11 @@ export function addDays(days: number): string {
 export function useViewState<S>(load: () => Promise<S>, initial: S, deps: unknown[]): [S, () => void, (next: S) => void] {
   const [state, setState] = useState<S>(initial);
   const [tick, setTick] = useState(0);
-  const live = useRef(true);
   useEffect(() => {
-    live.current = true;
+    let live = true;
     setState(initial);
-    load().then((next) => { if (live.current) setState(next); });
-    return () => { live.current = false; };
+    load().then((next) => { if (live) setState(next); });
+    return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, tick]);
   const reload = useCallback(() => setTick((value) => value + 1), []);
