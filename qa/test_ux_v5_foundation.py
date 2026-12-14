@@ -573,3 +573,54 @@ def test_research_stale_rejection_requires_fresh_decision_after_validation(resea
         else:
             assert current["state"] == "rejected" and current["version"] == 3
             assert current["allowed_actions"] == []
+
+
+@pytest.mark.parametrize("before_signature", [True, False])
+def test_research_rejection_does_not_stop_or_recall_publication(research_platform, before_signature):
+    from longhao_platform.synthetic_seed import Seeder
+
+    client, world = research_platform
+    reviewer = "analyst-reviewer"
+
+    def reject():
+        candidate, = read(client, reviewer, "/api/v1/research-candidates")["items"]
+        assert candidate["state"] == "accepted" and candidate["version"] == 2
+        assert research_work(client, reviewer, candidate["id"])["status"] == "ready_for_decision"
+        path = f"/api/v1/research-candidates/{candidate['id']}"
+        response = client.post(path + "/rejection", headers={
+            **auth(reviewer), "If-Match": '"2"', "Idempotency-Key": "reject:linked-report",
+        }, json={"reason_code": "analyst_rejected"})
+        assert response.status_code == 200
+        world.tick()
+        terminal = read(client, reviewer, path)
+        assert terminal["state"] == "rejected" and terminal["version"] == 3
+        assert terminal["evidence_bundle_refs"] == candidate["evidence_bundle_refs"]
+        assert terminal["updated_at"] == response.json()["updated_at"]
+        listed, = read(client, reviewer, "/api/v1/research-candidates")["items"]
+        assert listed["id"] == terminal["id"] and listed["state"] == "rejected"
+        assert listed["allowed_actions"] == terminal["allowed_actions"] == []
+
+    class RejectBeforeSignature(Seeder):
+        def call(self, persona, method, path, body=None, **kwargs):
+            if path.endswith("/signature"):
+                frozen = read(client, "analyst", "/api/v1" + path.removesuffix("/signature"))
+                assert frozen["state"] == "ready_to_sign"
+                reject()
+            return super().call(persona, method, path, body, **kwargs)
+
+    seed = RejectBeforeSignature if before_signature else Seeder
+    result = publish_research(seed(client, world), instrument="3021" if before_signature else "3020")
+    assert result["stage"] == "published"
+    if not before_signature:
+        reject()
+    candidate = read(client, reviewer, f"/api/v1/research-candidates/{result['candidate_id']}")
+    assert candidate["state"] == "rejected"
+    version = read(client, "analyst", f"/api/v1/report-versions/{result['report_version_id']}")
+    assert version["state"] == "signed" and version["source_candidate_id"] == candidate["id"]
+    case = read(client, reviewer, f"/api/v1/review-cases/{result['review_case_id']}/research-workbench")
+    assert any(row["id"] == version["id"] and row["state"] == "signed" for row in case["versions"])
+    path = f"/api/v1/publications/{result['publication_id']}"
+    assert client.get(path, headers=auth(reviewer)).status_code == 403
+    publication = read(client, "analyst", path)
+    assert publication["state"] == "published" and publication["report_version_id"] == version["id"]
+    assert not world.failures

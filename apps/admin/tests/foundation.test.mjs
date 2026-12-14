@@ -979,3 +979,85 @@ test("M queue locks only the pending candidate across a same-filter refresh", as
   await until(() => find(".m05-panel").textContent.includes("已拒絕"));
   assert.deepEqual(writes, ["/research-candidates/c1/rejection"]);
 });
+
+for (const linked of [false, true]) {
+  test("N rejection limits both notices to candidate effects, linked=" + linked, async t => {
+    let row = linked ? { ...received, state: "accepted", version: 2, review_case_id: "r1" } : received;
+    const requests = [];
+    await mount(t, ["analyst_reviewer"], "/research/candidates/c1", (url, init) => {
+      requests.push(url);
+      if (init.method === "POST") row = { ...rejected, version: row.version + 1 };
+      return Response.json(row);
+    });
+    await until(() => button("拒絕"));
+    let impact;
+    window.confirm = text => { impact = text; return true; };
+    button("拒絕").click();
+    await until(() => find('[data-state="terminal"]'));
+    const terminal = find('[data-state="terminal"]').textContent;
+    for (const text of [terminal, impact]) {
+      assert.doesNotMatch(text, /不會由此候選對客戶發布/);
+      assert.match(text, /停止後續候選驗證.*分別核對.*簽署.*發布.*無法保證停止或撤回發布/s);
+    }
+    assert.match(terminal, new RegExp("已拒絕.*v" + row.version + ".*2026-12-12T03:00:00Z", "s"));
+    assert.match(find(".m05-panel").textContent, /source-LMN/);
+    assert.deepEqual(requests, ["/research-candidates/c1", "/research-candidates/c1/rejection", "/research-candidates/c1"]);
+  });
+}
+
+for (const fromQueue of [true, false]) {
+  for (const outcome of ["retry", "observe", "stale"]) {
+    test("M cross-entry " + outcome + " fromQueue=" + fromQueue, async t => {
+      const hold = Promise.withResolvers(), writes = [];
+      let row = received, confirmations = 0;
+      await mount(t, ["analyst_reviewer"], fromQueue ? "/research/candidates" : "/work", async (url, init) => {
+        if (url === "/work-items") return Response.json({ items: [{ ...researchItem, status: "ready_for_decision" }] });
+        if (init.method === "POST") {
+          writes.push([url, init.headers.get("If-Match")]);
+          await hold.promise;
+          if (outcome === "stale" && row.version === 1) {
+            row = { ...received, version: 2, state: "accepted" };
+            return stale();
+          }
+          row = { ...rejected, version: row.version + 1 };
+        }
+        return Response.json(url.includes("?") ? { items: [row] } : row);
+      });
+      if (!fromQueue) {
+        await until(() => find(".work-actions button"));
+        find(".work-actions button").click();
+      }
+      await until(() => button("拒絕"));
+      window.confirm = () => { confirmations++; return true; };
+      button("拒絕").click();
+      await until(() => document.body.textContent.includes("拒絕送出中"));
+      await delay(100);
+      if (fromQueue) button("開啟").click();
+      else find('.workspace-nav a[href="#/research/candidates"]').click();
+      await until(() => fromQueue ? find("#pantheon-evidence-title") : button("開啟"));
+      const pending = document.body.textContent.includes("拒絕送出中");
+      if (outcome === "retry") button("拒絕")?.click();
+      hold.resolve();
+      await delay(10);
+      assert.equal(confirmations, 1);
+      assert.deepEqual(writes, [["/research-candidates/c1/rejection", '"1"']]);
+      if (outcome === "stale") {
+        await until(() => button("比較差異"));
+        assert.equal(button("拒絕"), undefined);
+        button("比較差異").click();
+        await until(() => button("拒絕"));
+        window.confirm = () => false;
+        button("拒絕").click();
+        assert.equal(writes.length, 1);
+        window.confirm = () => true;
+        button("拒絕").click();
+        await until(() => writes.length === 2);
+        assert.equal(writes[1][1], '"2"');
+      }
+      await until(() => find(".m05-panel")?.textContent.includes("已拒絕"));
+      assert.ok(pending);
+      assert.equal(button("拒絕"), undefined);
+      assert.equal(button("比較差異"), undefined);
+    });
+  }
+}
