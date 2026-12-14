@@ -356,6 +356,8 @@ for (const scenario of ["missing row", "move again", "other row", "pagination", 
     window.scrollY = 680;
     finishAction();
     await until(() => !find(".recovery-link") && button("開啟人工核對"));
+    const onFacts = scenario === "link" || scenario === "summary";
+    assert.ok(document.activeElement === (onFacts ? button("返回佇列") : find('[aria-labelledby="recovery-queue"] [role=status]')));
     const search = find(".recovery-filters input");
     if (scenario === "move again") search.focus();
     const other = { ...row, id: row.related_id };
