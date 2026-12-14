@@ -34,6 +34,10 @@ def test_workbench_survives_extra_seeds(desktop):
 
 def test_revocation_after_lookup(desktop):
     s, plan = desktop
+    check_revocation(s, plan)
+
+
+def check_revocation(s, plan):
     client, actor = s.client, "compliance-reviewer"
     uid = plan["X6"]["signature"]
     version = "/report-versions/" + plan["X6"]["version"]
@@ -75,6 +79,10 @@ def test_revocation_after_lookup(desktop):
 
 def test_taipei_periods_and_recognition(desktop):
     s, plan = desktop
+    check_ledger(s, plan)
+
+
+def check_ledger(s, plan):
     data = plan["midnight"]
     first, second, end = data["dates"]
 

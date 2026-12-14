@@ -77,7 +77,8 @@ def manual_workbench(records):
         preview = s.call("finance-operator", "POST", "/finance/refunds/preview", body).body
         draft = s.call("finance-operator", "POST", "/finance/refunds",
                        {**body, "preview_sha256": preview["preview_sha256"]})
-        records["finance"].update(pending=draft.body["id"], preview=preview["preview_sha256"])
+        records["finance"].update(pending=draft.body["id"], preview=preview["preview_sha256"],
+                                  request_evidence=body["customer_request_evidence_id"])
         provider.register("refund:" + draft.body["id"], "timeout")
         records["finance"].update(review_evidence=s.asset("合成獨立覆核").asset_id, recognition=recognition)
         records["audit"] = uat.seal_audit_sample(client)
@@ -242,11 +243,12 @@ def extend(s, records):
     model = event_from(client, "model")
     with MonkeyPatch.context() as mp:
         route, binding, event = bound_event(s, mp)
+    adoption, = s.call("member-b", "GET", route).body["decisions"]
     records["model"] = publication(s, model, uat.subscription.MODEL_SIGNAL_SUBSCRIPTION,
                                    records["standard"], "member-b")
     require(records["model"]["entitlement"] in records["upgrade"]["entitlements"], "wrong model entitlement")
     records["private"] = dict(contract=route.split("/")[-1], portfolio=event["portfolio"]["portfolio_ref"],
-                              authorization=str(binding.authorization_id),
+                              authorization=str(binding.authorization_id), adoption_decision=adoption["decision_id"],
                               **publication(s, event, uat.private.SYNTHETIC_MEMBER_SERVICE_CODE,
                                             {"member": "member-b", "customer_id": str(binding.customer_id)}, "member-a"))
     conflict = dict(model, event_id=str(uuid4()))

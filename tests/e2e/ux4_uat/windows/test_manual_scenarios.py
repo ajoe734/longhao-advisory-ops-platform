@@ -20,12 +20,15 @@ def manual():
 
 
 def test_offline_matrix():
+    from collections import Counter
     from inspect_receipt import matrix, results
     from run_windows import instructions
     from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
     cases = matrix()[1]
     rows = instructions(cases)
     assert len(rows) == 159
+    assert Counter(row["capture_110"] for row in rows.values()) == {"not_run": 112, "manual-01": 43, "desk-b": 4}
+    assert sum(bool(row.get("prototype")) for row in cases.values()) == 231
     for key, row in rows.items():
         assert PERSONAS_BY_KEY[row["role"]].actor_type in ("human", "customer")
         assert row["check"] == cases[key]["check"] and row["gap"]
@@ -38,11 +41,15 @@ def test_offline_matrix():
 def test_refs(manual):
     import json
     from inspect_receipt import matrix
-    from run_windows import instructions
+    from run_windows import bind_instructions, instructions
     s, records = manual
     assert json.loads(json.dumps(records)) == records and records["tenant"] == s.world.tenant_id
-    for row in instructions(matrix()[1]).values():
-        assert all(records[key] for key in row["records"])
+    identities = s.client.get("/internal/platform/dev-identities").json()
+    assert identities["tenant_id"] == records["tenant"]
+    roles = {item["key"] for item in identities["items"]}
+    for row in bind_instructions(instructions(matrix()[1]), records).values():
+        assert row["start_value"] and row["role"] in roles
+    assert {"refund-service", "service-agent-2", "finance-checker", "contract-operator"} <= roles
     assert [x["state"] for x in records["catalog"]] == ["quarantined", "pending_product"]
     assert len(records["sales"]) == 7
     work = s.call("service-agent", "GET", "/work-items").body["items"]
@@ -203,7 +210,8 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
                                                      items=[{**observation, **changes}]))
 
         output = tmp_path / "edge"
-        receipt.root.rename(output)
+        from shutil import copytree
+        copytree(receipt.root, output)
         save(records, {**refs, "X6": {"signature": "other"}})
         observe()
         with pytest.raises(ValueError, match="mixed manual run"):
@@ -320,6 +328,13 @@ def test_delivery_receipt_and_signed_audience(manual):
         assert pub["audience_snapshot_id"] == row["audience"] and pub["recipient_count"] == 1
         assert pub["signature_id"] == row["signature"] and pub["report_version_id"] == row["version"]
     s.call("analyst-2", "GET", "/report-versions/" + records["private"]["version"], expect=(403, 404))
+
+
+def test_manual_preserves_replay_scenarios(manual):
+    from test_scenario_fixture import check_ledger, check_revocation
+    s, records = manual
+    check_ledger(s, records)
+    check_revocation(s, records)
 
 
 def test_referral_last(manual):

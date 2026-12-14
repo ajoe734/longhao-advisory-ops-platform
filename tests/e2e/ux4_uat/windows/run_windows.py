@@ -60,6 +60,8 @@ def instructions(cases):
     for key, row in rows.items():
         frame = cases[row["frame"]]
         require(row["frame"] in cases[key].get("frames", [key]) and isinstance(row["records"], list)
+                and row["start_ref"].split(".")[0] in row["records"]
+                and row["capture_110"] in {"not_run", "manual-01", "desk-b"}
                 and row["records"] and all(isinstance(value, str) and value.strip()
                                           for value in (*row["records"], row["role"], row["action"],
                                                         row["expected"], row["evidence"], row["gap"])),
@@ -67,6 +69,17 @@ def instructions(cases):
         row.update(path=frame["path"], check=cases[key]["check"], tests=cases[key]["tests"],
                    frames=cases[key].get("frames", [key]))
     return rows
+
+
+def bind_instructions(guide, records):
+    """Resolve each starting object from this invocation's synthetic API results."""
+    for key, row in guide.items():
+        value = records
+        for part in row["start_ref"].split("."):
+            value = value[int(part)] if isinstance(value, list) else value[part]
+        require(value and all(records.get(name) for name in row["records"]), f"missing starting record: {key}")
+        row["start_value"] = value
+    return guide
 
 
 def verify_manual_tools(sha):
@@ -233,7 +246,6 @@ def capture(repo, output, env, report, receipt, cases):
     if manual:
         verify_manual_tools(report["tool_sha"])
         guide = instructions(cases)
-        save(repo / "instructions.json", guide)
     save(repo / "plan.json", cases)
 
     venv = repo.parent / "venv"
@@ -265,6 +277,9 @@ def capture(repo, output, env, report, receipt, cases):
             require(server.poll() is None and time.monotonic() < deadline, "Workbench fixture failed or timed out")
             time.sleep(0.2)
         report["origin"] = loopback(decode(listener.read_bytes()))
+        if manual:
+            records = decode((repo / "records.json").read_bytes())
+            save(repo / "instructions.json", bind_instructions(guide, records))
         run("browser", "node", HERE / "browser.mjs", report["origin"], output, report["mode"],
             timeout=None if report["mode"] == "manual" else 240)
         require(server.poll() is None, "fixture stopped early")
