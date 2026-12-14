@@ -276,6 +276,10 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     }
     return () => {
       preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
+      if (item.open_path === "/crm/worklists" && item.work_item_id.startsWith("crm:")) {
+        navigate(item.open_path + "?" + new URLSearchParams({ item: item.work_item_id.slice(4) }));
+        return;
+      }
       const customer = item.open_path === "/ownership/pool" && item.pool_customer_id;
       navigate(customer ? item.open_path + "?" + new URLSearchParams({ customer }) : item.open_path);
     };

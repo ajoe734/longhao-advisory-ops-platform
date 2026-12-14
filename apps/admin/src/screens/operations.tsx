@@ -26,14 +26,41 @@ import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination 
 const etagOf = (row: unknown) => `"${(row as { version?: number }).version ?? 1}"`;
 
 // ------------------------------------------------------------------- M10
-export function WorklistScreen({ fetcher, identity }: ScreenProps) {
+async function loadWorklist(api: FetchM10Api, target: string | null, signal: AbortSignal): Promise<M10View<M10Page<CrmWorkItem>>> {
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let asOf: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await api.listWorklists({ limit: 50, cursor, asOf });
+    if (target === null) return page.items.length ? { kind: "ready", value: page }
+      : { kind: "empty", message: "工作清單沒有待辦。" };
+    if (!page.as_of || (asOf && page.as_of !== asOf)) throw new Error("Invalid CRM snapshot");
+    asOf = page.as_of;
+    const row = page.items.find(item => item.id === target);
+    if (row) return { kind: "ready", value: { ...page, items: [row], total_estimate: 1, next_cursor: null } };
+    if (page.next_cursor === null) return { kind: "empty", message: "此工作已不在清單，請返回我的工作更新清單。" };
+    cursor = page.next_cursor;
+    if (!cursor || seen.has(cursor)) throw new Error("Invalid CRM cursor");
+    seen.add(cursor);
+  } while (true);
+}
+
+export function WorklistScreen({ fetcher, identity, search }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M10View<M10Page<CrmWorkItem>>>(
-    () => api.listWorklists({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
-      : { kind: "empty" as const, message: "工作清單沒有待辦。" }).catch((failure) => m10Failed<M10Page<CrmWorkItem>>(failure)),
-    { kind: "loading" }, [api],
-  );
+  const target = new URLSearchParams(search).get("item");
+  const [state, setState] = useState<M10View<M10Page<CrmWorkItem>>>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const reload = () => setRevision(value => value + 1);
+  useEffect(() => {
+    const controller = new AbortController();
+    setState({ kind: "loading" });
+    loadWorklist(api, target, controller.signal).catch(m10Failed<M10Page<CrmWorkItem>>).then(result => {
+      if (!controller.signal.aborted) setState(result);
+    });
+    return () => controller.abort();
+  }, [api, target, revision]);
   const assign = async (item: CrmWorkItem, body: NextActionRequest) => {
     try {
       const opportunityId = (item as unknown as { opportunity_id: string }).opportunity_id;
