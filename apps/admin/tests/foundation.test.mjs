@@ -487,3 +487,26 @@ for (const role of ["marketing", "sales", "sales_supervisor"]) {
     }
   });
 }
+
+for (const role of ["sales", "sales_supervisor", "marketing"]) {
+  test("blocked CRM contact in card and detail for " + role, async t => {
+    const readonly = role === "marketing";
+    const pool = { ...item, work_type: "company_pool", status: "blocked", assigned_to_other: false,
+      title: readonly ? "公司名單摘要（唯讀）" : "CRM 聯絡受限", reason: "目前限制主動聯絡",
+      next_step: "停止主動聯絡，待來源確認限制解除後再依權限處理",
+      open_path: readonly ? "/crm/worklists" : "/ownership/pool" };
+    await mount(t, [role], "/work", url => {
+      assert.equal(url, "/work-items");
+      return Response.json({ items: [pool] });
+    });
+    await until(() => find(".worklist-controls select"));
+    change(".worklist-controls select", "blocked");
+    await until(() => find(".work-item")?.textContent.includes("阻塞"));
+    for (const selector of [".work-item", ".work-detail"]) {
+      assert.match(find(selector).textContent, /停止主動聯絡.*解除/);
+      assert.doesNotMatch(find(selector).textContent, /call|opt_out/);
+    }
+    assert.equal(Boolean(find("article > button")), !readonly);
+    assert.equal(Boolean(find(".work-actions button")), !readonly);
+  });
+}
