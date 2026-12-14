@@ -537,3 +537,56 @@ for (const roles of [["analyst"], ["analyst_reviewer"], ["research_supervisor", 
     await until(() => button("event-second"));
   });
 }
+
+for (const role of ["sales", "sales_supervisor"]) {
+  for (const page of [1, 2]) {
+    test("pool target page " + page + " for " + role, async t => {
+      const requests = [];
+      const work = { ...item, work_item_id: "target", status: "in_progress", work_type: "company_pool",
+        pool_customer_id: "customer2", open_path: "/ownership/pool", assigned_to_other: false };
+      const target = { id: "live", customer_id: "customer2", state: "available", allowed_actions: [] };
+      const snapshot = "2026-12-12T00:00:00Z";
+      await mount(t, [role], "/work", url => {
+        if (url === "/work-items") return Response.json({ items: [item, work] });
+        requests.push(url);
+        if (url.includes("policies")) return Response.json({ policy_version: "1" });
+        const second = url.includes("cursor=");
+        const rows = [{ ...target, id: "other", customer_id: "customer1" }, { ...target, id: "old", state: "claimed" }];
+        if (page === (second ? 2 : 1)) rows.push(target);
+        return Response.json({ items: rows, next_cursor: second ? null : "next", as_of: snapshot });
+      });
+      for (const selector of ["#target > button", ".work-actions button"]) {
+        await until(() => find("#target"));
+        requests.length = 0;
+        find(selector).click();
+        await until(() => find("#company-pool-title"));
+        assert.deepEqual([...document.querySelectorAll(".m11-panel tbody th")].map(el => el.textContent), ["customer2"]);
+        assert.match(find(".m11-panel tbody").textContent, /available/);
+        const expected = ["/ownership/company-pool?limit=50"];
+        if (page === 2) expected.push(expected[0] + "&cursor=next&as_of=" + encodeURIComponent(snapshot));
+        if (role === "sales_supervisor") expected.push("/ownership/company-pool-policies/current");
+        assert.deepEqual(requests.sort(), expected.sort());
+        location.hash = "/work";
+        await until(() => find('#target [aria-pressed="true"]'));
+      }
+    });
+  }
+}
+
+for (const outcome of ["gone", "403", "404", "drift", "repeat"]) {
+  test("pool target unavailable " + outcome, async t => {
+    let reads = 0;
+    await mount(t, ["sales"], "/ownership/pool?customer=target", () => {
+      reads++;
+      if (reads === 2 && ["403", "404"].includes(outcome)) return Response.json({ code: "missing" }, { status: Number(outcome) });
+      const live = reads === 2 && outcome === "drift";
+      return Response.json({ items: [
+        { id: "other", customer_id: "other", state: "available", allowed_actions: [] },
+        { id: "old", customer_id: "target", state: live ? "available" : "claimed", allowed_actions: [] },
+      ], next_cursor: reads === 1 || (reads === 2 && outcome === "repeat") ? "next" : null, as_of: live ? "later" : "now" });
+    });
+    await until(() => find('[role="alert"], [data-state="failed"]') || document.body.textContent.includes("此客戶已不在公司名單"));
+    assert.equal(reads, 2);
+    assert.equal(find(".m11-panel tbody"), null);
+  });
+}

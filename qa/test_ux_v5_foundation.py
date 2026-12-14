@@ -218,3 +218,52 @@ def test_crm_outreach_and_necessary_service_under_suppression():
         assert "private_reason" not in item.reason
     service = project(state="suppressed", suppression_applied=True, action_type="resolve_issue", worklist="retention")
     assert service.status == "in_progress" and service.next_step == "resolve_issue"
+
+
+def test_pool_customer_across_authorized_pages(monkeypatch):
+    from datetime import timedelta
+    from urllib.parse import urlencode
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_seed import Seeder, assign_owner
+    from longhao_platform.synthetic_world import existing_world
+    from modules.customer_identity_application.ports import VerifiedIdentity
+    from qa.test_ux_v4_shell import read
+
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime)) as client:
+        s = Seeder(client, existing_world(runtime))
+        policies = "/ownership/company-pool-policies"
+        proposed = s.call("sales-supervisor", "POST", policies, {"lapse_days": 7, "departure_immediate": True})
+        s.call("sales-supervisor-2", "POST", f"{policies}/{proposed.body['id']}/approval",
+               {"decision": "approve"}, etag=proposed.etag)
+        for index in range(51):
+            name = f"合成名單{index}"
+            proof = s.asset(name)
+            s.service("M01", "identity_provider").register(proof.asset_id, VerifiedIdentity(
+                "legendflow", f"synthetic:pool-{index}", "https://legendflow.example.invalid", "longhao-ops",
+                s.now, s.now + timedelta(days=30), "aal2", name, f"pool-{index}@example.invalid", f"+886900000{index:03}",
+            ))
+            customer = s.call("cms-operator", "POST", "/customers", {
+                "external_system": "legendflow", "verified_identity_proof_ref": proof.asset_id,
+                "display_name": name, "marketing_source_ref": "campaign:synthetic-2026q4",
+            }, expect=(201,)).body["id"]
+            assignment = assign_owner(s, customer, "sales")
+            s.call("sales-supervisor", "POST", f"/ownership/assignments/{assignment}/release",
+                   {"reason_code": "handoff"}, etag='"1"', expect=(201,))
+        s.world.relay()
+        assert not s.world.failures
+        for actor in ("sales", "sales-supervisor"):
+            path = "/api/v1/ownership/company-pool?limit=50"
+            first = read(client, actor, path)
+            second = read(client, actor, path + "&" + urlencode({"cursor": first["next_cursor"], "as_of": first["as_of"]}))
+            assert second["as_of"] == first["as_of"] and len(second["items"]) == 1
+            rows = [row for row in read(client, actor)["items"] if row["work_type"] == "company_pool"]
+            assert len(rows) == 51
+            for page in (second, first):
+                target = page["items"][0]["customer_id"]
+                work, = [row for row in rows if row["subject"] == f"客戶：{target}"]
+                assert work["pool_customer_id"] == target and work["open_path"] == "/ownership/pool"
