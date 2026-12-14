@@ -65,17 +65,14 @@ test("built App recovery, role navigation, changed owner, draft and return conte
     "Element", "AbortController", "FormData"]) globalThis[key] = dom.window[key];
   window.scrollTo = ({ top }) => { window.scrollY = top; };
   const actor = { actor_id: "00000000-0000-0000-0000-000000000001", label: "合成人員", key: "synthetic",
-    roles: ["platform_admin", "aml_officer"], authorization: "synthetic" };
+    roles: ["platform_admin", "aml_officer", "cms_operator", "product_operator", "analyst", "delivery_operator",
+      "sales_supervisor", "service_agent", "commission_operator", "internal_auditor"], authorization: "synthetic" };
   const second = { ...actor, key: "other", roles: ["service_agent"] };
-  const refund = { id: "synthetic", state: "approval_pending", version: 1, allowed_actions: ["approve_refund"],
-    requested_amount: { amount: "90", currency: "TWD" }, approved_amount: null, original_payment_id: "synthetic-original",
-    allocations: [], prepared_by: "synthetic-maker" };
   const responses = [503, [item], 503, [item], [item], [], 403];
   const unexpected = [];
   globalThis.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M14", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor, second] });
-    if (url === "/api/v1/finance/refunds/synthetic" && init.method === "GET") return Response.json(refund);
     if (url !== "/api/v1/work-items" || init.headers.get("Authorization") !== actor.authorization) unexpected.push(url);
     const value = responses.shift();
     return Array.isArray(value) ? Response.json({ items: value }) : Response.json({ code: "test" }, { status: value });
@@ -136,37 +133,134 @@ test("built App recovery, role navigation, changed owner, draft and return conte
   await show('[data-state="denied"]');
   assert.equal(find("article"), null);
   assert.equal(find('[data-state="denied"] button'), null);
-  const go = hash => { window.location.hash = hash; };
-  go("/finance/refunds/synthetic");
-  await show('input[name="reason"]');
-  change(find('input[name="reason"]'), "draft-reason");
-  change(find('input[name="evidence"]'), "synthetic-evidence");
-  await delay(20);
-  go("/finance/refunds");
-  await show(".lookup input");
-  go("/finance/refunds/synthetic");
-  await show('input[name="reason"]');
-  assert.equal(find('input[name="reason"]').value, "draft-reason");
-  assert.equal(find('input[name="evidence"]').value, "synthetic-evidence");
-  go("/finance/refunds");
-  await show(".lookup input");
-  refund.version++;
-  go("/finance/refunds/synthetic");
-  await show('input[name="reason"]');
-  assert.equal(find('input[name="reason"]').value, "");
-  refund.state = "approved";
-  refund.allowed_actions = ["execute_refund"];
-  refund.approved_amount = refund.requested_amount;
-  find(".screen section > button").click();
-  await show('fieldset button');
-  await until(() => find("fieldset button")?.textContent.includes("PSP"));
-  window.confirm = text => { prompt = text; return false; };
-  find("fieldset button").click();
-  assert.match(prompt, /synthetic-original.*版本：2.*90 TWD.*待 PSP 確認.*後果/s);
-  refund.state = "reconciliation_required";
-  find(".screen section > button").click();
-  await show('[data-state="unknown"]');
-  assert.equal(find("fieldset button"), null);
   assert.deepEqual(unexpected, []);
   assert.equal(responses.length, 0);
+});
+
+async function mount(t, roles, path, respond) {
+  const dist = new URL("../dist/", import.meta.url);
+  const dom = new JSDOM(readFileSync(new URL("index.html", dist), "utf8"), {
+    url: "https://example.invalid/admin/?as=" + roles[0] + "#" + path, pretendToBeVisual: true,
+  });
+  t.after(() => dom.window.close());
+  for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement",
+    "Element", "AbortController", "FormData"]) globalThis[key] = dom.window[key];
+  window.scrollTo = () => {};
+  const actors = roles.map(key => ({ key, actor_id: key, roles: [key], label: key, authorization: key }));
+  globalThis.fetch = async (url, init) => {
+    if (url === "/health/ready") return Response.json({ status: "ready",
+      modules: ["M05", "M14"].map(module_id => ({ module_id, status: "loaded" })) });
+    if (url === "/internal/platform/dev-identities") return Response.json({ items: actors });
+    return respond(url.replace("/api/v1", ""), init);
+  };
+  const script = new URL(find('script[type="module"]').src).pathname.replace("/admin/", "");
+  await import(new URL(script + "?case=" + encodeURIComponent(t.name), dist));
+  await until(() => find(".identity select"));
+}
+
+const find = selector => document.querySelector(selector);
+const button = text => [...document.querySelectorAll("button")].find(node => node.textContent === text);
+const change = (selector, value) => {
+  const field = find(selector);
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
+  field.dispatchEvent(new Event(field.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+};
+
+test("single role landing pages follow source permissions", async t => {
+  const routes = {
+    product_operator: "/catalog", hr_supervisor: "/admin/access", control_remediation_owner: "/audit/evidence",
+    compliance_supervisor: "/catalog", analyst: "/research/candidates", marketing: "/compliance",
+    commission_operator: "/commissions", finance_checker: "/finance/reconciliation", member: "/work",
+  };
+  await mount(t, Object.keys(routes), "/work", () => Response.json({ items: [] }));
+  const visible = path => Boolean(find('.workspace-nav a[href="#' + path + '"]'));
+  for (const [role, path] of Object.entries(routes)) {
+    change(".identity select", role);
+    await until(() => find(".identity select").value === role);
+    assert.ok(visible(path), role);
+    assert.equal(visible("/catalog"), ["product_operator", "compliance_supervisor"].includes(role), role);
+    assert.equal(visible("/aml/cases"), false);
+    if (role === "member") assert.equal(document.querySelectorAll(".workspace-nav a").length, 1);
+  }
+});
+
+const reason = 'input[name="reason"]';
+const evidence = 'input[name="evidence"]';
+const amount = { amount: "90", currency: "TWD" };
+async function refundPage(t) {
+  const refund = { id: "refund1", customer_id: "customer1", contract_id: "contract1", original_payment_id: "payment1",
+    state: "approval_pending", version: 1, allowed_actions: ["approve_refund"], requested_amount: amount,
+    allocations: [], prepared_by: "maker" };
+  const posts = [];
+  const prompts = [];
+  let accept = true;
+  await mount(t, ["finance_checker", "finance_operator"], "/finance/refunds/refund1", async (path, init) => {
+    if (init.method === "POST") {
+      posts.push({ path, etag: init.headers.get("If-Match"), body: JSON.parse(init.body) });
+      refund.allowed_actions = [];
+      refund.state = "approved";
+      return Response.json(refund);
+    }
+    assert.equal(path, "/finance/refunds/refund1/impact");
+    await delay(45);
+    const checker = init.headers.get("Authorization") === "finance_checker";
+    return Response.json({ refund: checker ? refund : { ...refund, allowed_actions: [] },
+      source: { payment_id: "payment1", original_payment: amount, settlements: [], recognitions: [] },
+      approval_evidence_asset_ids: [] }, { headers: { ETag: '"' + refund.version + '"' } });
+  });
+  window.confirm = message => { prompts.push(message); return accept; };
+  await until(() => find(reason));
+  change(reason, "duplicate");
+  change(evidence, "proof");
+  return { refund, posts, prompts, decide: value => { accept = value; } };
+}
+
+async function refreshRefund() {
+  button("重查進度").click();
+  await until(() => find('[data-state="loading"]'));
+  await until(() => !find('[data-state="loading"]'));
+}
+
+test("delayed refund refresh keeps only chosen same-version and same-actor drafts", async t => {
+  const { refund, prompts, decide } = await refundPage(t);
+  await refreshRefund();
+  assert.equal(prompts.length, 1);
+  assert.equal(find(reason).value, "duplicate");
+  assert.equal(find(evidence).value, "proof");
+  decide(false);
+  await refreshRefund();
+  assert.equal(find(reason).value, "");
+  decide(true);
+  change(reason, "old-version");
+  refund.version++;
+  await refreshRefund();
+  assert.equal(find(reason).value, "");
+  change(reason, "private");
+  change(".identity select", "finance_operator");
+  await until(() => document.body.textContent.includes("僅限具備權限"));
+  assert.equal(find(reason), null);
+  change(".identity select", "finance_checker");
+  await until(() => find(reason));
+  assert.equal(find(reason).value, "");
+});
+
+test("checker approval confirms impact before POST and clears submitted draft", async t => {
+  const { refund, prompts, posts, decide } = await refundPage(t);
+  decide(false);
+  button("送出覆核決定").click();
+  await delay(10);
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /refund1.*payment1.*customer1.*版本：1.*90 TWD.*有效日：.*後果：.*PSP/s);
+  assert.deepEqual(posts, []);
+  decide(true);
+  button("送出覆核決定").click();
+  await until(() => document.body.textContent.includes("已核准，待送出"));
+  assert.deepEqual(posts, [{ path: "/finance/refunds/refund1/approval", etag: '"1"',
+    body: { decision: "approve", reason_code: "duplicate", evidence_asset_ids: ["proof"] } }]);
+  assert.equal(prompts.length, 2);
+  assert.equal(find("fieldset button"), null);
+  refund.state = "reconciliation_required";
+  await refreshRefund();
+  assert.ok(find('[data-state="unknown"]'));
+  assert.equal(find("fieldset button"), null);
 });
