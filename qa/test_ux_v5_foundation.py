@@ -445,6 +445,16 @@ def test_research_received_decision_requires_source_permission(research_platform
             **auth(actor), "If-Match": f'"{candidate["version"]}"', "Idempotency-Key": f"reject:{actor}",
         }, json={"reason_code": "analyst_rejected"})
         assert result.status_code == expected
+    stale = client.post(path, headers={
+        **auth("analyst-reviewer"), "If-Match": '"1"', "Idempotency-Key": "reject:second-window",
+    }, json={"reason_code": "analyst_rejected"})
+    assert stale.status_code == 412 and stale.json()["code"] == "stale_version"
+    terminal = read(client, "analyst-reviewer", path.removesuffix("/rejection"))
+    assert terminal["state"] == "rejected" and terminal["version"] == 2
+    assert terminal["allowed_actions"] == []
+    assert terminal["updated_at"] == result.json()["updated_at"]
+    assert terminal["evidence_bundle_refs"] == candidate["evidence_bundle_refs"]
+    assert terminal["artifact_ref"] == candidate["artifact_ref"]
     assert not any(row["work_item_id"] == f"research:{candidate['id']}"
                    for row in read(client, "analyst-reviewer")["items"])
 
@@ -541,3 +551,25 @@ def test_research_self_assignment_uses_queued_version(research_platform, monkeyp
         assert result.json()["code"] == "stale_version"
     current = client.get(path, headers=headers).json()
     assert current["version"] == 2 and current["assignee_id"] == (other if race else str(actor.actor_id))
+
+
+def test_research_stale_rejection_requires_fresh_decision_after_validation(research_platform):
+    client, world = research_platform
+    with pytest.raises(CandidateReady):
+        publish_research(CandidateSeeder(client, world), instrument="2317")
+    actor = "analyst-reviewer"
+    candidate, = read(client, actor, "/api/v1/research-candidates")["items"]
+    path = f"/api/v1/research-candidates/{candidate['id']}"
+    assert candidate["state"] == "accepted" and candidate["version"] == 2
+    for version, expected in [(1, 412), (2, 200)]:
+        result = client.post(path + "/rejection", headers={
+            **auth(actor), "If-Match": f'"{version}"', "Idempotency-Key": f"reject:version:{version}",
+        }, json={"reason_code": "analyst_rejected"})
+        assert result.status_code == expected
+        current = read(client, actor, path)
+        if version == 1:
+            assert current["state"] == "accepted" and current["version"] == 2
+            assert "reject_research_candidate" in current["allowed_actions"]
+        else:
+            assert current["state"] == "rejected" and current["version"] == 3
+            assert current["allowed_actions"] == []

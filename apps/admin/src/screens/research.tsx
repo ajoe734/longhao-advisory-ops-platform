@@ -104,7 +104,7 @@ export function CandidateQueueScreen({ fetcher }: ScreenProps) {
     { ...row, allowed_actions: row.allowed_actions.filter(action => action !== "reject_research_candidate") }) } : state;
   return <>
     <p><a href={inboxLink()}>投資決策事件佇列</a></p>
-    {feedback}
+    {(state.kind === "ready" || state.kind === "empty") && feedback}
     <CandidateQueue state={queue} onSearch={filters => filters.state === filter ? reload() : setFilter(filters.state)}
       onOpen={id => navigate(`/research/candidates/${id}`)} onReject={reject} />
   </>;
@@ -120,6 +120,30 @@ export function CandidateDetailScreen(props: ScreenProps) {
   return <CandidateEvidenceScreen {...props} />;
 }
 
+// The standard inspector describes a pending publication decision. A rejected
+// candidate retains its evidence but no longer has a publication decision.
+function RejectedEvidence({ candidate }: { candidate: ResearchCandidate }) {
+  return <section aria-labelledby="pantheon-evidence-title" className="m05-panel">
+    <h2 id="pantheon-evidence-title">證據檢視：{candidate.artifact_ref.external_id}</h2>
+    <div role="status" data-state="terminal">
+      <h3>已拒絕・版本 v{candidate.version}</h3>
+      <p>候選 {candidate.id}・來源最後更新時間：<time dateTime={candidate.updated_at}>{candidate.updated_at}</time></p>
+      <p>停止後續候選驗證，不會由此候選對客戶發布。保留原始收件及證據供追查。</p>
+    </div>
+    <p>驗證與授權旗標：{candidate.validation_failure_codes.join("、") || "無"}</p>
+    <div className="m05-table-scroll">
+      <table>
+        <caption>每一來源引用、授權範圍與雜湊驗證</caption>
+        <thead><tr><th scope="col">來源系統</th><th scope="col">識別碼</th><th scope="col">類型</th><th scope="col">雜湊驗證</th></tr></thead>
+        <tbody>{candidate.evidence_bundle_refs.map((ref, index) => <tr key={index}>
+          <td>{ref.system}</td><td>{ref.external_id}</td><td>{ref.kind}</td>
+          <td>{ref.checksum_sha256 ?? "缺失（待補）"}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+  </section>;
+}
+
 function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
@@ -131,8 +155,9 @@ function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
   const { reject, feedback, available } = useCandidateRejection(api, reload);
   if (!id) return <IdLookup label="候選 ID" base="/research/candidates" />;
   return <>
-    <EvidenceInspector state={state} />
-    {feedback}
+    {state.kind === "ready" && state.value.id === id && state.value.state === "rejected"
+      ? <RejectedEvidence candidate={state.value} /> : <EvidenceInspector state={state} />}
+    {state.kind === "ready" && feedback}
     {state.kind === "ready" && state.value.id === id && available(state.value) &&
       <button type="button" onClick={() => reject(state.value)}>拒絕</button>}
   </>;
