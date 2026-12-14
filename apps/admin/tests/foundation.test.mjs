@@ -622,19 +622,19 @@ for (const [role, status, allowed, step] of [
   });
 }
 
-const crmRow = { id: "other", customer_id: "customer", opportunity_id: null, state: "open",
+const crmRow = { worklist: "incomplete_application", id: "other", customer_id: "customer", opportunity_id: null, state: "open",
   reason_codes: ["other-task"], allowed_actions: ["set_next_action"], action_type: "resolve_issue" };
 const crmTarget = { ...crmRow, id: "target", reason_codes: ["original-task"] };
-const crmTable = ".m10-stack tbody";
+const crmTable = "main.m10-stack tbody";
 for (const role of ["sales", "sales_supervisor"]) {
   for (const page of [1, 2]) {
     test("CRM task page " + page + " for " + role, async t => {
-      const work = { ...item, work_item_id: "crm:target", status: "in_progress", work_type: "kyc_refresh",
+      const work = { ...item, work_item_id: "crm:target", status: "in_progress", work_type: "incomplete_application",
         open_path: "/crm/worklists", assigned_to_other: false };
       const reads = [];
       await mount(t, [role], "/work", url => {
         if (url === "/work-items") return Response.json({ items: [item, work] });
-        if (url.startsWith("/crm/sources/")) return Response.json({ status: 503 }, { status: 503 });
+        if (url.startsWith("/crm/sources/")) return Response.json({ rules: [], decisions: [], allowed_actions: [], as_of: "2026-12-12T00:00:00Z" });
         reads.push(url);
         const second = url.includes("cursor=");
         return Response.json({ items: second || page === 1 ? [crmRow, crmTarget] : [crmRow],
@@ -660,7 +660,7 @@ for (const outcome of ["legacy", "missing", "denied", "repeat", "drift"]) {
   test("CRM task lookup " + outcome, async t => {
     let reads = 0;
     await mount(t, ["sales"], "/crm/worklists" + (outcome === "legacy" ? "" : "?item=target"), url => {
-      if (url.startsWith("/crm/sources/")) return Response.json({ status: 503 }, { status: 503 });
+      if (url.startsWith("/crm/sources/")) return Response.json({ rules: [], decisions: [], allowed_actions: [], as_of: "2026-12-12T00:00:00Z" });
       reads++;
       if (reads === 2 && outcome === "denied") return Response.json({ status: 403 }, { status: 403 });
       const drift = reads === 2 && outcome === "drift";

@@ -348,3 +348,41 @@ def test_aml_work_tracks_case_actions_and_grants(monkeypatch):
         decision(s, case["id"], escalated.etag, "approve", note.asset_id)
         closed, = work(auth("aml-supervisor"))
         assert closed["status"] == "completed" and "結案" in closed["next_step"]
+
+
+def test_crm_unlinked_work_identity_across_authorized_pages(monkeypatch):
+    from datetime import timedelta
+    from urllib.parse import urlencode
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+    from longhao_platform.synthetic_seed import Seeder
+    from longhao_platform.synthetic_world import existing_world
+    from qa.test_ux_v4_shell import read
+
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime)) as client:
+        world = existing_world(runtime)
+        service = world.service("M10", "service")
+        now = Seeder(client, world).now
+
+        def seed(state):
+            for _ in range(51):
+                service.record_kyc_refresh_required(
+                    state, str(SYNTHETIC_TENANT_ID), str(uuid4()), str(uuid4()), now + timedelta(days=2), now,
+                )
+
+        world.modules["M10"].repository.atomic(seed)
+        for actor in ("sales", "sales-supervisor"):
+            path = "/api/v1/crm/worklists?limit=50"
+            first = read(client, actor, path)
+            second = read(client, actor, path + "&" + urlencode({"cursor": first["next_cursor"], "as_of": first["as_of"]}))
+            assert second["as_of"] == first["as_of"] and len(second["items"]) == 1
+            work = {row["work_item_id"]: row for row in read(client, actor)["items"]}
+            for source in first["items"] + second["items"]:
+                assert source["opportunity_id"] is None
+                assert work["crm:" + source["id"]]["open_path"] == "/crm/worklists"
