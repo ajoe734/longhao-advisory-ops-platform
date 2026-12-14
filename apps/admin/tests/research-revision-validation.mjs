@@ -2,7 +2,8 @@
 // node --test tests/research-revision-validation.mjs
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { act, createElement } from "react";
@@ -21,8 +22,8 @@ test("a replacement file clears the field error and submits the preserved revisi
       rolldownOptions: { external: ["react", "react/jsx-runtime"] },
     },
   });
-  const { UploadForm } = await import(outDir + "/forms.js");
-  const { ResearchApi } = await import(outDir + "/api.js");
+  const { UploadForm } = await import(pathToFileURL(join(outDir, "forms.js")).href);
+  const { ResearchApi } = await import(pathToFileURL(join(outDir, "api.js")).href);
   const dom = new JSDOM("<main></main>");
   const { window } = dom;
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
