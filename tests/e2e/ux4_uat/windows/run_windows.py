@@ -159,6 +159,27 @@ def export_product(repo, env, report, receipt):
         source.extractall(repo)
 
 
+def manual_index(repo, output, report, guide):
+    """Separate operator aid. Never add fields, files or credit to an Edge/2 receipt."""
+    browser = (output / "browser.json").read_bytes()
+    data = decode(browser)
+    records = decode((repo / "records.json").read_bytes())
+    require(data["origin"] == report["origin"] and
+            data["scenarios"] == {key: records[key] for key in ("X6", "midnight")}, "mixed manual run")
+    observations = decode((repo / "observations.json").read_bytes()) if data["manual"] else []
+    for i, (obs, item) in enumerate(zip(observations, data["manual"], strict=True), 1):
+        require(obs["id"] == item["id"] and obs["image"] == f"manual-{i}.png" and
+                obs["image"] in data["images"] and obs["action"] == "capture" and item["state"] == "captured",
+                "manual index mismatch")
+        obs["records"] = guide[item["id"]]["records"]
+    index = {k: report[k] for k in ("tool_sha", "product_sha", "uat_pr", "origin", "started_utc")}
+    index.update(browser_sha256=digest(browser), records=records, observations=observations)
+    raw = json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8")
+    with output.with_name(output.name + ".manual.json").open("xb") as file:
+        file.write(raw)
+    print("Supplementary manual index SHA-256", digest(raw), flush=True)
+
+
 def capture(repo, output, env, report, receipt, cases):
     def run(name, *args, cwd=repo, timeout=600):
         return run_command(name, args, cwd, env, report, receipt, timeout=timeout)
@@ -170,7 +191,8 @@ def capture(repo, output, env, report, receipt, cases):
     manual = report["mode"] == "manual"
     if manual:
         verify_manual_tools(report["tool_sha"])
-        save(repo / "instructions.json", instructions(cases))
+        guide = instructions(cases)
+        save(repo / "instructions.json", guide)
     save(repo / "plan.json", cases)
 
     venv = repo.parent / "venv"
@@ -204,6 +226,8 @@ def capture(repo, output, env, report, receipt, cases):
         run("browser", "node", HERE / "browser.mjs", report["origin"], output, report["mode"],
             timeout=None if report["mode"] == "manual" else 240)
         require(server.poll() is None, "fixture stopped early")
+        if manual:
+            manual_index(repo, output, report, guide)
     finally:
         server.stdin.close()
         try:

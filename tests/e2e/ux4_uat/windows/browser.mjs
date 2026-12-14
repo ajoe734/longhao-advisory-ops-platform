@@ -135,12 +135,17 @@ async function manual(page, origin, record, scenarios, records) {
     assert.equal(await page.locator(".identity select").inputValue(), role);
   };
   const originals = new Map([
+    ["upgrade", ["member-a", "/applications/" + records.upgrade.application_id]],
+    ["rejected", ["member-a", "/applications/" + records.upgrade.rejected]],
+    ["referral", ["finance-operator", "/aml/cases"]],
+    ["execute", ["refund-service", "/finance/refunds/" + records.finance.pending]],
     ["contract", ["contract-operator", "/contracts/" + records.standard.contract_id]],
     ["checker", ["finance-checker", "/finance/refunds/" + records.finance.pending]],
     ["refund", ["finance-operator", "/finance/refunds/" + records.finance.refund_id]],
   ]);
   console.log("records", JSON.stringify(records));
-  console.log("start ID | scenario contract | scenario checker | scenario refund");
+  const observations = [];
+  console.log("start ID | scenario", [...originals.keys()].join(" | "));
   const plan = JSON.parse(readFileSync("plan.json", "utf8"));
   const recovery = "/api/v1/operations/recovery/" + scenarios.X6.signature;
   const paths = new Set([recovery, recovery + "/actions", "/api/v1/report-versions/" + scenarios.X6.version]);
@@ -174,7 +179,7 @@ async function manual(page, origin, record, scenarios, records) {
       console.log(JSON.stringify({ id, ...task, refs }));
       if (action === "show") continue;
       if (action === "start") {
-        await visit(task.role, task.path.replace(":id", records.standard.suitability_assessment_id));
+        await visit(task.role, task.path.replace(":id", records.upgrade.assessment));
         continue;
       }
       if (action === "open" && item.path && (!item.path.includes(":") || param)) {
@@ -189,9 +194,10 @@ async function manual(page, origin, record, scenarios, records) {
             tableXY: grid ? [Math.round(grid.scrollLeft), Math.round(grid.scrollTop)] : null,
           };
         });
-        console.log(JSON.stringify({ id, action, route: new URL(page.url()).hash,
-          role: await page.locator(".identity select").inputValue(), ...pos }));
+        const role = await page.locator(".identity select").inputValue();
         await record(id, { ...pos, state: { capture: "captured", fail: "failed", skip: "skipped" }[action] });
+        observations.push({ id, action, role, image: "manual-" + (observations.length + 1) + ".png" });
+        writeFileSync("observations.json", JSON.stringify(observations));
       } else {
         console.log("Use open F01, open F03 <synthetic UUID> or open KPI-<metric>.");
       }

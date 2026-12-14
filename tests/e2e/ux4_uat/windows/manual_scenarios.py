@@ -8,6 +8,7 @@ from pytest import MonkeyPatch
 
 from longhao_platform import synthetic_seed as seed
 from longhao_platform.app import PlatformRuntime
+from modules.finance_control.ports import FakeRefundProvider
 from modules.legendflow_delivery.ports import FakeChannelSendPort, SendOutcome
 from qa import test_ux_v4_compliance as compliance
 from qa import test_ux_v4_catalog as catalog_qa
@@ -63,6 +64,10 @@ def manual_workbench(records):
         draft = s.call("finance-operator", "POST", "/finance/refunds",
                        {**body, "preview_sha256": preview["preview_sha256"]})
         records["finance"].update(pending=draft.body["id"], preview=preview["preview_sha256"])
+        provider = s.service("M14", "refund_provider")
+        require(isinstance(provider, FakeRefundProvider), "fake refunds only")
+        provider.register("refund:" + draft.body["id"], "timeout")
+        records["finance"].update(review_evidence=s.asset("合成獨立覆核").asset_id, recognition=recognition)
         records["audit"] = uat.seal_audit_sample(client)
         upgrade((s, authority, standard, customer), records)
         records["sales"] = {}
@@ -80,6 +85,17 @@ def manual_workbench(records):
         evidence = s.asset("合成移交").asset_id
         uat.service.handoff(s, complaint.body["id"], complaint.etag, "compliance", evidence)
         records["support"].update(complaint=complaint.body["id"], evidence=evidence)
+        case_id = records["support"]["case_id"]
+        path = "/service-cases/" + case_id
+        current = s.call("service-supervisor", "GET", path)
+        assigned = s.call("service-supervisor", "POST", path + "/assignment", {
+            "assignee_id": s.actor("service-agent"), "reason_code": "billing_queue",
+        }, etag=current.etag)
+        draft = s.call("service-agent", "POST", path + "/response-drafts", {
+            "knowledge_version": seed.KNOWLEDGE_VERSION, "approved_source_refs": [business["knowledge_source_ref"]],
+            "intent": "billing_explanation", "requested_tone": "professional", "model_policy_version": "policy-v1",
+        }, etag=assigned.etag)
+        records["support"].update(draft=draft.body["id"], source=business["knowledge_source_ref"])
         records["registration"] = registrations(s)
         records["catalog"] = []
         for version in (1, 2):
@@ -110,7 +126,10 @@ def upgrade(platform, records):
     progress = s.call("member-a", "GET", f"{sub.APPLICATIONS}/{application}").body
     require(progress["contract_state"] == "effective", "upgrade failed")
     records["upgrade"] = {"application_id": application, "contract_id": contract,
-                          "preceding_contract_id": customer["contract_id"],
+                          "preceding_contract_id": progress["preceding_contract_id"],
+                          "handoff": progress["handoff_id"], "evaluation": progress["evaluation_version"],
+                          "signature": progress["customer_signature"]["id"], "payment": progress["payment"]["id"],
+                          "entitlements": progress["entitlement"]["active_ids"],
                           "models": progress["legendflow"]["receipt"]["portfolio_refs"]}
     # A second selection must not change the effective contract on rejection.
     path = "/member/portfolio-matching"
@@ -129,7 +148,19 @@ def upgrade(platform, records):
         "customer_signature_id": signature, "reason_code": "upgrade_rejected",
     }, etag=current.etag)
     s.world.tick()
-    records["upgrade"].update(rejected=application, rejected_handoff=handoff)
+    staff = s.call("suitability-reviewer", "GET", f"/customers/{customer['customer_id']}/portfolio-matching")
+    assessment = staff.body["assessment_ref"]
+    records["upgrade"].update(rejected=application, rejected_handoff=handoff, assessment=assessment)
+    # The signed upgrade generated a new M03 revision. Attach the same market policy to that revision.
+    sub.ready_profile(s.client, s.world, {"customer_id": customer["customer_id"],
+                                         "suitability_assessment_id": assessment}, markets={"US"})
+    s.world.tick()
+    for choice in ("decline", "resume"):
+        selection = s.call("member-a", "GET", path)
+        if selection.body["handoff_id"] or selection.body["declined"]:
+            s.call("member-a", "POST", path + "/selection", {
+                "action": choice, "portfolio_refs": [],
+            }, etag=selection.etag)
 
 
 def intake(client, event):
@@ -186,10 +217,8 @@ def extend(s, records):
                       analyst_id=s.actor("analyst"))
     records["draft"] = assigned.json()["review_case_id"]
     scroll(s, records)
-    payment = records["standard"]["payment_id"]
-    s.call("finance-operator", "POST", "/aml/payment-referrals", {"original_payment_id": payment})
-    aml, = s.call("aml-officer", "GET", f"/aml/cases?reference={payment}").body["items"]
-    records["aml"] = aml["id"]
+    # Referring the original payment changes clearance. Use F16 after delivery checks.
+    records["aml"] = {"refer_last": records["standard"]["payment_id"]}
     require(not s.world.failures, "manual event relay failed")
 
 
@@ -208,8 +237,17 @@ def scroll(s, records):
     rows = s.call("delivery-operator", "GET", "/deliveries").body["items"]
     ids = {r["publication_id"]: r["id"] for r in rows}
     require(len(set(keys)) == 12, f"scroll cohort {len(keys)}")
+    # The API only enables handoff after a lookup. Keep this original unknown
+    # until the next authenticated lookup, with the same fake provider key.
+    uid = ids[keys[0].split(":")[0]]
+    original = uat.recovery.get(s.client, "delivery", uid, "delivery-operator")
+    checked = uat.recovery.act(s.client, "delivery", original, "delivery-operator")
+    require(checked.status_code == 200 and checked.json()["state"] == "unknown", "initial lookup failed")
+    handed = uat.recovery.act(s.client, "delivery", checked, "delivery-operator",
+                              "handoff", reason="provider_confirmation_required")
+    require(handed.status_code == 200, "delivery handoff failed")
     channel.seed_accepted(keys[0], "synthetic-original-message")
-    records["recovery"] = {"recoverable": ids[keys[0].split(":")[0]],
+    records["recovery"] = {"recoverable": uid,
                            "unknown": [ids[key.split(":")[0]] for key in keys[1:]]}
 
 
