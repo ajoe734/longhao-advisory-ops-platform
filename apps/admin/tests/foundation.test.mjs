@@ -727,9 +727,9 @@ const researchItem = { ...item, work_item_id: "research:c1", work_type: "研究�
 const researchCandidate = { id: "c1", version: 7, state: "received", artifact_ref: { external_id: "report1" },
   validation_failure_codes: [], evidence_bundle_refs: [], received_at: "2026-12-01T00:00:00Z" };
 
-for (const state of ["accepted", "rejected"]) for (const other of [false, true]) {
+for (const state of ["accepted", "quarantined", "rejected"]) for (const other of [false, true]) {
   test("research " + state + " work opens authorized review and preserves evidence, other=" + other, async t => {
-    const work = { ...researchItem, reason: state === "rejected" ? "候選已拒絕・覆核狀態：assigned" : "候選狀態：accepted",
+    const work = { ...researchItem, reason: state === "rejected" ? "候選已拒絕・覆核狀態：assigned" : state === "quarantined" ? "候選已隔離・覆核狀態：assigned" : "候選狀態：accepted",
       review_case_id: "r1", assignee: other ? "analyst-2" : "analyst",
       assigned_to_other: other, status: other ? "waiting_person" : "in_progress", next_step: "開啟研究覆核" };
     const writes = [];

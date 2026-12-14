@@ -241,7 +241,7 @@ def _aml_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
         )
 
 
-_REVIEW_LINK_STATES = {"accepted", "rejected"}
+_REVIEW_LINK_STATES = {"accepted", "quarantined", "rejected"}
 
 
 def _research_candidate_items(
@@ -261,7 +261,7 @@ def _research_candidate_items(
         linked = _optional_text(row, "review_case_id")
         case = cases.get((tenant, candidate, linked)) if state in _REVIEW_LINK_STATES else None
         owner = review_id = None
-        reason = "候選已拒絕" if state == "rejected" else f"候選狀態：{state}"
+        reason = {"rejected": "候選已拒絕", "quarantined": "候選已隔離"}.get(state, f"候選狀態：{state}")
         label = "覆核資訊未提供" if linked else "未提供承辦人"
         status = "waiting_person"
         step = "查看候選證據"

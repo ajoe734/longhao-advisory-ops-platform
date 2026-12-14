@@ -490,7 +490,8 @@ def test_research_received_decision_requires_source_permission(research_platform
                    for row in read(client, "analyst-reviewer")["items"])
 
 
-def test_research_join_requires_both_authorized_sources_and_exact_references():
+@pytest.mark.parametrize("state", ["accepted", "quarantined"])
+def test_research_join_requires_both_authorized_sources_and_exact_references(state):
     from fastapi import APIRouter, Request
     from fastapi.responses import JSONResponse
     from fastapi.testclient import TestClient
@@ -501,7 +502,7 @@ def test_research_join_requires_both_authorized_sources_and_exact_references():
     runtime = PlatformRuntime.bootstrap(discover_modules=False)
     router = APIRouter()
     tenant = str(SYNTHETIC_TENANT_ID)
-    candidate = dict(id="c1", tenant_id=tenant, state="accepted", review_case_id="r1", allowed_actions=[])
+    candidate = dict(id="c1", tenant_id=tenant, state=state, review_case_id="r1", allowed_actions=[])
     case = dict(id="r1", tenant_id=tenant, candidate_id="c1", state="assigned",
                 assignee_id="other-actor", allowed_actions=[])
     status = 200
@@ -664,4 +665,38 @@ def test_research_rejection_does_not_stop_or_recall_publication(research_platfor
     assert client.get(path, headers=auth(reviewer)).status_code == 403
     publication = read(client, "analyst", path)
     assert publication["state"] == "published" and publication["report_version_id"] == version["id"]
+    assert not world.failures
+
+
+def test_research_quarantine_recheck_preserves_authorized_assignment(research_platform):
+    client, world = research_platform
+    path, case, candidate, _ = make_case(client, world, instrument="3017")
+    seed = CandidateSeeder(client, world)
+    endpoint = f"/research-candidates/{candidate}"
+    for version, confirmed in [(2, False), (3, True)]:
+        before = seed.call("analyst", "GET", endpoint)
+        assert before.body["version"] == version
+        seed.call("research-intake-service", "POST", endpoint + "/validation", {
+            "observed_content_sha256": before.body["artifact_content_sha256"],
+            "evidence_access_confirmed": confirmed, "license_scope_confirmed": True,
+            "source_snapshot_asset_id": seed.asset(f"recheck {version}").asset_id,
+        }, etag=before.etag, expect=(202,))
+        world.tick()
+        world.tick()
+        source = read(client, "analyst", path)
+        for actor, status in [("analyst", "in_progress"), ("analyst-2", "waiting_person"),
+                              ("analyst-reviewer", "ready_for_decision")]:
+            row = research_work(client, actor, candidate)
+            assert row["status"] == status
+            assert row["review_case_id"] == case and row["assignee"] == source["assignee_id"]
+            assert row["assigned_to_other"] is (actor != "analyst")
+            assert ("accepted" if confirmed else "候選已隔離") in row["reason"]
+            assert source["state"] in row["reason"]
+        if not confirmed:
+            assert client.post(path + "/conversations", headers={
+                **auth("analyst"), "If-Match": '"2"', "Idempotency-Key": "open:recheck",
+            }, json={"candidate_id": candidate, "artifact_ref": source["current_artifact_ref"],
+                     "existing_conversation_ref": None, "allowed_evidence_refs": before.body["evidence_bundle_refs"],
+                     "purpose": "review"}).status_code == 201
+            assert "under_review" in research_work(client, "analyst", candidate)["reason"]
     assert not world.failures
