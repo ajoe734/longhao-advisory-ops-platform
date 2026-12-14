@@ -8,6 +8,14 @@
 2. 本工具 PR 基於 #108 合併 `8d2415d09fc06c4c41f57a147981ecfef83ae4fc`，工具候選及其合併 SHA 分別見本卡 handoff 與 GitHub bus。工具合入後，Supervisor 協調原卡指定 reviewer 依 finding 對 UX4-UAT 執行 reopen，保留歷史索引。原 owner 從包含工具的 dev 更新本報告重驗範圍，另開 UX4-UAT PR 到 dev，handoff 新候選 C。Agy 同 C 獨審、CI 綠燈、bus 記錄 squash 合併 M 後才進 acceptance。此開發卡不操作原卡。
 3. Supervisor 核對原卡 candidate_sha = reviewed_sha = PR head = C、CI、PR merged 到 dev、merge_sha = PR merge commit = M，另核對工具 PR 來源。發下可信 PR 編號、C、M 三者。Windows 取證與收件工具 HEAD 均指定 C（含已審工具），產品僅匯出 M。要求 M 與 C 同樹，M 的父版已整合進 C，dev 第一父鏈含 M、#105 `1e747292efba216cf721cfa2e3774b90f780fa75` 與 #106 `ae1c3f6943bb42c2deda2138103c99c7c306d000`。若合併帶入未審差異，停止並交 Supervisor 重建同版候選。未來 SHA 由正式交接供應，禁止從回件自選。
 4. 依 [Windows 操作](../tests/e2e/ux4_uat/windows/README.md) 在 M 重跑四煙霧、16 步重播、七補圖及 390 項矩陣，逐圖核對 UI-18 局部橫捲、完整錯誤碼、操作欄、Tab 與回焦，重驗 UI-34 焦點與標籤。原型、人工、失敗與未跑分列。原卡新 PR 接收各輪 C/M、摘要、退出碼與去識別索引。待完整覆核後由原生 record-acceptance 分別登錄 operational_acceptance_sha = M 和 ux_v4_acceptance_report，禁止跨版補 #97。下方舊報告保留歷史狀態。
+### DEV-4 驗證紀錄
+
+|項目|舊版與修改依據|驗證與限制|
+|---|---|---|
+|選版與合併來源|#108 合併版執行 `python3 tests/e2e/ux4_uat/windows/run_windows.py --output /tmp/unused --product-sha 8d2415d09fc06c4c41f57a147981ecfef83ae4fc` 退出 2（參數未識別），capture 與 inspect 寫死 #97。新版兩入口共用 product_binding.Binding.verify，export_product 查 ZIP 註記。|cbdafba4a47186eac73d7eb972bcc89556510f15 的 test_product_binding.py 使用暫存 Git 提交替代兩個修正物件，驗同樹、後續 dev、錯 PR、缺修正、錯父版、錯樹、工具竄改與實際 ZIP。四測退出 0。未模擬核准，實際 C/M 待原卡。|
+|舊件隔離與取證相容性|inspect_receipt.inspect 比對 Edge/2、PR、工具、雙產品欄、控制台摘要及封閉檔案集。原矩陣 SHA256 `69cc02825c2c23662d1297b28ca2f8b4ea34e6c7ffc85b5168cbbb3af8afc497`。|實作提交 bdd75c75179d0cc07b50561886f6ba255264b63f 的 test_receipt.py 14 過、Node replay 4 過、tests/e2e/ux4_uat 25 過（含 Python 離線測試，Starlette 棄用警告），均退出 0。合成 PNG、TestClient 與攔截服務啟動只驗本機行為。|
+|交接與兩項原卡驗收|命令見 Windows README 開發驗證，最終候選完整 SHA、同版退出碼、PR 與待審狀態見本卡 PR 及 handoff。|VM 未跑 Windows、Edge、原型或人工圖證。兩項原卡驗收均待辦。無 API、事件、migration、產品設定或外部接線變更。|
+
 
 ## #95 重開後的三鏈成本與台北午夜回歸
 
