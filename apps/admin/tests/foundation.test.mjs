@@ -724,7 +724,7 @@ for (const scenario of ["available", "supervisor", "suppressed", "claimed"]) {
 const researchItem = { ...item, work_item_id: "research:c1", work_type: "研究候選", workspace: "研究與決策",
   title: "確認研究候選與來源版本", source: "Pantheon adapter", subject: "候選：c1", correlation_reference: null,
   open_path: "/research/candidates/c1" };
-const researchCandidate = { id: "c1", state: "received", artifact_ref: { external_id: "report1" },
+const researchCandidate = { id: "c1", version: 7, state: "received", artifact_ref: { external_id: "report1" },
   validation_failure_codes: [], evidence_bundle_refs: [], received_at: "2026-12-01T00:00:00Z" };
 
 for (const other of [false, true]) {
@@ -787,5 +787,40 @@ for (const decide of [false, true]) {
     assert.equal(Boolean(button("拒絕")), decide);
     assert.ok(find("#pantheon-evidence-title"));
     assert.deepEqual(requests, ["/work-items", "/research-candidates/c1"]);
+  });
+}
+
+for (const fromWork of [true, false]) {
+  test("research rejection confirms the displayed version and reloads, fromWork=" + fromWork, async t => {
+    const writes = [];
+    const work = { ...researchItem, status: "ready_for_decision", review_case_id: "r1" };
+    await mount(t, ["analyst_reviewer"], fromWork ? "/work" : "/research/candidates", (url, init) => {
+      if (url === "/work-items") return Response.json({ items: [work] });
+      if (init?.method === "POST") writes.push({ url, init });
+      const candidate = writes.length ? { ...researchCandidate, version: 8, state: "rejected", allowed_actions: [] }
+        : { ...researchCandidate, allowed_actions: ["reject_research_candidate"] };
+      if (url === "/research-candidates?limit=50") return Response.json({ items: [candidate] });
+      return Response.json(candidate);
+    });
+    if (fromWork) {
+      await until(() => button("查看研究覆核"));
+      find(".work-actions button").click();
+      await until(() => location.hash === "#/research/candidates/c1");
+    }
+    await until(() => button("拒絕"));
+    let impact;
+    window.confirm = message => { impact = message; return false; };
+    button("拒絕").click();
+    assert.match(impact, /研究候選 c1\n版本：7\n金額：不適用\n有效日：.+\n後果：.+/);
+    assert.equal(writes.length, 0);
+    window.confirm = () => true;
+    button("拒絕").click();
+    await until(() => writes.length && find(".m05-panel") && !button("拒絕"));
+    assert.equal(writes.length, 1);
+    const [{ url, init }] = writes;
+    assert.equal(url, "/research-candidates/c1/rejection");
+    assert.equal(init.headers.get("If-Match"), '"7"');
+    assert.match(init.headers.get("Idempotency-Key"), /^reject_research_candidate:.+/);
+    assert.deepEqual(JSON.parse(init.body), { reason_code: "analyst_rejected" });
   });
 }

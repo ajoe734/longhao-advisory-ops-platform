@@ -271,13 +271,13 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     setSelected(null);
     preserveWorkListContext(identityKey, next, null, order);
   };
-  const openAction = (item: WorkItem, related = false) => {
+  const openAction = (item: WorkItem, openReview = item.status !== "ready_for_decision") => {
     if (item.work_type === "company_pool" && (item.open_path === "/crm/worklists" || !canReadCompanyPool(identity))) {
       return undefined;
     }
     return () => {
       preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
-      if (item.review_case_id && related === (item.status === "ready_for_decision")) {
+      if (item.review_case_id && openReview) {
         navigate("/reviews/" + encodeURIComponent(item.review_case_id));
         return;
       }
@@ -345,7 +345,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
             })}
           </div>
           <WorkDetails key={current.work_item_id} item={current}
-            related={current.review_case_id ? openAction(current, true) : undefined}
+            related={current.review_case_id ? openAction(current, current.status === "ready_for_decision") : undefined}
             open={openAction(current)} summary={state.value.team_summary} />
         </div>}
     </section>
