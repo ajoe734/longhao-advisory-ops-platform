@@ -22,6 +22,9 @@ def exercise_product():
 
     app, seed, audit = runner.build_fixture()
     with TestClient(app) as client:
+        health = client.get("/health/ready")
+        check.require(health.status_code == 200 and health.json()["provider_mode"] == "synthetic" and
+                      health.json()["loaded_modules"] == 14 and health.json()["environment"] == "test", "not ready")
         s = Seeder(client, existing_world(app.state.runtime))
         for name, action, version, state in (
             ("recoverable", "query_original", 2, "succeeded"),
@@ -64,6 +67,10 @@ class ProductTests(unittest.TestCase):
     def test_missing_object_is_offline_failure(self):
         with tempfile.TemporaryDirectory() as temp:
             subprocess.run(["git", "init", "-q", temp], check=True)
+            # Install only the real squash commit. C is absent and must not be fetched.
+            raw = subprocess.check_output(["git", "cat-file", "commit", check.PRODUCT["merge"]], cwd=check.ROOT)
+            subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin"],
+                           cwd=temp, input=raw, stdout=subprocess.DEVNULL, check=True)
             with self.assertRaisesRegex(ValueError, "missing"):
                 check.verify_binding(Path(temp))
 
@@ -131,11 +138,13 @@ def sample_capture(folder):
         browser["posted"].append(request)
         if label == "lookup":
             state("original-open", "row", before, active=uid)
+        if label == "handoff":
+            state("original-detail", "back", ids[:-1], target)
+            state("original-close", "row", ids[:-1], active=target)
+            state("second-open", "row", ids[:-1], active=target)
         state(label + "-enter", action, before, uid)
-        keys = [dict(key="Enter", shift=False, from_="", tag="BUTTON", trusted=True, ms=1),
-                dict(key="Tab", shift=True, from_="", tag="BUTTON", trusted=True, ms=2)]
-        for key in keys:
-            key["from"] = key.pop("from_")
+        keys = [{"key": k, "shift": k == "Tab", "from": "", "tag": "BUTTON", "trusted": True, "ms": i}
+                for i, k in enumerate(("Enter", "Tab"))]
         state(label + "-shift", "row", before, uid, before[-1], keydowns=keys)
         event(label + "-post", id=uid, status=200, replayed="false")
         state(label + "-loading", "loading", [])
@@ -152,8 +161,8 @@ def sample_capture(folder):
         audit["cases"][case] = value
         state(label + "-ready", kind, ids[:-1], uid, target if kind == "row" else "",
               version=version + 1, observation=value["state"], displayed=True, listStatus=200, detailStatus=200, **value)
-    state("original-detail", "back", ids[:-1], target)
-    state("original-close", "row", ids[:-1], active=target)
+    state("second-detail", "back", ids[:-1], target)
+    state("second-close", "row", ids[:-1], active=target)
     event("layout", width=1440, extent=[20, 0])
     state("scroll-open", "row", ids[:-1], active=target)
     state("scroll-detail", "back", ids[:-1], target)

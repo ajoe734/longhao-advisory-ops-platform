@@ -80,7 +80,7 @@ def tool_revision():
 
 
 ACTIONS = ("vanish", "move", "lookup", "handoff")
-IMAGES = {"queue", "move-again", "original-open", "original-close", "scroll-open", "scroll-close"}
+IMAGES = {"queue", "move-again", "original-open", "original-close", "second-open", "second-close", "scroll-open", "scroll-close"}
 IMAGES.update(f"{name}-{stage}" for name in ACTIONS for stage in ("shift", "ready"))
 PAYLOAD = {"browser.json", "events.jsonl", "seed.json", "provider.json"} | {f"{s}.png" for s in IMAGES}
 STEPS = ("node", "npm", "venv", "packages", "admin", "build", "browser", "fixture")
@@ -147,11 +147,13 @@ def events_by_name(output, report):
     for name in ACTIONS:
         if name == "lookup":
             expected.append("original-open")
+        if name == "handoff":
+            expected.extend(["original-detail", "original-close", "second-open"])
         expected.extend(f"{name}-{step}" for step in ("enter", "shift", "post", "loading"))
         if name == "move":
             expected.append("move-again")
         expected.append(name + "-ready")
-    expected.extend(["original-detail", "original-close", *(["layout"] * len(layouts)), "scroll-open", "scroll-detail", "scroll-close"])
+    expected.extend(["second-detail", "second-close", *(["layout"] * len(layouts)), "scroll-open", "scroll-detail", "scroll-close"])
     require([e["event"] for e in events] == expected, "incomplete or reordered events")
     start = datetime.fromisoformat(report["started"]).timestamp()
     finish = datetime.fromisoformat(report["ended"]).timestamp() if "ended" in report else math.inf
@@ -243,7 +245,7 @@ def verify_actions(seed, browser, audit, events):
 
 def verify_returns(seed, events):
     uid = seed["target"]
-    for prefix in ("original", "scroll"):
+    for prefix in ("original", "second", "scroll"):
         before, detail, after = (events[prefix + "-" + stage] for stage in ("open", "detail", "close"))
         require(detail["detail"] == uid and detail["selected"] == row_id(uid)
                 and detail["focus"]["kind"] == "back", "wrong detail before closing")
@@ -261,6 +263,8 @@ def verify_returns(seed, events):
 
 
 def verify_capture(output, report):
+    inventory = {p.name for p in output.iterdir()} - {"receipt.json", "manifest.sha256"}
+    require(inventory == PAYLOAD, "unexpected or missing capture files")
     env = report["environment"]
     browser = read(output / "browser.json")
     require(report["blobs"] == 1192 and report["exits"] == dict.fromkeys(STEPS, 0)

@@ -148,7 +148,7 @@ async function act(page, label, id, previous) {
   await snapshot(page, label + "-enter");
   // Observe the trusted keydowns at the DOM boundary, including the focus
   // stop from which Edge actually traversed backwards.
-  await page.evaluate(() => {
+  const pressed = await page.evaluateHandle(() => {
     const keys = [];
     function observe(event) {
       if (event.key === "Shift") return;
@@ -157,14 +157,14 @@ async function act(page, label, id, previous) {
       if (keys.length === 2) document.removeEventListener("keydown", observe, true);
     }
     document.addEventListener("keydown", observe, true);
-    window.f20Keys = keys;
+    return keys;
   });
   const current = { id, label, body, post: Promise.withResolvers(), refresh: Promise.withResolvers() };
   gate = current;
   try {
     await page.keyboard.press("Enter");
     await page.keyboard.press("Shift+Tab");
-    const keydowns = await page.evaluate(() => window.f20Keys);
+    const keydowns = await pressed.jsonValue();
     await snapshot(page, label + "-shift", { keydowns }, true);
     // Register all observers before releasing the request. The response listener
     // timestamps the actual Edge event, even if the detail GET settles first.
@@ -214,6 +214,7 @@ async function act(page, label, id, previous) {
     current.post.resolve();
     current.refresh.resolve();
     gate = undefined;
+    await pressed.dispose();
   }
 }
 
@@ -293,8 +294,10 @@ async function collect(browser) {
     await closeRow(page);
     await openRow(page, seed.target, "original-open");
     const observed = await act(page, "lookup", seed.target);
-    await act(page, "handoff", seed.target, observed);
     await closeRow(page, "original-close");
+    await openRow(page, seed.target, "second-open");
+    await act(page, "handoff", seed.target, observed);
+    await closeRow(page, "second-close");
     await dualScroll(page);
     assert.ok(!unhealthy && posted.length === 4);
     save();
