@@ -44,6 +44,18 @@ try {
   const props = { identity, fetcher: authorizedFetch(identity) };
   root.render(createElement(SCREENS["UI-03"], { ...props, path: "/applications", template: "/applications" }));
   await until(() => button("選擇模型訊號訂閱"));
+  const lookup = document.querySelector(".lookup input");
+  fill(lookup, "   ");
+  button("開啟").click();
+  const lookupError = () => document.getElementById(lookup.getAttribute("aria-describedby"));
+  await until(lookupError);
+  assert.match(lookupError().textContent, /請輸入訂閱申辦 ID/);
+  assert.equal(window.location.hash, "");
+  fill(lookup, "application-1");
+  await until(() => !lookupError());
+  button("開啟").click();
+  assert.equal(window.location.hash, "#/applications/application-1");
+  window.location.hash = "";
   button("選擇模型訊號訂閱").click();
   const models = () => document.querySelectorAll("input[type=checkbox]");
   await until(() => models().length >= 2);
@@ -93,6 +105,15 @@ try {
   assert.match(posts[4].headers["if-match"], /^"\d+"$/);
   assert.ok(posts.every(post => post.headers["idempotency-key"]));
   assert.deepEqual(posts.map(post => post.status), [200, 422, 404, 201, 200]);
+  const { request } = await import("../src/features/subscriptions/api.ts");
+  const { describe } = await import("../src/screens/common.tsx");
+  await assert.rejects(request(props.fetcher, "/subscriptions/applications", {
+    body: { plan_id: "standard_member", handoff_id: unknown }, key: "subscription-unexpected-handoff",
+  }), failure => {
+    assert.equal(failure.status, 422);
+    assert.match(describe(failure), /unexpected_match_handoff：該方案不使用模型匹配交接。（[0-9a-f-]+）/);
+    return true;
+  });
   console.log("PASS UI-03/04", posts.map(post => [post.path, post.status]));
 } finally {
   root.unmount();
