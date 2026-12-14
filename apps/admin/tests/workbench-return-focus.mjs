@@ -50,6 +50,8 @@ for (const action of ["ordinary", "sidebar", "scroll", "PageDown", "wheel"]) {
     await import(new URL(entry + "?test=" + action, dist));
     await until(() => pending && document.querySelector(".worklist-state[aria-busy=true]"));
     const sidebar = document.querySelector('.sidebar a[href="#/support"]');
+    // A queued scroll event from the detail view collapsing must not cancel an ordinary return.
+    if (action === "ordinary") window.dispatchEvent(new Event("scroll"));
     if (action === "sidebar") sidebar.focus();
     if (action === "scroll") {
       window.scrollY = 120;

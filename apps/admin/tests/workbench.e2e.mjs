@@ -83,6 +83,41 @@ try {
   assert.equal(await filter.inputValue(), "completed");
   await page.screenshot({ path: path.join(evidence, "restored-workbench.png") });
 
+  // Hold the real work-items GET until the user has acted on the loading view.
+  for (const key of ["Shift+Tab", "PageDown"]) {
+    await opener.focus();
+    const savedY = await page.evaluate(() => window.scrollY);
+    assert.ok(savedY > 500);
+    await page.keyboard.press("Enter");
+    await page.waitForURL(detailPathUrl => detailPathUrl.hash === detailPath);
+    const release = Promise.withResolvers();
+    await page.route("**/api/v1/work-items", async route => {
+      await release.promise;
+      await route.continue();
+    }, { times: 1 });
+    let position;
+    try {
+      const pending = page.waitForRequest("**/api/v1/work-items");
+      await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+      await pending;
+      await page.locator(".worklist-state[aria-busy=true]").waitFor();
+      await page.keyboard.press(key);
+      if (key === "Shift+Tab") await page.locator(".sidebar a:focus").waitFor();
+      await delay(250); // Let native keyboard scrolling settle while the response is held.
+      position = await page.evaluateHandle(() => ({ focus: document.activeElement, y: window.scrollY }));
+      assert.ok(await position.evaluate(({ y }, saved) => Math.abs(y - saved) > 100, savedY));
+    } finally {
+      release.resolve();
+    }
+    await row.waitFor();
+    await delay(150); // Include deferred restoration after the ready render.
+    assert.equal(await filter.inputValue(), "completed");
+    assert.ok(await position.evaluate(({ focus, y }) =>
+      document.activeElement === focus && Math.abs(window.scrollY - y) <= 2), key);
+    await position.dispose();
+    await page.screenshot({ path: path.join(evidence, "workbench-" + key + ".png") });
+  }
+
   await page.goto(origin + "/admin/?as=delivery-operator#/work");
   await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("unknown_external_result");
   const unknown = page.getByRole("article").filter({ hasText: "確認訊號交付結果" });
