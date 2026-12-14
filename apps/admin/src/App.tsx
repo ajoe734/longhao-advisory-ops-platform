@@ -118,7 +118,7 @@ export function App() {
               <h2>工作區</h2>
               {workspaces.map((workspace) => (
                 workspace.path ? (
-                  <a href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : undefined} key={workspace.key}>
+                  <a data-frames={workspace.frames?.join(" ")} title={workspace.frames?.join("、")} href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : undefined} key={workspace.key}>
                     {workspace.label}
                   </a>
                 ) : (
@@ -151,7 +151,7 @@ export function App() {
         </aside>
         <main id="main" tabIndex={-1}>
           <section className="page-heading">
-            <p className="eyebrow">{isWorkHome ? "UI-01・共用工作台" : selected?.id ?? "ROUTE-NOT-FOUND"}・{isWorkHome ? "跨模組" : selected?.moduleId ?? "共用"}</p>
+            <p className="eyebrow">{isWorkHome ? "S00.1・角色工作清單" : selected?.id ?? "ROUTE-NOT-FOUND"}・{isWorkHome ? "跨模組" : selected?.moduleId ?? "共用"}</p>
             <h2>{isWorkHome ? "我的工作" : selected?.title ?? "找不到畫面"}</h2>
           </section>
           {!selected && !isWorkHome && (

@@ -5,6 +5,7 @@ export interface WorkspaceLink {
   key: string;
   label: string;
   path: string | null;
+  frames?: readonly string[];
   requiredRoles: readonly string[];
   unavailableReason?: string;
 }
@@ -47,19 +48,19 @@ type ViewState =
 const WORKLIST_CONTEXT_KEY = "longhao.admin.worklist-context";
 
 export const WORKSPACE_NAVIGATION: readonly WorkspaceLink[] = [
-  { key: "work", label: "我的工作", path: "/work", requiredRoles: [] },
-  { key: "customer", label: "客戶與申辦", path: "/customers", requiredRoles: ["cms_operator", "cms_supervisor", "contract_operator", "contract_supervisor", "company_acceptor", "kyc_reviewer", "suitability_reviewer"] },
-  { key: "portfolio", label: "投資組合與訂閱", path: "/catalog", requiredRoles: ["research_supervisor", "analyst", "compliance_reviewer"], unavailableReason: "模型 Portfolio 型錄尚待工作區掛載。" },
-  { key: "research", label: "研究與決策", path: "/research/candidates", requiredRoles: ["analyst", "analyst_reviewer", "analyst_signer", "research_supervisor"] },
-  { key: "delivery", label: "發布與交付", path: "/deliveries", requiredRoles: ["delivery_operator", "delivery_supervisor", "analyst_signer"] },
-  { key: "crm", label: "業務機會與績效", path: "/crm/worklists", requiredRoles: ["sales", "sales_supervisor", "marketing"] },
-  { key: "support", label: "服務與客服", path: "/support", requiredRoles: ["service_agent", "service_supervisor"] },
-  { key: "finance", label: "財會與獎金", path: "/finance/reconciliation", requiredRoles: ["finance_operator", "finance_checker", "commission_operator", "commission_approver", "payroll_operator"] },
-  { key: "aml", label: "法遵與AML", path: "/aml/cases", requiredRoles: ["aml_officer", "aml_supervisor", "compliance_reviewer", "compliance_supervisor"] },
-  { key: "audit", label: "稽核", path: "/audit/evidence", requiredRoles: ["internal_auditor"] },
-  { key: "people", label: "人員與權限", path: "/admin/access", requiredRoles: ["hr_operator", "platform_admin"] },
-  { key: "operations", label: "系統與資安", path: "/operations/jobs", requiredRoles: ["platform_admin"] },
-  { key: "analytics", label: "經營分析", path: "/crm/funnel", requiredRoles: ["sales_supervisor", "finance_checker", "internal_auditor"] },
+  { key: "work", label: "我的工作", frames: ["S00.1"], path: "/work", requiredRoles: [] },
+  { key: "customer", label: "客戶與申辦", frames: ["S00.2", "S01.1", "S01.2", "S03.1", "S03.2", "S04.1", "S04.2", "S04.3"], path: "/customers", requiredRoles: ["cms_operator", "cms_supervisor", "contract_operator", "contract_supervisor", "company_acceptor", "kyc_reviewer", "suitability_reviewer"] },
+  { key: "portfolio", label: "投資組合與訂閱", frames: ["S02.1", "S02.2", "S09.1", "S09.2", "S10.1", "S10.2"], path: "/catalog", requiredRoles: ["research_supervisor", "analyst", "compliance_reviewer"], unavailableReason: "模型 Portfolio 型錄尚待工作區掛載。" },
+  { key: "research", label: "研究與決策", frames: ["S05.1", "S05.2", "S06.1", "S06.2", "S07.1", "S07.2"], path: "/research/candidates", requiredRoles: ["analyst", "analyst_reviewer", "analyst_signer", "research_supervisor"] },
+  { key: "delivery", label: "發布與交付", frames: ["S08.1", "S08.2"], path: "/deliveries", requiredRoles: ["delivery_operator", "delivery_supervisor", "analyst_signer"] },
+  { key: "crm", label: "業務機會與績效", frames: ["S11.1", "S11.2", "S11.3", "S12.1", "S12.2", "S12.3", "S12.4", "S13.1", "S13.2", "S13.3"], path: "/crm/worklists", requiredRoles: ["sales", "sales_supervisor", "marketing"] },
+  { key: "support", label: "服務與客服", frames: ["S14.1", "S14.2", "S14.3"], path: "/support", requiredRoles: ["service_agent", "service_supervisor"] },
+  { key: "finance", label: "財會與獎金", frames: ["S15.1", "S15.2", "S15.3", "S15.4", "S15.5", "S16.1", "S16.2", "S16.3"], path: "/finance/reconciliation", requiredRoles: ["finance_operator", "finance_checker", "commission_operator", "commission_approver", "payroll_operator"] },
+  { key: "aml", label: "法遵與 AML", frames: ["S17.1", "S17.2", "S17.3", "S18.1", "S18.2", "S18.3"], path: "/aml/cases", requiredRoles: ["aml_officer", "aml_supervisor", "compliance_reviewer", "compliance_supervisor"] },
+  { key: "people", label: "人員與權限", frames: ["S19.1", "S19.2", "S19.3", "S21.1"], path: "/admin/access", requiredRoles: ["hr_operator", "platform_admin"] },
+  { key: "audit", label: "內部稽核", frames: ["S20.1", "S20.2", "S20.3"], path: "/audit/evidence", requiredRoles: ["internal_auditor"] },
+  { key: "operations", label: "系統與資安", frames: ["S21.2", "S21.3"], path: "/operations/jobs", requiredRoles: ["platform_admin"] },
+  { key: "analytics", label: "經營分析", frames: ["S21.4"], path: "/crm/funnel", requiredRoles: ["sales_supervisor", "finance_checker", "internal_auditor"] },
 ];
 
 interface WorklistContext {
