@@ -1,5 +1,6 @@
 """Collect synthetic UX4-UAT evidence on an authorized Windows desktop."""
 import argparse
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import json
 import os
@@ -51,18 +52,44 @@ def preflight():
             "Clear LONGHAO_* overrides. No existing product URL is accepted.")
 
 
-def serve_fixture(scenarios):
+def instructions(cases):
+    rows = decode((HERE / "manual_matrix.json").read_bytes())
+    require(rows.keys() == {key for key, row in cases.items() if not row.get("prototype")},
+            "manual matrix mismatch")
+    for key, row in rows.items():
+        frame = cases[row["frame"]]
+        require(row["frame"] in cases[key].get("frames", [key]) and row["role"] and row["records"]
+                and row["action"] and row["expected"] and row["evidence"], "incomplete manual instruction")
+        row.update(path=frame["path"], check=cases[key]["check"], tests=cases[key]["tests"])
+    return rows
+
+
+def verify_manual_tools(sha):
+    for name in ("manual_matrix.json", "manual_scenarios.py", "test_manual_scenarios.py"):
+        path = HERE / name
+        raw = subprocess.check_output(["git", "--no-replace-objects", "show",
+                                       f"{sha}:{path.relative_to(ROOT).as_posix()}"], cwd=ROOT)
+        require(path.read_bytes() == raw, f"uncommitted tool file: {name}")
+
+
+def serve_fixture(scenarios, manual=False):
     """Venv child. Reuse all Workbench seeding. Add the two scenarios for manual capture and replay."""
     import runpy
     import socket
     import threading
     import uvicorn
 
+    records = {}
+
     def listen(app, *, host, port, log_config):
         require(host == "127.0.0.1" and port == 0, "unexpected listener")
+        setup.close()
         if scenarios:
             from scenario_fixture import prepare
-            data = prepare(app)
+            data = prepare(app, records if manual else None)
+            if manual:
+                records.update(data)
+                save(Path("records.json"), records)
             save(Path("replay.json"), replay_plan(data))
             save(Path("scenarios.json"), data)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
@@ -79,9 +106,13 @@ def serve_fixture(scenarios):
             save(Path("listener.json"), origin)
             server.run(sockets=[sock])
 
-    uvicorn.run = listen
     sys.argv = ["apps/admin/tests/serve-workbench.py", "0"]
-    runpy.run_path(sys.argv[0], run_name="__main__")
+    from unittest.mock import patch
+    with ExitStack() as setup, patch.object(uvicorn, "run", listen):
+        if manual:
+            from manual_scenarios import manual_workbench
+            setup.enter_context(manual_workbench(records))
+        runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 def stop_tree(proc):
@@ -128,6 +159,27 @@ def export_product(repo, env, report, receipt):
         source.extractall(repo)
 
 
+def manual_index(repo, output, report, guide):
+    """Separate operator aid. Never add fields, files or credit to an Edge/2 receipt."""
+    browser = (output / "browser.json").read_bytes()
+    data = decode(browser)
+    records = decode((repo / "records.json").read_bytes())
+    require(data["origin"] == report["origin"] and
+            data["scenarios"] == {key: records[key] for key in ("X6", "midnight")}, "mixed manual run")
+    observations = decode((repo / "observations.json").read_bytes()) if data["manual"] else []
+    for i, (obs, item) in enumerate(zip(observations, data["manual"], strict=True), 1):
+        require(obs["id"] == item["id"] and obs["image"] == f"manual-{i}.png" and
+                obs["image"] in data["images"] and obs["action"] == "capture" and item["state"] == "captured",
+                "manual index mismatch")
+        obs["records"] = guide[item["id"]]["records"]
+    index = {k: report[k] for k in ("tool_sha", "product_sha", "uat_pr", "origin", "started_utc")}
+    index.update(browser_sha256=digest(browser), records=records, observations=observations)
+    raw = json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8")
+    with output.with_name(output.name + ".manual.json").open("xb") as file:
+        file.write(raw)
+    print("Supplementary manual index SHA-256", digest(raw), flush=True)
+
+
 def capture(repo, output, env, report, receipt, cases):
     def run(name, *args, cwd=repo, timeout=600):
         return run_command(name, args, cwd, env, report, receipt, timeout=timeout)
@@ -136,6 +188,11 @@ def capture(repo, output, env, report, receipt, cases):
     require(tuple(map(int, report["node"].removeprefix("v").split("."))) >= (22, 12, 0), "Node >=22.12.0 required")
     run("npm", "npm.cmd", "--version")
     export_product(repo, env, report, receipt)
+    manual = report["mode"] == "manual"
+    if manual:
+        verify_manual_tools(report["tool_sha"])
+        guide = instructions(cases)
+        save(repo / "instructions.json", guide)
     save(repo / "plan.json", cases)
 
     venv = repo.parent / "venv"
@@ -156,11 +213,11 @@ def capture(repo, output, env, report, receipt, cases):
                LONGHAO_ADMIN_ROOT=str(repo / "apps/admin/dist"))
     report["stage"] = "fixture"
     save(receipt, report)
-    server = subprocess.Popen([python, "-B", "-c", f"from run_windows import serve_fixture; serve_fixture({scenarios})"],
+    server = subprocess.Popen([python, "-B", "-c", f"from run_windows import serve_fixture; serve_fixture({scenarios}, {manual})"],
                               cwd=repo, env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + (600 if manual else 120)
         listener = repo / "listener.json"
         while not listener.exists():
             require(server.poll() is None and time.monotonic() < deadline, "Workbench fixture failed or timed out")
@@ -169,6 +226,8 @@ def capture(repo, output, env, report, receipt, cases):
         run("browser", "node", HERE / "browser.mjs", report["origin"], output, report["mode"],
             timeout=None if report["mode"] == "manual" else 240)
         require(server.poll() is None, "fixture stopped early")
+        if manual:
+            manual_index(repo, output, report, guide)
     finally:
         server.stdin.close()
         try:
@@ -245,8 +304,10 @@ def main():
     mode.add_argument("--manual", action="store_true", help="keep Edge open for synthetic evidence after smoke")
     args = parser.parse_args()
     if args.list:
-        for key, row in matrix()[1].items():
-            print(key, row.get("frames", ""), row["check"])
+        cases = matrix()[1]
+        guide = instructions(cases)
+        for key, row in cases.items():
+            print(key, json.dumps(guide.get(key, row), ensure_ascii=False))
         return 0
     if None in (args.candidate_sha, args.product_sha, args.uat_pr):
         parser.error("capture requires --candidate-sha, --product-sha and --uat-pr")

@@ -1,0 +1,192 @@
+import runpy
+import sys
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import pytest
+
+from longhao_platform.synthetic_seed import Seeder
+from longhao_platform.synthetic_world import existing_world
+from manual_scenarios import manual_workbench
+from scenario_fixture import prepare
+
+
+@pytest.fixture(scope="module")
+def manual():
+    records = {}
+    script = "apps/admin/tests/serve-workbench.py"
+    with patch.dict("os.environ", LONGHAO_ENV="test", LONGHAO_DECISION_SQLITE_PATH=":memory:",
+                    LONGHAO_SYNTHETIC_PROVIDERS="true"), patch.object(sys, "argv", [script, "0"]):
+        with manual_workbench(records), patch("uvicorn.run") as listen:
+            runpy.run_path(script, run_name="__main__")
+        app, = listen.call_args.args
+        records.update(prepare(app, records))
+        with TestClient(app) as client:
+            s = Seeder(client, existing_world(app.state.runtime))
+            yield s, records
+
+
+def test_offline_matrix():
+    from inspect_receipt import matrix, results
+    from run_windows import instructions
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+    cases = matrix()[1]
+    rows = instructions(cases)
+    assert len(rows) == 159
+    for key, row in rows.items():
+        assert PERSONAS_BY_KEY[row["role"]].actor_type in ("human", "customer")
+        assert row["check"] == cases[key]["check"] and row["gap"]
+    before = results(cases, {"checks": {}, "manual": []})
+    assert list(before.values()).count("not_run") == 394
+    after = results(cases, {"checks": {}, "manual": [{"id": "F20", "state": "captured"}]})
+    assert after["F20"] == "captured" and list(after.values()).count("not_run") == 393
+
+
+def test_refs(manual):
+    import json
+    from inspect_receipt import matrix, check_scenarios
+    from run_windows import instructions
+    s, records = manual
+    check_scenarios({key: records[key] for key in ("X6", "midnight")})
+    assert json.loads(json.dumps(records)) == records and records["tenant"] == s.world.tenant_id
+    for row in instructions(matrix()[1]).values():
+        assert all(records[key] for key in row["records"])
+    assert [x["state"] for x in records["catalog"]] == ["quarantined", "pending_product"]
+    assert len(records["sales"]) == 7
+    work = s.call("service-agent", "GET", "/work-items").body["items"]
+    assert sum(row["status"] == "completed" and "合成瀏覽器驗收案件 " in str(row) for row in work) == 12
+    assert "support:" + records["support"]["complaint"] in {row["work_item_id"] for row in work}
+    s.call("member-a", "GET", "/work-items", expect=(403,))
+    draft = s.call("service-agent-2", "GET", "/service-response-drafts/" + records["support"]["draft"])
+    assert "approve_service_response_draft" in draft.body["allowed_actions"]
+
+
+def test_matching_and_contract(manual):
+    s, records = manual
+    a, upgrade = records["standard"], records["upgrade"]
+    path = "/customers/" + a["customer_id"] + "/portfolio-matching"
+    view = s.call("suitability-reviewer", "GET", path).body
+    assert {"eligible", "excluded"} <= {r["state"] for r in view["candidates"]}
+    s.call("sales", "GET", path, expect=(403,))
+    member = s.call("member-a", "GET", "/member/portfolio-matching").body
+    assert not member["handoff_id"] and not member["declined"]
+    plans = member["candidates"]
+    assert {r["portfolio_ref"] for r in plans} == set(upgrade["models"])
+    rejected = s.call("member-a", "GET", "/subscriptions/applications/" + upgrade["rejected"]).body
+    assert rejected["company_acceptance"] == "rejected"
+    path = "/contracts/" + a["contract_id"]
+    assert s.call("contract-operator", "GET", path).body["state"] == "effective"
+    s.call("finance-operator", "GET", path, expect=(403,))
+    assert len({upgrade["contract_id"], records["private"]["contract"], a["contract_id"]}) == 3
+
+
+def test_handoff_lookup(manual):
+    from qa.test_ux_v4_recovery import act, get
+    s, records = manual
+    operator = "delivery-operator"
+    data = records["recovery"]
+    ids = {data["recoverable"], *data["unknown"]}
+    assert len(ids) == 12
+    work = s.call(operator, "GET", "/work-items").body["items"]
+    assert {"delivery:" + uid for uid in ids} <= {r["work_item_id"] for r in work}
+    for uid, state in [(data["unknown"][0], "unknown"), (data["recoverable"], "succeeded")]:
+        assert get(s.client, "delivery", uid, "finance-operator").status_code == 403
+        pending = get(s.client, "delivery", uid, operator)
+        assert pending.json()["state"] == "unknown"
+        if state == "unknown":
+            assert act(s.client, "delivery", pending, operator, "handoff",
+                       reason="provider_confirmation_required").status_code == 409
+            checked = act(s.client, "delivery", pending, operator)
+            pending = act(s.client, "delivery", checked, operator, "handoff", reason="provider_confirmation_required")
+        assert pending.json()["timeline"][-1]["action"] == "handoff"
+        result = act(s.client, "delivery", pending, operator).json()
+        assert result["id"] == uid and result["state"] == state
+
+
+def test_research_access_and_return(manual):
+    from qa.test_ux_v4_decision import CASES, identity, action
+    s, records = manual
+    for kind, owner, other in (("model", "member-a", "member-b"), ("private", "member-b", "member-a")):
+        row = records[kind]
+        path = "/member/reports/" + row["version"] + "/access"
+        s.call(owner, "GET", path)
+        s.call(other, "GET", path, expect=(403,))
+        assert len(set(row["reviews"])) == 2
+        delivery, = [d for d in s.call("delivery-operator", "GET", "/deliveries").body["items"]
+                     if d["publication_id"] == row["publication"]]
+        assert delivery["id"] == row["delivery"] and delivery["accepted_at"]
+    client = s.client
+    conflict = client.get(CASES + "/" + records["conflict"]["decision"], headers=identity())
+    assert conflict.json()["conflict_pending"] and len(conflict.json()["conflicts"]) == 1
+    assert action(client, conflict, "retain_original").status_code == 403
+    recovered = action(client, conflict, "retain_original", actor="research-supervisor")
+    assert recovered.status_code == 200 and not recovered.json()["conflict_pending"]
+    case = client.get(CASES + "/" + records["return"], headers=identity())
+    returned = action(client, case, "return_to_source")
+    assert returned.json()["state"] == "returned"
+    assert action(client, returned, "reopen", actor="research-supervisor").json()["state"] == "opened"
+
+
+def test_original_refund(manual):
+    s, records = manual
+    a, finance = records["standard"], records["finance"]
+    path = "/finance/refunds/" + finance["refund_id"]
+    row = s.call("finance-operator", "GET", path + "/impact").body
+    assert row["refund"]["original_payment_id"] == a["payment_id"]
+    assert row["journal"]["source_id"] == finance["refund_id"] and row["provider_receipt_asset_id"]
+    assert s.service("M14", "refund_provider").submit_calls == ["synthetic-uat:" + finance["refund_id"]]
+    pending = "/finance/refunds/" + finance["pending"]
+    assert "approve_refund" in s.call("finance-checker", "GET", pending).body["allowed_actions"]
+    assert "approve_refund" not in s.call("finance-operator", "GET", pending).body["allowed_actions"]
+
+
+def test_pending_checker_and_service(manual):
+    s, records = manual
+    finance = records["finance"]
+    uid = finance["pending"]
+    path = "/finance/refunds/" + uid
+    pending = s.call("finance-checker", "GET", path + "/impact")
+    assert "approve_refund" in pending.body["refund"]["allowed_actions"]
+    decision = {"decision": "approve", "reason_code": "synthetic_checker_review",
+                "evidence_asset_ids": [finance["review_evidence"]]}
+    s.call("finance-operator", "POST", path + "/approval", decision, etag=pending.etag, expect=(403,))
+    approved = s.call("finance-checker", "POST", path + "/approval", decision, etag=pending.etag)
+    execution = {"approval_record_id": uid, "original_payment_id": records["standard"]["payment_id"],
+                 "provider_idempotency_key": "refund:" + uid, "last_provider_status": "not_submitted"}
+    s.call("finance-operator", "POST", path + "/execution", execution, etag=approved.etag, expect=(403,))
+    attempt = s.call("refund-service", "POST", path + "/execution", execution, etag=approved.etag)
+    assert attempt.body["state"] == "reconciliation_required"
+    assert s.service("M14", "refund_provider").submit_calls.count("refund:" + uid) == 1
+
+
+def test_referral_last(manual):
+    s, records = manual
+    payment = records["aml"]["refer_last"]
+    s.call("finance-operator", "POST", "/aml/payment-referrals", {"original_payment_id": payment})
+    item, = s.call("aml-officer", "GET", f"/aml/cases?reference={payment}").body["items"]
+    s.call("sales", "GET", "/aml/cases/" + item["id"], expect=(403,))
+
+
+def test_manual_index_rejects_mixed_runs(tmp_path):
+    import json
+    from run_windows import manual_index, save
+    from inspect_receipt import digest
+    output = tmp_path / "edge"
+    output.mkdir()
+    run = dict(tool_sha="1" * 40, product_sha="2" * 40, uat_pr=123, origin="http://127.0.0.1:9876", started_utc="test")
+    refs = {"X6": {"signature": "one"}, "midnight": {}}
+    browser = dict(scenarios=refs, origin=run["origin"], manual=[dict(id="F20", state="captured")],
+                   images={"manual-1.png": "digest"})
+    save(output / "browser.json", browser)
+    save(tmp_path / "observations.json", [dict(id="F20", action="capture", role="delivery-operator", image="manual-1.png")])
+    guide = {"F20": {"records": ["recovery"]}}
+    save(tmp_path / "records.json", {**refs, "X6": {"signature": "other"}})
+    with pytest.raises(ValueError, match="mixed manual run"):
+        manual_index(tmp_path, output, run, guide)
+    save(tmp_path / "records.json", {**refs, "recovery": {"recoverable": "original"}})
+    manual_index(tmp_path, output, run, guide)
+    index = json.loads((tmp_path / "edge.manual.json").read_bytes())
+    assert index["browser_sha256"] == digest((output / "browser.json").read_bytes())
+    assert index["observations"][0]["records"] == ["recovery"]
+    with pytest.raises(FileExistsError):
+        manual_index(tmp_path, output, run, guide)
