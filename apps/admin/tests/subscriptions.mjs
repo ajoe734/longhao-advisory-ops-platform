@@ -51,15 +51,16 @@ try {
   await until(() => button("選擇模型訊號訂閱"));
   const lookup = document.querySelector(".lookup input");
   fill(lookup, "   ");
-  button("開啟").focus();
-  button("開啟").click();
   const lookupError = () => document.getElementById(lookup.getAttribute("aria-describedby"));
-  await until(lookupError);
-  assert.match(lookupError().textContent, /請輸入訂閱申辦 ID/);
-  assert.equal(window.location.hash, "");
-  const lookupFocused = document.activeElement === lookup;
-  const lookupErrorId = lookupError().id;
-  lookup.blur();
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    button("開啟").focus();
+    button("開啟").click();
+    await until(() => scrolls.length === attempt);
+    assert.match(lookupError().textContent, /請輸入訂閱申辦 ID/);
+    assert.equal(window.location.hash, "");
+    assert.equal(document.activeElement, lookup);
+    assert.deepEqual(scrolls.at(-1), [lookupError().id, "center"]);
+  }
   fill(lookup, "application-1");
   await until(() => !lookupError());
   button("開啟").click();
@@ -87,12 +88,9 @@ try {
   assert.equal(preceding.getAttribute("aria-invalid"), "true");
   assert.equal(document.getElementById(preceding.getAttribute("aria-describedby")), alert());
 
-  assert.deepEqual({
-    lookupFocused, precedingFocused: document.activeElement === preceding, scrolls,
-  }, {
-    lookupFocused: true, precedingFocused: true,
-    scrolls: [[lookupErrorId, "center"], ["preceding-contract-error", "center"]],
-  });
+  assert.equal(preceding.matches(":disabled"), false);
+  assert.equal(document.activeElement, preceding);
+  assert.deepEqual(scrolls.at(-1), ["preceding-contract-error", "center"]);
 
   fill(preceding, "still-invalid");
   await until(() => !alert());
@@ -101,7 +99,7 @@ try {
   await until(alert);
   assert.equal(posts[2].status, 422);
   assert.equal(document.activeElement, lookup);
-  assert.equal(scrolls.length, 2);
+  assert.equal(scrolls.length, 3);
 
   const unknown = "12345678-1234-4234-8234-123456789abc";
   fill(preceding, " " + unknown + " ");
