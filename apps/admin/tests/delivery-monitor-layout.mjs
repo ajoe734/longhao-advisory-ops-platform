@@ -73,7 +73,9 @@ if (process.platform !== "win32") {
     }
     table.querySelector("button").click();
     for (let i = 0; i < 100 && !document.querySelector("#m09-reason"); i++) await delay(10);
-    assert.ok(document.querySelector("#m09-reason"));
+    const detail = document.querySelector("#m09-reason").closest(".m09-stack");
+    assert.ok(detail.textContent.includes("交付 " + row.id));
+    assert.ok(detail.textContent.includes("原始回執"));
   });
 }
 
@@ -123,7 +125,10 @@ for (const [name, ref] of [
     await press("Tab");
     const action = scroll.locator("button:focus-visible");
     await action.waitFor();
-    for (const label of [action, scroll.locator(".m09-state")]) {
+    for (const [label, expected] of [
+      [action, "查看原始回執與對帳"],
+      [scroll.locator(".m09-state"), "結果未知（待對帳）"],
+    ]) {
       const metrics = await label.evaluate(el => {
         const range = document.createRange();
         range.selectNodeContents(el);
@@ -131,12 +136,14 @@ for (const [name, ref] of [
         const cell = el.closest("td").getBoundingClientRect();
         const box = el.getBoundingClientRect();
         return {
-          label: el.textContent.trim(), width: box.width, lines: new Set(Array.from(range.getClientRects(), rect => rect.top)).size,
+          label: el.textContent.trim(), width: box.width,
+          lines: new Set(Array.from(range.getClientRects(), rect => rect.top)).size,
           fits: text.width > 0 && text.left >= Math.max(cell.left, box.left) - 1 &&
             text.right <= Math.min(cell.right, box.right) + 1,
         };
       });
       t.diagnostic(JSON.stringify(metrics));
+      assert.equal(metrics.label, expected);
       assert.equal(metrics.lines, 1, metrics.label);
       assert.ok(metrics.fits, metrics.label);
     }
@@ -151,7 +158,7 @@ for (const [name, ref] of [
     assert.equal(await overflow(), 0);
     await press("Enter");
     const receipt = page.locator(".m09-stack").filter({ has: page.locator("#m09-reason") });
-    await receipt.waitFor();
+    await receipt.getByRole("heading", { name: "原始回執", exact: true }).waitFor();
     assert.ok((await receipt.innerText()).includes("交付 " + row.id));
     assert.equal(await overflow(), 0);
     await tabTo(entry, "Shift+Tab");
@@ -165,7 +172,7 @@ for (const [name, ref] of [
     await tabTo(".recovery-detail-title button");
     await press("Enter");
     await page.locator(".recovery-link:focus-visible").waitFor();
-    assert.equal(await link.locator("small").textContent(), row.id);
+    assert.equal(await page.locator(".recovery-link:focus-visible small").textContent(), row.id);
     assert.equal(await overflow(), 0);
   });
 }
