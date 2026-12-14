@@ -165,6 +165,43 @@ class ReceiptTests(unittest.TestCase):
                                      dict(id=str(uuid4()), cutoff=after, count=2, total="35428.57"),
                                      dict(id=str(uuid4()), cutoff="2026-12-10T00:00:00Z", count=3, total="104000")])}
 
+    def test_replay_requires_same_round_observations_and_images(self):
+        self.manual_scenarios()
+        self.run["mode"] = "replay"
+        plan = check.replay_plan(self.evidence["scenarios"])
+        replay = self.evidence["replay"] = {}
+        for key, observed in plan.items():
+            replay[key] = dict(state="passed", observed=observed)
+            self.add_image(key + ".png")
+        self.reject()  # Missing supplemental finance screenshots.
+        self.add_image("costs-start.png")
+        for period in ("before", "after", "midnight"):
+            self.add_image(period + "-snapshot.png")
+            self.add_image(period + "-total.png")
+        with patch.dict(self.evidence["scenarios"]["X6"], signature=str(uuid4())):
+            self.reject()
+        summary = check.inspect(self.root, self.seal(), TOOL)
+        self.assertEqual((summary["replay_checks"], summary["not_run"], summary["acceptance"]), (16, 390, "pending"))
+        for key, changes in (
+                ("before", dict(total=0)), ("after", dict(start="2026-12-09")),
+                ("midnight", dict(payments=plan["before"]["payments"] * 3)),
+                ("costs", {"AI": 90, "資料": 150}), ("trial-1", dict(id=plan["trial-2"]["id"])),
+                ("trial-2", dict(total="104000")), ("trial-3", dict(state="posted")), ("posted", dict(journals=0)),
+                ("X6-disabled", dict(disabled=1)), ("X6-return", dict(sameRow=False)),
+                ("X6-original", dict(timeout=False)), ("X6-denied", dict(rows=1)), ("X6-version", dict(status=200)),
+                ("X6-compliance", dict(drill=1)), ("X6-reviewer", dict(original=False)),
+                ("X6-history", dict(unchanged=False)), ("X6-history", dict(headers={}))):
+            with self.subTest(key=key), patch.dict(replay[key]["observed"], changes):
+                self.reject()
+        with patch.dict(replay["X6-denied"], state="failed"):
+            self.reject()
+        with patch.dict(self.run, mode="manual"):
+            self.reject()
+        with patch.dict(replay, {}, clear=True):
+            self.reject()
+        (self.root / "posted.png").unlink()
+        self.reject()
+
     def test_scenarios_cannot_grant_credit_or_mix_boundaries(self):
         self.manual_scenarios()
         self.reject()  # Smoke-only runs have no scenario data.

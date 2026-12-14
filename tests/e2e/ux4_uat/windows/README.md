@@ -1,9 +1,9 @@
 # UX4-UAT-DEV ｜ Windows Edge 合成取證
 
-本工具接回 [UX4-UAT 的 PR #97 合併後紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/97#issuecomment-7676512350) 和 [qa/ux4-uat.md 的 B 欄](../../../../qa/ux4-uat.md)。**最多確認四項工作台煙霧斷言與證據完整性。人工看圖、跨模組桌面驗收和原卡兩項登錄仍待辦。**
+本工具接回 [UX4-UAT 的 PR #97 合併後紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/97#issuecomment-7676512350) 和 [qa/ux4-uat.md 的 B 欄](../../../../qa/ux4-uat.md)。**可確認四項工作台煙霧斷言、選用的 16 項同輪重播觀察與證據完整性。人工看圖、跨模組桌面驗收和原卡兩項登錄仍待辦。**
 
 - 產品只接受 `aac0ca10cd5289f4028e986dd6cdf77168df2b08`。PR #97 的 `42e091fb0cf678e94d8e98531d78f3434486ccea` 即使同樹也不接受。#97 已補 UTC 日界的合成對帳，未交 Windows 桌面回件。
-- 工具版本取本工具所在 checkout 的完整 HEAD，逐檔比對八個 Git 物件。取證和檢查均使用同一份受信任的工具提交。工具 SHA、產品 SHA、工具 PR 合併 SHA 分列，請勿用新 dev 替換。
+- 工具版本取本工具所在 checkout 的完整 HEAD，逐檔比對十個 Git 物件。取證和檢查均使用同一份受信任的工具提交。工具 SHA、產品 SHA、工具 PR 合併 SHA 分列，請勿用新 dev 替換。
 - 沿用 OPS [#93](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/93#issuecomment-7674814304) 的獨立暫存區、失敗留件、清單及人工審圖原則。OPS 原包的版本、五案、52 筆與雙容器檢查不能移作本版結果。
 - 重用產品的 [serve-workbench.py](../../../../apps/admin/tests/serve-workbench.py) 原始播種與 API。依 [workbench.e2e.mjs](../../../../apps/admin/tests/workbench.e2e.mjs) 改接有視窗的已安裝 Edge。原入口固定 Chrome 並自行啟服務，因此不直接呼叫。只有首筆工作清單的 503 由頁面注入，交付 timeout 由原合成 provider 提供。
 
@@ -21,17 +21,46 @@ py -3.12 -X utf8 "$w/run_windows.py" --output $out --manual
 $LASTEXITCODE
 ```
 
-只跑工作台時省略 `--manual`。每次指定 repo 外的新空路徑，程式拒絕覆蓋。保留控制台的 **Receipt SHA-256** 及退出碼，透過可信交接管道另存摘要。若缺 Git 物件，在本 repo 取得完整歷史再重跑。勿指向既有站台、外部 provider 或正式資料。
+只跑工作台時省略 `--manual`。無人輸入的同輪操作改用下方 `--replay`。每次指定 repo 外的新空路徑，程式拒絕覆蓋。保留控制台的 **Receipt SHA-256** 及退出碼，透過可信交接管道另存摘要。若缺 Git 物件，在本 repo 取得完整歷史再重跑。勿指向既有站台、外部 provider 或正式資料。
 
 1. `preflight` 核對平台與工具。命令鍵 `node`、`npm` 分別執行版本查詢，`product` 解析固定 commit，`archive` 執行 Git ZIP 匯出並核對 ZIP 的 commit 註記。產品來源不含工具工作樹或其未追蹤檔案。
 2. `venv`、`dependencies` 建立獨立 Python 環境並依產品 pyproject、PyYAML 與 tzdata 安裝。`admin` 執行 npm install --ignore-scripts，`build` 依產品 script 建置。沿用原專案相依條件，未另鎖傳遞依賴。
-3. `fixture` 使用 test、合成身分、記憶體 M05、原 Workbench 同一租戶及全新程序。人工模式另以 pytest 9.2.0 載入 #97 的 QA helper，追加下述兩案。以系統分配的獨占 127.0.0.1 埠啟動。沒有產品 URL 參數。`browser` 要求 test、synthetic、14 模組 ready 才啟 Edge，限制同來源、停用服務工作者及阻擋重新導向。Edge 須能回報 Microsoft Edge 完整品牌版本。
+3. `fixture` 使用 test、合成身分、記憶體 M05、原 Workbench 同一租戶及全新程序。人工與重播模式另以 pytest 9.2.0 載入 #97 的 QA helper，追加下述兩案。以系統分配的獨占 127.0.0.1 埠啟動。沒有產品 URL 參數。`browser` 要求 test、synthetic、14 模組 ready 才啟 Edge，限制同來源、停用服務工作者及阻擋重新導向。Edge 須能回報 Microsoft Edge 完整品牌版本。
 4. 讓 Edge 完成自動操作後再碰鍵盤。1440×900、zh-TW 的四張圖依次核對 `WB-retry` 重載後 12 筆、`WB-return` Enter 開啟與跳至主內容再返回原列、`WB-delivery` 未知結果查原筆、`WB-denied` 會員 403。前兩個 Enter 使用程式聚焦，完整 Tab 順序仍須手測。
-5. 煙霧完成後依模式結束或進入人工操作。正常或例外退出時關閉 Edge、以管線 EOF 通知 fixture 結束、必要時終止該子程序樹並清除暫存區。中斷或斷電可能只留最後寫入的部分檔，保留原封目錄和去識別的失敗階段，另開新目錄重跑。
+5. 煙霧完成後依模式結束、重播或進入人工操作。正常或例外退出時關閉 Edge、以管線 EOF 通知 fixture 結束、必要時終止該子程序樹並清除暫存區。中斷或斷電可能只留最後寫入的部分檔，保留原封目錄和去識別的失敗階段，另開新目錄重跑。
+
+## UX4-UAT-DEV-3 自動重播
+
+原 UX4-UAT 接回 #97。#104 工具 `ee117c3dde2d498a83faa7757abd2756884b4bd3` 前輪 Edge 只取三段日期和撤權後頁面，Chrome 操作不計入本輪。以下入口只在獲准、有可見桌面的 Windows Edge auto worker 執行，使用上方同一固定產品與經審查工具提交。從 repo 根目錄執行一次即可，無需輸入人工指令。
+
+```powershell
+$w = 'tests/e2e/ux4_uat/windows'
+git rev-parse HEAD
+$out = Join-Path $env:LOCALAPPDATA ("UX4-UAT-replay-" + [guid]::NewGuid())
+py -3.12 -X utf8 "$w/run_windows.py" --output $out --replay
+$code = $LASTEXITCODE
+Write-Output "$out exit=$code"
+exit $code
+```
+
+`--manual` 與 `--replay` 互斥。沿用 #104 的 prepare 一次播種。四項煙霧後用同一頁面、同一程序及同一輪 ID 操作，不讀舊回件當輸入。保留摘要，在另一 PowerShell 依下方 inspect_receipt 命令核對。同版成功回件含 27 張 PNG，4 張煙霧、16 張步驟圖與 7 張補圖。逐項核對 browser.json 的 scenarios、replay 各鍵的 state 和 observed、同名 PNG 與 images 摘要。
+
+|步驟|UI 與回件判讀|
+|---|---|
+|before、after、midnight|財務操作員套用 module_data，對照下方台北日期表。另看各自的 -snapshot 和 -total 圖。主圖為展開來源，按原付款 ID 比對服務鏈、金額和畫面台北時間，忽略顯示順序。|
+|costs|costs-start 和 costs 核對清冊首尾。共用研究 300.01、AI 150、資料 90、人工 300、履約 60。歷史總成本與貢獻缺值不回填。|
+|trial-1 至 trial-3、posted|在期間收入認列輸入三次試算與核准批次 ID。核對標題、狀態、筆數、未稅 TWD、過帳總帳索引。截點由 scenarios.trials 的 ID 對應，畫面未提供截點。|
+|X6-disabled、X6-return、X6-original|法遵讀同版 200、簽署停用，沿連結進佇列，Enter 進出並核對同列可見焦點，再進原筆核對逾時、關聯版本、無回執和可查原。|
+|X6-denied、X6-version|只按一次查詢原始結果。核對 POST 404、拒絕提示、刷新後無原列、詳情資料和動作，返回後重讀同版 GET 404。|
+|X6-compliance、X6-reviewer、X6-history|法遵 F21 metrics 403，沒有來源按鈕或明細。分析覆核員展開 Unknown 未解時間，records 200 且同一 M07 signature_unknown 待結果，再開同筆 F20 比對原逾時和時間線。前後比對只在記憶體，回件不保存原始查詢資料。|
+
+每步先寫 running，成功才記 passed。偏差記 failed 並嘗試留圖，畫面不可用時可能缺圖。HTTP 等待或元素失敗可能僅有狀態碼或步驟名稱。財務失敗仍嘗試 X6，整輪非零。未到達的步驟沒有紀錄。保留原封目錄，禁止拼輪、重送查原或用新圖覆蓋。遮罩包含憑證欄、簽署確認資料、通路文案及恢復參考，HTTP 標頭與例外原文不入回件。
+
+inspect 成功仍沿用 smoke_only、acceptance=pending 與人工 390 項 not_run。不得代填原型、人工看圖、完整 Tab、移焦與雙容器捲動。原卡仍須取得實際同版 Edge 回件與人工覆核，依下方步驟接回 #97。
 
 ## 人工取證與逐項對照
 
-[coverage.json](coverage.json) 的 sources 固定 §02–04 與更新後的 §05。tests 是既有局部回歸的定位，automatic 才是本工具執行的斷言。手動項目由 `inspect_receipt.matrix()` 展開，`--list` 可離線逐列核對。收據有 4 項自動與 390 項人工。**未操作一律 not_run，人工截圖只標 captured。**
+[coverage.json](coverage.json) 的 sources 固定 §02–04 與更新後的 §05。tests 是既有局部回歸的定位，automatic 是工作台煙霧斷言，重播另列於 browser.json。手動項目由 `inspect_receipt.matrix()` 展開，`--list` 可離線逐列核對。收據有 4 項自動與 390 項人工。**未操作一律 not_run，人工截圖只標 captured。**
 
 |手動項目|數量|執行與留證|
 |---|---:|---|
@@ -110,6 +139,8 @@ $LASTEXITCODE
 w=tests/e2e/ux4_uat/windows
 python3 -B -m unittest discover -s "$w" -p test_receipt.py -v
 node --check "$w/browser.mjs"
+node --check "$w/replay_scenarios.mjs"
+node --test "$w/test_scenario_replay.mjs"
 python3 -B "$w/run_windows.py" --list
 export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
 python3 -m pytest -q -p no:cacheprovider tests/e2e/ux4_uat --tb=short
@@ -139,3 +170,14 @@ product=$(mktemp -d)
 git archive aac0ca10cd5289f4028e986dd6cdf77168df2b08 | tar -x -C "$product"
 (cd "$product" && PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q -p no:cacheprovider "$w/test_scenario_fixture.py" --tb=short)
 ```
+
+### UX4-UAT-DEV-3 開發驗證紀錄
+
+開發基準 `0f7f09a4a5c542091daade44b9d82aebea488fc8`。本次為新增重播入口。候選 SHA、上方開發驗證各命令退出碼與實測數量見本卡 PR 與交接紀錄。無產品 API、授權、資料表、migration、外部 provider 或正式設定異動。
+
+|原觸發情境|正式依據與修改|離線驗證範圍與待驗|
+|---|---|---|
+|#104 只能跳轉日期和批次|AnalyticsWorkbench 的 ServiceEconomics、finance.tsx 的 Lookup，replay_scenarios.finance 讀 DOM|Node 以合成文字測 period、costs、revenue 的日期、重複或混輪、成本、批次和索引。實際渲染及取圖待 Edge。|
+|#104 查原依賴人工|SignScreen、RecoveryWorkbench、DrillRecords，revocation 用按鍵和按鈕，僅觀察回應|test_scenario_fixture 用 TestClient 驗證撤權和角色隔離。test_receipt 拒絕焦點、角色、原件、回應錯誤。鍵盤、選擇器和圖像待 Edge。|
+|缺件、混輪、錯誤通過|browser.mjs、run_windows.capture、inspect_receipt.check_replay 依同輪 replay_plan 核對|Node recorder 測中途失敗與例外去識別，Python 以合成 PNG 和重算摘要測漏圖、偷換 ID、額外欄位和人工矩陣。未執行 Windows 或原卡驗收。|
+|#108 Antigravity 退修，切換角色後 X6-disabled 先收到匿名 401|固定產品 aac0ca10 的 App 與 SignScreen 可在身分載入前查詢，shell/runtime.ts 隨身分補 Authorization。revocation.match 僅比對有授權標頭的請求，不保存標頭。|於本目錄執行 `node --test --test-name-pattern=X6 test_scenario_replay.mjs`。以合成頁面及回應呼叫正式 replay。舊版 e48420b0eda9c5b3316f41204ecb1078708079a4 加本案例退出 1，預期 200 卻取到 401。修正後退出 0，略過匿名 401、200，保留帶授權的 200、401、404。新 SHA 見本卡交接，整頁重載時序待 Windows Edge 實測。|

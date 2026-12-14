@@ -1,4 +1,5 @@
 // Headed Edge adaptation of apps/admin/tests/workbench.e2e.mjs. The runner owns the fixture.
+import { recorder, replay } from "./replay_scenarios.mjs";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -104,6 +105,7 @@ async function scenario(page, origin, key, data) {
   const routes = new Map([
     ["X6", ["compliance-reviewer", "/report-versions/" + X6.version + "/sign"]],
     ["kpi", ["compliance-reviewer", "/crm/funnel"]],
+    ["history", ["analyst-reviewer", "/operations/jobs"]],
     ["reviewer", ["analyst-reviewer", "/crm/funnel"]],
     ["before", ["finance-operator", "/crm/funnel", first, second]],
     ["after", ["finance-operator", "/crm/funnel", second, end]],
@@ -180,7 +182,7 @@ async function manual(page, origin, record, scenarios) {
 async function main(origin, folder, mode) {
   localOrigin(origin);
   assert.equal(process.platform, "win32");
-  assert.ok(["manual", "smoke"].includes(mode));
+  assert.ok(["manual", "smoke", "replay"].includes(mode));
   const { chromium } = createRequire(resolve("apps/admin/package.json"))("playwright");
   const evidence = {
     origin, channel: "msedge", platform: process.platform, viewport: [1440, 900],
@@ -228,25 +230,40 @@ async function main(origin, folder, mode) {
     save();
     page.on("pageerror", () => { unhealthy = true; });
     page.on("crash", () => { unhealthy = true; });
-    const capture = async (id, data) => {
+    const screenshot = async name => {
       assert.ok(!unhealthy && new URL(page.url()).origin === origin);
-      const name = data.state ? "manual-" + (evidence.manual.length + 1) + ".png" : id + ".png";
       const png = await page.screenshot({ mask: [
         page.locator('input[type="password"], input[autocomplete="one-time-code"]'),
-        page.locator('.m07-panel dt:has-text("有效資格") + dd'),
+        page.getByLabel("資格憑證 ID"),
+        page.locator(".m07-panel dl, .m07-panel section, .recovery-detail small"),
+        page.locator(".recovery-facts dd:nth-of-type(n+3):nth-of-type(-n+6)"),
+        page.locator(".recovery-facts dd:nth-of-type(8), .recovery-facts dd:nth-of-type(9)"),
       ] });
       writeFileSync(join(folder, name), png, { flag: "wx" });
       evidence.images[name] = createHash("sha256").update(png).digest("hex");
+      console.log(name);
+    };
+    const capture = async (id, data) => {
+      const name = data.state ? "manual-" + (evidence.manual.length + 1) + ".png" : id + ".png";
+      await screenshot(name);
       if (data.state) evidence.manual.push({ id, ...data });
       else evidence.checks[id] = data;
       save();
-      console.log(name);
     };
     await smoke(page, origin, capture);
-    if (mode === "manual") {
+    if (mode !== "smoke") {
       evidence.scenarios = JSON.parse(readFileSync("scenarios.json", "utf8"));
       save();
-      await manual(page, origin, capture, evidence.scenarios);
+      if (mode === "manual") {
+        await manual(page, origin, capture, evidence.scenarios);
+      } else {
+        const plan = JSON.parse(readFileSync("replay.json", "utf8"));
+        evidence.replay = {};
+        const snap = key => screenshot(key + ".png");
+        const step = recorder(plan, evidence.replay, save, snap);
+        await replay(page, key => scenario(page, origin, key, evidence.scenarios), evidence.scenarios, step, snap);
+        assert.deepEqual(Object.keys(evidence.replay), Object.keys(plan));
+      }
     }
     assert.ok(!unhealthy && !page.isClosed());
     assert.ok(evidence.manual.every(row => row.state === "captured"));
