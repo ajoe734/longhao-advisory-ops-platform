@@ -75,8 +75,11 @@ def bind_instructions(guide, records):
     """Resolve each starting object from this invocation's synthetic API results."""
     for key, row in guide.items():
         value = records
-        for part in row["start_ref"].split("."):
-            value = value[int(part)] if isinstance(value, list) else value[part]
+        try:
+            for part in row["start_ref"].split("."):
+                value = value[int(part)] if isinstance(value, list) else value[part]
+        except (IndexError, KeyError, TypeError, ValueError):
+            raise ValueError(f"missing starting record: {key}") from None
         require(value and all(records.get(name) for name in row["records"]), f"missing starting record: {key}")
         row["start_value"] = value
     return guide
@@ -193,7 +196,7 @@ def index_content(output, report, guide, records, observations):
     data = decode(browser)
     require(report["mode"] == "manual" and data["origin"] == report["origin"] and
             data["scenarios"] == {key: records[key] for key in ("X6", "midnight")}, "mixed manual run")
-    require(all(records.get(key) for row in guide.values() for key in row["records"]), "missing scenario record")
+    bind_instructions(guide, records)
     linked = []
     for i, (obs, item) in enumerate(zip(observations, data["manual"], strict=True), 1):
         extent = obs["extent"]
@@ -204,7 +207,8 @@ def index_content(output, report, guide, records, observations):
                 and obs["id"] == item["id"] and obs["image"] == f"manual-{i}.png"
                 and obs["image"] in data["images"] and obs["action"] == "capture" and item["state"] == "captured",
                 "manual index mismatch")
-        linked.append({**obs, "records": guide[item["id"]]["records"]})
+        task = guide[item["id"]]
+        linked.append({**obs, "records": task["records"], "start_ref": task["start_ref"]})
     index = {k: report[k] for k in ("tool_sha", "product_sha", "uat_pr", "origin", "started_utc")}
     return dict(index, browser_sha256=digest(browser), records=records, observations=linked)
 
@@ -228,7 +232,7 @@ def check_manual(output, binding, receipt_hash, index_hash):
     require(digest(raw) == index_hash, "manual index digest mismatch")
     index = decode(raw)
     report = decode((output / "receipt.json").read_bytes())
-    rows = [{k: v for k, v in row.items() if k != "records"} for row in index["observations"]]
+    rows = [{k: v for k, v in row.items() if k not in ("records", "start_ref")} for row in index["observations"]]
     expected = index_content(output, report, instructions(matrix()[1]), index["records"], rows)
     require(index == expected, "manual index binding mismatch")
     return result

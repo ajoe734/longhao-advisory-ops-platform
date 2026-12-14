@@ -181,8 +181,9 @@ def test_pending_checker_and_service(manual):
     assert s.service("M14", "refund_provider").submit_calls.count("refund:" + uid) == 1
 
 
-def test_manual_index_rejects_mixed_runs(tmp_path):
+def test_manual_index_rejects_mixed_runs(tmp_path, manual):
     import json
+    from shutil import copytree
     from inspect_receipt import digest
     from run_windows import check_manual, instructions, manual_index, save
     from test_receipt import ReceiptTests, BOUND
@@ -191,7 +192,8 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
     receipt = ReceiptTests()
     receipt.setUp()
     try:
-        receipt.manual_scenarios()
+        _, refs = manual
+        receipt.evidence["scenarios"] = {key: refs[key] for key in ("X6", "midnight")}
         receipt.run["mode"] = "manual"
         receipt.evidence["manual"].append(dict(id="F20", state="captured", focus="BUTTON",
                                                focusVisible=True, pageY=570, tableXY=[144, 0]))
@@ -199,8 +201,6 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
         receipt.run["coverage"]["F20"] = "captured"
         checksum = receipt.seal()
         guide = instructions(receipt.cases)
-        refs = {key: "fixture" for row in guide.values() for key in row["records"]}
-        refs.update(receipt.evidence["scenarios"])
         records = tmp_path / "records.json"
         observation = dict(id="F20", action="capture", role="delivery-operator", extent=[780, 210, 0],
                            image="manual-1.png")
@@ -210,7 +210,6 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
                                                      items=[{**observation, **changes}]))
 
         output = tmp_path / "edge"
-        from shutil import copytree
         copytree(receipt.root, output)
         save(records, {**refs, "X6": {"signature": "other"}})
         observe()
@@ -219,6 +218,11 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
         save(records, refs)
         with pytest.raises(ValueError, match="mixed manual records"):
             manual_index(tmp_path, output, receipt.run, guide)
+        save(records, {**refs, "recovery": {"unknown": []}})
+        observe()
+        with pytest.raises(ValueError, match="missing starting record"):
+            manual_index(tmp_path, output, receipt.run, guide)
+        save(records, refs)
         for change in (dict(id="F01"), dict(image="manual-2.png"), dict(action="skip"), dict(extent=[True])):
             observe(**change)
             with pytest.raises(ValueError, match="manual index mismatch"):
@@ -231,6 +235,7 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
         assert result["not_run"] == 389 and result["acceptance"] == "pending"
         data = json.loads(raw)
         assert data["observations"][0]["records"] == guide["F20"]["records"]
+        assert data["observations"][0]["start_ref"] == "recovery.unknown.0"
         with pytest.raises(FileExistsError):
             manual_index(tmp_path, output, receipt.run, guide)
         for field in ("tool_sha", "product_sha", "uat_pr", "started_utc", "browser_sha256"):
@@ -241,6 +246,34 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
             check_manual(output, BOUND, checksum, digest(raw))
     finally:
         receipt.doCleanups()
+
+
+def test_uncommitted_manual_inputs_rejected(tmp_path, monkeypatch):
+    import subprocess
+    from shutil import copyfile
+    import run_windows as runner
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path).decode().strip()
+
+    git("init", "--quiet")
+    names = ("manual_matrix.json", "manual_scenarios.py", "test_manual_scenarios.py")
+    for name in names:
+        copyfile(runner.HERE / name, tmp_path / name)
+    git("add", *names)
+    sha = git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+              "commit-tree", git("write-tree"), "-m", "fixture")
+    monkeypatch.setattr(runner, "ROOT", tmp_path)
+    monkeypatch.setattr(runner, "HERE", tmp_path)
+    runner.verify_manual_tools(sha)
+    for name in names:
+        path = tmp_path / name
+        before = path.read_bytes()
+        path.write_bytes(before + b" ")
+        git("add", name)
+        with pytest.raises(ValueError, match="uncommitted tool file"):
+            runner.verify_manual_tools(sha)
+        path.write_bytes(before)
 
 
 def test_manual_routes_offline():
