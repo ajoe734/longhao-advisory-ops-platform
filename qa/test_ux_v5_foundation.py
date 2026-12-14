@@ -399,9 +399,20 @@ def research_work(client, actor, candidate):
     return next(row for row in read(client, actor)["items"] if row["work_item_id"] == f"research:{candidate}")
 
 
-def test_research_assignment_tracks_authorized_case_and_reassignment(research_platform):
+@pytest.mark.parametrize("reject", [False, True])
+def test_research_assignment_tracks_authorized_case_and_reassignment(research_platform, reject):
     client, world = research_platform
     path, case, candidate, _ = make_case(client, world)
+    if reject:
+        endpoint = f"/api/v1/research-candidates/{candidate}"
+        response = client.post(endpoint + "/rejection", headers={
+            **auth("analyst-reviewer"), "If-Match": '"2"', "Idempotency-Key": "reject:assigned",
+        }, json={"reason_code": "analyst_rejected"})
+        assert response.status_code == 200
+        world.tick()
+        world.tick()
+        terminal = read(client, "analyst-reviewer", endpoint)
+        assert terminal["state"] == "rejected" and terminal["allowed_actions"] == []
     for owner, other in [("analyst", "analyst-2"), ("analyst-2", "analyst")]:
         current = client.get(path, headers=auth(owner))
         if owner == "analyst-2":
@@ -416,9 +427,23 @@ def test_research_assignment_tracks_authorized_case_and_reassignment(research_pl
             row = research_work(client, actor, candidate)
             assert row["assignee"] == source["assignee_id"] == str(PERSONAS_BY_KEY[owner].id)
             assert row["assigned_to_other"] is (actor == other)
+            if reject:
+                assert "候選已拒絕" in row["reason"]
             assert row["review_case_id"] == case
             assert row["open_path"] == f"/research/candidates/{candidate}"
             assert row["status"] == ("in_progress" if actor == owner else "waiting_person")
+
+
+    if reject:
+        conversation = client.post(path + "/conversations", headers={
+            **auth(owner), "If-Match": f'"{source["version"]}"', "Idempotency-Key": "open:after-rejection",
+        }, json={"candidate_id": candidate, "artifact_ref": source["current_artifact_ref"],
+                 "existing_conversation_ref": None, "allowed_evidence_refs": terminal["evidence_bundle_refs"],
+                 "purpose": "review"})
+        assert conversation.status_code == 201, conversation.text
+        active = research_work(client, owner, candidate)
+        assert active["status"] == "in_progress" and "under_review" in active["reason"]
+        assert not world.failures
 
 
 def test_research_received_decision_requires_source_permission(research_platform):
@@ -517,6 +542,16 @@ def test_research_join_requires_both_authorized_sources_and_exact_references():
         page[:] = [case]
         row = research_work(client, "analyst", "c1")
         assert row["assigned_to_other"] and row["review_case_id"] == "r1"
+        candidate.update(state="rejected", allowed_actions=["reject_research_candidate"])
+        for status in (403, 404):
+            assert read(client, "analyst")["items"] == []
+        status = 200
+        for page in ([], [dict(case, state="signed")], [dict(case, state="rejected")], [dict(case, state="closed")]):
+            assert read(client, "analyst")["items"] == []
+        page = [case]
+        assert research_work(client, "analyst", "c1")["status"] == "waiting_person"
+        candidate["review_case_id"] = None
+        assert read(client, "analyst")["items"] == []
 
 
 @pytest.mark.parametrize("race", [False, True])

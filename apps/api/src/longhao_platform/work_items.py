@@ -241,6 +241,9 @@ def _aml_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
         )
 
 
+_REVIEW_LINK_STATES = {"accepted", "rejected"}
+
+
 def _research_candidate_items(
     body: Mapping[str, object], reviews: Iterable[Mapping[str, object]] = (),
 ) -> Iterable[WorkItem]:
@@ -252,13 +255,13 @@ def _research_candidate_items(
     }
     for row in _page_items(body):
         state = _text(row, "state")
-        if state in {"superseded", "rejected", "cancelled"}:
+        if state in {"superseded", "cancelled"}:
             continue
         tenant, candidate = _text(row, "tenant_id"), _text(row, "id")
         linked = _optional_text(row, "review_case_id")
-        case = cases.get((tenant, candidate, linked)) if state == "accepted" else None
+        case = cases.get((tenant, candidate, linked)) if state in _REVIEW_LINK_STATES else None
         owner = review_id = None
-        reason = f"候選狀態：{state}"
+        reason = "候選已拒絕" if state == "rejected" else f"候選狀態：{state}"
         label = "覆核資訊未提供" if linked else "未提供承辦人"
         status = "waiting_person"
         step = "查看候選證據"
@@ -277,6 +280,9 @@ def _research_candidate_items(
                     status, step = "in_progress", "開啟研究覆核"
                 else:
                     step = "查看研究覆核狀態"
+        # Rejection ends only M05. Keep a separately authorized, active M06 case.
+        if state == "rejected" and not review_id:
+            continue
         actions = row.get("allowed_actions")
         if (status == "waiting_person" and state in {"received", "validating", "accepted", "quarantined"}
                 and isinstance(actions, list) and "reject_research_candidate" in actions):
@@ -392,7 +398,7 @@ async def list_work_items(
             if source is DEFAULT_SOURCES["M05"]:
                 candidates = await _read_source_pages(client, source.endpoint, headers, _page_items)
                 reviews = []
-                if any(row.get("tenant_id") == tenant_id and row.get("state") == "accepted"
+                if any(row.get("tenant_id") == tenant_id and row.get("state") in _REVIEW_LINK_STATES
                        and _optional_text(row, "review_case_id") for row in candidates):
                     reviews = await _read_source_pages(client, "/api/v1/review-cases", headers, _page_items, optional=True)
                 projected = _research_candidate_items({"items": candidates}, reviews)
