@@ -27,6 +27,7 @@ export interface WorkItem {
   status: "in_progress" | "ready_for_decision" | "waiting_person" | "waiting_external" | "blocked" | "unknown_external_result" | "completed";
   next_step: string;
   open_path: string;
+  pool_customer_id?: string;
   correlation_reference: string | null;
   sent_at?: string | null;
   last_query_at?: string | null;
@@ -275,7 +276,8 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     }
     return () => {
       preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
-      navigate(item.open_path);
+      const customer = item.open_path === "/ownership/pool" && item.pool_customer_id;
+      navigate(customer ? item.open_path + "?" + new URLSearchParams({ customer }) : item.open_path);
     };
   };
   const reload = () => setRequest(value => value + 1);

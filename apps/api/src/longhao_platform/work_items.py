@@ -66,9 +66,13 @@ class WorkItem:
     # Only source-owned assignment fields carry actor identities. Role labels do not.
     assigned_actor_id: str | None = None
 
+    pool_customer_id: str | None = None
+
     def public_view(self, viewer_id: str | None = None) -> dict[str, object]:
         row = asdict(self)
         row.pop("tenant_id")
+        if self.pool_customer_id is None:
+            row.pop("pool_customer_id")
         assigned = row.pop("assigned_actor_id")
         if assigned and viewer_id:
             row["assigned_to_other"] = assigned != viewer_id
@@ -171,6 +175,7 @@ def _crm_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             priority="high" if state in {"open", "assigned"} else "normal",
             status=status, next_step=next_step,
             open_path=open_path,
+            pool_customer_id=_text(row, "customer_id") if open_path == "/ownership/pool" else None,
         )
 
 

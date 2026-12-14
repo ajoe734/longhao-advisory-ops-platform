@@ -126,22 +126,52 @@ export function CompanyPoolScreen(props: ScreenProps) {
   return <CompanyPoolContent {...props} />;
 }
 
-function CompanyPoolContent({ fetcher, identity }: ScreenProps) {
+async function loadPool(api: FetchM11Api, customer: string | null, signal: AbortSignal): Promise<M11View<PoolEntry[]>> {
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let asOf: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await api.listCompanyPool({ limit: 50, cursor, asOf });
+    if (customer === null) return page.items.length ? { kind: "ready", value: page.items }
+      : { kind: "empty", message: "公司 Pool 目前沒有客戶。" };
+    if (!page.as_of || (asOf && page.as_of !== asOf)) throw new Error("Invalid pool snapshot");
+    asOf = page.as_of;
+    const entry = page.items.find(row => row.customer_id === customer &&
+      (row.state === "available" || row.state === "suppressed"));
+    if (entry) return { kind: "ready", value: [entry] };
+    if (page.next_cursor === null) return { kind: "empty", message: "此客戶已不在公司名單，請返回我的工作更新清單。" };
+    cursor = page.next_cursor;
+    if (!cursor || seen.has(cursor)) throw new Error("Invalid pool cursor");
+    seen.add(cursor);
+  } while (true);
+}
+
+function CompanyPoolContent({ fetcher, identity, search }: ScreenProps) {
   const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M11View<PoolEntry[]>>(
-    () => api.listCompanyPool({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
-      : { kind: "empty" as const, message: "公司 Pool 目前沒有客戶。" }).catch((failure) => m11Failed<PoolEntry[]>(failure)),
-    { kind: "loading" }, [api],
-  );
+  const customer = new URLSearchParams(search).get("customer");
+  const [state, setState] = useState<M11View<PoolEntry[]>>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const reload = () => setRevision(value => value + 1);
+  useEffect(() => {
+    const controller = new AbortController();
+    setState({ kind: "loading" });
+    loadPool(api, customer, controller.signal).catch(m11Failed<PoolEntry[]>).then(result => {
+      if (!controller.signal.aborted) setState(result);
+    });
+    return () => controller.abort();
+  }, [api, customer, revision]);
   const claim = async (entry: PoolEntry, firstContactDueAt: string) => {
     try {
-      await api.claimPoolCustomer((entry as unknown as { id: string }).id, etagOf(entry), { salesperson_id: identity?.actor_id, first_contact_due_at: firstContactDueAt, reason_code: "pool_claim" }, idempotencyKey("claim_pool_customer"));
+      await api.claimPoolCustomer(entry.id, etagOf(entry), { salesperson_id: identity?.actor_id, first_contact_due_at: firstContactDueAt, reason_code: "pool_claim" }, idempotencyKey("claim_pool_customer"));
       setError(null);
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} />
+  return <><ActionError error={error} />{state.kind === "error"
+      ? <StatePanel kind="failed" reference={state.problem.correlation_id} retry={reload} />
+      : <CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} />}
     {identity?.roles.includes("sales_supervisor") && <CompanyPoolPolicy api={api} />}</>;
 }
 
