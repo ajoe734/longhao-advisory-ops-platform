@@ -137,7 +137,7 @@ test("built App recovery, role navigation, changed owner, draft and return conte
   assert.equal(responses.length, 0);
 });
 
-async function mount(t, roles, path, respond) {
+async function mount(t, roles, path, respond, activeRoles = [roles[0]]) {
   const dist = new URL("../dist/", import.meta.url);
   const dom = new JSDOM(readFileSync(new URL("index.html", dist), "utf8"), {
     url: "https://example.invalid/admin/?as=" + roles[0] + "#" + path, pretendToBeVisual: true,
@@ -146,7 +146,7 @@ async function mount(t, roles, path, respond) {
   for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement",
     "Element", "AbortController", "FormData"]) globalThis[key] = dom.window[key];
   window.scrollTo = () => {};
-  const actors = roles.map(key => ({ key, actor_id: key, roles: [key], label: key, authorization: key }));
+  const actors = roles.map(key => ({ key, actor_id: key, roles: key === roles[0] ? activeRoles : [key], label: key, authorization: key }));
   globalThis.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ status: "ready",
       modules: ["M05", "M06", "M10", "M11", "M14"].map(module_id => ({ module_id, status: "loaded" })) });
@@ -425,6 +425,8 @@ test("research supervisor enters the decision inbox without reading candidates",
   assert.equal(find(".decision-detail"), null);
   button("event-second").click();
   await until(() => find(".decision-detail")?.textContent.includes("接手開案"));
+  assert.ok(!find('.decision-inbox header a[href="#/research/candidates"]'));
+  assert.match(find(".decision-inbox header").textContent, /候選佇列.*權限/);
   assert.deepEqual(requests.filter(url => url !== "/work-items"), ["/decision-cases?", "/decision-cases/second"]);
 });
 
@@ -508,5 +510,23 @@ for (const role of ["sales", "sales_supervisor", "marketing"]) {
     }
     assert.equal(Boolean(find("article > button")), !readonly);
     assert.equal(Boolean(find(".work-actions button")), !readonly);
+  });
+}
+
+for (const roles of [["analyst"], ["analyst_reviewer"], ["research_supervisor", "analyst"], ["research_supervisor", "analyst_reviewer"]]) {
+  test("candidate readers can return from decisions and reopen inbox as " + roles.join("+"), async t => {
+    const requests = [];
+    const read = decisionReads(requests);
+    await mount(t, [roles[0]], inbox, url => {
+      if (!url.startsWith("/research-candidates?")) return read(url);
+      requests.push(url);
+      return Response.json({ items: [] });
+    }, roles);
+    await until(() => button("event-second"));
+    find('.decision-inbox header a[href="#/research/candidates"]').click();
+    await until(() => document.body.textContent.includes("沒有研究候選"));
+    assert.deepEqual(requests.filter(url => url.startsWith("/research-candidates")), ["/research-candidates?limit=50"]);
+    find('a[href="#' + inbox + '"]').click();
+    await until(() => button("event-second"));
   });
 }
