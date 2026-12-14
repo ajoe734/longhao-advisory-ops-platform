@@ -433,8 +433,8 @@ def test_research_assignment_tracks_authorized_case_and_reassignment(research_pl
             assert row["open_path"] == f"/research/candidates/{candidate}"
             assert row["status"] == ("in_progress" if actor == owner else "waiting_person")
 
-
     if reject:
+        source = read(client, owner, path)
         conversation = client.post(path + "/conversations", headers={
             **auth(owner), "If-Match": f'"{source["version"]}"', "Idempotency-Key": "open:after-rejection",
         }, json={"candidate_id": candidate, "artifact_ref": source["current_artifact_ref"],
