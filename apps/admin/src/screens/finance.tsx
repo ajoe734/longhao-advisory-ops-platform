@@ -118,11 +118,11 @@ function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "
   </nav>;
 }
 
-export function FinanceReconciliationScreen({ fetcher }: ScreenProps) {
-  const [id, setId] = useState("");
+export function FinanceReconciliationScreen({ fetcher, search }: ScreenProps) {
+  const [id, setId] = useState(() => new URLSearchParams(search).get("item") ?? "");
   const path = "/finance/reconciliation-items/" + encodeURIComponent(id);
   const { record, error, reload } = useFinanceRecord<ReconciliationSource>(fetcher, id ? path + "/source" : null);
-  const source = record?.value;
+  const source = record?.value.item.id === id ? record.value : null;
   return <>
     <FinanceWorkspaceNavigation current="reconciliation" />
     <PaymentLookup fetcher={fetcher} />
@@ -138,7 +138,8 @@ export function FinanceReconciliationScreen({ fetcher }: ScreenProps) {
         </table>}
       </List>
       <ActionError error={error} />
-      {source && <section aria-label="差異原始證據">
+      {id && !record && !error && <StatePanel kind="loading" title="查詢差異原始證據中…" />}
+      {source && record && <section aria-label="差異原始證據">
         <h3>差異 {source.item.id}</h3>
         <p>狀態 {source.item.state} · 覆核人 {source.item.resolved_by ?? "尚未覆核"}</p>
         {source.resolution_evidence_asset_id && <p>覆核證據 {source.resolution_evidence_asset_id}</p>}

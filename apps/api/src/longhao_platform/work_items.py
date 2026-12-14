@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 import httpx
 
@@ -184,7 +184,8 @@ def _finance_reconciliation_items(body: Mapping[str, object]) -> Iterable[WorkIt
             assignee=_text(row, "owner_id", "待財務處理"),
             due_at=None, priority="high" if state in {"open", "escalated"} else "normal",
             status="completed" if state == "resolved" else "blocked" if state == "escalated" else "in_progress",
-            next_step="開啟對帳工作台並依授權處理", open_path="/finance/reconciliation",
+            next_step="開啟對帳工作台並依授權處理",
+            open_path="/finance/reconciliation?" + urlencode({"item": _text(row, "id")}),
         )
 
 
