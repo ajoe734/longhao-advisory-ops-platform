@@ -162,7 +162,8 @@ class ReceiptTests(unittest.TestCase):
             "midnight": dict(dates=["2026-12-09", "2026-12-10", "2026-12-11"], approved=str(uuid4()),
                              payments=[dict(id=str(uuid4()), at=t) for t in (before, after, after)],
                              trials=[dict(id=str(uuid4()), cutoff=before, count=1, total="1142.86"),
-                                     dict(id=str(uuid4()), cutoff=after, count=3, total="104000")])}
+                                     dict(id=str(uuid4()), cutoff=after, count=2, total="35428.57"),
+                                     dict(id=str(uuid4()), cutoff="2026-12-10T00:00:00Z", count=3, total="104000")])}
 
     def test_scenarios_cannot_grant_credit_or_mix_boundaries(self):
         self.manual_scenarios()

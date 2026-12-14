@@ -29,11 +29,21 @@ def desktop():
             yield Seeder(client, existing_world(app.state.runtime)), plan
 
 
+def test_workbench_survives_extra_seeds(desktop):
+    s, _ = desktop
+    work = s.call("service-agent", "GET", "/work-items").body["items"]
+    assert sum(row["status"] == "completed" and "合成瀏覽器驗收案件 " in str(row) for row in work) == 12
+    item, = s.call("delivery-operator", "GET", "/work-items").body["items"]
+    assert item["status"] == "unknown_external_result" and item["safe_recovery"] == "查詢原交付"
+    s.call("member-a", "GET", "/work-items", expect=(403,))
+
+
 def test_revocation_after_lookup(desktop):
     s, plan = desktop
     client, actor = s.client, "compliance-reviewer"
     uid = plan["X6"]["signature"]
     version = "/report-versions/" + plan["X6"]["version"]
+    s.call("analyst-signer", "GET", version, expect=(404,))
     s.call(actor, "GET", version)
     item, = signature_list(client, uid, actor)
     assert item["state"] == "unknown"
@@ -50,6 +60,8 @@ def test_revocation_after_lookup(desktop):
                 s.world.modules["M07"].repository.snapshot().signatures)
 
     prior = committed()
+    assert prior[0] and prior[1]
+    assert get(client, "signature", uid, "member-a").status_code == 403
     with patch.object(provider, "lookup", wraps=provider.lookup) as lookup:
         assert act(client, "signature", pending, "analyst-reviewer").status_code == 403
         lookup.assert_not_called()
@@ -88,8 +100,8 @@ def test_taipei_periods_and_recognition(desktop):
     assert payments[1]["at"] == payments[2]["at"] == first + "T16:00:00Z"
     assert book["contribution"] is None
     assert sum(Decimal(a["source_cost"]) for a in book["allocations"]) == Decimal("900.01")
-    for run, count, total in zip(data["trials"] + [{"id": data["approved"]}], (1, 3, 3),
-                                 ("1142.86", "104000", "104000"), strict=True):
+    for run, count, total in zip(data["trials"] + [{"id": data["approved"]}], (1, 2, 3, 3),
+                                 ("1142.86", "35428.57", "104000", "104000"), strict=True):
         path = "/finance/revenue-runs/" + run["id"]
         row = s.call("finance-operator", "GET", path).body
         assert row["tenant_id"] == s.world.tenant_id

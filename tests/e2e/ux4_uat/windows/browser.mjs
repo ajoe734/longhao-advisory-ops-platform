@@ -127,6 +127,12 @@ async function scenario(page, origin, key, data) {
 
 async function manual(page, origin, record, scenarios) {
   const plan = JSON.parse(readFileSync("plan.json", "utf8"));
+  const recovery = "/api/v1/operations/recovery/" + scenarios.X6.signature;
+  const paths = new Set([recovery, recovery + "/actions", "/api/v1/report-versions/" + scenarios.X6.version]);
+  page.on("response", response => {
+    const path = new URL(response.url()).pathname;
+    if (paths.has(path)) console.log("X6", response.request().method(), path, response.status());
+  });
   const input = createInterface({ input: process.stdin });
   input.on("SIGINT", () => input.close());
   console.log("scenario X6 | scenario before | scenario after | scenario midnight | scenario revenue");

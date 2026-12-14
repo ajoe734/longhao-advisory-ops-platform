@@ -128,7 +128,9 @@ def check_scenarios(data):
     for item, at in zip(ledger["payments"], (before, after, after), strict=True):
         require(set(item) == {"id", "at"} and item["at"] == at, "payment instant")
         ids.append(item["id"])
-    for trial, cutoff, count, total in zip(ledger["trials"], (before, after), (1, 3), ("1142.86", "104000"), strict=True):
+    cutoffs = (before, after, ledger["dates"][1] + "T00:00:00Z")
+    for trial, cutoff, count, total in zip(ledger["trials"], cutoffs, (1, 2, 3),
+                                           ("1142.86", "35428.57", "104000"), strict=True):
         require(trial == dict(id=trial["id"], cutoff=cutoff, count=count, total=total)
                 and type(trial["count"]) is int, "M14 cutoff trial")
         ids.append(trial["id"])

@@ -84,9 +84,11 @@ def midnight(s):
     before = (utc_now() - timedelta(days=3)).replace(hour=15, minute=59, second=59, microsecond=0)
     after = before + timedelta(seconds=1)
     start = before.date()
-    end = after.astimezone(ZoneInfo("Asia/Taipei")).date() + timedelta(days=1)
+    second = after.astimezone(ZoneInfo("Asia/Taipei")).date()
+    end = second + timedelta(days=1)
     service_start, service_end = start.isoformat(), end.isoformat()
     payments = []
+
     def project(name, aggregate, payload):
         path = Path.cwd() / "events" / "examples" / (name + ".v1.json")
         envelope = json.loads(path.read_text(encoding="utf-8"))
@@ -106,12 +108,15 @@ def midnight(s):
         project("contract.effective", contract, {
             "contract_id": contract, "customer_id": customer, "effective_at": iso(s.now), "service_starts_at": iso(s.now),
             "service_ends_at": iso(s.now + timedelta(days=30))})
+        # Same effective instant for standard and dedicated. Only the latter
+        # starts its schedule on the new Taipei date, still tomorrow in UTC.
+        schedule = second.isoformat() if plan == "dedicated_member" else service_start
         terms = PLANS[plan].selection()
         invoice = s.call("finance-operator", "POST", "/finance/invoices", {
             "customer_id": customer, "contract_id": contract, "invoice_date": service_start, "due_date": service_end,
             "invoice_type": "service", "lines": [{
                 "contract_service_id": service, "service_code": terms["service_code"], "quantity": 1,
-                "service_period_start": service_start, "service_period_end": service_end,
+                "service_period_start": schedule, "service_period_end": service_end,
                 "untaxed_service_amount": {"amount": untaxed, "currency": "TWD"},
                 "tax_amount": {"amount": tax, "currency": "TWD"}, "tax_code": TAX_CODE,
                 "tax_mapping_version": TAX_MAPPING_VERSION}]}).body
@@ -134,7 +139,7 @@ def midnight(s):
             "cutoff_at": iso(cutoff), "dry_run": dry})
 
     runs = []
-    for cutoff in (before, after):
+    for cutoff in (before, after, after + timedelta(hours=8)):
         trial = calculate(cutoff, True).body
         runs.append({"cutoff": iso(cutoff), "id": trial["id"], "count": trial["entry_count"],
                      "total": trial["recognized_untaxed_total"]["amount"]})
@@ -151,7 +156,7 @@ def midnight(s):
                                        ("labor", "300"), ("fulfilment", "60")))
     finance.services["analytics_cost_statement"] = CostStatement(
         world.tenant_id, start, end, utc_now(), "synthetic-v1", frozenset(services), costs)
-    return {"dates": [service_start, after.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat(), service_end],
+    return {"dates": [service_start, second.isoformat(), service_end],
             "payments": payments, "trials": runs, "approved": run.body["id"]}
 
 
