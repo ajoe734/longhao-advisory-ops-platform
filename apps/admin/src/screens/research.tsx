@@ -100,13 +100,13 @@ function useCandidateRejection(api: FetchM05Api, reload: () => void, detail?: Re
 export function CandidateQueueScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
   const [filter, setFilter] = useState<string>("");
-  const [state, reload] = useViewState<M05View<ResearchCandidate[]>>(
+  const [state, reload, setView] = useViewState<M05View<ResearchCandidate[]>>(
     () => api.listCandidates({ state: filter || undefined, limit: 50 }).then((page) => page.items.length
       ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "沒有研究候選。" })
       .catch((failure) => m05Failed<ResearchCandidate[]>(failure)),
     { kind: "loading" }, [api, filter],
   );
-  const { reject, feedback, available } = useCandidateRejection(api, reload);
+  const { reject, feedback, available } = useCandidateRejection(api, () => { setView({ kind: "loading" }); reload(); });
   const queue = state.kind === "ready" ? { ...state, value: state.value.map(row => available(row) ? row :
     { ...row, allowed_actions: row.allowed_actions.filter(action => action !== "reject_research_candidate") }) } : state;
   return <>
@@ -154,12 +154,12 @@ function RejectedEvidence({ candidate }: { candidate: ResearchCandidate }) {
 function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
-  const [state, reload] = useViewState<M05View<ResearchCandidate>>(
+  const [state, reload, setView] = useViewState<M05View<ResearchCandidate>>(
     () => id ? api.getCandidate(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m05Failed<ResearchCandidate>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
-  const { reject, feedback, available } = useCandidateRejection(api, reload, state.kind === "ready" ? state.value : undefined);
+  const { reject, feedback, available } = useCandidateRejection(api, () => { setView({ kind: "loading" }); reload(); }, state.kind === "ready" ? state.value : undefined);
   if (!id) return <IdLookup label="候選 ID" base="/research/candidates" />;
   return <>
     {state.kind === "ready" && state.value.id === id && state.value.state === "rejected"
@@ -190,7 +190,7 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
   const candidateApi = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [conversation, setConversation] = useState<{ reviewId: string; actor: string | undefined; reference: string } | null>(null);
-  const [state, reload] = useViewState<M06View<ReviewCaseWorkspaceModel>>(
+  const [state, reload, setView] = useViewState<M06View<ReviewCaseWorkspaceModel>>(
     () => id ? api.getReviewCase(id).then((result) => ({
       kind: "ready" as const,
       value: { case: result.value, servant_health: { status: "unknown" }, conversations: [], revisions: [] } as unknown as ReviewCaseWorkspaceModel,
@@ -208,10 +208,12 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
     try {
       await api.assignReviewCase(id, `"${current.version}"`, { assignee_id: identity.actor_id, reason_code: "self_assigned" },
         idempotencyKey("assign_review_case"));
+      setView({ kind: "loading" });
       setConflict(null);
       reload();
     } catch (failure) {
       if (failure instanceof M06ApiError && failure.problem.status === 412) {
+        setView({ kind: "loading" });
         setConflict(current);
         reload();
       } else setError(describe(failure));

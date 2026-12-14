@@ -816,6 +816,8 @@ for (const fromWork of [true, false]) {
     window.confirm = () => true;
     button("拒絕").click();
     await until(() => writes.length && find(".m05-panel") && !button("拒絕"));
+    await until(() => find(".m05-panel")?.textContent.includes("已拒絕"));
+    assert.doesNotMatch(find(".m05-panel").textContent, /尚需分析師覆核決定/);
     assert.equal(writes.length, 1);
     const [{ url, init }] = writes;
     assert.equal(url, "/research-candidates/c1/rejection");
@@ -855,6 +857,8 @@ for (const race of [true, false]) {
       button("比較差異").click();
       await until(() => find('[data-state="changed"]').textContent.includes("analyst-2"));
     }
+    await until(() => find(".m06-panel")?.textContent.includes(row.assignee_id));
+    assert.equal(button("指派給我"), undefined);
     assert.equal(row.assignee_id, race ? "analyst-2" : "analyst");
     assert.equal(writes.length, 1);
   });
