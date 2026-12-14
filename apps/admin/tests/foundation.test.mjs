@@ -727,9 +727,10 @@ const researchItem = { ...item, work_item_id: "research:c1", work_type: "研究�
 const researchCandidate = { id: "c1", version: 7, state: "received", artifact_ref: { external_id: "report1" },
   validation_failure_codes: [], evidence_bundle_refs: [], received_at: "2026-12-01T00:00:00Z" };
 
-for (const other of [false, true]) {
-  test("research work opens authorized review and preserves evidence, other=" + other, async t => {
-    const work = { ...researchItem, review_case_id: "r1", assignee: other ? "analyst-2" : "analyst",
+for (const state of ["accepted", "rejected"]) for (const other of [false, true]) {
+  test("research " + state + " work opens authorized review and preserves evidence, other=" + other, async t => {
+    const work = { ...researchItem, reason: state === "rejected" ? "候選已拒絕・覆核狀態：assigned" : "候選狀態：accepted",
+      review_case_id: "r1", assignee: other ? "analyst-2" : "analyst",
       assigned_to_other: other, status: other ? "waiting_person" : "in_progress", next_step: "開啟研究覆核" };
     const writes = [];
     await mount(t, ["analyst"], "/work", (url, init) => {
@@ -737,10 +738,11 @@ for (const other of [false, true]) {
       if (url === "/work-items") return Response.json({ items: [work] });
       if (url === "/review-cases/r1") return Response.json({ id: "r1", candidate_id: "c1", state: "assigned",
         assignee_id: work.assignee, pending_revision_ids: [], allowed_actions: other ? [] : ["open_servant_conversation"] });
-      if (url === "/research-candidates/c1") return Response.json({ ...researchCandidate, state: "accepted", allowed_actions: [] });
+      if (url === "/research-candidates/c1") return Response.json({ ...researchCandidate, state, allowed_actions: [] });
       return Response.json({ code: "unavailable" }, { status: 404 });
     });
     await until(() => find(".work-item"));
+    assert.ok(find(".work-item").textContent.includes(work.reason));
     assert.equal(find(".work-context").textContent.includes("被他人接手"), other);
     change(".worklist-controls select", "mine");
     await until(() => find(".worklist-controls select").value === "mine");
@@ -759,6 +761,7 @@ for (const other of [false, true]) {
     button("查看候選證據").click();
     await until(() => find("#pantheon-evidence-title"));
     assert.equal(location.hash, "#/research/candidates/c1");
+    assert.equal(button("拒絕"), undefined);
     assert.deepEqual(writes, []);
   });
 }
@@ -1116,3 +1119,71 @@ test("M cross-entry success must reauthorize detail before showing evidence", as
   assert.doesNotMatch(document.body.textContent, /source-LMN|已拒絕|拒絕送出中/);
   assert.equal(button("拒絕"), undefined);
 });
+
+for (const outcome of ["success", "conflict", "slow", "switch"]) {
+  test("P worklist return during rejection " + outcome, async t => {
+    const post = Promise.withResolvers(), oldRead = Promise.withResolvers();
+    const writes = [], reads = [];
+    let row = received;
+    await mount(t, ["analyst_reviewer", "analyst"], "/work", async (url, init) => {
+      const actor = init.headers.get("Authorization");
+      if (url === "/work-items") {
+        reads.push(actor);
+        const items = row === rejected || actor === "analyst" ? [] :
+          [{ ...researchItem, reason: row.state, status: "ready_for_decision" }];
+        if (reads.length === 2 && outcome === "slow") await oldRead.promise;
+        return Response.json({ items });
+      }
+      if (init.method === "POST") {
+        writes.push([url, actor, init.headers.get("If-Match")]);
+        await post.promise;
+        if (outcome === "conflict" || outcome === "switch") {
+          row = { ...received, state: "accepted", version: 2 };
+          return stale();
+        }
+        row = rejected;
+      }
+      return Response.json(row);
+    });
+    await until(() => find(".work-item"));
+    change(".worklist-controls select", "ready_for_decision");
+    const sort = ".worklist-controls label:last-of-type select";
+    change(sort, "priority");
+    find(".work-item > button").click();
+    await until(() => button("拒絕"));
+    window.confirm = () => true;
+    button("拒絕").click();
+    await until(() => document.body.textContent.includes("拒絕送出中"));
+    await delay(100);
+    button("返回原工作清單").click();
+    await until(() => reads.length === 2);
+    if (outcome !== "slow") await until(() => find(".work-item")?.textContent.includes("received"));
+    if (outcome === "switch") {
+      change(".identity select", "analyst");
+      await until(() => reads.includes("analyst") && find('[data-state="empty"]'));
+    }
+    post.resolve();
+    if (outcome === "switch") {
+      await delay(100);
+      assert.deepEqual(reads, ["analyst_reviewer", "analyst_reviewer", "analyst"]);
+      assert.equal(button("開啟原件比較"), undefined);
+    } else {
+      await until(() => reads.length === 3 && find(".worklist-controls"));
+      oldRead.resolve();
+      await delay(50);
+      assert.equal(find(".worklist-controls select").value, "ready_for_decision");
+      assert.equal(find(sort).value, "priority");
+      if (outcome === "conflict") {
+        assert.match(find(".work-item").textContent, /accepted/);
+        button("開啟原件比較").click();
+        await until(() => button("比較差異"));
+        assert.equal(location.hash, "#/research/candidates/c1");
+        assert.equal(button("拒絕"), undefined);
+      } else {
+        assert.ok(find('[data-state="empty"]'));
+        assert.equal(find(".work-item"), null);
+      }
+    }
+    assert.deepEqual(writes, [["/research-candidates/c1/rejection", "analyst_reviewer", '"1"']]);
+  });
+}
