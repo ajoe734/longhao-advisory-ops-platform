@@ -160,9 +160,13 @@ def midnight(s):
             "payments": payments, "trials": runs, "approved": run.body["id"]}
 
 
-def prepare(app):
+def prepare(app, records=None):
     runtime = app.state.runtime
     require(runtime.config.environment == "test" and runtime.config.synthetic_providers, "test only")
     with TestClient(app) as client:
         s = Seeder(client, existing_world(runtime))
-        return {"X6": pending_signature(s), "midnight": midnight(s)}
+        data = {"X6": pending_signature(s), "midnight": midnight(s)}
+        if records is not None:
+            from manual_scenarios import extend
+            extend(s, records)
+        return data

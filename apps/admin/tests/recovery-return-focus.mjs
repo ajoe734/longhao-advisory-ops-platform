@@ -37,7 +37,7 @@ function choose(select, value) {
 
 // Exercise the built shell and recovery components. Only the HTTP boundary and
 // viewport scrolling are simulated. Hold the refresh GET independently of detail.
-async function setup(t, { status = 200, delayAction = false, initial = row, detailStatus = 200 } = {}) {
+async function setup(t, { status = 200, delayAction = false, initial = row, detailStatus = 200, filtered = false } = {}) {
   const actor = initial.kind === "signature" ? "analyst-signer" : "delivery";
   const dom = new JSDOM(page, { url: `https://example.invalid/admin/?as=${actor}#/operations/jobs`, pretendToBeVisual: true });
   t.after(() => dom.window.close());
@@ -51,38 +51,58 @@ async function setup(t, { status = 200, delayAction = false, initial = row, deta
   }));
   const refresh = Promise.withResolvers();
   const action = Promise.withResolvers();
+  const handoffAction = Promise.withResolvers();
+  const handoffRefresh = Promise.withResolvers();
   const other = { ...initial, id: initial.related_id };
   let held = false;
+  let currentCase = initial;
+  const keys = [];
+  const filters = [];
   const requests = [];
   globalThis.fetch = async (url, options = {}) => {
     if (url === "/health/ready") return Response.json({ status: "ready" });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
     if (options.method === "POST") {
       requests.push([url, JSON.parse(options.body), options.headers.get("If-Match")]);
-      if (delayAction) await action.promise;
+      keys.push(options.headers.get("Idempotency-Key"));
+      if (delayAction) await (requests.length === 1 ? action : handoffAction).promise;
       held = true;
-      return Response.json(status === 200 ? { ...initial, version: 2, timeline: [] } : {}, { status });
+      if (status !== 200) return Response.json({}, { status });
+      currentCase = requests.at(-1)[1].action === "query_original"
+        ? { ...initial, version: 2, allowed_actions: ["query_original", "handoff"],
+          last_lookup: { state: "unknown", at: initial.started_at, correlation_id: "lookup-trace", unavailable: false, provider_ref: null } }
+        : { ...currentCase, version: 3, responsible_role: "delivery_operator", allowed_actions: ["query_original"] };
+      return Response.json({ ...currentCase, timeline: [] });
     }
     if (url.startsWith(queue + "?")) {
+      filters.push(url);
       if (held) {
         held = false;
-        return refresh.promise;
+        const response = await (requests.length === 2 ? handoffRefresh : refresh).promise;
+        return response ?? list([currentCase]);
       }
       if (options.headers.get("Authorization") === "synthetic-finance") return list([]);
       if (url.includes("after=")) return list([other]);
       return list([initial], initial.kind + ":" + initial.id);
     }
-    const current = url.includes(other.id) ? other : initial;
+    const current = url.includes(other.id) ? other : currentCase;
     assert.equal(url, queue + "/" + current.id + "?kind=" + current.kind);
     if (detailStatus !== 200) {
       held = true;
       return Response.json({}, { status: detailStatus });
     }
-    return Response.json({ ...current, timeline: [] }, { headers: { ETag: '"1"' } });
+    return Response.json({ ...current, timeline: [] }, { headers: { ETag: `"${current.version}"` } });
   };
   const entry = new URL(find('script[type="module"]').src).pathname.replace("/admin/", "");
   await import(new URL(entry + "?test=" + encodeURIComponent(t.name), dist));
   await until(() => find(".recovery-link"));
+  if (filtered) {
+    for (const [index, value] of ["delivery", "unknown"].entries()) {
+      const previous = find(".recovery-link");
+      choose(document.querySelectorAll(".recovery-filters select")[index], value);
+      await until(() => find(".recovery-link") && find(".recovery-link") !== previous);
+    }
+  }
   const scroll = find(".recovery-scroll");
   scroll.scrollTop = 31;
   scroll.scrollLeft = 47;
@@ -103,7 +123,8 @@ async function setup(t, { status = 200, delayAction = false, initial = row, deta
     else await until(() => find(".provider-recovery").textContent.includes("載入異常佇列中") || find(".recovery-detail [role=alert]"));
     t.after(() => assert.deepEqual(requests, [[queue + "/" + initial.id + "/actions?kind=" + initial.kind, { action: "query_original" }, '"1"']]));
   };
-  return { back, query, finishAction: action.resolve, release: refresh.resolve };
+  return { back, query, requests, keys, filters, finishAction: action.resolve, release: refresh.resolve,
+    finishHandoff: handoffAction.resolve, releaseHandoff: handoffRefresh.resolve };
 }
 
 function restored() {
@@ -239,5 +260,68 @@ for (const [name, selector, value] of [
     await new Promise((resolve) => window.requestAnimationFrame(resolve));
     assert.ok(document.activeElement === select);
     assert.equal(!!find(".recovery-link"), name === "filter");
+  });
+}
+
+for (const move of ["none", "during POST", "during refresh"]) {
+  test("unknown delivery lookup and handoff preserve focus: " + move, async (t) => {
+    const { back, requests, keys, filters, finishAction, release, finishHandoff, releaseHandoff } = await setup(t, { filtered: true, delayAction: true });
+    const search = find(".recovery-filters input");
+    const returnButton = button("返回佇列");
+    const target = move === "none" ? returnButton : search;
+    // jsdom has no layout. Verify scroll intent separately from actual Edge visibility.
+    const scroll = t.mock.fn();
+    returnButton.scrollIntoView = scroll;
+    const lookup = button("查詢原始結果");
+    lookup.focus();
+    lookup.click();
+    await until(() => lookup.disabled);
+    lookup.click();
+    if (move === "during POST") search.focus();
+    finishAction();
+    await until(() => !find(".recovery-link") && button("開啟人工核對"));
+    if (move === "during refresh") search.focus();
+    release();
+    await until(() => find(".recovery-link"));
+    const lookupFocus = document.activeElement;
+    const lookupScrolls = scroll.mock.callCount();
+    scroll.mock.resetCalls();
+    assert.match(find(".recovery-detail").textContent, /已查詢原筆/);
+    assert.match(find(".recovery-facts").textContent, /lookup-trace/);
+
+    choose(find(".recovery-actions select"), "callback_evidence_required");
+    const handoff = button("開啟人工核對");
+    handoff.focus();
+    handoff.click();
+    await until(() => handoff.disabled);
+    handoff.click();
+    if (move === "during POST") search.focus();
+    finishHandoff();
+    await until(() => !find(".recovery-link") && find(".recovery-facts")?.textContent.includes("交付作業員"));
+    if (move === "during refresh") search.focus();
+    releaseHandoff();
+    await until(() => !button("開啟人工核對") && find(".recovery-facts")?.textContent.includes("交付作業員") && find(".recovery-link"));
+    assert.ok(lookupFocus === target && document.activeElement === target,
+      "lookup focus: " + lookupFocus.tagName + ", handoff focus: " + document.activeElement.tagName);
+    if (move === "none") {
+      assert.ok(lookupScrolls > 0 && scroll.mock.callCount() > 0);
+      assert.equal(scroll.mock.calls.at(-1).arguments[0].block, "center");
+    } else if (move === "during POST") {
+      assert.equal(lookupScrolls + scroll.mock.callCount(), 0);
+    }
+    assert.match(find(".recovery-detail").textContent, /已記錄交接給交付作業員/);
+    assert.match(find(".recovery-facts").textContent, /lookup-trace/);
+    const path = queue + "/" + row.id + "/actions?kind=delivery";
+    assert.deepEqual(requests, [
+      [path, { action: "query_original" }, '"1"'],
+      [path, { action: "handoff", reason: "callback_evidence_required" }, '"2"'],
+    ]);
+    assert.ok(keys.every(Boolean) && new Set(keys).size === 2);
+    await back();
+    restored();
+    assert.equal(document.activeElement.id, "recovery-delivery-" + row.id);
+    assert.equal(find(".recovery-state").textContent, "結果未知");
+    assert.deepEqual(filters.slice(-2), Array(2).fill(queue + "?kind=delivery&state=unknown"));
+    assert.deepEqual([...document.querySelectorAll(".recovery-filters select")].map((item) => item.value), ["delivery", "unknown"]);
   });
 }

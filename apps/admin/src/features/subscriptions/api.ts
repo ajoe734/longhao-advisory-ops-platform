@@ -49,7 +49,8 @@ export interface MatchingChoice {
 }
 
 export class SubscriptionApiError extends Error {
-  constructor(public status: number, public problem: { code?: string; detail?: string; correlation_id?: string }) {
+  constructor(public status: number, public problem: { code?: string; detail?: string; correlation_id?: string },
+    public field?: "preceding_contract_id") {
     super(problem.detail);
   }
 }
@@ -68,6 +69,16 @@ export async function request<T>(fetcher: typeof fetch, path: string, command?: 
     body: command ? JSON.stringify(command.body) : undefined,
   });
   const value = await response.json();
+  // FastAPI request validation returns a list, which may include the submitted input.
+  if (response.status === 422 && Array.isArray(value?.detail)) {
+    const preceding = value.detail.some((issue: { loc?: unknown } | null) =>
+      Array.isArray(issue?.loc) && issue.loc[0] === "body" && issue.loc[1] === "preceding_contract_id");
+    throw new SubscriptionApiError(response.status, {
+      code: "validation_error",
+      detail: preceding ? "原契約 ID 請填寫有效的 UUID（8-4-4-4-12 碼），非升級申辦請留空。" : "請確認輸入格式後重新送出。",
+      correlation_id: value.correlation_id,
+    }, preceding ? "preceding_contract_id" : undefined);
+  }
   if (!response.ok) throw new SubscriptionApiError(response.status, value);
   return { value: value as T, etag: response.headers.get("ETag") ?? "" };
 }
