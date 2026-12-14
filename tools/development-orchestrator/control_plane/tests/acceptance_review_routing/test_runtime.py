@@ -451,6 +451,28 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 self.assertFalse(runtime.retry_due_workers(self.config, state, {}, due))
                 self.assertEqual(deliver.call_count, 2)
 
+    def test_due_owner_retry_rechecks_prior_wait_and_releases_stale_event(self):
+        with self.scheduled_acceptance_retry("owner") as (task, state, due, deliver, provision):
+            parent = state["workers"]["first"]
+            record = runtime.queue_status(state, parent["queue_event_id"])
+            record["status"] = "started"
+            # New evidence allowed the first attempt, but it failed before reporting progress.
+            prior = deepcopy(task)
+            prior["acceptance_evidence"]["previous_gate"] = "A"
+            previous = dict(run_id="previous", task_id=task["id"], agent_id="codex2", status="running")
+            state["workers"]["previous"] = previous
+            self.assertTrue(runtime.consume_progress_outcome(
+                self.config, previous, {"outcome": "progress"}, now=due - timedelta(seconds=30),
+                state=state, task=prior))
+            provision.side_effect = lambda *_: task.update(prior) or mock.DEFAULT
+            with mock.patch.object(worker_lifecycle, "datetime") as clock:
+                clock.now.return_value = due
+                self.assertTrue(runtime.retry_due_workers(self.config, state, {}, due))
+            self.assertEqual(provision.call_count, 2)
+            deliver.assert_called_once()
+            self.assertFalse(runtime.is_active_worker(parent))
+            self.assertEqual((record["status"], record["error"]), ("failed", "acceptance_redispatch_deferred"))
+
     def test_parent_id_alone_cannot_bypass_acceptance_exclusion(self):
         for role in ("owner", "reviewer"):
             with self.subTest(role=role), self.scheduled_acceptance_retry(role) as (_, state, _, deliver, _):
@@ -553,6 +575,94 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             runtime.dispatch_ready_tasks(self.config, state, provider_report={})
             queue.assert_called_once()
             self.assertEqual(queue.call_args.args[1]["reason"], "acceptance_ready_dispatch")
+
+    def test_owner_redispatch_rechecks_evidence_at_delivery(self):
+        for phase, second, receipt, send in (
+            ("queued", 10, "B", True),
+            ("queued", 10.5, "A", False),
+            ("queued", 11, "A", False),
+            ("capacity", 119.5, "A", False),
+            ("workspace", 11, "A", False),
+            ("workspace", 11, "C", True),
+            ("workspace", 120, "A", True),
+        ):
+            with self.subTest(phase=phase, second=second, receipt=receipt):
+                self.check_owner_redispatch(phase, second, receipt, send)
+
+    def check_owner_redispatch(self, phase, second, receipt, send):
+        task = acceptance_task()
+        config = self.config
+        Path(config["paths"]["event_queue"]).unlink(missing_ok=True)
+        start = datetime(2099, 1, 1, tzinfo=timezone.utc)
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return start + timedelta(seconds=elapsed)
+
+        def publish(value):
+            task["acceptance_evidence"]["previous_gate"] = value
+            # The board timestamp has only second precision, even for distinct receipts.
+            task["last_update"] = Clock.now().replace(microsecond=0).isoformat()
+            self.seed_board(task)
+
+        def provision(*args):
+            nonlocal elapsed
+            if phase == "workspace" and elapsed == 10:
+                elapsed = second
+                publish(receipt)
+            return self.root / "uat", task["candidate_branch"], "dev", "existing_worktree"
+
+        with (mock.patch.object(worker_lifecycle, "datetime", Clock), mock.patch.object(runtime_repo, "datetime", Clock),
+              mock.patch.object(runtime, "datetime", Clock),
+              mock.patch.object(runtime, "ensure_execution_workspace", side_effect=provision),
+              mock.patch.object(runtime, "build_adapter") as adapter):
+            deliver = adapter.return_value.deliver
+            deliver.return_value = DeliveryResult(True, "codex", "codex2", "codex", True, False, run_id="next")
+            elapsed = 0
+            publish("A")
+            state = runtime_repo.default_state()
+            previous = dict(run_id="previous", task_id=task["id"], agent_id="codex2", status="running")
+            state["workers"]["previous"] = previous
+            self.assertTrue(runtime.consume_progress_outcome(
+                config, previous, {"outcome": "progress"}, now=Clock.now(), state=state, task=task))
+            runtime_repo.save_runtime_state(config, state)
+
+            elapsed = 119 if phase == "capacity" else 10
+            state = runtime_repo.load_runtime_state(config)
+            publish("B")
+            self.assertTrue(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
+            event, = runtime.load_event_queue(config)
+            if phase == "capacity":
+                # The capacity retry is later than the original evidence deadline.
+                state["resource_guard"]["memory_pressure_some_avg10"] = 90
+                self.assertTrue(runtime.process_queue(config, state, {}))
+                self.assertEqual(runtime.queue_status(state, event["event_id"])["status"], "waiting_capacity")
+                state["resource_guard"].clear()
+            if phase in ("queued", "capacity"):
+                elapsed = second
+                publish(receipt)
+            self.assertTrue(runtime.process_queue(config, state, {}))
+            self.assertEqual(elapsed, second)
+            if not send:
+                self.assertEqual(deliver.call_count, 0)
+                record = runtime.queue_status(state, event["event_id"])
+                self.assertEqual((record["status"], record["skip_reason"]), ("completed", "stale_dispatch_event"))
+                self.assertFalse({"error", "blocked_reason", "next_retry_at"}.intersection(record))
+                self.assertFalse(runtime.outstanding_delivery_indexes(config, state)[1])
+                # Leave the old event on disk. It must neither run nor reserve the task on reload.
+                runtime_repo.save_runtime_state(config, state)
+                elapsed = 119.9
+                state = runtime_repo.load_runtime_state(config)
+                self.assertFalse(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
+                self.assertFalse(runtime.process_queue(config, state, {}))
+                elapsed = 120
+                self.assertTrue(runtime.dispatch_ready_tasks(config, state, {"providers": {}}))
+                self.assertTrue(runtime.process_queue(config, state, {}))
+                self.assertNotEqual(state["workers"]["next"]["queue_event_id"], event["event_id"])
+            deliver.assert_called_once()
+            meta = deliver.call_args.args[0].metadata
+            self.assertEqual((meta["dispatch_access"], meta["dispatch_merge_sha"]), ("evidence_only", task["merge_sha"]))
 
     def test_full_lane_redispatch_across_watch_ticks(self):
         for slots, second, change, preempt in (

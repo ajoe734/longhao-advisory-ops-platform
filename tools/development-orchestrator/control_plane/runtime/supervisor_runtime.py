@@ -2429,6 +2429,11 @@ def start_worker_for_request(
             return False, "dispatch_acceptance_review_changed", None
         if not original_task_available():
             return False, "dispatch_original_task_active", None
+        # The evidence or deadline can change during worktree I/O. Compare the
+        # live board with the last completed attempt for this worker lane.
+        if acceptance_owner_dispatch and _ready_dispatch_must_wait(
+                state, request.task_id, current_task, current_map, agent["id"]):
+            return False, "acceptance_redispatch_deferred", None
     if (
         role == "reviewer"
         and workspace_source in ("unresolvable_pinned_candidate", "fallback_canonical")
@@ -2566,6 +2571,24 @@ def start_worker_for_request(
     return True, worker_run_id, result.as_dict()
 
 
+def _skip_stale_dispatch(
+    config: dict[str, Any], event: dict[str, Any], record: dict[str, Any], message: str,
+) -> None:
+    record.update(status="completed", processed_at=utc_now(), skip_reason="stale_dispatch_event")
+    for key in ("error", "blocked_reason", "next_retry_at"):
+        record.pop(key, None)
+    write_activity_log(
+        config,
+        {
+            "type": "wake_skipped",
+            "task_id": event.get("task_id"),
+            "target_agent": event.get("target_display_name") or event.get("target_agent"),
+            "message": message,
+            "queue_event_id": event["event_id"],
+        },
+    )
+
+
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
     task_map = task_index_from_status(config, load_status(config))
@@ -2577,7 +2600,16 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
         record = queue_status(state, event_id)
         if record.get("status") in {"started", "manual_pending", "completed", "failed"}:
             continue
-        if record.get("status") == "waiting_capacity":
+        # Receipts can revert within the queue key's one-second timestamp.
+        # A capacity retry may be later than the original evidence deadline.
+        task_id = str(event.get("task_id") or "")
+        task = task_map.get(task_id)
+        evidence_wait = (
+            event.get("reason") == DomainDispatchReason.ACCEPTANCE_READY.value
+            and task is not None
+            and _ready_dispatch_must_wait(state, task_id, task, task_map, str(event.get("target_agent") or ""))
+        )
+        if record.get("status") == "waiting_capacity" and not evidence_wait:
             next_retry = parse_runtime_timestamp(record.get("next_retry_at"))
             if next_retry is not None and next_retry > datetime.now(timezone.utc):
                 continue
@@ -2597,21 +2629,10 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 record["processed_at"] = record.get("processed_at") or utc_now()
                 changed = True
             continue
-        skip_message = stale_dispatch_skip_message(config, event, task_map)
+        evidence_wait_message = f"Skipped evidence collection for {task_id} because the previous wait still applies."
+        skip_message = evidence_wait_message if evidence_wait else stale_dispatch_skip_message(config, event, task_map)
         if skip_message:
-            record["status"] = "completed"
-            record["processed_at"] = utc_now()
-            record["skip_reason"] = "stale_dispatch_event"
-            write_activity_log(
-                config,
-                {
-                    "type": "wake_skipped",
-                    "task_id": event.get("task_id"),
-                    "target_agent": event.get("target_display_name") or event.get("target_agent"),
-                    "message": skip_message,
-                    "queue_event_id": event_id,
-                },
-            )
+            _skip_stale_dispatch(config, event, record, skip_message)
             changed = True
             continue
         if disk_guard_dispatch_blocked(config, state):
@@ -2653,6 +2674,10 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             event_id_for_log=event_id,
         )
         if not ok:
+            if outcome == "acceptance_redispatch_deferred":
+                _skip_stale_dispatch(config, event, record, evidence_wait_message)
+                changed = True
+                continue
             deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
             record["status"] = "waiting_capacity" if deferred else "failed"
             record["error"] = outcome
@@ -5094,7 +5119,8 @@ def retry_due_workers(
                 worker["last_error"] = outcome
                 # A started queue record would still reserve the task for the
                 # old attempt when the dispatcher next looks for evidence work.
-                if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed"):
+                if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed",
+                               "acceptance_redispatch_deferred"):
                     finalize_queue_event_record(config, state, worker, "failed", outcome)
         changed = True
     return changed
@@ -6293,10 +6319,12 @@ def _ready_dispatch_must_wait(
     task: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
     agent_name: str,
-    busy_task_ids: set[str],
+    busy_task_ids: set[str] | None = None,
 ) -> bool:
-    """Preemption and enqueue must respect the same task locks and retry timers."""
-    if str(task.get("status") or "").lower() == "acceptance" and task_id in busy_task_ids:
+    """Share the timer across preemption, enqueue and delivery. At delivery
+    original_task_available checks ownership without counting this event itself.
+    """
+    if busy_task_ids and task_id in busy_task_ids and str(task.get("status") or "").lower() == "acceptance":
         return True
     # Only hash tasks with an unexpired wait. New evidence can end it early.
     return redispatch_is_deferred(
