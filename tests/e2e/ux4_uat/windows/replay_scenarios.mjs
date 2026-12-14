@@ -50,7 +50,10 @@ export function recorder(plan, evidence, save, screenshot) {
     const item = evidence[key] = { state: "running" };
     save();
     try {
-      item.observed = await read();
+      item.observed = await read(status => {
+        item.observed = { status };
+        save();
+      });
       assert.deepEqual(item.observed, plan[key]);
       await screenshot(key);
       item.state = "passed";
@@ -65,7 +68,7 @@ export function recorder(plan, evidence, save, screenshot) {
   };
 }
 
-async function finance(page, visit, ledger, step) {
+async function finance(page, visit, ledger, step, screenshot) {
   const book = page.locator(".analytics-economics");
   for (const [i, key] of ["before", "after", "midnight"].entries()) {
     await step(key, async () => {
@@ -73,11 +76,15 @@ async function finance(page, visit, ledger, step) {
       const a = ledger.dates[i === 1 ? 1 : 0], b = ledger.dates[i === 0 ? 1 : 2];
       const snapshot = page.locator(".analytics > p").filter({ hasText: a + " 至 " + b });
       await snapshot.waitFor();
+      await snapshot.scrollIntoViewIfNeeded();
+      await screenshot(key + "-snapshot");
       await book.locator("summary").click();
       const entries = book.locator("details[open] > ul > li");
       await entries.first().waitFor();
       const collected = book.getByRole("rowheader", { name: "實收", exact: true });
       const total = await collected.locator("..").locator("td").first().innerText();
+      await collected.scrollIntoViewIfNeeded();
+      await screenshot(key + "-total");
       const times = await page.evaluate(payments => {
         const fmt = new Intl.DateTimeFormat("zh-TW", {
           timeZone: "Asia/Taipei", dateStyle: "short", timeStyle: "medium",
@@ -94,6 +101,8 @@ async function finance(page, visit, ledger, step) {
   await step("costs", async () => {
     const headings = book.locator("details[open] > section > h4");
     await headings.first().scrollIntoViewIfNeeded();
+    await screenshot("costs-start");
+    await headings.last().scrollIntoViewIfNeeded();
     return costs(await headings.allInnerTexts());
   });
   const runs = [...ledger.trials.map(row => row.id), ledger.approved];
@@ -131,13 +140,13 @@ async function revocation(page, visit, x, step) {
   async function facts() {
     const fields = detail.locator(".recovery-facts");
     await fields.waitFor();
-    const value = label => fields.locator("dt").filter({ hasText: label }).locator("+ dd").innerText();
+    const value = label => fields.locator("dt").filter({ hasText: label }).locator("xpath=following-sibling::dd[1]").innerText();
     const list = detail.locator("details");
     await list.locator("summary").click();
     const lines = await list.locator("li").allInnerTexts();
     const lookup = await value("最後查詢觀察");
     const info = {
-      original: await value("原物件 ID") === x.signature,
+      original: await value("原物件 ID") === x.signature ? x.signature : null,
       related: await fields.locator("a").getAttribute("href") === "#/report-versions/" + x.version + "/sign",
       unknown: (await detail.locator("p strong").innerText()) === "分析師簽章 · 結果未知",
       timeout: lookup.startsWith("查詢服務暫時無法使用"),
@@ -151,11 +160,12 @@ async function revocation(page, visit, x, step) {
     return { ...info, queryEnabled: await query.isEnabled() };
   }
 
-  await step("X6-disabled", async () => {
+  await step("X6-disabled", async report => {
     const status = await observe(version, () => visit("X6"));
+    report(status);
     const sign = page.locator(".m07-panel button").filter({ hasText: "確認簽署" });
     await sign.scrollIntoViewIfNeeded();
-    return { status, version: (await page.locator(".m07-panel dd").first().innerText()).startsWith(x.version + "（"),
+    return { status, version: (await page.locator(".m07-panel dd").first().innerText()).startsWith(x.version + "（") ? x.version : null,
       disabled: await sign.isDisabled() };
   });
   await step("X6-return", async () => {
@@ -171,7 +181,7 @@ async function revocation(page, visit, x, step) {
     await page.keyboard.press("Enter");
     return facts();
   });
-  await step("X6-denied", async () => {
+  await step("X6-denied", async report => {
     let requests = 0;
     const count = request => {
       if (new URL(request.url()).pathname === actions && request.method() === "POST") requests++;
@@ -179,7 +189,11 @@ async function revocation(page, visit, x, step) {
     page.on("request", count);
     try {
       const [response] = await Promise.all([
-        page.waitForResponse(match(actions, "POST")), page.waitForResponse(match(recovery)), query.click(),
+        page.waitForResponse(match(actions, "POST")).then(res => {
+          report(res.status());
+          return res;
+        }),
+        page.waitForResponse(match(recovery)), query.click(),
       ]);
       const alert = detail.getByRole("alert");
       await alert.waitFor();
@@ -192,28 +206,31 @@ async function revocation(page, visit, x, step) {
       page.off("request", count);
     }
   });
-  await step("X6-version", async () => {
+  await step("X6-version", async report => {
     await back.press("Enter");
     await detail.waitFor({ state: "detached" });
     assert.equal(await row.count(), 0);
     const status = await observe(version, () => visit("X6"));
+    report(status);
     const alert = page.getByText("無權限或版本不存在。", { exact: true });
     await alert.waitFor();
     return { status, denied: await alert.isVisible(), panels: await page.locator(".m07-panel").count() };
   });
-  await step("X6-compliance", async () => {
+  await step("X6-compliance", async report => {
     const status = await observe(metrics, () => visit("kpi"));
+    report(status);
     const denied = page.locator(".analytics").getByText("目前身分無權查看此資料。", { exact: true });
     await denied.scrollIntoViewIfNeeded();
     return { status, denied: await denied.isVisible(), drill: await drill.count(),
       sources: await page.locator(".analytics-drill").count() };
   });
-  await step("X6-reviewer", async () => {
+  await step("X6-reviewer", async report => {
     await visit("reviewer");
     const status = await observe(metrics + "/unknown_resolution_time/records", () => drill.click());
+    report(status);
     const source = page.locator(".analytics-drill tbody tr").filter({ hasText: x.signature });
     await source.scrollIntoViewIfNeeded();
-    return { status, original: clean(await source.innerText()).includes("M07 signature_unknown " + x.signature),
+    return { status, original: clean(await source.innerText()).includes("M07 signature_unknown " + x.signature + " ·") ? x.signature : null,
       pending: await source.locator("td").nth(1).innerText() === "待結果" };
   });
   await step("X6-history", async () => {
@@ -223,10 +240,10 @@ async function revocation(page, visit, x, step) {
   });
 }
 
-export async function replay(page, visit, data, step) {
+export async function replay(page, visit, data, step, screenshot) {
   // Preserve independent results even if the first workflow fails.
   let failed = false;
-  try { await finance(page, visit, data.midnight, step); } catch { failed = true; }
+  try { await finance(page, visit, data.midnight, step, screenshot); } catch { failed = true; }
   await revocation(page, visit, data.X6, step);
   assert.ok(!failed);
 }

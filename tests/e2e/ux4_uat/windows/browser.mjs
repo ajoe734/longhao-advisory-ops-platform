@@ -259,8 +259,9 @@ async function main(origin, folder, mode) {
       } else {
         const plan = JSON.parse(readFileSync("replay.json", "utf8"));
         evidence.replay = {};
-        const step = recorder(plan, evidence.replay, save, key => screenshot(key + ".png"));
-        await replay(page, key => scenario(page, origin, key, evidence.scenarios), evidence.scenarios, step);
+        const snap = key => screenshot(key + ".png");
+        const step = recorder(plan, evidence.replay, save, snap);
+        await replay(page, key => scenario(page, origin, key, evidence.scenarios), evidence.scenarios, step, snap);
         assert.deepEqual(Object.keys(evidence.replay), Object.keys(plan));
       }
     }

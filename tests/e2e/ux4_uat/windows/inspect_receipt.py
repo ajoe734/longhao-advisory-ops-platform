@@ -155,15 +155,15 @@ def replay_plan(data):
     for i, row in enumerate(ledger["trials"], 1):
         plan[f"trial-{i}"] = dict(id=row["id"], state="calculated", count=row["count"], total=row["total"], journals=0)
     plan["posted"] = dict(id=ledger["approved"], state="posted", count=3, total="104000", journals=1)
-    detail = dict(original=True, related=True, unknown=True, timeout=True, noReceipt=True, history=1)
+    detail = dict(original=data["X6"]["signature"], related=True, unknown=True, timeout=True, noReceipt=True, history=1)
     plan.update({
-        "X6-disabled": dict(status=200, version=True, disabled=True),
+        "X6-disabled": dict(status=200, version=data["X6"]["version"], disabled=True),
         "X6-return": dict(sameRow=True, focusVisible=True, collapsed=True),
         "X6-original": dict(**detail, queryEnabled=True),
         "X6-denied": dict(status=404, requests=1, alert=True, rows=0, facts=0, actions=0),
         "X6-version": dict(status=404, denied=True, panels=0),
         "X6-compliance": dict(status=403, denied=True, drill=0, sources=0),
-        "X6-reviewer": dict(status=200, original=True, pending=True),
+        "X6-reviewer": dict(status=200, original=data["X6"]["signature"], pending=True),
         "X6-history": dict(**detail, unchanged=True),
     })
     return plan
@@ -177,7 +177,8 @@ def check_replay(evidence):
         # JSON equality distinguishes true from 1. Reject extra fields even with recomputed hashes.
         row = dict(state="passed", observed=expected)
         require(json.dumps(replay[key], sort_keys=True) == json.dumps(row, sort_keys=True), f"replay mismatch: {key}")
-    return {key + ".png" for key in plan}
+    return {key + ".png" for key in plan} | {"costs-start.png"} | {
+        f"{key}-{view}.png" for key in ("before", "after", "midnight") for view in ("snapshot", "total")}
 
 
 def inspect(folder, receipt_sha256, tool_sha):
@@ -214,6 +215,7 @@ def inspect(folder, receipt_sha256, tool_sha):
     data = read("browser.json")
     require(digest(data) == run["browser_sha256"], "browser digest mismatch")
     evidence = decode(data)
+    evidence_replay = evidence.get("replay")
     replay_images = check_replay(evidence) if run["mode"] == "replay" else set()
     if run["mode"] in ("manual", "replay"):
         check_scenarios(evidence.pop("scenarios", None))
@@ -246,7 +248,7 @@ def inspect(folder, receipt_sha256, tool_sha):
         require(digest(png) == evidence["images"][name] and len(png) > 100
                 and png.startswith(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\xa0\0\0\x03\x84")
                 and png.endswith(b"\0\0\0\0IEND\xaeB\x60\x82"), f"image mismatch: {name}")
-    return {**({"replay_checks": len(replay_images)} if replay_images else {}),
+    return {**({"replay_checks": len(evidence_replay)} if replay_images else {}),
             "smoke_checks": len(SMOKE), "manual_captures": len(manual), "not_run": list(expected.values()).count("not_run"),
             "visual_review_required": True, "acceptance": "pending"}
 

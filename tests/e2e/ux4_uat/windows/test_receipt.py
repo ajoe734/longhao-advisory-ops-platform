@@ -173,6 +173,13 @@ class ReceiptTests(unittest.TestCase):
         for key, observed in plan.items():
             replay[key] = dict(state="passed", observed=observed)
             self.add_image(key + ".png")
+        self.reject()  # Missing supplemental finance screenshots.
+        self.add_image("costs-start.png")
+        for period in ("before", "after", "midnight"):
+            self.add_image(period + "-snapshot.png")
+            self.add_image(period + "-total.png")
+        with patch.dict(self.evidence["scenarios"]["X6"], signature=str(uuid4())):
+            self.reject()
         summary = check.inspect(self.root, self.seal(), TOOL)
         self.assertEqual((summary["replay_checks"], summary["not_run"], summary["acceptance"]), (16, 390, "pending"))
         for key, changes in (
