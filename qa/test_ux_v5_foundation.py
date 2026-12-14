@@ -455,6 +455,12 @@ def test_research_received_decision_requires_source_permission(research_platform
     assert terminal["updated_at"] == result.json()["updated_at"]
     assert terminal["evidence_bundle_refs"] == candidate["evidence_bundle_refs"]
     assert terminal["artifact_ref"] == candidate["artifact_ref"]
+    for reader in ("analyst-reviewer", "analyst"):
+        listed, = read(client, reader, "/api/v1/research-candidates")["items"]
+        detail = read(client, reader, path.removesuffix("/rejection"))
+        for current in (listed, detail):
+            assert current["id"] == terminal["id"] and current["version"] == 2
+            assert current["state"] == "rejected" and current["allowed_actions"] == []
     assert not any(row["work_item_id"] == f"research:{candidate['id']}"
                    for row in read(client, "analyst-reviewer")["items"])
 

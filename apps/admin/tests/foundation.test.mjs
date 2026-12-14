@@ -1061,3 +1061,58 @@ for (const fromQueue of [true, false]) {
     });
   }
 }
+
+test("M cross-entry pending and conflict stay with the submitting identity", async t => {
+  const hold = Promise.withResolvers(), reads = [], writes = [];
+  await mount(t, ["analyst_reviewer", "analyst"], "/research/candidates/c1", async (url, init) => {
+    const actor = init.headers.get("Authorization");
+    if (init.method === "POST") {
+      writes.push(actor);
+      await hold.promise;
+      return stale();
+    }
+    reads.push(actor);
+    return Response.json(actor === "analyst" ? { ...received, allowed_actions: [],
+      artifact_ref: { external_id: "other-reader" } } : { ...received, version: writes.length ? 2 : 1 });
+  });
+  await until(() => button("拒絕"));
+  window.confirm = () => true;
+  button("拒絕").click();
+  await until(() => document.body.textContent.includes("拒絕送出中"));
+  change(".identity select", "analyst");
+  await until(() => find("#pantheon-evidence-title")?.textContent.includes("other-reader"));
+  assert.doesNotMatch(document.body.textContent, /拒絕送出中/);
+  assert.equal(button("拒絕"), undefined);
+  hold.resolve();
+  await delay(100);
+  assert.deepEqual(reads, ["analyst_reviewer", "analyst"]);
+  assert.equal(button("比較差異"), undefined);
+  change(".identity select", "analyst_reviewer");
+  await until(() => button("比較差異"));
+  assert.equal(button("拒絕"), undefined);
+  assert.deepEqual(writes, ["analyst_reviewer"]);
+});
+
+test("M cross-entry success must reauthorize detail before showing evidence", async t => {
+  const hold = Promise.withResolvers();
+  let done = false;
+  await mount(t, ["analyst_reviewer"], "/research/candidates", async (url, init) => {
+    if (init.method === "POST") {
+      await hold.promise;
+      done = true;
+      return Response.json(rejected);
+    }
+    if (done) return Response.json({ status: 403, code: "denied" }, { status: 403 });
+    return Response.json(url.includes("?") ? { items: [received] } : received);
+  });
+  await until(() => button("拒絕"));
+  window.confirm = () => true;
+  button("拒絕").click();
+  await until(() => document.body.textContent.includes("拒絕送出中"));
+  button("開啟").click();
+  await until(() => find("#pantheon-evidence-title"));
+  hold.resolve();
+  await until(() => document.body.textContent.includes("沒有權限查看此候選"));
+  assert.doesNotMatch(document.body.textContent, /source-LMN|已拒絕|拒絕送出中/);
+  assert.equal(button("拒絕"), undefined);
+});
