@@ -14,7 +14,7 @@ const now = "2026-01-01T00:00:00Z";
 const row = {
   id: crypto.randomUUID(), publication_id: crypto.randomUUID(), customer_id: crypto.randomUUID(),
   state: "unknown", channel: "legendflow", version: 1, allowed_actions: ["reconcile_delivery"],
-  last_error_code: "provider_result_unknown", provider_message_ref: "synthetic" + "x".repeat(64),
+  last_error_code: "provider_result_unknown", provider_message_ref: null, attempt_count: 1,
 };
 const original = {
   id: row.id, related_id: row.publication_id, version: 1, kind: "delivery", state: "unknown",
@@ -22,14 +22,14 @@ const original = {
   provider_ref: null, lookup_key_sha256: null, correlation_id: null, last_receipt: null,
   last_lookup: null, responsible_role: null, allowed_actions: ["query_original"],
 };
-function fixture(path) {
+function fixture(path, delivery = row) {
   switch (path) {
     case "/health/ready": return { status: "ready", modules: [{ module_id: "M09", status: "loaded" }] };
     case "/internal/platform/dev-identities": return { items: [{
       key: "delivery", label: "delivery", actor_id: "delivery", roles: ["delivery_operator"],
       group: "test", authorization: "synthetic-delivery",
     }] };
-    case "/api/v1/deliveries": return { items: [row], as_of: now };
+    case "/api/v1/deliveries": return { items: [delivery], as_of: now };
     case "/api/v1/operations/recovery": return {
       items: [original], counts: { unknown: 1, waiting: 0, failed: 0, succeeded: 0, closed: 0 }, next_after: null,
     };
@@ -62,13 +62,26 @@ if (process.platform !== "win32") {
     assert.equal(scroll.tabIndex, 0);
     scroll.focus();
     assert.equal(document.activeElement, scroll);
+    assert.equal(table.tBodies[0].rows[0].cells[8].textContent, "未提供");
+    for (const link of document.querySelectorAll('link[rel="stylesheet"]')) {
+      const style = document.createElement("style");
+      style.textContent = readFileSync(new URL(new URL(link.href).pathname.slice("/admin/".length), dist), "utf8");
+      document.head.append(style);
+    }
+    for (const selector of ["button", ".m09-state"]) {
+      assert.equal(window.getComputedStyle(table.querySelector(selector)).whiteSpace, "nowrap", selector);
+    }
     table.querySelector("button").click();
     for (let i = 0; i < 100 && !document.querySelector("#m09-reason"); i++) await delay(10);
     assert.ok(document.querySelector("#m09-reason"));
   });
 }
 
-test("Edge 1440×900 keeps scrolling local and returns focus to the original recovery row",
+// Separate tables so a long unbroken reference cannot mask the UAT failure.
+for (const [name, ref] of [
+  ["UAT 未提供", null], ["short", "ref-1"], ["long", "synthetic" + "x".repeat(64)],
+]) {
+  test(`Edge 1440×900 ${name} keeps labels readable, scroll local and restores row focus`,
   { skip: process.platform !== "win32" && "Requires the authorized Windows Edge runner" }, async t => {
     const { chromium } = await import("playwright");
     const { fileURLToPath } = await import("node:url");
@@ -83,7 +96,7 @@ test("Edge 1440×900 keeps scrolling local and returns focus to the original rec
       }
       if (pathname === "/favicon.ico") return route.fulfill({ status: 204 });
       assert.equal(route.request().method(), "GET");
-      return route.fulfill({ json: fixture(pathname), headers: { ETag: '"1"' } });
+      return route.fulfill({ json: fixture(pathname, { ...row, provider_message_ref: ref }), headers: { ETag: '"1"' } });
     });
     const press = key => page.keyboard.press(key);
     async function tabTo(selector, key = "Tab") {
@@ -101,6 +114,7 @@ test("Edge 1440×900 keeps scrolling local and returns focus to the original rec
     const scroll = page.locator(region);
     assert.equal(await scroll.locator("th[scope=col]").count(), 11);
     assert.equal(await scroll.locator("td").count(), 11);
+    assert.equal(await scroll.locator("td").nth(8).textContent(), ref ?? "未提供");
     await tabTo(entry);
     await tabTo(region);
     assert.ok(await scroll.evaluate(el => getComputedStyle(el).outlineStyle !== "none"));
@@ -109,6 +123,23 @@ test("Edge 1440×900 keeps scrolling local and returns focus to the original rec
     await press("Tab");
     const action = scroll.locator("button:focus-visible");
     await action.waitFor();
+    for (const label of [action, scroll.locator(".m09-state")]) {
+      const metrics = await label.evaluate(el => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        const text = range.getBoundingClientRect();
+        const cell = el.closest("td").getBoundingClientRect();
+        const box = el.getBoundingClientRect();
+        return {
+          label: el.textContent.trim(), width: box.width, lines: new Set(Array.from(range.getClientRects(), rect => rect.top)).size,
+          fits: text.width > 0 && text.left >= Math.max(cell.left, box.left) - 1 &&
+            text.right <= Math.min(cell.right, box.right) + 1,
+        };
+      });
+      t.diagnostic(JSON.stringify(metrics));
+      assert.equal(metrics.lines, 1, metrics.label);
+      assert.ok(metrics.fits, metrics.label);
+    }
     assert.ok(await action.evaluate(button => {
       const box = button.getBoundingClientRect();
       const frame = button.closest(".m09-table-scroll").getBoundingClientRect();
@@ -117,6 +148,11 @@ test("Edge 1440×900 keeps scrolling local and returns focus to the original rec
     t.diagnostic(JSON.stringify(await scroll.evaluate(el => ({
       left: el.scrollLeft, width: el.clientWidth, content: el.scrollWidth,
     }))));
+    assert.equal(await overflow(), 0);
+    await press("Enter");
+    const receipt = page.locator(".m09-stack").filter({ has: page.locator("#m09-reason") });
+    await receipt.waitFor();
+    assert.ok((await receipt.innerText()).includes("交付 " + row.id));
     assert.equal(await overflow(), 0);
     await tabTo(entry, "Shift+Tab");
     await press("Enter");
@@ -130,4 +166,6 @@ test("Edge 1440×900 keeps scrolling local and returns focus to the original rec
     await press("Enter");
     await page.locator(".recovery-link:focus-visible").waitFor();
     assert.equal(await link.locator("small").textContent(), row.id);
+    assert.equal(await overflow(), 0);
   });
+}
