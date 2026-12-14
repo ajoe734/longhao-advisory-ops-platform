@@ -673,3 +673,50 @@ for (const outcome of ["legacy", "missing", "denied", "repeat", "drift"]) {
     assert.equal(Boolean(find(crmTable)), outcome === "legacy");
   });
 }
+
+for (const scenario of ["available", "supervisor", "suppressed", "claimed"]) {
+  test("pool claim submission " + scenario, async t => {
+    const role = scenario === "supervisor" ? "sales_supervisor" : "sales";
+    const work = { ...item, status: "in_progress", work_type: "company_pool", pool_customer_id: "customer",
+      open_path: "/ownership/pool", assigned_to_other: false };
+    const posts = [];
+    let reads = 0;
+    await mount(t, [role], "/work", (url, init) => {
+      if (url === "/work-items") return Response.json({ items: [work] });
+      if (url.includes("policies")) return Response.json({ policy_version: "1" });
+      if (init.method === "POST") {
+        posts.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+        return Response.json({ id: "assignment" }, { status: 201 });
+      }
+      reads++;
+      const state = posts.length || scenario === "claimed" ? "claimed" : scenario === "suppressed" ? "suppressed" : "available";
+      return Response.json({ items: [{ id: "entry", customer_id: "customer", version: 3, state,
+        allowed_actions: state === "available" && role === "sales" ? ["claim_pool_customer"] : [] }],
+        next_cursor: null, as_of: "now" });
+    });
+    await until(() => find("article > button"));
+    find("article > button").click();
+    const gone = () => document.body.textContent.includes("此客戶已不在公司名單");
+    await until(() => gone() || find(".m11-panel tbody"));
+    if (scenario === "claimed") assert.ok(gone());
+    else if (scenario !== "available") {
+      assert.ok(button("認領").disabled);
+      button("認領").click();
+    } else {
+      change('.m11-panel input[type="datetime-local"]', "2027-01-02T10:30");
+      await until(() => !button("認領").disabled);
+      const hint = document.body.textContent;
+      button("認領").click();
+      await until(gone);
+      assert.equal(reads, 2);
+      const [{ url, headers, body }] = posts;
+      assert.equal(url, "/ownership/pool-entries/entry/claim");
+      assert.equal(headers.get("If-Match"), '"3"');
+      assert.ok(headers.get("Idempotency-Key"));
+      assert.deepEqual(body, { salesperson_id: "sales", first_contact_due_at: "2027-01-02T10:30:00+08:00", reason_code: "pool_claim" });
+      assert.match(hint, /首次聯絡期限.*台北時間.*UTC\+08:00/);
+      assert.equal(button("認領"), undefined);
+    }
+    assert.equal(posts.length, scenario === "available" ? 1 : 0);
+  });
+}
