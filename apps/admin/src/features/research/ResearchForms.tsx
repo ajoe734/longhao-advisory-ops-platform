@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { FormEvent } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { ResearchApi, ResearchProblem } from "./api";
@@ -41,6 +41,7 @@ export function UploadForm({ api, workspace, etag, onChanged }: {
   api: ResearchApi; workspace: Workspace; etag: string; onChanged: (text: string) => void;
 }) {
   const upload = useCommand((body: Upload, key: string) => api.upload(body, etag, key), onChanged);
+  const fileErrorId = useId();
   const [fileError, setFileError] = useState("");
   const [reading, setReading] = useState(false);
   const latest = workspace.versions.find((row) => row.id === workspace.report?.current_version_id);
@@ -57,27 +58,30 @@ export function UploadForm({ api, workspace, etag, onChanged }: {
     }
     setReading(true);
     setFileError("");
+    let content: string;
     try {
-      const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await file.arrayBuffer());
-      await upload.send({
-        filename: file.name, content,
-        change_summary: String(data.get("change_summary") ?? "").trim(),
-        signal_text: String(data.get("signal_text") ?? "").trim(),
-        ...(latest ? { base_version_id: latest.id } : {}),
-        ...(!workspace.report ? {
-          title: String(data.get("title") ?? "").trim(),
-          instrument: {
-            market: String(data.get("market") ?? "").trim(),
-            instrument_code: String(data.get("instrument_code") ?? "").trim(),
-            instrument_type: String(data.get("instrument_type") ?? ""),
-          },
-        } : {}),
-      }, idempotencyKey("research-upload"), "已建立新版草案，可由另一位人員覆核。");
-    } catch (error) {
-      setFileError(errorText(error));
+      const bytes = await file.arrayBuffer();
+      content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    } catch {
+      setFileError("無法讀取編修文件。請將檔案另存為 UTF-8 純文字後重新選擇。");
+      return;
     } finally {
       setReading(false);
     }
+    await upload.send({
+      filename: file.name, content,
+      change_summary: String(data.get("change_summary") ?? "").trim(),
+      signal_text: String(data.get("signal_text") ?? "").trim(),
+      ...(latest ? { base_version_id: latest.id } : {}),
+      ...(!workspace.report ? {
+        title: String(data.get("title") ?? "").trim(),
+        instrument: {
+          market: String(data.get("market") ?? "").trim(),
+          instrument_code: String(data.get("instrument_code") ?? "").trim(),
+          instrument_type: String(data.get("instrument_type") ?? ""),
+        },
+      } : {}),
+    }, idempotencyKey("research-upload"), "已建立新版草案，可由另一位人員覆核。");
   }
 
   return <section className="panel">
@@ -97,14 +101,17 @@ export function UploadForm({ api, workspace, etag, onChanged }: {
             <option value="bond">債券</option><option value="other_approved">其他已核准類型</option>
           </select></label>
         </div>}
-        <label>編修文件<input name="file" type="file" accept=".txt,.md,.csv" required /></label>
+        <label>編修文件<input name="file" type="file" accept=".txt,.md,.csv" required
+          aria-invalid={fileError ? true : undefined} aria-describedby={fileError ? fileErrorId : undefined}
+          onChange={() => setFileError("")} /></label>
+        {fileError && <p id={fileErrorId} role="alert">{fileError}</p>}
         <label>修改摘要<textarea name="change_summary" maxLength={200} rows={2} required /></label>
         <label>對客訊號草案<textarea name="signal_text" maxLength={12000} rows={3}
           defaultValue={latest?.channel_texts.find((row) => row.channel === "legendflow")?.body ?? ""} required /></label>
         <button type="submit">上傳並建立新版本</button>
       </fieldset>
     </form>
-    {(fileError || upload.error) && <p role="alert">{fileError || upload.error}</p>}
+    {upload.error && <p role="alert">{upload.error}</p>}
     {(reading || upload.busy) && <p role="status">正在建立報告版次…</p>}
     {upload.retry && <button type="button" onClick={() => {
       const pending = upload.retry;
