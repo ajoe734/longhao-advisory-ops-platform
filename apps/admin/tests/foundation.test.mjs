@@ -785,7 +785,7 @@ for (const decide of [false, true]) {
     await until(() => requests.includes("/research-candidates/c1"));
     await until(() => find(".m05-panel"));
     assert.equal(Boolean(button("拒絕")), decide);
-    assert.ok(find(decide ? "#pantheon-queue-title" : "#pantheon-evidence-title"));
+    assert.ok(find("#pantheon-evidence-title"));
     assert.deepEqual(requests, ["/work-items", "/research-candidates/c1"]);
   });
 }

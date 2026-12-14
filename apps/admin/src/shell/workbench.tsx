@@ -173,7 +173,7 @@ async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promis
     ![item.work_item_id, item.title, item.source, item.reason, item.assignee, item.subject, item.next_step,
       item.workspace, item.work_type, item.open_path].every(field => typeof field === "string") ||
     !item.open_path.startsWith("/") || !Object.hasOwn(priority, item.priority) || typeof statusLabel(item.status) !== "string" ||
-    [item.safe_recovery, item.correlation_reference, item.due_at, item.sent_at, item.last_query_at]
+    [item.review_case_id, item.safe_recovery, item.correlation_reference, item.due_at, item.sent_at, item.last_query_at]
       .some(value => value != null && typeof value !== "string"))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
   return body;
 }
@@ -271,13 +271,13 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     setSelected(null);
     preserveWorkListContext(identityKey, next, null, order);
   };
-  const openAction = (item: WorkItem, evidence = false) => {
+  const openAction = (item: WorkItem, related = false) => {
     if (item.work_type === "company_pool" && (item.open_path === "/crm/worklists" || !canReadCompanyPool(identity))) {
       return undefined;
     }
     return () => {
       preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
-      if (!evidence && item.review_case_id) {
+      if (item.review_case_id && related === (item.status === "ready_for_decision")) {
         navigate("/reviews/" + encodeURIComponent(item.review_case_id));
         return;
       }
@@ -345,15 +345,15 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
             })}
           </div>
           <WorkDetails key={current.work_item_id} item={current}
-            evidence={current.review_case_id ? openAction(current, true) : undefined}
+            related={current.review_case_id ? openAction(current, true) : undefined}
             open={openAction(current)} summary={state.value.team_summary} />
         </div>}
     </section>
   );
 }
 
-function WorkDetails({ item, open, evidence, summary }: {
-  item: WorkItem; open?: () => void; evidence?: () => void; summary?: WorklistResponse["team_summary"];
+function WorkDetails({ item, open, related, summary }: {
+  item: WorkItem; open?: () => void; related?: () => void; summary?: WorklistResponse["team_summary"];
 }) {
   const other = item.status !== "completed" && item.assigned_to_other;
   const request = {
@@ -363,7 +363,9 @@ function WorkDetails({ item, open, evidence, summary }: {
   const context = <>
     <h3>本案上下文</h3>
     <p>原始來源：{item.source}</p><p>目前承辦人：{item.assignee}</p>
-    {evidence && <button type="button" onClick={evidence}>查看候選證據</button>}
+    {related && <button type="button" onClick={related}>
+      {item.status === "ready_for_decision" ? "查看研究覆核" : "查看候選證據"}
+    </button>}
     {other && <p role="status">被他人接手・請查看權責狀態，不可覆寫。</p>}
     {summary && <section className="team-summary" aria-label="團隊成效摘要">
       <strong>團隊成效摘要</strong><span>{summary.open_count} 項可見工作／{summary.unknown_external_count} 項外部結果待查</span>

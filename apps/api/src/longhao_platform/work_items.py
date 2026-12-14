@@ -259,8 +259,8 @@ def _research_candidate_items(
         case = cases.get((tenant, candidate, linked)) if state == "accepted" else None
         owner = review_id = None
         reason = f"候選狀態：{state}"
-        label = "覆核資訊未提供" if linked else "待研究指派"
-        status = "ready_for_decision" if state in {"ready", "received"} else "waiting_person"
+        label = "覆核資訊未提供" if linked else "未提供承辦人"
+        status = "waiting_person"
         step = "查看候選證據"
         if case:
             stage = _text(case, "state")
@@ -277,6 +277,10 @@ def _research_candidate_items(
                     status, step = "in_progress", "開啟研究覆核"
                 else:
                     step = "查看研究覆核狀態"
+        actions = row.get("allowed_actions")
+        if (status == "waiting_person" and state in {"received", "validating", "accepted", "quarantined"}
+                and isinstance(actions, list) and "reject_research_candidate" in actions):
+            status, step = "ready_for_decision", "查看候選證據並決定是否拒絕"
         yield WorkItem(
             tenant_id=tenant, work_item_id=f"research:{candidate}",
             workspace="研究與決策", work_type="研究候選",

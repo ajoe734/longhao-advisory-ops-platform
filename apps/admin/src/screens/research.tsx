@@ -21,25 +21,31 @@ import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination 
 import { RecoveryLink } from "../features/recovery/RecoveryWorkbench";
 
 // ------------------------------------------------------------------- M05
+function useCandidateRejection(api: FetchM05Api, reload: () => void) {
+  const [error, setError] = useState<string | null>(null);
+  const reject = async (candidate: ResearchCandidate) => {
+    if (!confirmImpact({ subject: `研究候選 ${candidate.id}`, version: candidate.version,
+      amount: "不適用", effective: "拒絕生效時", consequence: "拒絕此版本，停止後續候選驗證" })) return;
+    try {
+      await api.rejectCandidate(candidate.id, `"${candidate.version}"`, { reason_code: "analyst_rejected" },
+        idempotencyKey("reject_research_candidate"));
+      setError(null);
+      reload();
+    } catch (failure) { setError(describe(failure)); }
+  };
+  return { reject, error };
+}
+
 export function CandidateQueueScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
   const [filter, setFilter] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
   const [state, reload] = useViewState<M05View<ResearchCandidate[]>>(
     () => api.listCandidates({ state: filter || undefined, limit: 50 }).then((page) => page.items.length
       ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "沒有研究候選。" })
       .catch((failure) => m05Failed<ResearchCandidate[]>(failure)),
     { kind: "loading" }, [api, filter],
   );
-  const reject = async (candidate: ResearchCandidate) => {
-    try {
-      const id = (candidate as unknown as { id: string }).id;
-      const current = await api.getCandidate(id);
-      await api.rejectCandidate(id, current.etag, { reason_code: "analyst_rejected" }, idempotencyKey("reject_research_candidate"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
-  };
+  const { reject, error } = useCandidateRejection(api, reload);
   return <><p><a href={inboxLink()}>投資決策事件佇列</a></p><ActionError error={error} /><CandidateQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/research/candidates/${id}`)} onReject={reject} /></>;
 }
 
@@ -56,13 +62,19 @@ export function CandidateDetailScreen(props: ScreenProps) {
 function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
-  const [state] = useViewState<M05View<ResearchCandidate>>(
+  const [state, reload] = useViewState<M05View<ResearchCandidate>>(
     () => id ? api.getCandidate(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m05Failed<ResearchCandidate>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
+  const { reject, error } = useCandidateRejection(api, reload);
   if (!id) return <IdLookup label="候選 ID" base="/research/candidates" />;
-  return <EvidenceInspector state={state} />;
+  return <>
+    <EvidenceInspector state={state} />
+    <ActionError error={error} />
+    {state.kind === "ready" && state.value.id === id && state.value.allowed_actions.includes("reject_research_candidate") &&
+      <button type="button" onClick={() => reject(state.value)}>拒絕</button>}
+  </>;
 }
 
 // ------------------------------------------------------------------- M06
