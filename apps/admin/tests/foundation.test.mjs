@@ -824,3 +824,102 @@ for (const fromWork of [true, false]) {
     assert.deepEqual(JSON.parse(init.body), { reason_code: "analyst_rejected" });
   });
 }
+
+for (const race of [true, false]) {
+  test("L self assignment uses viewed version, race=" + race, async t => {
+    let row = { id: "r1", candidate_id: "c1", version: 1, state: "queued", assignee_id: null,
+      pending_revision_ids: [], allowed_actions: ["assign_review_case"] };
+    const writes = [];
+    await mount(t, ["analyst"], "/work", (url, init) => {
+      if (url === "/work-items") return Response.json({ items: [{ ...researchItem, review_case_id: "r1",
+        assignee: null, assigned_to_other: false, status: "waiting_person" }] });
+      if (url === "/review-cases/r1/assignment") {
+        writes.push(init);
+        if (init.headers.get("If-Match") !== '"' + row.version + '"') return stale();
+        row = { ...row, version: row.version + 1, state: "assigned", assignee_id: JSON.parse(init.body).assignee_id };
+      }
+      if (url.startsWith("/review-cases/r1")) return Response.json(row, { headers: { ETag: '"' + row.version + '"' } });
+      return Response.json({}, { status: 404 });
+    }, ["analyst", "research_supervisor"]);
+    await until(() => find(".work-item"));
+    find(".work-item > button").click();
+    await until(() => button("指派給我"));
+    if (race) row = { ...row, version: 2, state: "assigned", assignee_id: "analyst-2" };
+    button("指派給我").click();
+    await until(() => writes.length && !button("指派給我"));
+    assert.equal(writes[0].headers.get("If-Match"), '"1"');
+    if (race) {
+      await until(() => button("比較差異"));
+      assert.match(document.body.textContent, /v1.*v2/s);
+      assert.match(document.body.textContent, /analyst-2/);
+      button("比較差異").click();
+      await until(() => find('[data-state="changed"]').textContent.includes("analyst-2"));
+    }
+    assert.equal(row.assignee_id, race ? "analyst-2" : "analyst");
+    assert.equal(writes.length, 1);
+  });
+}
+
+function stale() {
+  return Response.json({ status: 412, code: "stale_version", current_version: 2 }, { status: 412 });
+}
+
+const received = { ...researchCandidate, version: 1, allowed_actions: ["reject_research_candidate"],
+  evidence_bundle_refs: [{ system: "synthetic", external_id: "source-LMN", kind: "report" }] };
+const rejected = { ...received, version: 2, state: "rejected", allowed_actions: [], updated_at: "2026-12-12T03:00:00Z" };
+
+for (const path of ["/research/candidates", "/research/candidates/c1"]) {
+  for (const scenario of ["pending", "terminal", "actionable"]) {
+    test("M rejection " + scenario + " " + path, async t => {
+      let reads = 0, writes = 0, row = received;
+      const hold = Promise.withResolvers();
+      await mount(t, ["analyst_reviewer"], path, async (url, init) => {
+        if (init?.method === "POST") {
+          writes++;
+          if (scenario === "pending") await hold.promise;
+          if (init.headers.get("If-Match") !== '"' + row.version + '"') return stale();
+          row = { ...rejected, version: row.version + 1 };
+        } else reads++;
+        return Response.json(url.includes("?") ? { items: [row] } : row);
+      });
+      await until(() => button("拒絕"));
+      window.confirm = () => true;
+      if (scenario !== "pending") row = scenario === "terminal" ? rejected : { ...received, state: "accepted", version: 2 };
+      button("拒絕").click();
+      if (scenario === "pending") {
+        await delay(100);
+        button("拒絕")?.click();
+        await delay(10);
+        hold.resolve();
+        assert.equal(writes, 1);
+      } else {
+        await until(() => button("比較差異"));
+        assert.match(document.body.textContent, /v1.*v2/s);
+        assert.equal(button("拒絕"), undefined);
+        button("比較差異").click();
+        await until(() => find('[data-state="changed"]').textContent.includes("已收件"));
+        assert.equal(writes, 1);
+        if (scenario === "actionable") {
+          await until(() => button("拒絕"));
+          button("拒絕").click();
+        }
+      }
+      await until(() => document.body.textContent.includes("已拒絕") && !button("拒絕"));
+      assert.equal(writes, scenario === "actionable" ? 2 : 1);
+      assert.equal(row.state, "rejected");
+      if (button("重新查詢")) {
+        const before = reads;
+        button("重新查詢").click();
+        await until(() => reads > before);
+      }
+    });
+  }
+}
+
+test("N rejected evidence deep link retains source and timestamp", async t => {
+  await mount(t, ["analyst_reviewer"], "/research/candidates/c1", () => Response.json(rejected));
+  await until(() => find("#pantheon-evidence-title"));
+  assert.match(document.body.textContent, /已拒絕.*v2.*2026-12-12T03:00:00Z.*停止.*source-LMN/s);
+  assert.doesNotMatch(document.body.textContent, /尚需分析師覆核決定/);
+  assert.equal(button("拒絕"), undefined);
+});
