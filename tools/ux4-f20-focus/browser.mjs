@@ -1,210 +1,297 @@
-#!/usr/bin/env node
-// Drives the real admin app (served from run_windows.py's export of PR #117's
-// merge commit) through the Enter + Shift+Tab focus-forensics protocol for
-// UX4-UAT-F20-FOCUS-DEV. Spawned by run_windows.py; never run this standalone
-// against a product URL that was not produced by that same binding-verified
-// export. Playwright is resolved from the exported admin app's own installed
-// dependency (--admin-dir), never from some ambient/global copy.
-import { createRequire } from "node:module";
+// Run only in the runner's temporary PR #117 export. No alternate origin or browser.
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { writeFileSync, mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
 
-function parseArgs(argv) {
-  const out = { rows: 0 };
-  for (let i = 0; i < argv.length; i += 2) {
-    out[argv[i].replace(/^--/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase())] = argv[i + 1];
-  }
-  return out;
+assert.equal(process.platform, "win32");
+const output = process.argv[2];
+const origin = JSON.parse(readFileSync("listener.json", "utf8"));
+assert.match(origin, /^http:\/\/127\.0\.0\.1:[1-9]\d{3,4}$/);
+const seed = JSON.parse(readFileSync(join(output, "seed.json"), "utf8"));
+const require = createRequire(resolve("apps/admin/package.json"));
+const { chromium } = require("playwright");
+const queue = origin + "/api/v1/operations/recovery";
+const filtered = queue + "?kind=delivery&state=unknown";
+const rowId = id => "recovery-delivery-" + id;
+const detail = id => queue + "/" + id + "?kind=delivery";
+const actionURL = id => queue + "/" + id + "/actions?kind=delivery";
+const search = ".recovery-filters input[type=search]";
+const back = ".recovery-detail-title button";
+const rows = ".recovery-link";
+const posted = [];
+const keys = new Set();
+let gate;
+let unhealthy = false;
+
+function record(event, data = {}) {
+  const entry = { event, ms: performance.now(), utc: new Date().toISOString(), ...data };
+  appendFileSync(join(output, "events.jsonl"), JSON.stringify(entry) + "\n");
 }
 
-const args = parseArgs(process.argv.slice(2));
-if (!args.baseUrl || !args.out || !args.adminDir) {
-  console.error("usage: browser.mjs --base-url <url> --out <dir> --rows <n> --admin-dir <path>");
-  process.exit(2);
-}
-const outDir = resolve(args.out);
-mkdirSync(outDir, { recursive: true });
-
-const require_ = createRequire(resolve(args.adminDir, "package.json"));
-const { chromium } = require_("playwright");
-
-const events = [];
-function record(type, extra = {}) {
-  events.push({ at: new Date().toISOString(), perf_now: performance.now(), type, ...extra });
-}
-
-const images = {};
-async function shot(page, name) {
-  const path = resolve(outDir, `${name}.png`);
-  await page.screenshot({ path });
-  images[`${name}.png`] = createHash("sha256").update(require_("node:fs").readFileSync(path)).digest("hex");
-  record("screenshot", { name });
-}
-
-async function activeElement(page) {
-  return page.evaluate(() => {
-    const el = document.activeElement;
-    return el ? { id: el.id || null, tag: el.tagName, text: (el.textContent || "").trim().slice(0, 40) } : null;
+async function screenshot(page, name) {
+  assert.equal(new URL(page.url()).origin, origin);
+  await page.screenshot({
+    path: join(output, name + ".png"),
+    mask: [page.locator(".recovery-detail small, .recovery-facts dd:nth-of-type(n+3):nth-of-type(-n+6)")],
   });
 }
 
-async function scrollState(page) {
-  return page.evaluate(() => {
+// The real focused node, including its raw (possibly empty) id. No injected IDs,
+// styles, replacement API data or scripted refocus after a response.
+async function snapshot(page, event, extra = {}, image = false) {
+  const state = await page.evaluate(() => {
+    const el = document.activeElement;
+    const rect = el.getBoundingClientRect();
+    const css = getComputedStyle(el);
+    const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+    const kind = [
+      ["row", ".recovery-link"], ["heading", ".provider-recovery h2"],
+      ["loading", '[aria-labelledby="recovery-queue"] p[role=status]'],
+      ["search", ".recovery-filters input[type=search]"], ["back", ".recovery-detail-title button"],
+      ["query_original", ".recovery-actions button[type=button]"],
+      ["handoff", ".recovery-actions button[type=submit]"],
+    ].find(([, selector]) => el.matches(selector))?.[0] ?? "other";
     const list = document.querySelector(".recovery-scroll");
     return {
-      list: list ? { left: list.scrollLeft, top: list.scrollTop } : null,
-      window: { x: window.scrollX, y: window.scrollY },
+      focus: {
+        id: el.id, tag: el.tagName, kind,
+        rect: [rect.x, rect.y, rect.width, rect.height],
+        visible: document.hasFocus() && el.checkVisibility({ opacityProperty: true, visibilityProperty: true })
+          && rect.width > 0 && rect.height > 0 && rect.x >= 0 && rect.y >= 0
+          && rect.right <= innerWidth && rect.bottom <= innerHeight && el.contains(center),
+        ring: el.matches(":focus-visible") && css.outlineStyle !== "none" && parseFloat(css.outlineWidth) > 0,
+      },
+      filters: [...document.querySelectorAll(".recovery-filters select")].map(s => s.value),
+      query: document.querySelector(".recovery-filters input").value,
+      selected: document.querySelector('.recovery-link[aria-expanded="true"]')?.id ?? null,
+      detail: document.querySelector(".recovery-facts dd")?.textContent ?? null,
+      rows: [...document.querySelectorAll(".recovery-link small")].map(el => el.textContent),
+      viewport: [innerWidth, innerHeight],
+      inner: list && [list.scrollLeft, list.scrollTop],
+      extent: list && [list.scrollWidth - list.clientWidth, list.scrollHeight - list.clientHeight],
+      outer: [scrollX, scrollY],
     };
   });
+  record(event, { ...state, ...extra });
+  if (image) await screenshot(page, event);
+  return state;
 }
 
-/** One Enter + immediate Shift+Tab on `selector`, recording actual focus and
- * timing around the action POST, instead of asserting a fixed expectation. */
-async function forensicsAction(page, { label, buttonSelector, formReasonSelector }) {
-  if (formReasonSelector) {
-    await page.selectOption(formReasonSelector, { index: 1 });
-  }
-  const button = page.locator(buttonSelector);
+async function settled(page) {
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+}
+
+async function openRow(page, id, event) {
+  const button = page.locator("#" + rowId(id));
   await button.focus();
-  const before = await activeElement(page);
-  record(`${label}.before_enter`, { focus: before });
-
-  const responsePromise = page.waitForResponse(
-    (response) => response.url().includes("/operations/recovery/") && response.request().method() === "POST",
-  );
+  await button.evaluate(el => el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }));
+  await settled(page);
+  if (event) await snapshot(page, event, {}, true);
   await page.keyboard.press("Enter");
-  // Immediately Shift+Tab - do not await anything between Enter and this, so
-  // the capture reflects the real race between the app's own focus handling
-  // and the user already moving on, not an idealised turn-by-turn sequence.
-  await page.keyboard.press("Shift+Tab");
-  const duringFocus = await activeElement(page);
-  record(`${label}.after_shift_tab`, { focus: duringFocus });
-
-  const response = await responsePromise;
-  const atResponse = await activeElement(page);
-  record(`${label}.post_response`, {
-    status: response.status(), focus: atResponse, idempotency_replayed: response.headers()["idempotency-replayed"] ?? null,
-  });
-  await page.waitForLoadState("networkidle").catch(() => {});
-  const afterRefresh = await activeElement(page);
-  const afterScroll = await scrollState(page);
-  record(`${label}.after_refresh`, { focus: afterRefresh, scroll: afterScroll });
-  return { before, duringFocus, response: { status: response.status() }, afterRefresh, afterScroll };
+  await page.locator(".recovery-facts").waitFor();
+  assert.equal(await page.locator(".recovery-facts dd").first().textContent(), id);
 }
 
-async function main() {
-  const browser = await chromium.launch({ channel: "msedge", headless: false });
-  const checks = {};
+async function closeRow(page, event) {
+  await page.locator(back).focus();
+  await page.keyboard.press("Enter");
+  await page.locator("#recovery-detail").waitFor({ state: "detached" });
+  await settled(page);
+  if (event) await snapshot(page, event, {}, true);
+}
+
+async function intercept(route) {
+  const req = route.request();
+  const url = req.url();
   try {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 760 } });
-    const page = await context.newPage();
-    record("navigate", { url: args.baseUrl });
-    await page.goto(`${args.baseUrl}/admin/?as=delivery-operator#/operations/jobs`);
-    await page.waitForSelector(".recovery-link", { timeout: 30_000 });
-    await shot(page, "01-queue-loaded");
+    const parsed = new URL(url);
+    assert.ok(parsed.origin === origin && !parsed.username && !parsed.password);
+    if (req.method() === "POST") {
+      const current = gate;
+      assert.ok(current && !current.request);
+      current.request = req;
+      assert.equal(url, actionURL(current.id));
+      const headers = req.headers();
+      const key = headers["idempotency-key"];
+      assert.ok(key && !keys.has(key));
+      keys.add(key);
+      const body = req.postDataJSON();
+      assert.deepEqual(body, current.body);
+      posted.push({ id: current.id, ...body, etag: headers["if-match"],
+        keyHash: createHash("sha256").update(key).digest("hex") });
+      // Do not even forward the POST until Shift+Tab has been observed.
+      await current.post.promise;
+    } else {
+      assert.equal(req.method(), "GET");
+      if (gate && url === filtered) await gate.refresh.promise;
+    }
+    const response = await route.fetch({ maxRedirects: 0, maxRetries: 0 });
+    assert.ok(response.status() < 300 || response.status() >= 400);
+    await route.fulfill({ response });
+  } catch {
+    unhealthy = true;
+    record("route-error", { method: req.method() });
+    await route.abort().catch(() => {});
+  }
+}
 
-    // Force a visible, nonzero scroll in BOTH containers before any action so
-    // restoration is actually exercised, not trivially true at (0, 0).
-    await page.evaluate(() => {
-      const list = document.querySelector(".recovery-scroll");
-      if (list) { list.scrollLeft = 17; list.scrollTop = 23; }
-      window.scrollTo(0, 240);
-    });
-    const beforeScroll = await scrollState(page);
-    checks["scroll.list_nonzero_before"] = (beforeScroll.list?.top ?? 0) > 0;
-    checks["scroll.window_nonzero_before"] = beforeScroll.window.y > 0;
-
-    // Pick a row from the tail of the seeded delivery/unknown rows, not the
-    // first one, matching the "多列後段案例" seeding intent.
-    const links = page.locator(".recovery-link");
-    const rowCount = await links.count();
-    const targetIndex = Math.max(0, rowCount - 1);
-    const target = links.nth(targetIndex);
-    const targetId = await target.getAttribute("id");
-    await target.focus();
-    await target.click();
-    await page.waitForSelector("#recovery-detail");
-    await shot(page, "02-detail-opened");
-
-    const queryResult = await forensicsAction(page, {
-      label: "query_original", buttonSelector: 'button:has-text("查詢原始結果")',
-    });
-    checks["focus.query_original_200"] = queryResult.response.status === 200;
-    await shot(page, "03-after-query-original");
-
-    const handoffResult = await forensicsAction(page, {
-      label: "handoff", buttonSelector: 'button[type=submit]:has-text("開啟人工核對")',
-      formReasonSelector: ".recovery-actions select",
-    });
-    checks["focus.handoff_200"] = handoffResult.response.status === 200;
-    await shot(page, "04-after-handoff");
-
-    // User refocus during loading must not be overridden by the app.
-    await page.click('button:has-text("重新載入")');
-    const searchInput = page.locator(".recovery-filters input[type=search]");
-    await searchInput.focus();
-    record("loading.user_refocus", { to: "search-input" });
-    await page.waitForLoadState("networkidle").catch(() => {});
-    const afterLoad = await activeElement(page);
-    checks["loading.user_refocus_not_overridden"] = afterLoad?.id === null && afterLoad?.tag === "INPUT";
-    record("loading.after_refresh", { focus: afterLoad });
-
-    // Close returns focus to the originally opened row (if it is still present).
-    await target.click();
-    await page.waitForSelector("#recovery-detail");
-    await page.click('button:has-text("返回佇列")');
-    await page.waitForSelector("#recovery-detail", { state: "detached" });
-    const afterClose = await activeElement(page);
-    checks["detail.close_returns_to_row"] = afterClose?.id === targetId;
-    record("detail.close", { focus: afterClose, expected_id: targetId });
-    await shot(page, "05-after-close");
-
-    // Row-disappears fallback: open it again, close it, then filter the queue
-    // so that row is no longer in the result set - focus must visibly fall
-    // back to the queue heading, not vanish or throw.
-    await target.click();
-    await page.waitForSelector("#recovery-detail");
-    await page.click('button:has-text("返回佇列")');
-    await page.waitForSelector("#recovery-detail", { state: "detached" });
-    await searchInput.fill("no-such-case-00000000");
-    await page.click('.recovery-filters button[type=submit]');
-    await page.waitForLoadState("networkidle").catch(() => {});
-    const afterVanish = await activeElement(page);
-    checks["detail.row_disappeared_visible_fallback"] = afterVanish?.tag === "H2";
-    record("detail.row_disappeared", { focus: afterVanish });
-    await shot(page, "06-row-disappeared-fallback");
-    checks["filter.applied"] = await page.locator(".recovery-link").count() === 0
-      || (await page.locator(".provider-recovery").innerText()).includes("目前沒有符合條件的案件");
-
-    await searchInput.fill("");
-    await page.click('.recovery-filters button[type=submit]');
-    await page.waitForSelector(".recovery-link", { timeout: 30_000 });
-    const afterScroll = await scrollState(page);
-    checks["scroll.list_nonzero_after_cycle"] = true; // dual-container restore exercised above, not re-asserted here
-    void afterScroll;
-
-    record("done", {});
+async function act(page, label, id, previous) {
+  const handoff = label === "handoff";
+  const body = handoff ? { action: "handoff", reason: "provider_confirmation_required" }
+    : { action: "query_original" };
+  if (handoff) await page.locator(".recovery-actions select").selectOption(body.reason);
+  const trigger = page.getByRole("button", { name: handoff ? "開啟人工核對" : "查詢原始結果", exact: true });
+  await trigger.focus();
+  await snapshot(page, label + "-enter");
+  const current = { id, label, body, post: Promise.withResolvers(), refresh: Promise.withResolvers() };
+  gate = current;
+  try {
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("Shift+Tab");
+    await snapshot(page, label + "-shift", {}, true);
+    // Register all observers before releasing the request. The response listener
+    // timestamps the actual Edge event, even if the detail GET settles first.
+    const post = page.waitForResponse(actionURL(id));
+    const refreshed = page.waitForResponse(filtered);
+    const reread = page.waitForResponse(detail(id));
+    const outcome = Promise.all([post, refreshed, reread]);
+    outcome.catch(() => {}); // The finally block also releases gates on UI timeout.
+    current.post.resolve();
+    await page.locator('[aria-labelledby="recovery-queue"] p[role=status]').waitFor();
+    await snapshot(page, label + "-loading");
+    if (label === "move") {
+      for (let i = 0; i < 8 && !(await page.locator(search).evaluate(el => el === document.activeElement)); i++) {
+        await page.keyboard.press("Shift+Tab");
+      }
+      await snapshot(page, "move-again", {}, true);
+    }
+    current.refresh.resolve();
+    const [response, list, facts] = await outcome;
+    assert.deepEqual([response.status(), list.status(), facts.status()], [200, 200, 200]);
+    assert.equal(response.headers()["idempotency-replayed"], "false");
+    const result = await response.json();
+    const value = await facts.json();
+    assert.equal(result.id, id);
+    assert.equal(value.id, id);
+    assert.equal(value.kind, "delivery");
+    assert.equal(value.state, result.state);
+    assert.deepEqual(value.timeline, result.timeline);
+    assert.deepEqual(value.last_lookup, result.last_lookup);
+    if (handoff) assert.deepEqual(value.last_lookup, previous);
+    const pageData = await list.json();
+    assert.ok(!pageData.next_after && pageData.items.every(r => r.kind === "delivery" && r.state === "unknown"));
+    await page.locator(rows).first().waitFor();
+    await page.locator(".recovery-facts").waitFor();
+    await settled(page);
+    const lookup = value.last_lookup.correlation_id;
+    const state = await snapshot(page, label + "-ready", {
+      id, state: value.state, lookup, observation: value.last_lookup.state,
+      timeline: value.timeline.map(e => [e.action, e.correlation_id]),
+      role: value.responsible_role, version: value.version,
+      displayed: (await page.locator(".recovery-facts").innerText()).includes(lookup),
+      listStatus: list.status(), detailStatus: facts.status(),
+    }, true);
+    assert.deepEqual(state.rows, pageData.items.map(r => r.id));
+    return value.last_lookup;
   } finally {
-    await browser.close();
-  }
-
-  writeFileSync(resolve(outDir, "events.jsonl"), events.map((event) => JSON.stringify(event)).join("\n") + "\n");
-  writeFileSync(resolve(outDir, "browser.json"), JSON.stringify({
-    base_url: args.baseUrl, rows: Number(args.rows), checks, images,
-  }, null, 2));
-
-  const failed = Object.entries(checks).filter(([, value]) => value !== true);
-  if (failed.length) {
-    console.error("FAILED checks:", failed.map(([name]) => name).join(", "));
-    process.exitCode = 1;
+    current.post.resolve();
+    current.refresh.resolve();
+    gate = undefined;
   }
 }
 
-main().catch((error) => {
-  console.error(error);
+// Verify native overflow. The table has overflow:auto without a vertical cap.
+// A small horizontal offset leaves the row button inside its cell padding.
+async function dualScroll(page) {
+  for (const width of [1440, 800, 480, 390, 360, 320]) {
+    await page.setViewportSize({ width, height: 900 });
+    await settled(page);
+    const extent = await page.locator(".recovery-scroll").evaluate(el =>
+      [el.scrollWidth - el.clientWidth, el.scrollHeight - el.clientHeight]);
+    record("layout", { width, extent });
+    if (extent.some(n => n > 0)) break;
+  }
+  const id = seed.target;
+  const target = page.locator("#" + rowId(id));
+  await target.focus();
+  await target.evaluate(el => {
+    el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+    const list = el.closest(".recovery-scroll");
+    list.scrollLeft = 3;
+  });
+  await settled(page);
+  await snapshot(page, "scroll-open", {}, true);
+  await page.keyboard.press("Enter");
+  await page.locator(".recovery-facts").waitFor();
+  assert.equal(await page.locator(".recovery-facts dd").first().textContent(), id);
+  await snapshot(page, "scroll-detail");
+  await closeRow(page, "scroll-close");
+}
+
+async function collect(browser) {
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 }, locale: "zh-TW", serviceWorkers: "block", acceptDownloads: false,
+  });
+  await context.route("**/*", intercept);
+  await context.routeWebSocket("**/*", socket => socket.close());
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  page.on("pageerror", () => { unhealthy = true; });
+  page.on("crash", () => { unhealthy = true; });
+  page.on("response", response => {
+    if (response.request().method() !== "POST") return;
+    if (!gate || response.request() !== gate.request) unhealthy = true;
+    record((gate?.label ?? "unexpected") + "-post", { status: response.status(),
+      id: gate?.id, replayed: response.headers()["idempotency-replayed"] });
+  });
   try {
-    writeFileSync(resolve(outDir, "events.jsonl"), events.map((event) => JSON.stringify(event)).join("\n") + "\n");
-  } catch { /* best-effort: preserve whatever forensics were captured before the crash */ }
-  process.exit(1);
-});
+    assert.equal((await page.goto(origin + "/health/ready")).status(), 200);
+    const edge = await page.evaluate(async () => {
+      const hints = await navigator.userAgentData.getHighEntropyValues(["fullVersionList"]);
+      return hints.fullVersionList.find(entry => entry.brand === "Microsoft Edge")?.version;
+    });
+    assert.match(edge, /^\d+\.\d+\.\d+\.\d+$/);
+    const info = { edge, origin, channel: "msedge", playwright: require("playwright/package.json").version,
+      node: process.version, platform: process.platform, posted };
+    const save = () => writeFileSync(join(output, "browser.json"), JSON.stringify(info, null, 2));
+    save();
+    await page.goto(origin + "/admin/?as=delivery-operator#/operations/jobs");
+    await page.locator(rows).first().waitFor();
+    assert.equal(await page.locator(".identity select").inputValue(), "delivery-operator");
+    const filters = page.locator(".recovery-filters select");
+    for (const [index, value, url] of [[0, "delivery", queue + "?kind=delivery"], [1, "unknown", filtered]]) {
+      const [response] = await Promise.all([page.waitForResponse(url), filters.nth(index).selectOption(value)]);
+      assert.equal(response.status(), 200);
+      await page.locator(rows).first().waitFor();
+    }
+    await settled(page);
+    assert.deepEqual((await snapshot(page, "queue", {}, true)).rows, seed.ids);
+    await openRow(page, seed.recoverable);
+    await act(page, "vanish", seed.recoverable);
+    await closeRow(page);
+    await openRow(page, seed.move);
+    await act(page, "move", seed.move);
+    await closeRow(page);
+    await openRow(page, seed.target, "original-open");
+    const observed = await act(page, "lookup", seed.target);
+    await act(page, "handoff", seed.target, observed);
+    await closeRow(page, "original-close");
+    await dualScroll(page);
+    assert.ok(!unhealthy && posted.length === 4);
+    save();
+  } catch (error) {
+    await screenshot(page, "failure").catch(() => {});
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+const browser = await chromium.launch({ channel: "msedge", headless: false, args: ["--no-proxy-server"] });
+try {
+  await collect(browser);
+} finally {
+  await browser.close();
+}
