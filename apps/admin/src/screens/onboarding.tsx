@@ -1,3 +1,4 @@
+import { confirmImpact } from "../shell/states";
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
 import { useMemo, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, failedState as m01Failed } from "../features/customer_identity_application";
@@ -246,8 +247,11 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
   const terminate = async (reasonCode: string, evidenceId: string) => {
     try {
       const current = await api.getContract(id);
+      const effective = addDays(30);
+      if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version,
+        amount: "待財會評估", effective, consequence: "申請終止服務並啟動退費評估" })) return;
       const evidence = evidenceId || await attachSyntheticEvidence(fetcher, `termination request ${id}`, "customer_confidential");
-      await api.terminateContract(id, current.etag, { requested_at: new Date().toISOString(), effective_at: addDays(30), reason_code: reasonCode, customer_request_evidence_id: evidence, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
+      await api.terminateContract(id, current.etag, { requested_at: new Date().toISOString(), effective_at: effective, reason_code: reasonCode, customer_request_evidence_id: evidence, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
       setError(null);
       reload();
     } catch (failure) { setError(describe(failure)); }

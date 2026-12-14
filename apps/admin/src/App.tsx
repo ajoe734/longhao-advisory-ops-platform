@@ -1,3 +1,4 @@
+import { Drafts } from "./shell/drafts";
 import { useEffect, useMemo, useState } from "react";
 import { currentPath, fetchReadiness, matchScreen, screens, type Readiness } from "./platform";
 import { SCREENS } from "./screens";
@@ -47,6 +48,7 @@ export function App() {
   const [path = "/work", search] = location.split("?", 2);
   const [loadState, setLoadState] = useState<LoadState>({kind: "loading"});
   const [identities, identity, chooseIdentity] = useDevIdentity();
+  const drafts = useMemo(() => new Map<string, string>(), [identity]);
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
   const selected = matchScreen(path);
   const canSeeAml = hasAmlRole(identity);
@@ -185,7 +187,7 @@ export function App() {
             <>
               {identity && hasWorkListContext(identity.key) && <ReturnToWorkListButton />}
               <div className="screen" key={`${identity?.key ?? "anonymous"}:${location}`}>
-                <ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} />
+                <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
               </div>
             </>
           )}

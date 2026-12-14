@@ -1,3 +1,4 @@
+import { confirmImpact } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useMemo, useState } from "react";
@@ -235,6 +236,8 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
   const withdraw = async (publication: Publication) => {
     try {
       const publicationId = publication.id;
+      if (!confirmImpact({ subject: `發布 ${publicationId} 的收件人`, version: publication.version,
+        amount: "不適用", effective: "撤回生效時", consequence: "撤回發布並通知收件人" })) return;
       const evidence = await attachSyntheticEvidence(fetcher, `withdrawal ${publicationId}`);
       await api.withdrawPublication(publicationId, `"${publication.version}"`, { reason_code: "analyst_withdrawal", evidence_asset_id: evidence, notify_recipients: true, notice_template_version: "withdrawal-notice-v1" }, idempotencyKey("withdraw_publication"));
       setError(null);
