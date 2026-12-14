@@ -720,3 +720,72 @@ for (const scenario of ["available", "supervisor", "suppressed", "claimed"]) {
     assert.equal(posts.length, scenario === "available" ? 1 : 0);
   });
 }
+
+const researchItem = { ...item, work_item_id: "research:c1", work_type: "研究候選", workspace: "研究與決策",
+  title: "確認研究候選與來源版本", source: "Pantheon adapter", subject: "候選：c1", correlation_reference: null,
+  open_path: "/research/candidates/c1" };
+const researchCandidate = { id: "c1", state: "received", artifact_ref: { external_id: "report1" },
+  validation_failure_codes: [], evidence_bundle_refs: [], received_at: "2026-12-01T00:00:00Z" };
+
+for (const other of [false, true]) {
+  test("research work opens authorized review and preserves evidence, other=" + other, async t => {
+    const work = { ...researchItem, review_case_id: "r1", assignee: other ? "analyst-2" : "analyst",
+      assigned_to_other: other, status: other ? "waiting_person" : "in_progress", next_step: "開啟研究覆核" };
+    const writes = [];
+    await mount(t, ["analyst"], "/work", (url, init) => {
+      if ((init?.method ?? "GET") !== "GET") writes.push(url);
+      if (url === "/work-items") return Response.json({ items: [work] });
+      if (url === "/review-cases/r1") return Response.json({ id: "r1", candidate_id: "c1", state: "assigned",
+        assignee_id: work.assignee, pending_revision_ids: [], allowed_actions: other ? [] : ["open_servant_conversation"] });
+      if (url === "/research-candidates/c1") return Response.json({ ...researchCandidate, state: "accepted", allowed_actions: [] });
+      return Response.json({ code: "unavailable" }, { status: 404 });
+    });
+    await until(() => find(".work-item"));
+    assert.equal(find(".work-context").textContent.includes("被他人接手"), other);
+    change(".worklist-controls select", "mine");
+    await until(() => find(".worklist-controls select").value === "mine");
+    assert.equal(Boolean(find(".work-item")), !other);
+    if (other) change(".worklist-controls select", "all");
+    await until(() => find(".work-item"));
+    find(other ? ".work-actions button" : ".work-item > button").click();
+    await until(() => location.hash !== "#/work");
+    assert.equal(location.hash, "#/reviews/r1");
+    await until(() => button("開啟 Servant 對話"));
+    assert.equal(button("開啟 Servant 對話").disabled, other);
+    assert.equal(button("指派給我"), undefined);
+    window.history.back();
+    await until(() => document.activeElement?.id === work.work_item_id);
+    assert.equal(find(".worklist-controls select").value, other ? "all" : "mine");
+    button("查看候選證據").click();
+    await until(() => find("#pantheon-evidence-title"));
+    assert.equal(location.hash, "#/research/candidates/c1");
+    assert.deepEqual(writes, []);
+  });
+}
+
+for (const decide of [false, true]) {
+  test("research received decision filter and original candidate, decide=" + decide, async t => {
+    const work = { ...researchItem, assigned_to_other: undefined, assignee: "待驗證",
+      status: decide ? "ready_for_decision" : "waiting_person", next_step: decide ? "覆核候選" : "查看候選證據" };
+    const requests = [];
+    await mount(t, [decide ? "analyst_reviewer" : "analyst"], "/work", url => {
+      requests.push(url);
+      if (url === "/work-items") return Response.json({ items: [work] });
+      if (url === "/research-candidates/c1") return Response.json({ ...researchCandidate,
+        allowed_actions: decide ? ["reject_research_candidate"] : [] });
+      return Response.json({}, { status: 404 });
+    });
+    await until(() => find(".work-item"));
+    change(".worklist-controls select", "ready_for_decision");
+    await until(() => find(".worklist-controls select").value === "ready_for_decision");
+    assert.equal(Boolean(find(".work-item")), decide);
+    if (!decide) change(".worklist-controls select", "all");
+    await until(() => find(".work-actions button"));
+    find(".work-actions button").click();
+    await until(() => requests.includes("/research-candidates/c1"));
+    await until(() => find(".m05-panel"));
+    assert.equal(Boolean(button("拒絕")), decide);
+    assert.ok(find(decide ? "#pantheon-queue-title" : "#pantheon-evidence-title"));
+    assert.deepEqual(requests, ["/work-items", "/research-candidates/c1"]);
+  });
+}

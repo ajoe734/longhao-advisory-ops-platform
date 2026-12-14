@@ -1,5 +1,9 @@
 """Verify shell projections and the source contracts consumed by the built App."""
 from urllib.parse import parse_qs, urlsplit
+import pytest
+from qa.test_ux_v4_research import CandidateReady, CandidateSeeder, auth, make_case, platform as research_platform, publish_research
+from qa.test_ux_v4_shell import read
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 
 from qa.test_ux_v4_catalog import catalog_snapshot, client as catalog_client, ingest, review
 from qa.test_ux_v4_finance import platform as finance_platform, refund_body
@@ -386,3 +390,49 @@ def test_crm_unlinked_work_identity_across_authorized_pages(monkeypatch):
             for source in first["items"] + second["items"]:
                 assert source["opportunity_id"] is None
                 assert work["crm:" + source["id"]]["open_path"] == "/crm/worklists"
+
+
+def research_work(client, actor, candidate):
+    return next(row for row in read(client, actor)["items"] if row["work_item_id"] == f"research:{candidate}")
+
+
+def test_research_assignment_tracks_authorized_case_and_reassignment(research_platform):
+    client, world = research_platform
+    path, case, candidate, _ = make_case(client, world)
+    for owner, other in [("analyst", "analyst-2"), ("analyst-2", "analyst")]:
+        current = client.get(path, headers=auth(owner))
+        if owner == "analyst-2":
+            response = client.post(path + "/assignment", headers={
+                **auth("research-supervisor"), "If-Match": current.headers["etag"], "Idempotency-Key": f"move:{case}",
+            }, json={"assignee_id": str(PERSONAS_BY_KEY[owner].id), "reason_code": "synthetic_move"})
+            assert response.status_code == 200
+        for actor in (owner, other):
+            source = read(client, actor, path)
+            assert source["candidate_id"] == candidate and source["state"] == "assigned"
+            assert ("open_servant_conversation" in source["allowed_actions"]) == (actor == owner)
+            row = research_work(client, actor, candidate)
+            assert row["assignee"] == source["assignee_id"] == str(PERSONAS_BY_KEY[owner].id)
+            assert row["assigned_to_other"] is (actor == other)
+            assert row["review_case_id"] == case
+            assert row["open_path"] == f"/research/candidates/{candidate}"
+            assert row["status"] == ("in_progress" if actor == owner else "waiting_person")
+
+
+def test_research_received_decision_requires_source_permission(research_platform):
+    class Received(CandidateSeeder):
+        def call(self, persona, method, path, body=None, **kwargs):
+            if path.endswith("/validation"):
+                raise CandidateReady()
+            return super().call(persona, method, path, body, **kwargs)
+
+    client, world = research_platform
+    with pytest.raises(CandidateReady):
+        publish_research(Received(client, world), instrument="2317")
+    for actor in ("analyst", "analyst-2", "analyst-reviewer"):
+        candidate, = read(client, actor, "/api/v1/research-candidates")["items"]
+        assert candidate["state"] == "received" and candidate["review_case_id"] is None
+        decide = actor == "analyst-reviewer"
+        assert ("reject_research_candidate" in candidate["allowed_actions"]) == decide
+        row = research_work(client, actor, candidate["id"])
+        assert row["status"] == ("ready_for_decision" if decide else "waiting_person")
+        assert "assigned_to_other" not in row and "review_case_id" not in row
