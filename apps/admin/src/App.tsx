@@ -22,7 +22,8 @@ function useHashPath(): string {
   return path;
 }
 
-function useDevIdentity(): [DevIdentity[] | null, DevIdentity | null, (key: string) => void] {
+function useDevIdentity() {
+  const [resolved, setResolved] = useState(false);
   const [identities, setIdentities] = useState<DevIdentity[] | null>(null);
   // ?as=<identity key> selects an identity directly (shareable demo links); otherwise the stored one.
   const [selectedKey, setSelectedKey] = useState<string | null>(() => {
@@ -32,12 +33,16 @@ function useDevIdentity(): [DevIdentity[] | null, DevIdentity | null, (key: stri
   });
   useEffect(() => {
     const controller = new AbortController();
-    fetchDevIdentities(controller.signal).then(setIdentities).catch(() => setIdentities(null));
+    fetchDevIdentities(controller.signal).then(rows => {
+      if (!controller.signal.aborted) setIdentities(rows);
+    }).catch(() => setIdentities(null)).finally(() => {
+      if (!controller.signal.aborted) setResolved(true);
+    });
     return () => controller.abort();
   }, []);
   const selected = identities?.find((row) => row.key === selectedKey) ?? identities?.find((row) => row.key === "platform-admin") ?? null;
   const choose = (key: string) => { storeIdentityKey(key); setSelectedKey(key); };
-  return [identities, selected, choose];
+  return [identities, selected, choose, resolved] as const;
 }
 
 function isWorkspaceMounted(path: string): boolean {
@@ -49,7 +54,7 @@ export function App() {
   const [path = "/work", search] = location.split("?", 2);
   const [loadState, setLoadState] = useState<LoadState>({kind: "loading"});
   const [retry, setRetry] = useState(0);
-  const [identities, identity, chooseIdentity] = useDevIdentity();
+  const [identities, identity, chooseIdentity, resolved] = useDevIdentity();
   const drafts = useMemo(() => new Map<string, string>(), [identity]);
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
   const selected = matchScreen(path);
@@ -164,7 +169,9 @@ export function App() {
               <p>請從工作區選擇畫面，或使用仍可用的既有深連結。</p>
             </section>
           )}
-          {isWorkHome && <Workbench key={identity?.key} fetcher={fetcher} identity={identity} />}
+          {isWorkHome && (resolved && !identity
+            ? <StatePanel kind="failed" title="無法確認工作身分" reference="IDENTITY_UNAVAILABLE" retry={() => window.location.reload()} />
+            : <Workbench key={identity?.key} fetcher={fetcher} identity={identity} />)}
           {selected && loadState.kind === "loading" && (
             <StatePanel kind="loading" title="模組狀態" />
           )}

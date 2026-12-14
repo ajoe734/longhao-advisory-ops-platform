@@ -147,13 +147,15 @@ function dueAt(value: string | null): string {
 
 async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promise<WorklistResponse> {
   const response = await fetcher("/api/v1/work-items", { headers: { Accept: "application/json" }, signal });
-  const body = await response.json().catch(() => ({})) as WorklistResponse & { code?: string; correlation_id?: string };
+  const body = await response.json().catch(() => null) as (WorklistResponse & { code?: string; correlation_id?: string }) | null;
   if (response.status === 401 || response.status === 403) throw new WorklistLoadError("denied", body?.correlation_id ?? body?.code ?? "WORKSPACE_ACCESS_DENIED");
   if (!response.ok) throw new WorklistLoadError("failed", body?.correlation_id ?? body?.code ?? `WORKLIST_HTTP_${response.status}`);
   if (!Array.isArray(body?.items) || body.items.some(item => !item ||
     ![item.work_item_id, item.title, item.source, item.reason, item.assignee, item.subject, item.next_step,
       item.workspace, item.work_type, item.open_path].every(field => typeof field === "string") ||
-    !item.open_path.startsWith("/") || !statusLabel(item.status))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
+    !item.open_path.startsWith("/") || !Object.hasOwn(priority, item.priority) || typeof statusLabel(item.status) !== "string" ||
+    [item.safe_recovery, item.correlation_reference, item.due_at, item.sent_at, item.last_query_at]
+      .some(value => value != null && typeof value !== "string"))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
   return body;
 }
 
@@ -208,7 +210,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
         else setState({ kind: "failed", reference: error instanceof Error ? error.message : "WORKLIST_UNAVAILABLE" });
       });
     return () => controller.abort();
-  }, [fetcher, identity, request]);
+  }, [fetcher, identity, identityKey, request]);
 
   useLayoutEffect(() => {
     if (!initialContext.focusId || restoreConsumed.current) return;

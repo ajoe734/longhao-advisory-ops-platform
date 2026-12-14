@@ -180,7 +180,7 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
   const { record, error, reload } = useFinanceRecord<RefundImpact | Refund>(fetcher, trace ? path + "/impact" : path);
   const impact = record && "refund" in record.value ? record.value : null;
   const refund = record && ("refund" in record.value ? record.value.refund : record.value);
-  const unknown = refund && ["submitted", "reconciliation_required", "failed"].includes(refund.state);
+  const needsLookup = refund && ["submitted", "reconciliation_required", "failed"].includes(refund.state);
   return <section className="panel">
     <h2>退款 {id}</h2>
     <button onClick={reload}>重查進度</button>
@@ -198,7 +198,7 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         owner={refund.prepared_by} sent="未提供" last="未提供" next="等待 PSP 回執或重查原單" query={reload} />}
       {refund.state === "reconciliation_required" && <StatePanel kind="unknown" request={refund.provider_refund_ref ?? id}
         owner={refund.prepared_by} sent="未提供" last="未提供" guidance="請查核原付款。" query={reload} />}
-      {unknown && <p><a href="#/operations/jobs">前往作業與事件查原單</a></p>}
+      {needsLookup && <p><a href="#/operations/jobs">前往作業與事件查原單</a></p>}
       <AllocationTable rows={refund.allocations} />
       {impact && <>
         <p>試算版本 {impact.refund_policy_version} · 制度核定 {impact.policy_status}</p>
@@ -218,7 +218,11 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         </table>}
         {refund.confirmed_at && <RefundCommissionLedger fetcher={fetcher} id={id} canAdjust={false} />}
       </>}
-      {refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm key={refund.version} draftKey={`approval:${id}:${refund.version}`} label="送出覆核決定" run={async form => {
+      {needsLookup && <p>請先核對原退款結果，無法在此重複送出。</p>}
+      {!needsLookup && !refund.allowed_actions.includes("approve_refund") &&
+        !(refund.state === "approved" && refund.allowed_actions.includes("execute_refund")) &&
+        <p>僅限具備權限且案件已進入覆核或核准階段時操作。</p>}
+      {!needsLookup && refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm key={refund.version} draftKey={`approval:${id}:${refund.version}`} label="送出覆核決定" run={async form => {
         await financeRequest(fetcher, path + "/approval", {
           body: { decision: form.get("decision"), reason_code: form.get("reason"), evidence_asset_ids: [form.get("evidence")] },
           key: idempotencyKey("approve_refund"), etag: record.etag,

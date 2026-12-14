@@ -170,6 +170,23 @@ try {
       await screenshot("workbench-" + key);
     }
 
+    // Navigate through the same shell, preserving the in-memory draft only in this tab.
+    await page.evaluate(() => { window.location.hash = "/finance/refunds"; });
+    const lookup = page.getByRole("textbox", { name: "退款 ID" });
+    await lookup.fill("synthetic-unsent");
+    const prompt = page.waitForEvent("dialog").then(async dialog => {
+      const message = dialog.message();
+      await dialog.accept();
+      return message;
+    });
+    await page.getByRole("link", { name: "我的工作", exact: true }).click();
+    assert.match(await prompt, /保留草稿/);
+    await cards.last().waitFor();
+    await page.goBack();
+    await lookup.waitFor();
+    assert.equal(await lookup.inputValue(), "synthetic-unsent");
+    await lookup.fill("");
+
     await page.goto(origin + "/admin/?as=delivery-operator#/work");
     await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("unknown_external_result");
     const unknown = page.getByRole("article").filter({ hasText: "確認訊號交付結果" });

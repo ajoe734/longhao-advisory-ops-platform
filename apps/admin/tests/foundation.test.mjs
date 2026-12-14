@@ -67,11 +67,15 @@ test("built App recovery, role navigation, changed owner, draft and return conte
   const actor = { actor_id: "00000000-0000-0000-0000-000000000001", label: "合成人員", key: "synthetic",
     roles: ["platform_admin", "aml_officer"], authorization: "synthetic" };
   const second = { ...actor, key: "other", roles: ["service_agent"] };
+  const refund = { id: "synthetic", state: "approval_pending", version: 1, allowed_actions: ["approve_refund"],
+    requested_amount: { amount: "90", currency: "TWD" }, approved_amount: null, original_payment_id: "synthetic-original",
+    allocations: [], prepared_by: "synthetic-maker" };
   const responses = [503, [item], 503, [item], [item], [], 403];
   const unexpected = [];
   globalThis.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M14", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor, second] });
+    if (url === "/api/v1/finance/refunds/synthetic" && init.method === "GET") return Response.json(refund);
     if (url !== "/api/v1/work-items" || init.headers.get("Authorization") !== actor.authorization) unexpected.push(url);
     const value = responses.shift();
     return Array.isArray(value) ? Response.json({ items: value }) : Response.json({ code: "test" }, { status: value });
@@ -132,6 +136,37 @@ test("built App recovery, role navigation, changed owner, draft and return conte
   await show('[data-state="denied"]');
   assert.equal(find("article"), null);
   assert.equal(find('[data-state="denied"] button'), null);
+  const go = hash => { window.location.hash = hash; };
+  go("/finance/refunds/synthetic");
+  await show('input[name="reason"]');
+  change(find('input[name="reason"]'), "draft-reason");
+  change(find('input[name="evidence"]'), "synthetic-evidence");
+  await delay(20);
+  go("/finance/refunds");
+  await show(".lookup input");
+  go("/finance/refunds/synthetic");
+  await show('input[name="reason"]');
+  assert.equal(find('input[name="reason"]').value, "draft-reason");
+  assert.equal(find('input[name="evidence"]').value, "synthetic-evidence");
+  go("/finance/refunds");
+  await show(".lookup input");
+  refund.version++;
+  go("/finance/refunds/synthetic");
+  await show('input[name="reason"]');
+  assert.equal(find('input[name="reason"]').value, "");
+  refund.state = "approved";
+  refund.allowed_actions = ["execute_refund"];
+  refund.approved_amount = refund.requested_amount;
+  find(".screen section > button").click();
+  await show('fieldset button');
+  await until(() => find("fieldset button")?.textContent.includes("PSP"));
+  window.confirm = text => { prompt = text; return false; };
+  find("fieldset button").click();
+  assert.match(prompt, /synthetic-original.*版本：2.*90 TWD.*待 PSP 確認.*後果/s);
+  refund.state = "reconciliation_required";
+  find(".screen section > button").click();
+  await show('[data-state="unknown"]');
+  assert.equal(find("fieldset button"), null);
   assert.deepEqual(unexpected, []);
   assert.equal(responses.length, 0);
 });
