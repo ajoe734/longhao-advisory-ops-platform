@@ -1182,7 +1182,7 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
       await delay(30);
       const kept = document.activeElement === focused;
       refresh.resolve();
-      await delay(60);
+      await until(() => !find('.work-layout[aria-busy="true"]'));
       assert.equal(location.hash, "#/work");
       assert.ok(kept, "focus lost during refresh");
       if (focus !== "row" || outcome === "conflict") assert.ok(document.activeElement === focused);
@@ -1262,7 +1262,8 @@ for (const timing of ["committed", "late", "queue", "denied", "failed"]) {
     if (timing !== "committed") {
       await until(() => timing === "queue" ? button("開啟") : find("#pantheon-evidence-title"));
       assert.equal(Boolean(button("拒絕")), false);
-      assert.ok(find('[data-state="unknown"]'));
+      assert.ok(find('[data-state="unknown"]').textContent.includes(writes[0][1]));
+      assert.match(find('[data-state="unknown"]').textContent, /候選 c1 v1/);
       row = rejected;
       button("查詢原筆").click();
     }
@@ -1277,5 +1278,39 @@ for (const timing of ["committed", "late", "queue", "denied", "failed"]) {
     assert.equal(writes.length, 1);
     assert.equal(writes[0][0], '"1"');
     assert.ok(writes[0][1]);
+  });
+}
+
+for (const status of [422, 503]) {
+  test("R queue distinguishes confirmed failure from uncertainty " + status, async t => {
+    let row = received, writes = 0;
+    await mount(t, ["analyst_reviewer", "analyst"], "/research/candidates", (url, init) => {
+      if (init.method === "POST") {
+        writes++;
+        return Response.json({ status, code: "synthetic_error", detail: "synthetic" }, { status });
+      }
+      return Response.json({ items: [row] });
+    });
+    await until(() => button("拒絕"));
+    window.confirm = () => true;
+    button("拒絕").click();
+    if (status === 422) {
+      await until(() => document.body.textContent.includes("操作失敗"));
+      assert.ok(button("拒絕"));
+      assert.equal(find('[data-state="unknown"]'), null);
+    } else {
+      await until(() => find('[data-state="unknown"]'));
+      assert.equal(button("拒絕"), undefined);
+      change(".identity select", "analyst");
+      await until(() => find(".identity select").value === "analyst" && button("開啟"));
+      assert.equal(find('[data-state="unknown"]'), null);
+      change(".identity select", "analyst_reviewer");
+      await until(() => find('[data-state="unknown"]'));
+      row = rejected;
+      button("重新查詢").click();
+      await until(() => find(".m05-panel tbody")?.textContent.includes("已拒絕"));
+      assert.equal(find('[data-state="unknown"]'), null);
+    }
+    assert.equal(writes, 1);
   });
 }

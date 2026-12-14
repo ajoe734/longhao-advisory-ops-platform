@@ -93,7 +93,7 @@ function useCandidateRejection(api: FetchM05Api, reload: () => void, detailId?: 
     if ("error" in decision) return <ActionError key={id} error={decision.error} />;
     if ("unknown" in decision) return <StatePanel key={id} kind="unknown"
       request={`候選 ${id} v${decision.unknown.version}・${decision.key}`} owner="研究覆核員"
-      sent={decision.sent} last="以原件最新讀取為準" guidance="請查詢候選目前狀態。"
+      sent={decision.sent} last={decision.last ?? "尚無查詢結果"} guidance="請查詢候選目前狀態。"
       query={detail ? reload : () => navigate("/research/candidates/" + encodeURIComponent(id))} />;
     return detail ? <CandidateConflict key={id} current={detail} viewed={decision.conflict} reject={reject} reload={reload} />
       : <QueueConflict key={id} api={api} viewed={decision.conflict} reject={reject} />;
