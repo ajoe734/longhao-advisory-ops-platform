@@ -1,0 +1,147 @@
+{
+  "snapshot_date_taipei": "2026-12-13",
+  "repo": "ajoe734/longhao-advisory-ops-platform",
+  "branches": {
+    "dev": {
+      "sha": "b3ece949dc0351a977280453e26014789ffbc051",
+      "tree": "a194db9d0184f99e17ea664baf14a50fcc1e7fe8",
+      "commit_time": "2026-12-13T13:25:33Z",
+      "pr": 90
+    },
+    "main": {
+      "sha": "0931ca7e4a5a62f2fe278617810eb6d373ec976d",
+      "commit_time": "2026-12-12T04:15:17Z"
+    }
+  },
+  "prs": {
+    "70": {
+      "merged": true,
+      "merge_sha": "476eb4690720615405cdc5d3f6ccb02457263d04",
+      "merged_at": "2026-12-13T10:56:38Z",
+      "acceptance": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/70#issuecomment-7671045432",
+      "acceptance_type": "author_reported_postmerge_synthetic"
+    },
+    "87": {
+      "merged": true,
+      "merge_sha": "241cb17ad3b53e838762cba110ff4824f176a9a4",
+      "merged_at": "2026-12-13T12:36:15Z",
+      "acceptance": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/87#issuecomment-7672526595",
+      "acceptance_type": "author_reported_postmerge_synthetic_operational_sha_pending_desktop"
+    },
+    "90": {
+      "merged": true,
+      "merge_sha": "b3ece949dc0351a977280453e26014789ffbc051",
+      "head_sha": "b5d24b18200f1dfd52b1c4ea837ffd910f933fe0",
+      "merged_at": "2026-12-13T13:25:34Z",
+      "comments_count_observed": 0,
+      "all_uat_approved": false
+    }
+  },
+  "latest_ci": {
+    "run_id": 49113931248,
+    "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49113931248",
+    "status": "completed",
+    "conclusion": "success",
+    "event": "pull_request",
+    "run_head_sha": "b5d24b18200f1dfd52b1c4ea837ffd910f933fe0",
+    "actual_checkout_sha": "6c896d86d476de2fd908fc39dce019ed2818aeff",
+    "tree": "a194db9d0184f99e17ea664baf14a50fcc1e7fe8",
+    "same_tree_as_current_dev": true,
+    "updated_at": "2026-12-13T13:23:44Z",
+    "pytest": {
+      "mocks": 8,
+      "e2e_ux4_uat": 5,
+      "qa": 235,
+      "modules": 701,
+      "total_executed_cases": 949,
+      "definition": "sum of distinct CI suite results; not unique business requirements or full-UAT cases"
+    },
+    "jobs": [
+      {
+        "id": 151079785944,
+        "name": "contracts-and-documentation",
+        "status": "completed",
+        "conclusion": "success"
+      },
+      {
+        "id": 151079786277,
+        "name": "database-runtime-and-isolation",
+        "status": "completed",
+        "conclusion": "success"
+      }
+    ],
+    "module_loading": {
+      "loaded": 14,
+      "total": 14
+    },
+    "admin_build": "success",
+    "contracts": {
+      "operations": 240,
+      "schemas": 406,
+      "events": 64,
+      "positive": 447,
+      "negative": 475
+    },
+    "postgres": {
+      "version": "16.16",
+      "migrations": [
+        "0001",
+        "0002",
+        "0003",
+        "0004"
+      ],
+      "business_assertions": 52,
+      "rls_role_assertions": 12,
+      "total_assertions": 64,
+      "outbox_schema_hash": "passed",
+      "application_concurrency": "not_run"
+    },
+    "direct_current_dev_sha_run_count": 0
+  },
+  "catalog": {
+    "source": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/qa/test-catalog.json",
+    "total": 224,
+    "level_counts": {
+      "module_integration": 210,
+      "end_to_end": 14
+    },
+    "statuses": {
+      "NOT_RUN": 224
+    },
+    "header_counts": {
+      "module_case_count": 186,
+      "end_to_end_case_count": 14
+    },
+    "interpretation": "Acceptance registry is not reconciled to executed CI and PR evidence; NOT_RUN is not evidence that tests were never executed."
+  },
+  "historic_ci": {
+    "sha": "1cf5a796f79cb334e4d4be60ecb00059b2916558",
+    "run_id": 49088728529,
+    "pytest": 917,
+    "catalog_rows_observed": 221
+  },
+  "browser": {
+    "run_id": 48959342957,
+    "target_sha": "1199ea2fe4b34999b5f16e5467e0e03d48d0850e",
+    "passed": 3,
+    "scope": "Audit only, actual Chrome; not current dev or all 21 UC"
+  },
+  "latest_uat_report": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/qa/ux4-uat.md",
+  "remaining": [
+    "Desktop/Edge and keyboard/forms/scroll/role handoff acceptance across all 21 screens",
+    "Compliance browser cases 01-03",
+    "Operational acceptance for latest merge SHA",
+    "Formal external providers not connected",
+    "Production persistence and application concurrency/recovery not certified by base DB assertions",
+    "Company pricing/risk/cost/capacity/legal/accounting/commission policies pending",
+    "Full release gate explicitly remains unapproved"
+  ],
+  "improvements_since_prior": [
+    "KPI #70 merged with postmerge synthetic acceptance report",
+    "UAT #87 and #90 merged",
+    "Same-world M02 dedicated binding through research/signature/owner receipt synthetic path covered",
+    "5 ux4_uat E2E tests added to and passed in general CI"
+  ],
+  "review_method": "GitHub metadata, code, committed reports and existing CI logs read-only review; no new product tests, provider calls or production operations executed by this review.",
+  "snapshot_is_immutable": true
+}

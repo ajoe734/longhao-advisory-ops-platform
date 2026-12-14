@@ -1,0 +1,936 @@
+{
+  "schema_version": "1.0",
+  "review_id": "DOC-AUDIT-20261213",
+  "snapshot_date": "2026-12-13",
+  "timezone": "Asia/Taipei",
+  "repository": "ajoe734/longhao-advisory-ops-platform",
+  "reviewed_dev_sha": "b3ece949dc0351a977280453e26014789ffbc051",
+  "reviewed_tree_sha": "a194db9d0184f99e17ea664baf14a50fcc1e7fe8",
+  "scope": "documentation_only",
+  "priority_is_reviewer_recommendation": true,
+  "status_is_not_supervisor_runtime_state": true,
+  "no_assignment_or_implementation_authorized_by_this_file": true,
+  "gaps": [
+    {
+      "id": "G01",
+      "title": "共用報告閱讀權與個別訊號交付分離",
+      "classification": "需求對齊／已登錄能力缺口",
+      "priority": "P1",
+      "status": "待對齊及補齊",
+      "use_cases": [
+        "08"
+      ],
+      "suggested_owner_roles": [
+        "產品",
+        "M08/M09",
+        "LegendFlow 對接",
+        "法遵"
+      ],
+      "evidence_ids": [
+        "E11",
+        "E12",
+        "E24"
+      ],
+      "observed": "目前會員報告下載判定依賴本人既有 delivery、交付效期和現行權益。登錄 API 未證明有獨立共用報告庫閱讀路徑。這符合收到訊號者回看報告，但尚未滿足「合資格會員可共同閱讀正式研究，不按訂閱模型或等級鎖報告」；不能由本 repo 推論 LegendFlow 外部沒有其他功能。",
+      "business_impact": "研究共享範圍若仍等同訊號受眾，未訂該模型的會員看不到共用研究；服務差異會錯落在報告，而非客製化配置。",
+      "required_deliverables": [
+        "定義 common research、member private、internal source 三種資產與閱讀資格，保留會員身分與必要契約政策。",
+        "建立或對接獨立共用報告查詢／閱讀契約；會員網站仍由 LegendFlow 負責。",
+        "將研究閱讀政策與訊號訂閱受眾分開；更正、撤回和報告版本仍可追。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "甲與乙都具共用研究閱讀資格，但只甲訂閱模型；兩人均可看共用正式報告，只有甲收到該模型訊號。"
+        ],
+        [
+          "例外",
+          "乙不可取得甲的私人持倉、個別分析或內部 Pool 原始資料；無閱讀資格者依核定政策拒絕。原建議的受影響會員已到期或終止時，必要更正／撤回通知依核定政策另判，不直接等同新建議的有效訂閱條件。"
+        ],
+        [
+          "退回／恢復",
+          "報告撤回、更正版與暫時無法下載有明確狀態；修復後原訊號可回到正確版本，不錯連他人私人報告。必要更正限原內容、不附促銷或新投資建議，保留原發布、原收件人、通知依據與回執，不以重新開通訂閱繞過。"
+        ]
+      ],
+      "depends_on": [
+        "G10",
+        "G12"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G02",
+      "title": "內部價值評估到核准固定顧問費提案",
+      "classification": "需求對齊／尚未取得完整實作證據",
+      "priority": "P1",
+      "status": "待對齊",
+      "use_cases": [
+        "12",
+        "13"
+      ],
+      "suggested_owner_roles": [
+        "經營／產品",
+        "CRM",
+        "財會",
+        "法遵"
+      ],
+      "evidence_ids": [
+        "E13",
+        "E14",
+        "E10",
+        "E26"
+      ],
+      "observed": "目前主要是固定目錄方案與禁止任意改價。已有成本及轉換結構，未取得完整「可信客戶成果與服務成本→內部價值評估→核准固定費提案→下期接受與貢獻考核」流程的實作證據。此為最新需求差異，不能稱既有固定方案功能完全未做。",
+      "business_impact": "業務可推現成方案，但尚不能證明能用合法取得的價值與成本資訊管理下期固定顧問費和經營效益。",
+      "required_deliverables": [
+        "建立需求差異決策，明確是否採核定目錄、授權區間或個別核准固定提案；未核准前沿用現行條件。",
+        "內部評估保留來源、時間、可信程度、成本與容量；模型損益不可替代會員實績，未知不可補值。",
+        "對客呈現真實固定費、期間、服務與變更條件並取得接受；內部評分及公司價格底線依權限保護；不以獲利比例計費。",
+        "保留拒絕、原價、較低方案、無聯絡、流失及退款結果，供同來源完整名單考核。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "授權業務提出下一期固定費方案，有來源與成本依據、主管核准、客戶接受後才按約生效。"
+        ],
+        [
+          "例外",
+          "缺可靠成果、未授權資料、容量不足或未核定政策時，不產生假精準評分或自動加價；未接受不改原合約。"
+        ],
+        [
+          "退回／恢復",
+          "退修保留前版本；拒絕或提案失效仍保留原服務；下期效果可由認列收入、服務成本及退款回查。"
+        ]
+      ],
+      "depends_on": [
+        "G04",
+        "G05",
+        "G07",
+        "G12"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G03",
+      "title": "年度回顧履約與續約商機的觸發對齊",
+      "classification": "已確認產生商機／營運語義待對齊",
+      "priority": "P1",
+      "status": "已確認現況，履約與考核影響待驗",
+      "use_cases": [
+        "11",
+        "14"
+      ],
+      "suggested_owner_roles": [
+        "產品",
+        "顧問服務",
+        "CRM"
+      ],
+      "evidence_ids": [
+        "E14",
+        "E35",
+        "E33",
+        "E03"
+      ],
+      "observed": "來源條件把 S06 annual_review_due 歸入 renewal；ux_sources.py 的 _assign 依此 kind 建立並保存 renewal Opportunity，並非僅看到分類名稱。既有服務模組也有契約履約分流。是否重複建立履約與業務工作、污染成交分母或導致不當發佣，尚待跨模組驗證，不能由建立商機直接推論已發佣。",
+      "business_impact": "履約與續約商機若沒有明確分流，可能扭曲工作量與業務績效口徑；須核對是否影響後續轉換歸因及獎金，不能推論現有佣金已跳過財會認列或核准轉換。",
+      "required_deliverables": [
+        "寫清 S06 到期事件先建立履約工作；有明確新需求或續約條件時才形成可追溯商機。",
+        "分開履約完成、客戶需求、轉換歸因及獎金基礎，避免一個來源重複派兩種相同工作。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "年度回顧到期只產生有契約義務的工作，完成後增加履約完成率，不直接增加成交。"
+        ],
+        [
+          "例外",
+          "正常自動續約不強迫業務聯絡；沒有新需求不產生升級分母或轉換獎金。"
+        ],
+        [
+          "退回／恢復",
+          "回顧中出現有依據的新需求可關聯另一商機；取消商機不取消原履約義務，合案保留來源。"
+        ]
+      ],
+      "depends_on": [
+        "G05"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G04",
+      "title": "正式成本清冊及收入／獎金資料完整性",
+      "classification": "資料來源／政策缺口",
+      "priority": "P1",
+      "status": "合成核算已做，正式輸入待接",
+      "use_cases": [
+        "12",
+        "14",
+        "15",
+        "21"
+      ],
+      "suggested_owner_roles": [
+        "財會",
+        "服務主管",
+        "分析模組",
+        "資料對接"
+      ],
+      "evidence_ids": [
+        "E10",
+        "E04",
+        "E16",
+        "E32"
+      ],
+      "observed": "KPI 已合併，六個上游已接；成本清冊目前僅由合成提供者注入，預設缺值。工時未提供單價不能換金額，未取得預收／發佣等資料時維持空值。正式成本動因、方案映射及關帳制度待定。",
+      "business_impact": "沒有可稽核的正式成本，無法用每戶服務成本與貢獻考核業務或調整固定費。",
+      "required_deliverables": [
+        "定義成本清冊的租戶、期間、來源單據、服務／報告、版次、幣別、稅別、分攤動因與核准狀態。",
+        "接通研究、AI、資料、人工和履約成本，建立缺費率／缺單據原因。",
+        "分開收現、預收、未稅認列、退款、發佣與成本；共用研究成本只分攤一次，合計對回原單據。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "同一期間三條服務鏈的成本分攤合計等於來源成本，貢獻以可認列收入減可歸屬成本計算，可下鑽原單。"
+        ],
+        [
+          "例外",
+          "缺期間、費率、收入、成本或方案映射時顯示缺口；不得以零成本美化貢獻。"
+        ],
+        [
+          "退回／恢復",
+          "修正單據或補足費率形成新快照；原期／原版仍可查，重播不重複分攤。同一退費可依法定會計與獎金政策同時引起收入調整及原佣金調整；不得在已含退款沖減的計獎基礎E再扣同筆退款，亦不得重播同筆佣金調整。"
+        ]
+      ],
+      "depends_on": [
+        "G12",
+        "G13"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G05",
+      "title": "KPI 同一來源資料集的完整時間鏈及成熟分母",
+      "classification": "驗收資料／來源覆蓋缺口",
+      "priority": "P1",
+      "status": "部分指標資料不足",
+      "use_cases": [
+        "03",
+        "05",
+        "08",
+        "11",
+        "12",
+        "21"
+      ],
+      "suggested_owner_roles": [
+        "QA",
+        "CRM",
+        "研究／交付",
+        "分析模組"
+      ],
+      "evidence_ids": [
+        "E04",
+        "E10"
+      ],
+      "observed": "同世界 T 情境的13指標有5 complete、1 segmented、1 partial、6 unavailable。缺的是事件時間鏈、Inbox連結、成熟升級分母、到期續約群組或核定成本；不能一律判為運算壞掉。新 C 的專屬研究全鏈與 T 資料集不同。",
+      "business_impact": "若以另一組完整假數據填看板，無法驗證現實工作如何回到業務考核與成本效益。",
+      "required_deliverables": [
+        "在同一候選、明確截止時間與相同來源版本建立成熟／未成熟、成功／未成功、無聯絡／拒絕／退款的業務案例。",
+        "把決策、研究簽驗、發布、應送、受理、送達和必要回報串到可追溯ID。",
+        "可計算與不可計算案例各保留，讓分母、晚到事件及來源缺口可查。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "同來源同規則版本的成熟名單完整進分母，轉換由有效契約／認列依指標定義驗證；期間快照可重現。"
+        ],
+        [
+          "例外",
+          "未成熟不提前算失敗，無到期群組不報續約率；accepted 不算 delivered，缺資料不當零。"
+        ],
+        [
+          "退回／恢復",
+          "晚到回執和來源更正只影響允許的新快照，原快照不被污染；規則改版不改歷史 cohort。"
+        ]
+      ],
+      "depends_on": [
+        "G04"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G06",
+      "title": "全部 UC 的桌面操作與角色交接驗收",
+      "classification": "操作驗收缺口",
+      "priority": "P1",
+      "status": "待完整實機驗收",
+      "use_cases": [
+        "01–21"
+      ],
+      "suggested_owner_roles": [
+        "UX/QA",
+        "各模組驗收角色"
+      ],
+      "evidence_ids": [
+        "E04",
+        "E20",
+        "E21"
+      ],
+      "observed": "已存在API、TestClient、DOM與局部Chrome證據，但最新完整21UC的桌面／Edge、鍵盤、焦點、捲動、表單及角色交接仍待。較早稽核3案不能代表最新全部UC；COMPLIANCE-01/02/03仍待獨立瀏覽器驗收。",
+      "business_impact": "後端通過仍可能出現員工找不到入口、表單無法送出、退回後無法續辦或結果未知被誤顯示成功。",
+      "required_deliverables": [
+        "依 acceptance-plan.md 完成21UC逐筆操作，保留候選SHA、角色、案例、步驟、狀態、結果及證據。",
+        "以實頁驗載入、空、無權、失敗、結果未知、正常、退回及恢復；不以105張狀態卡當105條已跑通的流程。",
+        "更新OPS時區改動後的鍵盤／長表／雙容器捲動證據；稽核與法遵各驗真正職責分離。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "員工由角色工作台進案，完成操作、看到回執並移交下一角色；返回清單保留合理篩選與位置。"
+        ],
+        [
+          "例外",
+          "缺必要資料、過期版、無權、外部未知和同步失敗都有正確狀態與可理解下一步。"
+        ],
+        [
+          "退回／恢復",
+          "退修保留原版與原因；刷新／換人／返回後可按原案續辦，禁止用新案掩蓋未知結果。"
+        ]
+      ],
+      "depends_on": [
+        "G07",
+        "G09"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G07",
+      "title": "最新使用者流程要求與既有 UX v4 工程基線對照",
+      "classification": "需求追溯缺口",
+      "priority": "P1",
+      "status": "待補差異矩陣",
+      "use_cases": [
+        "01–21"
+      ],
+      "suggested_owner_roles": [
+        "產品",
+        "UX",
+        "工程協調",
+        "QA"
+      ],
+      "evidence_ids": [
+        "E02",
+        "E03",
+        "E26"
+      ],
+      "observed": "工程manifest仍以既有UX v4設計與原型版次為基準。本對話後續要求更細的全部操作流程；目前未取得逐項把最新需求、畫面模式、實作和驗收相互對照的完整表。不能把21個Frame等同全部業務分支，也不能單憑畫面數判斷缺多少程式。",
+      "business_impact": "舊規格的任務全部合併，仍可能漏掉共用報告閱讀、內部固定費提案等最新營運要求。",
+      "required_deliverables": [
+        "建立需求／UC／子流程／頁面模式／API／測試／證據的追溯表，保留既有ID避免重建一套平行需求庫。",
+        "對本次G01/G02/G03等差異明列採納決策、影響模組與測試；缺明確規則者列TBD，不冒稱已核准。",
+        "區分LegendFlow會員介面契約與本平台內部操作，不新增重複會員區。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "每項最新需求可找到既有實作與證據，或對應具編號缺項和承接角色。"
+        ],
+        [
+          "例外",
+          "一個UC有多個例外／恢復分支時逐支可追；沒有證據不能用同一張首頁截圖覆蓋。"
+        ],
+        [
+          "退回／恢復",
+          "需求變更保留前版和決策理由；相關驗收更新而不抹除歷史結果。"
+        ]
+      ],
+      "depends_on": [],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G08",
+      "title": "驗收登錄與實際 CI／PR 證據對帳",
+      "classification": "治理／證據登錄缺口",
+      "priority": "P2",
+      "status": "待對帳",
+      "use_cases": [
+        "01–21"
+      ],
+      "suggested_owner_roles": [
+        "QA",
+        "工程協調"
+      ],
+      "evidence_ids": [
+        "E19",
+        "E04",
+        "E07"
+      ],
+      "observed": "test-catalog實際224筆（210 module、14 E2E）仍全NOT_RUN；頁首卻為186+14。949 pytest執行通過和224驗收案例不是同一分母。",
+      "business_impact": "管理者無法從登錄表判斷哪些真正驗過，容易把完成度高估或低估。",
+      "required_deliverables": [
+        "把案例ID對到測試、執行SHA、日期、環境、結果和可存取證據；重新由內容產生計數。",
+        "分列API/DOM/實機/外部/政策驗收，保留NOT_RUN、BLOCKED、PARTIAL等實際語義。",
+        "歷史失敗、修補及重驗各有版次；不整批把NOT_RUN改PASS。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "每個PASS有對應執行和斷言，計數與明細一致，可從UC反查證據。"
+        ],
+        [
+          "例外",
+          "僅文件存在、僅build、僅mock或不同SHA證據不能自動滿足實機案例。"
+        ],
+        [
+          "退回／恢復",
+          "新版本重驗連到舊結果；失敗重開可追，不刪歷史，也不重跑無關測試來湊數。"
+        ]
+      ],
+      "depends_on": [
+        "G06",
+        "G09"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G09",
+      "title": "最新合併版本的操作驗收與報告綁定",
+      "classification": "合併後證據缺口",
+      "priority": "P1",
+      "status": "同內容樹 CI 已通過；操作驗收待補",
+      "use_cases": [
+        "01–21"
+      ],
+      "suggested_owner_roles": [
+        "工程協調",
+        "獨立reviewer",
+        "QA"
+      ],
+      "evidence_ids": [
+        "E05",
+        "E06",
+        "E07",
+        "E09",
+        "E27"
+      ],
+      "observed": "PR90 candidate、CI實際測試合併及dev b3ece949的tree一致，成功CI有實質證據；但查核時未取得直接以b3ece949觸發的run或完整桌面驗收報告。#70已有自身merge合成驗收，不能代替#90全系統驗收。",
+      "business_impact": "若不固定受驗版本，後續更新可能混用舊版成功、候選結果或未核定報告。",
+      "required_deliverables": [
+        "在PR或驗收報告記錄實際merge SHA、CI checkout SHA與tree關係，據實列可重用證據。",
+        "依既有lifecycle補operational_acceptance_sha及ux_v4_acceptance_report，寫明合成、實機與外部各自範圍。",
+        "只為版本差異、風險或既定門檻補必要重驗；相同內容樹的CI不得被描述成完全沒測。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "報告能證明受驗內容就是交付版本，操作結果與證據都有同版或明確等價關係。"
+        ],
+        [
+          "例外",
+          "分支前進或tree改動時標出受影響範圍，不能沿用無關成功結論。"
+        ],
+        [
+          "退回／恢復",
+          "修補重新鎖定候選，保留原失敗與新版重驗；合併後不冒填正式營運核准。"
+        ]
+      ],
+      "depends_on": [],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G10",
+      "title": "正式外部介面與供應商接線",
+      "classification": "外部依賴／整合驗收缺口",
+      "priority": "P1",
+      "status": "本平台替身已做；正式接線未取得完成證據",
+      "use_cases": [
+        "01",
+        "04",
+        "05",
+        "07",
+        "08",
+        "09",
+        "10",
+        "15",
+        "16",
+        "17",
+        "19"
+      ],
+      "suggested_owner_roles": [
+        "對接窗口",
+        "資訊",
+        "各業務owner"
+      ],
+      "evidence_ids": [
+        "E18",
+        "E04",
+        "E28"
+      ],
+      "observed": "目前合成provider能支持平台驗收。最新UAT仍列Pantheon、LegendFlow、簽署、AML、付款與銀行等正式供應商未接；M02合成Agent版次固定為1，不能當正式版次來源。",
+      "business_impact": "實際客戶資料、研究檔案、通知、收款及法遵查核尚無完整正式互通證據。",
+      "required_deliverables": [
+        "依實際採用服務逐一固定供應端版本、資料欄位、身分、事件順序、回執和責任邊界。",
+        "LegendFlow分驗註冊／同意／附件、契約與權益、共用報告可讀、私人建議本人隔離、交付回執。",
+        "Pantheon分驗投資公司法人／Pool／Agent／Portfolio、決策時點及事件版次；不在本平台代客交易。",
+        "簽署／PSP／銀行／AML／IdP使用其可用測試環境；未取得端點時只列adapter gap，不修改外部repo。",
+        "Agora/Servant若本期不採用內嵌協作則記不適用，不把個人LLM下載再上傳改成必接整合。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "同一正式契約版本在授權測試環境往返，研究檔可存取後依規則交付訊號，原始外部ID與回執可追。"
+        ],
+        [
+          "例外",
+          "逾時、缺版、失權或資料不同步時保持待查／停止，不以替身成功冒充外部成功。"
+        ],
+        [
+          "退回／恢復",
+          "查原筆後沿同一業務識別恢復，回執重播不重簽、不重開通、不重扣／退；正式環境啟用另依授權。"
+        ]
+      ],
+      "depends_on": [
+        "G12"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G11",
+      "title": "正式儲存層、事件與重啟恢復的應用驗收",
+      "classification": "持久化／恢復證據缺口",
+      "priority": "P1",
+      "status": "基礎PG已驗；各流程應用層待逐項證明",
+      "use_cases": [
+        "04",
+        "05",
+        "06",
+        "07",
+        "08",
+        "10",
+        "15",
+        "16",
+        "21"
+      ],
+      "suggested_owner_roles": [
+        "平台／資料庫",
+        "模組owner",
+        "QA／維運"
+      ],
+      "evidence_ids": [
+        "E08",
+        "E04",
+        "E28"
+      ],
+      "observed": "PostgreSQL migrations、seed、RLS與outbox斷言已通過，M05亦有SQLite重啟案例。這不等於全部新模組都已接正式repository、併發控制與跨程序恢復；DB job明列應用併發未驗。",
+      "business_impact": "正式營運發生重啟或工作程序中斷時，可能沒有足夠證據保證未完成簽署、交付、退款及認列可原案恢復。",
+      "required_deliverables": [
+        "逐模組列出目前實際儲存實作、正式目標、migration與缺口；不得將proposal視為已套用。",
+        "在隔離測試環境以正式應用儲存配置驗證命令、稽核、outbox及回執的一致性。",
+        "驗原件查詢／重播在程序重啟後仍能識別同筆業務，並測必要併發衝突及worker恢復。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "寫入業務後重啟仍可讀原版本、來源、權益、財務和待辦；事件不重複生效。"
+        ],
+        [
+          "例外",
+          "提交中斷、舊版本競爭或事件延遲維持明確狀態；不靠重建新ID解決。"
+        ],
+        [
+          "退回／恢復",
+          "恢復後由原識別查結果，帳務、簽署、交付與audit一致；記錄實際恢復耗時與未恢復項。"
+        ]
+      ],
+      "depends_on": [
+        "G09"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G12",
+      "title": "公司政策、費率、資格及制度版本核定",
+      "classification": "營運政策依賴",
+      "priority": "P1",
+      "status": "待相應責任角色核定",
+      "use_cases": [
+        "02",
+        "03",
+        "04",
+        "07",
+        "11",
+        "12",
+        "13",
+        "15",
+        "16",
+        "17",
+        "18",
+        "19"
+      ],
+      "suggested_owner_roles": [
+        "經營",
+        "法遵",
+        "財會",
+        "投研",
+        "AML／人事"
+      ],
+      "evidence_ids": [
+        "E17",
+        "E18",
+        "E04"
+      ],
+      "observed": "決策登錄已列價格、容量、風險與問卷、簽署方式、會計、獎金率／衰減、公司名單、保存及SLO等待定項。測試核准與示範價格不能視為公司正式核定。",
+      "business_impact": "軟體可配置但未有權責人核准的條件，不能直接作為對客條款、佣金、財會或法遵判定。",
+      "required_deliverables": [
+        "沿用既有BIZ／OPS／EXT ID，記決策owner、選項、影響、核定版次、生效日和證據。",
+        "簽署方式按實際流程與公司法遵確認；帳號連結需保留身分、資格、意圖、確切內容、時間及可核驗證據，不冒稱姓名欄即完成法遵。",
+        "公司名單需依所有付費服務coverage聯集；七天等參數未核定前只做模擬；離職撤權與歸屬交接分開。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "已核定策略在生效期使用正確版本，歷史交易與簽署可回到原版。"
+        ],
+        [
+          "例外",
+          "缺核定或超過適用範圍時維持相應門檻，不讓測試fixture開啟正式業務。"
+        ],
+        [
+          "退回／恢復",
+          "退修與撤銷核定不改歷史證據；可回到有效版本或停止新受理，影響名單明確。"
+        ]
+      ],
+      "depends_on": [],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G13",
+      "title": "終止、退款、收入與獎金的跨流程對帳",
+      "classification": "財務操作驗收缺口",
+      "priority": "P1",
+      "status": "重要邏輯已存在；整條操作證據待補",
+      "use_cases": [
+        "12",
+        "15",
+        "16"
+      ],
+      "suggested_owner_roles": [
+        "財會",
+        "契約服務",
+        "獎金owner",
+        "QA"
+      ],
+      "evidence_ids": [
+        "E15",
+        "E16",
+        "E32",
+        "E04"
+      ],
+      "observed": "終止已獨立於退款付款，財會有終止事件與認列截止；退款未知及原獎金調整已有合成案例。仍需把同一交易的終止、退款爭議、期間認列、實際現金及獎金調整串成可核對的操作證據。",
+      "business_impact": "若只驗退費成功，無法證明尚未出款時的服務停止、認列截止和業務貢獻評估正確。",
+      "required_deliverables": [
+        "建立同一服務的應收、實收、預收、已履約收入、終止日、退款額、出款和佣金調整對照。",
+        "區分契約終止退費與重複扣款退費；後者不得無故停止仍有效服務。",
+        "獎金使用財會確認的未稅已賺得收入及可歸屬調整，明列退款是否已反映在收入，避免再扣一次。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "終止生效後停止該服務並按正確期間認列；退款未完成仍可顯示待出款，其他有效契約不受影響。"
+        ],
+        [
+          "例外",
+          "退款金額有爭議或外部未知時，不延後已生效終止、不虛報付清；重複扣款退費不終止服務。"
+        ],
+        [
+          "退回／恢復",
+          "部分退款、跨期調整及重複回執逐項對回原付款／原憑證／原獎金批次，財會確認後僅調整一次。"
+        ]
+      ],
+      "depends_on": [
+        "G12"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G14",
+      "title": "正式環境啟用、備份與營運交接證據",
+      "classification": "營運就緒證據缺口",
+      "priority": "P1",
+      "status": "文件已有；正式啟用與演練未由本盤點驗證",
+      "use_cases": [
+        "19",
+        "20",
+        "21"
+      ],
+      "suggested_owner_roles": [
+        "資訊／維運",
+        "營運",
+        "資料owner"
+      ],
+      "evidence_ids": [
+        "E29",
+        "E30",
+        "E31",
+        "E04"
+      ],
+      "observed": "部署、NFR和交接文件存在；本次沒有存取正式環境、VM supervisor或操作備份恢復，UAT也保留災復與正式啟用門檻。不能因此斷言功能完全沒寫，也不能把建置通過當已上線。",
+      "business_impact": "員工真正使用時需要可維運的帳號、監控、恢復、證據保存與責任交接，而非只在合成世界運作。",
+      "required_deliverables": [
+        "形成候選版本、環境設定、供應端版本、權責人、回退點與已核定策略的交接清單，不放任何密鑰或真實個資。",
+        "驗正式身分／角色配置、備份可還原、事件與待辦可恢復，以及必要監控通知。",
+        "SLO／RPO／RTO、容量及保存依既有待核定參數決定，不在本報告杜撰數字。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "授權員工以自己的身分完成工作，監控可看原事件與異常，備份可在隔離環境還原並對帳。"
+        ],
+        [
+          "例外",
+          "設定缺漏、供應端停止、資格失效或容量超過已核定範圍時有明確處理責任與停止條件。"
+        ],
+        [
+          "退回／恢復",
+          "在隔離演練證明可回到已知版本與一致資料，保留未決款項／簽署／交付，沒有以刪除證據處理錯誤。"
+        ]
+      ],
+      "depends_on": [
+        "G10",
+        "G11",
+        "G12"
+      ],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    },
+    {
+      "id": "G15",
+      "title": "舊候選PR、歷史驗證文件與發布狀態整理",
+      "classification": "專案治理缺口",
+      "priority": "P2",
+      "status": "入口於本文件PR補上；歷史PR與發布仍分開管理",
+      "use_cases": [
+        "01–21"
+      ],
+      "suggested_owner_roles": [
+        "工程協調",
+        "repository maintainer"
+      ],
+      "evidence_ids": [
+        "E25",
+        "E26",
+        "E03"
+      ],
+      "observed": "舊候選PR仍有open項，已有後續合併版本承接；project/verification.md主要記11月規格交付。main仍為0931ca7。不能用open PR數或舊文件推算功能未做。",
+      "business_impact": "新接手開發與經營者容易依過時清單重做，或把main的規格版本誤當最新dev實作。",
+      "required_deliverables": [
+        "在文件總目錄與歷史驗證文件連到本次固定版本盤點，保留舊紀錄不覆寫成當前。",
+        "由maintainer核對舊PR與替代PR後再依流程關閉／標示；本盤點不自動關閉或改既有issue。",
+        "dev到main依人員決定與既有release流程，文件提交不代表部署或營運核准。"
+      ],
+      "acceptance": [
+        [
+          "正常",
+          "讀者可從總目錄找到盤點、缺項、驗收與原始證據，知道哪個版本在開發。"
+        ],
+        [
+          "例外",
+          "舊PR body或歷史FAIL與新版修補不同時，兩者保留版次並明示最新狀態。"
+        ],
+        [
+          "退回／恢復",
+          "後續盤點新增日期或明確修訂，不把本次SHA快照偷偷改成浮動dev。"
+        ]
+      ],
+      "depends_on": [],
+      "closure_evidence": "固定候選／合併 SHA、實際資料來源、正常與例外結果、角色與回執證據、獨立驗收紀錄；未執行項保持未驗。",
+      "assigned": false
+    }
+  ],
+  "resolved_since_prior": [
+    {
+      "id": "R01",
+      "title": "KPI尚未合併",
+      "now": "已由PR70合併，且有其合併後合成驗收",
+      "evidence_ids": [
+        "E09"
+      ],
+      "remaining": [
+        "G04",
+        "G05",
+        "G06"
+      ]
+    },
+    {
+      "id": "R02",
+      "title": "專屬研究合成全鏈阻斷",
+      "now": "PR87及90已補上同M02綁定至本人受理，5項E2E進入CI",
+      "evidence_ids": [
+        "E04",
+        "E05",
+        "E07",
+        "E24"
+      ],
+      "remaining": [
+        "G06",
+        "G09",
+        "G10",
+        "G11"
+      ]
+    }
+  ],
+  "evidence": {
+    "E01": {
+      "title": "盤點版本",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/tree/b3ece949dc0351a977280453e26014789ffbc051"
+    },
+    "E02": {
+      "title": "工程任務清單",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/project/ux-v4-tasks.json"
+    },
+    "E03": {
+      "title": "工程驗收要求",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/project/ux-v4-execution.md"
+    },
+    "E04": {
+      "title": "最新 UAT 矩陣與歷史修補",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/qa/ux4-uat.md"
+    },
+    "E05": {
+      "title": "PR 90",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/90"
+    },
+    "E06": {
+      "title": "最新成功 CI",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49113931248"
+    },
+    "E07": {
+      "title": "測試與建置 job",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49113931248/job/151079785944"
+    },
+    "E08": {
+      "title": "PostgreSQL job",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49113931248/job/151079786277"
+    },
+    "E09": {
+      "title": "KPI 合併後合成驗收",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/70#issuecomment-7671045432"
+    },
+    "E10": {
+      "title": "分析來源、分母及成本限制",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/analytics/README.md"
+    },
+    "E11": {
+      "title": "會員報告閱讀判定",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/legendflow_delivery/service.py"
+    },
+    "E12": {
+      "title": "API 操作清單",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/api/operation-catalog.json"
+    },
+    "E13": {
+      "title": "固定方案與訂閱",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/subscriptions/service.py"
+    },
+    "E14": {
+      "title": "CRM 來源條件與固定方案",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/crm/source_policy.py"
+    },
+    "E15": {
+      "title": "契約終止與權益",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/contracts_entitlements/service.py"
+    },
+    "E16": {
+      "title": "財會、認列與退款",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/finance_control/service.py"
+    },
+    "E17": {
+      "title": "公司決策與待核定參數",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/docs/18-decision-register.md"
+    },
+    "E18": {
+      "title": "正式整合邊界",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/AGENTS.md"
+    },
+    "E19": {
+      "title": "驗收案例登錄",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/qa/test-catalog.json"
+    },
+    "E20": {
+      "title": "稽核局部真瀏覽器紀錄",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/48959342957"
+    },
+    "E21": {
+      "title": "OPS 時區與桌面待驗",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/89"
+    },
+    "E22": {
+      "title": "正式發布與版次核對",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/publication/service.py"
+    },
+    "E23": {
+      "title": "研究工作台與專屬授權",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/research/service.py"
+    },
+    "E24": {
+      "title": "同租戶三鏈 E2E",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/tests/e2e/ux4_uat/test_bound_receipts.py"
+    },
+    "E25": {
+      "title": "分支與合併規則",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/docs/ops/branch-strategy.md"
+    },
+    "E26": {
+      "title": "文件及需求變更控制",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/docs/19-document-control.md"
+    },
+    "E27": {
+      "title": "UAT 87 合併後合成驗收",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/87#issuecomment-7672526595"
+    },
+    "E28": {
+      "title": "交付 86 合併後驗收",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/86#issuecomment-7669307814"
+    },
+    "E29": {
+      "title": "部署與維運要求",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/docs/15-deployment-runbooks.md"
+    },
+    "E30": {
+      "title": "非功能與服務目標",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/docs/14-nfr-observability.md"
+    },
+    "E31": {
+      "title": "整體交付門檻",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/docs/20-release-handoff.md"
+    },
+    "E32": {
+      "title": "獎金的財會與轉換輸入",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/commissions/service.py"
+    },
+    "E33": {
+      "title": "服務履約及客服實作說明",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/service_cases/UX4-SERVICE.md"
+    },
+    "E34": {
+      "title": "目前 CI 定義",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/.github/workflows/ci.yml"
+    },
+    "E35": {
+      "title": "CRM 實際來源指派與商機建立",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/b3ece949dc0351a977280453e26014789ffbc051/apps/api/src/modules/crm/ux_sources.py"
+    }
+  }
+}
