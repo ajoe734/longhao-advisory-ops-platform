@@ -97,7 +97,14 @@ function OpportunityForms({ id, fetcher, source, refreshSource }: {
     }} /></>;
 }
 
-export function FunnelScreen({ fetcher, identity }: ScreenProps) {
+export function FunnelScreen(props: ScreenProps) {
+  if (props.identity && !props.identity.roles.some(role => role === "sales_supervisor" || role === "marketing")) {
+    return <AnalyticsWorkbench fetcher={props.fetcher} />;
+  }
+  return <SalesFunnel {...props} />;
+}
+
+function SalesFunnel({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [state, reload] = useViewState<M10View<FunnelMetrics>>(
     () => api.getFunnelMetrics().then((value) => ({ kind: "ready" as const, value })).catch((failure) => m10Failed<FunnelMetrics>(failure)),
@@ -411,7 +418,7 @@ export function AuditEvidenceScreen({ fetcher }: ScreenProps) {
 
 // --------------------------------------------------------------- platform
 export function AccessScreen({ fetcher, identity }: ScreenProps) {
-  return <><PeopleWorkbench fetcher={fetcher} identity={identity} /><LegacyAccessDirectory /></>;
+  return <><PeopleWorkbench fetcher={fetcher} identity={identity} />{identity?.roles.includes("platform_admin") && <LegacyAccessDirectory />}</>;
 }
 
 function LegacyAccessDirectory() {

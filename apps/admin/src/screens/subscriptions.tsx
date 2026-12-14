@@ -10,7 +10,7 @@ export function SubscriptionApplicationsScreen(props: ScreenProps) {
     ["contract_operator", "company_acceptor", "cms_operator", "sales"].includes(role));
   return <>
     {canReadCatalog && <Checkout key={props.identity?.actor_id} fetcher={props.fetcher} member={member} />}
-    {member ? <IdLookup label="訂閱申辦 ID" base="/applications" /> : <ApplicationScreen {...props} />}
+    {member || (props.identity && !props.identity.roles.includes("cms_operator")) ? <IdLookup label="訂閱申辦 ID" base="/applications" /> : <ApplicationScreen {...props} />}
   </>;
 }
 

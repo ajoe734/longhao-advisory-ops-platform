@@ -27,7 +27,8 @@ STAFF_ROLES = frozenset({
     "compliance_reviewer", "compliance_supervisor", "delivery_operator", "delivery_supervisor",
     "sales", "sales_supervisor", "marketing", "hr_operator", "commission_operator",
     "commission_approver", "payroll_operator", "finance_operator", "finance_checker",
-    "service_agent", "service_supervisor",
+    "service_agent", "service_supervisor", "product_operator", "hr_supervisor",
+    "control_remediation_owner", "member_portfolio_advisor", "member_portfolio_supervisor",
 })
 
 
