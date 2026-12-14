@@ -33,8 +33,8 @@
   --shadow-overlay: 0 4px 16px rgba(23,43,58,0.12);
 
   font-family: "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", system-ui, sans-serif;
-  color: #172B3A;
-  background: #F5F7FA;
+  color: var(--text-primary);
+  background: var(--bg);
   font-size: 14px;
   line-height: 22px;
   font-synthesis: none;
@@ -59,7 +59,7 @@ a { color: inherit; }
 .topbar { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-2) var(--space-6); min-height: var(--topbar-height); background: var(--surface); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
 h1, h2, h3, p { margin-top: 0; }
 h1 { margin-bottom: 0; font-size: 20px; }
-.eyebrow { margin-bottom: var(--space-1); color: var(--color-muted); font-size: 12px; font-weight: 750; letter-spacing: .1em; text-transform: uppercase; }
+.eyebrow { margin-bottom: var(--space-1); color: var(--color-muted); font-size: 12px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; }
 .topbar .eyebrow { color: var(--text-secondary); }
 .status { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--space-2) var(--space-3); font-size: 12px; }
 .status.error { color: var(--danger); border-color: var(--color-error); }
@@ -96,24 +96,24 @@ main { min-width: 0; width: 100%; padding: var(--space-6); }
 
 /* admin shell: identity switcher, lookups, API gap notes, record tables */
 .topbar-tools { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; }
-.identity { display: grid; gap: 0.2rem; font-size: 14px; }
-.identity select { min-width: 18rem; padding: 0.35rem; }
-.lookup { display: flex; gap: 0.5rem; align-items: end; flex-wrap: wrap; margin: 0.5rem 0; }
+.identity { display: grid; gap: var(--space-1); font-size: 14px; }
+.identity select { min-width: 18rem; padding: var(--space-2); }
+.lookup { display: flex; gap: var(--space-2); align-items: end; flex-wrap: wrap; margin: var(--space-2) 0; }
 .lookup input { min-width: 22rem; }
-.api-gap { border-left: 4px solid var(--warning); background: var(--warning-bg); padding: 0.5rem 0.75rem; margin: 0.5rem 0; }
-.action-error { border-left: 4px solid var(--danger); background: var(--danger-bg); padding: 0.5rem 0.75rem; }
-table.data { border-collapse: collapse; width: 100%; margin: 0.5rem 0 var(--space-4); font-size: 14px; }
-table.data caption { text-align: left; font-weight: 600; padding: 0.25rem 0; }
-table.data th, table.data td { border-bottom: 1px solid var(--border); padding: 0.35rem 0.5rem; text-align: left; }
-pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: 0.75rem; }
+.api-gap { border-left: 4px solid var(--warning); background: var(--warning-bg); padding: var(--space-2) var(--space-3); margin: var(--space-2) 0; }
+.action-error { border-left: 4px solid var(--danger); background: var(--danger-bg); padding: var(--space-2) var(--space-3); }
+table.data { border-collapse: collapse; width: 100%; margin: var(--space-2) 0 var(--space-4); font-size: 14px; }
+table.data caption { text-align: left; font-weight: 600; padding: var(--space-1) 0; }
+table.data th, table.data td { border-bottom: 1px solid var(--border); padding: var(--space-2) var(--space-2); text-align: left; }
+pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: var(--space-3); }
 .screen { display: grid; gap: var(--space-4); }
 .return-worklist { margin: 0 0 var(--space-4); }
 
-/* UX v4 shared workbench (UI-01), desktop-first at 1440px. */
+/* Shared role work list (S00.1). */
 .workbench { display: grid; gap: var(--space-4); }
 .worklist-controls { display: flex; align-items: end; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-lg); background: var(--color-surface); }
 .worklist-controls label { display: grid; gap: var(--space-1); color: var(--color-muted); font-size: 14px; }
-.worklist-controls select { min-width: 15rem; padding: var(--space-2); }
+.worklist-controls select { min-width: 10rem; padding: var(--space-2); }
 .team-summary { display: grid; gap: var(--space-1); padding: var(--space-4) var(--space-4); border-left: var(--space-1) solid var(--color-accent); background: var(--primary-bg); }
 .team-summary small { color: var(--color-muted); }
 .work-items { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
@@ -130,7 +130,7 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: 0.
 .unknown-result { margin: 0 0 var(--space-4); padding: var(--space-2) var(--space-3); border-left: var(--space-1) solid var(--color-warning); background: var(--warning-bg); font-size: 14px; }
 .worklist-state { max-width: 48rem; }
 @media (max-width: 1024px) {
-  .work-items { grid-template-columns: 1fr; }
+  .work-items { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
   .worklist-controls { align-items: stretch; flex-direction: column; }
@@ -167,7 +167,7 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: 0.
   .work-context { display: none; }
   .work-drawer { display: block; position: relative; }
   .work-drawer aside {
-    position: absolute; right: 0; z-index: 1; width: min(100%, 320px);
+    margin-left: auto; width: min(100%, 320px);
     max-height: 45vh; overflow: auto; box-shadow: var(--shadow-overlay);
   }
 }

@@ -120,8 +120,8 @@ export function workspaceNavigation(identity: DevIdentity | null, isMounted: (pa
   if (!identity) return WORKSPACE_NAVIGATION.filter((entry) => entry.key === "work");
   const admin = identity.roles.includes("platform_admin");
   return WORKSPACE_NAVIGATION
-    .filter((entry) => entry.key === "aml" ? entry.requiredRoles.some(role => identity.roles.includes(role))
-      : admin || entry.requiredRoles.length === 0 || entry.requiredRoles.some((role) => identity.roles.includes(role)))
+    .filter(entry => (admin && entry.key !== "aml") || entry.requiredRoles.length === 0 ||
+      entry.requiredRoles.some(role => identity.roles.includes(role)))
     .map(entry => entry.key === "aml" && !hasAmlRole(identity) ? { ...entry, path: "/compliance" } : entry)
     .map((entry) => entry.path && !isMounted(entry.path) ? { ...entry, path: null } : entry);
 }
@@ -195,10 +195,11 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     const controller = new AbortController();
     setState({ kind: "loading" });
     readWorkItems(fetcher, controller.signal)
-      .then((value) => { if (!controller.signal.aborted) {
+      .then((value) => {
+        if (controller.signal.aborted) return;
         setSnapshot({ at: new Date().toISOString(), items: value.items });
         setState({ kind: "ready", value });
-      } })
+      })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         if (error instanceof WorklistLoadError && error.kind === "denied") {
@@ -336,9 +337,11 @@ function WorkDetails({ item, open, summary }: {
       {item.status === "unknown_external_result" && <StatePanel kind="unknown" {...request} guidance={item.safe_recovery ?? "請洽授權人員"} />}
     </section>
     <aside className="panel work-context" tabIndex={0}>{context}</aside>
-    <details className="work-drawer"><summary>查看本案上下文</summary><aside className="panel">{context}</aside></details>
+    <details className="work-drawer" onKeyDown={event => {
+      if (event.key === "Escape") event.currentTarget.open = false;
+    }}><summary>查看本案上下文</summary><aside className="panel">{context}</aside></details>
     <ActionBar primary={{ label: other ? "查看權責狀態" :
-      ["waiting_external", "unknown_external_result"].includes(item.status) ? "查詢原筆" : "開啟工作", run: open }}
+      ["waiting_external", "unknown_external_result"].includes(item.status) ? "查看原筆" : "開啟工作", run: open }}
       condition="僅可開啟授權範圍內的工作" />
   </div>;
 }

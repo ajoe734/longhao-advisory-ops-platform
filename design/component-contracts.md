@@ -15,3 +15,23 @@
 | PermissionBoundary | server allowed_actions與resource_scope | UX提示，不替代API/DB授權 |
 
 元件測試須含窄螢幕、keyboard、screenreader、200%縮放、長中文名稱/金額/多時區和權限撤銷。實際前端build由UI steward實作，這份文件不假稱已有可用prototype。
+
+## UX5-FOUNDATION 差異與掛載契約
+
+基線為 UX4-SHELL 所在的 `7f55abe49da7a4e7d9dd9e32e6c6b44ddb27e4d9`。設計依據為 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2` 的 `docs/ux-v5/text/{Index,States,S00_1}.txt`、`source/ds/longhao/tokens.json` 與 `source/lh.css`。下表的狀態指修改前。
+
+| 條件 | UX4 差異 | 本次落點與核對方式 |
+|---|---|---|
+| 主導覽與舊入口 | 需修改。已有 13 組，稽核與人員順序、兩個名稱和畫面編號有差異 | `WORKSPACE_NAVIGATION` 依索引列出 60 個模式。角色決定可見子集。純法遵角色走 /compliance。37 條既有路由保留，registry.workspace 串回主區。模式編號不代表各領域已完成。 |
+| 色彩、字級、間距、焦點 | 需修改。原九色已符合，狀態底色、字級及小圓角缺漏，焦點原為 3px | 保留 colors 與 radius_px 相容欄位。palette 補齊淺底與強邊界，typography 依序為字級、行高、字重。內文 14/22，標題 20/28，間距 4、8、12、16、24、32，移除未使用的 48，圓角 4、6、8。焦點依 lh.css 為 2px 實線、外距 2px。qa/test_ui_registry.py 核對變數。 |
+| 載入、空、故障、無權 | 需修改。原先能分辨，缺少舊資料時點、清除與共用恢復 | `shell/states.tsx` 的 StatePanel 分別接受 loading、empty、failed、denied。只有成功讀取可顯示空結果。故障保留同身分上次成功摘要並停用操作。拒絕時清除摘要，禁止預載受限內容。 |
+| 必填／跨欄、版本衝突 | 需修改。已有局部錯誤，缺頁首定位、比較 | invalid 接收依欄位順序排列的 issues，呼叫端用 aria-describedby 關聯就地錯誤。changed 顯示雙版本，比較後才能選擇套回仍有效輸入，不能自動送命令。見 IdLookup 與型錄 412。 |
+| 外部處理中、未知 | 需修改。已有未知提示，排隊時原筆缺漏 | pending 與 unknown 只接受查詢原筆。工作清單與退款分別顯示，無原始時間明示未提供。失敗與未知分開，不能用重載觸發重送。 |
+| 補正、恢復、終態 | 缺共用介面 | returned 指明責任、解除與原覆核點，recovered 分開列出停止、恢復與兩個時點。terminal 顯示影響及生效時間，僅可引用開新案。契約已終止由 ContractScreen 掛載。補正及恢復所需事實由使用元件的領域提供，無資料時不得合成。 |
+| 返回與草稿 | 篩選、焦點及捲動已符合。缺搜尋、排序、草稿 | 保留原 preserveWorkListContext 呼叫方式。排序隨工作清單保存，搜尋僅在相同身分記憶體中保存。useDraft 用物件及版本區分，站內換頁提示保留或捨棄，送出成功後清除。切換帳號與整頁離開不持久保存草稿。見共用查找、對帳差異及退款覆核。 |
+| 操作條件、影響、複合狀態 | 需修改。已有分項呈現，缺通用確認與主要動作介面 | ActionBar 最多一個 primary。未授權時不傳 primary，condition 交代原因。confirmImpact 在命令及附件寫入前確認對象、版本、金額、有效日、後果。核對申請、核准、原付款、外部回執各欄，後端仍負責授權與版本檢查。 |
+| Tab 與寬度 | 需修改。雙欄卡片未提供右欄 | DOM 依導覽、篩選、列表、工作、上下文、操作排列。1280 折疊右欄，表格容器可橫捲。1440 為列表、工作及上下文三欄。1600 多餘空間歸工作欄。 |
+| S00.1 | 來源、原因、期限、承辦、下一步及重試已符合。缺接手與等待詳情 | 工作投影沿用已授權來源及租戶檢查，assigned_to_other 僅比較明確指派與登入 actor。無時限不以收件時間代替。檢查 qa/test_ux_v5_foundation.py 與 qa/test_ux_v4_shell.py。 |
+| 雙寬度行為證據 | 缺 1280 與 11 狀態回歸 | apps/admin/tests/foundation.test.mjs 測建置後 App 與共用元件。workbench.e2e.mjs 在授權的 Windows 環境跑 1280、1440 × 900，截圖寫至 LONGHAO_ACCEPTANCE_EVIDENCE。DOM 測試無法驗證實際排版。 |
+
+共用介面保留既有領域元件 API。未接入的領域表單仍由各自任務依正式欄位、權限與版本掛載。外部查詢時限、正式服務期限與退款政策均待核定（TBD）。此處沒有新增業務門檻或資料庫異動。
