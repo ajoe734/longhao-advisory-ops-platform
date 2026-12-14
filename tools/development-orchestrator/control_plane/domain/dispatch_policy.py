@@ -174,6 +174,8 @@ def resolve_dispatch_target(
     policy: ReadyDispatchPolicy,
 ) -> DispatchDecision | None:
     record = _task(task)
+    if record.raw.get("non_dispatchable") or record.raw.get("dispatch_hold_reason"):
+        return None
     if record.status == "acceptance":
         request = record.raw.get("acceptance_review_request")
         if isinstance(request, Mapping) and request.get("state") == "pending":
@@ -240,7 +242,11 @@ def material_task_fingerprint(
     raw = record.raw
     evidence = raw.get("acceptance_evidence")
     payload = {
-        "acceptance_evidence": sorted(evidence) if isinstance(evidence, Mapping) else None,
+        "acceptance_evidence": evidence if isinstance(evidence, Mapping) else None,
+        "required_acceptance": raw.get("required_acceptance"),
+        "write_scopes": raw.get("write_scopes"),
+        "dispatch_hold_reason": raw.get("dispatch_hold_reason"),
+        "non_dispatchable": raw.get("non_dispatchable"),
         "candidate_generation": raw.get("candidate_generation"),
         "candidate_sha": raw.get("candidate_sha"),
         "ci_sha": raw.get("ci_sha"),

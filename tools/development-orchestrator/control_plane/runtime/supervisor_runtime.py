@@ -35,6 +35,7 @@ from control_plane.domain.dispatch_policy import (
     DispatchDecision as DomainDispatchDecision,
     DispatchReason as DomainDispatchReason,
     ReadyDispatchPolicy,
+    acceptance_review_snapshot,
     build_dispatch_event as build_domain_dispatch_event,
     material_task_fingerprint,
     pending_acceptance_review,
@@ -45,6 +46,7 @@ from control_plane.domain.worker_lifecycle import (
     heartbeat_lag_seconds,
     parse_worker_dispatched_at,
     trim_worker_history,
+    worker_event_time,
     worker_last_activity_at,
     worker_reported_outcome,
     worker_supports_approval_resume,
@@ -1482,6 +1484,13 @@ def attach_workspace_metadata(
     task_payload = task_payload if isinstance(task_payload, dict) else {}
     review_request = task_payload.get("acceptance_review_request")
     acceptance_review_notice = ""
+    if request.metadata.get("dispatch_access") == "evidence_only" and not is_reviewer:
+        acceptance_review_notice = (
+            "\nAcceptance evidence only. The original write scopes are historical. "
+            "Do not edit product sources, create a candidate, or grant approval. "
+            f"Verify the exact merged SHA {request.metadata['dispatch_merge_sha']} "
+            "and record only observed evidence via the task CLI. Request review for source defects.\n"
+        )
     if is_reviewer and isinstance(review_request, dict) and review_request.get("state") == "pending":
         snapshot = {key: review_request[key] for key in (
             "task_id", "candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha", "reviewer"
@@ -1564,17 +1573,18 @@ def attach_workspace_metadata(
             "- Do not `git switch` the canonical root for task code.\n"
             f"{vm_restriction_notice}"
         )
-    elif request.task_id and branch:
+    elif request.task_id and (branch or acceptance_review_notice):
         if workspace_root == canonical_root:
             workspace_line = (
                 f"- Worker cwd: `{workspace_root}` (canonical workspace fallback; avoid switching it to another task branch)."
             )
         else:
             workspace_line = f"- Worker cwd: `{workspace_root}` (isolated task worktree)."
+        branch_line = f"- Task branch: `{branch}` from base `{base_branch or 'dev'}`.\n" if branch else ""
         notice = (
             "\n\nSupervisor-assigned workspace:\n"
             f"{workspace_line}\n"
-            f"- Task branch: `{branch}` from base `{base_branch or 'dev'}`.\n"
+            f"{branch_line}"
             f"- Canonical machine-truth root: `{canonical_root}`.\n"
             f"- Use `{status_cli}` for state changes; it runs current release code and writes through "
             "`ORCH_STATUS_ROOT` / `AI_STATUS_ROOT` to canonical machine truth.\n"
@@ -2213,32 +2223,88 @@ def start_worker_for_request(
     attempt_count: int,
     event_id_for_log: str | None,
     parent_run_id: str | None = None,
+    due_retry_parent: dict[str, Any] | None = None,
     retry_count: int = 0,
     delivery_mode_override: str | None = None,
     activity_type: str = "worker_started",
     activity_message: str | None = None,
 ) -> tuple[bool, str | None, dict[str, Any] | None]:
     agent = agent_config_for(config, request.agent_id)
+
+    def original_task_available() -> bool:
+        # Rotation and fallback also use parent_run_id. Only retry_due_workers
+        # supplies the actual attempt whose backoff has expired.
+        workers = state.get("workers") or {}
+        if due_retry_parent is not None and (
+            not parent_run_id or workers.get(parent_run_id) is not due_retry_parent
+            or due_retry_parent.get("run_id") != parent_run_id
+            or due_retry_parent.get("status") != "retry_backoff"
+            or due_retry_parent.get("task_id") != request.task_id
+            or due_retry_parent.get("agent_id") != agent["id"]
+            or not queue_event_id or due_retry_parent.get("queue_event_id") != queue_event_id
+        ):
+            return False
+        return not any(
+            worker is not due_retry_parent and worker.get("task_id") == request.task_id and is_active_worker(worker)
+            for worker in workers.values()
+        )
+
     request_metadata = request.metadata if isinstance(request.metadata, dict) else {}
     role = task_role_for_dispatch_reason(request.reason)
+    # A retry can retain metadata from an earlier phase. Derive access anew.
+    for name in ("dispatch_access", "dispatch_merge_sha"):
+        request_metadata.pop(name, None)
     acceptance_review_dispatch = False
+    acceptance_owner_dispatch = request.reason == "acceptance_ready_dispatch"
+    development_owner_dispatch = role == "owner" and not acceptance_owner_dispatch
+    if role == "owner" and not request.task_id:
+        return False, "dispatch_acceptance_review_changed", None
+
+    def dispatch_contract_error(task_map: dict[str, dict[str, Any]], target: str) -> str | None:
+        task = task_map.get(request.task_id)
+        if task is None:
+            # Allow direct calls without a board. A queued, retried or already
+            # bound development request must not outlive its board entry.
+            if development_owner_dispatch and (
+                    queue_event_id or parent_run_id or task_map or request_metadata.get("dispatch_task_id")):
+                return "dispatch_acceptance_review_changed"
+            return None
+        if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
+            return "dispatch_role_contract_changed"
+        if development_owner_dispatch:
+            # A todo can become in_progress before retry. Configuration may
+            # narrow these routes, but cannot unlock a later lifecycle phase.
+            if task.get("status") not in ("backlog", "todo", "in_progress"):
+                return "dispatch_acceptance_review_changed"
+            decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
+            if (decision is None or decision.target_agent != target
+                    or decision.reason not in (DomainDispatchReason.OWNED_READY, DomainDispatchReason.OWNED_IN_PROGRESS)):
+                return "dispatch_acceptance_review_changed"
+        return None
+
+    evidence_snapshot = None
     if request.task_id and role:
         task_map = task_index_from_status(config, load_status(config))
         task = task_map.get(request.task_id)
         snapshot_task = request_metadata.get("task") or {}
-        if task is None and snapshot_task.get("acceptance_review_request") is not None:
+        if task is None and (acceptance_owner_dispatch or snapshot_task.get("acceptance_review_request") is not None):
             return False, "dispatch_acceptance_review_changed", None
+        target = display_name_for(config, agent["id"])
+        error = dispatch_contract_error(task_map, target)
+        if error:
+            return False, error, None
         if task is not None:
-            target = display_name_for(config, agent["id"])
-            if task.get(role) != target or not task_is_dispatch_eligible_for_agent(task, target, role):
-                return False, "dispatch_role_contract_changed", None
             if role == "reviewer" and any(snapshot_task.get(key) != task.get(key)
                                           for key in ("candidate_sha", "candidate_generation")):
                 return False, "dispatch_candidate_changed", None
             review_request = snapshot_task.get("acceptance_review_request")
-            if role == "owner" and request.reason == "acceptance_ready_dispatch" and task.get("acceptance_review_request") is not None:
+            if acceptance_owner_dispatch:
                 decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
-                if decision is None or decision.reason.value != request.reason or decision.target_agent != target:
+                if (decision is None or decision.reason.value != request.reason or decision.target_agent != target
+                        or (snapshot_task.get("mutates_canonical") is False) != (task.get("mutates_canonical") is False)
+                        or review_request != task.get("acceptance_review_request")
+                        or any(snapshot_task.get(k) != task.get(k) for k in
+                               ("candidate_sha", "candidate_generation", "reviewed_sha", "merge_sha"))):
                     return False, "dispatch_acceptance_review_changed", None
             if role == "reviewer" and (task.get("status") == "acceptance" or (
                     isinstance(review_request, dict) and review_request.get("state") == "pending")):
@@ -2248,10 +2314,17 @@ def start_worker_for_request(
                 if (current_request is None or review_request != current_request or decision is None
                         or decision.reason.value != request.reason or decision.target_agent != target):
                     return False, "dispatch_acceptance_review_changed", None
-                if any(w.get("task_id") == request.task_id and is_active_worker(w)
-                       for w in (state.get("workers") or {}).values()):
+                if not original_task_available():
                     return False, "dispatch_original_task_active", None
                 acceptance_review_dispatch = True
+            # As in candidate_required(), only explicit reports need no Git
+            # evidence. The event carries identity, but only the live board
+            # can confirm green CI on first delivery and every retry.
+            if acceptance_review_dispatch or (acceptance_owner_dispatch and task.get("mutates_canonical") is not False):
+                evidence_snapshot = acceptance_review_snapshot(task)
+                if evidence_snapshot is None:
+                    return False, "dispatch_acceptance_review_changed", None
+                request.metadata.update(dispatch_access="evidence_only", dispatch_merge_sha=evidence_snapshot["merge_sha"])
             request.metadata.update({"dispatch_role": role, "dispatch_task_id": request.task_id,
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
@@ -2341,21 +2414,26 @@ def start_worker_for_request(
             or workspace_source not in {"existing_review_worktree", "created_review_worktree"}
             or task_branch != task_payload.get("candidate_sha")):
         return False, "reviewer_workspace_unavailable:acceptance_review_requires_pinned_workspace", None
-    if acceptance_review_dispatch:
+    if acceptance_owner_dispatch or acceptance_review_dispatch:
         # Provisioning can fetch/create a worktree. Revalidate immediately at
         # delivery so a request resolved/reassigned during that I/O cannot run.
         current_map = task_index_from_status(config, load_status(config))
         current_task = current_map.get(request.task_id) or {}
-        current_request = pending_acceptance_review(current_task)
         current_decision = resolve_domain_dispatch_target(current_task, current_map, ReadyDispatchPolicy.from_config(config))
-        if (current_request is None or current_request != task_payload.get("acceptance_review_request")
+        if (current_task.get("acceptance_review_request") != task_payload.get("acceptance_review_request")
+                or (evidence_snapshot is None and current_task.get("mutates_canonical") is not False)
+                or acceptance_review_snapshot(current_task) != evidence_snapshot
                 or current_decision is None or current_decision.reason.value != request.reason
                 or current_decision.target_agent != request.metadata["dispatch_agent"]
-                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, "reviewer")):
+                or not task_is_dispatch_eligible_for_agent(current_task, current_decision.target_agent, role)):
             return False, "dispatch_acceptance_review_changed", None
-        if any(w.get("task_id") == request.task_id and is_active_worker(w)
-               for w in (state.get("workers") or {}).values()):
+        if not original_task_available():
             return False, "dispatch_original_task_active", None
+        # The evidence or deadline can change during worktree I/O. Compare the
+        # live board with the last completed attempt for this worker lane.
+        if acceptance_owner_dispatch and _ready_dispatch_must_wait(
+                state, request.task_id, current_task, current_map, agent["id"]):
+            return False, "acceptance_redispatch_deferred", None
     if (
         role == "reviewer"
         and workspace_source in ("unresolvable_pinned_candidate", "fallback_canonical")
@@ -2396,6 +2474,14 @@ def start_worker_for_request(
             },
         )
         return False, reason, None
+
+    if development_owner_dispatch and request.task_id:
+        # Worktree I/O can outlast handoff, review and even merge. Never
+        # convert a development prompt into a collection attempt in place.
+        current_map = task_index_from_status(config, load_status(config))
+        error = dispatch_contract_error(current_map, target)
+        if error:
+            return False, error, None
 
     adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
@@ -2485,6 +2571,24 @@ def start_worker_for_request(
     return True, worker_run_id, result.as_dict()
 
 
+def _skip_stale_dispatch(
+    config: dict[str, Any], event: dict[str, Any], record: dict[str, Any], message: str,
+) -> None:
+    record.update(status="completed", processed_at=utc_now(), skip_reason="stale_dispatch_event")
+    for key in ("error", "blocked_reason", "next_retry_at"):
+        record.pop(key, None)
+    write_activity_log(
+        config,
+        {
+            "type": "wake_skipped",
+            "task_id": event.get("task_id"),
+            "target_agent": event.get("target_display_name") or event.get("target_agent"),
+            "message": message,
+            "queue_event_id": event["event_id"],
+        },
+    )
+
+
 def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report: dict[str, Any]) -> bool:
     changed = False
     task_map = task_index_from_status(config, load_status(config))
@@ -2496,7 +2600,16 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
         record = queue_status(state, event_id)
         if record.get("status") in {"started", "manual_pending", "completed", "failed"}:
             continue
-        if record.get("status") == "waiting_capacity":
+        # Receipts can revert within the queue key's one-second timestamp.
+        # A capacity retry may be later than the original evidence deadline.
+        task_id = str(event.get("task_id") or "")
+        task = task_map.get(task_id)
+        evidence_wait = (
+            event.get("reason") == DomainDispatchReason.ACCEPTANCE_READY.value
+            and task is not None
+            and _ready_dispatch_must_wait(state, task_id, task, task_map, str(event.get("target_agent") or ""))
+        )
+        if record.get("status") == "waiting_capacity" and not evidence_wait:
             next_retry = parse_runtime_timestamp(record.get("next_retry_at"))
             if next_retry is not None and next_retry > datetime.now(timezone.utc):
                 continue
@@ -2516,21 +2629,10 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
                 record["processed_at"] = record.get("processed_at") or utc_now()
                 changed = True
             continue
-        skip_message = stale_dispatch_skip_message(config, event, task_map)
+        evidence_wait_message = f"Skipped evidence collection for {task_id} because the previous wait still applies."
+        skip_message = evidence_wait_message if evidence_wait else stale_dispatch_skip_message(config, event, task_map)
         if skip_message:
-            record["status"] = "completed"
-            record["processed_at"] = utc_now()
-            record["skip_reason"] = "stale_dispatch_event"
-            write_activity_log(
-                config,
-                {
-                    "type": "wake_skipped",
-                    "task_id": event.get("task_id"),
-                    "target_agent": event.get("target_display_name") or event.get("target_agent"),
-                    "message": skip_message,
-                    "queue_event_id": event_id,
-                },
-            )
+            _skip_stale_dispatch(config, event, record, skip_message)
             changed = True
             continue
         if disk_guard_dispatch_blocked(config, state):
@@ -2572,6 +2674,10 @@ def process_queue(config: dict[str, Any], state: dict[str, Any], provider_report
             event_id_for_log=event_id,
         )
         if not ok:
+            if outcome == "acceptance_redispatch_deferred":
+                _skip_stale_dispatch(config, event, record, evidence_wait_message)
+                changed = True
+                continue
             deferred = str(outcome or "").startswith(("resource_admission:", "reviewer_workspace_unavailable:"))
             record["status"] = "waiting_capacity" if deferred else "failed"
             record["error"] = outcome
@@ -4091,6 +4197,17 @@ def prune_completed_dispatch_pauses(
     return True
 
 
+def _ready_dispatch_target(
+    task: dict[str, Any], task_map: dict[str, dict[str, Any]], policy: ReadyDispatchPolicy,
+) -> DomainDispatchDecision | None:
+    """Filter new work without changing role resolution or existing event keys."""
+    decision = resolve_domain_dispatch_target(task, task_map, policy)
+    if (decision is not None and decision.reason == DomainDispatchReason.ACCEPTANCE_READY
+            and task.get("mutates_canonical") is not False and acceptance_review_snapshot(task) is None):
+        return None
+    return decision
+
+
 def proactive_claim_plan_for_idle_agent(
     config: dict[str, Any],
     *,
@@ -4111,7 +4228,7 @@ def proactive_claim_plan_for_idle_agent(
     task_status = str(task.get("status") or "").lower()
     if task_status not in allowed_statuses:
         return None
-    decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
+    decision = _ready_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     if decision is None or decision.target_agent == idle_agent_name:
         return None
     reason = decision.reason.value
@@ -4856,7 +4973,7 @@ def consume_progress_outcome(
     task: dict[str, Any] | None = None,
     task_map: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
-    """Persist one completed progress attempt and its immutable redispatch time.
+    """Persist one completed progress attempt and replace its predecessor's wait.
 
     Given the runtime state and the task as the attempt left it, the wait
     doubles for each consecutive attempt that changed nothing material, up to
@@ -4864,22 +4981,25 @@ def consume_progress_outcome(
     progress_retry_seconds.
     """
     current = now or datetime.now(timezone.utc)
-    completed_at = current.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    completed_at = current.isoformat().replace("+00:00", "Z")
     delay = worker_progress_retry_seconds(config)
     retry_after = current + timedelta(seconds=delay)
     consumed = consume_worker_result(
         worker,
         outcome,
         completed_at=completed_at,
-        redispatch_after=retry_after.replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+        redispatch_after=retry_after.isoformat().replace("+00:00", "Z"),
+        workers=state.get("workers") if state is not None else None,
     )
     # Only a first consumption extends the streak; an exact replay must not.
     if consumed and state is not None and task:
-        streak = record_progress_streak(state, worker, material_task_fingerprint(task, task_map or {}), current)
+        fingerprint = material_task_fingerprint(task, task_map or {})
+        worker["progress_fingerprint"] = fingerprint
+        streak = record_progress_streak(state, worker, fingerprint, current)
         delay = min(worker_progress_retry_max_seconds(config), delay * 2 ** min(streak - 1, 16))
         retry_after = current + timedelta(seconds=delay)
         worker["progress_streak"] = streak
-        worker["redispatch_after"] = retry_after.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        worker["redispatch_after"] = retry_after.isoformat().replace("+00:00", "Z")
     return consumed
 
 
@@ -4977,6 +5097,7 @@ def retry_due_workers(
             attempt_count=int(worker.get("attempt_count", 0)) + 1,
             event_id_for_log=worker.get("queue_event_id"),
             parent_run_id=worker["run_id"],
+            due_retry_parent=worker,
             retry_count=int(worker.get("retry_count", 0)),
             activity_type="worker_retried",
             activity_message=f"Worker retry launched after backoff from {worker['run_id']}",
@@ -4996,6 +5117,11 @@ def retry_due_workers(
                 worker["status"] = "failed"
                 worker["last_event_at"] = utc_now()
                 worker["last_error"] = outcome
+                # A started queue record would still reserve the task for the
+                # old attempt when the dispatcher next looks for evidence work.
+                if outcome in ("dispatch_acceptance_review_changed", "dispatch_role_contract_changed",
+                               "acceptance_redispatch_deferred"):
+                    finalize_queue_event_record(config, state, worker, "failed", outcome)
         changed = True
     return changed
 
@@ -5252,7 +5378,9 @@ def finalize_exited_worker(
                 config, worker, receipt, now=now, state=state, task=fresh_task, task_map=fresh_tasks
             )
         else:
-            consume_worker_result(worker, receipt, completed_at=utc_now())
+            consume_worker_result(
+                worker, receipt, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
+            )
         finalize_queue_event_record(config, state, worker, "completed")
         clear_lane_failure(state, worker.get("agent_id") or worker.get("provider"))
         write_activity_log(config, {"type": "worker_completed", "task_id": worker.get("task_id"),
@@ -5306,8 +5434,9 @@ def finalize_exited_worker(
     else:
         outcome = worker_reported_outcome(worker)
         if outcome and outcome.get("outcome") == "blocked" and apply_worker_reported_block(config, worker, outcome):
-            worker["status"] = "completed"
-            worker["last_event_at"] = utc_now()
+            consume_worker_result(
+                worker, outcome, completed_at=now.isoformat().replace("+00:00", "Z"), workers=state.get("workers")
+            )
             finalize_queue_event_record(config, state, worker, "completed")
             write_activity_log(
                 config,
@@ -5939,7 +6068,7 @@ def reconcile_queue_records(config: dict[str, Any], state: dict[str, Any]) -> bo
             continue
         if any(worker.get("status") in active_statuses for worker in workers):
             continue
-        latest = sorted(workers, key=lambda item: item.get("last_event_at") or "", reverse=True)[0]
+        latest = max(reversed(workers), key=worker_event_time)
         next_status = "failed" if any(worker.get("status") == "failed" for worker in workers) else "completed"
         if record.get("status") != next_status:
             record["status"] = next_status
@@ -6184,6 +6313,26 @@ def agent_dispatch_loads(
     return loads
 
 
+def _ready_dispatch_must_wait(
+    state: dict[str, Any],
+    task_id: str,
+    task: dict[str, Any],
+    task_map: dict[str, dict[str, Any]],
+    agent_name: str,
+    busy_task_ids: set[str] | None = None,
+) -> bool:
+    """Share the timer across preemption, enqueue and delivery. At delivery
+    original_task_available checks ownership without counting this event itself.
+    """
+    if busy_task_ids and task_id in busy_task_ids and str(task.get("status") or "").lower() == "acceptance":
+        return True
+    # Only hash tasks with an unexpired wait. New evidence can end it early.
+    return redispatch_is_deferred(
+        state.get("workers", {}), task_id, agent_name,
+        current_fingerprint=lambda: material_task_fingerprint(task, task_map),
+    )
+
+
 def higher_priority_ready_task_exists(
     config: dict[str, Any],
     worker: dict[str, Any],
@@ -6201,9 +6350,6 @@ def higher_priority_ready_task_exists(
     current_task_id = str(worker.get("task_id") or "")
     settings = ready_dispatch_settings(config)
     policy = ReadyDispatchPolicy.from_config(config)
-    schema = config.get("schema", {})
-    owner_field = schema.get("assignee_field", "owner")
-    reviewer_field = schema.get("reviewer_field", "reviewer")
     active_task_agents: set[tuple[str, str]] = set()
     pending_task_agents: set[tuple[str, str]] = set()
     if state is not None:
@@ -6222,13 +6368,14 @@ def higher_priority_ready_task_exists(
         if lane_load < lane_capacity:
             return False
         _active_agents, active_task_agents = active_worker_indexes(state, normalized_active_statuses)
+        busy_task_ids = {task_id for task_id, _ in active_task_agents | pending_task_agents}
 
     for task_id, task in task_map.items():
         if task_id == current_task_id:
             continue
         if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
             continue
-        decision = resolve_domain_dispatch_target(task, task_map, policy)
+        decision = _ready_dispatch_target(task, task_map, policy)
         if decision is None or decision.target_agent != agent_name:
             continue
         candidate_priority = dispatch_reason_priority(decision.reason.value)
@@ -6237,15 +6384,12 @@ def higher_priority_ready_task_exists(
             continue
         if not task_is_dispatch_eligible_for_agent(task, agent_name):
             continue
-        if state is not None and task_waiting_on_chair_reassignment(
-            state,
-            task,
-            reason=candidate_reason,
-            target_agent=agent_name,
-        ):
-            continue
-        if candidate_priority < current_priority:
-            return True
+        if state is not None:
+            if _ready_dispatch_must_wait(state, task_id, task, task_map, agent_name, busy_task_ids):
+                continue
+            if task_waiting_on_chair_reassignment(state, task, reason=candidate_reason, target_agent=agent_name):
+                continue
+        return True
 
     return False
 
@@ -6481,8 +6625,8 @@ def candidate_ci_recovery_requested(record: dict[str, Any]) -> bool:
 def merged_acceptance_resume_ready(record: dict[str, Any]) -> bool:
     """Structurally explicit-positive: the record carries an eligible
     merged-acceptance context (reviewed, same-SHA green, merged, outstanding
-    required keys, no live acceptance request or open helper, exactly one
-    open blocker, no external gate or release hold). No free text is inspected."""
+    required keys, no live acceptance request or open helper, a verified blocker
+    set, no external gate or release hold). No free text is inspected."""
     return isinstance(record.get("merged_acceptance_resume"), dict)
 
 
@@ -7729,7 +7873,7 @@ def chair_dispatch_action_reason(
     task: dict[str, Any],
     task_map: dict[str, dict[str, Any]],
 ) -> tuple[str, str] | None:
-    decision = resolve_domain_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
+    decision = _ready_dispatch_target(task, task_map, ReadyDispatchPolicy.from_config(config))
     if decision is None:
         return None
     return decision.target_agent, decision.reason.value
@@ -8489,7 +8633,9 @@ def apply_chair_candidate_ci_resume_action(
     return True
 
 
-def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any]) -> dict[str, Any] | None:
+def merged_acceptance_resume_context(
+    status: dict[str, Any], task: dict[str, Any], *, verified_blockers: tuple[str, int] | None = None,
+) -> dict[str, Any] | None:
     """Structural eligibility for the Supervisor merged-acceptance resume.
 
     Separate from candidate_ci_recovery_context: the candidate is already
@@ -8505,9 +8651,6 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
     # outstanding required keys, no live acceptance-review request, no open helper.
     if not set(identity["required_acceptance"]) - set(identity["recorded_acceptance"]):
         return None
-    request = task.get("acceptance_review_request")
-    if request is not None and (not isinstance(request, dict) or request.get("state") != "declined"):
-        return None
     task_id = str(task.get("id") or "")
     if any(
         isinstance(row, dict) and row.get("task_class") == "unblock"
@@ -8515,12 +8658,10 @@ def merged_acceptance_resume_context(status: dict[str, Any], task: dict[str, Any
         for row in status.get("tasks", []) or []
     ):
         return None
-    # Zero or one open blocker: a merged candidate whose runtime evidence has
-    # landed may carry no open blocker at all. The exact fingerprint (the
-    # empty-set digest for zero) still binds the Chair's view to both rereads;
-    # two or more stay rejected. candidate_ci_recovery_context keeps exactly one.
+    # A single-reason Chair action cannot clear other outstanding obligations.
+    # A Supervisor verifying each row can submit the full digest and count.
     fingerprint, open_count = open_blocker_fingerprint(status.get("blockers"), task_id)
-    if open_count > 1:
+    if (open_count > 1 or verified_blockers is not None) and verified_blockers != (fingerprint, open_count):
         return None
     return {
         "identity": identity,
@@ -8597,7 +8738,8 @@ def apply_chair_merged_acceptance_resume_action(
 
 
 def apply_supervisor_merged_acceptance_resume(
-    config: dict[str, Any], task_id: str, reason: str, *, chair_observation: dict[str, Any] | None = None
+    config: dict[str, Any], task_id: str, reason: str, *, chair_observation: dict[str, Any] | None = None,
+    verified_blockers: tuple[str, int] | None = None,
 ) -> bool:
     """Supervisor authority: return a blocked, already merged task to acceptance.
 
@@ -8622,7 +8764,9 @@ def apply_supervisor_merged_acceptance_resume(
     }
     if not dependencies_satisfied(task, task_map, dependency_done_statuses):
         return False
-    context = merged_acceptance_resume_context(status, task)
+    if chair_observation is not None and verified_blockers is not None:
+        return False
+    context = merged_acceptance_resume_context(status, task, verified_blockers=verified_blockers)
     if context is None:
         return False
     if chair_observation is not None and not merged_acceptance_observation_matches(context, chair_observation):
@@ -8638,6 +8782,7 @@ def apply_supervisor_merged_acceptance_resume(
             "TASK_RESUME_BASIS": MERGED_RUNTIME_ACCEPTANCE_READY,
             "TASK_RESUME_ACCEPTANCE_IDENTITY_JSON": json.dumps(identity),
             "TASK_RESUME_BLOCKER_FINGERPRINT": context["blocker_fingerprint"],
+            "TASK_RESUME_OPEN_BLOCKER_COUNT": str(context["open_blockers"]),
             "TASK_RESUME_DEPENDS_ON_JSON": json.dumps(list(task.get("depends_on") or [])),
             "TASK_RESUME_DEPENDENCY_DONE_STATUSES": json.dumps(sorted(dependency_done_statuses)),
         },
@@ -9141,8 +9286,7 @@ def dispatch_ready_tasks(
     pending_agents, pending_task_agents, pending_event_keys = outstanding_delivery_indexes(config, state)
     active_agent_counts = active_worker_agent_counts(state, active_statuses)
     pending_agent_counts = outstanding_delivery_agent_counts(config, state)
-    active_task_ids = {task_id for task_id, _agent_id in active_task_agents if task_id}
-    pending_task_ids = {task_id for task_id, _agent_id in pending_task_agents if task_id}
+    busy_task_ids = {task_id for task_id, _ in active_task_agents | pending_task_agents}
     agent_loads = agent_dispatch_loads(config, state, active_statuses)
     helper_settings = helper_claim_settings(config)
     seen = state.setdefault("seen_event_keys", {})
@@ -9155,8 +9299,7 @@ def dispatch_ready_tasks(
         pending_event_keys.add(event_key)
         pending_agents.add(agent_id)
         pending_task_agents.add((task_id, agent_id))
-        pending_task_ids.add(task_id)
-        active_task_ids.add(task_id)
+        busy_task_ids.add(task_id)
         pending_agent_counts[agent_id] = pending_agent_counts.get(agent_id, 0) + 1
         priority = dispatch_reason_priority(reason)
         if priority is not None:
@@ -9198,15 +9341,15 @@ def dispatch_ready_tasks(
                 task_id = str(task.get(task_id_field) or "")
                 if not task_id:
                     continue
-                if redispatch_is_deferred(state.get("workers", {}), task_id, target_agent):
-                    continue
                 task_status = str(task.get("status") or "").lower()
                 task_owner = task.get(owner_field)
                 task_reviewer = task.get(reviewer_field)
 
                 if (task_id, agent_id) in active_task_agents or (task_id, agent_id) in pending_task_agents:
                     continue
-                if pending_acceptance_review(task) and (task_id in active_task_ids or task_id in pending_task_ids):
+                if _ready_dispatch_must_wait(state, task_id, task, task_map, target_agent, busy_task_ids):
+                    continue
+                if task.get("non_dispatchable") or task.get("dispatch_hold_reason"):
                     continue
                 if not task_is_dispatch_eligible_for_agent(task, target_agent):
                     continue
@@ -9217,7 +9360,7 @@ def dispatch_ready_tasks(
                     "owner": task_owner,
                     "reviewer": task_reviewer,
                 }
-                decision = resolve_domain_dispatch_target(
+                decision = _ready_dispatch_target(
                     normalized_task,
                     task_map,
                     domain_policy,
@@ -9234,8 +9377,7 @@ def dispatch_ready_tasks(
                 helper_claim_plan = None
                 if (
                     task_status in helper_claim_allowed_statuses
-                    and task_id not in active_task_ids
-                    and task_id not in pending_task_ids
+                    and task_id not in busy_task_ids
                     and not task_waiting_on_chair_reassignment(state, task, reason=reason or "", target_agent=target_agent)
                 ):
                     helper_claim_plan = proactive_claim_plan_for_idle_agent(

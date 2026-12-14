@@ -1,0 +1,237 @@
+"""Collect synthetic UX4-UAT evidence on an authorized Windows desktop."""
+import argparse
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+import zipfile
+
+from inspect_receipt import (COMMANDS, HERE, ROOT, TARGET, decode, digest, inspect, loopback,
+                             matrix, require, results, tool_revision)
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def save(path, obj):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def environment():
+    # No user API configuration, proxy, database, credentials or Node/Python injection.
+    keep = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "PROGRAMFILES",
+            "PROGRAMFILES(X86)", "PROGRAMW6432", "PROGRAMDATA", "USERPROFILE", "LOCALAPPDATA", "APPDATA",
+            "HOMEDRIVE", "HOMEPATH", "PROCESSOR_ARCHITECTURE", "NUMBER_OF_PROCESSORS"}
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env.update(LONGHAO_ENV="test", LONGHAO_SYNTHETIC_PROVIDERS="true", LONGHAO_ALLOW_MISSING_MODULES="false",
+               LONGHAO_BIND_HOST="127.0.0.1", LONGHAO_DECISION_SQLITE_PATH=":memory:", PYTHONUTF8="1",
+               PYTHONDONTWRITEBYTECODE="1", GIT_TERMINAL_PROMPT="0", PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD="1")
+    return env
+
+
+def preflight():
+    require(sys.platform == "win32" and platform.system() == "Windows", "Windows desktop required")
+    require(sys.version_info[:2] == (3, 12), "Python 3.12 required")
+    require(all(shutil.which(name) for name in ("git", "node", "npm.cmd")), "Git, Node and npm required")
+    require(any((Path(os.environ[key]) / "Microsoft/Edge/Application/msedge.exe").is_file()
+                for key in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA") if key in os.environ),
+            "Install Microsoft Edge stable in a standard location")
+    require(not any(key.upper().startswith("LONGHAO_") for key in os.environ),
+            "Clear LONGHAO_* overrides. No existing product URL is accepted.")
+
+
+def serve_fixture():
+    """Venv child. Reuse all Workbench seeding. Adapt only listener allocation and shutdown."""
+    import runpy
+    import socket
+    import threading
+    import uvicorn
+
+    def listen(app, *, host, port, log_config):
+        require(host == "127.0.0.1" and port == 0, "unexpected listener")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            sock.bind((host, port))
+            origin = loopback(f"http://{host}:{sock.getsockname()[1]}")
+            server = uvicorn.Server(uvicorn.Config(app, host=host, port=0, log_config=log_config))
+
+            def stop_on_eof():
+                os.read(0, 1)
+                server.should_exit = True
+
+            threading.Thread(target=stop_on_eof, daemon=True).start()
+            save(Path("listener.json"), origin)
+            server.run(sockets=[sock])
+
+    uvicorn.run = listen
+    sys.argv = ["apps/admin/tests/serve-workbench.py", "0"]
+    runpy.run_path(sys.argv[0], run_name="__main__")
+
+
+def stop_tree(proc):
+    if proc.poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=20)
+        proc.wait(timeout=10)
+
+
+def run_command(name, args, cwd, env, report, receipt, *, timeout=600):
+    report["stage"] = name
+    save(receipt, report)
+    print("Running", name, flush=True)
+    interactive = name == "browser"
+    read = name in ("node", "product")
+    proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=None if interactive else subprocess.DEVNULL,
+                            stdout=subprocess.PIPE if read else None if interactive else subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+    try:
+        stdout, _ = proc.communicate(timeout=timeout)
+    finally:
+        if proc.poll() is None:
+            stop_tree(proc)
+        report["commands"][name] = proc.returncode
+        save(receipt, report)
+    if proc.returncode == 130:
+        raise KeyboardInterrupt
+    require(proc.returncode == 0, f"{name} exited {proc.returncode}")
+    return stdout.decode().strip() if read else None
+
+
+def capture(repo, output, env, report, receipt, cases):
+    def run(name, *args, cwd=repo, timeout=600):
+        return run_command(name, args, cwd, env, report, receipt, timeout=timeout)
+
+    report["node"] = run("node", "node", "--version")
+    require(tuple(map(int, report["node"].removeprefix("v").split("."))) >= (22, 12, 0), "Node >=22.12.0 required")
+    run("npm", "npm.cmd", "--version")
+    git = ("git", "--no-replace-objects")
+    report["product_sha"] = run("product", *git, "rev-parse", "--verify", TARGET + "^{commit}", cwd=ROOT)
+    require(report["product_sha"] == TARGET, "wrong product commit")
+    archive = repo.parent / "product.zip"
+    run("archive", *git, "archive", "--format=zip", "-o", archive, TARGET, cwd=ROOT)
+    with zipfile.ZipFile(archive) as source:
+        require(source.comment == TARGET.encode(), "wrong archived product")
+        source.extractall(repo)
+    save(repo / "plan.json", cases)
+
+    venv = repo.parent / "venv"
+    run("venv", sys.executable, "-m", "venv", venv)
+    python = venv / "Scripts/python.exe"
+    deps = tomllib.loads((repo / "apps/api/pyproject.toml").read_text(encoding="utf-8"))["project"]["dependencies"]
+    run("dependencies", python, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
+        *deps, "PyYAML==6.0.3", "tzdata==2026.6")
+    run("admin", "npm.cmd", "install", "--prefix", "apps/admin", "--ignore-scripts", "--no-package-lock",
+        "--no-audit", "--no-fund")
+    run("build", "npm.cmd", "run", "build", "--prefix", "apps/admin")
+    require((repo / "apps/admin/dist/index.html").is_file(), "admin build missing")
+
+    env.update(PYTHONPATH=os.pathsep.join(map(str, (repo / "apps/api/src", repo, HERE))),
+               LONGHAO_ADMIN_ROOT=str(repo / "apps/admin/dist"))
+    report["stage"] = "fixture"
+    save(receipt, report)
+    server = subprocess.Popen([python, "-B", "-c", "from run_windows import serve_fixture; serve_fixture()"],
+                              cwd=repo, env=env, stdin=subprocess.PIPE,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 120
+        listener = repo / "listener.json"
+        while not listener.exists():
+            require(server.poll() is None and time.monotonic() < deadline, "Workbench fixture failed or timed out")
+            time.sleep(0.2)
+        report["origin"] = loopback(decode(listener.read_bytes()))
+        run("browser", "node", HERE / "browser.mjs", report["origin"], output, report["mode"],
+            timeout=None if report["mode"] == "manual" else 240)
+        require(server.poll() is None, "fixture stopped early")
+    finally:
+        server.stdin.close()
+        try:
+            server.wait(timeout=15)
+        finally:
+            if server.poll() is None:
+                stop_tree(server)
+            report["commands"]["fixture"] = server.returncode
+    require(server.returncode == 0, "fixture shutdown failed")
+
+
+def collect(output, mode):
+    output.mkdir(parents=True, exist_ok=False)
+    receipt = output / "receipt.json"
+    matrix_hash, cases = matrix()
+    report = dict(schema="UX4-UAT-Edge/1", target=TARGET, tool_sha=None, product_sha=None,
+                  system=platform.system(), windows=platform.version(), python=platform.python_version(),
+                  edge=None, node=None, mode=mode, origin=None, matrix_sha256=matrix_hash, browser_sha256=None,
+                  started_utc=now(), ended_utc=None, stage="preflight", outcome="running",
+                  commands=dict.fromkeys(COMMANDS), coverage=results(cases, {"checks": {}, "manual": []}),
+                  visual_review_required=True, acceptance="pending")
+    save(receipt, report)
+    code = 1
+    try:
+        preflight()
+        report["tool_sha"] = tool_revision()
+        with tempfile.TemporaryDirectory(prefix="ux4-") as work:
+            repo = Path(work) / "product"
+            repo.mkdir()
+            capture(repo, output, environment(), report, receipt, cases)
+        report.update(stage="closed", outcome="smoke_only")
+        code = 0
+    except KeyboardInterrupt:
+        report["outcome"], code = "interrupted", 130
+    except Exception as exc:
+        report["outcome"] = "failed"
+        print("Stopped at", report["stage"], str(exc) if type(exc) is ValueError else type(exc).__name__)
+    finally:
+        report["ended_utc"] = now()
+        try:
+            raw = (output / "browser.json").read_bytes()
+            report["browser_sha256"] = digest(raw)
+            browser = decode(raw)
+            report["edge"] = browser.get("edge")
+            report["coverage"] = results(cases, browser)
+            if report["commands"]["browser"] == 130:
+                report["outcome"], code = "interrupted", 130
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            if code == 0:
+                report["outcome"], code = "failed", 1
+        save(receipt, report)
+    checksum = digest(receipt.read_bytes())
+    if code == 0:
+        try:
+            inspect(output, checksum, report["tool_sha"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            report["outcome"], code = "failed", 1
+            save(receipt, report)
+            checksum = digest(receipt.read_bytes())
+    print("Receipt SHA-256", checksum)
+    print(report["outcome"], "at", report["stage"], report["commands"], "UX4-UAT pending visual review.")
+    return code
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    choice = parser.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--list", action="store_true", help="print the manual matrix offline")
+    choice.add_argument("--output", type=Path, help="new evidence directory outside the checkout")
+    parser.add_argument("--manual", action="store_true", help="keep Edge open for synthetic evidence after smoke")
+    args = parser.parse_args()
+    if args.list:
+        for key, row in matrix()[1].items():
+            print(key, row.get("frames", ""), row["check"])
+        return 0
+    output = args.output.resolve()
+    if output.is_relative_to(ROOT) or output.exists():
+        parser.error("Use a new output directory outside the repository")
+    return collect(output, "manual" if args.manual else "smoke")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

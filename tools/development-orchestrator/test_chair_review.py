@@ -5134,6 +5134,51 @@ class SupervisorMergedAcceptanceResumeTests(unittest.TestCase):
         self.assertFalse(self.runtime_log.exists(), "rejected resume wrote a Supervisor activity log")
         self.assertFalse(self.board_log.exists(), "rejected resume wrote a board activity log")
 
+    def test_supervisor_verifies_exact_full_blocker_set_and_preserves_reopened_history(self):
+        task = self.task
+        old = {"state": "reopened", "task_id": task["id"], "request_id": "historical",
+               "resolved_by": task["reviewer"], "reviewer": task["reviewer"],
+               "resolved_at": "2026-10-25T03:00:00Z", "resolution": "Repair source",
+               "candidate_generation": "previous", "candidate_sha": "e" * 40,
+               "reviewed_sha": "e" * 40, "merge_sha": "f" * 40}
+        task["acceptance_review_request"] = old
+        rows = self.board["blockers"]
+        rows.append({**rows[0], "message": "Second evidence source unavailable"})
+        self.path.write_text(json.dumps(self.board))
+        before = self.path.read_bytes()
+        fingerprint, count = supervisor.open_blocker_fingerprint(rows, task["id"])
+        for observed in (None, (fingerprint, 1), ("0" * 64, count)):
+            self.assertFalse(supervisor.apply_supervisor_merged_acceptance_resume(
+                self.config, task["id"], "Incomplete observation", verified_blockers=observed))
+            self.assert_untouched(before)
+        self.assertTrue(supervisor.apply_supervisor_merged_acceptance_resume(
+            self.config, task["id"], "Both sources reachable", verified_blockers=(fingerprint, count)))
+        board = json.loads(self.path.read_text())
+        self.assertEqual([r["status"] for r in board["blockers"]], ["resolved", "resolved"])
+        restored = board["tasks"][0]
+        self.assertEqual(restored["status"], "acceptance")
+        self.assertEqual(restored["acceptance_review_request"], old)
+        self.assertEqual(restored.get("acceptance_evidence"), task.get("acceptance_evidence"))
+        self.assertEqual(restored["merge_sha"], task["merge_sha"])
+
+    def test_reopening_never_restores_the_rejected_source_or_an_unresolved_request(self):
+        task = self.task
+        old = {"state": "reopened", "task_id": task["id"], "request_id": "historical",
+               "resolved_by": task["reviewer"], "reviewer": task["reviewer"],
+               "resolved_at": "2026-10-25T03:00:00Z", "resolution": "Repair source",
+               "candidate_generation": "previous", "candidate_sha": "e" * 40,
+               "reviewed_sha": "e" * 40, "merge_sha": "f" * 40}
+        for drift in ({"state": "pending"}, {"resolved_by": task["owner"]}, {"task_id": "other"},
+                      {"resolved_at": ""}, {"resolution": ""}, {"candidate_sha": task["candidate_sha"],
+                      "reviewed_sha": task["candidate_sha"]}, {"merge_sha": task["merge_sha"]},
+                      {"candidate_generation": task["candidate_generation"]}):
+            with self.subTest(drift=drift):
+                task["acceptance_review_request"] = {**old, **drift}
+                self.assertIsNone(supervisor.merged_acceptance_resume_context(self.board, task))
+        task.pop("acceptance_review_request")
+        for name in ("dispatch_hold_reason", "non_dispatchable"):
+            self.assertIsNone(supervisor.merged_acceptance_resume_context(self.board, {**task, name: True}))
+
     def test_supervisor_route_restores_acceptance_without_github_or_identity_change(self) -> None:
         import copy
         import github_bus

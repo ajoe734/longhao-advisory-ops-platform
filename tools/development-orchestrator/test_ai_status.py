@@ -1591,6 +1591,29 @@ class MergedBlockedAcceptanceResumeTests(unittest.TestCase):
             with self.subTest(ci_basis=status):
                 self.assert_rejected("resume-blocked", status, "Mismatched basis", env=ci_env)
 
+    def test_multiple_blockers_require_count_and_exact_locked_fingerprint(self) -> None:
+        from control_plane.domain.chair_policy import open_blocker_fingerprint
+
+        rows = self.state["blockers"]
+        rows.append({**rows[0], "message": "Additional evidence needed"})
+        digest, count = open_blocker_fingerprint(rows, self.task["id"])
+        env = {**self.env, "TASK_RESUME_BLOCKER_FINGERPRINT": digest}
+        for observed in (None, "1", "02", "many"):
+            attempt = dict(env)
+            if observed is not None:
+                attempt["TASK_RESUME_OPEN_BLOCKER_COUNT"] = observed
+            self.assert_rejected("resume-blocked", "acceptance", "Not verified", env=attempt)
+        env["TASK_RESUME_OPEN_BLOCKER_COUNT"] = str(count)
+        rows[1]["message"] = "A different obligation now blocks this task"
+        self.assert_rejected("resume-blocked", "acceptance", "Stale observation", env=env)
+        rows[1]["message"] = "Additional evidence needed"
+        self.path.write_text(json.dumps(self.state))
+        self.execute("resume-blocked", "acceptance", "Both evidence sources ready", env=env)
+        result = json.loads(self.path.read_text())
+        self.assertEqual([r["status"] for r in result["blockers"]], ["resolved", "resolved"])
+        self.assertEqual(result["tasks"][0]["status"], "acceptance")
+        self.assertNotIn("acceptance_evidence", result["tasks"][0])
+
     def test_supervisor_resume_enters_acceptance_and_original_roles_record_evidence(self) -> None:
         before = copy.deepcopy(self.task)
         self.execute("resume-blocked", "acceptance", "Runtime evidence available for original keys")
