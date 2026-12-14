@@ -146,7 +146,7 @@ export function FinanceReconciliationScreen({ fetcher, search }: ScreenProps) {
         {source.statement_line ? <StatementDetails line={source.statement_line} /> : <p>無清算來源索引。</p>}
         {source.original_payment && <PaymentDetails trace={source.original_payment} />}
         {source.item.allowed_actions.includes("resolve_reconciliation_item") &&
-          <FinanceCommandForm key={source.item.id} draftKey={`resolution:${source.item.id}:${record.etag}`} label="儲存差異覆核" run={async form => {
+          <FinanceCommandForm key={`${source.item.id}:${source.item.version}`} draftKey={`resolution:${source.item.id}:${source.item.version}:${record.etag}`} label="儲存差異覆核" run={async form => {
             const paymentId = String(form.get("payment")).trim();
             await financeRequest(fetcher, path + "/resolution", {
               etag: record.etag, key: idempotencyKey("resolve_reconciliation_item"),
