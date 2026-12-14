@@ -23,6 +23,8 @@ import { RecoveryLink } from "../features/recovery/RecoveryWorkbench";
 // ------------------------------------------------------------------- M05
 const candidateStage = { received: "已收件", validating: "驗證中", accepted: "通過", quarantined: "隔離", rejected: "已拒絕" };
 
+const rejectionImpact = "停止後續候選驗證。請分別核對既有報告的簽署與發布狀態。拒絕候選無法保證停止或撤回發布。";
+
 function canReject(row: ResearchCandidate) {
   return row.state !== "rejected" && row.allowed_actions.includes("reject_research_candidate");
 }
@@ -65,7 +67,7 @@ function useCandidateRejection(api: FetchM05Api, reload: () => void, detail?: Re
     const { id, version } = candidate;
     if (!canReject(candidate) || pending.current.has(id)) return;
     if (!confirmImpact({ subject: `研究候選 ${id}`, version,
-      amount: "不適用", effective: "拒絕生效時", consequence: "拒絕此版本，停止後續候選驗證" })) return;
+      amount: "不適用", effective: "拒絕生效時", consequence: rejectionImpact })) return;
     pending.current.add(id);
     setDecisions(rows => ({ ...rows, [id]: "pending" }));
     setError(null);
@@ -127,15 +129,14 @@ export function CandidateDetailScreen(props: ScreenProps) {
   return <CandidateEvidenceScreen {...props} />;
 }
 
-// The standard inspector describes a pending publication decision. A rejected
-// candidate retains its evidence but no longer has a publication decision.
+// M05 establishes candidate status only. Linked reports have independent lifecycles.
 function RejectedEvidence({ candidate }: { candidate: ResearchCandidate }) {
   return <section aria-labelledby="pantheon-evidence-title" className="m05-panel">
     <h2 id="pantheon-evidence-title">證據檢視：{candidate.artifact_ref.external_id}</h2>
     <div role="status" data-state="terminal">
       <h3>已拒絕・版本 v{candidate.version}</h3>
       <p>候選 {candidate.id}・來源最後更新時間：<time dateTime={candidate.updated_at}>{candidate.updated_at}</time></p>
-      <p>停止後續候選驗證，不會由此候選對客戶發布。保留原始收件及證據供追查。</p>
+      <p>{rejectionImpact}保留原始收件及證據供追查。</p>
     </div>
     <p>驗證與授權旗標：{candidate.validation_failure_codes.join("、") || "無"}</p>
     <div className="m05-table-scroll">
