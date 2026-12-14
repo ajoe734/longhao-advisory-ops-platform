@@ -338,3 +338,54 @@ test("legacy reconciliation route, same-row refresh and switching rows preserve 
   await select(0);
   assert.equal(find(reason).value, "");
 });
+
+async function catalogConflict(t, action, allowed) {
+  const before = { id: "model1", portfolio_ref: "p1", portfolio_name: "合成模型", version: 1,
+    listing_state: action === "request_changes" ? "pending_product" : "pending_research",
+    integrity_codes: [], source_refs: {}, allowed_actions: [action] };
+  const now = { ...before, version: 2, listing_state: "pending_research", allowed_actions: allowed };
+  const commands = [];
+  const defaults = [];
+  let uploads = 0;
+  await mount(t, ["research_supervisor"], "/catalog", (path, init) => {
+    if (path === "/internal/platform/world/assets") return Response.json({ asset_id: "proof" + ++uploads });
+    if (path === "/catalog/portfolios") return Response.json({ items: [commands.length ? now : before] });
+    if (path === "/catalog/portfolios/model1") return Response.json(now, { headers: { ETag: '"2"' } });
+    assert.equal(path, "/catalog/portfolios/model1/reviews");
+    commands.push({ etag: init.headers.get("If-Match"), ...JSON.parse(init.body) });
+    return commands.length === 1 ? Response.json({ status: 412, detail: "stale" }, { status: 412 }) : Response.json(now);
+  });
+  window.prompt = (_, value) => { defaults.push(value); return defaults.length === 1 ? "check_source" : value; };
+  await until(() => find(".catalog-actions button"));
+  find(".catalog-actions button").click();
+  await until(() => button("比較差異"));
+  assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
+  assert.equal(button("重新套入仍有效內容"), undefined);
+  button("比較差異").click();
+  await until(() => find('[data-state="changed"] dl'));
+  return { commands, defaults, uploads: () => uploads };
+}
+
+test("catalog compares, restores only the reason and requires a fresh explicit review", async t => {
+  const { commands, defaults, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
+  assert.ok(button("重新套入仍有效內容"));
+  button("重新套入仍有效內容").click();
+  await until(() => button("退回補正"));
+  assert.equal(commands.length, 1);
+  assert.equal(uploads(), 1);
+  assert.equal(defaults.length, 1);
+  button("退回補正").click();
+  await until(() => commands.length === 2);
+  assert.equal(defaults[1], "check_source");
+  assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", evidence_ref: "proof2" });
+});
+
+test("catalog never reapplies a revoked action", async t => {
+  await catalogConflict(t, "request_changes", []);
+  assert.equal(button("重新套入仍有效內容"), undefined);
+});
+
+test("catalog never carries forward a verification", async t => {
+  await catalogConflict(t, "research_verified", ["research_verified"]);
+  assert.equal(button("重新套入仍有效內容"), undefined);
+});
