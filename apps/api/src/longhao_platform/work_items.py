@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from typing import Any, Protocol
+from typing import Any, Protocol, TypeVar
 from urllib.parse import urlencode, urlsplit
 
 import httpx
@@ -67,12 +67,15 @@ class WorkItem:
     assigned_actor_id: str | None = None
 
     pool_customer_id: str | None = None
+    review_case_id: str | None = None
 
     def public_view(self, viewer_id: str | None = None) -> dict[str, object]:
         row = asdict(self)
         row.pop("tenant_id")
         if self.pool_customer_id is None:
             row.pop("pool_customer_id")
+        if self.review_case_id is None:
+            row.pop("review_case_id")
         assigned = row.pop("assigned_actor_id")
         if assigned and viewer_id:
             row["assigned_to_other"] = assigned != viewer_id
@@ -238,19 +241,49 @@ def _aml_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
         )
 
 
-def _research_candidate_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
+def _research_candidate_items(
+    body: Mapping[str, object], reviews: Iterable[Mapping[str, object]] = (),
+) -> Iterable[WorkItem]:
+    # Neither a candidate reference alone nor a case for the same candidate
+    # proves the current relationship. Require both directions and tenant.
+    cases = {
+        (case["tenant_id"], case["candidate_id"], case["id"]): case
+        for case in reviews if all(_optional_text(case, key) for key in ("tenant_id", "candidate_id", "id"))
+    }
     for row in _page_items(body):
-        state = _text(row, "state", _text(row, "status"))
+        state = _text(row, "state")
         if state in {"superseded", "rejected", "cancelled"}:
             continue
+        tenant, candidate = _text(row, "tenant_id"), _text(row, "id")
+        linked = _optional_text(row, "review_case_id")
+        case = cases.get((tenant, candidate, linked)) if state == "accepted" else None
+        owner = review_id = None
+        reason = f"候選狀態：{state}"
+        label = "覆核資訊未提供" if linked else "待研究指派"
+        status = "ready_for_decision" if state in {"ready", "received"} else "waiting_person"
+        step = "查看候選證據"
+        if case:
+            stage = _text(case, "state")
+            reason += f"・覆核狀態：{stage}"
+            if stage in {"signed", "rejected"}:
+                status, label = "completed", "覆核已結束"
+            elif stage in {"queued", "assigned", "under_review", "revision_requested", "ready_to_sign", "stale"}:
+                review_id = linked
+                owner = _optional_text(case, "assignee_id")
+                label = owner or "待研究指派"
+                actions = case.get("allowed_actions")
+                if (owner and stage in {"assigned", "under_review", "revision_requested"}
+                        and isinstance(actions, list) and "open_servant_conversation" in actions):
+                    status, step = "in_progress", "開啟研究覆核"
+                else:
+                    step = "查看研究覆核狀態"
         yield WorkItem(
-            tenant_id=_text(row, "tenant_id"), work_item_id=f"research:{_text(row, 'id')}",
+            tenant_id=tenant, work_item_id=f"research:{candidate}",
             workspace="研究與決策", work_type="研究候選",
             title="確認研究候選與來源版本", source="Pantheon adapter",
-            subject=f"候選：{_text(row, 'id')}", reason=f"候選狀態：{state}",
-            assignee="待研究指派", due_at=_optional_text(row, "due_at"), priority="high",
-            status="ready_for_decision" if state in {"ready", "received"} else "in_progress",
-            next_step="開啟研究候選佇列並確認下一步", open_path=f"/research/candidates/{_text(row, 'id')}",
+            subject=f"候選：{candidate}", reason=reason, assignee=label, assigned_actor_id=owner,
+            due_at=_optional_text(row, "due_at"), priority="high", status=status, next_step=step,
+            open_path=f"/research/candidates/{candidate}", review_case_id=review_id,
         )
 
 
@@ -291,25 +324,29 @@ DEFAULT_SOURCES = {
 _MAX_SOURCE_PAGES = 40
 
 
+_Row = TypeVar("_Row")
+
+
 async def _read_source_pages(
-    client: httpx.AsyncClient, source: WorkItemSource, headers: dict[str, str],
-) -> Iterable[WorkItem]:
+    client: httpx.AsyncClient, endpoint: str, headers: dict[str, str],
+    project: Callable[[Mapping[str, object]], Iterable[_Row]], *, optional: bool = False,
+) -> list[_Row]:
     params: dict[str, str] = {}
-    items: list[WorkItem] = []
+    items: list[_Row] = []
     seen_cursors: set[str] = set()
     for page_number in range(_MAX_SOURCE_PAGES):
-        response = await client.get(source.endpoint, headers=headers, params=params or None)
+        response = await client.get(endpoint, headers=headers, params=params or None)
         # Source-owned ACLs decide eligibility. A revoked permission during a
         # multi-page scan makes the whole source unavailable to this request.
-        if response.status_code == 403:
-            return ()
+        if response.status_code == 403 or (optional and response.status_code == 404):
+            return []
         if not response.is_success:
             raise PlatformError(503, "WORK_ITEM_SOURCE_UNAVAILABLE", "有工作清單來源暫時無法取得，請重新載入。", retryable=True)
         try:
             page = response.json()
             if not isinstance(page, dict):
                 raise ValueError("source response was not an object")
-            items.extend(source.project(page))
+            items.extend(project(page))
             cursor = page.get("next_cursor")
             if cursor is None:
                 return items
@@ -348,7 +385,16 @@ async def list_work_items(
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     async with httpx.AsyncClient(transport=transport, base_url="http://longhao.internal") as client:
         for source in runtime.work_item_sources:
-            for item in await _read_source_pages(client, source, headers):
+            if source is DEFAULT_SOURCES["M05"]:
+                candidates = await _read_source_pages(client, source.endpoint, headers, _page_items)
+                reviews = []
+                if any(row.get("tenant_id") == tenant_id and row.get("state") == "accepted"
+                       and _optional_text(row, "review_case_id") for row in candidates):
+                    reviews = await _read_source_pages(client, "/api/v1/review-cases", headers, _page_items, optional=True)
+                projected = _research_candidate_items({"items": candidates}, reviews)
+            else:
+                projected = await _read_source_pages(client, source.endpoint, headers, source.project)
+            for item in projected:
                 if item.tenant_id == tenant_id:
                     by_id.setdefault(item.work_item_id, item)
 

@@ -117,7 +117,8 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
   return (
     <>
       <DecisionReviewOrigin key={id} fetcher={fetcher} reviewId={id} />
-      <p><button onClick={assignToMe}>指派給我</button></p>
+      {state.kind === "ready" && state.value.case.allowed_actions.includes("assign_review_case") &&
+        !state.value.case.assignee_id && <p><button onClick={assignToMe}>指派給我</button></p>}
       <ActionError error={error} />
       <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
       <ReviewCaseWorkspaceView

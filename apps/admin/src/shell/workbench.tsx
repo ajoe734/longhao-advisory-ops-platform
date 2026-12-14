@@ -28,6 +28,7 @@ export interface WorkItem {
   next_step: string;
   open_path: string;
   pool_customer_id?: string;
+  review_case_id?: string;
   correlation_reference: string | null;
   sent_at?: string | null;
   last_query_at?: string | null;
@@ -270,12 +271,16 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     setSelected(null);
     preserveWorkListContext(identityKey, next, null, order);
   };
-  const openAction = (item: WorkItem) => {
+  const openAction = (item: WorkItem, evidence = false) => {
     if (item.work_type === "company_pool" && (item.open_path === "/crm/worklists" || !canReadCompanyPool(identity))) {
       return undefined;
     }
     return () => {
       preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
+      if (!evidence && item.review_case_id) {
+        navigate("/reviews/" + encodeURIComponent(item.review_case_id));
+        return;
+      }
       if (item.open_path === "/crm/worklists" && item.work_item_id.startsWith("crm:")) {
         navigate(item.open_path + "?" + new URLSearchParams({ item: item.work_item_id.slice(4) }));
         return;
@@ -340,14 +345,15 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
             })}
           </div>
           <WorkDetails key={current.work_item_id} item={current}
+            evidence={current.review_case_id ? openAction(current, true) : undefined}
             open={openAction(current)} summary={state.value.team_summary} />
         </div>}
     </section>
   );
 }
 
-function WorkDetails({ item, open, summary }: {
-  item: WorkItem; open?: () => void; summary?: WorklistResponse["team_summary"];
+function WorkDetails({ item, open, evidence, summary }: {
+  item: WorkItem; open?: () => void; evidence?: () => void; summary?: WorklistResponse["team_summary"];
 }) {
   const other = item.status !== "completed" && item.assigned_to_other;
   const request = {
@@ -357,6 +363,7 @@ function WorkDetails({ item, open, summary }: {
   const context = <>
     <h3>本案上下文</h3>
     <p>原始來源：{item.source}</p><p>目前承辦人：{item.assignee}</p>
+    {evidence && <button type="button" onClick={evidence}>查看候選證據</button>}
     {other && <p role="status">被他人接手・請查看權責狀態，不可覆寫。</p>}
     {summary && <section className="team-summary" aria-label="團隊成效摘要">
       <strong>團隊成效摘要</strong><span>{summary.open_count} 項可見工作／{summary.unknown_external_count} 項外部結果待查</span>
