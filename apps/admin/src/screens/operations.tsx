@@ -191,12 +191,19 @@ function CompanyPoolContent({ fetcher, identity, search }: ScreenProps) {
   }, [api, customer, revision]);
   const claim = async (entry: PoolEntry, firstContactDueAt: string) => {
     try {
-      await api.claimPoolCustomer(entry.id, etagOf(entry), { salesperson_id: identity?.actor_id, first_contact_due_at: firstContactDueAt, reason_code: "pool_claim" }, idempotencyKey("claim_pool_customer"));
+      // datetime-local supplies wall time, independent of the browser's timezone.
+      const local = firstContactDueAt.length === 16 ? firstContactDueAt + ":00" : firstContactDueAt;
+      await api.claimPoolCustomer(entry.id, etagOf(entry), {
+        salesperson_id: identity?.actor_id, first_contact_due_at: local + "+08:00", reason_code: "pool_claim",
+      }, idempotencyKey("claim_pool_customer"));
       setError(null);
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} />{state.kind === "error"
+  return <><ActionError error={error} />
+    {state.kind === "ready" && state.value.some(row => row.allowed_actions.includes("claim_pool_customer")) &&
+      <p>首次聯絡期限請填台北時間（UTC+08:00）。</p>}
+    {state.kind === "error"
       ? <StatePanel kind="failed" reference={state.problem.correlation_id} retry={reload} />
       : <CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} />}
     {identity?.roles.includes("sales_supervisor") && <CompanyPoolPolicy api={api} />}</>;

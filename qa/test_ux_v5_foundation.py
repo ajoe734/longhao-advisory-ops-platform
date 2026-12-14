@@ -268,6 +268,22 @@ def test_pool_customer_across_authorized_pages(monkeypatch):
                 work, = [row for row in rows if row["subject"] == f"客戶：{target}"]
                 assert work["pool_customer_id"] == target and work["open_path"] == "/ownership/pool"
 
+        entry = second["items"][0]
+        assert not entry["allowed_actions"]  # supervisor
+        path = f"/ownership/pool-entries/{entry['id']}/claim"
+        version = f'"{entry["version"]}"'
+        body = {"salesperson_id": s.actor("sales"), "first_contact_due_at": "2027-01-02T10:30:00+08:00",
+                "reason_code": "pool_claim"}
+        s.call("sales", "POST", path, {**body, "first_contact_due_at": "2027-01-02T10:30"}, etag=version, expect=(422,))
+        s.call("sales", "POST", path, {**body, "salesperson_id": s.actor("sales-supervisor")}, etag=version, expect=(403,))
+        s.call("sales-supervisor", "POST", path, body, etag=version, expect=(403,))
+        s.call("sales", "POST", path, body, etag=version, expect=(201,))
+        rows = read(client, "sales", "/api/v1/ownership/company-pool?limit=100")["items"]
+        claimed, = [row for row in rows if row["id"] == entry["id"]]
+        assert claimed["state"] == "claimed" and claimed["claimed_by"] == s.actor("sales")
+        assert not claimed["allowed_actions"]
+        s.call("sales", "POST", path, body, etag=f'"{claimed["version"]}"', expect=(409,))
+
 
 def test_aml_work_tracks_case_actions_and_grants(monkeypatch):
     from dataclasses import replace
