@@ -8,12 +8,14 @@ from datetime import date, datetime, timedelta
 from uuid import UUID
 from pathlib import Path
 
+from product_binding import Binding, add_binding
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[3]
-TARGET = "aac0ca10cd5289f4028e986dd6cdf77168df2b08"
+MATRIX_BASE = "aac0ca10cd5289f4028e986dd6cdf77168df2b08"
 COMMANDS = ("node", "npm", "product", "archive", "venv", "dependencies", "admin", "build", "fixture", "browser")
 SMOKE = ("WB-retry", "WB-return", "WB-delivery", "WB-denied")
-FILES = ("coverage.json", "browser.mjs", "inspect_receipt.py", "run_windows.py", "test_receipt.py", "README.md",
+FILES = ("product_binding.py", "test_product_binding.py", "coverage.json", "browser.mjs", "inspect_receipt.py", "run_windows.py", "test_receipt.py", "README.md",
          "scenario_fixture.py", "test_scenario_fixture.py", "replay_scenarios.mjs", "test_scenario_replay.mjs")
 
 
@@ -42,7 +44,7 @@ def tool_revision():
         return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=ROOT, stderr=subprocess.DEVNULL)
 
     sha = git("rev-parse", "--verify", "HEAD").decode().strip()
-    require(re.fullmatch("[0-9a-f]{40}", sha) and sha != TARGET, "invalid tool revision")
+    require(re.fullmatch("[0-9a-f]{40}", sha) and sha != MATRIX_BASE, "invalid tool revision")
     for name in FILES:
         path = HERE / name
         require(path.read_bytes() == git("show", f"{sha}:{path.relative_to(ROOT).as_posix()}"),
@@ -54,7 +56,7 @@ def matrix():
     raw = (HERE / "coverage.json").read_bytes()
     spec = decode(raw)
     m = spec["manual"]
-    require(spec["product_sha"] == TARGET and tuple(spec["automatic"]) == SMOKE, "wrong coverage target")
+    require(spec["product_sha"] == MATRIX_BASE and tuple(spec["automatic"]) == SMOKE, "wrong coverage target")
     require(list(m["use_cases"]) == [f"UC-{i:02}" for i in range(1, 22)]
             and list(m["screens"]) == [f"F{i:02}" for i in range(1, 22)]
             and list(m["cross"]) == [f"X{i}" for i in range(1, 11)]
@@ -181,7 +183,7 @@ def check_replay(evidence):
         f"{key}-{view}.png" for key in ("before", "after", "midnight") for view in ("snapshot", "total")}
 
 
-def inspect(folder, receipt_sha256, tool_sha):
+def inspect(folder, receipt_sha256, binding):
     """Verify a closed set of files against the digest supplied out of band."""
     def read(name):
         path = folder / name
@@ -192,13 +194,15 @@ def inspect(folder, receipt_sha256, tool_sha):
     require(digest(raw) == receipt_sha256, "receipt digest mismatch")
     run = decode(raw)
     matrix_hash, cases = matrix()
-    require(set(run) == {"schema", "product_sha", "target", "tool_sha", "matrix_sha256", "started_utc", "ended_utc",
+    require(set(run) == {"schema", "uat_pr", "product_sha", "target", "tool_sha", "matrix_sha256", "started_utc", "ended_utc",
                          "system", "windows", "node", "python", "edge", "mode", "commands", "outcome", "stage",
                          "origin", "coverage", "browser_sha256", "visual_review_required", "acceptance"},
             "unexpected receipt fields")
-    require(run["schema"] == "UX4-UAT-Edge/1" and run["target"] == run["product_sha"] == TARGET,
+    require(run["schema"] == "UX4-UAT-Edge/2" and type(run["uat_pr"]) is int
+            and run["uat_pr"] == binding.uat_pr and run["target"] == run["product_sha"] == binding.product_sha
+            and binding.product_sha != MATRIX_BASE,
             "wrong product revision")
-    require(re.fullmatch("[0-9a-f]{40}", tool_sha) and tool_sha != TARGET and run["tool_sha"] == tool_sha
+    require(run["tool_sha"] == binding.candidate_sha
             and run["matrix_sha256"] == matrix_hash, "wrong tool or matrix")
     require(run["outcome"] == "smoke_only" and run["stage"] == "closed"
             and run["visual_review_required"] is True and run["acceptance"] == "pending", "incomplete run")
@@ -254,12 +258,15 @@ def inspect(folder, receipt_sha256, tool_sha):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_binding(parser)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--sha256", required=True, help="trusted receipt.json digest from capture console")
     args = parser.parse_args()
     try:
-        print(json.dumps(inspect(args.folder, args.sha256, tool_revision())))
+        binding = Binding(args.candidate_sha, args.product_sha, args.uat_pr)
+        binding.verify(ROOT, tool_revision())
+        print(json.dumps(inspect(args.folder, args.sha256, binding)))
         return 0
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         print("Rejected. Keep original evidence. UX4-UAT pending.", str(exc) if type(exc) is ValueError else type(exc).__name__)
