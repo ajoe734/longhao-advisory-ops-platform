@@ -69,7 +69,7 @@ function PaymentLookup({ fetcher, draft }: { fetcher: typeof fetch; draft?: bool
 
 function FinanceCommandForm({ children, label, run, draftKey, impact }: {
   draftKey?: string;
-  impact?: Parameters<typeof confirmImpact>[0];
+  impact?: Parameters<typeof confirmImpact>[0] | ((body: FormData) => Parameters<typeof confirmImpact>[0]);
   children: ReactNode; label: string; run: (body: FormData) => Promise<unknown>;
 }) {
   const [error, setError] = useState<string | null>(null);
@@ -78,7 +78,7 @@ function FinanceCommandForm({ children, label, run, draftKey, impact }: {
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const body = new FormData(event.currentTarget);
-    if (impact && !confirmImpact(impact)) return;
+    if (busy || (impact && !confirmImpact(typeof impact === "function" ? impact(body) : impact))) return;
     setBusy(true);
     setError(null);
     try {
@@ -223,7 +223,15 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
       {!needsLookup && !refund.allowed_actions.includes("approve_refund") &&
         !(refund.state === "approved" && refund.allowed_actions.includes("execute_refund")) &&
         <p>僅限具備權限且案件已進入覆核或核准階段時操作。</p>}
-      {!needsLookup && refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm key={refund.version} draftKey={`approval:${id}:${refund.version}`} label="送出覆核決定" run={async form => {
+      {!needsLookup && refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm key={refund.version} draftKey={`approval:${id}:${refund.version}`} label="送出覆核決定"
+        impact={form => ({
+          subject: `退款 ${id}・原付款 ${refund.original_payment_id}（${money(impact?.source.original_payment ?? null)}）・客戶 ${refund.customer_id}・契約 ${refund.contract_id}`,
+          version: refund.version, amount: money(refund.requested_amount),
+          effective: form.get("decision") === "approve" ? "核准於覆核成功時生效，實際退款日待 PSP 確認" : "覆核成功時生效",
+          consequence: form.get("decision") === "approve"
+            ? "核准後進入待執行，尚未退款。PSP 確認成功後才反映調帳與契約權益。"
+            : "拒絕本次退款申請，不會送交 PSP。",
+        })} run={async form => {
         await financeRequest(fetcher, path + "/approval", {
           body: { decision: form.get("decision"), reason_code: form.get("reason"), evidence_asset_ids: [form.get("evidence")] },
           key: idempotencyKey("approve_refund"), etag: record.etag,
