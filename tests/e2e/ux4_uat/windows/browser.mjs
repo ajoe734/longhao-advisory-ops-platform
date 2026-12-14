@@ -36,7 +36,7 @@ async function readiness(origin) {
   throw Error("Synthetic fixture unavailable");
 }
 
-async function smoke(page, origin, record) {
+async function smoke(page, origin, record, records) {
   const work = origin + "/api/v1/work-items";
   const visit = async role => {
     await page.goto(origin + "/admin/?as=" + role + "#/work");
@@ -81,7 +81,8 @@ async function smoke(page, origin, record) {
 
   await visit("delivery-operator");
   await filter.selectOption("unknown_external_result");
-  const unknown = page.getByRole("article").filter({ hasText: "確認訊號交付結果" });
+  const pending = page.getByRole("article").filter({ hasText: "確認訊號交付結果" });
+  const unknown = records ? pending.and(page.locator('[id="delivery:' + records.recovery.unknown[0] + '"]')) : pending;
   await unknown.waitFor();
   assert.match(await unknown.innerText(), /查詢原交付/);
   const id = await unknown.getAttribute("id");
@@ -127,7 +128,19 @@ async function scenario(page, origin, key, data) {
   }
 }
 
-async function manual(page, origin, record, scenarios) {
+async function manual(page, origin, record, scenarios, records) {
+  const guide = JSON.parse(readFileSync("instructions.json", "utf8"));
+  const visit = async (role, path) => {
+    await page.goto(origin + "/admin/?as=" + role + "#" + path);
+    assert.equal(await page.locator(".identity select").inputValue(), role);
+  };
+  const originals = new Map([
+    ["contract", ["contract-operator", "/contracts/" + records.standard.contract_id]],
+    ["checker", ["finance-checker", "/finance/refunds/" + records.finance.pending]],
+    ["refund", ["finance-operator", "/finance/refunds/" + records.finance.refund_id]],
+  ]);
+  console.log("records", JSON.stringify(records));
+  console.log("start ID | scenario contract | scenario checker | scenario refund");
   const plan = JSON.parse(readFileSync("plan.json", "utf8"));
   const recovery = "/api/v1/operations/recovery/" + scenarios.X6.signature;
   const paths = new Set([recovery, recovery + "/actions", "/api/v1/report-versions/" + scenarios.X6.version]);
@@ -144,7 +157,8 @@ async function manual(page, origin, record, scenarios) {
       if (line.trim() === "finish") return;
       const [action, id, param, extra] = line.trim().split(/\s+/);
       if (action === "scenario" && !param) {
-        await scenario(page, origin, id, scenarios);
+        if (originals.has(id)) await visit(...originals.get(id));
+        else await scenario(page, origin, id, scenarios);
         continue;
       }
       if (extra || !Object.hasOwn(plan, id) || (param && !(action === "open" && id === "F03"
@@ -154,7 +168,15 @@ async function manual(page, origin, record, scenarios) {
       }
       const item = plan[id];
       console.log(id, item.check, item.frames ?? item.path, item.role ?? "");
-      if (action === "show" || item.prototype) continue;
+      if (item.prototype) continue;
+      const task = guide[id];
+      const refs = Object.fromEntries(task.records.map(key => [key, records[key]]));
+      console.log(JSON.stringify({ id, ...task, refs }));
+      if (action === "show") continue;
+      if (action === "start") {
+        await visit(task.role, task.path.replace(":id", records.standard.suitability_assessment_id));
+        continue;
+      }
       if (action === "open" && item.path && (!item.path.includes(":") || param)) {
         await page.goto(origin + "/admin/?as=" + item.role + "#" + item.path.replace(":id", param));
         assert.equal(await page.locator(".identity select").inputValue(), item.role);
@@ -167,6 +189,8 @@ async function manual(page, origin, record, scenarios) {
             tableXY: grid ? [Math.round(grid.scrollLeft), Math.round(grid.scrollTop)] : null,
           };
         });
+        console.log(JSON.stringify({ id, action, route: new URL(page.url()).hash,
+          role: await page.locator(".identity select").inputValue(), ...pos }));
         await record(id, { ...pos, state: { capture: "captured", fail: "failed", skip: "skipped" }[action] });
       } else {
         console.log("Use open F01, open F03 <synthetic UUID> or open KPI-<metric>.");
@@ -250,12 +274,13 @@ async function main(origin, folder, mode) {
       else evidence.checks[id] = data;
       save();
     };
-    await smoke(page, origin, capture);
+    const records = mode === "manual" ? JSON.parse(readFileSync("records.json", "utf8")) : null;
+    await smoke(page, origin, capture, records);
     if (mode !== "smoke") {
       evidence.scenarios = JSON.parse(readFileSync("scenarios.json", "utf8"));
       save();
       if (mode === "manual") {
-        await manual(page, origin, capture, evidence.scenarios);
+        await manual(page, origin, capture, evidence.scenarios, records);
       } else {
         const plan = JSON.parse(readFileSync("replay.json", "utf8"));
         evidence.replay = {};

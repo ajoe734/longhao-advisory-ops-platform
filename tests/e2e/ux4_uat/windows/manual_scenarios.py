@@ -9,6 +9,11 @@ from pytest import MonkeyPatch
 from longhao_platform import synthetic_seed as seed
 from longhao_platform.app import PlatformRuntime
 from modules.legendflow_delivery.ports import FakeChannelSendPort, SendOutcome
+from qa import test_ux_v4_compliance as compliance
+from qa import test_ux_v4_catalog as catalog_qa
+from qa import test_ux_v4_profile as profile
+from qa import test_ux_v4_crm as crm
+from qa import test_ux_v4_finance as finance_qa
 from qa import test_ux_v4_uat as uat
 from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event
 from tests.e2e.ux4_uat.test_bound_receipts import bound_event, publish_and_check
@@ -45,8 +50,42 @@ def manual_workbench(records):
                        "publication_id": receipt["publication_id"]}, finance={**finance, **case},
                        support=seed.service_case(s, customer, business, answer=False))
         uat.recover_refund(s, finance["refund_id"], customer["payment_id"])
+        payment = customer["payment_id"]
+        path = "/finance/refunds/" + finance["refund_id"]
+        records["finance"]["refund_state"] = s.call("finance-operator", "GET", path).body["state"]
+        fulfillment = seed.latest_event(world, "support.service_fulfilled",
+                                        contract_service_id=customer["contract_service_id"])["payload"]
+        records["standard"].update(fulfillment)
+        trace = s.call("finance-operator", "GET", f"/finance/payments/{payment}/trace").body
+        recognition = trace["recognitions"][0]["recognition_id"]
+        body = finance_qa.refund_body(s, customer, 500, recognition=recognition, earned=500)
+        preview = s.call("finance-operator", "POST", "/finance/refunds/preview", body).body
+        draft = s.call("finance-operator", "POST", "/finance/refunds",
+                       {**body, "preview_sha256": preview["preview_sha256"]})
+        records["finance"].update(pending=draft.body["id"], preview=preview["preview_sha256"])
         records["audit"] = uat.seal_audit_sample(client)
         upgrade((s, authority, standard, customer), records)
+        records["sales"] = {}
+        for i in range(1, 8):
+            source = f"S{i:02}"
+            rows = crm.generate(s, source).body["decisions"]
+            records["sales"][source] = [r["opportunity_id"] for r in rows if r["reason"] == "assigned"]
+        material = compliance.write(client, "/materials", compliance.draft(client))
+        require(material.status_code == 201, "compliance draft")
+        records["material"] = material.json()["id"]
+        submitted = compliance.write(client, f"/materials/{records['material']}/submissions",
+                                      compliance.target(material.json()["versions"][0]), version=1)
+        require(submitted.status_code == 200, "compliance submission")
+        complaint = uat.service.open_case(s, customer["customer_id"], "complaint")
+        evidence = s.asset("合成移交").asset_id
+        uat.service.handoff(s, complaint.body["id"], complaint.etag, "compliance", evidence)
+        records["support"].update(complaint=complaint.body["id"], evidence=evidence)
+        records["registration"] = registrations(s)
+        records["catalog"] = []
+        for version in (1, 2):
+            payload = catalog_qa.catalog_snapshot(str(uuid4()), source_version=version, verified=version == 2)
+            row = catalog_qa.ingest(client, payload, f"catalog-v{version}").json()
+            records["catalog"].append({"id": row["id"], "state": row["listing_state"]})
         return {"failures": list(world.failures)}
 
     with patch.object(PlatformRuntime, "bootstrap", start), patch.object(seed, "run", populate):
@@ -74,8 +113,23 @@ def upgrade(platform, records):
                           "preceding_contract_id": customer["contract_id"],
                           "models": progress["legendflow"]["receipt"]["portfolio_refs"]}
     # A second selection must not change the effective contract on rejection.
-    with patch.object(sub, "prepare_catalog", lambda _: None):
-        sub.test_reject_upgrade(platform)
+    path = "/member/portfolio-matching"
+    view = s.call("member-a", "GET", path)
+    handoff = s.call("member-a", "POST", path + "/selection", {
+        "action": "select", "portfolio_refs": ["model-b"],
+    }, etag=view.etag).body["handoff_id"]
+    rejected = s.call("member-a", "POST", sub.APPLICATIONS, {
+        "plan_id": "model_signal", "preceding_contract_id": customer["contract_id"], "handoff_id": handoff,
+    }).body
+    signature = sub.sign(s, customer["customer_id"], rejected)
+    application = rejected["application_id"]
+    current = s.call("cms-operator", "GET", f"/applications/{application}")
+    s.call("company-acceptor", "POST", f"/applications/{application}/company-acceptance", {
+        "decision": "reject", "package_version_id": rejected["package_version_id"],
+        "customer_signature_id": signature, "reason_code": "upgrade_rejected",
+    }, etag=current.etag)
+    s.world.tick()
+    records["upgrade"].update(rejected=application, rejected_handoff=handoff)
 
 
 def intake(client, event):
@@ -95,7 +149,9 @@ def publication(s, event, code, recipient, other):
             if p["report_version_id"] == formal["id"]]
     receipt, = [r for r in s.call("delivery-operator", "GET", "/deliveries").body["items"]
                 if r["publication_id"] == pub["id"]]
-    return dict(event=event["event_id"], decision=assigned["id"], review=assigned["review_case_id"],
+    published = seed.latest_event(s.world, "publication.created", publication_id=pub["id"])["payload"]
+    return dict(signature=published["signature_id"], audience=published["audience_snapshot_id"],
+                recommendation=formal["recommendation_version_ids"][0], event=event["event_id"], decision=assigned["id"], review=assigned["review_case_id"],
                 version=formal["id"], reviews=[r["id"] for r in formal["reviews"]],
                 bundle=formal["bundle_manifest_sha256"], publication=pub["id"], delivery=receipt["id"],
                 customer=receipt["customer_id"], content=receipt["content_sha256"])
@@ -123,7 +179,17 @@ def extend(s, records):
     missing = action(client, taken, "request_evidence")
     require(missing.json()["state"] == "needs_evidence", "return to source")
     records["return"] = missing.json()["id"]
+    draft_path = intake(client, dict(model, event_id=str(uuid4())))
+    taken = action(client, client.get(draft_path, headers=identity()), "take")
+    received = action(client, taken, "supplement")
+    assigned = action(client, received, "assign_research", actor="research-supervisor",
+                      analyst_id=s.actor("analyst"))
+    records["draft"] = assigned.json()["review_case_id"]
     scroll(s, records)
+    payment = records["standard"]["payment_id"]
+    s.call("finance-operator", "POST", "/aml/payment-referrals", {"original_payment_id": payment})
+    aml, = s.call("aml-officer", "GET", f"/aml/cases?reference={payment}").body["items"]
+    records["aml"] = aml["id"]
     require(not s.world.failures, "manual event relay failed")
 
 
@@ -141,7 +207,28 @@ def scroll(s, records):
                                   title=f"合成捲動研究 {index + 1}")
     rows = s.call("delivery-operator", "GET", "/deliveries").body["items"]
     ids = {r["publication_id"]: r["id"] for r in rows}
-    require(len(set(keys)) == 12, "scroll cohort")
+    require(len(set(keys)) == 12, f"scroll cohort {len(keys)}")
     channel.seed_accepted(keys[0], "synthetic-original-message")
     records["recovery"] = {"recoverable": ids[keys[0].split(":")[0]],
                            "unknown": [ids[key.split(":")[0]] for key in keys[1:]]}
+
+
+def registrations(s):
+    records = []
+    for i in range(2):
+        proof = profile._register_legendflow_proof(s.client.app.state.runtime, subject=f"uat-registration-{i}",
+                                                  email="uat-duplicate@synthetic.invalid")
+        identifier = str(uuid4())
+        endpoint = "/webhooks/legendflow/registrations"
+        event = profile._registration(identifier, 1, "unsubmitted", proof_ref=proof)
+        first = s.call("legendflow-adapter", "POST", endpoint, event).body
+        customer = first["customer_id"]
+        require(s.call("legendflow-adapter", "POST", endpoint, event).body["customer_id"] == customer, "replay")
+        records.append({"registration": identifier, "customer": customer})
+        if i == 0:
+            answer = profile._asset(s.client, customer, "合成答案", "synthetic answers")
+            file = profile._asset(s.client, customer, "合成附件", "synthetic attachment")
+            event = profile._registration(identifier, 2, "submitted", proof_ref=proof, customer_id=customer,
+                                          answer=answer, attachment=file, readable=False)
+            s.call("legendflow-adapter", "POST", endpoint, event)
+    return records

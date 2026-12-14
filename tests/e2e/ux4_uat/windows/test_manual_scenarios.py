@@ -7,7 +7,7 @@ import pytest
 
 from longhao_platform.synthetic_seed import Seeder
 from longhao_platform.synthetic_world import existing_world
-from manual_scenarios import extend, manual_workbench
+from manual_scenarios import manual_workbench
 from scenario_fixture import prepare
 
 
@@ -20,10 +20,9 @@ def manual():
         with manual_workbench(records), patch("uvicorn.run") as listen:
             runpy.run_path(script, run_name="__main__")
         app, = listen.call_args.args
-        prepare(app)
+        records.update(prepare(app, records))
         with TestClient(app) as client:
             s = Seeder(client, existing_world(app.state.runtime))
-            extend(s, records)
             yield s, records
 
 
