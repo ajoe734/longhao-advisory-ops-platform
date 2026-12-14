@@ -149,7 +149,7 @@ async function mount(t, roles, path, respond, activeRoles = [roles[0]]) {
   const actors = roles.map(key => ({ key, actor_id: key, roles: key === roles[0] ? activeRoles : [key], label: key, authorization: key }));
   globalThis.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ status: "ready",
-      modules: ["M05", "M06", "M10", "M11", "M14"].map(module_id => ({ module_id, status: "loaded" })) });
+      modules: ["M04", "M05", "M06", "M10", "M11", "M14"].map(module_id => ({ module_id, status: "loaded" })) });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: actors });
     return respond(url.replace("/api/v1", ""), init);
   };
@@ -588,5 +588,36 @@ for (const outcome of ["gone", "403", "404", "drift", "repeat"]) {
     await until(() => find('[role="alert"], [data-state="failed"]') || document.body.textContent.includes("此客戶已不在公司名單"));
     assert.equal(reads, 2);
     assert.equal(find(".m11-panel tbody"), null);
+  });
+}
+
+for (const [role, status, allowed, step] of [
+  ["aml_officer", "in_progress", ["add_aml_case_action"], "調查受限案件"],
+  ["internal_auditor", "waiting_person", [], "唯讀查閱受限案件"],
+  ["aml_supervisor", "ready_for_decision", ["decide_aml_case"], "覆核並核決受限案件"],
+]) {
+  test("AML decision filter and original case for " + role, async t => {
+    const work = { ...item, work_item_id: "aml:case2", work_type: "受限例外", status, next_step: step,
+      title: "AML 受限案件", assigned_to_other: false, open_path: "/aml/cases/case2" };
+    const requests = [];
+    await mount(t, [role], "/work", url => {
+      requests.push(url);
+      if (url === "/work-items") return Response.json({ items: [work] });
+      return Response.json({ id: "case2", state: "open", version: 1, allowed_actions: allowed,
+        screenings: [], third_party_payments: [], actions: [], restricted_evidence_ids: [] }, { headers: { ETag: '"1"' } });
+    });
+    await until(() => find("article"));
+    assert.ok(find("article").textContent.includes(step));
+    change(".worklist-controls select", "ready_for_decision");
+    const decide = role === "aml_supervisor";
+    await until(() => find(".worklist-controls select").value === "ready_for_decision");
+    assert.equal(document.querySelectorAll(".work-items article").length, decide ? 1 : 0);
+    if (!decide) change(".worklist-controls select", "all");
+    await until(() => find(".work-actions button"));
+    find(".work-actions button").click();
+    await until(() => find("#aml-case-detail-title"));
+    assert.deepEqual(requests, ["/work-items", "/aml/cases/case2"]);
+    assert.equal(Boolean(button("核定解除")), decide);
+    assert.equal(Boolean(button("送出調查作業")), role === "aml_officer");
   });
 }

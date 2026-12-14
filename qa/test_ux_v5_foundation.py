@@ -267,3 +267,68 @@ def test_pool_customer_across_authorized_pages(monkeypatch):
                 target = page["items"][0]["customer_id"]
                 work, = [row for row in rows if row["subject"] == f"客戶：{target}"]
                 assert work["pool_customer_id"] == target and work["open_path"] == "/ownership/pool"
+
+
+def test_aml_work_tracks_case_actions_and_grants(monkeypatch):
+    from dataclasses import replace
+    from datetime import timedelta
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+    from longhao_platform.synthetic_seed import Seeder, onboard_customer, seed_configuration
+    from longhao_platform.synthetic_world import existing_world
+    from modules.aml_cft.domain import ActorContext
+    from qa.test_ux_v4_aml import TwoTenantAuthenticator, auth, case_action, decision, post_callback
+
+    class MakerAuthenticator(TwoTenantAuthenticator):
+        _principals = {**TwoTenantAuthenticator._principals, "Bearer synthetic-maker": replace(
+            PERSONAS_BY_KEY["aml-officer"].principal(), roles=frozenset({"aml_officer", "aml_supervisor"}))}
+
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=MakerAuthenticator())
+    with TestClient(create_app(runtime)) as client:
+        s = Seeder(client, existing_world(runtime))
+        review = onboard_customer(s, seed_configuration(s), "member-b", "合成調查乙", "+886900000102",
+                                  stop_after="screening")
+        hit = post_callback(s, review["screening_id"], "possible_match")
+        case, = s.call("aml-officer", "GET", "/aml/cases").body["items"]
+        path = "/aml/cases/" + case["id"]
+
+        def work(headers):
+            response = client.get("/api/v1/work-items", headers=headers)
+            assert response.status_code == 200
+            return [row for row in response.json()["items"] if row["work_item_id"].startswith("aml:")]
+
+        assert not work(auth("internal-auditor"))
+        assert not work(auth("aml-supervisor", other_tenant=True))
+        s.service("M04", "service").grant_case_read(
+            ActorContext(s.world.tenant_id, s.actor("aml-supervisor"), frozenset({"aml_supervisor"})),
+            case["id"], s.actor("internal-auditor"), reason_code="synthetic_review", expires_at=s.now + timedelta(hours=1),
+        )
+        projected = {}
+        for actor, actions, step in (
+            ("aml-officer", ["add_aml_case_action"], "調查"),
+            ("internal-auditor", [], "唯讀"),
+            ("aml-supervisor", ["decide_aml_case"], "核決"),
+        ):
+            source, = s.call(actor, "GET", "/aml/cases").body["items"]
+            assert source["allowed_actions"] == actions == s.call(actor, "GET", path).body["allowed_actions"]
+            row, = work(auth(actor))
+            projected[actor] = (row["status"], step in row["next_step"])
+            assert row["open_path"] == path
+            assert all(raw not in str(row) for raw in (hit.asset_id, review["customer_id"], "possible_match"))
+
+        assert projected == {
+            "aml-officer": ("in_progress", True), "internal-auditor": ("waiting_person", True),
+            "aml-supervisor": ("ready_for_decision", True),
+        }
+        note = s.asset("synthetic investigation", classification="aml_restricted")
+        maker = {"Authorization": "Bearer synthetic-maker"}
+        assert work(maker)[0]["status"] == "ready_for_decision"
+        escalated = case_action(s, case["id"], s.call("aml-officer", "GET", path).etag, "escalate", note.asset_id)
+        assert work(maker)[0]["status"] == "in_progress"
+        decision(s, case["id"], escalated.etag, "approve", note.asset_id)
+        closed, = work(auth("aml-supervisor"))
+        assert closed["status"] == "completed" and "結案" in closed["next_step"]
