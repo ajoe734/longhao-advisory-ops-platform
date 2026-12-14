@@ -135,6 +135,33 @@ try {
     assert.equal(await sort.inputValue(), "priority");
     await screenshot("restored-workbench");
 
+    // A same-identity refresh must keep the live row or text selection, including during the GET.
+    for (const field of [row, search, page.locator(".workspace-nav a").last()]) {
+      const release = Promise.withResolvers();
+      await page.route("**/api/v1/work-items", async route => {
+        await release.promise;
+        await route.continue();
+      }, { times: 1 });
+      await field.focus();
+      if (field === search) {
+        await page.keyboard.press("Home");
+        await page.keyboard.press("Shift+ArrowRight");
+      }
+      const focused = await page.evaluateHandle(() => document.activeElement);
+      try {
+        await page.locator(".worklist-controls button").evaluate(button => button.click());
+        await page.locator('.work-layout[aria-busy="true"]').waitFor();
+        await opener.evaluate(button => button.click());
+        assert.ok(await focused.evaluate(node => node === document.activeElement));
+      } finally {
+        release.resolve();
+      }
+      await page.locator('.work-layout[aria-busy="false"]').waitFor();
+      assert.ok(await focused.evaluate(node => node === document.activeElement));
+      if (field === search) assert.deepEqual(await search.evaluate(node => [node.selectionStart, node.selectionEnd]), [0, 1]);
+      await focused.dispose();
+    }
+
     // Hold the real work-items GET until the user has acted on the loading view.
     for (const key of ["Shift+Tab", "PageDown"]) {
       await opener.focus();

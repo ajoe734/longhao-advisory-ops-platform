@@ -1,7 +1,7 @@
 import { useCandidateDecisions } from "../screens/candidateDecisions";
 import { INBOX_PATH } from "../features/decision/view";
 import { ActionBar, StatePanel } from "./states";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { navigate, type DevIdentity } from "./runtime";
 
 export interface WorkspaceLink {
@@ -50,7 +50,7 @@ type Sort = "source" | "due" | "priority";
 type Filter = "mine" | "overdue" | "all" | "ready_for_decision" | "waiting_external" | "blocked" | "unknown_external_result" | "completed";
 type ViewState =
   | { kind: "loading" }
-  | { kind: "ready"; value: WorklistResponse }
+  | { kind: "ready"; value: WorklistResponse; refreshing?: boolean }
   | { kind: "denied"; reference: string }
   | { kind: "failed"; reference: string };
 
@@ -216,10 +216,11 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const reload = () => setRequest(value => value + 1);
   const { decisions } = useCandidateDecisions(reload);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!identity) return;
     const controller = new AbortController();
-    setState({ kind: "loading" });
+    // App keys the workbench by identity. Keep this session's controls and keyed rows mounted.
+    setState(previous => previous.kind === "ready" ? { ...previous, refreshing: true } : { kind: "loading" });
     readWorkItems(fetcher, controller.signal)
       .then((value) => {
         if (controller.signal.aborted) return;
@@ -305,6 +306,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     previous={snapshot && { at: dueAt(snapshot.at), content: <ul>{snapshot.items.filter(matching).map(item =>
       <li key={item.work_item_id}>{item.title}・{item.assignee}・{statusLabel(item.status)}</li>)}</ul> }} />;
 
+  const refreshing = state.refreshing ?? false;
   const visible = state.value.items.filter(matching);
   if (sort === "priority") visible.sort((a, b) => priority[a.priority] - priority[b.priority]);
   if (sort === "due") visible.sort((a, b) =>
@@ -323,7 +325,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
         <label>排序<select value={sort} onChange={e => update(filter, e.target.value as Sort, query)}>
           <option value="source">原始順序</option><option value="due">期限先後</option><option value="priority">優先序</option>
         </select></label>
-        <span aria-live="polite">{visible.length} 項工作・資料更新 {updated}</span>
+        <span aria-live="polite">{refreshing && "更新中，暫停開啟工作・"}{visible.length} 項工作・資料更新 {updated}</span>
         <button type="button" onClick={reload}>更新清單</button>
       </div>
       {[...decisions].map(([id, decision]) => {
@@ -339,7 +341,12 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
       })}
       {!current ? <StatePanel kind="empty" scope={filters[filter] + (query ? "・" + query : "")}
         updated={updated} clear={() => update("all", "source", "")} /> :
-        <div className="work-layout">
+        <div className="work-layout" aria-busy={refreshing} aria-disabled={refreshing}
+          onClickCapture={event => {
+            if (!refreshing) return;
+            event.preventDefault();
+            event.stopPropagation();
+          }}>
           <div className="work-items" aria-label="角色工作清單">
             {visible.map(item => {
               const open = openAction(item);

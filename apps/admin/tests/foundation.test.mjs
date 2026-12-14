@@ -1121,7 +1121,9 @@ test("M cross-entry success must reauthorize detail before showing evidence", as
 });
 
 for (const outcome of ["success", "conflict", "slow", "switch"]) {
-  test("P worklist return during rejection " + outcome, async t => {
+  for (const focus of ["success", "conflict"].includes(outcome) ? ["search", "nav", "row"] : ["none"])
+  test("P worklist return during rejection " + outcome + " " + focus, async t => {
+    const refresh = Promise.withResolvers();
     const post = Promise.withResolvers(), oldRead = Promise.withResolvers();
     const writes = [], reads = [];
     let row = received;
@@ -1131,6 +1133,7 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
         reads.push(actor);
         const items = row === rejected || actor === "analyst" ? [] :
           [{ ...researchItem, reason: row.state, status: "ready_for_decision" }];
+        if (reads.length === 3 && focus !== "none") await refresh.promise;
         if (reads.length === 2 && outcome === "slow") await oldRead.promise;
         return Response.json({ items });
       }
@@ -1162,7 +1165,29 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
       change(".identity select", "analyst");
       await until(() => reads.includes("analyst") && find('[data-state="empty"]'));
     }
+    const search = find(".worklist-controls input");
+    if (focus === "search") {
+      search.focus();
+      change(".worklist-controls input", "Pantheon");
+      search.setSelectionRange(2, 6);
+    }
+    if (focus === "nav") find(".workspace-nav a").focus();
+    if (focus === "row") assert.equal(document.activeElement.id, "research:c1");
+    const focused = document.activeElement;
     post.resolve();
+    if (focus !== "none") {
+      await until(() => reads.length === 3);
+      find(".work-item > button")?.click();
+      find(".work-actions button")?.click();
+      await delay(30);
+      const kept = document.activeElement === focused;
+      refresh.resolve();
+      await delay(60);
+      assert.equal(location.hash, "#/work");
+      assert.ok(kept, "focus lost during refresh");
+      if (focus !== "row" || outcome === "conflict") assert.ok(document.activeElement === focused);
+      if (focus === "search") assert.deepEqual([search.value, search.selectionStart, search.selectionEnd], ["Pantheon", 2, 6]);
+    }
     if (outcome === "switch") {
       await delay(100);
       assert.deepEqual(reads, ["analyst_reviewer", "analyst_reviewer", "analyst"]);
@@ -1241,7 +1266,7 @@ for (const timing of ["committed", "late", "queue", "denied", "failed"]) {
       row = rejected;
       button("查詢原筆").click();
     }
-    await until(() => document.body.textContent.includes("已拒絕"));
+    await until(() => find('[data-state="terminal"]')?.textContent.includes("已拒絕"));
     assert.doesNotMatch(document.body.textContent, /操作失敗|結果未知|他人已修改/);
     location.hash = "#/work";
     await until(() => find(".worklist-controls"));
