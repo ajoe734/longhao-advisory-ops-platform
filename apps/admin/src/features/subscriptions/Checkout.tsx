@@ -1,7 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { ActionError, describe } from "../../screens/common";
 import { idempotencyKey, navigate } from "../../shell/runtime";
-import { request, type MatchingChoice, type Plan, type Progress } from "./api";
+import { request, SubscriptionApiError, type MatchingChoice, type Plan, type Progress } from "./api";
 
 const interval = { month: "月", year: "年", one_time: "次" };
 const matchingPath = "/member/portfolio-matching";
@@ -13,6 +13,8 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
   const [matching, setMatching] = useState<{ value: MatchingChoice; etag: string } | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [precedingError, setPrecedingError] = useState<string | null>(null);
+  const precedingInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState<{ request: string; key: string } | null>(null);
 
@@ -26,13 +28,27 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
     return () => { active = false; };
   }, [fetcher]);
 
+  useLayoutEffect(() => {
+    const input = precedingInput.current;
+    if (busy || !precedingError || !input) return;
+    // Disabling the fieldset can leave focus on BODY. Respect moves to another form.
+    if (document.activeElement !== document.body && !input.form?.contains(document.activeElement)) return;
+    input.focus({ preventScroll: true });
+    document.getElementById("preceding-contract-error")?.scrollIntoView?.({ block: "center" });
+  }, [busy, precedingError]);
+
   const execute = async (action: () => Promise<void>) => {
     setBusy(true);
     setError(null);
+    setPrecedingError(null);
     try {
       await action();
     } catch (failure) {
-      setError(describe(failure));
+      if (failure instanceof SubscriptionApiError && failure.field === "preceding_contract_id") {
+        setPrecedingError(failure.message);
+      } else {
+        setError(describe(failure));
+      }
     } finally {
       setBusy(false);
     }
@@ -43,6 +59,7 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
     setSelected([]);
     setMatching(null);
     setError(null);
+    setPrecedingError(null);
     if (plan.plan_id === "model_signal") {
       void execute(async () => setMatching(await request<MatchingChoice>(fetcher, matchingPath)));
     }
@@ -98,7 +115,12 @@ export function Checkout({ fetcher, member }: { fetcher: typeof fetch; member: b
     {choice && <form onSubmit={submit} className="panel">
       <h3>訂閱申辦 · {choice.title}</h3>
       <fieldset disabled={busy}>
-        <label>原契約 ID（僅升級填寫） <input value={preceding} onChange={event => setPreceding(event.target.value)} /></label>
+        <label>原契約 ID（僅升級填寫）
+          <input ref={precedingInput} value={preceding} aria-invalid={!!precedingError}
+            aria-describedby={precedingError ? "preceding-contract-error" : undefined}
+            onChange={event => { setPreceding(event.target.value); setPrecedingError(null); setError(null); }} />
+        </label>
+        {precedingError && <p id="preceding-contract-error" role="alert" className="action-error">{precedingError}</p>}
         {choice.plan_id === "model_signal" && matching && <section>
           {matching.value.handoff_id ? <>
             <p>模型選擇已確認 · {matching.value.handoff_id}</p>

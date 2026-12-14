@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { navigate, type DevIdentity } from "./runtime";
 
 export interface WorkspaceLink {
@@ -161,7 +161,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const [filter, setFilter] = useState<Filter>(initialContext.filter);
   const [state, setState] = useState<ViewState>({ kind: "loading" });
   const [request, setRequest] = useState(0);
-  const restored = useRef(false);
+  const restoreConsumed = useRef(false);
 
   useEffect(() => {
     if (!identity) return;
@@ -177,16 +177,32 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     return () => controller.abort();
   }, [fetcher, identity, request]);
 
-  useEffect(() => {
-    if (state.kind !== "ready" || restored.current || !initialContext.focusId) return;
-    restored.current = true;
-    const focusId = initialContext.focusId;
-    const timer = window.setTimeout(() => {
-      document.getElementById(focusId)?.focus({ preventScroll: true });
+  useLayoutEffect(() => {
+    if (!initialContext.focusId || restoreConsumed.current) return;
+    if (state.kind === "ready") {
+      restoreConsumed.current = true;
+      document.getElementById(initialContext.focusId)?.focus({ preventScroll: true });
       window.scrollTo({ top: initialContext.scrollY, behavior: "auto" });
-    });
-    return () => window.clearTimeout(timer);
-  }, [initialContext, state]);
+      return;
+    }
+
+    // The shorter loading view can clamp the detail scroll position and queue a
+    // scroll event. Only a change from this layout (or fresh input) cancels return.
+    const startY = window.scrollY;
+    const cancel = () => { restoreConsumed.current = true; };
+    const onScroll = () => { if (window.scrollY !== startY) cancel(); };
+    const onKey = (event: KeyboardEvent) => {
+      if (["Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) cancel();
+    };
+    const controller = new AbortController();
+    const options = { capture: true, passive: true, signal: controller.signal };
+    window.addEventListener("focusin", cancel, options);
+    window.addEventListener("keydown", onKey, options);
+    window.addEventListener("wheel", cancel, options);
+    window.addEventListener("touchmove", cancel, options);
+    window.addEventListener("scroll", onScroll, options);
+    return () => controller.abort();
+  }, [initialContext, state.kind]);
 
   const updateFilter = (next: Filter) => {
     setFilter(next);

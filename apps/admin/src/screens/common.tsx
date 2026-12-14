@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { navigate, type DevIdentity } from "../shell/runtime";
 
 export interface ScreenProps {
@@ -14,18 +14,33 @@ export type Screen = (props: ScreenProps) => ReactNode;
 /** Detail screens reached without an id: look one up instead of showing an empty page. */
 export function IdLookup({ label, base, hint }: { label: string; base: string; hint?: string }) {
   const [value, setValue] = useState("");
+  const input = useRef<HTMLInputElement>(null);
+  const [emptyAttempts, setEmptyAttempts] = useState(0);
+  const empty = emptyAttempts > 0;
+  const errorId = useId();
+  useLayoutEffect(() => {
+    if (!emptyAttempts) return;
+    input.current?.focus({ preventScroll: true });
+    document.getElementById(errorId)?.scrollIntoView?.({ block: "center" });
+  }, [emptyAttempts, errorId]);
+
   const submit = (event: FormEvent) => {
     event.preventDefault();
-    if (value.trim()) navigate(`${base}/${encodeURIComponent(value.trim())}`);
+    if (!value.trim()) return setEmptyAttempts(count => count + 1);
+    navigate(`${base}/${encodeURIComponent(value.trim())}`);
   };
   return (
     <section className="panel">
       <h3>輸入{label}</h3>
       {hint && <p>{hint}</p>}
       <form onSubmit={submit} className="lookup">
-        <label>{label}<input value={value} onChange={(event) => setValue(event.target.value)} placeholder="UUID" /></label>
+        <label>{label}
+          <input ref={input} value={value} placeholder="UUID" aria-invalid={empty} aria-describedby={empty ? errorId : undefined}
+            onChange={(event) => { setValue(event.target.value); setEmptyAttempts(0); }} />
+        </label>
         <button type="submit">開啟</button>
       </form>
+      {empty && <p id={errorId} role="alert" className="action-error">請輸入{label}。</p>}
     </section>
   );
 }

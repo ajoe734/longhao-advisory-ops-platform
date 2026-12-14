@@ -2,6 +2,42 @@
 
 **同一合成租戶的標準履約、付費模型及 M02 親帶投組已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
 
+## UX4-UAT-DEV-5 同租戶操作與回件（2026-12-14，待 Windows 實測）
+
+本開發卡接回 [#110](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/110) 的 B 欄。保留 UX4-UAT 的 acceptance、原候選 C `5d0f70c4e5bf73352ee1746b130fc49dc819d8e0` 及合併 M `75e3df8f636dfa355284285b9e87bb806c9e128a`。以 M 核對三筆 WIP `25fdde4`、`203cdce`、`5e47be9`，在 `6b60c9d` 合入指定分支。開發基準為 `35c14c1d2a38e59d2cd08e549b6ef04e1e72f00d`。只變更本報告及 [Windows 工具目錄](../tests/e2e/ux4_uat/windows/README.md)，無產品、API／事件契約、migration、RBAC、CI 或外部專案變更。
+
+### #110 原件核對
+
+核對 Windows worker 原報告 SHA-256 `3483820d9dd2c9c01ee2973f555b04bc003c2c0580f319a9f9f7c469e1b9117a`、B 報告 `ab6a169fe63e2a482e72363f259da473f19eb689b4045cd81f13c9f294291803`。用原 PR/C/M、各包可信摘要、未變更的 Binding.verify 與 inspect_receipt.inspect 離線重核。三包均為 Edge/2，各 4 項煙霧檢查，均保持 pending。逐包原始 not_run 保留。
+
+|原包|receipt.json SHA-256|人工圖／不同產品 ID|該輪 not_run|
+|---|---|---|---|
+|replay（16 步）|`7fd5cdf9c8f074aa27f316c63614a634aace1d3dbb2cf9f0bc89969b557a46bb`|0／0|390|
+|manual-01|`ffd673adda2eff5f43cb322204203a2adb6dfe9991c7f24668e2a8b78d01844b`|60／43|347|
+|desk-b|`9e7e675669da56576f562d85874314921c362d0e9f48f98541adb6b2f27dd3d3`|9／4|386|
+
+[產品操作矩陣](../tests/e2e/ux4_uat/windows/manual_matrix.json) 的 capture_110 逐 ID 對應原回件。兩輪 47 個有圖 ID 僅供找圖，另 112 項缺圖。159 項均須按同版同輪原件證明實際操作、畫面與回執。不同輪的 synthetic ID 不相接。原型 231 項仍為 not_run，需另由既有獲准的 Present 工作階段逐一點驗。#111 UI-18 排版、#112 F20 焦點、#113 F10 格式、#114 F01 焦點、#115 F05 編碼由原修復卡各自留證，本卡不代驗或改判。
+
+### 操作缺口與離線證據
+
+下列程式與回歸位於 `tests/e2e/ux4_uat/windows/`。參照 [逐案步驟與限制](../tests/e2e/ux4_uat/windows/README.md#ux4-uat-dev-5-同租戶操作順序)。公司核定與外部輸入均使用既有合成替身，真實核定另驗。API 走 TestClient 與正式命令，沿用既有 QA helper。未在 VM 啟動 listener、Edge、PG 或外部服務。
+
+|#110 觸發情境／驗收|正式路徑與修正版檢查|仍欠操作與邊界|
+|---|---|---|
+|F01 缺退回及異人轉派|run_windows.build_fixture 共用 serve-workbench 入口。manual_workbench 保留 12 筆已完成工作，test_service_return_and_assignment 走 M13 草稿自核 403、異人退回、主管指派法遵及原承辦結案 403。|ServiceFulfillmentWorkbench 退回與指派、返回後移焦及按鍵順序。|
+|F03 403、F10 無模型、UC-15 原約讀取 403|upgrade 用 CompanyAuthorityFixture 與 M03 合成輸入。test_matching_and_contract 核對評估、兩筆相容月價、排除與待確認、應付 2400、原約到生效新約及另案拒絕。業務查匹配 403、財務查契約 403、契約作業員讀原約有效。|MatchingScreen、Checkout、ProgressPanel 實機選擇、補件、無匹配與同步延遲。公司能力、價格與正式政策待核。|
+|UC-05 去重、隔離及重驗|intake 對相同原始事件查 duplicate，異雜湊隔離 409。test_research_access_and_return 由主管保留原文，一般分析師遭拒，另案退來源再重開。|決策清單選原事件、持倉差異及兩條時間線。|
+|F05 只到草稿，UC-08 僅有快照|publication 串接 publish_and_check、M07 兩名覆核者、假簽驗、自動 M08 與逐人 M09。test_delivery_receipt_and_signed_audience 在 `a125f04` 加此測試時因 delivered_at 為空失敗（1），`86dd4d3` 加 delivered_receipt，合成送達重放後一筆、未讀，核對簽署檔、政策與受眾快照摘要。甲乙互讀 403。|獨立稿件雙審與重簽流程、取消、更正、撤回、多戶撤權、合資格人員及正式外部簽章與通路。|
+|F15 只到試算，UC-21／F20 未知未解除、無長清單|test_original_refund 查原付款、3000 案回執及分錄。test_pending_checker_and_service 查 500 案試算後異人核准、僅退款服務執行一次、逾時查原交覆核員。scroll 建 12 筆未知交付，test_handoff_lookup 驗未查交接 409、越權 403、原件仍未知及另一原件恢復。|500 仍未知。交付仍同角色交接。需實測原列焦點、失效篩選、頁面及表格實際位移。獎金沖回另驗。|
+|三服務鏈與業務、財控兩流程|test_refs 解析 159 個 start_ref，對照同租戶角色與甲原約、履約、商機及付款，另列乙專屬授權。test_manual_preserves_replay_scenarios 重驗 X6 撤權及台北日界。test_referral_last 最後才轉介原付款。|五流程均待同輪桌面逐步證明。S01–S07 分派不可替代甲原商機，乙採納回報不可代替另一決策。成熟 cohort、費率、AML 命中與制度核定缺口照原表。|
+|防混輪、錯版、假通過|test_product_binding、test_receipt 及 test_manual_index_rejects_mixed_runs 對照雙 SHA、PR、時間、原件、實際拍攝順序、圖檔與摘要。額外索引不修改 Edge/2。test_uncommitted_manual_inputs_rejected 核對新增三個 Git 物件。|控制台摘要須獨立交接。圖片內容、實際操作者及原件符合性由人工複核。|
+
+開發驗證指令見 [README](../tests/e2e/ux4_uat/windows/README.md#開發驗證)，本卡最終完整 SHA 與同版結果以 dev PR 及 handoff 為準。上輪 worker 完整 pytest 輸出無法取回。接手版 `6b60c9d` 重跑 Windows 目錄 30 passed（0）。`86dd4d3` 新增客服測試曾誤引用模型變數，`f38bfcf` 移除該段，客服與送達兩項重跑通過（0）。`f22aab7` 重跑 Windows 目錄 34 passed（0）。`71e7d37` 新增工具檔異動拒收，原收據 14、版本 4、Node 重播 4、兩檔 Node 語法與 390 列清單均退出 0。Starlette TestClient 有 httpx 棄用警告。
+
+`71e7d37` 擴大回歸涵蓋 Windows 工具、三服務鏈與 QA 合成案例。從 repo 根目錄執行 `PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -p no:cacheprovider --tb=short -q tests/e2e/ux4_uat qa/test_ux_v4_uat.py`，41 項與 77 個子測試通過（0）。`python3 -B scripts/validate_docs.py` 通過（0）。
+
+本卡交 Antigravity 同版獨審與 hosted CI。合併後由 Supervisor 依下方 DEV-4 流程交回 UX4-UAT，核定含本工具的原卡新 PR／C／M 後才由授權 Windows worker 操作。待 M 實測、看圖與原卡報告後，仍須分別登錄 `operational_acceptance_sha`、`ux_v4_acceptance_report`。合成回歸不授予桌面、原型、外部接線或正式營運驗收。
+
 ## 原卡重開後的整合驗收（2026-12-14，待同版審查）
 
 Antigravity 依覆核請求 `6fc27d82ae204f7dbf5bc46313d511d2` 重開 [#97](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/97)。原分支合入 [#109](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/109) 的 dev `849a62d9f33a9089d61d327cd4ab333e40600cba`，整合點 `448297739f8ff23df0846aea14a417dfb4a2aea9`。以 `git diff --exit-code 849a62d9 4482977` 核對同樹（0），第一父鏈自該 dev 基準回溯含 #105、#106。本輪相對 dev 僅更新本報告，API、事件、adapter 契約與 migration 無變更。下方歷次結果各屬原版本。新候選 C 的完整 SHA、命令、退出碼和逐項結果見本輪 UX4-UAT PR 與交接。
