@@ -267,7 +267,11 @@ for (const move of ["none", "during POST", "during refresh"]) {
   test("unknown delivery lookup and handoff preserve focus: " + move, async (t) => {
     const { back, requests, keys, filters, finishAction, release, finishHandoff, releaseHandoff } = await setup(t, { filtered: true, delayAction: true });
     const search = find(".recovery-filters input");
-    const target = move === "none" ? button("返回佇列") : search;
+    const returnButton = button("返回佇列");
+    const target = move === "none" ? returnButton : search;
+    // jsdom has no layout. Verify scroll intent separately from actual Edge visibility.
+    const scroll = t.mock.fn();
+    returnButton.scrollIntoView = scroll;
     const lookup = button("查詢原始結果");
     lookup.focus();
     lookup.click();
@@ -280,6 +284,8 @@ for (const move of ["none", "during POST", "during refresh"]) {
     release();
     await until(() => find(".recovery-link"));
     const lookupFocus = document.activeElement;
+    const lookupScrolls = scroll.mock.callCount();
+    scroll.mock.resetCalls();
     assert.match(find(".recovery-detail").textContent, /已查詢原筆/);
     assert.match(find(".recovery-facts").textContent, /lookup-trace/);
 
@@ -297,6 +303,12 @@ for (const move of ["none", "during POST", "during refresh"]) {
     await until(() => !button("開啟人工核對") && find(".recovery-facts")?.textContent.includes("交付作業員") && find(".recovery-link"));
     assert.ok(lookupFocus === target && document.activeElement === target,
       "lookup focus: " + lookupFocus.tagName + ", handoff focus: " + document.activeElement.tagName);
+    if (move === "none") {
+      assert.ok(lookupScrolls > 0 && scroll.mock.callCount() > 0);
+      assert.equal(scroll.mock.calls.at(-1).arguments[0].block, "center");
+    } else if (move === "during POST") {
+      assert.equal(lookupScrolls + scroll.mock.callCount(), 0);
+    }
     assert.match(find(".recovery-detail").textContent, /已記錄交接給交付作業員/);
     assert.match(find(".recovery-facts").textContent, /lookup-trace/);
     const path = queue + "/" + row.id + "/actions?kind=delivery";
