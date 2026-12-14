@@ -700,3 +700,23 @@ def test_research_quarantine_recheck_preserves_authorized_assignment(research_pl
                      "purpose": "review"}).status_code == 201
             assert "under_review" in research_work(client, "analyst", candidate)["reason"]
     assert not world.failures
+
+
+def test_research_initial_quarantine_has_no_review(research_platform):
+    class Quarantine(CandidateSeeder):
+        def call(self, persona, method, path, body=None, **kwargs):
+            if path.endswith("/validation"):
+                super().call(persona, method, path, dict(body, evidence_access_confirmed=False), **kwargs)
+                raise CandidateReady()
+            return super().call(persona, method, path, body, **kwargs)
+
+    client, world = research_platform
+    with pytest.raises(CandidateReady):
+        publish_research(Quarantine(client, world), instrument="3017")
+    world.tick()
+    world.tick()
+    candidate, = read(client, "analyst", "/api/v1/research-candidates")["items"]
+    assert candidate["state"] == "quarantined" and candidate["review_case_id"]
+    row = research_work(client, "analyst", candidate["id"])
+    assert row["status"] == "waiting_person" and "review_case_id" not in row
+    assert "assigned_to_other" not in row and not world.failures

@@ -1187,3 +1187,70 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
     assert.deepEqual(writes, [["/research-candidates/c1/rejection", "analyst_reviewer", '"1"']]);
   });
 }
+
+for (const timing of ["committed", "late", "queue", "denied", "failed"]) {
+  test("R lost rejection response " + timing, async t => {
+    const post = Promise.withResolvers(), writes = [];
+    let row = received, reads = 0, fault;
+    await mount(t, ["analyst_reviewer", "analyst"], "/work", async (url, init) => {
+      if (url === "/work-items") {
+        reads++;
+        return Response.json({ items: row === rejected ? [] : [{ ...researchItem, status: "ready_for_decision" }] });
+      }
+      if (init.method === "POST") {
+        writes.push([init.headers.get("If-Match"), init.headers.get("Idempotency-Key")]);
+        await post.promise;
+        if (timing === "committed") row = rejected;
+        throw new TypeError("Failed to fetch");
+      }
+      if (fault) return Response.json({ status: fault, code: "read_error" }, { status: fault });
+      return Response.json(url.includes("?") ? { items: [row] } : row);
+    });
+    await until(() => find(".work-item"));
+    change(".worklist-controls select", "ready_for_decision");
+    find(".work-item > button").click();
+    await until(() => button("拒絕"));
+    window.confirm = () => true;
+    button("拒絕").click();
+    await until(() => writes.length === 1);
+    button("返回原工作清單").click();
+    await until(() => reads === 2 && find(".work-item"));
+    post.resolve();
+    await until(() => reads === 3 && button("查詢原件"));
+    if (timing === "queue") find('.workspace-nav a[href="#/research/candidates"]').click();
+    else {
+      fault = timing === "failed" ? 503 : timing === "denied" ? 403 : undefined;
+      button("查詢原件").click();
+    }
+    if (fault) {
+      await delay(100);
+      assert.doesNotMatch(document.body.textContent, /source-LMN/);
+      assert.equal(button("拒絕"), undefined);
+      fault = undefined;
+      if (timing === "failed") button("重新載入候選").click();
+      else {
+        location.hash = "#/work";
+        await until(() => button("查詢原件"));
+        button("查詢原件").click();
+      }
+    }
+    if (timing !== "committed") {
+      await until(() => timing === "queue" ? button("開啟") : find("#pantheon-evidence-title"));
+      assert.equal(Boolean(button("拒絕")), false);
+      assert.ok(find('[data-state="unknown"]'));
+      row = rejected;
+      button("查詢原筆").click();
+    }
+    await until(() => document.body.textContent.includes("已拒絕"));
+    assert.doesNotMatch(document.body.textContent, /操作失敗|結果未知|他人已修改/);
+    location.hash = "#/work";
+    await until(() => find(".worklist-controls"));
+    const count = reads;
+    button("更新清單").click();
+    await until(() => reads > count && find('[data-state="empty"]'));
+    assert.equal(Boolean(button("查詢原件")), false);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0][0], '"1"');
+    assert.ok(writes[0][1]);
+  });
+}
