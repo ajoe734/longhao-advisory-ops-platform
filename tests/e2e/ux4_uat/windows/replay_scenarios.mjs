@@ -130,8 +130,10 @@ async function revocation(page, visit, x, step) {
   const query = detail.getByRole("button", { name: "查詢原始結果" });
   const back = detail.getByRole("button", { name: "返回佇列" });
   const drill = page.getByRole("button", { name: "查看Unknown 未解時間來源", exact: true });
+  // A role switch can mount SignScreen before the new identity loads.
   const match = (path, method = "GET") => res =>
-    new URL(res.url()).pathname === path && res.request().method() === method;
+    new URL(res.url()).pathname === path && res.request().method() === method &&
+    Boolean(res.request().headers().authorization);
   async function observe(path, action) {
     const [res] = await Promise.all([page.waitForResponse(match(path)), action()]);
     return res.status();

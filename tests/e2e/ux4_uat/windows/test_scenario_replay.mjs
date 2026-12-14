@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { costs, period, recorder, revenue } from "./replay_scenarios.mjs";
+import { costs, period, recorder, replay, revenue } from "./replay_scenarios.mjs";
 
 test("Taipei snapshot, IDs, chain, times and amounts are read from displayed sources", () => {
   const payments = [{ id: randomUUID() }, { id: randomUUID() }];
@@ -47,4 +47,34 @@ test("preserve failed measurements and the last stage without serializing errors
   assert.equal(result.history.state, "failed");
   assert.ok(saved.some(item => JSON.parse(item).history?.state === "running"));
   assert.doesNotMatch(saved.join(""), /private/);
+});
+
+test("X6-disabled ignores anonymous reload responses and preserves authenticated errors", async () => {
+  const version = randomUUID();
+  const response = (status, headers) => ({
+    url: () => "http://127.0.0.1/api/v1/report-versions/" + version,
+    request: () => ({ method: () => "GET", headers: () => headers }),
+    status: () => status,
+  });
+  const locator = {
+    getByRole: () => locator, filter: () => locator, first: () => locator,
+    scrollIntoViewIfNeeded: async () => {}, isDisabled: async () => true,
+    innerText: async () => version + "（測試）",
+  };
+  for (const expected of [200, 401, 404]) {
+    const responses = [response(401, {}), response(200, {}), response(expected, { authorization: "synthetic" })];
+    const page = {
+      locator: () => locator, getByRole: () => locator,
+      waitForResponse: async match => responses.find(match),
+    };
+    const reported = [];
+    await replay(page, async key => assert.equal(key, "X6"), { midnight: { trials: [] }, X6: { version } },
+      async (key, run) => {
+        if (key === "X6-disabled") {
+          const result = await run(status => reported.push(status));
+          assert.equal(result.status, expected);
+        }
+      });
+    assert.deepEqual(reported, [expected]);
+  }
 });
