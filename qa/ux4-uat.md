@@ -2,6 +2,13 @@
 
 **同一合成租戶的標準履約、付費模型及 M02 親帶投組已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
 
+## UX4-UAT-DEV-4 新版接回方案（待 Supervisor 核定）
+
+1. 保留 #97 候選 `42e091fb0cf678e94d8e98531d78f3434486ccea`、合併 `aac0ca10cd5289f4028e986dd6cdf77168df2b08` 與全部舊包。Agy 覆核 `df650ae6c4ef49d0ba0388294495c8b8` 指出 DeliveryMonitor.tsx:47–98 桌面錯誤碼截斷、操作欄越界、Tab 未證。#105 單案與 #108 工具候選 `efa0e0f959508f11caf716594ab43d09a94e1b6a` 的舊產品補件均獨立保存。
+2. 本工具 PR 基於 #108 合併 `8d2415d09fc06c4c41f57a147981ecfef83ae4fc`，工具候選及其合併 SHA 分別見本卡 handoff 與 GitHub bus。工具合入後，Supervisor 協調原卡指定 reviewer 依 finding 對 UX4-UAT 執行 reopen，保留歷史索引。原 owner 從包含工具的 dev 更新本報告重驗範圍，另開 UX4-UAT PR 到 dev，handoff 新候選 C。Agy 同 C 獨審、CI 綠燈、bus 記錄 squash 合併 M 後才進 acceptance。此開發卡不操作原卡。
+3. Supervisor 核對原卡 candidate_sha = reviewed_sha = PR head = C、CI、PR merged 到 dev、merge_sha = PR merge commit = M，另核對工具 PR 來源。發下可信 PR 編號、C、M 三者。Windows 取證與收件工具 HEAD 均指定 C（含已審工具），產品僅匯出 M。要求 M 與 C 同樹，M 的父版已整合進 C，dev 第一父鏈含 M、#105 `1e747292efba216cf721cfa2e3774b90f780fa75` 與 #106 `ae1c3f6943bb42c2deda2138103c99c7c306d000`。若合併帶入未審差異，停止並交 Supervisor 重建同版候選。未來 SHA 由正式交接供應，禁止從回件自選。
+4. 依 [Windows 操作](../tests/e2e/ux4_uat/windows/README.md) 在 M 重跑四煙霧、16 步重播、七補圖及 390 項矩陣，逐圖核對 UI-18 局部橫捲、完整錯誤碼、操作欄、Tab 與回焦，重驗 UI-34 焦點與標籤。原型、人工、失敗與未跑分列。原卡新 PR 接收各輪 C/M、摘要、退出碼與去識別索引。待完整覆核後由原生 record-acceptance 分別登錄 operational_acceptance_sha = M 和 ux_v4_acceptance_report，禁止跨版補 #97。下方舊報告保留歷史狀態。
+
 ## #95 重開後的三鏈成本與台北午夜回歸
 
 [Antigravity 退修 77def3e9838947d2b42551f011d75c67](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/95#issuecomment-7675780816)。候選 `7a9256bcfb057de259d5bf6265b5828c81529f9e`，合併版 `83c17c4676c489a6495bb922d7dcc410a2219a20`。同步 dev `21b29b25152f7337a92700621193fb96571b2072` 後整合點 `d8af911aa6297b05d97b7de8cfd07bdb2390650c` 與 dev 同樹。本輪只改本報告及 qa/test_ux_v4_analytics.py。候選完整 SHA、逐項回歸結果及退出碼見本輪 PR。
