@@ -44,58 +44,60 @@ export function DeliveryMonitor({
         <h1>通路交付</h1>
         <p>快照時間：{new Date(page.as_of).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}・共 {page.total_estimate ?? page.items.length} 筆</p>
       </header>
-      <section aria-labelledby="delivery-table" className="m09-panel">
+      <div className="m09-panel">
         <h2 id="delivery-table">逐客戶、逐渠道投遞狀態</h2>
         {page.items.length === 0 ? (
           <p>目前沒有符合條件的投遞紀錄。</p>
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Publication</th>
-                <th scope="col">客戶（遮罩）</th>
-                <th scope="col">渠道</th>
-                <th scope="col">狀態</th>
-                <th scope="col">accepted_at</th>
-                <th scope="col">sent_at</th>
-                <th scope="col">delivered_at</th>
-                <th scope="col">read_at</th>
-                <th scope="col">Provider ref</th>
-                <th scope="col">失敗/重試原因</th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {page.items.map((delivery) => (
-                <tr key={delivery.id}>
-                  <td>{delivery.publication_id}<br />交付 {delivery.id}</td>
-                  <td>{delivery.customer_id.slice(0, 8)}…</td>
-                  <td>{delivery.channel}</td>
-                  <td>
-                    <span className={`m09-state m09-state-${delivery.state}`} role="status">
-                      {STATE_LABELS[delivery.state]}
-                    </span>
-                  </td>
-                  <td>{formatTime(delivery.accepted_at)}</td>
-                  <td>{formatTime(delivery.sent_at)}</td>
-                  <td>{formatTime(delivery.delivered_at)}</td>
-                  <td>
-                    {delivery.read_capability === "unsupported"
-                      ? "此渠道不支援已讀回報"
-                      : formatTime(delivery.read_at)}
-                  </td>
-                  <td>{delivery.provider_message_ref ?? "未提供"}</td>
-                  <td>{delivery.last_error_code ?? "—"}</td>
-                  <td>
-                    <button title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
-                    </button>
-                  </td>
+          <div className="m09-table-scroll" role="region" aria-labelledby="delivery-table" tabIndex={0}>
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Publication</th>
+                  <th scope="col">客戶（遮罩）</th>
+                  <th scope="col">渠道</th>
+                  <th scope="col">狀態</th>
+                  <th scope="col">accepted_at</th>
+                  <th scope="col">sent_at</th>
+                  <th scope="col">delivered_at</th>
+                  <th scope="col">read_at</th>
+                  <th scope="col">Provider ref</th>
+                  <th scope="col">失敗/重試原因</th>
+                  <th scope="col">操作</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {page.items.map((delivery) => (
+                  <tr key={delivery.id}>
+                    <td>{delivery.publication_id}<br />交付 {delivery.id}</td>
+                    <td>{delivery.customer_id.slice(0, 8)}…</td>
+                    <td>{delivery.channel}</td>
+                    <td>
+                      <span className={`m09-state m09-state-${delivery.state}`} role="status">
+                        {STATE_LABELS[delivery.state]}
+                      </span>
+                    </td>
+                    <td>{formatTime(delivery.accepted_at)}</td>
+                    <td>{formatTime(delivery.sent_at)}</td>
+                    <td>{formatTime(delivery.delivered_at)}</td>
+                    <td>
+                      {delivery.read_capability === "unsupported"
+                        ? "此渠道不支援已讀回報"
+                        : formatTime(delivery.read_at)}
+                    </td>
+                    <td>{delivery.provider_message_ref ?? "未提供"}</td>
+                    <td>{delivery.last_error_code ?? "—"}</td>
+                    <td>
+                      <button title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
-      </section>
+      </div>
     </main>
   );
 }
