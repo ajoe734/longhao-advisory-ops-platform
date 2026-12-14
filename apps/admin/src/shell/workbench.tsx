@@ -1,3 +1,4 @@
+import { useCandidateDecisions } from "../screens/candidateDecisions";
 import { INBOX_PATH } from "../features/decision/view";
 import { ActionBar, StatePanel } from "./states";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -212,6 +213,8 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const [snapshot, setSnapshot] = useState<{ at: string; items: WorkItem[] }>();
   const [request, setRequest] = useState(0);
   const restoreConsumed = useRef(false);
+  const reload = () => setRequest(value => value + 1);
+  const { decisions } = useCandidateDecisions(reload);
 
   useEffect(() => {
     if (!identity) return;
@@ -289,7 +292,6 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
       navigate(customer ? item.open_path + "?" + new URLSearchParams({ customer }) : item.open_path);
     };
   };
-  const reload = () => setRequest(value => value + 1);
   if (!identity || state.kind === "loading") return <StatePanel kind="loading" title="正在載入我的工作" />;
   if (state.kind === "denied") return <StatePanel kind="denied" title="沒有工作台權限" reference={state.reference} />;
   const matching = (item: WorkItem) => {
@@ -324,6 +326,17 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
         <span aria-live="polite">{visible.length} 項工作・資料更新 {updated}</span>
         <button type="button" onClick={reload}>更新清單</button>
       </div>
+      {[...decisions].map(([id, decision]) => {
+        if (decision === "pending") return <p key={id} role="status">候選 {id} 拒絕送出中，完成後將更新清單。</p>;
+        const conflict = "conflict" in decision;
+        return <p key={id} role="alert">
+          候選 {id} {conflict ? "版本已更新，請先比較差異。" : "拒絕未確認，請查詢原件。"}
+          <button type="button" onClick={() => {
+            preserveWorkListContext(identityKey, filter, "research:" + id, sort);
+            navigate("/research/candidates/" + encodeURIComponent(id));
+          }}>{conflict ? "開啟原件比較" : "查詢原件"}</button>
+        </p>;
+      })}
       {!current ? <StatePanel kind="empty" scope={filters[filter] + (query ? "・" + query : "")}
         updated={updated} clear={() => update("all", "source", "")} /> :
         <div className="work-layout">

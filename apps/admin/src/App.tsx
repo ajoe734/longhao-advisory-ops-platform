@@ -161,6 +161,7 @@ export function App() {
             )}
           </nav>
         </aside>
+        <CandidateSession.Provider value={candidateSession(identity)}>
         <main id="main" tabIndex={-1}>
           <section className="page-heading">
             <p className="eyebrow">{isWorkHome ? "S00.1・角色工作清單" : selected?.id ?? "ROUTE-NOT-FOUND"}・{isWorkHome ? "跨模組" : selected?.moduleId ?? "共用"}</p>
@@ -200,9 +201,7 @@ export function App() {
             <>
               {identity && hasWorkListContext(identity.key) && <ReturnToWorkListButton />}
               <div className="screen" key={`${identity?.key ?? "anonymous"}:${location}`}>
-                <CandidateSession.Provider value={candidateSession(identity)}>
-                  <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
-                </CandidateSession.Provider>
+                <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
               </div>
             </>
           )}
@@ -211,6 +210,7 @@ export function App() {
             <p>本機環境只使用合成資料與 local provider。未整合、空清單或 mock 回應都不代表通知、付款、簽章或正式發布已成功。</p>
           </section>
         </main>
+        </CandidateSession.Provider>
       </div>
     </>
   );
