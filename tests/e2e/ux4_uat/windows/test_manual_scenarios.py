@@ -1,5 +1,3 @@
-import runpy
-import sys
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -7,20 +5,15 @@ import pytest
 
 from longhao_platform.synthetic_seed import Seeder
 from longhao_platform.synthetic_world import existing_world
-from manual_scenarios import manual_workbench
-from scenario_fixture import prepare
+from inspect_receipt import check_scenarios
+from run_windows import build_fixture, environment
 
 
 @pytest.fixture(scope="module")
 def manual():
-    records = {}
-    script = "apps/admin/tests/serve-workbench.py"
-    with patch.dict("os.environ", LONGHAO_ENV="test", LONGHAO_DECISION_SQLITE_PATH=":memory:",
-                    LONGHAO_SYNTHETIC_PROVIDERS="true"), patch.object(sys, "argv", [script, "0"]):
-        with manual_workbench(records), patch("uvicorn.run") as listen:
-            runpy.run_path(script, run_name="__main__")
-        app, = listen.call_args.args
-        records.update(prepare(app, records))
+    with patch.dict("os.environ", environment(), clear=True):
+        app, plan, records = build_fixture("manual")
+        check_scenarios(plan)
         with TestClient(app) as client:
             s = Seeder(client, existing_world(app.state.runtime))
             yield s, records
@@ -44,10 +37,9 @@ def test_offline_matrix():
 
 def test_refs(manual):
     import json
-    from inspect_receipt import matrix, check_scenarios
+    from inspect_receipt import matrix
     from run_windows import instructions
     s, records = manual
-    check_scenarios({key: records[key] for key in ("X6", "midnight")})
     assert json.loads(json.dumps(records)) == records and records["tenant"] == s.world.tenant_id
     for row in instructions(matrix()[1]).values():
         assert all(records[key] for key in row["records"])

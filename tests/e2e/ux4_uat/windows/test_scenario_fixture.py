@@ -1,7 +1,5 @@
 """Exercise #97's Workbench entrypoint without opening any socket."""
 from decimal import Decimal
-import runpy
-import sys
 from unittest.mock import patch
 from uuid import UUID
 
@@ -12,18 +10,14 @@ from longhao_platform.synthetic_seed import Seeder
 from longhao_platform.synthetic_world import existing_world
 from qa.test_ux_v4_recovery import act, get, signature_list
 from inspect_receipt import check_scenarios
-from scenario_fixture import prepare
+from run_windows import build_fixture, environment
 
 
 @pytest.fixture(scope="module")
 def desktop():
-    script = "apps/admin/tests/serve-workbench.py"
-    with patch.dict("os.environ", LONGHAO_ENV="test", LONGHAO_DECISION_SQLITE_PATH=":memory:",
-                    LONGHAO_SYNTHETIC_PROVIDERS="true"), patch.object(sys, "argv", [script, "0"]):
-        with patch("uvicorn.run") as listen:
-            runpy.run_path(script, run_name="__main__")
-        app, = listen.call_args.args
-        plan = prepare(app)
+    with patch.dict("os.environ", environment(), clear=True):
+        app, plan, records = build_fixture("replay")
+        assert records is None
         check_scenarios(plan)
         with TestClient(app) as client:
             yield Seeder(client, existing_world(app.state.runtime)), plan

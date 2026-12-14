@@ -72,47 +72,57 @@ def verify_manual_tools(sha):
         require(path.read_bytes() == raw, f"uncommitted tool file: {name}")
 
 
-def serve_fixture(scenarios, manual=False):
-    """Venv child. Reuse all Workbench seeding. Add the two scenarios for manual capture and replay."""
+def build_fixture(mode):
+    """Build the product app without binding a socket. Also used by offline tests."""
     import runpy
+    from unittest.mock import patch
+
+    require(mode in ("smoke", "replay", "manual"), "unknown fixture mode")
+    script = "apps/admin/tests/serve-workbench.py"
+    records = {} if mode == "manual" else None
+    with ExitStack() as setup, patch.object(sys, "argv", [script, "0"]), patch("uvicorn.run") as listen:
+        if records is not None:
+            from manual_scenarios import manual_workbench
+            setup.enter_context(manual_workbench(records))
+        runpy.run_path(script, run_name="__main__")
+        app, = listen.call_args.args
+        listen.assert_called_once_with(app, host="127.0.0.1", port=0, log_config=None)
+
+    scenarios = None
+    if mode != "smoke":
+        from scenario_fixture import prepare
+        scenarios = prepare(app, records)
+        if records is not None:
+            records.update(scenarios)
+    return app, scenarios, records
+
+
+def serve_fixture(mode):
+    """Venv child. Only the runner owns the exclusive loopback listener."""
     import socket
     import threading
     import uvicorn
 
-    records = {}
+    app, scenarios, records = build_fixture(mode)
+    if scenarios is not None:
+        save(Path("replay.json"), replay_plan(scenarios))
+        save(Path("scenarios.json"), scenarios)
+    if records is not None:
+        save(Path("records.json"), records)
 
-    def listen(app, *, host, port, log_config):
-        require(host == "127.0.0.1" and port == 0, "unexpected listener")
-        setup.close()
-        if scenarios:
-            from scenario_fixture import prepare
-            data = prepare(app, records if manual else None)
-            if manual:
-                records.update(data)
-                save(Path("records.json"), records)
-            save(Path("replay.json"), replay_plan(data))
-            save(Path("scenarios.json"), data)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            sock.bind((host, port))
-            origin = loopback(f"http://{host}:{sock.getsockname()[1]}")
-            server = uvicorn.Server(uvicorn.Config(app, host=host, port=0, log_config=log_config))
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", 0))
+        origin = loopback(f"http://127.0.0.1:{sock.getsockname()[1]}")
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None))
 
-            def stop_on_eof():
-                os.read(0, 1)
-                server.should_exit = True
+        def stop_on_eof():
+            os.read(0, 1)
+            server.should_exit = True
 
-            threading.Thread(target=stop_on_eof, daemon=True).start()
-            save(Path("listener.json"), origin)
-            server.run(sockets=[sock])
-
-    sys.argv = ["apps/admin/tests/serve-workbench.py", "0"]
-    from unittest.mock import patch
-    with ExitStack() as setup, patch.object(uvicorn, "run", listen):
-        if manual:
-            from manual_scenarios import manual_workbench
-            setup.enter_context(manual_workbench(records))
-        runpy.run_path(sys.argv[0], run_name="__main__")
+        threading.Thread(target=stop_on_eof, daemon=True).start()
+        save(Path("listener.json"), origin)
+        server.run(sockets=[sock])
 
 
 def stop_tree(proc):
@@ -213,7 +223,8 @@ def capture(repo, output, env, report, receipt, cases):
                LONGHAO_ADMIN_ROOT=str(repo / "apps/admin/dist"))
     report["stage"] = "fixture"
     save(receipt, report)
-    server = subprocess.Popen([python, "-B", "-c", f"from run_windows import serve_fixture; serve_fixture({scenarios}, {manual})"],
+    server = subprocess.Popen([python, "-B", "-c", "from run_windows import serve_fixture; import sys; serve_fixture(sys.argv[1])",
+                               report["mode"]],
                               cwd=repo, env=env, stdin=subprocess.PIPE,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
