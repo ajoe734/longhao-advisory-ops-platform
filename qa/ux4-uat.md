@@ -2,6 +2,38 @@
 
 **同一合成租戶的標準履約、付費模型及 M02 親帶投組已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
 
+## #110 重開後整合 #111–119（2026-12-14）
+
+Antigravity 依 `7f50756e60d24814a64e7ed95e0c3011` 核准重開。保留 `05d3de943c734aafa85e266bf9de0922`、`f1788014e9b34e8cad288619c4a50d64` 對 #110 的缺陷結論及下節 C、M 與三包索引。這兩筆覆核屬同一舊版。本輪從乾淨 C 合入 dev `7f55abe49da7a4e7d9dd9e32e6c6b44ddb27e4d9`。唯一衝突為本檔新增的 DEV-5 段落，保留完整 dev 版本。`git diff --exit-code origin/dev d0c8b08840657e7f52b55f645ae6eed575941ba6` 於同步時退出 0。相對該 dev 只更新本報告，無 API、事件、RBAC、adapter 或 migration 變更。新 C 完整 SHA 與同版各組結果見本輪 PR 和 handoff。
+
+|#110 觸發條件|整合點檢查與修正位置（前端路徑相對 apps/admin/src）|仍須同版實測|
+|---|---|---|
+|UI-18 投遞狀態及回執操作折行|#111 features/legendflow_delivery/styles.css 在 .m09-table-scroll 內令狀態與按鈕不換行。delivery-monitor-layout 驗具名可聚焦區與各欄。|1440×900 缺值、短及長參照逐一查字寬、局部捲動及返回焦點。|
+|F20-BODY 查原或交接刷新後焦點落到 BODY|#112、#117 features/recovery/RecoveryWorkbench.tsx 的 RecoveryWorkbench 與 Detail 分開 refreshFocus 和 returnId。recovery-return-focus 驗載入、返回、換列及使用者已移焦。|實機核對佇列及詳情刷新、分頁、長表格、原列消失與鍵盤順序。|
+|F10-422 原契約格式錯誤或重複空白查詢後提示離開視窗|#113、#118 features/subscriptions/api.ts 解析 body.preceding_contract_id，Checkout.tsx 與 screens/common.tsx 的 IdLookup 復焦並捲入提示。subscriptions 經 TestClient 驗兩次 422、404、201 與撤回 200，另驗移焦不被搶回。|實機核對原值、提示可見、再提交與跨表單移焦。|
+|F01 返回載入中搶回焦點或捲動位置|#114 shell/workbench.tsx 的 Workbench 以 restoreConsumed 控制單次返回。workbench-return-focus 驗一般返回、側欄、捲動、PageDown 與滾輪。|同輪驗返回、主動移焦與實際頁面位置。|
+|F05 非 UTF-8 檔提示及換檔殘錯|#115 features/research/ResearchForms.tsx 的 UploadForm 嚴格解碼並於換檔清錯。#119 research-revision-validation 以 pathToFileURL 匯入。jsdom 補 File API，驗失敗零送出、保值及換檔後一次 POST、If-Match。|Windows 原生選檔，全程零 hook，確認原錯誤、換檔與新版回執。|
+|DEV-5 缺同租戶操作資料|#116 的 build_fixture("manual")、manual_scenarios 及 test_manual_scenarios 見下節逐案證據。|159 列均須重新操作，不沿用 capture_110。|
+|operational_acceptance_sha|由 Supervisor 核對新 PR、已審 C、完整 CI、同樹 squash M 與第一父鏈。|待授權 Windows 使用 C 工具驗 M，再按實測登錄 M。|
+|ux_v4_acceptance_report|沿用下方 §05 三鏈、業務及財控、21 UC、21 畫面、X1–X10 與 KPI 矩陣。|待同輪桌面、鍵盤、交接、例外恢復、回執、證據包與下鑽逐項審圖，另驗 231 項 Present，附新 PR 報告連結。|
+
+整合點使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5、npm 10.9.9。下列前端與重播命令退出 0。建置 JS 694.64 kB 有分包警告。Node 37 通過，3 個 UI-18 視窗及 1 個 52 筆跨頁 Edge 案跳過。兩組 tsx 通過，重播 4 通過。API synthetic 14/14、契約 240 操作、406 schema、64 事件、447 正例與 475 反例、SQL 7 檔 2600 語句及文件檢查退出 0。候選重跑範圍如下，模組逐目錄獨立執行，QA 含 UX4 及授權隔離，E2E 含 Windows 綁定、收據與 manual_scenarios。
+
+```bash
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1
+npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --package-lock=false --no-save jsdom@26.1.0 tsx@4.20.6
+npm run build --prefix apps/admin
+(cd apps/admin && unset LONGHAO_EDGE_EVIDENCE && node --test tests/*.test.mjs tests/{delivery-monitor-layout,recovery-return-focus,recovery-time,research-revision-validation,workbench-return-focus}.mjs)
+for t in delivery subscriptions; do apps/admin/node_modules/.bin/tsx --tsconfig apps/admin/tsconfig.app.json apps/admin/tests/$t.mjs; done
+node --test tests/e2e/ux4_uat/windows/test_scenario_replay.mjs
+for t in browser replay_scenarios; do node --check tests/e2e/ux4_uat/windows/$t.mjs; done
+python3 -m longhao_platform.main --check
+for t in contracts sql docs; do python3 scripts/validate_$t.py; done
+for suite in tests/e2e qa mocks/test_server.py tests/modules/*/; do python3 -m pytest -q -p no:cacheprovider --tb=short "$suite"; done
+```
+
+VM 未啟動產品服務、瀏覽器或資料庫。#117、#118、#119 各自的 Windows 驗收仍須獨立留證。PG migration／RLS 待實庫，外部 provider 僅合成替身，正式接線、法遵、政策與災復另驗。
+
 ## UX4-UAT-DEV-5 同租戶操作與回件（2026-12-14，待 Windows 實測）
 
 本開發卡接回 [#110](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/110) 的 B 欄。保留 UX4-UAT 的 acceptance、原候選 C `5d0f70c4e5bf73352ee1746b130fc49dc819d8e0` 及合併 M `75e3df8f636dfa355284285b9e87bb806c9e128a`。以 M 核對三筆 WIP `25fdde4`、`203cdce`、`5e47be9`，在 `6b60c9d` 合入指定分支。開發基準為 `35c14c1d2a38e59d2cd08e549b6ef04e1e72f00d`。只變更本報告及 [Windows 工具目錄](../tests/e2e/ux4_uat/windows/README.md)，無產品、API／事件契約、migration、RBAC、CI 或外部專案變更。
