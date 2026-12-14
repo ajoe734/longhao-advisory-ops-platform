@@ -923,3 +923,55 @@ test("N rejected evidence deep link retains source and timestamp", async t => {
   assert.doesNotMatch(document.body.textContent, /尚需分析師覆核決定/);
   assert.equal(button("拒絕"), undefined);
 });
+
+for (const queue of [true, false]) {
+  test("M conflict recovery respects withdrawn permission, queue=" + queue, async t => {
+    let writes = 0, fail = true;
+    await mount(t, ["analyst_reviewer"], queue ? "/research/candidates" : "/research/candidates/c1", (url, init) => {
+      if (init?.method === "POST") { writes++; return stale(); }
+      const row = writes ? { ...received, version: 2, allowed_actions: [] } : received;
+      if (url.includes("?")) return Response.json({ items: [row] });
+      if (writes && fail) return Response.json({ status: 503, code: "unavailable" }, { status: 503 });
+      return Response.json(row);
+    });
+    await until(() => button("拒絕"));
+    window.confirm = () => true;
+    button("拒絕").click();
+    const retry = queue ? "重新載入" : "重新載入候選";
+    await until(() => button(retry));
+    assert.equal(button("拒絕"), undefined);
+    fail = false;
+    button(retry).click();
+    await until(() => button("比較差異"));
+    button("比較差異").click();
+    await until(() => document.body.textContent.includes("可拒絕 → 不可拒絕"));
+    assert.equal(button("拒絕"), undefined);
+    assert.equal(writes, 1);
+  });
+}
+
+test("M queue locks only the pending candidate across a same-filter refresh", async t => {
+  const writes = [], hold = Promise.withResolvers();
+  let reads = 0, done = false;
+  await mount(t, ["analyst_reviewer"], "/research/candidates", async (url, init) => {
+    if (init?.method === "POST") {
+      writes.push(url);
+      await hold.promise;
+      done = true;
+      return Response.json(rejected);
+    }
+    reads++;
+    return Response.json({ items: [done ? rejected : received, { ...received, id: "c2" }] });
+  });
+  await until(() => button("拒絕"));
+  window.confirm = () => true;
+  button("拒絕").click();
+  await until(() => writes.length);
+  const before = reads;
+  button("重新查詢").click();
+  await until(() => reads > before && button("拒絕"));
+  assert.match(button("拒絕").closest("tr").textContent, /c2/);
+  hold.resolve();
+  await until(() => find(".m05-panel").textContent.includes("已拒絕"));
+  assert.deepEqual(writes, ["/research-candidates/c1/rejection"]);
+});

@@ -27,18 +27,24 @@ function canReject(row: ResearchCandidate) {
   return row.state !== "rejected" && row.allowed_actions.includes("reject_research_candidate");
 }
 
-function CandidateConflict({ api, viewed, reject }: {
-  api: FetchM05Api; viewed: ResearchCandidate; reject: (row: ResearchCandidate) => void;
-}) {
+type ConflictProps = { viewed: ResearchCandidate; reject: (row: ResearchCandidate) => void };
+
+function QueueConflict({ api, viewed, reject }: ConflictProps & { api: FetchM05Api }) {
   const [state, reload] = useViewState<M05View<ResearchCandidate>>(
     () => api.getCandidate(viewed.id).then(({ value }) => ({ kind: "ready" as const, value }))
       .catch(failure => m05Failed<ResearchCandidate>(failure)), { kind: "loading" }, [api, viewed.id],
   );
   if (state.kind === "denied") return <p role="alert">已無權查看此候選。</p>;
   if (state.kind === "loading") return <p role="status">正在重讀候選權限與版本…</p>;
-  if (state.kind !== "ready" || state.value.id !== viewed.id || state.value.version <= viewed.version)
-    return <StatePanel kind="failed" reference={viewed.id} retry={reload} />;
-  const current = state.value;
+  if (state.kind !== "ready") return <StatePanel kind="failed" title="候選新版載入失敗" reference={viewed.id} retry={reload} />;
+  return <CandidateConflict current={state.value} viewed={viewed} reject={reject} reload={reload} />;
+}
+
+function CandidateConflict({ current, viewed, reject, reload }: ConflictProps & {
+  current: ResearchCandidate; reload: () => void;
+}) {
+  if (current.id !== viewed.id || current.version <= viewed.version)
+    return <StatePanel kind="failed" title="候選新版載入失敗" reference={viewed.id} retry={reload} />;
   return <section>
     <p>候選 {current.id}・{candidateStage[current.state]}・{canReject(current) ? "比較後可重新決定" : "不可拒絕"}</p>
     <StatePanel kind="changed" viewed={`v${viewed.version}`} current={`v${current.version}`} differences={<>
@@ -51,7 +57,7 @@ function CandidateConflict({ api, viewed, reject }: {
   </section>;
 }
 
-function useCandidateRejection(api: FetchM05Api, reload: () => void) {
+function useCandidateRejection(api: FetchM05Api, reload: () => void, detail?: ResearchCandidate) {
   const [error, setError] = useState<string | null>(null);
   const pending = useRef(new Set<string>());
   const [decisions, setDecisions] = useState<Record<string, "pending" | ResearchCandidate>>({});
@@ -85,7 +91,8 @@ function useCandidateRejection(api: FetchM05Api, reload: () => void) {
     <ActionError error={error} />
     {Object.entries(decisions).map(([id, decision]) => decision === "pending"
       ? <p key={id} role="status">候選 {id} 拒絕送出中…</p>
-      : <CandidateConflict key={id} api={api} viewed={decision} reject={reject} />)}
+      : detail ? <CandidateConflict key={id} current={detail} viewed={decision} reject={reject} reload={reload} />
+      : <QueueConflict key={id} api={api} viewed={decision} reject={reject} />)}
   </>;
   return { reject, feedback, available: (row: ResearchCandidate) => canReject(row) && !decisions[row.id] };
 }
@@ -152,11 +159,12 @@ function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
       .catch((failure) => m05Failed<ResearchCandidate>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
-  const { reject, feedback, available } = useCandidateRejection(api, reload);
+  const { reject, feedback, available } = useCandidateRejection(api, reload, state.kind === "ready" ? state.value : undefined);
   if (!id) return <IdLookup label="候選 ID" base="/research/candidates" />;
   return <>
     {state.kind === "ready" && state.value.id === id && state.value.state === "rejected"
       ? <RejectedEvidence candidate={state.value} /> : <EvidenceInspector state={state} />}
+    {state.kind === "error" && <button type="button" onClick={reload}>重新載入候選</button>}
     {state.kind === "ready" && feedback}
     {state.kind === "ready" && state.value.id === id && available(state.value) &&
       <button type="button" onClick={() => reject(state.value)}>拒絕</button>}
@@ -223,16 +231,18 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
+  const assignment = current && identity && current.allowed_actions.includes("assign_review_case") && !current.assignee_id &&
+    <p>案件版本 v{current.version} <button disabled={assigning} onClick={assignToMe}>指派給我</button></p>;
   return (
     <>
       <DecisionReviewOrigin key={id} fetcher={fetcher} reviewId={id} />
       {current && conflict?.id === id && <>
         <StatePanel kind="changed" viewed={`v${conflict.version}`} current={`v${current.version}`}
-          differences={<p>承辦人：未指派 → {current.assignee_id ?? "未指派"}。階段：{conflict.state} → {current.state}</p>} />
+          differences={<><p>承辦人：未指派 → {current.assignee_id ?? "未指派"}。階段：{conflict.state} → {current.state}</p>
+            {current.version > conflict.version && assignment}</>} />
         <button type="button" onClick={reload}>重新載入案件</button>
       </>}
-      {current && identity && current.allowed_actions.includes("assign_review_case") && !current.assignee_id &&
-        conflict?.id !== id && <p>案件版本 v{current.version} <button disabled={assigning} onClick={assignToMe}>指派給我</button></p>}
+      {conflict?.id !== id && assignment}
       <ActionError error={error} />
       <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
       <ReviewCaseWorkspaceView
