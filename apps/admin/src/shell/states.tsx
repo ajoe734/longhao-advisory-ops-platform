@@ -8,7 +8,7 @@ export type SharedState =
   | { kind: "empty"; scope: string; updated: string; clear: Action }
   | { kind: "failed"; reference: string; retry: Action; previous?: { at: string; content: ReactNode } }
   | { kind: "invalid"; issues: readonly [{ id: string; message: string }, ...{ id: string; message: string }[]] }
-  | { kind: "denied"; reference: string; transfer?: Action }
+  | { kind: "denied"; title?: string; reference: string; transfer?: Action }
   | { kind: "changed"; viewed: string; current: string; differences: ReactNode; reapplyValid?: Action }
   | ({ kind: "pending"; next: string } & RequestInfo)
   | ({ kind: "unknown"; guidance: string } & RequestInfo)
@@ -34,7 +34,7 @@ export function StatePanel(props: SharedState) {
     case "invalid": return panel(`有 ${props.issues.length} 個欄位需要修正`,
       <button type="button" onClick={() => document.getElementById(props.issues[0].id)?.focus()}>
         前往第一個錯誤：{props.issues[0].message}</button>, true);
-    case "denied": return panel("此區內容需要授權角色", <>
+    case "denied": return panel(props.title ?? "此區內容需要授權角色", <>
       <p>請洽授權人員接手。參考代碼：{props.reference}</p>
       {props.transfer && <button type="button" onClick={props.transfer}>轉授權角色接手</button>}</>, true);
     case "changed": return <Comparison key={JSON.stringify([props.viewed, props.current])} {...props} />;

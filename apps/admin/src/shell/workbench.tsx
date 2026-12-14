@@ -1,3 +1,4 @@
+import { ActionBar, StatePanel } from "./states";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { navigate, type DevIdentity } from "./runtime";
 
@@ -25,6 +26,8 @@ export interface WorkItem {
   next_step: string;
   open_path: string;
   correlation_reference: string | null;
+  sent_at?: string | null;
+  last_query_at?: string | null;
   safe_recovery: string | null;
 }
 
@@ -38,7 +41,8 @@ interface WorklistResponse {
   };
 }
 
-type Filter = "all" | "ready_for_decision" | "waiting_external" | "blocked" | "unknown_external_result" | "completed";
+type Sort = "source" | "due" | "priority";
+type Filter = "mine" | "overdue" | "all" | "ready_for_decision" | "waiting_external" | "blocked" | "unknown_external_result" | "completed";
 type ViewState =
   | { kind: "loading" }
   | { kind: "ready"; value: WorklistResponse }
@@ -64,6 +68,7 @@ export const WORKSPACE_NAVIGATION: readonly WorkspaceLink[] = [
 ];
 
 interface WorklistContext {
+  sort?: Sort;
   filter: Filter;
   scrollY: number;
   focusId: string | null;
@@ -73,6 +78,7 @@ function loadContext(identityKey: string): WorklistContext {
   try {
     const parsed = JSON.parse(window.sessionStorage.getItem(`${WORKLIST_CONTEXT_KEY}:${identityKey}`) ?? "{}") as Partial<WorklistContext>;
     return {
+      sort: parsed.sort === "priority" || parsed.sort === "due" ? parsed.sort : "source",
       filter: isFilter(parsed.filter) ? parsed.filter : "all",
       scrollY: Number.isFinite(parsed.scrollY) ? Number(parsed.scrollY) : 0,
       focusId: typeof parsed.focusId === "string" ? parsed.focusId : null,
@@ -83,13 +89,13 @@ function loadContext(identityKey: string): WorklistContext {
 }
 
 function isFilter(value: unknown): value is Filter {
-  return value === "all" || value === "ready_for_decision" || value === "waiting_external" || value === "blocked" || value === "unknown_external_result" || value === "completed";
+  return value === "mine" || value === "overdue" || value === "all" || value === "ready_for_decision" || value === "waiting_external" || value === "blocked" || value === "unknown_external_result" || value === "completed";
 }
 
 /** Public shell API for feature screens to retain list context before deep-linking. */
-export function preserveWorkListContext(identityKey: string, filter: Filter, focusId: string | null): void {
+export function preserveWorkListContext(identityKey: string, filter: Filter, focusId: string | null, sort: Sort = "source"): void {
   try {
-    const next: WorklistContext = { filter, focusId, scrollY: window.scrollY };
+    const next: WorklistContext = { filter, focusId, sort, scrollY: window.scrollY };
     window.sessionStorage.setItem(`${WORKLIST_CONTEXT_KEY}:${identityKey}`, JSON.stringify(next));
   } catch {
     // The route still works when storage is unavailable; only enhanced restoration is lost.
@@ -131,10 +137,10 @@ function statusLabel(status: WorkItem["status"]): string {
 }
 
 function dueAt(value: string | null): string {
-  if (!value) return "未設定期限";
+  if (!value || !Number.isFinite(Date.parse(value))) return "未設定期限";
   return new Intl.DateTimeFormat("zh-TW", {
     dateStyle: "medium", timeStyle: "short", timeZone: "Asia/Taipei",
-  }).format(new Date(value));
+  }).format(new Date(value)) + "（臺北）";
 }
 
 async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promise<WorklistResponse> {
@@ -142,7 +148,10 @@ async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promis
   const body = await response.json().catch(() => ({})) as WorklistResponse & { code?: string; correlation_id?: string };
   if (response.status === 401 || response.status === 403) throw new WorklistLoadError("denied", body.correlation_id ?? body.code ?? "WORKSPACE_ACCESS_DENIED");
   if (!response.ok) throw new WorklistLoadError("failed", body.correlation_id ?? body.code ?? `WORKLIST_HTTP_${response.status}`);
-  if (!Array.isArray(body.items)) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
+  if (!Array.isArray(body?.items) || body.items.some(item => !item ||
+    ![item.work_item_id, item.title, item.source, item.reason, item.assignee, item.subject, item.next_step,
+      item.workspace, item.work_type, item.open_path].every(field => typeof field === "string") ||
+    !item.open_path.startsWith("/") || !statusLabel(item.status))) throw new WorklistLoadError("failed", "WORKLIST_RESPONSE_INVALID");
   return body;
 }
 
@@ -156,11 +165,24 @@ export function ReturnToWorkListButton() {
   return <button className="return-worklist" type="button" onClick={returnToWorkList}>返回原工作清單</button>;
 }
 
+const priority = { urgent: 0, high: 1, normal: 2, low: 3 };
+const filters: Record<Filter, string> = {
+  all: "全部工作", mine: "待我處理", ready_for_decision: "待我決定", waiting_external: "等待外部結果",
+  overdue: "逾期", blocked: "阻塞", unknown_external_result: "外部結果未知", completed: "近期完成",
+};
+
+// Queries can contain identifiers. Keep them out of URLs and web storage.
+const searches = new Map<string, string>();
+
 export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identity: DevIdentity | null }) {
   const identityKey = identity?.key ?? "anonymous";
   const initialContext = useMemo(() => loadContext(identityKey), [identityKey]);
   const [filter, setFilter] = useState<Filter>(initialContext.filter);
   const [state, setState] = useState<ViewState>({ kind: "loading" });
+  const [sort, setSort] = useState<Sort>(initialContext.sort ?? "source");
+  const [query, setQuery] = useState(() => searches.get(identityKey) ?? "");
+  const [selected, setSelected] = useState(initialContext.focusId);
+  const [snapshot, setSnapshot] = useState<{ at: string; items: WorkItem[] }>();
   const [request, setRequest] = useState(0);
   const restoreConsumed = useRef(false);
 
@@ -169,9 +191,17 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     const controller = new AbortController();
     setState({ kind: "loading" });
     readWorkItems(fetcher, controller.signal)
-      .then((value) => { if (!controller.signal.aborted) setState({ kind: "ready", value }); })
+      .then((value) => { if (!controller.signal.aborted) {
+        setSnapshot({ at: new Date().toISOString(), items: value.items });
+        setState({ kind: "ready", value });
+      } })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
+        if (error instanceof WorklistLoadError && error.kind === "denied") {
+          setSnapshot(undefined);
+          searches.delete(identityKey);
+          setQuery("");
+        }
         if (error instanceof WorklistLoadError) setState({ kind: error.kind, reference: error.reference });
         else setState({ kind: "failed", reference: error instanceof Error ? error.message : "WORKLIST_UNAVAILABLE" });
       });
@@ -205,66 +235,107 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     return () => controller.abort();
   }, [initialContext, state.kind]);
 
-  const updateFilter = (next: Filter) => {
+  const update = (next: Filter, order: Sort, text: string) => {
     setFilter(next);
-    preserveWorkListContext(identityKey, next, null);
+    setSort(order);
+    setQuery(text);
+    searches.set(identityKey, text);
+    setSelected(null);
+    preserveWorkListContext(identityKey, next, null, order);
   };
   const open = (item: WorkItem) => {
-    preserveWorkListContext(identityKey, filter, item.work_item_id);
+    preserveWorkListContext(identityKey, filter, item.work_item_id, sort);
     navigate(item.open_path);
   };
+  const reload = () => setRequest(value => value + 1);
+  if (!identity || state.kind === "loading") return <StatePanel kind="loading" title="正在載入我的工作" />;
+  if (state.kind === "denied") return <StatePanel kind="denied" title="沒有工作台權限" reference={state.reference} />;
+  const matching = (item: WorkItem) => {
+    if (![item.title, item.source, item.subject, item.reason, item.assignee, item.next_step]
+      .some(text => text.toLowerCase().includes(query.trim().toLowerCase()))) return false;
+    if (filter === "mine") return item.assignee === identity.actor_id && item.status === "in_progress";
+    if (filter === "overdue") return item.status !== "completed" && item.due_at && Date.parse(item.due_at) < Date.now();
+    return filter === "all" || item.status === filter;
+  };
+  if (state.kind === "failed") return <StatePanel kind="failed" reference={state.reference} retry={reload}
+    previous={snapshot && { at: dueAt(snapshot.at), content: <ul>{snapshot.items.filter(matching).map(item =>
+      <li key={item.work_item_id}>{item.title}・{item.assignee}・{statusLabel(item.status)}</li>)}</ul> }} />;
 
-  if (!identity || state.kind === "loading") {
-    return <section className="panel worklist-state" aria-busy="true"><h3>正在載入我的工作</h3><p>正在確認可見工作區與待辦。</p></section>;
-  }
-  if (state.kind === "denied") {
-    return <section className="panel error worklist-state" role="alert"><h3>沒有工作台權限</h3><p>此身分無法查看內部待辦。參考代碼：{state.reference}</p></section>;
-  }
-  if (state.kind === "failed") {
-    return <section className="panel error worklist-state" role="alert"><h3>工作清單載入失敗</h3><p>這不是空清單。參考代碼：{state.reference}</p><button type="button" onClick={() => setRequest((value) => value + 1)}>重新載入</button></section>;
-  }
-
-  const visible = filter === "all" ? state.value.items : state.value.items.filter((item) => item.status === filter);
+  const visible = state.value.items.filter(matching);
+  if (sort === "priority") visible.sort((a, b) => priority[a.priority] - priority[b.priority]);
+  if (sort === "due") visible.sort((a, b) =>
+    (a.due_at ? Date.parse(a.due_at) : Infinity) - (b.due_at ? Date.parse(b.due_at) : Infinity));
+  const current = visible.find(item => item.work_item_id === selected) ?? visible[0];
+  const updated = dueAt(snapshot?.at ?? null);
   return (
     <section className="workbench" aria-label="我的工作">
       <div className="worklist-controls" aria-label="工作清單篩選">
+        <label>搜尋工作<input type="search" value={query} onChange={e => update(filter, sort, e.target.value)} /></label>
         <label>顯示狀態
-          <select value={filter} onChange={(event) => updateFilter(event.target.value as Filter)}>
-            <option value="all">全部待辦</option>
-            <option value="ready_for_decision">待我決定</option>
-            <option value="waiting_external">等待外部結果</option>
-            <option value="unknown_external_result">外部結果未知</option>
-            <option value="blocked">逾期或阻塞</option>
-            <option value="completed">近期完成</option>
+          <select value={filter} onChange={e => update(e.target.value as Filter, sort, query)}>
+            {Object.entries(filters).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select>
         </label>
-        <span aria-live="polite">{visible.length} 項工作</span>
+        <label>排序<select value={sort} onChange={e => update(filter, e.target.value as Sort, query)}>
+          <option value="source">原始順序</option><option value="due">期限先後</option><option value="priority">優先序</option>
+        </select></label>
+        <span aria-live="polite">{visible.length} 項工作・資料更新 {updated}</span>
+        <button type="button" onClick={reload}>更新清單</button>
       </div>
-      {state.value.team_summary && (
-        <aside className="team-summary" aria-label="團隊成效摘要">
-          <strong>團隊成效摘要</strong><span>{state.value.team_summary.open_count} 項可見工作／{state.value.team_summary.unknown_external_count} 項外部結果待查</span>
-          <small>{state.value.team_summary.scope}・更新於 {dueAt(state.value.team_summary.generated_at)}</small>
-        </aside>
-      )}
-      {visible.length === 0 ? (
-        <section className="panel worklist-state"><h3>目前沒有符合條件的工作</h3><p>可調整篩選條件，或稍後重新載入。這個狀態只在清單成功載入後顯示。</p></section>
-      ) : (
-        <div className="work-items" aria-live="polite">
-          {visible.map((item) => (
-            <article className={`work-item status-${item.status}`} key={item.work_item_id} tabIndex={-1} id={item.work_item_id}>
-              <header><span className="work-type">{item.workspace}・{item.work_type}</span><span className={`badge priority-${item.priority}`}>{statusLabel(item.status)}</span></header>
-              <h3>{item.title}</h3>
+      {!current ? <StatePanel kind="empty" scope={filters[filter] + (query ? "・" + query : "")}
+        updated={updated} clear={() => update("all", "source", "")} /> :
+        <div className="work-layout">
+          <div className="work-items" aria-label="角色工作清單">
+            {visible.map(item => <article className="work-item" key={item.work_item_id} tabIndex={-1} id={item.work_item_id}>
+              <header><span className="work-type">{item.workspace}・{item.work_type}</span>
+                <span className={`badge priority-${item.priority}`}>{statusLabel(item.status)}</span></header>
+              <h3><button type="button" aria-pressed={item === current} onClick={() => setSelected(item.work_item_id)}>{item.title}</button></h3>
               <dl>
                 <div><dt>來源</dt><dd>{item.source}</dd></div><div><dt>對象</dt><dd>{item.subject}</dd></div>
                 <div><dt>原因</dt><dd>{item.reason}</dd></div><div><dt>負責人</dt><dd>{item.assignee}</dd></div>
                 <div><dt>期限</dt><dd>{dueAt(item.due_at)}</dd></div><div><dt>下一步</dt><dd>{item.next_step}</dd></div>
               </dl>
-              {item.status === "unknown_external_result" && <p className="unknown-result"><strong>結果未知：</strong>{item.safe_recovery}（{item.correlation_reference}）</p>}
+              {item.safe_recovery && <p>{item.safe_recovery}</p>}
               <button type="button" onClick={() => open(item)}>開啟工作</button>
-            </article>
-          ))}
-        </div>
-      )}
+            </article>)}
+          </div>
+          <WorkDetails key={current.work_item_id} item={current} actor={identity.actor_id}
+            open={() => open(current)} summary={state.value.team_summary} />
+        </div>}
     </section>
   );
+}
+
+function WorkDetails({ item, actor, open, summary }: {
+  item: WorkItem; actor: string; open: () => void; summary?: WorklistResponse["team_summary"];
+}) {
+  const other = item.status !== "completed" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(item.assignee)
+    && item.assignee !== actor;
+  const request = {
+    request: item.correlation_reference ?? item.work_item_id, owner: item.assignee,
+    sent: item.sent_at ? dueAt(item.sent_at) : "未提供", last: item.last_query_at ? dueAt(item.last_query_at) : "未提供",
+  };
+  const context = <>
+    <h3>本案上下文</h3>
+    <p>原始來源：{item.source}</p><p>目前承辦人：{item.assignee}</p>
+    {other && <p role="status">被他人接手・請查看權責狀態，不可覆寫。</p>}
+    {summary && <section className="team-summary" aria-label="團隊成效摘要">
+      <strong>團隊成效摘要</strong><span>{summary.open_count} 項可見工作／{summary.unknown_external_count} 項外部結果待查</span>
+      <small>{summary.scope}・更新於 {dueAt(summary.generated_at)}</small>
+    </section>}
+  </>;
+  return <div className="work-detail">
+    <section className="panel" tabIndex={0} aria-label="選中項目的工作資料">
+      <h3>{item.title}</h3>
+      <p>觸發原因：{item.reason}</p><p>優先序：{["緊急", "高", "一般", "低"][priority[item.priority]]}</p>
+      <p>期限：{dueAt(item.due_at)}</p><p>下一步：{item.next_step}</p>
+      {item.status === "waiting_external" && <StatePanel kind="pending" {...request} next="等待外部回覆或查詢原筆" />}
+      {item.status === "unknown_external_result" && <StatePanel kind="unknown" {...request} guidance={item.safe_recovery ?? "請洽授權人員"} />}
+    </section>
+    <aside className="panel work-context" tabIndex={0}>{context}</aside>
+    <details className="work-drawer"><summary>查看本案上下文</summary><aside className="panel">{context}</aside></details>
+    <ActionBar primary={{ label: other ? "查看權責狀態" :
+      ["waiting_external", "unknown_external_result"].includes(item.status) ? "查詢原筆" : "開啟工作", run: open }}
+      condition="僅可開啟授權範圍內的工作" />
+  </div>;
 }

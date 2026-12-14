@@ -138,3 +138,41 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: 0.
 }
 
 :focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
+
+/* S00.1. Keep the document as scroll owner for deep-link focus restoration. */
+.worklist-controls { flex-wrap: wrap; }
+.workbench :is(button, input, select), .worklist-state button, .work-drawer summary {
+  font: inherit;
+  min-height: var(--control-height);
+  padding: var(--space-1) var(--space-3);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text-primary);
+  max-width: 100%;
+}
+.workbench button, .work-drawer summary { cursor: pointer; }
+.workbench button[aria-pressed="true"] { color: var(--primary); background: var(--primary-bg); border-color: var(--primary); }
+.work-layout, .work-detail { display: grid; align-items: start; gap: var(--space-4); overflow-wrap: anywhere; }
+.work-layout { grid-template-columns: minmax(0, 360px) minmax(0, 1fr); }
+.work-items { grid-template-columns: minmax(0, 1fr); }
+.work-detail { position: sticky; top: var(--space-4); grid-template-columns: minmax(0, 1fr) 280px; }
+.work-detail .panel { margin: 0; min-width: 0; }
+.work-drawer { display: none; }
+.work-actions { grid-column: 1 / -1; text-align: right; }
+.work-actions button { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.screen, .screen > * { min-width: 0; }
+.screen { overflow-x: auto; grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 1359px) {
+  .work-detail { grid-template-columns: minmax(0, 1fr); }
+  .work-context { display: none; }
+  .work-drawer { display: block; position: relative; }
+  .work-drawer aside {
+    position: absolute; right: 0; z-index: 1; width: min(100%, 320px);
+    max-height: 45vh; overflow: auto; box-shadow: var(--shadow-overlay);
+  }
+}
+@media (max-width: 960px) {
+  .work-layout { grid-template-columns: minmax(0, 1fr); }
+  .work-detail { position: static; }
+}

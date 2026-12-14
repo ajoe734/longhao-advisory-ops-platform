@@ -60,6 +60,9 @@ class WorkItem:
     correlation_reference: str | None = None
     safe_recovery: str | None = None
 
+    sent_at: str | None = None
+    last_query_at: str | None = None
+
     def public_view(self) -> dict[str, object]:
         row = asdict(self)
         row.pop("tenant_id")
@@ -227,7 +230,9 @@ def _delivery_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             status="unknown_external_result" if unknown else "waiting_external" if state == "queued" else "blocked",
             next_step="查詢原交付，確認後再決定是否安全重試" if unknown else "開啟交付工作台確認結果",
             open_path=f"/deliveries?delivery={delivery_id}",
-            correlation_reference=_text(row, "provider_message_ref", delivery_id) if unknown else None,
+            correlation_reference=_text(row, "provider_message_ref", delivery_id) if unknown or state == "queued" else None,
+            sent_at=_optional_text(row, "sent_at"),
+            last_query_at=_optional_text(row, "last_query_at"),
             safe_recovery=("查詢原交付" if can_reconcile else "轉交有權限的交付人員查詢原筆") if unknown else None,
         )
 
