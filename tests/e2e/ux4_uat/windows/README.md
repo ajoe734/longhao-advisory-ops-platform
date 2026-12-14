@@ -1,9 +1,9 @@
 # UX4-UAT-DEV ｜ Windows Edge 合成取證
 
-本工具接回 [UX4-UAT 的 PR #97 合併後紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/97#issuecomment-7676512350) 和 [qa/ux4-uat.md 的 B 欄](../../../../qa/ux4-uat.md)。**可確認四項工作台煙霧斷言、選用的 16 項同輪重播觀察與證據完整性。人工看圖、跨模組桌面驗收和原卡兩項登錄仍待辦。**
+本輪接回 [UX4-UAT 新候選流程](../../../../qa/ux4-uat.md)。**四項工作台煙霧、16 步重播及完整性檢查均不授予驗收。** 人工看圖、桌面驗收及原卡兩項登錄仍待辦。
 
-- 產品只接受 `aac0ca10cd5289f4028e986dd6cdf77168df2b08`。PR #97 的 `42e091fb0cf678e94d8e98531d78f3434486ccea` 即使同樹也不接受。#97 已補 UTC 日界的合成對帳，未交 Windows 桌面回件。
-- 工具版本取本工具所在 checkout 的完整 HEAD，逐檔比對十個 Git 物件。取證和檢查均使用同一份受信任的工具提交。工具 SHA、產品 SHA、工具 PR 合併 SHA 分列，請勿用新 dev 替換。
+- 由 Supervisor 從原卡與 GitHub 交叉核准新 UX4-UAT PR 編號、候選 C 和 squash 產品 M。保留本工具 PR 的候選、合併 SHA 供追溯。新原卡 PR 沿用標題 `UX4-UAT｜重驗內容`，squash 主旨結尾保留 ` (#編號)`。工具執行提交為 C，逐檔核對 12 個 Git 物件。產品為 M，核對 origin/dev 第一父鏈、#105/#106、PR 主旨、單一父版已整合進 C 及同樹。工具離線核對 Git 關係，核准、CI 與 PR 身分由 Supervisor 查證。禁止從 ZIP、回件或 dev 最新值推定授權。
+- [#97 歷史回件](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/97#issuecomment-7676512350) 的產品 `aac0ca10cd5289f4028e986dd6cdf77168df2b08` 只保留為 coverage.json 的矩陣來源。舊版 Edge/1 另用該輪可信工具 checkout 與原 `inspect_receipt.py <目錄> --sha256 <摘要>` 查驗，禁止改標、拼包或折抵新版 Edge/2。
 - 沿用 OPS [#93](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/93#issuecomment-7674814304) 的獨立暫存區、失敗留件、清單及人工審圖原則。OPS 原包的版本、五案、52 筆與雙容器檢查不能移作本版結果。
 - 重用產品的 [serve-workbench.py](../../../../apps/admin/tests/serve-workbench.py) 原始播種與 API。依 [workbench.e2e.mjs](../../../../apps/admin/tests/workbench.e2e.mjs) 改接有視窗的已安裝 Edge。原入口固定 Chrome 並自行啟服務，因此不直接呼叫。只有首筆工作清單的 503 由頁面注入，交付 timeout 由原合成 provider 提供。
 
@@ -13,11 +13,19 @@
 
 ```powershell
 $w = 'tests/e2e/ux4_uat/windows'
-git rev-parse HEAD
-git rev-parse --verify 'aac0ca10cd5289f4028e986dd6cdf77168df2b08^{commit}'
+$pr = Read-Host 'Supervisor UX4-UAT PR number'
+$c = Read-Host 'Supervisor reviewed candidate SHA'
+$m = Read-Host 'Supervisor squash SHA'
+git fetch origin refs/heads/dev:refs/remotes/origin/dev
+if ($LASTEXITCODE -ne 0) { throw 'Fetch full dev history' }
+git fetch origin "refs/pull/$pr/head"
+if ($LASTEXITCODE -ne 0 -or (git rev-parse FETCH_HEAD) -ne $c) { throw 'Fetch full history' }
+git switch --detach $c
+if ($LASTEXITCODE -ne 0 -or (git rev-parse HEAD) -ne $c) { throw 'Wrong checkout' }
+$binding = @('--candidate-sha', $c, '--product-sha', $m, '--uat-pr', $pr)
 py -3.12 -X utf8 "$w/run_windows.py" --list
 $out = Join-Path $env:LOCALAPPDATA ("UX4-UAT-" + [guid]::NewGuid())
-py -3.12 -X utf8 "$w/run_windows.py" --output $out --manual
+py -3.12 -X utf8 "$w/run_windows.py" @binding --output $out --manual
 $LASTEXITCODE
 ```
 
@@ -31,13 +39,13 @@ $LASTEXITCODE
 
 ## UX4-UAT-DEV-3 自動重播
 
-原 UX4-UAT 接回 #97。#104 工具 `ee117c3dde2d498a83faa7757abd2756884b4bd3` 前輪 Edge 只取三段日期和撤權後頁面，Chrome 操作不計入本輪。以下入口只在獲准、有可見桌面的 Windows Edge auto worker 執行，使用上方同一固定產品與經審查工具提交。從 repo 根目錄執行一次即可，無需輸入人工指令。
+#104 工具 `ee117c3dde2d498a83faa7757abd2756884b4bd3` 前輪 Edge 只取三段日期和撤權後頁面，Chrome 操作不計入本輪。以下入口只在獲准、有可見桌面的 Windows Edge auto worker 執行，使用上方同一固定產品與經審查工具提交。先執行上方初始化至 $binding，從 repo 根目錄執行，無需輸入人工指令。
 
 ```powershell
 $w = 'tests/e2e/ux4_uat/windows'
 git rev-parse HEAD
 $out = Join-Path $env:LOCALAPPDATA ("UX4-UAT-replay-" + [guid]::NewGuid())
-py -3.12 -X utf8 "$w/run_windows.py" --output $out --replay
+py -3.12 -X utf8 "$w/run_windows.py" @binding --output $out --replay
 $code = $LASTEXITCODE
 Write-Output "$out exit=$code"
 exit $code
@@ -56,7 +64,7 @@ exit $code
 
 每步先寫 running，成功才記 passed。偏差記 failed 並嘗試留圖，畫面不可用時可能缺圖。HTTP 等待或元素失敗可能僅有狀態碼或步驟名稱。財務失敗仍嘗試 X6，整輪非零。未到達的步驟沒有紀錄。保留原封目錄，禁止拼輪、重送查原或用新圖覆蓋。遮罩包含憑證欄、簽署確認資料、通路文案及恢復參考，HTTP 標頭與例外原文不入回件。
 
-inspect 成功仍沿用 smoke_only、acceptance=pending 與人工 390 項 not_run。不得代填原型、人工看圖、完整 Tab、移焦與雙容器捲動。原卡仍須取得實際同版 Edge 回件與人工覆核，依下方步驟接回 #97。
+inspect 成功仍沿用 smoke_only、acceptance=pending 與人工 390 項 not_run。不得代填原型、人工看圖、完整 Tab、移焦與雙容器捲動。原卡仍須取得實際同版 Edge 回件與人工覆核，依下方步驟接回原卡新 PR。
 
 ## 人工取證與逐項對照
 
@@ -118,18 +126,18 @@ finish
 
 ## 回件檢查與接回原卡
 
-在同一工具提交、原輸出目錄或其完整副本執行。摘要使用取證當時另存的值。
+重新用可信交接初始化至 $binding，指定原 $out。在同一工具提交、原輸出目錄或其完整副本執行。摘要使用取證當時另存的值。
 
 ```powershell
 $hash = Read-Host 'Receipt SHA-256'
-py -3.12 -X utf8 "$w/inspect_receipt.py" $out --sha256 $hash
+py -3.12 -X utf8 "$w/inspect_receipt.py" $out @binding --sha256 $hash
 $LASTEXITCODE
 ```
 
-- `receipt.json` 含工具與產品版本、矩陣摘要、平台、起訖 UTC、階段、逐命令原始退出碼及逐項結果。null 表示未取得退出碼。`browser.json` 保留瀏覽器、實際斷言、人工順序、焦點與捲動量及各 PNG 的 SHA-256。檢查鏈為控制台摘要 → receipt.json → browser.json → PNG。檔名清單封閉，禁止多放檔案、連結或混輪。
+- `receipt.json` 含 uat_pr、工具 C 與產品 target = product_sha = M、矩陣摘要、平台、起訖 UTC、階段、逐命令原始退出碼及逐項結果。null 表示未取得退出碼。`browser.json` 保留瀏覽器、實際斷言、人工順序、焦點與捲動量及各 PNG 的 SHA-256。檢查鏈為控制台摘要 → receipt.json → browser.json → PNG。檔名清單封閉，禁止多放檔案、連結或混輪。
 - 退出 0 只代表 smoke_only 與完整性核對成功，始終 `acceptance=pending`、`visual_review_required=true`。非零包含前置失敗、斷言失敗、跳過、錯版、缺件或摘要不符，受控中斷為 130。保留原始碼值與部分結果。摘要不能證明取證人身分或圖中內容，需人工逐圖重核。
 - 僅使用合成畫面，不輸入業務憑證，不附 HTTP headers、環境、私有附件或完整日誌。回件先人工檢視去識別，勿提交至 Git 或直接公開原始包。工具不傳送回件，不登錄任務狀態。
-- 交 Antigravity 同 SHA 獨審後，由 Supervisor 將工具 PR 及這份用法交回 UX4-UAT 的 Codex2。Windows 執行者將產品與工具 SHA、各命令結果、逐項實測／待補、去識別證據索引與看圖結論補到 #97。由原卡另判定 `operational_acceptance_sha`、`ux_v4_acceptance_report`。保留 UX4-OPS 原版 Edge、COMPLIANCE-01–03 原版、政策法遵、外部 provider、PG/RLS 及災復等各自門檻。
+- 交 Antigravity 同 SHA 獨審後，由 Supervisor 將工具 PR 及這份用法交回 UX4-UAT 的 Codex2。Windows 執行者將產品與工具 SHA、各命令結果、逐項實測／待補、去識別證據索引與看圖結論補到原卡新 PR。由原卡另判定 `operational_acceptance_sha`、`ux_v4_acceptance_report`。保留 UX4-OPS 原版 Edge、COMPLIANCE-01–03 原版、政策法遵、外部 provider、PG/RLS 及災復等各自門檻。
 
 ## 開發驗證
 
@@ -137,6 +145,7 @@ $LASTEXITCODE
 
 ```bash
 w=tests/e2e/ux4_uat/windows
+python3 -B -m unittest discover -s "$w" -p test_product_binding.py
 python3 -B -m unittest discover -s "$w" -p test_receipt.py -v
 node --check "$w/browser.mjs"
 node --check "$w/replay_scenarios.mjs"
@@ -162,7 +171,7 @@ python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_shell.py qa/test_ux_v4_re
 |#99 缺同輪跨日|scenario_fixture.midnight、M14 run_revenue_recognition、ModuleFacts._ledger、test_taipei_periods_and_recognition|走兩段單日與合併期間、三次試算、核准及會員拒絕。未改契約、migration 或核定設定。|
 |原煙霧及版本|test_workbench_survives_extra_seeds、test_receipt.py、inspect_receipt.check_scenarios|TestClient 查工作清單、未知交付及 403。離線拒絕錯版、漏件、混用時點與假通過。Edge、鍵盤及畫面待 Windows。|
 
-候選完整 SHA、命令、退出碼和回歸原始摘要見本工具 dev PR。沿用上方開發驗證命令，另可從固定產品匯出重現三個 TestClient 案例，無需啟動伺服器。
+候選完整 SHA、命令、退出碼和回歸原始摘要見本工具 dev PR。沿用上方開發驗證命令，以下為 #97 歷史重現。新輪須將 archive 參數換為核准的 M，從指定產品匯出重現三個 TestClient 案例，無需啟動伺服器。
 
 ```bash
 w="$PWD/tests/e2e/ux4_uat/windows"

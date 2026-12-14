@@ -1,11 +1,16 @@
 """Real Git objects and ZIP export, without a product process or network."""
+from contextlib import redirect_stdout
 from dataclasses import replace
+import io
 from pathlib import Path
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import inspect_receipt as inspector
 import product_binding
 from product_binding import Binding
 import run_windows as runner
@@ -27,9 +32,14 @@ class ProductTests(unittest.TestCase):
         base = self.git("commit-tree", empty, "-p", first, "-m", "fix #105")
         self.enterContext(patch.object(product_binding, "FIXES", (base, first)))
         (self.root / "marker").write_text("reviewed")
-        self.git("add", "marker")
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        for name in inspector.FILES:
+            shutil.copyfile(inspector.HERE / name, self.tools / name)
+        self.git("add", "marker", "tools")
         tree = self.git("write-tree")
         self.head = self.git("commit-tree", tree, "-p", base, "-m", "candidate")
+        self.git("update-ref", "HEAD", self.head)
         self.subject = "UX4-UAT｜recheck (#123)"
         self.merge = self.git("commit-tree", tree, "-p", base, "-m", self.subject)
         self.bound = Binding(self.head, self.merge, 123)
@@ -47,6 +57,26 @@ class ProductTests(unittest.TestCase):
         self.assertEqual(report["commands"], {"product": 0, "archive": 0})
         self.assertEqual(report["product_sha"], self.merge)
         self.assertEqual((repo / "marker").read_text(), "reviewed")
+
+    def test_both_entrypoints_reject_wrong_pr_before_capture_or_read(self):
+        self.enterContext(patch.object(inspector, "ROOT", self.root))
+        self.enterContext(patch.object(inspector, "HERE", self.tools))
+        self.enterContext(patch.object(runner, "ROOT", self.root))
+        self.assertEqual(inspector.tool_revision(), self.head)
+        args = ["--candidate-sha", self.head, "--product-sha", self.merge, "--uat-pr", "124"]
+        output = Path(self.enterContext(tempfile.TemporaryDirectory())) / "evidence"
+        log = io.StringIO()
+        with patch.object(runner, "preflight"), patch.object(runner, "capture") as capture, \
+                patch.object(sys, "argv", ["run_windows", "--output", str(output), *args]), redirect_stdout(log):
+            self.assertEqual(runner.main(), 1)
+            capture.assert_not_called()
+        with patch.object(sys, "argv", ["inspect_receipt", str(output), "--sha256", "0" * 64, *args]), \
+                redirect_stdout(log):
+            self.assertEqual(inspector.main(), 1)
+        self.assertEqual(log.getvalue().count("wrong squash or PR number"), 2)
+        (self.tools / "product_binding.py").write_text("# changed")
+        with self.assertRaisesRegex(ValueError, "uncommitted tool"):
+            inspector.tool_revision()
 
     def test_wrong_revision_pr_checkout_or_missing_fix(self):
         for changes in (dict(product_sha=self.head), dict(product_sha=self.merge[:12]),
