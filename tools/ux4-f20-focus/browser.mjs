@@ -96,6 +96,7 @@ async function openRow(page, id, event) {
 
 async function closeRow(page, event) {
   await page.locator(back).focus();
+  if (event) await snapshot(page, event.replace("-close", "-detail"));
   await page.keyboard.press("Enter");
   await page.locator("#recovery-detail").waitFor({ state: "detached" });
   await settled(page);
@@ -145,17 +146,31 @@ async function act(page, label, id, previous) {
   const trigger = page.getByRole("button", { name: handoff ? "開啟人工核對" : "查詢原始結果", exact: true });
   await trigger.focus();
   await snapshot(page, label + "-enter");
+  // Observe the trusted keydowns at the DOM boundary, including the focus
+  // stop from which Edge actually traversed backwards.
+  await page.evaluate(() => {
+    const keys = [];
+    function observe(event) {
+      if (event.key === "Shift") return;
+      keys.push({ key: event.key, shift: event.shiftKey, trusted: event.isTrusted,
+        ms: event.timeStamp, from: event.target.id, tag: event.target.tagName });
+      if (keys.length === 2) document.removeEventListener("keydown", observe, true);
+    }
+    document.addEventListener("keydown", observe, true);
+    window.f20Keys = keys;
+  });
   const current = { id, label, body, post: Promise.withResolvers(), refresh: Promise.withResolvers() };
   gate = current;
   try {
     await page.keyboard.press("Enter");
     await page.keyboard.press("Shift+Tab");
-    await snapshot(page, label + "-shift", {}, true);
+    const keydowns = await page.evaluate(() => window.f20Keys);
+    await snapshot(page, label + "-shift", { keydowns }, true);
     // Register all observers before releasing the request. The response listener
     // timestamps the actual Edge event, even if the detail GET settles first.
-    const post = page.waitForResponse(actionURL(id));
-    const refreshed = page.waitForResponse(filtered);
-    const reread = page.waitForResponse(detail(id));
+    const post = page.waitForResponse(r => r.url() === actionURL(id) && r.request().method() === "POST");
+    const refreshed = page.waitForResponse(r => r.url() === filtered);
+    const reread = page.waitForResponse(r => r.url() === detail(id));
     const outcome = Promise.all([post, refreshed, reread]);
     outcome.catch(() => {}); // The finally block also releases gates on UI timeout.
     current.post.resolve();
@@ -226,7 +241,6 @@ async function dualScroll(page) {
   await page.keyboard.press("Enter");
   await page.locator(".recovery-facts").waitFor();
   assert.equal(await page.locator(".recovery-facts dd").first().textContent(), id);
-  await snapshot(page, "scroll-detail");
   await closeRow(page, "scroll-close");
 }
 
@@ -247,13 +261,16 @@ async function collect(browser) {
       id: gate?.id, replayed: response.headers()["idempotency-replayed"] });
   });
   try {
-    assert.equal((await page.goto(origin + "/health/ready")).status(), 200);
+    const health = await page.goto(origin + "/health/ready");
+    assert.equal(health.status(), 200);
+    const ready = await health.json();
+    assert.ok(ready.environment === "test" && ready.provider_mode === "synthetic" && ready.loaded_modules === 14);
     const edge = await page.evaluate(async () => {
       const hints = await navigator.userAgentData.getHighEntropyValues(["fullVersionList"]);
       return hints.fullVersionList.find(entry => entry.brand === "Microsoft Edge")?.version;
     });
     assert.match(edge, /^\d+\.\d+\.\d+\.\d+$/);
-    const info = { edge, origin, channel: "msedge", playwright: require("playwright/package.json").version,
+    const info = { edge, origin, channel: "msedge", headed: true, playwright: require("playwright/package.json").version,
       node: process.version, platform: process.platform, posted };
     const save = () => writeFileSync(join(output, "browser.json"), JSON.stringify(info, null, 2));
     save();
@@ -262,7 +279,7 @@ async function collect(browser) {
     assert.equal(await page.locator(".identity select").inputValue(), "delivery-operator");
     const filters = page.locator(".recovery-filters select");
     for (const [index, value, url] of [[0, "delivery", queue + "?kind=delivery"], [1, "unknown", filtered]]) {
-      const [response] = await Promise.all([page.waitForResponse(url), filters.nth(index).selectOption(value)]);
+      const [response] = await Promise.all([page.waitForResponse(r => r.url() === url), filters.nth(index).selectOption(value)]);
       assert.equal(response.status(), 200);
       await page.locator(rows).first().waitFor();
     }
@@ -282,6 +299,7 @@ async function collect(browser) {
     assert.ok(!unhealthy && posted.length === 4);
     save();
   } catch (error) {
+    record("failed", { error: error.name, posted });
     await screenshot(page, "failure").catch(() => {});
     throw error;
   } finally {

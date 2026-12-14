@@ -136,7 +136,7 @@ def check_image(output, state):
     require(b"IDAT" in chunks and chunks[-1] == b"IEND", f"incomplete image: {name}")
 
 
-def events_by_name(output):
+def events_by_name(output, report):
     events = [json.loads(line, object_pairs_hook=unique)
               for line in (output / "events.jsonl").read_text("utf-8").splitlines()]
     layouts = [e for e in events if e["event"] == "layout"]
@@ -151,13 +151,15 @@ def events_by_name(output):
         if name == "move":
             expected.append("move-again")
         expected.append(name + "-ready")
-    expected.extend(["original-close", *(["layout"] * len(layouts)), "scroll-open", "scroll-detail", "scroll-close"])
+    expected.extend(["original-detail", "original-close", *(["layout"] * len(layouts)), "scroll-open", "scroll-detail", "scroll-close"])
     require([e["event"] for e in events] == expected, "incomplete or reordered events")
+    start = datetime.fromisoformat(report["started"]).timestamp()
+    finish = datetime.fromisoformat(report["ended"]).timestamp() if "ended" in report else math.inf
     last = -1
     for e in events:
         name = e["event"]
         require(math.isfinite(e["ms"]) and e["ms"] > last and e["utc"].endswith("Z")
-                and datetime.fromisoformat(e["utc"]).tzinfo, "invalid event time")
+                and start - 0.001 <= datetime.fromisoformat(e["utc"]).timestamp() <= finish + 0.001, "invalid event time")
         last = e["ms"]
         if name == "layout" or name.endswith("-post"):
             continue
@@ -199,6 +201,11 @@ def verify_actions(seed, browser, audit, events):
         before = ids if name == "vanish" else ids[:-1]
         require(all(e["detail"] == uid and e["selected"] == row_id(uid) and e["rows"] == before
                     for e in (enter, shift)) and enter["focus"]["kind"] == action, f"wrong trigger: {name}")
+        key, tab = shift["keydowns"]
+        require(key["key"] == "Enter" and key["shift"] is False and key["from"] == enter["focus"]["id"]
+                and key["tag"] == "BUTTON" and tab["key"] == "Tab" and tab["shift"] is True
+                and tab["tag"] == "BUTTON" and key["trusted"] is tab["trusted"] is True
+                and 0 <= key["ms"] <= tab["ms"], "wrong keyboard sequence")
         active = shift["focus"]["id"]
         require(active in [row_id(i) for i in before], "Shift+Tab missed queue")
         require_focus(shift, "row", "BUTTON", active)
@@ -236,14 +243,15 @@ def verify_actions(seed, browser, audit, events):
 
 def verify_returns(seed, events):
     uid = seed["target"]
-    detail = events["scroll-detail"]
-    require(detail["detail"] == uid and detail["selected"] == row_id(uid), "wrong scroll detail")
     for prefix in ("original", "scroll"):
-        before, after = events[prefix + "-open"], events[prefix + "-close"]
-        for e in (before, after):
-            require_focus(e, "row", "BUTTON", row_id(uid))
-            require(e["rows"] == seed["ids"][:-1] and e["selected"] is None and e["detail"] is None,
-                    "wrong return row or stale detail")
+        before, detail, after = (events[prefix + "-" + stage] for stage in ("open", "detail", "close"))
+        require(detail["detail"] == uid and detail["selected"] == row_id(uid)
+                and detail["focus"]["kind"] == "back", "wrong detail before closing")
+        for e in (before, detail, after):
+            require(e["rows"] == seed["ids"][:-1], "wrong queue on return")
+            if e is not detail:
+                require_focus(e, "row", "BUTTON", row_id(uid))
+                require(e["selected"] is None and e["detail"] is None, "stale detail")
             require(pair(e["inner"]) and pair(e["extent"]) and e["outer"][1] > 0, "missing scroll evidence")
             if prefix == "scroll":
                 require(any(e["inner"]) and e["extent"] == events["layout"]["extent"] and
@@ -262,10 +270,10 @@ def verify_capture(output, report):
             and re.fullmatch(r"\d+\.\d+\.\d+", env["npm"]), "wrong environment or commands")
     origin = re.fullmatch(r"http://127\.0\.0\.1:([1-9]\d{3,4})", browser["origin"])
     require(origin and 1024 <= int(origin[1]) <= 65535 and browser["platform"] == "win32"
-            and browser["node"] == env["node"] and browser["channel"] == "msedge"
+            and browser["node"] == env["node"] and browser["channel"] == "msedge" and browser["headed"] is True
             and browser["playwright"] == "1.59.1" and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", browser["edge"]),
             "wrong browser")
-    events = events_by_name(output)
+    events = events_by_name(output, report)
     seed = read(output / "seed.json")
     verify_actions(seed, browser, read(output / "provider.json"), events)
     verify_returns(seed, events)

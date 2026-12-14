@@ -95,7 +95,7 @@ def sample_capture(folder):
     seed = dict(ids=ids, target=target, move=move, recoverable=recoverable, sends=13, lookups=35,
                 setup=dict(id=recoverable, action="query_original", status=200, correlation="setup"))
     audit = dict(ids=ids[:-1], sends=13, failures=0, lookups=[recoverable, move, target], cases={})
-    browser = dict(node="v22.23.5", edge="140.0.0.1", platform="win32", channel="msedge",
+    browser = dict(node="v22.23.5", edge="140.0.0.1", platform="win32", channel="msedge", headed=True,
                    playwright="1.59.1", origin="http://127.0.0.1:54321", posted=[])
     report = dict(schema=check.SCHEMA, product=dict(check.PRODUCT), tool_sha=check.tool_revision(), stage="closed",
                   outcome="smoke_only", acceptance="pending", blobs=1192, windows_executed=True,
@@ -132,7 +132,11 @@ def sample_capture(folder):
         if label == "lookup":
             state("original-open", "row", before, active=uid)
         state(label + "-enter", action, before, uid)
-        state(label + "-shift", "row", before, uid, before[-1])
+        keys = [dict(key="Enter", shift=False, from_="", tag="BUTTON", trusted=True, ms=1),
+                dict(key="Tab", shift=True, from_="", tag="BUTTON", trusted=True, ms=2)]
+        for key in keys:
+            key["from"] = key.pop("from_")
+        state(label + "-shift", "row", before, uid, before[-1], keydowns=keys)
         event(label + "-post", id=uid, status=200, replayed="false")
         state(label + "-loading", "loading", [])
         if label == "move":
@@ -148,6 +152,7 @@ def sample_capture(folder):
         audit["cases"][case] = value
         state(label + "-ready", kind, ids[:-1], uid, target if kind == "row" else "",
               version=version + 1, observation=value["state"], displayed=True, listStatus=200, detailStatus=200, **value)
+    state("original-detail", "back", ids[:-1], target)
     state("original-close", "row", ids[:-1], active=target)
     event("layout", width=1440, extent=[20, 0])
     state("scroll-open", "row", ids[:-1], active=target)
@@ -215,12 +220,14 @@ class ReceiptTests(unittest.TestCase):
         for name, changes in [
             ("lookup-ready", {"focus": dict(self.events["lookup-ready"]["focus"], tag="BODY")}),
             ("handoff-ready", {"focus": dict(self.events["handoff-ready"]["focus"], visible=False)}),
+            ("lookup-shift", {"keydowns": list(reversed(self.events["lookup-shift"]["keydowns"]))}),
             ("lookup-shift", {"ms": self.events["lookup-post"]["ms"] + 1}),
             ("lookup-shift", {"focus": dict(self.events["lookup-shift"]["focus"], id="")}),
             ("handoff-post", {"replayed": "true"}), ("handoff-post", {"status": 412}),
             ("move-again", {"rows": ["premature"]}), ("move-ready", {"focus": self.events["lookup-ready"]["focus"]}),
             ("vanish-ready", {"rows": self.events["queue"]["rows"]}), ("handoff-ready", {"lookup": "other"}),
             ("lookup-ready", {"displayed": False}), ("original-close", {"filters": ["", ""]}),
+            ("scroll-detail", {"inner": [0, 0]}),
             ("scroll-close", {"inner": [0, 0]}), ("scroll-close", {"outer": [0, 100]}),
             ("original-close", {"focus": self.events["vanish-shift"]["focus"]}),
         ]:
