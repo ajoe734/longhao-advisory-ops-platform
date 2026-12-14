@@ -1,7 +1,10 @@
 """Verify shell projections and the source contracts consumed by the built App."""
 from urllib.parse import parse_qs, urlsplit
+
 import pytest
-from qa.test_ux_v4_research import CandidateReady, CandidateSeeder, auth, make_case, platform as research_platform, publish_research
+
+from qa.test_ux_v4_research import CandidateReady, CandidateSeeder, auth, make_case, platform as research_platform
+from longhao_platform.synthetic_seed import publish_research
 from qa.test_ux_v4_shell import read
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 
@@ -436,3 +439,65 @@ def test_research_received_decision_requires_source_permission(research_platform
         row = research_work(client, actor, candidate["id"])
         assert row["status"] == ("ready_for_decision" if decide else "waiting_person")
         assert "assigned_to_other" not in row and "review_case_id" not in row
+    path = f"/api/v1/research-candidates/{candidate['id']}/rejection"
+    for actor, expected in [("analyst", 403), ("analyst-reviewer", 200)]:
+        result = client.post(path, headers={
+            **auth(actor), "If-Match": f'"{candidate["version"]}"', "Idempotency-Key": f"reject:{actor}",
+        }, json={"reason_code": "analyst_rejected"})
+        assert result.status_code == expected
+    assert not any(row["work_item_id"] == f"research:{candidate['id']}"
+                   for row in read(client, "analyst-reviewer")["items"])
+
+
+def test_research_join_requires_both_authorized_sources_and_exact_references():
+    from fastapi import APIRouter, Request
+    from fastapi.responses import JSONResponse
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+
+    runtime = PlatformRuntime.bootstrap(discover_modules=False)
+    router = APIRouter()
+    tenant = str(SYNTHETIC_TENANT_ID)
+    candidate = dict(id="c1", tenant_id=tenant, state="accepted", review_case_id="r1", allowed_actions=[])
+    case = dict(id="r1", tenant_id=tenant, candidate_id="c1", state="assigned",
+                assignee_id="other-actor", allowed_actions=[])
+    status = 200
+    page = []
+
+    @router.get("/research-candidates")
+    def candidates():
+        return {"items": [candidate, dict(candidate, tenant_id="foreign", id="hidden")]}
+
+    @router.get("/review-cases")
+    def reviews(request: Request):
+        assert runtime.authenticator.authenticate(request).actor_id == PERSONAS_BY_KEY["analyst"].id
+        if not request.query_params:
+            return {"items": [dict(case, id="wrong"), dict(case, candidate_id="wrong"),
+                              dict(case, tenant_id="foreign")], "next_cursor": "next", "as_of": "snapshot"}
+        assert dict(request.query_params) == {"cursor": "next", "as_of": "snapshot"}
+        return JSONResponse({"items": page}, status_code=status)
+
+    runtime.include_router(router)
+    runtime.register_work_item_source(DEFAULT_SOURCES["M05"])
+    with TestClient(create_app(runtime)) as client:
+        for status in (200, 403, 404):
+            row, = read(client, "analyst")["items"]
+            assert row["open_path"] == "/research/candidates/c1"
+            assert "assigned_to_other" not in row and "review_case_id" not in row
+            assert row["status"] == "waiting_person" and "other-actor" not in str(row)
+        status = 503
+        assert client.get("/api/v1/work-items", headers=auth("analyst")).status_code == 503
+        status = 200
+        page[:] = [dict(case, state="queued", assignee_id=None)]
+        row = research_work(client, "analyst", "c1")
+        assert row["review_case_id"] == "r1" and "assigned_to_other" not in row
+        assert row["assignee"] == "待研究指派" and row["status"] == "waiting_person"
+        for stage in ("signed", "rejected"):
+            page[:] = [dict(case, state=stage)]
+            row = research_work(client, "analyst", "c1")
+            assert row["status"] == "completed" and "assigned_to_other" not in row
+        page[:] = [case]
+        row = research_work(client, "analyst", "c1")
+        assert row["assigned_to_other"] and row["review_case_id"] == "r1"
