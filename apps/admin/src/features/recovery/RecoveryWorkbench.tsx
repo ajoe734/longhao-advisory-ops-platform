@@ -47,12 +47,15 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
   const list = useRef<HTMLDivElement>(null);
   const position = useRef<ReturnType<typeof queuePosition> | null>(null);
   const returnId = useRef<string | null>(null);
+  // Refresh may replace a different button than the one that opened Detail.
+  const refreshFocus = useRef<{ id: string; position: ReturnType<typeof queuePosition> | null } | null>(null);
+  const loading = useRef<HTMLParagraphElement>(null);
+  const queue = useRef<HTMLElement>(null);
   const refresh = useCallback(() => {
     // A command may finish after the user has already returned to the queue.
     const active = document.activeElement;
-    if (active?.matches("button.recovery-link") && list.current?.contains(active)) {
-      returnId.current = active.id;
-      position.current = queuePosition(list.current);
+    if (active?.matches("button.recovery-link, .recovery-pagination button") && queue.current?.contains(active)) {
+      refreshFocus.current = { id: active.id, position: list.current && queuePosition(list.current) };
     }
     setRevision((current) => current + 1);
   }, []);
@@ -73,34 +76,46 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
 
   // Only a refresh of the same queue may resume a pending return.
   useLayoutEffect(() => {
+    refreshFocus.current = null;
     returnId.current = null;
     position.current = null;
   }, [api, kind, state, query, search, cursors]);
 
   useLayoutEffect(() => {
-    if (selected || !returnId.current) return;
+    const returning = selected === null && returnId.current !== null;
+    const id = returning ? returnId.current : refreshFocus.current?.id;
+    if (!id) return;
     if (data.kind === "loading") {
-      // Do not take focus back if the user navigates while the list is absent.
-      const cancel = () => { returnId.current = null; };
+      // Keep a visible keyboard stop while stale rows are absent.
+      loading.current?.focus();
+      const cancel = () => {
+        refreshFocus.current = null;
+        returnId.current = null;
+      };
       document.addEventListener("focusin", cancel, { once: true });
       return () => document.removeEventListener("focusin", cancel);
     }
-    const button = data.kind === "ready" && document.getElementById(returnId.current);
-    const saved = position.current;
+    const button = data.kind === "ready" && document.getElementById(id);
+    const saved = returning ? position.current : refreshFocus.current?.position;
+    refreshFocus.current = null;
     returnId.current = null;
-    position.current = null;
-    if (!button || !list.current?.contains(button)) {
+    if (returning) position.current = null;
+    if (!button || !queue.current?.contains(button)) {
       title.current?.focus();
       return;
     }
     button.focus({ preventScroll: !!saved });
     if (saved) {
-      list.current.scrollLeft = saved.left;
-      list.current.scrollTop = saved.top;
+      if (list.current) {
+        list.current.scrollLeft = saved.left;
+        list.current.scrollTop = saved.top;
+      }
       if (window.scrollX !== saved.x || window.scrollY !== saved.y) {
         window.scrollTo({ left: saved.x, top: saved.y, behavior: "instant" });
       }
     }
+    // The row may have moved after sorting or a change in page height.
+    button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [selected, data.kind]);
 
   return <div className="provider-recovery">
@@ -111,7 +126,7 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
     {data.kind === "ready" && <dl className="recovery-counts" aria-label="篩選結果統計">
       {countStates.map((status) => <div key={status}><dt>{stateLabel[status]}</dt><dd>{data.value.counts[status]}</dd></div>)}
     </dl>}
-    <section className="panel" aria-labelledby="recovery-queue">
+    <section ref={queue} className="panel" aria-labelledby="recovery-queue">
       <h3 id="recovery-queue">異常佇列</h3>
       <form className="recovery-filters" onSubmit={(event) => { event.preventDefault(); setCursors([]); setSearch(query.trim()); }}>
         <label>原物件／Correlation ID／Provider
@@ -132,7 +147,7 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
         <button type="submit">搜尋</button>
         <button type="button" onClick={() => { setSelected(null); setCursors([]); refresh(); }}>重新載入</button>
       </form>
-      {data.kind === "loading" && <p role="status">載入異常佇列中…</p>}
+      {data.kind === "loading" && <p ref={loading} tabIndex={-1} role="status">載入異常佇列中…</p>}
       {data.kind === "error" && <p role="alert">{errorText(data.error)}</p>}
       {data.kind === "ready" && <>
         {data.value.items.length > 0 ? <div ref={list} className="recovery-scroll">
@@ -154,8 +169,8 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
           </table>
         </div> : <p role="status">目前沒有符合條件的案件。</p>}
         <div className="recovery-pagination">
-          {cursors.length > 0 && <button type="button" onClick={() => setCursors(cursors.slice(0, -1))}>上一頁</button>}
-          {data.value.next_after && <button type="button" onClick={() => {
+          {cursors.length > 0 && <button id="recovery-prev" type="button" onClick={() => setCursors(cursors.slice(0, -1))}>上一頁</button>}
+          {data.value.next_after && <button id="recovery-next" type="button" onClick={() => {
             const next = data.value.next_after;
             if (next) setCursors([...cursors, next]);
           }}>下一頁</button>}
@@ -164,6 +179,7 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
     </section>
     {selected && <Detail key={`${selected.kind}:${selected.id}`} api={api} row={selected}
       queueLoading={data.kind === "loading"} onChanged={refresh} onClose={() => {
+        refreshFocus.current = null;
         returnId.current = rowId(selected);
         setSelected(null);
       }} />}
@@ -180,6 +196,7 @@ function Detail({ api, row, queueLoading, onChanged, onClose }: {
   const load = useCallback((signal: AbortSignal) => api.get(row.kind, row.id, signal), [api, row.kind, row.id, revision]);
   const detail = useRecoveryData(load);
   const data = denial ? { kind: "error" as const, error: denial } : detail;
+  const panel = useRef<HTMLElement>(null);
   const detailTitle = useRef<HTMLHeadingElement>(null);
   const back = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -194,7 +211,14 @@ function Detail({ api, row, queueLoading, onChanged, onClose }: {
     if (detail.kind === "error" && accessLost(detail.error)) onChanged();
   }, [detail, onChanged]);
 
-  return <section className="panel recovery-detail" aria-labelledby="recovery-detail">
+  function preserveDetailFocus() {
+    const active = document.activeElement;
+    if (panel.current?.contains(active) && active !== detailTitle.current && active !== back.current) {
+      back.current?.focus();
+    }
+  }
+
+  return <section ref={panel} className="panel recovery-detail" aria-labelledby="recovery-detail">
     <div className="recovery-detail-title">
       <h3 id="recovery-detail" tabIndex={-1} ref={detailTitle}>異常詳情與安全恢復</h3>
       <button ref={back} type="button" onClick={onClose}>返回佇列</button>
@@ -204,6 +228,7 @@ function Detail({ api, row, queueLoading, onChanged, onClose }: {
     {data.kind === "error" && <>
       <p role="alert">{errorText(data.error)}</p>
       <button type="button" onClick={() => {
+        back.current?.focus();
         setNotice("");
         setDenial(null);
         setRevision((value) => value + 1);
@@ -217,13 +242,17 @@ function Detail({ api, row, queueLoading, onChanged, onClose }: {
           if (document.activeElement?.closest(".recovery-actions")) back.current?.focus();
         }}
         onDenied={(error) => {
+          preserveDetailFocus();
           setDenial(error);
           onChanged();
-          // Restore focus only if the denied action is about to remove its target.
-          const active = document.activeElement;
-          if (active === document.body || active?.closest(".recovery-actions")) detailTitle.current?.focus();
+          if (document.activeElement === document.body) detailTitle.current?.focus();
         }}
-        onResult={(message) => { setNotice(message); onChanged(); setRevision((value) => value + 1); }} />
+        onResult={(message) => {
+          preserveDetailFocus();
+          setNotice(message);
+          onChanged();
+          setRevision((value) => value + 1);
+        }} />
     </>}
   </section>;
 }
