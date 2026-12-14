@@ -69,6 +69,7 @@ def consume_result(
     *,
     completed_at: str,
     redispatch_after: str | None = None,
+    workers: Mapping[str, dict[str, Any]] | None = None,
 ) -> bool:
     """Apply a terminal result once. Returns ``False`` for an exact replay."""
     run_id = str(worker.get("run_id") or "").strip()
@@ -88,7 +89,65 @@ def consume_result(
         worker["redispatch_after"] = redispatch_after
     else:
         worker.pop("redispatch_after", None)
+    if workers is not None:
+        retire_superseded_redispatches(workers, completed=worker)
     return True
+
+
+def _redispatch_key(worker: Mapping[str, Any]) -> tuple[str, str] | None:
+    if worker.get("status", "completed") != "completed":
+        return None
+    task_id = str(worker.get("task_id") or "").strip()
+    agent_id = str(worker.get("agent_id") or "").strip().lower()
+    return (task_id, agent_id) if task_id and agent_id else None
+
+
+def worker_event_time(worker: Mapping[str, Any]) -> datetime:
+    """Compare actual instants: a whole-second Z suffix sorts after a decimal point."""
+    return parse_iso_utc(worker.get("last_event_at")) or datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _completion_time(worker: Mapping[str, Any]) -> datetime:
+    return parse_iso_utc(worker.get("completed_at")) or worker_event_time(worker)
+
+
+def _latest_completed_attempts(
+    workers: Mapping[str, Mapping[str, Any]],
+    target: tuple[str, str] | None = None,
+) -> dict[tuple[str, str], Mapping[str, Any]]:
+    """Select before checking deadlines: a completion without a wait also supersedes a wait."""
+    latest = {}
+    for worker in workers.values():
+        key = _redispatch_key(worker)
+        if key is None or (target is not None and key != target):
+            continue
+        previous = latest.get(key)
+        # Worker registration order survives JSON round trips. On tied timestamps
+        # the later entry wins, regardless of the random suffix of its run ID.
+        if previous is None or _completion_time(worker) >= _completion_time(previous):
+            latest[key] = worker
+    return latest
+
+
+def retire_superseded_redispatches(
+    workers: Mapping[str, dict[str, Any]],
+    *,
+    completed: Mapping[str, Any] | None = None,
+) -> None:
+    """Retire prior timers on first consumption, or repair all pairs on reload."""
+    if completed is None:
+        latest = _latest_completed_attempts(workers)
+    else:
+        key = _redispatch_key(completed)
+        if key is None:
+            return
+        latest = {key: completed}
+    for worker in workers.values():
+        if "redispatch_after" not in worker:
+            continue
+        key = _redispatch_key(worker)
+        if key in latest and latest[key] is not worker:
+            worker.pop("redispatch_after")
 
 
 def redispatch_is_deferred(
@@ -100,23 +159,12 @@ def redispatch_is_deferred(
     current_fingerprint: Callable[[], str] | None = None,
 ) -> bool:
     """A real change ends the prior wait. Legacy records retain their timer."""
-    target_task = str(task_id or "").strip()
-    target_agent = str(agent_id or "").strip().lower()
+    target = (str(task_id or "").strip(), str(agent_id or "").strip().lower())
     current = parse_iso_utc(now) if isinstance(now, str) else now
     current = current or datetime.now(timezone.utc)
-    matching = [
-        worker
-        for worker in workers.values()
-        if str(worker.get("task_id") or "").strip() == target_task
-        and str(worker.get("agent_id") or "").strip().lower() == target_agent
-        and str(worker.get("terminal_outcome") or "").strip().lower() in {"progress", "advanced"}
-    ]
-    if not matching:
+    latest = _latest_completed_attempts(workers, target).get(target)
+    if latest is None or str(latest.get("terminal_outcome") or "").strip().lower() not in {"progress", "advanced"}:
         return False
-    latest = max(
-        matching,
-        key=lambda worker: str(worker.get("completed_at") or worker.get("last_event_at") or ""),
-    )
     resume_at = parse_iso_utc(latest.get("redispatch_after"))
     if resume_at is None or resume_at <= current:
         return False
@@ -233,5 +281,5 @@ def trim_worker_history(state: dict[str, Any], max_entries: int) -> None:
     workers = state.get("workers", {})
     if len(workers) <= max_entries:
         return
-    ordered = sorted(workers.items(), key=lambda item: item[1].get("last_event_at") or "")
+    ordered = sorted(workers.items(), key=lambda item: worker_event_time(item[1]))
     state["workers"] = dict(ordered[-max_entries:])
