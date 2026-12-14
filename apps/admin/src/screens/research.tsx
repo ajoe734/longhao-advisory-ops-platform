@@ -1,11 +1,14 @@
+import { canReadResearchCandidates } from "../shell/workbench";
+import { confirmImpact, StatePanel } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
-import { useMemo, useState } from "react";
+import { useCandidateDecisions } from "./candidateDecisions";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
 import { INBOX_PATH, inboxLink } from "../features/decision/view";
-import { CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
+import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
 import type { ResearchCandidate, ViewState as M05View } from "../features/pantheon_intake/types";
-import { FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
+import { M06ApiError, FetchM06Api, ReviewCaseWorkspaceView, ReviewQueue, failedState as m06Failed } from "../features/agora_review";
 import type { ReviewCase, ReviewCaseWorkspaceModel, ViewState as M06View } from "../features/agora_review/types";
 import { FetchM07Api, ReportWorkbenchView, SignatureConfirmation, failedState as m07Failed } from "../features/report_signature";
 import type { ReportVersion, ReportWorkbench as ReportWorkbenchModel, ViewState as M07View } from "../features/report_signature/types";
@@ -19,47 +22,161 @@ import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination 
 import { RecoveryLink } from "../features/recovery/RecoveryWorkbench";
 
 // ------------------------------------------------------------------- M05
+const candidateStage = { received: "已收件", validating: "驗證中", accepted: "通過", quarantined: "隔離", rejected: "已拒絕" };
+
+const rejectionImpact = "停止後續候選驗證。請分別核對既有報告的簽署與發布狀態。拒絕候選無法保證停止或撤回發布。";
+
+function canReject(row: ResearchCandidate) {
+  return row.state !== "rejected" && row.allowed_actions.includes("reject_research_candidate");
+}
+
+type ConflictProps = { viewed: ResearchCandidate; reject: (row: ResearchCandidate) => void };
+
+function QueueConflict({ api, viewed, reject }: ConflictProps & { api: FetchM05Api }) {
+  const [state, reload] = useViewState<M05View<ResearchCandidate>>(
+    () => api.getCandidate(viewed.id).then(({ value }) => ({ kind: "ready" as const, value }))
+      .catch(failure => m05Failed<ResearchCandidate>(failure)), { kind: "loading" }, [api, viewed.id],
+  );
+  if (state.kind === "denied") return <p role="alert">已無權查看此候選。</p>;
+  if (state.kind === "loading") return <p role="status">正在重讀候選權限與版本…</p>;
+  if (state.kind !== "ready") return <StatePanel kind="failed" title="候選新版載入失敗" reference={viewed.id} retry={reload} />;
+  return <CandidateConflict current={state.value} viewed={viewed} reject={reject} reload={reload} />;
+}
+
+function CandidateConflict({ current, viewed, reject, reload }: ConflictProps & {
+  current: ResearchCandidate; reload: () => void;
+}) {
+  if (current.id !== viewed.id || current.version <= viewed.version)
+    return <StatePanel kind="failed" title="候選新版載入失敗" reference={viewed.id} retry={reload} />;
+  return <section>
+    <p>候選 {current.id}・{candidateStage[current.state]}・{canReject(current) ? "比較後可重新決定" : "不可拒絕"}</p>
+    <StatePanel kind="changed" viewed={`v${viewed.version}`} current={`v${current.version}`} differences={<>
+      <p>狀態：{candidateStage[viewed.state]} → {candidateStage[current.state]}。
+        驗證旗標：{viewed.validation_failure_codes.join("、") || "無"} → {current.validation_failure_codes.join("、") || "無"}。
+        拒絕權限：可拒絕 → {canReject(current) ? "可拒絕" : "不可拒絕"}</p>
+      {canReject(current) && <button type="button" onClick={() => reject(current)}>拒絕</button>}
+    </>} />
+    <button type="button" onClick={reload}>重新載入候選</button>
+  </section>;
+}
+
+function useCandidateRejection(api: FetchM05Api, reload: () => void, detailId?: string | null, detail?: ResearchCandidate, rows?: ResearchCandidate[]) {
+  const { session, decisions } = useCandidateDecisions(reload, detailId);
+  useLayoutEffect(() => {
+    if (detail && detail.id === detailId) session.observe(detail);
+    rows?.forEach(row => session.observe(row));
+  }, [session, detailId, detail, rows]);
+  const reject = async (candidate: ResearchCandidate) => {
+    const { id, version } = candidate;
+    const previous = session.snapshot().get(id);
+    if (!canReject(candidate) || previous === "pending" || (previous && "unknown" in previous)) return;
+    if (!confirmImpact({ subject: `研究候選 ${id}`, version,
+      amount: "不適用", effective: "拒絕生效時", consequence: rejectionImpact })) return;
+    const key = idempotencyKey("reject_research_candidate");
+    const sent = new Date().toISOString();
+    session.update(id, "pending");
+    try {
+      await api.rejectCandidate(id, `"${version}"`, { reason_code: "analyst_rejected" }, key);
+    } catch (failure) {
+      const status = failure instanceof M05ApiError ? failure.problem?.status : undefined;
+      if (status === 412) session.update(id, { conflict: candidate });
+      else if (status && status >= 400 && status < 500 && status !== 408)
+        session.update(id, { error: describe(failure) });
+      else session.update(id, { unknown: candidate, key, sent });
+      return;
+    }
+    session.update(id);
+  };
+  const feedback = [...decisions].map(([id, decision]) => {
+    if (detailId && (detailId !== id || detail?.id !== id)) return null;
+    if (decision === "pending") return <p key={id} role="status">候選 {id} 拒絕送出中…</p>;
+    if ("error" in decision) return <ActionError key={id} error={decision.error} />;
+    if ("unknown" in decision) return <StatePanel key={id} kind="unknown"
+      request={`候選 ${id} v${decision.unknown.version}・${decision.key}`} owner="研究覆核員"
+      sent={decision.sent} last={decision.last ?? "尚無查詢結果"} guidance="請查詢候選目前狀態。"
+      query={detail ? reload : () => navigate("/research/candidates/" + encodeURIComponent(id))} />;
+    return detail ? <CandidateConflict key={id} current={detail} viewed={decision.conflict} reject={reject} reload={reload} />
+      : <QueueConflict key={id} api={api} viewed={decision.conflict} reject={reject} />;
+  });
+  const available = (row: ResearchCandidate) => {
+    const decision = decisions.get(row.id);
+    return canReject(row) && (!decision || (decision !== "pending" && "error" in decision));
+  };
+  return { reject, feedback, available };
+}
+
 export function CandidateQueueScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
   const [filter, setFilter] = useState<string>("");
-  const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M05View<ResearchCandidate[]>>(
+  const [state, reload, setView] = useViewState<M05View<ResearchCandidate[]>>(
     () => api.listCandidates({ state: filter || undefined, limit: 50 }).then((page) => page.items.length
       ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "沒有研究候選。" })
       .catch((failure) => m05Failed<ResearchCandidate[]>(failure)),
     { kind: "loading" }, [api, filter],
   );
-  const reject = async (candidate: ResearchCandidate) => {
-    try {
-      const id = (candidate as unknown as { id: string }).id;
-      const current = await api.getCandidate(id);
-      await api.rejectCandidate(id, current.etag, { reason_code: "analyst_rejected" }, idempotencyKey("reject_research_candidate"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
-  };
-  return <><p><a href={inboxLink()}>投資決策事件佇列</a></p><ActionError error={error} /><CandidateQueue state={state} onSearch={(filters) => setFilter(filters.state)} onOpen={(id) => navigate(`/research/candidates/${id}`)} onReject={reject} /></>;
+  const { reject, feedback, available } = useCandidateRejection(api, () => { setView({ kind: "loading" }); reload(); },
+    undefined, undefined, state.kind === "ready" ? state.value : undefined);
+  const queue = state.kind === "ready" ? { ...state, value: state.value.map(row => available(row) ? row :
+    { ...row, allowed_actions: row.allowed_actions.filter(action => action !== "reject_research_candidate") }) } : state;
+  return <>
+    <p><a href={inboxLink()}>投資決策事件佇列</a></p>
+    {(state.kind === "ready" || state.kind === "empty") && feedback}
+    <CandidateQueue state={queue} onSearch={filters => filters.state === filter ? reload() : setFilter(filters.state)}
+      onOpen={id => navigate(`/research/candidates/${id}`)} onReject={reject} />
+  </>;
 }
 
 export function CandidateDetailScreen(props: ScreenProps) {
-  const [pathname, query] = props.path.split("?", 2);
-  if (pathname === INBOX_PATH) {
-    const initialCase = new URLSearchParams(query).get("case") ?? undefined;
-    return <DecisionInbox key={`${props.identity?.actor_id}:${initialCase ?? ""}`} fetcher={props.fetcher} initialCase={initialCase} />;
+  if (props.path === INBOX_PATH) {
+    const initialCase = new URLSearchParams(props.search).get("case") ?? undefined;
+    return <DecisionInbox key={`${props.identity?.actor_id}:${initialCase ?? ""}`}
+      fetcher={props.fetcher} initialCase={initialCase}
+      canReadCandidates={canReadResearchCandidates(props.identity)} />;
   }
   return <CandidateEvidenceScreen {...props} />;
+}
+
+// M05 establishes candidate status only. Linked reports have independent lifecycles.
+function RejectedEvidence({ candidate }: { candidate: ResearchCandidate }) {
+  return <section aria-labelledby="pantheon-evidence-title" className="m05-panel">
+    <h2 id="pantheon-evidence-title">證據檢視：{candidate.artifact_ref.external_id}</h2>
+    <div role="status" data-state="terminal">
+      <h3>已拒絕・版本 v{candidate.version}</h3>
+      <p>候選 {candidate.id}・來源最後更新時間：<time dateTime={candidate.updated_at}>{candidate.updated_at}</time></p>
+      <p>{rejectionImpact}保留原始收件及證據供追查。</p>
+    </div>
+    <p>驗證與授權旗標：{candidate.validation_failure_codes.join("、") || "無"}</p>
+    <div className="m05-table-scroll">
+      <table>
+        <caption>每一來源引用、授權範圍與雜湊驗證</caption>
+        <thead><tr><th scope="col">來源系統</th><th scope="col">識別碼</th><th scope="col">類型</th><th scope="col">雜湊驗證</th></tr></thead>
+        <tbody>{candidate.evidence_bundle_refs.map((ref, index) => <tr key={index}>
+          <td>{ref.system}</td><td>{ref.external_id}</td><td>{ref.kind}</td>
+          <td>{ref.checksum_sha256 ?? "缺失（待補）"}</td>
+        </tr>)}</tbody>
+      </table>
+    </div>
+  </section>;
 }
 
 function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
-  const [state] = useViewState<M05View<ResearchCandidate>>(
+  const [state, reload, setView] = useViewState<M05View<ResearchCandidate>>(
     () => id ? api.getCandidate(id).then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m05Failed<ResearchCandidate>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
+  const { reject, feedback, available } = useCandidateRejection(api, () => { setView({ kind: "loading" }); reload(); }, id, state.kind === "ready" ? state.value : undefined);
   if (!id) return <IdLookup label="候選 ID" base="/research/candidates" />;
-  return <EvidenceInspector state={state} />;
+  return <>
+    {state.kind === "ready" && state.value.id === id && state.value.state === "rejected"
+      ? <RejectedEvidence candidate={state.value} /> : <EvidenceInspector state={state} />}
+    {state.kind === "error" && <button type="button" onClick={reload}>重新載入候選</button>}
+    {state.kind === "ready" && feedback}
+    {state.kind === "ready" && state.value.id === id && available(state.value) &&
+      <button type="button" onClick={() => reject(state.value)}>拒絕</button>}
+  </>;
 }
 
 // ------------------------------------------------------------------- M06
@@ -81,21 +198,34 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
   const candidateApi = useMemo(() => new FetchM05Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
   const [conversation, setConversation] = useState<{ reviewId: string; actor: string | undefined; reference: string } | null>(null);
-  const [state, reload] = useViewState<M06View<ReviewCaseWorkspaceModel>>(
+  const [state, reload, setView] = useViewState<M06View<ReviewCaseWorkspaceModel>>(
     () => id ? api.getReviewCase(id).then((result) => ({
       kind: "ready" as const,
       value: { case: result.value, servant_health: { status: "unknown" }, conversations: [], revisions: [] } as unknown as ReviewCaseWorkspaceModel,
     })).catch((failure) => m06Failed<ReviewCaseWorkspaceModel>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id],
   );
+  const [assigning, setAssigning] = useState(false);
+  const [conflict, setConflict] = useState<ReviewCase | null>(null);
   if (!id) return <IdLookup label="覆核案件 ID" base="/reviews" />;
+  const current = state.kind === "ready" && state.value.case.id === id ? state.value.case : null;
   const assignToMe = async () => {
+    if (!current || current.assignee_id || !identity || assigning || !current.allowed_actions.includes("assign_review_case")) return;
+    setAssigning(true);
+    setError(null);
     try {
-      const current = await api.getReviewCase(id);
-      await api.assignReviewCase(id, current.etag, { assignee_id: identity?.actor_id, reason_code: "self_assigned" }, idempotencyKey("assign_review_case"));
-      setError(null);
+      await api.assignReviewCase(id, `"${current.version}"`, { assignee_id: identity.actor_id, reason_code: "self_assigned" },
+        idempotencyKey("assign_review_case"));
+      setView({ kind: "loading" });
+      setConflict(null);
       reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) {
+      if (failure instanceof M06ApiError && failure.problem.status === 412) {
+        setView({ kind: "loading" });
+        setConflict(current);
+        reload();
+      } else setError(describe(failure));
+    } finally { setAssigning(false); }
   };
   const openConversation = async () => {
     try {
@@ -111,10 +241,18 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
+  const assignment = current && identity && current.allowed_actions.includes("assign_review_case") && !current.assignee_id &&
+    <p>案件版本 v{current.version} <button disabled={assigning} onClick={assignToMe}>指派給我</button></p>;
   return (
     <>
       <DecisionReviewOrigin key={id} fetcher={fetcher} reviewId={id} />
-      <p><button onClick={assignToMe}>指派給我</button></p>
+      {current && conflict?.id === id && <>
+        <StatePanel kind="changed" viewed={`v${conflict.version}`} current={`v${current.version}`}
+          differences={<><p>承辦人：未指派 → {current.assignee_id ?? "未指派"}。階段：{conflict.state} → {current.state}</p>
+            {current.version > conflict.version && assignment}</>} />
+        <button type="button" onClick={reload}>重新載入案件</button>
+      </>}
+      {conflict?.id !== id && assignment}
       <ActionError error={error} />
       <ResearchWorkbench key={`${id}:${identity?.actor_id ?? ""}`} fetcher={fetcher} caseId={id} />
       <ReviewCaseWorkspaceView
@@ -235,6 +373,8 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
   const withdraw = async (publication: Publication) => {
     try {
       const publicationId = publication.id;
+      if (!confirmImpact({ subject: `發布 ${publicationId} 的 ${publication.recipient_count} 位收件人`, version: publication.version,
+        amount: "不適用", effective: "撤回生效時", consequence: "撤回發布並通知收件人" })) return;
       const evidence = await attachSyntheticEvidence(fetcher, `withdrawal ${publicationId}`);
       await api.withdrawPublication(publicationId, `"${publication.version}"`, { reason_code: "analyst_withdrawal", evidence_asset_id: evidence, notify_recipients: true, notice_template_version: "withdrawal-notice-v1" }, idempotencyKey("withdraw_publication"));
       setError(null);

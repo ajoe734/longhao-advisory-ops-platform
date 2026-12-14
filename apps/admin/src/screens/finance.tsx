@@ -1,3 +1,5 @@
+import { useDraft } from "../shell/drafts";
+import { StatePanel, confirmImpact } from "../shell/states";
 import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { ActionError, describe, IdLookup, type ScreenProps } from "./common";
@@ -65,25 +67,39 @@ function PaymentLookup({ fetcher, draft }: { fetcher: typeof fetch; draft?: bool
   </section>;
 }
 
-function FinanceCommandForm({ children, label, run }: {
+function FinanceCommandForm({ children, label, run, draftKey, impact }: {
+  draftKey?: string;
+  impact?: Parameters<typeof confirmImpact>[0] | ((body: FormData) => Parameters<typeof confirmImpact>[0]);
   children: ReactNode; label: string; run: (body: FormData) => Promise<unknown>;
 }) {
   const [error, setError] = useState<string | null>(null);
+  const [draft, saveDraft] = useDraft(draftKey ?? label);
   const [busy, setBusy] = useState(false);
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const body = new FormData(event.currentTarget);
+    if (busy || (impact && !confirmImpact(typeof impact === "function" ? impact(body) : impact))) return;
     setBusy(true);
     setError(null);
     try {
       await run(body);
+      saveDraft("");
     } catch (failure) {
       setError(describe(failure));
     } finally {
       setBusy(false);
     }
   };
-  return <form onSubmit={submit}>
+  return <form onSubmit={submit} onChange={event => {
+    if (draftKey) saveDraft(JSON.stringify(Object.fromEntries(new FormData(event.currentTarget))));
+  }} ref={form => {
+    if (!form || !draftKey || !draft || busy) return;
+    const saved: Record<string, string> = JSON.parse(draft);
+    for (const field of form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input[name], select[name]")) {
+      const value = saved[field.name];
+      if (typeof value === "string") field.value = value;
+    }
+  }}>
     <ActionError error={error} />
     <fieldset disabled={busy}>{children}<button type="submit">{label}</button></fieldset>
   </form>;
@@ -102,11 +118,11 @@ function FinanceWorkspaceNavigation({ current }: { current: "reconciliation" | "
   </nav>;
 }
 
-export function FinanceReconciliationScreen({ fetcher }: ScreenProps) {
-  const [id, setId] = useState("");
+export function FinanceReconciliationScreen({ fetcher, search }: ScreenProps) {
+  const [id, setId] = useState(() => new URLSearchParams(search).get("item") ?? "");
   const path = "/finance/reconciliation-items/" + encodeURIComponent(id);
   const { record, error, reload } = useFinanceRecord<ReconciliationSource>(fetcher, id ? path + "/source" : null);
-  const source = record?.value;
+  const source = record?.value.item.id === id ? record.value : null;
   return <>
     <FinanceWorkspaceNavigation current="reconciliation" />
     <PaymentLookup fetcher={fetcher} />
@@ -122,14 +138,15 @@ export function FinanceReconciliationScreen({ fetcher }: ScreenProps) {
         </table>}
       </List>
       <ActionError error={error} />
-      {source && <section aria-label="差異原始證據">
+      {id && !record && !error && <StatePanel kind="loading" title="查詢差異原始證據中…" />}
+      {source && record && <section aria-label="差異原始證據">
         <h3>差異 {source.item.id}</h3>
         <p>狀態 {source.item.state} · 覆核人 {source.item.resolved_by ?? "尚未覆核"}</p>
         {source.resolution_evidence_asset_id && <p>覆核證據 {source.resolution_evidence_asset_id}</p>}
         {source.statement_line ? <StatementDetails line={source.statement_line} /> : <p>無清算來源索引。</p>}
         {source.original_payment && <PaymentDetails trace={source.original_payment} />}
         {source.item.allowed_actions.includes("resolve_reconciliation_item") &&
-          <FinanceCommandForm key={source.item.id} label="儲存差異覆核" run={async form => {
+          <FinanceCommandForm key={`${source.item.id}:${source.item.version}`} draftKey={`resolution:${source.item.id}:${source.item.version}:${record.etag}`} label="儲存差異覆核" run={async form => {
             const paymentId = String(form.get("payment")).trim();
             await financeRequest(fetcher, path + "/resolution", {
               etag: record.etag, key: idempotencyKey("resolve_reconciliation_item"),
@@ -164,12 +181,12 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
   const { record, error, reload } = useFinanceRecord<RefundImpact | Refund>(fetcher, trace ? path + "/impact" : path);
   const impact = record && "refund" in record.value ? record.value : null;
   const refund = record && ("refund" in record.value ? record.value.refund : record.value);
-  const unknown = refund && ["submitted", "reconciliation_required", "failed"].includes(refund.state);
+  const needsLookup = refund && ["submitted", "reconciliation_required", "failed"].includes(refund.state);
   return <section className="panel">
     <h2>退款 {id}</h2>
     <button onClick={reload}>重查進度</button>
     <ActionError error={error} />
-    {!refund && !error && <p role="status">載入退款中…</p>}
+    {!refund && !error && <StatePanel kind="loading" title="載入退款中…" />}
     {refund && <>
       <dl>
         <dt>目前進度</dt><dd>{refundStates[refund.state]}</dd>
@@ -178,7 +195,11 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         <dt>原付款</dt><dd>{refund.original_payment_id}</dd>
         <dt>外部退款編號／確認時間</dt><dd>{refund.provider_refund_ref ?? "—"} ／ {refund.confirmed_at ?? "待確認"}</dd>
       </dl>
-      {unknown && <p><a href="#/operations/jobs">前往作業與事件查原單</a></p>}
+      {refund.state === "submitted" && <StatePanel kind="pending" request={refund.provider_refund_ref ?? id}
+        owner={refund.prepared_by} sent="未提供" last="未提供" next="等待 PSP 回執或重查原單" query={reload} />}
+      {refund.state === "reconciliation_required" && <StatePanel kind="unknown" request={refund.provider_refund_ref ?? id}
+        owner={refund.prepared_by} sent="未提供" last="未提供" guidance="請查核原付款。" query={reload} />}
+      {needsLookup && <p><a href="#/operations/jobs">前往作業與事件查原單</a></p>}
       <AllocationTable rows={refund.allocations} />
       {impact && <>
         <p>試算版本 {impact.refund_policy_version} · 制度核定 {impact.policy_status}</p>
@@ -198,7 +219,19 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         </table>}
         {refund.confirmed_at && <RefundCommissionLedger fetcher={fetcher} id={id} canAdjust={false} />}
       </>}
-      {refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm label="送出覆核決定" run={async form => {
+      {needsLookup && <p>請先核對原退款結果，無法在此重複送出。</p>}
+      {!needsLookup && !refund.allowed_actions.includes("approve_refund") &&
+        !(refund.state === "approved" && refund.allowed_actions.includes("execute_refund")) &&
+        <p>僅限具備權限且案件已進入覆核或核准階段時操作。</p>}
+      {!needsLookup && refund.allowed_actions.includes("approve_refund") && <FinanceCommandForm key={refund.version} draftKey={`approval:${id}:${refund.version}`} label="送出覆核決定"
+        impact={form => ({
+          subject: `退款 ${id}・原付款 ${refund.original_payment_id}（${money(impact?.source.original_payment ?? null)}）・客戶 ${refund.customer_id}・契約 ${refund.contract_id}`,
+          version: refund.version, amount: money(refund.requested_amount),
+          effective: form.get("decision") === "approve" ? "核准於覆核成功時生效，實際退款日待 PSP 確認" : "覆核成功時生效",
+          consequence: form.get("decision") === "approve"
+            ? "核准後進入待執行，尚未退款。PSP 確認成功後才反映調帳與契約權益。"
+            : "拒絕本次退款申請，不會送交 PSP。",
+        })} run={async form => {
         await financeRequest(fetcher, path + "/approval", {
           body: { decision: form.get("decision"), reason_code: form.get("reason"), evidence_asset_ids: [form.get("evidence")] },
           key: idempotencyKey("approve_refund"), etag: record.etag,
@@ -210,7 +243,10 @@ function RefundDetails({ fetcher, id, trace }: { fetcher: typeof fetch; id: stri
         <label>覆核證據 ID <input name="evidence" required /></label>
       </FinanceCommandForm>}
       {refund.state === "approved" && refund.allowed_actions.includes("execute_refund") &&
-        <FinanceCommandForm label="向 PSP 送出已核准退款" run={async () => {
+        <FinanceCommandForm label="向 PSP 送出已核准退款" impact={{
+          subject: `退款 ${id}・原付款 ${refund.original_payment_id}`, version: refund.version,
+          amount: money(refund.approved_amount), effective: "待 PSP 確認", consequence: "向 PSP 提交退款，結果未明前請勿重送",
+        }} run={async () => {
           await financeRequest(fetcher, path + "/execution", {
             body: { approval_record_id: id, original_payment_id: refund.original_payment_id,
               provider_idempotency_key: "refund:" + id, last_provider_status: "not_submitted" },

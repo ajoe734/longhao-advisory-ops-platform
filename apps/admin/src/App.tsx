@@ -1,5 +1,8 @@
+import { StatePanel } from "./shell/states";
+import { Drafts } from "./shell/drafts";
 import { useEffect, useMemo, useState } from "react";
 import { currentPath, fetchReadiness, matchScreen, screens, type Readiness } from "./platform";
+import { CandidateSession, createCandidateRegistry } from "./screens/candidateDecisions";
 import { SCREENS } from "./screens";
 import { authorizedFetch, fetchDevIdentities, storeIdentityKey, storedIdentityKey, type DevIdentity } from "./shell/runtime";
 import { hasAmlRole, hasWorkListContext, ReturnToWorkListButton, Workbench, workspaceNavigation } from "./shell/workbench";
@@ -20,7 +23,8 @@ function useHashPath(): string {
   return path;
 }
 
-function useDevIdentity(): [DevIdentity[] | null, DevIdentity | null, (key: string) => void] {
+function useDevIdentity() {
+  const [resolved, setResolved] = useState(false);
   const [identities, setIdentities] = useState<DevIdentity[] | null>(null);
   // ?as=<identity key> selects an identity directly (shareable demo links); otherwise the stored one.
   const [selectedKey, setSelectedKey] = useState<string | null>(() => {
@@ -30,23 +34,31 @@ function useDevIdentity(): [DevIdentity[] | null, DevIdentity | null, (key: stri
   });
   useEffect(() => {
     const controller = new AbortController();
-    fetchDevIdentities(controller.signal).then(setIdentities).catch(() => setIdentities(null));
+    fetchDevIdentities(controller.signal).then(rows => {
+      if (!controller.signal.aborted) setIdentities(rows);
+    }).catch(() => setIdentities(null)).finally(() => {
+      if (!controller.signal.aborted) setResolved(true);
+    });
     return () => controller.abort();
   }, []);
   const selected = identities?.find((row) => row.key === selectedKey) ?? identities?.find((row) => row.key === "platform-admin") ?? null;
   const choose = (key: string) => { storeIdentityKey(key); setSelectedKey(key); };
-  return [identities, selected, choose];
+  return [identities, selected, choose, resolved] as const;
 }
 
 function isWorkspaceMounted(path: string): boolean {
-  return path === "/work" || screens.some((screen) => String(screen.path) === path && Boolean(SCREENS[screen.id]));
+  const screen = matchScreen(path);
+  return path === "/work" || Boolean(screen && SCREENS[screen.id]);
 }
 
 export function App() {
   const location = useHashPath();
   const [path = "/work", search] = location.split("?", 2);
   const [loadState, setLoadState] = useState<LoadState>({kind: "loading"});
-  const [identities, identity, chooseIdentity] = useDevIdentity();
+  const [retry, setRetry] = useState(0);
+  const [identities, identity, chooseIdentity, resolved] = useDevIdentity();
+  const [candidateSession] = useState(createCandidateRegistry);
+  const drafts = useMemo(() => new Map<string, string>(), [identity]);
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
   const selected = matchScreen(path);
   const canSeeAml = hasAmlRole(identity);
@@ -66,7 +78,7 @@ export function App() {
         }
       });
     return () => controller.abort();
-  }, []);
+  }, [retry]);
 
   const moduleStatus =
     selected?.moduleId === "SHARED" || loadState.kind !== "loaded"
@@ -118,7 +130,7 @@ export function App() {
               <h2>工作區</h2>
               {workspaces.map((workspace) => (
                 workspace.path ? (
-                  <a href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : undefined} key={workspace.key}>
+                  <a data-frames={workspace.frames?.join(" ")} title={workspace.frames?.join("、")} href={`#${workspace.path}`} aria-current={workspace.path === path ? "page" : selected?.workspace === workspace.key ? "location" : undefined} key={workspace.key}>
                     {workspace.label}
                   </a>
                 ) : (
@@ -151,7 +163,7 @@ export function App() {
         </aside>
         <main id="main" tabIndex={-1}>
           <section className="page-heading">
-            <p className="eyebrow">{isWorkHome ? "UI-01・共用工作台" : selected?.id ?? "ROUTE-NOT-FOUND"}・{isWorkHome ? "跨模組" : selected?.moduleId ?? "共用"}</p>
+            <p className="eyebrow">{isWorkHome ? "S00.1・角色工作清單" : selected?.id ?? "ROUTE-NOT-FOUND"}・{isWorkHome ? "跨模組" : selected?.moduleId ?? "共用"}</p>
             <h2>{isWorkHome ? "我的工作" : selected?.title ?? "找不到畫面"}</h2>
           </section>
           {!selected && !isWorkHome && (
@@ -160,12 +172,17 @@ export function App() {
               <p>請從工作區選擇畫面，或使用仍可用的既有深連結。</p>
             </section>
           )}
-          {isWorkHome && <Workbench key={identity?.key} fetcher={fetcher} identity={identity} />}
+          {isWorkHome && (resolved && !identity
+            ? <StatePanel kind="failed" title="無法確認工作身分" reference="IDENTITY_UNAVAILABLE" retry={() => window.location.reload()} />
+            : <CandidateSession.Provider value={candidateSession(identity)}>
+                <Workbench key={identity?.key} fetcher={fetcher} identity={identity} />
+              </CandidateSession.Provider>)}
           {selected && loadState.kind === "loading" && (
-            <section className="panel" aria-busy="true"><h3>模組狀態</h3><p>載入中…</p></section>
+            <StatePanel kind="loading" title="模組狀態" />
           )}
           {selected && loadState.kind === "error" && (
-            <section className="panel error" role="alert"><h3>無法載入</h3><p>這不是空資料。參考代碼：{loadState.reference}</p></section>
+            <StatePanel kind="failed" title="無法載入模組狀態" reference={loadState.reference}
+              retry={() => { setLoadState({kind: "loading"}); setRetry(n => n + 1); }} />
           )}
           {selected && loadState.kind === "loaded" && !moduleReady && (
             <section className="panel">
@@ -185,7 +202,9 @@ export function App() {
             <>
               {identity && hasWorkListContext(identity.key) && <ReturnToWorkListButton />}
               <div className="screen" key={`${identity?.key ?? "anonymous"}:${location}`}>
-                <ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} />
+                <CandidateSession.Provider value={candidateSession(identity)}>
+                  <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
+                </CandidateSession.Provider>
               </div>
             </>
           )}

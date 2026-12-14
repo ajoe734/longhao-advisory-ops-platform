@@ -1,3 +1,4 @@
+import { confirmImpact, StatePanel } from "../shell/states";
 // UI-01..UI-10: customers, applications, contracts, KYC/suitability, AML (M01-M04).
 import { useMemo, useState } from "react";
 import { ApplicationQueue, ApplicationTimeline, Customer360View, CustomerSearch, FetchM01Api, LegendFlowRegistrationReceipt, MergeReview, failedState as m01Failed } from "../features/customer_identity_application";
@@ -237,6 +238,8 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
   if (!id) return <IdLookup label="契約 ID" base="/contracts" />;
   const suspend = async (entitlementId: string, etag: string, reasonCode: string, evidenceRef: string) => {
     try {
+      if (!confirmImpact({ subject: `契約 ${id} 的服務權限 ${entitlementId}`, version: etag,
+        amount: "不適用", effective: "暫停命令生效時", consequence: "停止此項服務權限" })) return;
       const evidence = evidenceRef || await attachSyntheticEvidence(fetcher, `suspension evidence ${entitlementId}`);
       await api.suspendEntitlement(entitlementId, etag, { reason_code: reasonCode, evidence_ref: evidence }, idempotencyKey("suspend_entitlement"));
       setError(null);
@@ -246,13 +249,24 @@ export function ContractScreen({ path, template, fetcher }: ScreenProps) {
   const terminate = async (reasonCode: string, evidenceId: string) => {
     try {
       const current = await api.getContract(id);
+      if (contract.kind !== "ready" || contract.value.version !== current.value.version) {
+        setError("契約已修改，請重新載入並比較後再決定。");
+        return;
+      }
+      const effective = addDays(30);
+      if (!confirmImpact({ subject: `契約 ${id}`, version: current.value.version,
+        amount: "待財會評估", effective, consequence: "申請終止服務並啟動退費評估" })) return;
       const evidence = evidenceId || await attachSyntheticEvidence(fetcher, `termination request ${id}`, "customer_confidential");
-      await api.terminateContract(id, current.etag, { requested_at: new Date().toISOString(), effective_at: addDays(30), reason_code: reasonCode, customer_request_evidence_id: evidence, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
+      await api.terminateContract(id, current.etag, { requested_at: new Date().toISOString(), effective_at: effective, reason_code: reasonCode, customer_request_evidence_id: evidence, refund_evaluation_required: true }, idempotencyKey("terminate_contract"));
       setError(null);
       reload();
     } catch (failure) { setError(describe(failure)); }
   };
-  return <><ActionError error={error} /><ContractEntitlementDetail contractState={contract} entitlementsState={entitlements} onSuspend={suspend} onTerminate={terminate} onReload={() => { reload(); reloadEntitlements(); }} /></>;
+  return <><ActionError error={error} />
+    {contract.kind === "ready" && contract.value.state === "terminated" &&
+      <StatePanel kind="terminal" status="已終止" effective={contract.value.terminated_at ?? "未提供"}
+        impact={`契約 ${id} 的對應服務`} />}
+    <ContractEntitlementDetail contractState={contract} entitlementsState={entitlements} onSuspend={suspend} onTerminate={terminate} onReload={() => { reload(); reloadEntitlements(); }} /></>;
 }
 
 export function EntitlementsScreen(props: ScreenProps) {

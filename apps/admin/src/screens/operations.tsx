@@ -1,3 +1,5 @@
+import { StatePanel } from "../shell/states";
+import { canReadCompanyPool } from "../shell/workbench";
 import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
 import { useEffect, useMemo, useState } from "react";
@@ -24,14 +26,41 @@ import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination 
 const etagOf = (row: unknown) => `"${(row as { version?: number }).version ?? 1}"`;
 
 // ------------------------------------------------------------------- M10
-export function WorklistScreen({ fetcher, identity }: ScreenProps) {
+async function loadWorklist(api: FetchM10Api, target: string | null, signal: AbortSignal): Promise<M10View<M10Page<CrmWorkItem>>> {
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let asOf: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await api.listWorklists({ limit: 50, cursor, asOf });
+    if (target === null) return page.items.length ? { kind: "ready", value: page }
+      : { kind: "empty", message: "工作清單沒有待辦。" };
+    if (!page.as_of || (asOf && page.as_of !== asOf)) throw new Error("Invalid CRM snapshot");
+    asOf = page.as_of;
+    const row = page.items.find(item => item.id === target);
+    if (row) return { kind: "ready", value: { ...page, items: [row], total_estimate: 1, next_cursor: null } };
+    if (page.next_cursor === null) return { kind: "empty", message: "此工作已不在清單，請返回我的工作更新清單。" };
+    cursor = page.next_cursor;
+    if (!cursor || seen.has(cursor)) throw new Error("Invalid CRM cursor");
+    seen.add(cursor);
+  } while (true);
+}
+
+export function WorklistScreen({ fetcher, identity, search }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M10View<M10Page<CrmWorkItem>>>(
-    () => api.listWorklists({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page }
-      : { kind: "empty" as const, message: "工作清單沒有待辦。" }).catch((failure) => m10Failed<M10Page<CrmWorkItem>>(failure)),
-    { kind: "loading" }, [api],
-  );
+  const target = new URLSearchParams(search).get("item");
+  const [state, setState] = useState<M10View<M10Page<CrmWorkItem>>>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const reload = () => setRevision(value => value + 1);
+  useEffect(() => {
+    const controller = new AbortController();
+    setState({ kind: "loading" });
+    loadWorklist(api, target, controller.signal).catch(m10Failed<M10Page<CrmWorkItem>>).then(result => {
+      if (!controller.signal.aborted) setState(result);
+    });
+    return () => controller.abort();
+  }, [api, target, revision]);
   const assign = async (item: CrmWorkItem, body: NextActionRequest) => {
     try {
       const opportunityId = (item as unknown as { opportunity_id: string }).opportunity_id;
@@ -97,7 +126,14 @@ function OpportunityForms({ id, fetcher, source, refreshSource }: {
     }} /></>;
 }
 
-export function FunnelScreen({ fetcher, identity }: ScreenProps) {
+export function FunnelScreen(props: ScreenProps) {
+  if (props.identity && !props.identity.roles.some(role => role === "sales_supervisor" || role === "marketing")) {
+    return <AnalyticsWorkbench fetcher={props.fetcher} />;
+  }
+  return <SalesFunnel {...props} />;
+}
+
+function SalesFunnel({ fetcher, identity }: ScreenProps) {
   const api = useMemo(() => new FetchM10Api("/api/v1", fetcher), [fetcher]);
   const [state, reload] = useViewState<M10View<FunnelMetrics>>(
     () => api.getFunnelMetrics().then((value) => ({ kind: "ready" as const, value })).catch((failure) => m10Failed<FunnelMetrics>(failure)),
@@ -110,34 +146,83 @@ export function FunnelScreen({ fetcher, identity }: ScreenProps) {
 }
 
 // ------------------------------------------------------------------- M11
-export function CompanyPoolScreen({ fetcher, identity }: ScreenProps) {
+export function CompanyPoolScreen(props: ScreenProps) {
+  if (!canReadCompanyPool(props.identity)) {
+    return <StatePanel kind="denied" title="公司名單限業務或業務主管查閱" reference="M11" />;
+  }
+  return <CompanyPoolContent {...props} />;
+}
+
+async function loadPool(api: FetchM11Api, customer: string | null, signal: AbortSignal): Promise<M11View<PoolEntry[]>> {
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  let asOf: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await api.listCompanyPool({ limit: 50, cursor, asOf });
+    if (customer === null) return page.items.length ? { kind: "ready", value: page.items }
+      : { kind: "empty", message: "公司 Pool 目前沒有客戶。" };
+    if (!page.as_of || (asOf && page.as_of !== asOf)) throw new Error("Invalid pool snapshot");
+    asOf = page.as_of;
+    const entry = page.items.find(row => row.customer_id === customer &&
+      (row.state === "available" || row.state === "suppressed"));
+    if (entry) return { kind: "ready", value: [entry] };
+    if (page.next_cursor === null) return { kind: "empty", message: "此客戶已不在公司名單，請返回我的工作更新清單。" };
+    cursor = page.next_cursor;
+    if (!cursor || seen.has(cursor)) throw new Error("Invalid pool cursor");
+    seen.add(cursor);
+  } while (true);
+}
+
+function CompanyPoolContent({ fetcher, identity, search }: ScreenProps) {
   const api = useMemo(() => new FetchM11Api("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const customer = new URLSearchParams(search).get("customer");
+  const [state, setState] = useState<M11View<PoolEntry[]>>({ kind: "loading" });
+  const [revision, setRevision] = useState(0);
+  const reload = () => setRevision(value => value + 1);
+  useEffect(() => {
+    const controller = new AbortController();
+    setState({ kind: "loading" });
+    loadPool(api, customer, controller.signal).catch(m11Failed<PoolEntry[]>).then(result => {
+      if (!controller.signal.aborted) setState(result);
+    });
+    return () => controller.abort();
+  }, [api, customer, revision]);
+  const claim = async (entry: PoolEntry, firstContactDueAt: string) => {
+    try {
+      // datetime-local supplies wall time, independent of the browser's timezone.
+      const local = firstContactDueAt.length === 16 ? firstContactDueAt + ":00" : firstContactDueAt;
+      await api.claimPoolCustomer(entry.id, etagOf(entry), {
+        salesperson_id: identity?.actor_id, first_contact_due_at: local + "+08:00", reason_code: "pool_claim",
+      }, idempotencyKey("claim_pool_customer"));
+      setError(null);
+      reload();
+    } catch (failure) { setError(describe(failure)); }
+  };
+  return <><ActionError error={error} />
+    {state.kind === "ready" && state.value.some(row => row.allowed_actions.includes("claim_pool_customer")) &&
+      <p>首次聯絡期限請填台北時間（UTC+08:00）。</p>}
+    {state.kind === "error"
+      ? <StatePanel kind="failed" reference={state.problem.correlation_id} retry={reload} />
+      : <CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} />}
+    {identity?.roles.includes("sales_supervisor") && <CompanyPoolPolicy api={api} />}</>;
+}
+
+function CompanyPoolPolicy({ api }: { api: FetchM11Api }) {
   const [preview, setPreview] = useState<M11View<PoolEvaluationResult>>({ kind: "empty", message: "選擇政策版本與基準時間後試算。" });
   const [policy] = useViewState<M11View<CompanyPoolPolicyVersion>>(
     () => api.getCurrentCompanyPoolPolicy().then((result) => ({ kind: "ready" as const, value: result.value }))
       .catch((failure) => m11Failed<CompanyPoolPolicyVersion>(failure)),
     { kind: "loading" }, [api],
   );
-  const [state, reload] = useViewState<M11View<PoolEntry[]>>(
-    () => api.listCompanyPool({ limit: 50 }).then((page) => page.items.length ? { kind: "ready" as const, value: page.items }
-      : { kind: "empty" as const, message: "公司 Pool 目前沒有客戶。" }).catch((failure) => m11Failed<PoolEntry[]>(failure)),
-    { kind: "loading" }, [api],
-  );
-  const claim = async (entry: PoolEntry, firstContactDueAt: string) => {
-    try {
-      await api.claimPoolCustomer((entry as unknown as { id: string }).id, etagOf(entry), { salesperson_id: identity?.actor_id, first_contact_due_at: firstContactDueAt, reason_code: "pool_claim" }, idempotencyKey("claim_pool_customer"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
-  };
   const runPreview = async (policyVersion: string, asOf: string) => {
     try {
       const result = await api.evaluateCompanyPool({ as_of: asOf, policy_version: policyVersion, dry_run: true }, idempotencyKey("evaluate_company_pool"));
       setPreview({ kind: "ready", value: result.value });
     } catch (failure) { setPreview(m11Failed<PoolEvaluationResult>(failure)); }
   };
-  return <><ActionError error={error} /><CompanyPoolWorkbench state={state} onClaim={claim} onReload={reload} /><PolicyPreview policyState={policy} state={preview} onPreview={runPreview} /></>;
+  return <PolicyPreview policyState={policy} state={preview} onPreview={runPreview} />;
 }
 
 export function OwnershipTransfersScreen({ fetcher }: ScreenProps) {
@@ -411,7 +496,7 @@ export function AuditEvidenceScreen({ fetcher }: ScreenProps) {
 
 // --------------------------------------------------------------- platform
 export function AccessScreen({ fetcher, identity }: ScreenProps) {
-  return <><PeopleWorkbench fetcher={fetcher} identity={identity} /><LegacyAccessDirectory /></>;
+  return <><PeopleWorkbench fetcher={fetcher} identity={identity} />{identity?.roles.includes("platform_admin") && <LegacyAccessDirectory />}</>;
 }
 
 function LegacyAccessDirectory() {

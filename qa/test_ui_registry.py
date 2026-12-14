@@ -148,3 +148,21 @@ def test_ux4_gap_admin_cursor_collections_can_open_page_two_and_return_to_page_o
         assert f"cursor: {name}.cursor, asOf: {name}.asOf" in operations
     assert finance.count("<CursorPager") == 4
     assert "onNextPage(page.next_cursor, page.as_of)" in finance
+
+
+def test_v5_shell_tokens_and_deep_link_groups():
+    tokens = json.loads((ROOT / "design/tokens.json").read_text(encoding="utf-8"))
+    css = (ROOT / "apps/admin/src/styles.css").read_text(encoding="utf-8")
+    variables = dict(re.findall(r"--([a-z0-9-]+):\s*([^;]+);", css))
+    for category in ("palette", "spacing", "radius", "layout", "shadow"):
+        for key, value in tokens[category].items():
+            assert variables[key] == value
+    registry = json.loads((ROOT / "apps/admin/src/registry.json").read_text(encoding="utf-8"))
+    platform = (ROOT / "apps/admin/src/platform.ts").read_text(encoding="utf-8")
+    mapping = dict(re.findall(r'"((?:UI|UX4)-\d+)": "(\w+)"', platform))
+    assert set(mapping) == {row["id"] for row in registry}
+    groups = {row["path"]: mapping[row["id"]] for row in registry}
+    assert groups["/finance/refunds"] == groups["/finance/refunds/:id"] == "finance"
+    assert groups["/aml/cases/:id"] == groups["/compliance"] == "aml"
+    assert groups["/catalog"] == "portfolio"
+    assert groups["/audit/evidence"] == "audit"
