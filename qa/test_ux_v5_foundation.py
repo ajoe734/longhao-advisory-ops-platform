@@ -158,3 +158,63 @@ def test_decision_and_pool_workbench_read_boundaries(monkeypatch):
                 assert "set_next_action" in source["allowed_actions"]
         assert status("analyst", "crm/worklists") == 403
         assert str(customer) not in str(read(client, "analyst")["items"])
+
+
+def test_crm_suppression_overrides_scheduling_permission(monkeypatch):
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+    from longhao_platform.synthetic_seed import Seeder
+    from longhao_platform.synthetic_world import existing_world
+    from qa.test_ux_v4_shell import read, seed_company_pool
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime)) as client:
+        customer = uuid4()
+        seed_company_pool(runtime, SYNTHETIC_TENANT_ID, customer)
+        seed = Seeder(client, existing_world(runtime))
+
+        def pool(actor):
+            source, = [row for row in read(client, actor, "/api/v1/crm/worklists")["items"]
+                       if row["customer_id"] == str(customer)]
+            item, = [row for row in read(client, actor)["items"] if row["work_item_id"] == "crm:" + source["id"]]
+            return source, item
+
+        actors = ("sales", "sales-supervisor", "marketing")
+        for actor in actors:
+            source, item = pool(actor)
+            assert not source["suppression_applied"]
+            assert (item["next_step"] == "call") == (actor != "marketing")
+        seed.call("sales-supervisor", "POST", "/crm/suppressions", {
+            "customer_id": str(customer), "scope": "sales_contact", "reason_category": "opt_out",
+            "reason_ref": seed.asset("synthetic opt-out").asset_id, "expires_at": None,
+        }, expect=(201,))
+        for actor in actors:
+            source, item = pool(actor)
+            assert source["suppression_applied"] and source["state"] == "suppressed"
+            assert source["action_type"] == "call"
+            assert ("set_next_action" in source["allowed_actions"]) == (actor != "marketing")
+            assert item["status"] == "blocked"
+            assert "call" not in str(item) and "opt_out" not in str(item)
+            assert "停止主動聯絡" in item["next_step"] and "解除" in item["next_step"]
+            assert item["open_path"] == ("/crm/worklists" if actor == "marketing" else "/ownership/pool")
+
+
+def test_crm_outreach_and_necessary_service_under_suppression():
+    def project(**overrides):
+        row = {"id": "task", "tenant_id": "tenant", "worklist": "renewal", "action_type": "renewal_offer",
+               "state": "open", "opportunity_id": "opportunity", "reason_codes": ["private_reason"], **overrides}
+        item, = DEFAULT_SOURCES["M10"].project({"items": [row]})
+        return item
+
+    assert project().next_step == "renewal_offer"
+    for item in (project(state="suppressed"), project(suppression_applied=True)):
+        assert item.status == "blocked" and item.open_path == "/crm/opportunities/opportunity"
+        assert "renewal_offer" not in item.title and "停止主動聯絡" in item.next_step
+        assert "private_reason" not in item.reason
+    service = project(state="suppressed", suppression_applied=True, action_type="resolve_issue", worklist="retention")
+    assert service.status == "in_progress" and service.next_step == "resolve_issue"

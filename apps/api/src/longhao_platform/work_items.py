@@ -148,17 +148,28 @@ def _crm_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             open_path = "/crm/worklists"
         reasons = row.get("reason_codes")
         reason = "、".join(value for value in reasons if isinstance(value, str)) if isinstance(reasons, list) else "待辦規則"
+        action = _text(row, "action_type")
+        title = "公司名單摘要（唯讀）" if summary_only else f"CRM 待辦：{action}"
+        next_step = "僅供查閱，後續由獲授權的業務人員處理" if summary_only else action
+        status = "completed" if state in {"completed", "cancelled"} else "in_progress"
+        # M10 scheduling permission does not authorize outreach. Necessary service remains available.
+        if state == "suppressed" or row.get("suppression_applied") is True:
+            reason = "目前限制主動聯絡"
+            if action != "resolve_issue":
+                title = "公司名單摘要（唯讀）" if summary_only else "CRM 聯絡受限"
+                next_step = "停止主動聯絡，待來源確認限制解除後再依權限處理"
+                if status != "completed":
+                    status = "blocked"
         yield WorkItem(
             tenant_id=_text(row, "tenant_id"), work_item_id=f"crm:{_text(row, 'id')}",
             workspace="業務機會與績效", work_type=kind,
-            title="公司名單摘要（唯讀）" if summary_only else f"CRM 待辦：{_text(row, 'action_type')}",
+            title=title,
             source=f"CRM {_text(row, 'suggestion_origin', '工作清單')}",
             subject=f"客戶：{_text(row, 'customer_id')}", reason=reason,
             assigned_actor_id=_optional_text(row, "owner_id"),
             assignee=_text(row, "owner_id", "尚未指派"), due_at=_optional_text(row, "due_at"),
             priority="high" if state in {"open", "assigned"} else "normal",
-            status={"completed": "completed", "suppressed": "blocked", "cancelled": "completed"}.get(state, "in_progress"),
-            next_step="僅供查閱，後續由獲授權的業務人員處理" if summary_only else _text(row, "action_type"),
+            status=status, next_step=next_step,
             open_path=open_path,
         )
 
