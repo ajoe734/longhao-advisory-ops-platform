@@ -1,6 +1,10 @@
 """One manual Workbench world. Synthetic ports only, with real HTTP commands."""
 from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import sha256
+import hmac
+import json
+from secrets import token_bytes
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -8,8 +12,10 @@ from pytest import MonkeyPatch
 
 from longhao_platform import synthetic_seed as seed
 from longhao_platform.app import PlatformRuntime
+from longhao_platform.types import utc_now
 from modules.finance_control.ports import FakeRefundProvider
-from modules.legendflow_delivery.ports import FakeChannelSendPort, SendOutcome
+from modules.legendflow_delivery.domain import CHANNEL_PROVIDER_NAME
+from modules.legendflow_delivery.ports import FakeChannelSendPort, IntegrationKey, SendOutcome
 from qa import test_ux_v4_compliance as compliance
 from qa import test_ux_v4_catalog as catalog_qa
 from qa import test_ux_v4_profile as profile
@@ -36,6 +42,8 @@ def manual_workbench(records):
         s = uat.subscription.SubscriptionSeeder(client, world)
         channel = s.service("M09", "channel_send")
         require(isinstance(channel, FakeChannelSendPort), "fake channel required")
+        provider = s.service("M14", "refund_provider")
+        require(isinstance(provider, FakeRefundProvider), "fake refunds only")
         # serve-workbench sets a blanket timeout. Scope it to the scroll cohort.
         channel.send = FakeChannelSendPort.send.__get__(channel)
         standard = seed.seed_configuration(s)
@@ -47,13 +55,19 @@ def manual_workbench(records):
         month = seed.close_month(s, business)
         case = seed.service_case(s, customer, business, answer=True)
         finance = seed.finance_operations(s, customer, month, case)
+        pub = s.call("service-agent", "GET", "/publications/" + receipt["publication_id"]).body
         records.update(tenant=world.tenant_id, standard={**customer, "delivery_id": delivery,
-                       "publication_id": receipt["publication_id"]}, finance={**finance, **case},
+                       "publication_id": pub["id"], "report_version_id": pub["report_version_id"],
+                       "content_sha256": receipt["content_sha256"]}, finance={**finance, **case},
                        support=seed.service_case(s, customer, business, answer=False))
         uat.recover_refund(s, finance["refund_id"], customer["payment_id"])
         payment = customer["payment_id"]
         path = "/finance/refunds/" + finance["refund_id"]
-        records["finance"]["refund_state"] = s.call("finance-operator", "GET", path).body["state"]
+        impact = s.call("finance-operator", "GET", path + "/impact").body
+        require(impact["journal"]["source_id"] == finance["refund_id"] and impact["provider_receipt_asset_id"],
+                "missing original refund receipt")
+        records["finance"].update(refund_state=impact["refund"]["state"], journal=impact["journal"]["id"],
+                                  receipt=impact["provider_receipt_asset_id"], period=list(month["period"]))
         fulfillment = seed.latest_event(world, "support.service_fulfilled",
                                         contract_service_id=customer["contract_service_id"])["payload"]
         records["standard"].update(fulfillment)
@@ -64,8 +78,6 @@ def manual_workbench(records):
         draft = s.call("finance-operator", "POST", "/finance/refunds",
                        {**body, "preview_sha256": preview["preview_sha256"]})
         records["finance"].update(pending=draft.body["id"], preview=preview["preview_sha256"])
-        provider = s.service("M14", "refund_provider")
-        require(isinstance(provider, FakeRefundProvider), "fake refunds only")
         provider.register("refund:" + draft.body["id"], "timeout")
         records["finance"].update(review_evidence=s.asset("合成獨立覆核").asset_id, recognition=recognition)
         records["audit"] = uat.seal_audit_sample(client)
@@ -180,12 +192,48 @@ def publication(s, event, code, recipient, other):
             if p["report_version_id"] == formal["id"]]
     receipt, = [r for r in s.call("delivery-operator", "GET", "/deliveries").body["items"]
                 if r["publication_id"] == pub["id"]]
-    published = seed.latest_event(s.world, "publication.created", publication_id=pub["id"])["payload"]
-    return dict(signature=published["signature_id"], audience=published["audience_snapshot_id"],
-                recommendation=formal["recommendation_version_ids"][0], event=event["event_id"], decision=assigned["id"], review=assigned["review_case_id"],
-                version=formal["id"], reviews=[r["id"] for r in formal["reviews"]],
-                bundle=formal["bundle_manifest_sha256"], publication=pub["id"], delivery=receipt["id"],
-                customer=receipt["customer_id"], content=receipt["content_sha256"])
+    signed = s.call("analyst", "GET", "/report-versions/" + formal["id"]).body
+    require(signed["signature_id"] == pub["signature_id"] and signed["signed_file_sha256"]
+            and signed["bundle_manifest_sha256"] == pub["bundle_manifest_sha256"]
+            and signed["channel_texts"][0]["body_sha256"] == receipt["content_sha256"]
+            and signed["decision_scope"]["event_id"] == event["event_id"], "broken publication lineage")
+    row = dict(signature=pub["signature_id"], audience=pub["audience_snapshot_id"],
+               policy_sha256=signed["audience_policy"]["audience_policy_sha256"],
+               snapshot_sha256=pub["audience"]["snapshot_sha256"], signed_sha256=signed["signed_file_sha256"],
+               report_sha256=signed["report_content_sha256"], recommendation=formal["recommendation_version_ids"][0],
+               event=event["event_id"], decision=assigned["id"], review=assigned["review_case_id"],
+               version=formal["id"], reviews=[r["id"] for r in formal["reviews"]],
+               bundle=formal["bundle_manifest_sha256"], publication=pub["id"], delivery=receipt["id"],
+               entitlement=receipt["entitlement_id"], customer=receipt["customer_id"], content=receipt["content_sha256"])
+    if pub["audience"]["kind"] == "model":
+        row.update(delivered_receipt(s, receipt))
+    return row
+
+
+def delivered_receipt(s, message):
+    """M09 synthetic boundary from qa/test_ux_v4_analytics. Replay one event with a fresh nonce."""
+    key = IntegrationKey("synthetic-uat-channel", s.world.tenant_id, token_bytes(32),
+                         CHANNEL_PROVIDER_NAME[message["channel"]])
+    s.service("M09", "integration_keys").register(key)
+    path = "/webhooks/message-receipts"
+    event = str(uuid4())
+    raw = json.dumps({
+        "event_id": event, "delivery_id": message["id"], "provider_message_ref": message["provider_message_ref"],
+        "provider_status": "delivered", "provider_occurred_at": seed.iso(utc_now()),
+        "provider_receipt_asset_id": s.asset("synthetic model delivery").asset_id,
+    }).encode()
+
+    def notify():
+        headers = s.webhook_headers(key.key_id, epoch=True)
+        material = "\n".join((headers["X-Webhook-Timestamp"], headers["X-Webhook-Nonce"],
+                              "POST", "/api/v1" + path, sha256(raw).hexdigest()))
+        headers["X-Webhook-Signature"] = hmac.new(key.secret, material.encode(), sha256).hexdigest()
+        return s.call(None, "POST", path, raw=raw, headers=headers, expect=(202,)).body
+
+    first, repeated = notify(), notify()
+    require(first["status"] == "accepted" and repeated["status"] == "duplicate"
+            and repeated["receipt_id"] == first["receipt_id"], "delivery receipt was not deduplicated")
+    return dict(receipt=first["receipt_id"], receipt_event=event)
 
 
 def extend(s, records):
@@ -196,6 +244,7 @@ def extend(s, records):
         route, binding, event = bound_event(s, mp)
     records["model"] = publication(s, model, uat.subscription.MODEL_SIGNAL_SUBSCRIPTION,
                                    records["standard"], "member-b")
+    require(records["model"]["entitlement"] in records["upgrade"]["entitlements"], "wrong model entitlement")
     records["private"] = dict(contract=route.split("/")[-1], portfolio=event["portfolio"]["portfolio_ref"],
                               authorization=str(binding.authorization_id),
                               **publication(s, event, uat.private.SYNTHETIC_MEMBER_SERVICE_CODE,
@@ -215,6 +264,7 @@ def extend(s, records):
     received = action(client, taken, "supplement")
     assigned = action(client, received, "assign_research", actor="research-supervisor",
                       analyst_id=s.actor("analyst"))
+    require(assigned.status_code == 200, "draft assignment failed")
     records["draft"] = assigned.json()["review_case_id"]
     scroll(s, records)
     # Referring the original payment changes clearance. Use F16 after delivery checks.

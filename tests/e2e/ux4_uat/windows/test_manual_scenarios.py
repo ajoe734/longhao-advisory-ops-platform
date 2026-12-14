@@ -58,14 +58,27 @@ def test_matching_and_contract(manual):
     a, upgrade = records["standard"], records["upgrade"]
     path = "/customers/" + a["customer_id"] + "/portfolio-matching"
     view = s.call("suitability-reviewer", "GET", path).body
-    assert {"eligible", "excluded"} <= {r["state"] for r in view["candidates"]}
+    assessment = s.call("suitability-reviewer", "GET", "/suitability-assessments/" + upgrade["assessment"])
+    assert assessment.body["id"] == view["assessment_ref"]
+    assert {"eligible", "needs_review", "excluded"} <= {r["state"] for r in view["candidates"]}
     s.call("sales", "GET", path, expect=(403,))
     member = s.call("member-a", "GET", "/member/portfolio-matching").body
     assert not member["handoff_id"] and not member["declined"]
     plans = member["candidates"]
     assert {r["portfolio_ref"] for r in plans} == set(upgrade["models"])
+    plan, = [r for r in s.call("member-a", "GET", "/subscriptions/plans").body["items"]
+             if r["plan_id"] == "model_signal"]
+    assert plan["available"] and plan["capacity"] >= 2
+    assert all(row["offer"]["amount"] == plan["fixed_price"]["amount"]
+               and row["offer"]["billing_interval"] == plan["billing_interval"]
+               and row["offer"]["term_months"] == 1 for row in plans)
+    progress = s.call("member-a", "GET", "/subscriptions/applications/" + upgrade["application_id"]).body
+    assert progress["preceding_contract_id"] == upgrade["preceding_contract_id"] == a["contract_id"]
+    assert progress["payment"]["id"] == upgrade["payment"] and progress["fixed_total"]["amount"] == "2400.00"
+    assert progress["handoff_id"] == upgrade["handoff"] and progress["contract_state"] == "effective"
     rejected = s.call("member-a", "GET", "/subscriptions/applications/" + upgrade["rejected"]).body
     assert rejected["company_acceptance"] == "rejected"
+    assert rejected["preceding_contract_id"] == a["contract_id"] and not rejected["entitlement"]["active_ids"]
     path = "/contracts/" + a["contract_id"]
     assert s.call("contract-operator", "GET", path).body["state"] == "effective"
     s.call("finance-operator", "GET", path, expect=(403,))
@@ -126,10 +139,8 @@ def test_original_refund(manual):
     row = s.call("finance-operator", "GET", path + "/impact").body
     assert row["refund"]["original_payment_id"] == a["payment_id"]
     assert row["journal"]["source_id"] == finance["refund_id"] and row["provider_receipt_asset_id"]
-    assert s.service("M14", "refund_provider").submit_calls == ["synthetic-uat:" + finance["refund_id"]]
-    pending = "/finance/refunds/" + finance["pending"]
-    assert "approve_refund" in s.call("finance-checker", "GET", pending).body["allowed_actions"]
-    assert "approve_refund" not in s.call("finance-operator", "GET", pending).body["allowed_actions"]
+    assert s.service("M14", "refund_provider").submit_calls.count("synthetic-uat:" + finance["refund_id"]) == 1
+    assert row["journal"]["id"] == finance["journal"] and row["provider_receipt_asset_id"] == finance["receipt"]
 
 
 def test_pending_checker_and_service(manual):
@@ -137,6 +148,7 @@ def test_pending_checker_and_service(manual):
     finance = records["finance"]
     uid = finance["pending"]
     path = "/finance/refunds/" + uid
+    assert "approve_refund" not in s.call("finance-operator", "GET", path).body["allowed_actions"]
     pending = s.call("finance-checker", "GET", path + "/impact")
     assert "approve_refund" in pending.body["refund"]["allowed_actions"]
     decision = {"decision": "approve", "reason_code": "synthetic_checker_review",
@@ -146,17 +158,20 @@ def test_pending_checker_and_service(manual):
     execution = {"approval_record_id": uid, "original_payment_id": records["standard"]["payment_id"],
                  "provider_idempotency_key": "refund:" + uid, "last_provider_status": "not_submitted"}
     s.call("finance-operator", "POST", path + "/execution", execution, etag=approved.etag, expect=(403,))
+    assert "execute_refund" in s.call("refund-service", "GET", path).body["allowed_actions"]
     attempt = s.call("refund-service", "POST", path + "/execution", execution, etag=approved.etag)
     assert attempt.body["state"] == "reconciliation_required"
+    from qa.test_ux_v4_recovery import act, get
+    pending = get(s.client, "refund", uid, "finance-operator")
+    assert get(s.client, "refund", uid, "delivery-operator").status_code == 403
+    checked = act(s.client, "refund", pending, "finance-operator")
+    handed = act(s.client, "refund", checked, "finance-operator", "handoff", reason="provider_confirmation_required")
+    assert handed.json()["responsible_role"] == "finance_checker"
+    other = get(s.client, "refund", uid, "finance-checker")
+    assert other.json()["timeline"][-1]["action"] == "handoff"
+    observed = act(s.client, "refund", other, "finance-checker")
+    assert observed.json()["id"] == uid and observed.json()["state"] == "unknown"
     assert s.service("M14", "refund_provider").submit_calls.count("refund:" + uid) == 1
-
-
-def test_referral_last(manual):
-    s, records = manual
-    payment = records["aml"]["refer_last"]
-    s.call("finance-operator", "POST", "/aml/payment-referrals", {"original_payment_id": payment})
-    item, = s.call("aml-officer", "GET", f"/aml/cases?reference={payment}").body["items"]
-    s.call("sales", "GET", "/aml/cases/" + item["id"], expect=(403,))
 
 
 def test_manual_index_rejects_mixed_runs(tmp_path):
@@ -182,3 +197,72 @@ def test_manual_index_rejects_mixed_runs(tmp_path):
     assert index["observations"][0]["records"] == ["recovery"]
     with pytest.raises(FileExistsError):
         manual_index(tmp_path, output, run, guide)
+
+
+def test_service_return_and_assignment(manual):
+    from datetime import timedelta
+    from longhao_platform.synthetic_seed import iso, sha256_text
+    s, records = manual
+    support = records["support"]
+    path = "/service-response-drafts/" + support["draft"]
+    draft = s.call("service-agent-2", "GET", path)
+    review = dict(draft_content_sha256=sha256_text(draft.body["text"]), decision="approve",
+                  approval_mode="human_reviewed", template_version="manual", policy_version="synthetic-m13-service-v1",
+                  reason_code="needs_revision", publication_reference_ids=[], valid_until=iso(s.now + timedelta(days=1)))
+    s.call("service-agent", "POST", path + "/approval", review, etag=draft.etag, expect=(403,))
+    plan, = [r for r in s.call("member-a", "GET", "/subscriptions/plans").body["items"]
+             if r["plan_id"] == "model_signal"]
+    assert plan["available"] and plan["capacity"] >= 2
+    assert all(row["offer"]["amount"] == plan["fixed_price"]["amount"]
+               and row["offer"]["billing_interval"] == plan["billing_interval"]
+               and row["offer"]["term_months"] == 1 for row in plans)
+    progress = s.call("member-a", "GET", "/subscriptions/applications/" + upgrade["application_id"]).body
+    assert progress["preceding_contract_id"] == upgrade["preceding_contract_id"] == a["contract_id"]
+    assert progress["payment"]["id"] == upgrade["payment"] and progress["fixed_total"]["amount"] == "2400.00"
+    assert progress["handoff_id"] == upgrade["handoff"] and progress["contract_state"] == "effective"
+    rejected = s.call("service-agent-2", "POST", path + "/approval", dict(review, decision="reject"), etag=draft.etag)
+    assert rejected.body["decision"] == "reject" and rejected.body["draft_id"] == support["draft"]
+    case = "/service-cases/" + support["complaint"]
+    pending = s.call("service-supervisor", "GET", case)
+    assert pending.body["state"] == "waiting_internal"
+    assignment = dict(assignee_id=s.actor("compliance-reviewer"), reason_code="independent_handler")
+    assigned = s.call("service-supervisor", "POST", case + "/assignment", assignment, etag=pending.etag)
+    assert assigned.body["assignee_id"] == assignment["assignee_id"]
+    s.call("service-agent", "POST", case + "/resolution", {
+        "resolution_code": "independent_review_done", "resolution_summary": "合成複查",
+        "customer_notice_evidence_id": support["evidence"],
+    }, etag=assigned.etag, expect=(403,))
+
+
+def test_delivery_receipt_and_signed_audience(manual):
+    from modules.report_signature.domain import canonical_hash
+    s, records = manual
+    row = records["model"]
+    receipt, = [r for r in s.call("delivery-operator", "GET", "/deliveries").body["items"]
+                if r["id"] == row["delivery"]]
+    assert receipt["delivered_at"] and not receipt["read_at"]
+    proof, = receipt["receipts"]
+    assert proof["applied"] and proof["id"] == row["receipt"] and proof["event_id"] == row["receipt_event"]
+    for kind in ("private", "model"):
+        row = records[kind]
+        path = "/report-versions/" + row["version"]
+        version = s.call("analyst", "GET", path).body
+        policy = version["audience_policy"].copy()
+        assert policy.pop("audience_policy_sha256") == canonical_hash(policy) == row["policy_sha256"]
+        assert version["signed_file_sha256"] == row["signed_sha256"] and version["signed_at"]
+        assert version["signature_id"] == row["signature"] and version["bundle_manifest_sha256"] == row["bundle"]
+        assert set(version["required_review_ids"]) == set(row["reviews"])
+        assert version["decision_scope"]["event_id"] == row["event"]
+        pub = s.call("service-agent", "GET", "/publications/" + row["publication"]).body
+        assert pub["audience"]["snapshot_sha256"] == row["snapshot_sha256"]
+        assert pub["audience_snapshot_id"] == row["audience"] and pub["recipient_count"] == 1
+        assert pub["signature_id"] == row["signature"] and pub["report_version_id"] == row["version"]
+    s.call("analyst-2", "GET", "/report-versions/" + records["private"]["version"], expect=(403, 404))
+
+
+def test_referral_last(manual):
+    s, records = manual
+    payment = records["aml"]["refer_last"]
+    s.call("finance-operator", "POST", "/aml/payment-referrals", {"original_payment_id": payment})
+    item, = s.call("aml-officer", "GET", f"/aml/cases?reference={payment}").body["items"]
+    s.call("sales", "GET", "/aml/cases/" + item["id"], expect=(403,))
