@@ -2,6 +2,33 @@
 
 **同一合成租戶的標準履約、付費模型及 M02 親帶投組已通過本機回歸。全量 UAT 尚未核定。** 21 UC、21 畫面、十項跨流程的逐項證據與缺口見下方矩陣。保留桌面、鍵盤、Edge、法遵、政策、真實外部與發布門檻。
 
+## 原卡重開後的整合驗收（2026-12-14，待同版審查）
+
+Antigravity 依覆核請求 `6fc27d82ae204f7dbf5bc46313d511d2` 重開 [#97](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/97)。原分支合入 [#109](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/109) 的 dev `849a62d9f33a9089d61d327cd4ab333e40600cba`，整合點 `448297739f8ff23df0846aea14a417dfb4a2aea9`。以 `git diff --exit-code 849a62d9 4482977` 核對同樹（0），第一父鏈自該 dev 基準回溯含 #105、#106。本輪相對 dev 僅更新本報告，API、事件、adapter 契約與 migration 無變更。下方歷次結果各屬原版本。新候選 C 的完整 SHA、命令、退出碼和逐項結果見本輪 UX4-UAT PR 與交接。
+
+|觸發情境或驗收項|實作依據與本輪檢查|仍需的證據|
+|---|---|---|
+|UI-18 於 1440×900 整頁橫捲|#97 失敗詳下節。#105 在 DeliveryMonitor.tsx 加入具名稱與 tabIndex 的 region，styles.css 的 .m09-table-scroll 限制行內尺寸並容許局部橫捲。delivery-monitor-layout.mjs 在 VM 僅驗 DOM。|Windows Edge 核對頁寬、錯誤碼、操作欄、Tab 及返回焦點。|
+|UI-34 搜尋焦點遮字|#106 的 recovery/styles.css 將 filters 與 actions 標籤改為可換行 inline-flex，間距 .5rem。recovery-return-focus.mjs 驗恢復路徑。|同輪檢視搜尋框、標籤間距與鍵盤焦點。|
+|operational_acceptance_sha|舊合併版不含兩修正。依下節核對 C、CI、單親合併版 M 與第一父鏈，離線驗 product_binding 和 receipt 拒收錯版。|待 Supervisor 核定三元組及 M 實測後登錄 M。|
+|ux_v4_acceptance_report|依下方 §05 五流程、21 UC、21 畫面、X1–X10 與 KPI 明細逐項對照，保留 X6 撤權及 F21 日界。|待 M 的產品 159 項及原型 231 項逐項覆核，附新 PR 證據連結。真實外部接線、政策與法遵核定、災復演練另驗。|
+
+### #97 歷史索引
+
+以下為 `sha256sum` 核對的舊包及 efa0e0f9-worker-index。當輪未取得可核實的授權 Figma Present 工作階段，原型 0/231。所有舊件只供追溯。
+
+```text
+fd7133dbd6ab896ab842be7841d938ff31969973df3b4d1a4b0f8a2498797432  UX4-UAT-aac0ca10-smoke.zip
+6f0b927762345fad3613d264e0c9f4d1dbc4e180d586a4cd861dc7384405cd89  UX4-UAT-ee117c3d-manual-partial.zip
+523b3317bbc7fbfbe808cf828d67d11cf614b20eae366df337dcbc9e37a16eb2  UX4-UAT-ee117c3d-manual-recheck.zip
+ba1ab1f7f97e5f3fcd98ca9919c0861c93c1146228a578ad4570fba3a60be400  UX4-UAT-efa0e0f9-edge-manual-01.zip
+9d0d68a7b17afce78290cb0dba5b6963adf404be931146513e9ebc09caa36fbc  UX4-UAT-efa0e0f9-edge-replay.zip
+3fdeb7f0fb635a84486184fe3b49ba336679ef61aa3dae704a4a8544f96424d6  efa0e0f9-worker-index/manual-commands.json
+ed838818f24177b90939fbeba659ec0975ae17eb28dc00f07e5401fb4a84bf34  efa0e0f9-worker-index/product-b.json
+1dad02e624ec835d49f8d0434545db6fdfa6fe4d99776ffb9a081c952bab58ef  efa0e0f9-worker-index/figma-present.json
+c4ee3707b9408bed65e580a595516c39b626b8e25ab321e6db9fa3c87415dd9d  efa0e0f9-worker-index/worker-result.json
+```
+
 ## UX4-UAT-DEV-4 新版接回方案（待 Supervisor 核定）
 
 1. 保留 #97 候選 `42e091fb0cf678e94d8e98531d78f3434486ccea`、合併 `aac0ca10cd5289f4028e986dd6cdf77168df2b08` 與全部舊包。Agy 覆核 `df650ae6c4ef49d0ba0388294495c8b8` 指出 DeliveryMonitor.tsx:47–98 桌面錯誤碼截斷、操作欄越界、Tab 未證。#105 單案與 #108 工具候選 `efa0e0f959508f11caf716594ab43d09a94e1b6a` 的舊產品補件均獨立保存。
