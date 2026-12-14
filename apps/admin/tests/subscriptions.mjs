@@ -35,6 +35,10 @@ async function until(predicate) {
   assert.fail(document.body.textContent);
 }
 const button = text => [...document.querySelectorAll("button")].find(row => row.textContent === text);
+function fill(input, value) {
+  Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, value);
+  input.dispatchEvent(new window.Event("input", { bubbles: true }));
+}
 try {
   const identity = (await fetchDevIdentities()).find(row => row.key === "member-a");
   const props = { identity, fetcher: authorizedFetch(identity) };
@@ -47,11 +51,38 @@ try {
   models()[0].click();
   models()[1].click();
   await until(() => document.body.textContent.includes("每月合計 2400.00 TWD"));
+  const preceding = document.querySelector("fieldset input");
+  fill(preceding, "bad-contract");
+  button("建立申辦").click();
+  const alert = () => document.querySelector('[role="alert"]');
+  await until(alert);
+  assert.equal(posts[1].status, 422);
+  assert.match(alert().textContent, /原契約 ID.*UUID.*留空/);
+  assert.doesNotMatch(alert().textContent, /object Object|bad-contract/);
+  assert.equal(preceding.value, "bad-contract");
+  assert.equal(preceding.getAttribute("aria-invalid"), "true");
+  assert.equal(document.getElementById(preceding.getAttribute("aria-describedby")), alert());
+
+  const unknown = "12345678-1234-4234-8234-123456789abc";
+  fill(preceding, " " + unknown + " ");
+  await until(() => !alert());
+  button("建立申辦").click();
+  await until(alert);
+  assert.equal(posts[2].body.preceding_contract_id, unknown);
+  assert.equal(posts[2].status, 404);
+  assert.match(alert().textContent, /preceding_contract_unavailable：找不到可升級的現有契約。（[0-9a-f-]+）/);
+  assert.notEqual(preceding.getAttribute("aria-invalid"), "true");
+
+  fill(preceding, "   ");
   button("建立申辦").click();
   await until(() => window.location.hash.startsWith("#/applications/"));
   assert.deepEqual(posts[0].body, { action: "select", portfolio_refs: ["model-a", "model-b"] });
   assert.match(posts[0].headers["if-match"], /^"\d+"$/);
-  assert.equal(posts[1].status, 201);
+  assert.equal(posts[3].status, 201);
+  assert.equal(posts[3].body.preceding_contract_id, null);
+  assert.ok(posts[1].body.handoff_id);
+  assert.equal(posts[3].body.handoff_id, posts[1].body.handoff_id);
+  assert.equal(new Set(posts.slice(1).map(post => post.headers["idempotency-key"])).size, 3);
   assert.deepEqual(Object.keys(posts[1].body).sort(), ["handoff_id", "plan_id", "preceding_contract_id"]);
   root.render(createElement(SCREENS["UI-04"], { ...props, path: window.location.hash.slice(1), template: "/applications/:id" }));
   await until(() => button("放棄本次申辦"));
@@ -59,8 +90,9 @@ try {
   assert.ok(button("建立契約客簽"));
   button("放棄本次申辦").click();
   await until(() => document.body.textContent.includes("已放棄"));
-  assert.match(posts[2].headers["if-match"], /^"\d+"$/);
-  assert.ok(posts.every(post => post.headers["idempotency-key"] && post.status < 300));
+  assert.match(posts[4].headers["if-match"], /^"\d+"$/);
+  assert.ok(posts.every(post => post.headers["idempotency-key"]));
+  assert.deepEqual(posts.map(post => post.status), [200, 422, 404, 201, 200]);
   console.log("PASS UI-03/04", posts.map(post => [post.path, post.status]));
 } finally {
   root.unmount();
