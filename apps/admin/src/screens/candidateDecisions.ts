@@ -2,7 +2,7 @@ import { createContext, useContext, useLayoutEffect, useSyncExternalStore } from
 import type { ResearchCandidate } from "../features/pantheon_intake/types";
 import type { DevIdentity } from "../shell/runtime";
 
-type Decision = "pending" | { conflict: ResearchCandidate } | { error: string };
+type Decision = { unknown: ResearchCandidate; key: string; sent: string } | "pending" | { conflict: ResearchCandidate } | { error: string };
 
 // One registry per App. Identity objects belong to the current sign-in session.
 export class CandidateDecisions {
@@ -21,11 +21,19 @@ export class CandidateDecisions {
     return () => { this.readers.delete(reader); };
   }
 
-  update(id: string, decision?: Decision) {
+  observe(row: ResearchCandidate) {
+    const decision = this.rows.get(row.id);
+    if (!decision || decision === "pending" || !("unknown" in decision)) return;
+    if (!(row.version > decision.unknown.version)) return;
+    // The original version can no longer commit. A newer open version needs comparison.
+    this.update(row.id, row.state === "rejected" ? undefined : { conflict: decision.unknown }, false);
+  }
+
+  update(id: string, decision?: Decision, refresh = true) {
     this.rows = new Map(this.rows);
     if (decision) this.rows.set(id, decision);
     else this.rows.delete(id);
-    if (decision !== "pending") this.readers.forEach(read => read(id));
+    if (refresh && decision !== "pending") this.readers.forEach(read => read(id));
     this.listeners.forEach(notify => notify());
   }
 }

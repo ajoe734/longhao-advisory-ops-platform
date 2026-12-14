@@ -330,7 +330,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
         if (decision === "pending") return <p key={id} role="status">候選 {id} 拒絕送出中，完成後將更新清單。</p>;
         const conflict = "conflict" in decision;
         return <p key={id} role="alert">
-          候選 {id} {conflict ? "版本已更新，請先比較差異。" : "拒絕未確認，請查詢原件。"}
+          候選 {id} {conflict ? "版本已更新，請先比較差異。" : "unknown" in decision ? "拒絕結果未知，請查詢原件，勿重送。" : "拒絕失敗，請查詢原件。"}
           <button type="button" onClick={() => {
             preserveWorkListContext(identityKey, filter, "research:" + id, sort);
             navigate("/research/candidates/" + encodeURIComponent(id));

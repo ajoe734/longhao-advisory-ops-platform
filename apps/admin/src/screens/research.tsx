@@ -3,7 +3,7 @@ import { confirmImpact, StatePanel } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useCandidateDecisions } from "./candidateDecisions";
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
 import { INBOX_PATH, inboxLink } from "../features/decision/view";
 import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
@@ -60,20 +60,29 @@ function CandidateConflict({ current, viewed, reject, reload }: ConflictProps & 
   </section>;
 }
 
-function useCandidateRejection(api: FetchM05Api, reload: () => void, detailId?: string | null, detail?: ResearchCandidate) {
+function useCandidateRejection(api: FetchM05Api, reload: () => void, detailId?: string | null, detail?: ResearchCandidate, rows?: ResearchCandidate[]) {
   const { session, decisions } = useCandidateDecisions(reload, detailId);
+  useLayoutEffect(() => {
+    if (detail && detail.id === detailId) session.observe(detail);
+    rows?.forEach(row => session.observe(row));
+  }, [session, detailId, detail, rows]);
   const reject = async (candidate: ResearchCandidate) => {
     const { id, version } = candidate;
-    if (!canReject(candidate) || session.snapshot().get(id) === "pending") return;
+    const previous = session.snapshot().get(id);
+    if (!canReject(candidate) || previous === "pending" || (previous && "unknown" in previous)) return;
     if (!confirmImpact({ subject: `研究候選 ${id}`, version,
       amount: "不適用", effective: "拒絕生效時", consequence: rejectionImpact })) return;
+    const key = idempotencyKey("reject_research_candidate");
+    const sent = new Date().toISOString();
     session.update(id, "pending");
     try {
-      await api.rejectCandidate(id, `"${version}"`, { reason_code: "analyst_rejected" },
-        idempotencyKey("reject_research_candidate"));
+      await api.rejectCandidate(id, `"${version}"`, { reason_code: "analyst_rejected" }, key);
     } catch (failure) {
-      session.update(id, failure instanceof M05ApiError && failure.problem.status === 412
-        ? { conflict: candidate } : { error: describe(failure) });
+      const status = failure instanceof M05ApiError ? failure.problem?.status : undefined;
+      if (status === 412) session.update(id, { conflict: candidate });
+      else if (status && status >= 400 && status < 500 && status !== 408)
+        session.update(id, { error: describe(failure) });
+      else session.update(id, { unknown: candidate, key, sent });
       return;
     }
     session.update(id);
@@ -82,6 +91,10 @@ function useCandidateRejection(api: FetchM05Api, reload: () => void, detailId?: 
     if (detailId && (detailId !== id || detail?.id !== id)) return null;
     if (decision === "pending") return <p key={id} role="status">候選 {id} 拒絕送出中…</p>;
     if ("error" in decision) return <ActionError key={id} error={decision.error} />;
+    if ("unknown" in decision) return <StatePanel key={id} kind="unknown"
+      request={`候選 ${id} v${decision.unknown.version}・${decision.key}`} owner="研究覆核員"
+      sent={decision.sent} last="以原件最新讀取為準" guidance="請查詢候選目前狀態。"
+      query={detail ? reload : () => navigate("/research/candidates/" + encodeURIComponent(id))} />;
     return detail ? <CandidateConflict key={id} current={detail} viewed={decision.conflict} reject={reject} reload={reload} />
       : <QueueConflict key={id} api={api} viewed={decision.conflict} reject={reject} />;
   });
@@ -101,7 +114,8 @@ export function CandidateQueueScreen({ fetcher }: ScreenProps) {
       .catch((failure) => m05Failed<ResearchCandidate[]>(failure)),
     { kind: "loading" }, [api, filter],
   );
-  const { reject, feedback, available } = useCandidateRejection(api, () => { setView({ kind: "loading" }); reload(); });
+  const { reject, feedback, available } = useCandidateRejection(api, () => { setView({ kind: "loading" }); reload(); },
+    undefined, undefined, state.kind === "ready" ? state.value : undefined);
   const queue = state.kind === "ready" ? { ...state, value: state.value.map(row => available(row) ? row :
     { ...row, allowed_actions: row.allowed_actions.filter(action => action !== "reject_research_candidate") }) } : state;
   return <>
