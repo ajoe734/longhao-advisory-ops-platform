@@ -59,13 +59,18 @@ class WorkItem:
     open_path: str
     correlation_reference: str | None = None
     safe_recovery: str | None = None
-
     sent_at: str | None = None
     last_query_at: str | None = None
 
-    def public_view(self) -> dict[str, object]:
+    # Only source-owned assignment fields carry actor identities. Role labels do not.
+    assigned_actor_id: str | None = None
+
+    def public_view(self, viewer_id: str | None = None) -> dict[str, object]:
         row = asdict(self)
         row.pop("tenant_id")
+        assigned = row.pop("assigned_actor_id")
+        if assigned and viewer_id:
+            row["assigned_to_other"] = assigned != viewer_id
         return row
 
 
@@ -141,6 +146,7 @@ def _crm_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             workspace="業務機會與績效", work_type=kind,
             title=f"CRM 待辦：{_text(row, 'action_type')}", source=f"CRM {_text(row, 'suggestion_origin', '工作清單')}",
             subject=f"客戶：{_text(row, 'customer_id')}", reason=reason,
+            assigned_actor_id=_optional_text(row, "owner_id"),
             assignee=_text(row, "owner_id", "尚未指派"), due_at=_optional_text(row, "due_at"),
             priority="high" if state in {"open", "assigned"} else "normal",
             status={"completed": "completed", "suppressed": "blocked", "cancelled": "completed"}.get(state, "in_progress"),
@@ -157,6 +163,7 @@ def _service_case_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             workspace="服務與客服", work_type=_text(row, "category"),
             title=_text(row, "subject"), source=f"{_text(row, 'intake_channel')} 客服收件",
             subject=f"案件：{_text(row, 'id')}", reason=f"案件狀態：{state}",
+            assigned_actor_id=_optional_text(row, "assignee_id"),
             assignee=_text(row, "assignee_id", "待主管指派"), due_at=_optional_text(row, "first_response_due_at"),
             priority=_priority(row.get("priority")),
             status="completed" if state in {"resolved", "closed"} else "waiting_person" if state.startswith("waiting_") else "in_progress",
@@ -172,7 +179,8 @@ def _finance_reconciliation_items(body: Mapping[str, object]) -> Iterable[WorkIt
             workspace="財會與獎金", work_type="對帳差異",
             title=f"處理 {_text(row, 'difference_type')} 對帳差異",
             source=f"結算：{_text(row, 'settlement_id')}", subject=_text(row, "payment_id", "未配對結算項目"),
-            reason=f"差異狀態：{state}", assignee=_text(row, "owner_id", "待財務處理"),
+            reason=f"差異狀態：{state}", assigned_actor_id=_optional_text(row, "owner_id"),
+            assignee=_text(row, "owner_id", "待財務處理"),
             due_at=None, priority="high" if state in {"open", "escalated"} else "normal",
             status="completed" if state == "resolved" else "blocked" if state == "escalated" else "in_progress",
             next_step="開啟對帳工作台並依授權處理", open_path="/finance/reconciliation",
@@ -189,7 +197,8 @@ def _aml_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             tenant_id=_text(row, "tenant_id"), work_item_id=f"aml:{_text(row, 'id')}",
             workspace="法遵與AML", work_type="受限例外", title="處理 AML 受限案件",
             source="AML/CFT 篩檢", subject=f"受限案件：{_text(row, 'id')}",
-            reason="需要授權專責人員檢視", assignee=_text(row, "assignee_id", "AML 授權工作區"),
+            reason="需要授權專責人員檢視", assigned_actor_id=_optional_text(row, "assignee_id"),
+            assignee=_text(row, "assignee_id", "AML 授權工作區"),
             due_at=_optional_text(row, "next_review_due_at"), priority="urgent",
             status="completed" if state in {"closed", "cleared", "rejected"} else "ready_for_decision",
             next_step="開啟 AML 受限工作區", open_path=f"/aml/cases/{_text(row, 'id')}",
@@ -206,7 +215,7 @@ def _research_candidate_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
             workspace="研究與決策", work_type="研究候選",
             title="確認研究候選與來源版本", source="Pantheon adapter",
             subject=f"候選：{_text(row, 'id')}", reason=f"候選狀態：{state}",
-            assignee="待研究指派", due_at=_optional_text(row, "received_at"), priority="high",
+            assignee="待研究指派", due_at=_optional_text(row, "due_at"), priority="high",
             status="ready_for_decision" if state in {"ready", "received"} else "in_progress",
             next_step="開啟研究候選佇列並確認下一步", open_path=f"/research/candidates/{_text(row, 'id')}",
         )
@@ -311,7 +320,7 @@ async def list_work_items(
                     by_id.setdefault(item.work_item_id, item)
 
     items = sorted(by_id.values(), key=lambda item: (item.due_at is None, item.due_at or "", item.work_item_id))
-    result: dict[str, object] = {"items": [item.public_view() for item in items]}
+    result: dict[str, object] = {"items": [item.public_view(str(principal.actor_id)) for item in items]}
     if principal.roles & SUMMARY_ROLES:
         result["team_summary"] = {
             "generated_at": datetime.now(timezone.utc).isoformat(),

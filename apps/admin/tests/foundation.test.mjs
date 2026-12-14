@@ -53,7 +53,7 @@ test("shared recovery actions, focus, safe defaults and impact confirmation", as
 const item = { work_item_id: "case:1", title: "合成案件", source: "客服", reason: "交付待查", subject: "案件",
   work_type: "交付", workspace: "服務與客服", next_step: "查詢原筆", status: "waiting_external",
   correlation_reference: "synthetic-query", priority: "normal", due_at: null, open_path: "/finance/refunds",
-  assignee: "00000000-0000-0000-0000-000000000002" };
+  assigned_to_other: true, assignee: "00000000-0000-0000-0000-000000000002" };
 
 test("built App recovery, role navigation, changed owner, draft and return context", async t => {
   const dist = new URL("../dist/", import.meta.url);

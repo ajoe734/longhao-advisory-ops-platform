@@ -1,3 +1,4 @@
+import { StatePanel, confirmImpact } from "../shell/states";
 import { useMemo, useState } from "react";
 import { CatalogApiError, CatalogWorkbench, FetchCatalogApi, failedState } from "../features/catalog";
 import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "../features/catalog";
@@ -7,12 +8,16 @@ import { ActionError, describe, type ScreenProps } from "./common";
 export function PortfolioCatalogScreen({ fetcher }: ScreenProps) {
   const api = useMemo(() => new FetchCatalogApi("/api/v1", fetcher), [fetcher]);
   const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{ before: PortfolioCatalogRecord; now: PortfolioCatalogRecord }>();
   const [state, reload] = useViewState<ViewState<PortfolioCatalogRecord[]>>(
     () => api.list().then((page) => page.items.length ? { kind: "ready" as const, value: page.items } : { kind: "empty" as const, message: "尚未收到可核對的 Pantheon 模型 Portfolio 快照。" })
       .catch((failure) => failedState<PortfolioCatalogRecord[]>(failure)),
     { kind: "loading" }, [api],
   );
   const review = async (record: PortfolioCatalogRecord, action: ReviewAction) => {
+    if (!record.allowed_actions.includes(action)) return;
+    if (action === "pause" && !confirmImpact({ subject: record.portfolio_ref, version: record.version,
+      amount: "不適用", effective: "暫停命令生效時", consequence: "暫停此模型上架" })) return;
     const reason = window.prompt("請輸入核對／退修／暫停原因代碼", action === "request_changes" ? "source_or_description_correction" : action === "pause" ? "temporary_listing_pause" : "catalog_review_completed");
     if (!reason?.trim()) return;
     try {
@@ -21,10 +26,26 @@ export function PortfolioCatalogScreen({ fetcher }: ScreenProps) {
       setError(null);
       reload();
     } catch (failure) {
-      setError(failure instanceof CatalogApiError && failure.problem.status === 412
-        ? "型錄資料已更新，請重新載入並核對後再送出。"
-        : describe(failure));
+      if (failure instanceof CatalogApiError && failure.problem.status === 412) {
+        try {
+          const { value } = await api.get(record.id);
+          setConflict({ before: record, now: value });
+          setError(null);
+        } catch (readError) {
+          setError(describe(readError));
+          reload();
+        }
+      } else setError(describe(failure));
     }
   };
+  if (conflict) return <>
+    <StatePanel kind="changed" viewed={`v${conflict.before.version}`} current={`v${conflict.now.version}`}
+      differences={<dl>
+        <dt>上架狀態</dt><dd>{conflict.before.listing_state} → {conflict.now.listing_state}</dd>
+        <dt>來源摘要</dt><dd>{conflict.before.source_snapshot_sha256} → {conflict.now.source_snapshot_sha256}</dd>
+        <dt>風險等級</dt><dd>{conflict.before.risk_level} → {conflict.now.risk_level}</dd>
+      </dl>} />
+    <button type="button" onClick={() => { setConflict(undefined); reload(); }}>重新載入並核對新版</button>
+  </>;
   return <><ActionError error={error} /><CatalogWorkbench state={state} onReview={review} onReload={reload} /></>;
 }

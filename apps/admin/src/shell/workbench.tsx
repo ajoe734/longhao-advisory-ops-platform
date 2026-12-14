@@ -20,6 +20,7 @@ export interface WorkItem {
   subject: string;
   reason: string;
   assignee: string;
+  assigned_to_other?: boolean;
   due_at: string | null;
   priority: "low" | "normal" | "high" | "urgent";
   status: "in_progress" | "ready_for_decision" | "waiting_person" | "waiting_external" | "blocked" | "unknown_external_result" | "completed";
@@ -147,8 +148,8 @@ function dueAt(value: string | null): string {
 async function readWorkItems(fetcher: typeof fetch, signal: AbortSignal): Promise<WorklistResponse> {
   const response = await fetcher("/api/v1/work-items", { headers: { Accept: "application/json" }, signal });
   const body = await response.json().catch(() => ({})) as WorklistResponse & { code?: string; correlation_id?: string };
-  if (response.status === 401 || response.status === 403) throw new WorklistLoadError("denied", body.correlation_id ?? body.code ?? "WORKSPACE_ACCESS_DENIED");
-  if (!response.ok) throw new WorklistLoadError("failed", body.correlation_id ?? body.code ?? `WORKLIST_HTTP_${response.status}`);
+  if (response.status === 401 || response.status === 403) throw new WorklistLoadError("denied", body?.correlation_id ?? body?.code ?? "WORKSPACE_ACCESS_DENIED");
+  if (!response.ok) throw new WorklistLoadError("failed", body?.correlation_id ?? body?.code ?? `WORKLIST_HTTP_${response.status}`);
   if (!Array.isArray(body?.items) || body.items.some(item => !item ||
     ![item.work_item_id, item.title, item.source, item.reason, item.assignee, item.subject, item.next_step,
       item.workspace, item.work_type, item.open_path].every(field => typeof field === "string") ||
@@ -254,7 +255,7 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const matching = (item: WorkItem) => {
     if (![item.title, item.source, item.subject, item.reason, item.assignee, item.next_step]
       .some(text => text.toLowerCase().includes(query.trim().toLowerCase()))) return false;
-    if (filter === "mine") return item.assignee === identity.actor_id && item.status === "in_progress";
+    if (filter === "mine") return (item.assigned_to_other === false || item.assignee === identity.actor_id) && item.status === "in_progress";
     if (filter === "overdue") return item.status !== "completed" && item.due_at && Date.parse(item.due_at) < Date.now();
     return filter === "all" || item.status === filter;
   };
@@ -300,18 +301,17 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
               <button type="button" onClick={() => open(item)}>開啟工作</button>
             </article>)}
           </div>
-          <WorkDetails key={current.work_item_id} item={current} actor={identity.actor_id}
+          <WorkDetails key={current.work_item_id} item={current}
             open={() => open(current)} summary={state.value.team_summary} />
         </div>}
     </section>
   );
 }
 
-function WorkDetails({ item, actor, open, summary }: {
-  item: WorkItem; actor: string; open: () => void; summary?: WorklistResponse["team_summary"];
+function WorkDetails({ item, open, summary }: {
+  item: WorkItem; open: () => void; summary?: WorklistResponse["team_summary"];
 }) {
-  const other = item.status !== "completed" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(item.assignee)
-    && item.assignee !== actor;
+  const other = item.status !== "completed" && item.assigned_to_other;
   const request = {
     request: item.correlation_reference ?? item.work_item_id, owner: item.assignee,
     sent: item.sent_at ? dueAt(item.sent_at) : "未提供", last: item.last_query_at ? dueAt(item.last_query_at) : "未提供",
