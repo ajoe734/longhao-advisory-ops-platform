@@ -31,7 +31,49 @@ export interface ScreenDefinition {
   title: string;
 }
 
-export const screens = rawScreens satisfies ScreenDefinition[];
+const workspaceById: Record<string, string> = {
+  "UI-01": "customer",
+  "UI-02": "customer",
+  "UI-03": "customer",
+  "UI-04": "customer",
+  "UI-05": "customer",
+  "UI-06": "customer",
+  "UI-07": "customer",
+  "UI-08": "customer",
+  "UI-09": "aml",
+  "UI-10": "aml",
+  "UI-11": "research",
+  "UI-12": "research",
+  "UI-13": "research",
+  "UI-14": "research",
+  "UI-15": "research",
+  "UI-16": "research",
+  "UI-17": "delivery",
+  "UI-18": "delivery",
+  "UI-19": "crm",
+  "UI-20": "crm",
+  "UI-21": "analytics",
+  "UI-22": "crm",
+  "UI-23": "crm",
+  "UI-24": "finance",
+  "UI-25": "finance",
+  "UI-26": "support",
+  "UI-27": "support",
+  "UI-28": "finance",
+  "UI-29": "finance",
+  "UI-30": "finance",
+  "UI-31": "finance",
+  "UI-32": "audit",
+  "UI-33": "people",
+  "UI-34": "operations",
+  "UX4-02": "portfolio",
+  "UX4-15": "finance",
+  "UX4-17": "aml",
+};
+
+export const screens = rawScreens.map(screen => ({
+  ...screen, workspace: workspaceById[screen.id],
+})) satisfies ScreenDefinition[];
 
 const legacyScreens = screens.filter((screen) => /^UI-\d{2}$/.test(screen.id));
 const uxV4Screens = screens.filter((screen) => screen.id.startsWith("UX4-"));

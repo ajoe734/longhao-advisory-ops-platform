@@ -158,7 +158,10 @@ def test_v5_shell_tokens_and_deep_link_groups():
         for key, value in tokens[category].items():
             assert variables[key] == value
     registry = json.loads((ROOT / "apps/admin/src/registry.json").read_text(encoding="utf-8"))
-    groups = {row["path"]: row["workspace"] for row in registry}
+    platform = (ROOT / "apps/admin/src/platform.ts").read_text(encoding="utf-8")
+    mapping = dict(re.findall(r'"((?:UI|UX4)-\d+)": "(\w+)"', platform))
+    assert set(mapping) == {row["id"] for row in registry}
+    groups = {row["path"]: mapping[row["id"]] for row in registry}
     assert groups["/finance/refunds"] == groups["/finance/refunds/:id"] == "finance"
     assert groups["/aml/cases/:id"] == groups["/compliance"] == "aml"
     assert groups["/catalog"] == "portfolio"
