@@ -53,11 +53,18 @@ type ViewState =
 
 const WORKLIST_CONTEXT_KEY = "longhao.admin.worklist-context";
 
+// M05 list_research_candidates has a narrower role set than the decision inbox.
+const candidateReaderRoles = ["analyst", "analyst_reviewer"] as const;
+
+export function canReadResearchCandidates(identity: DevIdentity | null): boolean {
+  return identity !== null && candidateReaderRoles.some(role => identity.roles.includes(role));
+}
+
 export const WORKSPACE_NAVIGATION: readonly WorkspaceLink[] = [
   { key: "work", label: "我的工作", frames: ["S00.1"], path: "/work", requiredRoles: [] },
   { key: "customer", label: "客戶與申辦", frames: ["S00.2", "S01.1", "S01.2", "S03.1", "S03.2", "S04.1", "S04.2", "S04.3"], path: "/customers", requiredRoles: ["cms_operator", "sales", "service_agent", "contract_operator", "company_acceptor"] },
   { key: "portfolio", label: "投資組合與訂閱", frames: ["S02.1", "S02.2", "S09.1", "S09.2", "S10.1", "S10.2"], path: "/catalog", requiredRoles: ["product_operator", "research_supervisor", "compliance_reviewer", "compliance_supervisor", "member_portfolio_advisor", "member_portfolio_supervisor"] },
-  { key: "research", label: "研究與決策", frames: ["S05.1", "S05.2", "S06.1", "S06.2", "S07.1", "S07.2"], path: "/research/candidates", requiredRoles: ["analyst", "analyst_reviewer", "research_supervisor"] },
+  { key: "research", label: "研究與決策", frames: ["S05.1", "S05.2", "S06.1", "S06.2", "S07.1", "S07.2"], path: "/research/candidates", requiredRoles: [...candidateReaderRoles, "research_supervisor"] },
   { key: "delivery", label: "發布與交付", frames: ["S08.1", "S08.2"], path: "/deliveries", requiredRoles: ["delivery_operator", "service_agent"] },
   { key: "crm", label: "業務機會與績效", frames: ["S11.1", "S11.2", "S11.3", "S12.1", "S12.2", "S12.3", "S12.4", "S13.1", "S13.2", "S13.3"], path: "/crm/worklists", requiredRoles: ["sales", "sales_supervisor", "marketing"] },
   { key: "support", label: "服務與客服", frames: ["S14.1", "S14.2", "S14.3"], path: "/support", requiredRoles: ["service_agent", "service_supervisor", "analyst", "compliance_reviewer"] },
@@ -123,7 +130,7 @@ export function workspaceNavigation(identity: DevIdentity | null, isMounted: (pa
   return WORKSPACE_NAVIGATION
     .filter(entry => !entry.requiredRoles.length || has(...entry.requiredRoles))
     .map(entry => {
-      if (entry.key === "research" && !has("analyst", "analyst_reviewer")) return { ...entry, path: INBOX_PATH };
+      if (entry.key === "research" && !canReadResearchCandidates(identity)) return { ...entry, path: INBOX_PATH };
       if (entry.key === "aml" && !hasAmlRole(identity)) return { ...entry, path: "/compliance" };
       if (entry.key === "finance" && !has("finance_operator", "finance_checker")) return { ...entry, path: "/commissions" };
       if (entry.key === "customer" && !has("cms_operator", "sales", "service_agent")) return { ...entry, path: "/applications" };

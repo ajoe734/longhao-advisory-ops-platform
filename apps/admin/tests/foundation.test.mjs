@@ -420,6 +420,7 @@ test("research supervisor enters the decision inbox without reading candidates",
   await mount(t, ["research_supervisor"], "/work", decisionReads(requests));
   const link = find('.workspace-nav a[href="#' + inbox + '"]');
   assert.ok(link?.textContent.includes("研究與決策"));
+  assert.equal(find('.workspace-nav a[href="#/research/candidates"]'), null);
   link.click();
   await until(() => button("event-second"));
   assert.equal(find(".decision-detail"), null);
@@ -523,6 +524,8 @@ for (const roles of [["analyst"], ["analyst_reviewer"], ["research_supervisor", 
       return Response.json({ items: [] });
     }, roles);
     await until(() => button("event-second"));
+    assert.ok(find('.workspace-nav a[href="#/research/candidates"]')?.textContent.includes("研究與決策"));
+    assert.equal(find('.workspace-nav a[href="#' + inbox + '"]'), null);
     find('.decision-inbox header a[href="#/research/candidates"]').click();
     await until(() => document.body.textContent.includes("沒有研究候選"));
     assert.deepEqual(requests.filter(url => url.startsWith("/research-candidates")), ["/research-candidates?limit=50"]);
