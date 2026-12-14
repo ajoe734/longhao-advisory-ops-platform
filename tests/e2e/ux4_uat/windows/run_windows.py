@@ -13,8 +13,9 @@ import time
 import tomllib
 import zipfile
 
-from inspect_receipt import (COMMANDS, HERE, ROOT, TARGET, decode, digest, inspect, loopback,
+from inspect_receipt import (COMMANDS, HERE, ROOT, decode, digest, inspect, loopback,
                              matrix, replay_plan, require, results, tool_revision)
+from product_binding import Binding, add_binding
 
 
 def now():
@@ -112,6 +113,21 @@ def run_command(name, args, cwd, env, report, receipt, *, timeout=600):
     return stdout.decode().strip() if read else None
 
 
+def export_product(repo, env, report, receipt):
+    def run(name, *args):
+        return run_command(name, args, ROOT, env, report, receipt)
+
+    target = report["target"]
+    git = ("git", "--no-replace-objects")
+    report["product_sha"] = run("product", *git, "rev-parse", "--verify", target + "^{commit}")
+    require(report["product_sha"] == target, "wrong product commit")
+    archive = repo.parent / "product.zip"
+    run("archive", *git, "archive", "--format=zip", "-o", archive, target)
+    with zipfile.ZipFile(archive) as source:
+        require(source.comment == target.encode(), "wrong archived product")
+        source.extractall(repo)
+
+
 def capture(repo, output, env, report, receipt, cases):
     def run(name, *args, cwd=repo, timeout=600):
         return run_command(name, args, cwd, env, report, receipt, timeout=timeout)
@@ -119,14 +135,7 @@ def capture(repo, output, env, report, receipt, cases):
     report["node"] = run("node", "node", "--version")
     require(tuple(map(int, report["node"].removeprefix("v").split("."))) >= (22, 12, 0), "Node >=22.12.0 required")
     run("npm", "npm.cmd", "--version")
-    git = ("git", "--no-replace-objects")
-    report["product_sha"] = run("product", *git, "rev-parse", "--verify", TARGET + "^{commit}", cwd=ROOT)
-    require(report["product_sha"] == TARGET, "wrong product commit")
-    archive = repo.parent / "product.zip"
-    run("archive", *git, "archive", "--format=zip", "-o", archive, TARGET, cwd=ROOT)
-    with zipfile.ZipFile(archive) as source:
-        require(source.comment == TARGET.encode(), "wrong archived product")
-        source.extractall(repo)
+    export_product(repo, env, report, receipt)
     save(repo / "plan.json", cases)
 
     venv = repo.parent / "venv"
@@ -171,11 +180,11 @@ def capture(repo, output, env, report, receipt, cases):
     require(server.returncode == 0, "fixture shutdown failed")
 
 
-def collect(output, mode):
+def collect(output, mode, binding):
     output.mkdir(parents=True, exist_ok=False)
     receipt = output / "receipt.json"
     matrix_hash, cases = matrix()
-    report = dict(schema="UX4-UAT-Edge/1", target=TARGET, tool_sha=None, product_sha=None,
+    report = dict(schema="UX4-UAT-Edge/2", target=binding.product_sha, uat_pr=binding.uat_pr, tool_sha=None, product_sha=None,
                   system=platform.system(), windows=platform.version(), python=platform.python_version(),
                   edge=None, node=None, mode=mode, origin=None, matrix_sha256=matrix_hash, browser_sha256=None,
                   started_utc=now(), ended_utc=None, stage="preflight", outcome="running",
@@ -186,6 +195,7 @@ def collect(output, mode):
     try:
         preflight()
         report["tool_sha"] = tool_revision()
+        binding.verify(ROOT, report["tool_sha"])
         with tempfile.TemporaryDirectory(prefix="ux4-") as work:
             repo = Path(work) / "product"
             repo.mkdir()
@@ -214,7 +224,7 @@ def collect(output, mode):
     checksum = digest(receipt.read_bytes())
     if code == 0:
         try:
-            inspect(output, checksum, report["tool_sha"])
+            inspect(output, checksum, binding)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             report["outcome"], code = "failed", 1
             save(receipt, report)
@@ -226,6 +236,7 @@ def collect(output, mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    add_binding(parser, required=False)
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--list", action="store_true", help="print the manual matrix offline")
     choice.add_argument("--output", type=Path, help="new evidence directory outside the checkout")
@@ -237,10 +248,13 @@ def main():
         for key, row in matrix()[1].items():
             print(key, row.get("frames", ""), row["check"])
         return 0
+    if None in (args.candidate_sha, args.product_sha, args.uat_pr):
+        parser.error("capture requires --candidate-sha, --product-sha and --uat-pr")
+    binding = Binding(args.candidate_sha, args.product_sha, args.uat_pr)
     output = args.output.resolve()
     if output.is_relative_to(ROOT) or output.exists():
         parser.error("Use a new output directory outside the repository")
-    return collect(output, "replay" if args.replay else "manual" if args.manual else "smoke")
+    return collect(output, "replay" if args.replay else "manual" if args.manual else "smoke", binding)
 
 
 if __name__ == "__main__":
