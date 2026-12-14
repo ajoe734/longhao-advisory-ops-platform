@@ -1054,7 +1054,7 @@ for (const fromQueue of [true, false]) {
         await until(() => writes.length === 2);
         assert.equal(writes[1][1], '"2"');
       }
-      await until(() => find(".m05-panel")?.textContent.includes("已拒絕"));
+      await until(() => find(fromQueue ? '[data-state="terminal"]' : ".m05-panel tbody")?.textContent.includes("已拒絕"));
       assert.ok(pending);
       assert.equal(button("拒絕"), undefined);
       assert.equal(button("比較差異"), undefined);

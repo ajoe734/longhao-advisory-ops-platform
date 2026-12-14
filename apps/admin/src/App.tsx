@@ -2,6 +2,7 @@ import { StatePanel } from "./shell/states";
 import { Drafts } from "./shell/drafts";
 import { useEffect, useMemo, useState } from "react";
 import { currentPath, fetchReadiness, matchScreen, screens, type Readiness } from "./platform";
+import { CandidateSession, createCandidateRegistry } from "./screens/candidateDecisions";
 import { SCREENS } from "./screens";
 import { authorizedFetch, fetchDevIdentities, storeIdentityKey, storedIdentityKey, type DevIdentity } from "./shell/runtime";
 import { hasAmlRole, hasWorkListContext, ReturnToWorkListButton, Workbench, workspaceNavigation } from "./shell/workbench";
@@ -56,6 +57,7 @@ export function App() {
   const [loadState, setLoadState] = useState<LoadState>({kind: "loading"});
   const [retry, setRetry] = useState(0);
   const [identities, identity, chooseIdentity, resolved] = useDevIdentity();
+  const [candidateSession] = useState(createCandidateRegistry);
   const drafts = useMemo(() => new Map<string, string>(), [identity]);
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
   const selected = matchScreen(path);
@@ -198,7 +200,9 @@ export function App() {
             <>
               {identity && hasWorkListContext(identity.key) && <ReturnToWorkListButton />}
               <div className="screen" key={`${identity?.key ?? "anonymous"}:${location}`}>
-                <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
+                <CandidateSession.Provider value={candidateSession(identity)}>
+                  <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
+                </CandidateSession.Provider>
               </div>
             </>
           )}
