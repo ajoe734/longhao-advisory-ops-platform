@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zlib
+from uuid import uuid4
 
 import inspect_receipt as check
 import run_windows as runner
@@ -154,7 +155,33 @@ class ReceiptTests(unittest.TestCase):
         del self.run["coverage"]["UC-21.nav-10"]
         self.reject()
 
+    def manual_scenarios(self):
+        before, after = "2026-12-09T15:59:59Z", "2026-12-09T16:00:00Z"
+        self.evidence["scenarios"] = {
+            "X6": dict(signature=str(uuid4()), version=str(uuid4())),
+            "midnight": dict(dates=["2026-12-09", "2026-12-10", "2026-12-11"], approved=str(uuid4()),
+                             payments=[dict(id=str(uuid4()), at=t) for t in (before, after, after)],
+                             trials=[dict(id=str(uuid4()), cutoff=before, count=1, total="1142.86"),
+                                     dict(id=str(uuid4()), cutoff=after, count=3, total="104000")])}
+
+    def test_scenarios_cannot_grant_credit_or_mix_boundaries(self):
+        self.manual_scenarios()
+        self.reject()  # Smoke-only runs have no scenario data.
+        self.run["mode"] = "manual"
+        self.assertEqual(check.inspect(self.root, self.seal(), TOOL)["not_run"], 390)
+        data = self.evidence["scenarios"]
+        ledger = data["midnight"]
+        with patch.dict(ledger["payments"][1], at=ledger["payments"][0]["at"]):
+            self.reject()
+        with patch.dict(ledger["trials"][0], count=3):
+            self.reject()
+        with patch.dict(data["X6"], signature=ledger["approved"]):
+            self.reject()
+        del self.evidence["scenarios"]
+        self.reject()
+
     def test_manual_capture_fail_and_skip_are_distinct(self):
+        self.manual_scenarios()
         self.run["mode"] = "manual"
         item = dict(id="X6", state="captured", focus="BUTTON", focusVisible=True, pageY=570, tableXY=[144, 0])
         self.evidence["manual"].append(item)

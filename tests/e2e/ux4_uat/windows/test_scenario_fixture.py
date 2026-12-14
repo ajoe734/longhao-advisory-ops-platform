@@ -11,6 +11,7 @@ import pytest
 from longhao_platform.synthetic_seed import Seeder
 from longhao_platform.synthetic_world import existing_world
 from qa.test_ux_v4_recovery import act, get, signature_list
+from inspect_receipt import check_scenarios
 from scenario_fixture import prepare
 
 
@@ -23,19 +24,20 @@ def desktop():
             runpy.run_path(script, run_name="__main__")
         app, = listen.call_args.args
         plan = prepare(app)
+        check_scenarios(plan)
         with TestClient(app) as client:
             yield Seeder(client, existing_world(app.state.runtime)), plan
 
 
 def test_revocation_after_lookup(desktop):
     s, plan = desktop
-    client, signer = s.client, "analyst-signer"
+    client, actor = s.client, "compliance-reviewer"
     uid = plan["X6"]["signature"]
     version = "/report-versions/" + plan["X6"]["version"]
-    s.call(signer, "GET", version)
-    item, = signature_list(client, uid, signer)
+    s.call(actor, "GET", version)
+    item, = signature_list(client, uid, actor)
     assert item["state"] == "unknown"
-    pending = get(client, "signature", uid, signer)
+    pending = get(client, "signature", uid, actor)
     assert pending.json()["related_id"] == plan["X6"]["version"]
     assert "query_original" in pending.json()["allowed_actions"]
     provider = s.service("M07", "signature_provider")
@@ -52,16 +54,16 @@ def test_revocation_after_lookup(desktop):
         assert act(client, "signature", pending, "analyst-reviewer").status_code == 403
         lookup.assert_not_called()
         for _ in range(2):
-            denied = act(client, "signature", pending, signer, key="x6-replay")
+            denied = act(client, "signature", pending, actor, key="x6-replay")
             assert denied.status_code == 404 and uid not in denied.text and "last_lookup" not in denied.text
         lookup.assert_called_once_with(pending.json()["provider_ref"])
     assert committed() == prior
-    assert signature_list(client, uid, signer) == []
-    assert get(client, "signature", uid, signer).status_code == 404
-    s.call(signer, "GET", version, expect=(404,))
+    assert signature_list(client, uid, actor) == []
+    assert get(client, "signature", uid, actor).status_code == 404
+    s.call(actor, "GET", version, expect=(404,))
     assert get(client, "signature", uid, "analyst-reviewer").json()["timeline"] == pending.json()["timeline"]
     kpi = "/analytics/metrics/unknown_resolution_time/records"
-    s.call(signer, "GET", kpi, expect=(403,))
+    s.call(actor, "GET", kpi, expect=(403,))
     assert uid in {r["id"] for r in s.call("analyst-reviewer", "GET", kpi).body["records"]}
 
 

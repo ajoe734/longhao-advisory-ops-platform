@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 import subprocess
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from uuid import UUID
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -12,7 +13,8 @@ ROOT = HERE.parents[3]
 TARGET = "aac0ca10cd5289f4028e986dd6cdf77168df2b08"
 COMMANDS = ("node", "npm", "product", "archive", "venv", "dependencies", "admin", "build", "fixture", "browser")
 SMOKE = ("WB-retry", "WB-return", "WB-delivery", "WB-denied")
-FILES = ("coverage.json", "browser.mjs", "inspect_receipt.py", "run_windows.py", "test_receipt.py", "README.md")
+FILES = ("coverage.json", "browser.mjs", "inspect_receipt.py", "run_windows.py", "test_receipt.py", "README.md",
+         "scenario_fixture.py", "test_scenario_fixture.py")
 
 
 def require(ok, message):
@@ -35,7 +37,7 @@ def decode(data):
 
 
 def tool_revision():
-    """Bind the six actual files to the trusted checkout, including staged changes."""
+    """Bind all tool files to the trusted checkout, including staged changes."""
     def git(*args):
         return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=ROOT, stderr=subprocess.DEVNULL)
 
@@ -112,6 +114,27 @@ def check_smoke(checks):
             and checks["WB-denied"] == {"identity": "member-a", "status": 403}, "delivery or denial evidence")
 
 
+def check_scenarios(data):
+    """Validate synthetic references only. No desktop credit for seed metadata."""
+    require(isinstance(data, dict) and set(data) == {"X6", "midnight"}, "scenario keys")
+    x6, ledger = data["X6"], data["midnight"]
+    require(set(x6) == {"signature", "version"} and set(ledger) == {"dates", "payments", "trials", "approved"},
+            "scenario fields")
+    ids = [x6["signature"], x6["version"], ledger["approved"]]
+    require(isinstance(ledger["dates"], list) and len(ledger["dates"]) == 3, "missing dates")
+    day = date.fromisoformat(ledger["dates"][0])
+    require(ledger["dates"] == [(day + timedelta(days=i)).isoformat() for i in range(3)], "Taipei dates")
+    before, after = (day.isoformat() + t for t in ("T15:59:59Z", "T16:00:00Z"))
+    for item, at in zip(ledger["payments"], (before, after, after), strict=True):
+        require(set(item) == {"id", "at"} and item["at"] == at, "payment instant")
+        ids.append(item["id"])
+    for trial, cutoff, count, total in zip(ledger["trials"], (before, after), (1, 3), ("1142.86", "104000"), strict=True):
+        require(trial == dict(id=trial["id"], cutoff=cutoff, count=count, total=total)
+                and type(trial["count"]) is int, "M14 cutoff trial")
+        ids.append(trial["id"])
+    require(len(set(ids)) == len(ids) and all(str(UUID(key)) == key for key in ids), "scenario references")
+
+
 def inspect(folder, receipt_sha256, tool_sha):
     """Verify a closed set of files against the digest supplied out of band."""
     def read(name):
@@ -146,6 +169,8 @@ def inspect(folder, receipt_sha256, tool_sha):
     data = read("browser.json")
     require(digest(data) == run["browser_sha256"], "browser digest mismatch")
     evidence = decode(data)
+    if run["mode"] == "manual":
+        check_scenarios(evidence.pop("scenarios", None))
     require(set(evidence) == {"origin", "edge", "platform", "channel", "viewport", "ready", "outcome",
                               "checks", "manual", "images"} and evidence["platform"] == "win32"
             and evidence["channel"] == "msedge" and evidence["edge"] == run["edge"]

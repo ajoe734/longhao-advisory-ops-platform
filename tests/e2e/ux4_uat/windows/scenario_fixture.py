@@ -64,14 +64,13 @@ def pending_signature(s):
     # Never replace the recovery handler, its authorization checks or HTTP response.
     grants = client.app.state.runtime.decision_inbox.intake._member_research_grants
     pair = s.world.tenant_id, decision["event"]["portfolio"]["portfolio_ref"]
-    grant = "m07:" + s.actor("analyst-signer")
-    require(grant in grants[pair], "missing synthetic signer grant")
+    grant = s.actor("compliance-reviewer")
+    require(grant in grants[pair], "missing synthetic compliance grant")
 
     def revoke_during_lookup(reference):
         result = lookup(reference)
         if reference == ref:
             grants[pair] = grants[pair] - {grant}
-            provider.lookup = lookup
         return result
 
     provider.lookup = revoke_during_lookup
