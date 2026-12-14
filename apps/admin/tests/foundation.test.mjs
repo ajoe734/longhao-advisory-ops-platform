@@ -149,7 +149,7 @@ async function mount(t, roles, path, respond) {
   const actors = roles.map(key => ({ key, actor_id: key, roles: [key], label: key, authorization: key }));
   globalThis.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ status: "ready",
-      modules: ["M05", "M14"].map(module_id => ({ module_id, status: "loaded" })) });
+      modules: ["M05", "M06", "M10", "M11", "M14"].map(module_id => ({ module_id, status: "loaded" })) });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: actors });
     return respond(url.replace("/api/v1", ""), init);
   };
@@ -169,7 +169,7 @@ const change = (selector, value) => {
 test("single role landing pages follow source permissions", async t => {
   const routes = {
     product_operator: "/catalog", hr_supervisor: "/admin/access", control_remediation_owner: "/audit/evidence",
-    compliance_supervisor: "/catalog", analyst: "/research/candidates", marketing: "/compliance",
+    compliance_supervisor: "/catalog", analyst: "/research/candidates", analyst_reviewer: "/research/candidates", marketing: "/compliance",
     commission_operator: "/commissions", finance_checker: "/finance/reconciliation", member: "/work",
   };
   await mount(t, Object.keys(routes), "/work", () => Response.json({ items: [] }));
@@ -388,4 +388,63 @@ test("catalog never reapplies a revoked action", async t => {
 test("catalog never carries forward a verification", async t => {
   await catalogConflict(t, "research_verified", ["research_verified"]);
   assert.equal(button("重新套入仍有效內容"), undefined);
+});
+
+const inbox = "/research/candidates/decision-inbox";
+const cases = ["first", "second"].map(id => ({
+  id, event_id: "event-" + id, portfolio: { kind: "model", portfolio_ref: id },
+  instrument: { market: "TWSE", instrument_code: "2330" }, primary_change: { before_pct: "5", after_pct: "8" },
+  state: "received", decision_type: "increase", decided_at: "2026-12-12T01:00:00Z",
+}));
+
+function decisionReads(requests) {
+  return url => {
+    requests.push(url);
+    if (url === "/work-items") return Response.json({ items: [] });
+    if (url.startsWith("/decision-cases?")) {
+      const items = url.includes("review_case_id=review2") ? cases.slice(1) : cases;
+      return Response.json({ items, counts: { pending: items.length, quarantined: 0 }, source_quarantine: [] });
+    }
+    const row = cases.find(item => url === "/decision-cases/" + item.id);
+    if (row) return Response.json({ id: row.id, state: row.state, allowed_actions: ["take"],
+      event: { ...row, evidence: [], before: [], after: [] }, changes: [row.primary_change].map(change => ({
+        ...change, instrument: row.instrument,
+      })), conflicts: [], timeline: [], eligible_analysts: [], formal_research: [],
+    }, { headers: { ETag: '"1"' } });
+    return Response.json({ code: "unavailable" }, { status: url.endsWith("/denied") ? 403 : 404 });
+  };
+}
+
+test("research supervisor enters the decision inbox without reading candidates", async t => {
+  const requests = [];
+  await mount(t, ["research_supervisor"], "/work", decisionReads(requests));
+  const link = find('.workspace-nav a[href="#' + inbox + '"]');
+  assert.ok(link?.textContent.includes("研究與決策"));
+  link.click();
+  await until(() => button("event-second"));
+  assert.equal(find(".decision-detail"), null);
+  button("event-second").click();
+  await until(() => find(".decision-detail")?.textContent.includes("接手開案"));
+  assert.deepEqual(requests.filter(url => url !== "/work-items"), ["/decision-cases?", "/decision-cases/second"]);
+});
+
+test("decision source links select only the requested case across hash changes and errors", async t => {
+  const requests = [];
+  await mount(t, ["analyst"], "/reviews/review2", decisionReads(requests));
+  await until(() => find(".decision-inbox a"));
+  const origin = find(".decision-inbox a");
+  assert.equal(origin.hash, "#" + inbox + "?case=second");
+  origin.click();
+  await until(() => find(".decision-detail")?.textContent.includes("event-second"));
+  location.hash = inbox + "?case=first";
+  await until(() => find(".decision-detail")?.textContent.includes("event-first"));
+  for (const id of ["denied", "missing"]) {
+    location.hash = inbox + "?case=" + id;
+    await until(() => requests.includes("/decision-cases/" + id) && find(".decision-detail [role=alert]"));
+    assert.equal(find(".decision-detail .decision-facts"), null);
+  }
+  location.hash = inbox;
+  await until(() => button("event-first") && !find(".decision-detail"));
+  assert.deepEqual(requests.filter(url => url.startsWith("/decision-cases/")),
+    ["second", "first", "denied", "missing"].map(id => "/decision-cases/" + id));
 });

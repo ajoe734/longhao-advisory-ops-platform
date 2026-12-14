@@ -46,7 +46,8 @@ function useDevIdentity() {
 }
 
 function isWorkspaceMounted(path: string): boolean {
-  return path === "/work" || screens.some((screen) => String(screen.path) === path && Boolean(SCREENS[screen.id]));
+  const screen = matchScreen(path);
+  return path === "/work" || Boolean(screen && SCREENS[screen.id]);
 }
 
 export function App() {

@@ -43,9 +43,8 @@ export function CandidateQueueScreen({ fetcher }: ScreenProps) {
 }
 
 export function CandidateDetailScreen(props: ScreenProps) {
-  const [pathname, query] = props.path.split("?", 2);
-  if (pathname === INBOX_PATH) {
-    const initialCase = new URLSearchParams(query).get("case") ?? undefined;
+  if (props.path === INBOX_PATH) {
+    const initialCase = new URLSearchParams(props.search).get("case") ?? undefined;
     return <DecisionInbox key={`${props.identity?.actor_id}:${initialCase ?? ""}`} fetcher={props.fetcher} initialCase={initialCase} />;
   }
   return <CandidateEvidenceScreen {...props} />;
