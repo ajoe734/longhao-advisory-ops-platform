@@ -11,7 +11,11 @@ const isolationReason: Record<string, string> = {
   DECISION_MEMBER_BINDING_INACTIVE: "授權或權益已失效",
 };
 
-export function DecisionInbox({ fetcher, initialCase }: { fetcher: typeof fetch; initialCase?: string }) {
+export function DecisionInbox({ fetcher, initialCase, canReadCandidates }: {
+  fetcher: typeof fetch;
+  initialCase?: string;
+  canReadCandidates: boolean;
+}) {
   const api = useMemo(() => new DecisionApi(fetcher), [fetcher]);
   const [filter, setFilter] = useState({ portfolio_kind: "", q: "" });
   const [search, setSearch] = useState("");
@@ -38,7 +42,9 @@ export function DecisionInbox({ fetcher, initialCase }: { fetcher: typeof fetch;
 
   return <div className="decision-inbox">
     <header>
-      <a href="#/research/candidates">研究候選佇列</a>
+      {canReadCandidates
+        ? <a href="#/research/candidates">研究候選佇列</a>
+        : <p>查看研究候選佇列需要分析師或覆核員權限。</p>}
       <h2 ref={heading} tabIndex={-1}>投資決策事件佇列</h2>
       <p>追蹤 Pantheon 模型與會員專屬投組的決策、證據和研究進度。</p>
     </header>

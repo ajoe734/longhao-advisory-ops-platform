@@ -1,3 +1,4 @@
+import { canReadResearchCandidates } from "../shell/workbench";
 import { confirmImpact } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
@@ -45,7 +46,9 @@ export function CandidateQueueScreen({ fetcher }: ScreenProps) {
 export function CandidateDetailScreen(props: ScreenProps) {
   if (props.path === INBOX_PATH) {
     const initialCase = new URLSearchParams(props.search).get("case") ?? undefined;
-    return <DecisionInbox key={`${props.identity?.actor_id}:${initialCase ?? ""}`} fetcher={props.fetcher} initialCase={initialCase} />;
+    return <DecisionInbox key={`${props.identity?.actor_id}:${initialCase ?? ""}`}
+      fetcher={props.fetcher} initialCase={initialCase}
+      canReadCandidates={canReadResearchCandidates(props.identity)} />;
   }
   return <CandidateEvidenceScreen {...props} />;
 }

@@ -415,21 +415,24 @@ function decisionReads(requests) {
   };
 }
 
-test("research supervisor enters the decision inbox without reading candidates", async t => {
-  const requests = [];
-  await mount(t, ["research_supervisor"], "/work", decisionReads(requests));
-  const link = find('.workspace-nav a[href="#' + inbox + '"]');
-  assert.ok(link?.textContent.includes("研究與決策"));
-  assert.equal(find('.workspace-nav a[href="#/research/candidates"]'), null);
-  link.click();
-  await until(() => button("event-second"));
-  assert.equal(find(".decision-detail"), null);
-  button("event-second").click();
-  await until(() => find(".decision-detail")?.textContent.includes("接手開案"));
-  assert.ok(!find('.decision-inbox header a[href="#/research/candidates"]'));
-  assert.match(find(".decision-inbox header").textContent, /候選佇列.*權限/);
-  assert.deepEqual(requests.filter(url => url !== "/work-items"), ["/decision-cases?", "/decision-cases/second"]);
-});
+for (const roles of [["research_supervisor"], ["research_supervisor", "sales"]]) {
+  test("research supervisor enters the decision inbox without reading candidates as " + roles.join("+"), async t => {
+    const requests = [];
+    await mount(t, [roles[0]], "/work", decisionReads(requests), roles);
+    const link = find('.workspace-nav a[href="#' + inbox + '"]');
+    assert.ok(link?.textContent.includes("研究與決策"));
+    assert.equal(find('.workspace-nav a[href="#/research/candidates"]'), null);
+    link.click();
+    await until(() => button("event-second"));
+    assert.equal(find(".decision-detail"), null);
+    assert.equal(find('.decision-inbox a[href="#/research/candidates"]'), null);
+    button("event-second").click();
+    await until(() => find(".decision-detail")?.textContent.includes("接手開案"));
+    assert.ok(!find('.decision-inbox header a[href="#/research/candidates"]'));
+    assert.match(find(".decision-inbox header").textContent, /候選佇列.*權限/);
+    assert.deepEqual(requests.filter(url => url !== "/work-items"), ["/decision-cases?", "/decision-cases/second"]);
+  });
+}
 
 test("decision source links select only the requested case across hash changes and errors", async t => {
   const requests = [];
@@ -526,6 +529,7 @@ for (const roles of [["analyst"], ["analyst_reviewer"], ["research_supervisor", 
     await until(() => button("event-second"));
     assert.ok(find('.workspace-nav a[href="#/research/candidates"]')?.textContent.includes("研究與決策"));
     assert.equal(find('.workspace-nav a[href="#' + inbox + '"]'), null);
+    assert.doesNotMatch(find(".decision-inbox header").textContent, /候選佇列.*權限/);
     find('.decision-inbox header a[href="#/research/candidates"]').click();
     await until(() => document.body.textContent.includes("沒有研究候選"));
     assert.deepEqual(requests.filter(url => url.startsWith("/research-candidates")), ["/research-candidates?limit=50"]);
