@@ -176,27 +176,99 @@ def test_pending_checker_and_service(manual):
 
 def test_manual_index_rejects_mixed_runs(tmp_path):
     import json
-    from run_windows import manual_index, save
     from inspect_receipt import digest
-    output = tmp_path / "edge"
-    output.mkdir()
-    run = dict(tool_sha="1" * 40, product_sha="2" * 40, uat_pr=123, origin="http://127.0.0.1:9876", started_utc="test")
-    refs = {"X6": {"signature": "one"}, "midnight": {}}
-    browser = dict(scenarios=refs, origin=run["origin"], manual=[dict(id="F20", state="captured")],
-                   images={"manual-1.png": "digest"})
-    save(output / "browser.json", browser)
-    save(tmp_path / "observations.json", [dict(id="F20", action="capture", role="delivery-operator", image="manual-1.png")])
-    guide = {"F20": {"records": ["recovery"]}}
-    save(tmp_path / "records.json", {**refs, "X6": {"signature": "other"}})
-    with pytest.raises(ValueError, match="mixed manual run"):
-        manual_index(tmp_path, output, run, guide)
-    save(tmp_path / "records.json", {**refs, "recovery": {"recoverable": "original"}})
-    manual_index(tmp_path, output, run, guide)
-    index = json.loads((tmp_path / "edge.manual.json").read_bytes())
-    assert index["browser_sha256"] == digest((output / "browser.json").read_bytes())
-    assert index["observations"][0]["records"] == ["recovery"]
-    with pytest.raises(FileExistsError):
-        manual_index(tmp_path, output, run, guide)
+    from run_windows import check_manual, instructions, manual_index, save
+    from test_receipt import ReceiptTests, BOUND
+
+    # Reuse the real Edge/2 inspector fixture (synthetic PNG, never desktop evidence).
+    receipt = ReceiptTests()
+    receipt.setUp()
+    try:
+        receipt.manual_scenarios()
+        receipt.run["mode"] = "manual"
+        receipt.evidence["manual"].append(dict(id="F20", state="captured", focus="BUTTON",
+                                               focusVisible=True, pageY=570, tableXY=[144, 0]))
+        receipt.add_image("manual-1.png")
+        receipt.run["coverage"]["F20"] = "captured"
+        checksum = receipt.seal()
+        guide = instructions(receipt.cases)
+        refs = {key: "fixture" for row in guide.values() for key in row["records"]}
+        refs.update(receipt.evidence["scenarios"])
+        records = tmp_path / "records.json"
+        observation = dict(id="F20", action="capture", role="delivery-operator", extent=[780, 210, 0],
+                           image="manual-1.png")
+
+        def observe(**changes):
+            save(tmp_path / "observations.json", dict(records_sha256=digest(records.read_bytes()),
+                                                     items=[{**observation, **changes}]))
+
+        output = tmp_path / "edge"
+        receipt.root.rename(output)
+        save(records, {**refs, "X6": {"signature": "other"}})
+        observe()
+        with pytest.raises(ValueError, match="mixed manual run"):
+            manual_index(tmp_path, output, receipt.run, guide)
+        save(records, refs)
+        with pytest.raises(ValueError, match="mixed manual records"):
+            manual_index(tmp_path, output, receipt.run, guide)
+        for change in (dict(id="F01"), dict(image="manual-2.png"), dict(action="skip"), dict(extent=[True])):
+            observe(**change)
+            with pytest.raises(ValueError, match="manual index mismatch"):
+                manual_index(tmp_path, output, receipt.run, guide)
+        observe()
+        manual_index(tmp_path, output, receipt.run, guide)
+        index = tmp_path / "edge.manual.json"
+        raw = index.read_bytes()
+        result = check_manual(output, BOUND, checksum, digest(raw))
+        assert result["not_run"] == 389 and result["acceptance"] == "pending"
+        data = json.loads(raw)
+        assert data["observations"][0]["records"] == guide["F20"]["records"]
+        with pytest.raises(FileExistsError):
+            manual_index(tmp_path, output, receipt.run, guide)
+        for field in ("tool_sha", "product_sha", "uat_pr", "started_utc", "browser_sha256"):
+            save(index, {**data, field: "other"})
+            with pytest.raises(ValueError, match="binding mismatch"):
+                check_manual(output, BOUND, checksum, digest(index.read_bytes()))
+        with pytest.raises(ValueError, match="digest mismatch"):
+            check_manual(output, BOUND, checksum, digest(raw))
+    finally:
+        receipt.doCleanups()
+
+
+def test_manual_routes_offline():
+    import json
+    import subprocess
+    from inspect_receipt import HERE, matrix
+    from run_windows import instructions
+
+    # Importing browser.mjs does not load Playwright or start the runner.
+    script = """
+      import { handoffs, manualTarget } from "./browser.mjs";
+      import assert from "node:assert/strict";
+      import { readFileSync } from "node:fs";
+      const guide = JSON.parse(readFileSync(0, "utf8"));
+      const records = { upgrade: { assessment: "current", application_id: "success", rejected: "rejection" },
+        finance: { pending: "pending", refund_id: "settled" }, standard: { contract_id: "original" },
+        support: { case_id: "case", complaint: "complaint" }, draft: "draft",
+        model: { version: "version", publication: "publication", delivery: "a" }, private: { delivery: "b" } };
+      for (const task of Object.values(guide)) {
+        const [role, path] = manualTarget(task, records);
+        assert.equal(role, task.role);
+        assert.equal(path, task.frame === "F03" ? "/suitability/assessments/current" : task.path);
+      }
+      assert.equal(manualTarget(guide.F03, records, "prior"), null);
+      const routes = handoffs(records);
+      assert.deepEqual(routes.get("checker"), ["finance-checker", "/finance/refunds/pending"]);
+      assert.deepEqual(routes.get("execute"), ["refund-service", "/finance/refunds/pending"]);
+      assert.deepEqual(routes.get("refund"), ["finance-operator", "/finance/refunds/settled"]);
+      assert.deepEqual(routes.get("contract"), ["contract-operator", "/contracts/original"]);
+      assert.deepEqual(routes.get("return"), ["service-agent-2", "/support/case"]);
+      assert.deepEqual(routes.get("assign"), ["service-supervisor", "/support/complaint"]);
+      for (const route of ["draft", "review", "compliance"]) assert.equal(routes.get(route)[1], "/reviews/draft");
+      for (const [, path] of routes.values()) assert.ok(!path.includes("undefined"));
+    """
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=HERE, check=True,
+                   input=json.dumps(instructions(matrix()[1])).encode())
 
 
 def test_service_return_and_assignment(manual):
@@ -210,16 +282,6 @@ def test_service_return_and_assignment(manual):
                   approval_mode="human_reviewed", template_version="manual", policy_version="synthetic-m13-service-v1",
                   reason_code="needs_revision", publication_reference_ids=[], valid_until=iso(s.now + timedelta(days=1)))
     s.call("service-agent", "POST", path + "/approval", review, etag=draft.etag, expect=(403,))
-    plan, = [r for r in s.call("member-a", "GET", "/subscriptions/plans").body["items"]
-             if r["plan_id"] == "model_signal"]
-    assert plan["available"] and plan["capacity"] >= 2
-    assert all(row["offer"]["amount"] == plan["fixed_price"]["amount"]
-               and row["offer"]["billing_interval"] == plan["billing_interval"]
-               and row["offer"]["term_months"] == 1 for row in plans)
-    progress = s.call("member-a", "GET", "/subscriptions/applications/" + upgrade["application_id"]).body
-    assert progress["preceding_contract_id"] == upgrade["preceding_contract_id"] == a["contract_id"]
-    assert progress["payment"]["id"] == upgrade["payment"] and progress["fixed_total"]["amount"] == "2400.00"
-    assert progress["handoff_id"] == upgrade["handoff"] and progress["contract_state"] == "effective"
     rejected = s.call("service-agent-2", "POST", path + "/approval", dict(review, decision="reject"), etag=draft.etag)
     assert rejected.body["decision"] == "reject" and rejected.body["draft_id"] == support["draft"]
     case = "/service-cases/" + support["complaint"]

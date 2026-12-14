@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -58,9 +59,13 @@ def instructions(cases):
             "manual matrix mismatch")
     for key, row in rows.items():
         frame = cases[row["frame"]]
-        require(row["frame"] in cases[key].get("frames", [key]) and row["role"] and row["records"]
-                and row["action"] and row["expected"] and row["evidence"], "incomplete manual instruction")
-        row.update(path=frame["path"], check=cases[key]["check"], tests=cases[key]["tests"])
+        require(row["frame"] in cases[key].get("frames", [key]) and isinstance(row["records"], list)
+                and row["records"] and all(isinstance(value, str) and value.strip()
+                                          for value in (*row["records"], row["role"], row["action"],
+                                                        row["expected"], row["evidence"], row["gap"])),
+                f"incomplete manual instruction: {key}")
+        row.update(path=frame["path"], check=cases[key]["check"], tests=cases[key]["tests"],
+                   frames=cases[key].get("frames", [key]))
     return rows
 
 
@@ -169,25 +174,51 @@ def export_product(repo, env, report, receipt):
         source.extractall(repo)
 
 
-def manual_index(repo, output, report, guide):
-    """Separate operator aid. Never add fields, files or credit to an Edge/2 receipt."""
+def index_content(output, report, guide, records, observations):
+    """Keep the operator index outside the closed Edge/2 package. It grants no coverage."""
     browser = (output / "browser.json").read_bytes()
     data = decode(browser)
-    records = decode((repo / "records.json").read_bytes())
-    require(data["origin"] == report["origin"] and
+    require(report["mode"] == "manual" and data["origin"] == report["origin"] and
             data["scenarios"] == {key: records[key] for key in ("X6", "midnight")}, "mixed manual run")
-    observations = decode((repo / "observations.json").read_bytes()) if data["manual"] else []
+    require(all(records.get(key) for row in guide.values() for key in row["records"]), "missing scenario record")
+    linked = []
     for i, (obs, item) in enumerate(zip(observations, data["manual"], strict=True), 1):
-        require(obs["id"] == item["id"] and obs["image"] == f"manual-{i}.png" and
-                obs["image"] in data["images"] and obs["action"] == "capture" and item["state"] == "captured",
+        extent = obs["extent"]
+        require(set(obs) == {"id", "image", "role", "action", "extent"}
+                and re.fullmatch("[a-z][a-z0-9-]{0,63}", obs["role"])
+                and (extent is None or (isinstance(extent, list) and len(extent) == 3
+                                        and all(type(n) is int and n >= 0 for n in extent)))
+                and obs["id"] == item["id"] and obs["image"] == f"manual-{i}.png"
+                and obs["image"] in data["images"] and obs["action"] == "capture" and item["state"] == "captured",
                 "manual index mismatch")
-        obs["records"] = guide[item["id"]]["records"]
+        linked.append({**obs, "records": guide[item["id"]]["records"]})
     index = {k: report[k] for k in ("tool_sha", "product_sha", "uat_pr", "origin", "started_utc")}
-    index.update(browser_sha256=digest(browser), records=records, observations=observations)
+    return dict(index, browser_sha256=digest(browser), records=records, observations=linked)
+
+
+def manual_index(repo, output, report, guide):
+    source = (repo / "records.json").read_bytes()
+    observed = decode((repo / "observations.json").read_bytes())
+    require(observed["records_sha256"] == digest(source), "mixed manual records")
+    index = index_content(output, report, guide, decode(source), observed["items"])
     raw = json.dumps(index, ensure_ascii=False, indent=2).encode("utf-8")
     with output.with_name(output.name + ".manual.json").open("xb") as file:
         file.write(raw)
     print("Supplementary manual index SHA-256", digest(raw), flush=True)
+
+
+def check_manual(output, binding, receipt_hash, index_hash):
+    result = inspect(output, receipt_hash, binding)
+    path = output.with_name(output.name + ".manual.json")
+    require(path.is_file() and not path.is_symlink() and not path.is_junction(), "missing manual index")
+    raw = path.read_bytes()
+    require(digest(raw) == index_hash, "manual index digest mismatch")
+    index = decode(raw)
+    report = decode((output / "receipt.json").read_bytes())
+    rows = [{k: v for k, v in row.items() if k != "records"} for row in index["observations"]]
+    expected = index_content(output, report, instructions(matrix()[1]), index["records"], rows)
+    require(index == expected, "manual index binding mismatch")
+    return result
 
 
 def capture(repo, output, env, report, receipt, cases):
@@ -309,6 +340,9 @@ def main():
     add_binding(parser, required=False)
     choice = parser.add_mutually_exclusive_group(required=True)
     choice.add_argument("--list", action="store_true", help="print the manual matrix offline")
+    choice.add_argument("--check-manual", type=Path, help="verify an Edge/2 folder and its sibling index")
+    parser.add_argument("--sha256", help="trusted receipt digest for --check-manual")
+    parser.add_argument("--index-sha256", help="trusted manual index digest for --check-manual")
     choice.add_argument("--output", type=Path, help="new evidence directory outside the checkout")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--replay", action="store_true", help="replay F21/M14 and X6 after smoke")
@@ -323,8 +357,21 @@ def main():
     if None in (args.candidate_sha, args.product_sha, args.uat_pr):
         parser.error("capture requires --candidate-sha, --product-sha and --uat-pr")
     binding = Binding(args.candidate_sha, args.product_sha, args.uat_pr)
+    if args.check_manual is not None:
+        if not args.sha256 or not args.index_sha256 or args.manual or args.replay:
+            parser.error("--check-manual requires both digests and no capture mode")
+        try:
+            binding.verify(ROOT, tool_revision())
+            verify_manual_tools(binding.candidate_sha)
+            print(json.dumps(check_manual(args.check_manual, binding, args.sha256, args.index_sha256)))
+            return 0
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            print("Rejected. Keep original evidence. UX4-UAT pending.")
+            return 1
+    if args.sha256 or args.index_sha256:
+        parser.error("digests are only used with --check-manual")
     output = args.output.resolve()
-    if output.is_relative_to(ROOT) or output.exists():
+    if output.is_relative_to(ROOT) or output.exists() or (args.manual and output.with_name(output.name + ".manual.json").exists()):
         parser.error("Use a new output directory outside the repository")
     return collect(output, "replay" if args.replay else "manual" if args.manual else "smoke", binding)
 
