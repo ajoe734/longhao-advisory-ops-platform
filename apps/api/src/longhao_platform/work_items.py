@@ -218,15 +218,23 @@ def _aml_items(body: Mapping[str, object]) -> Iterable[WorkItem]:
     # in the shared projection.
     for row in _page_items(body):
         state = _text(row, "state")
+        actions = row.get("allowed_actions")
+        if state in {"closed", "cleared", "rejected"}:
+            status, step = "completed", "查看結案紀錄"
+        elif isinstance(actions, list) and "decide_aml_case" in actions:
+            status, step = "ready_for_decision", "覆核並核決受限案件"
+        elif isinstance(actions, list) and "add_aml_case_action" in actions:
+            status, step = "in_progress", "調查受限案件"
+        else:
+            status, step = "waiting_person", "唯讀查閱受限案件"
         yield WorkItem(
             tenant_id=_text(row, "tenant_id"), work_item_id=f"aml:{_text(row, 'id')}",
-            workspace="法遵與AML", work_type="受限例外", title="處理 AML 受限案件",
+            workspace="法遵與AML", work_type="受限例外", title="AML 受限案件",
             source="AML/CFT 篩檢", subject=f"受限案件：{_text(row, 'id')}",
             reason="需要授權專責人員檢視", assigned_actor_id=_optional_text(row, "assignee_id"),
             assignee=_text(row, "assignee_id", "AML 授權工作區"),
             due_at=_optional_text(row, "next_review_due_at"), priority="urgent",
-            status="completed" if state in {"closed", "cleared", "rejected"} else "ready_for_decision",
-            next_step="開啟 AML 受限工作區", open_path=f"/aml/cases/{_text(row, 'id')}",
+            status=status, next_step=step, open_path=f"/aml/cases/{_text(row, 'id')}",
         )
 
 
