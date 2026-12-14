@@ -621,3 +621,55 @@ for (const [role, status, allowed, step] of [
     assert.equal(Boolean(button("送出調查作業")), role === "aml_officer");
   });
 }
+
+const crmRow = { id: "other", customer_id: "customer", opportunity_id: null, state: "open",
+  reason_codes: ["other-task"], allowed_actions: ["set_next_action"], action_type: "resolve_issue" };
+const crmTarget = { ...crmRow, id: "target", reason_codes: ["original-task"] };
+const crmTable = ".m10-stack tbody";
+for (const role of ["sales", "sales_supervisor"]) {
+  for (const page of [1, 2]) {
+    test("CRM task page " + page + " for " + role, async t => {
+      const work = { ...item, work_item_id: "crm:target", status: "in_progress", work_type: "kyc_refresh",
+        open_path: "/crm/worklists", assigned_to_other: false };
+      const reads = [];
+      await mount(t, [role], "/work", url => {
+        if (url === "/work-items") return Response.json({ items: [item, work] });
+        if (url.startsWith("/crm/sources/")) return Response.json({ status: 503 }, { status: 503 });
+        reads.push(url);
+        const second = url.includes("cursor=");
+        return Response.json({ items: second || page === 1 ? [crmRow, crmTarget] : [crmRow],
+          as_of: "snapshot", next_cursor: second ? null : "next" });
+      });
+      for (const selector of ['[id="crm:target"] > button', ".work-actions button"]) {
+        await until(() => document.getElementById("crm:target"));
+        reads.length = 0;
+        find(selector).click();
+        await until(() => find(crmTable));
+        assert.match(find(crmTable).textContent, /original-task/);
+        assert.equal(find(crmTable).rows.length, 1);
+        assert.ok(find(crmTable + " button").disabled);
+        assert.deepEqual(reads, ["/crm/worklists?limit=50", "/crm/worklists?limit=50&cursor=next&as_of=snapshot"].slice(0, page));
+        find(".return-worklist").click();
+        await until(() => find('[id="crm:target"] [aria-pressed="true"]'));
+      }
+    });
+  }
+}
+
+for (const outcome of ["legacy", "missing", "denied", "repeat", "drift"]) {
+  test("CRM task lookup " + outcome, async t => {
+    let reads = 0;
+    await mount(t, ["sales"], "/crm/worklists" + (outcome === "legacy" ? "" : "?item=target"), url => {
+      if (url.startsWith("/crm/sources/")) return Response.json({ status: 503 }, { status: 503 });
+      reads++;
+      if (reads === 2 && outcome === "denied") return Response.json({ status: 403 }, { status: 403 });
+      const drift = reads === 2 && outcome === "drift";
+      return Response.json({ items: [drift ? crmTarget : crmRow], as_of: drift ? "later" : "now",
+        next_cursor: reads === 1 || outcome === "repeat" ? "next" : null });
+    });
+    const message = { legacy: "other-task", missing: "此工作已不在", denied: "無權限", repeat: "資料載入失敗", drift: "資料載入失敗" };
+    await until(() => document.body.textContent.includes(message[outcome]));
+    assert.equal(reads, outcome === "legacy" ? 1 : 2);
+    assert.equal(Boolean(find(crmTable)), outcome === "legacy");
+  });
+}
