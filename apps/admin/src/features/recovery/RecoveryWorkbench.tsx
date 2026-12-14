@@ -163,14 +163,15 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
       </>}
     </section>
     {selected && <Detail key={`${selected.kind}:${selected.id}`} api={api} row={selected}
-      onChanged={refresh} onClose={() => {
+      queueLoading={data.kind === "loading"} onChanged={refresh} onClose={() => {
         returnId.current = rowId(selected);
         setSelected(null);
       }} />}
   </div>;
 }
 
-function Detail({ api, row, onChanged, onClose }: {
+function Detail({ api, row, queueLoading, onChanged, onClose }: {
+  queueLoading: boolean;
   api: RecoveryApi; row: Summary; onChanged: () => void; onClose: () => void;
 }) {
   const [revision, setRevision] = useState(0);
@@ -180,6 +181,13 @@ function Detail({ api, row, onChanged, onClose }: {
   const detail = useRecoveryData(load);
   const data = denial ? { kind: "error" as const, error: denial } : detail;
   const detailTitle = useRef<HTMLHeadingElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    // The queue above can change height after the detail has already settled.
+    if (notice && back.current && document.activeElement === back.current) {
+      back.current.scrollIntoView?.({ block: "center", inline: "nearest" });
+    }
+  }, [notice, queueLoading, data.kind]);
   useEffect(() => { detailTitle.current?.focus(); }, []);
   useLayoutEffect(() => {
     // A grant can disappear between the queue response and opening the detail.
@@ -189,7 +197,7 @@ function Detail({ api, row, onChanged, onClose }: {
   return <section className="panel recovery-detail" aria-labelledby="recovery-detail">
     <div className="recovery-detail-title">
       <h3 id="recovery-detail" tabIndex={-1} ref={detailTitle}>異常詳情與安全恢復</h3>
-      <button type="button" onClick={onClose}>返回佇列</button>
+      <button ref={back} type="button" onClick={onClose}>返回佇列</button>
     </div>
     {notice && data.kind !== "error" && <p role="status">{notice}</p>}
     {data.kind === "loading" && <p role="status">讀取原業務物件中…</p>}
@@ -204,6 +212,10 @@ function Detail({ api, row, onChanged, onClose }: {
     {data.kind === "ready" && <>
       <Facts value={data.value.value} />
       <Actions key={data.value.etag} api={api} value={data.value.value} etag={data.value.etag}
+        onStart={() => {
+          // Move before disabling the trigger. Never reclaim focus on completion.
+          if (document.activeElement?.closest(".recovery-actions")) back.current?.focus();
+        }}
         onDenied={(error) => {
           setDenial(error);
           onChanged();
@@ -251,7 +263,8 @@ function Facts({ value }: { value: CaseDetail }) {
   </>;
 }
 
-function Actions({ api, value, etag, onResult, onDenied }: {
+function Actions({ api, value, etag, onStart, onResult, onDenied }: {
+  onStart: () => void;
   api: RecoveryApi; value: CaseDetail; etag: string; onResult: (message: string) => void;
   onDenied: (error: RecoveryProblem) => void;
 }) {
@@ -263,6 +276,7 @@ function Actions({ api, value, etag, onResult, onDenied }: {
 
   async function send(input: Input, key: string) {
     if (busy || !etag) return;
+    onStart();
     setBusy(true);
     setError("");
     try {

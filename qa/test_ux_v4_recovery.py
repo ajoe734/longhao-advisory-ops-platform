@@ -540,7 +540,15 @@ def test_delivery_query_uses_original_provider_key_and_never_requeues_or_resends
     first = act(client, "delivery", pending, operator, key="delivery-check-unknown")
     assert first.status_code == 200 and first.json()["state"] == "unknown"
     handed = act(client, "delivery", first, operator, "handoff", reason="provider_confirmation_required")
-    assert handed.json()["responsible_role"] == "delivery_operator"
+    assert handed.status_code == 200 and handed.json()["responsible_role"] == "delivery_operator"
+    reopened = get(client, "delivery", message.id, operator).json()
+    assert reopened["state"] == "unknown" and reopened["last_lookup"] == first.json()["last_lookup"]
+    assert reopened["allowed_actions"] == ["query_original"]
+    assert [event["action"] for event in reopened["timeline"]] == ["query_original", "handoff"]
+    filtered = client.get(QUEUE, params={"kind": "delivery", "state": "unknown"}, headers=auth(operator))
+    assert any(item["id"] == message.id and item["state"] == "unknown" for item in filtered.json()["items"])
+    assert looked_up == [("legendflow", message.provider_idempotency_key)]
+    assert ticks == [] and sends == [message.provider_idempotency_key]
     adapter.seed_accepted(message.provider_idempotency_key, "synthetic-original-message")
     confirmed = act(client, "delivery", handed, operator, key="delivery-query-original")
     repeated = act(client, "delivery", handed, operator, key="delivery-query-original")
