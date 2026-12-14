@@ -67,3 +67,67 @@ if (process.platform !== "win32") {
     assert.ok(document.querySelector("#m09-reason"));
   });
 }
+
+test("Edge 1440×900 keeps scrolling local and returns focus to the original recovery row",
+  { skip: process.platform !== "win32" && "Requires the authorized Windows Edge runner" }, async t => {
+    const { chromium } = await import("playwright");
+    const { fileURLToPath } = await import("node:url");
+    const browser = await chromium.launch({ channel: "msedge" });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+    await page.route("**/*", route => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname === "/admin/") return route.fulfill({ contentType: "text/html", body: html });
+      if (pathname.startsWith("/admin/assets/")) {
+        return route.fulfill({ path: fileURLToPath(new URL(pathname.slice("/admin/".length), dist)) });
+      }
+      if (pathname === "/favicon.ico") return route.fulfill({ status: 204 });
+      assert.equal(route.request().method(), "GET");
+      return route.fulfill({ json: fixture(pathname), headers: { ETag: '"1"' } });
+    });
+    const press = key => page.keyboard.press(key);
+    async function tabTo(selector, key = "Tab") {
+      for (let i = 0; i < 40; i++) {
+        if (await page.locator(selector + ":focus-visible").count()) return;
+        await press(key);
+      }
+      assert.fail("Keyboard could not reach " + selector);
+    }
+    await page.goto(url);
+    await page.locator(".m09-panel td").first().waitFor();
+    const overflow = () => page.evaluate(() => document.scrollingElement.scrollWidth - document.scrollingElement.clientWidth);
+    t.diagnostic(JSON.stringify({ edge: browser.version(), pageOverflow: await overflow() }));
+    assert.equal(await overflow(), 0);
+    const scroll = page.locator(region);
+    assert.equal(await scroll.locator("th[scope=col]").count(), 11);
+    assert.equal(await scroll.locator("td").count(), 11);
+    await tabTo(entry);
+    await tabTo(region);
+    assert.ok(await scroll.evaluate(el => getComputedStyle(el).outlineStyle !== "none"));
+    await press("ArrowRight");
+    await page.waitForFunction(selector => document.querySelector(selector).scrollLeft > 0, region);
+    await press("Tab");
+    const action = scroll.locator("button:focus-visible");
+    await action.waitFor();
+    assert.ok(await action.evaluate(button => {
+      const box = button.getBoundingClientRect();
+      const frame = button.closest(".m09-table-scroll").getBoundingClientRect();
+      return box.left >= frame.left && box.right <= frame.right && box.right <= innerWidth;
+    }));
+    t.diagnostic(JSON.stringify(await scroll.evaluate(el => ({
+      left: el.scrollLeft, width: el.clientWidth, content: el.scrollWidth,
+    }))));
+    assert.equal(await overflow(), 0);
+    await tabTo(entry, "Shift+Tab");
+    await press("Enter");
+    await page.locator(".recovery-link").waitFor();
+    await tabTo(".recovery-link");
+    const link = page.locator(".recovery-link");
+    assert.equal(await link.locator("small").textContent(), row.id);
+    await press("Enter");
+    await page.locator("#recovery-detail:focus").waitFor();
+    await tabTo(".recovery-detail-title button");
+    await press("Enter");
+    await page.locator(".recovery-link:focus-visible").waitFor();
+    assert.equal(await link.locator("small").textContent(), row.id);
+  });
