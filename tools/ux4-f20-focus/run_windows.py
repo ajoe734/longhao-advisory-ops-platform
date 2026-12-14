@@ -153,3 +153,155 @@ def build_fixture():
                     lookups=[id_by_key.get(key) for key in lookups[baseline:]], failures=len(world.failures))
 
     return app, seed, final_state
+
+
+def serve(output):
+    """Windows venv child. Bind once, report readiness, audit after shutdown."""
+    require(sys.platform == "win32", "Windows required")
+    import uvicorn
+
+    app, seed, audit = build_fixture()
+    save(output / "seed.json", seed)
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None))
+
+        def watch():
+            while not server.started and not server.should_exit:
+                time.sleep(0.05)
+            if server.started:
+                save(Path("listener.json"), f"http://127.0.0.1:{sock.getsockname()[1]}")
+                os.read(0, 1)
+                server.should_exit = True
+
+        threading.Thread(target=watch, daemon=True).start()
+        try:
+            server.run(sockets=[sock])
+        finally:
+            save(output / "provider.json", audit())
+
+
+def stop(proc):
+    if proc.poll() is None:
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], timeout=20,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        proc.wait(timeout=10)
+
+
+def capture(product, output, report):
+    env = environment()
+    versions = report["environment"]
+
+    def command(stage, *args, cwd=product, read=False):
+        report["stage"] = stage
+        save(output / "receipt.json", report)
+        with subprocess.Popen(args, env=env, cwd=cwd, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE if read else subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL) as proc:
+            try:
+                stdout, _ = proc.communicate(timeout=600)
+            finally:
+                stop(proc)
+                report["exits"][stage] = proc.returncode
+        require(proc.returncode == 0, f"{stage} exited {proc.returncode}")
+        if read:
+            versions[stage] = stdout.decode().strip()
+
+    command("node", "node", "--version", read=True)
+    require(tuple(map(int, versions["node"].removeprefix("v").split("."))) >= (22, 12, 0), "Node >=22.12")
+    command("npm", "npm.cmd", "--version", read=True)
+    venv = product.parent / "venv"
+    command("venv", sys.executable, "-m", "venv", venv)
+    python = venv / "Scripts/python.exe"
+    deps = tomllib.loads((product / "apps/api/pyproject.toml").read_text("utf-8"))["project"]["dependencies"]
+    command("packages", python, "-m", "pip", "--isolated", "install", "--disable-pip-version-check",
+            *deps, "PyYAML==6.0.3", "tzdata==2026.6")
+    command("admin", "npm.cmd", "install", "--prefix", "apps/admin", "--ignore-scripts",
+            "--no-package-lock", "--no-audit", "--no-fund")
+    command("build", "npm.cmd", "run", "build", "--prefix", "apps/admin")
+    require((product / "apps/admin/dist/index.html").is_file(), "missing build")
+    report["stage"] = "fixture"
+    save(output / "receipt.json", report)
+    child = subprocess.Popen([python, "-B", "-c",
+                              "from run_windows import serve, Path, sys; serve(Path(sys.argv[1]))", output],
+                             env=fixture_env(product), cwd=product, stdin=subprocess.PIPE,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 480
+        while not (product / "listener.json").exists():
+            require(child.poll() is None and time.monotonic() < deadline, "fixture failed or timed out")
+            time.sleep(0.2)
+        command("browser", "node", HERE / "browser.mjs", output)
+        require(child.poll() is None, "fixture stopped early")
+    finally:
+        child.stdin.close()
+        try:
+            child.wait(timeout=30)
+        finally:
+            stop(child)
+            report["exits"]["fixture"] = child.returncode
+    require(child.returncode == 0, "fixture audit failed")
+
+
+def seal(output, report):
+    lines = [f"{digest(path.read_bytes())}  {path.name}\n" for path in sorted(output.iterdir())
+             if path.name not in {"manifest.sha256", "receipt.json"}]
+    manifest = "".join(lines).encode()
+    (output / "manifest.sha256").write_bytes(manifest)
+    report.update(ended=now(), manifest_sha256=digest(manifest))
+    save(output / "receipt.json", report)
+    return digest((output / "receipt.json").read_bytes())
+
+
+def collect(output, authorized):
+    import inspect_receipt as inspector
+
+    output = output.absolute()
+    output.mkdir(parents=True, exist_ok=False)
+    report = dict(schema=SCHEMA, product=PRODUCT, tool_sha=None, started=now(), stage="preflight",
+                  environment=dict(system=platform.system(), os_version=platform.version(),
+                                   python=platform.python_version()), exits={}, windows_executed=False,
+                  outcome="not_executed", acceptance="pending")
+    save(output / "receipt.json", report)
+    code = 1
+    try:
+        report["tool_sha"] = tool_revision()
+        require(authorized and sys.platform == "win32" and platform.system() == "Windows",
+                "authorized Windows desktop required")
+        require(sys.version_info[:2] == (3, 12) and all(shutil.which(x) for x in ("git", "node", "npm.cmd")),
+                "Python 3.12, Git, Node, npm required")
+        report["stage"] = "export"
+        with tempfile.TemporaryDirectory(prefix="f20-") as work:
+            product = Path(work) / "product"
+            report["blobs"] = export_product(product)
+            capture(product, output, report)
+        report["stage"] = "verify"
+        inspector.verify_capture(output, report)
+        require(tool_revision() == report["tool_sha"], "tool changed")
+        report.update(stage="closed", outcome="smoke_only", windows_executed=True)
+        code = 0
+    except (Exception, KeyboardInterrupt) as exc:
+        code = 130 if isinstance(exc, KeyboardInterrupt) else 1
+        if report["stage"] != "preflight":
+            report["outcome"] = "failed"
+        report["windows_executed"] = (output / "browser.json").exists()
+        # Do not serialize command lines, credentials, HTTP bodies or tracebacks.
+        reason = str(exc) if type(exc) is ValueError else type(exc).__name__
+        (output / "failure.txt").write_bytes(f"{report['stage']}: {reason}\n".encode())
+        print("Stopped at", report["stage"], reason, file=sys.stderr)
+    finally:
+        checksum = seal(output, report)
+        print(report["outcome"], output, "acceptance=pending")
+        print("Independent receipt SHA-256", checksum)
+    return code
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, required=True, help="new evidence directory outside the checkout")
+    parser.add_argument("--authorized-desktop", action="store_true")
+    options = parser.parse_args()
+    if options.out.resolve().is_relative_to(ROOT):
+        parser.error("use a new directory outside the checkout")
+    raise SystemExit(collect(options.out, options.authorized_desktop))
