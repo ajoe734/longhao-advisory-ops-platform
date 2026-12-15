@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from os import environ
 from pathlib import Path
+import re
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from longhao_platform.synthetic_identities import PERSONAS
 from longhao_platform.synthetic_world import existing_world
@@ -23,7 +25,17 @@ class PeopleAuthenticator:
         self.people = people
 
     def authenticate(self, request: Request):
-        return self.people.access_principal(self.base.authenticate(request))
+        principal = self.base.authenticate(request)
+        resource = None
+        if request.method == "POST":
+            match = re.fullmatch(r"/api/v1/report-versions/([^/]+)/signature", request.path)
+            if match:
+                try:
+                    # Normalize the same UUID spellings as M07 before receipt lookup.
+                    resource = str(UUID(match[1]))
+                except ValueError:
+                    pass  # Leave malformed identifiers to M07's path validation.
+        return self.people.access_principal(principal, signing_resource=resource)
 
 
 class SyntheticResearchQueue:
