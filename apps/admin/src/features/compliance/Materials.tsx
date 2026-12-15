@@ -1,19 +1,62 @@
 import { useEffect, useState } from "react";
 import {
   audiences, channels, ComplianceApi, denied, documents, purposes, services, states, target,
-  type Material, type Queue, type Variant,
+  type Material, type Queue, type Use, type Variant,
 } from "./api";
 import { StatePanel } from "../../shell/states";
 import { ActionForm, Asset, Choices, DecisionRecord, Notes, Text, sameEvidence, useCommands, value, type Commands } from "./forms";
 
 const money = (cents: number) => `NT$ ${(cents / 100).toLocaleString("zh-TW", { minimumFractionDigits: 2 })}`;
+const externalNotice = "外部通路撤下狀態未知。尚無撤下回執，請逐一核實各使用位置。";
+const active = (view: Material) => view.versions.find(row => row.revision === view.effective_revision);
+const materialState = (state: Variant["state"]) => state === "withdrawn" ? "內部核准已撤回" : states[state];
+
 function describe(material: Material) {
   const row = material.versions.at(-1)!;
-  return `v${row.revision} · ${states[row.state]} · ${row.title} · ${row.revision_sha256} · 可用版 ${material.effective_revision ?? "無"} · 使用 ${material.uses.length} 筆`;
+  return `v${row.revision} · ${materialState(row.state)} · ${row.title} · ${row.revision_sha256} · 可用版 ${material.effective_revision ?? "無"} · 全版本使用 ${material.uses.length} 筆`;
 }
 
-function sameRevision(row: Variant | undefined, original: Variant) {
+function sameRevision(row: Pick<Variant, "revision" | "revision_sha256"> | undefined, original: Variant) {
   return row?.revision === original.revision && row.revision_sha256 === original.revision_sha256;
+}
+
+function withdrawalScope(material: Material, row: Variant) {
+  // Source metrics can include other revisions of the same material.
+  const uses = material.uses.filter(use => sameRevision(use, row));
+  const cost = uses.reduce((sum, use) => sum + use.cost_twd_cents, 0);
+  return { uses, summary: `歷史使用 ${uses.length} 筆（合成） · 成本合計 ${money(cost)}` };
+}
+
+function describeWithdrawal(material: Material) {
+  const row = active(material);
+  if (!row) return "目前無可撤回的核准版";
+  return `核准版 v${row.revision} · ${row.title} · ${row.revision_sha256} · ${withdrawalScope(material, row).summary}`;
+}
+
+function UseEvidence({ use }: { use: Use }) {
+  return <>
+    <p>{purposes[use.purpose]}／{audiences[use.audience]}／{channels[use.channel]} · 來源 <code>{use.source_ref}</code> · 成本 {money(use.cost_twd_cents)}</p>
+    <p>使用回執 <code>{use.id}</code></p>
+    <p>使用證據 <Asset evidence={use.evidence} /></p>
+    <p>核准證據 <Asset evidence={use.approval_evidence} /></p>
+  </>;
+}
+
+function WithdrawalImpact({ material, row }: { material: Material; row: Variant }) {
+  const { uses, summary } = withdrawalScope(material, row);
+  return <section aria-label="撤回影響">
+    <h4>撤回影響 · {row.title} v{row.revision}</h4>
+    <p>素材 <code>{material.id}</code> · 核准通路 {channels[row.channel]} · 版次 SHA-256 <code>{row.revision_sha256}</code></p>
+    <p>撤回內部核准後，系統將阻擋此版新增使用，保留歷史使用紀錄與成本。</p>
+    <p>{externalNotice}</p>
+    {uses.length === 0 ? <p>此版次與摘要尚無相符的使用紀錄。</p> : <>
+      <p>{summary}</p>
+      <ol>{uses.map(use => <li key={use.id}>
+        <strong>使用位置 <code>{use.placement_ref}</code></strong> · {use.used_at}
+        <UseEvidence use={use} />
+      </li>)}</ol>
+    </>}
+  </section>;
 }
 
 function Draft({ commands }: { commands: Commands<Material> }) {
@@ -56,15 +99,16 @@ function MaterialDetail({ commands, material, canCreate }: {
 }) {
   const { api } = commands;
   const latest = material.versions.at(-1)!;
-  const active = (view: Material) => view.versions.find(row => row.revision === view.effective_revision);
   const effective = active(material);
   const allowed = (action: string) => material.allowed_actions.includes(action);
   const base = `/materials/${material.id}`;
   function decision(row: Variant, withdraw: boolean) {
     const label = withdraw ? "撤回核准版" : "提交覆核決定";
     const action = withdraw ? "withdraw_compliance_material" : "decide_compliance_material";
-    return <ActionForm commands={commands} label={label} complete="已保存法遵決定。" path={base + "/decisions"}
-      subject={`素材 ${material.id} v${row.revision} ${withdraw ? "撤回" : "覆核"}`} describe={describe}
+    return <ActionForm commands={commands} label={label} path={base + "/decisions"}
+      complete={withdraw ? `v${row.revision} 內部核准已撤回，已阻擋此版新增使用。` : "已保存法遵決定。"}
+      subject={`素材 ${material.id} v${row.revision} ${withdraw ? "撤回內部核准" : "覆核"}`}
+      describe={withdraw ? describeWithdrawal : describe}
       reapply={{ fields: ["reason"], allowed: next => next.allowed_actions.includes(action)
         && sameRevision(withdraw ? active(next) : next.versions.at(-1), row) }}
       prepare={async data => {
@@ -73,22 +117,26 @@ function MaterialDetail({ commands, material, canCreate }: {
           reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
         return { body, matches: next => {
           const saved = next.versions[row.revision - 1];
-          return !!saved && sameRevision(saved, row) && saved.decisions.slice(row.decisions.length).some(record =>
-            !!record.actor_id && record.actor_id !== saved.created_by && record.decision === body.decision && record.reason === body.reason && sameEvidence(record.evidence, evidence));
+          return !!saved && sameRevision(saved, row)
+            && (!withdraw || (saved.state === "withdrawn" && next.effective_revision !== row.revision))
+            && saved.decisions.slice(row.decisions.length).some(record =>
+              !!record.actor_id && record.actor_id !== saved.created_by && record.decision === body.decision
+              && record.reason === body.reason && sameEvidence(record.evidence, evidence));
         } };
     }}>
-      {!withdraw && <Choices name="decision" label="覆核結果" options={{ return: "退回補正", approve: "核准合成使用" }} />}
+      {withdraw ? <WithdrawalImpact material={material} row={row} /> :
+        <Choices name="decision" label="覆核結果" options={{ return: "退回補正", approve: "核准合成使用" }} />}
       <Notes name="reason" label={withdraw ? "撤回原因" : "核准依據或退修要求"} />
       <Notes name="evidence" label="合成覆核證據" />
     </ActionForm>;
   }
   return <section className="panel">
     <h3>{latest.title}</h3>
-    <p>最新版 v{latest.revision} · {states[latest.state]} · 目前可用版 {effective ? `v${effective.revision}` : "無"}</p>
+    <p>最新版 v{latest.revision} · {materialState(latest.state)} · 目前可用版 {effective ? `v${effective.revision}` : "無"}</p>
     {material.versions.slice().reverse().map((row) => {
       const previous = material.versions[row.revision - 2];
       return <details key={row.revision} open={row.revision === latest.revision || undefined}>
-      <summary>v{row.revision} · {states[row.state]} · {row.title}</summary>
+      <summary>v{row.revision} · {materialState(row.state)} · {row.title}</summary>
       <p>{purposes[row.purpose]}／{audiences[row.audience]}／{channels[row.channel]} · {services[row.service_scope]} · 來源 {row.source_ref}</p>
       <p>建立 {row.created_at} · {row.created_by}{row.submitted_at && ` · 送審 ${row.submitted_at}`}{row.effective_at && ` · 生效 ${row.effective_at}`}</p>
       <p>版次 SHA-256 <code>{row.revision_sha256}</code></p>
@@ -136,7 +184,9 @@ function MaterialDetail({ commands, material, canCreate }: {
       </ActionForm>}
     {canCreate && effective && effective.service_scope !== "existing_services" && !allowed("record_compliance_material_use") &&
       <p>此服務受制度覆核限制，請查閱制度版本。</p>}
-    <h4>來源與成本</h4>
+    <h4>歷史使用、來源與成本（全部版本）</h4>
+    {material.versions.filter(row => row.state === "withdrawn").map(row =>
+      <p key={row.revision}>v{row.revision} 內部核准已撤回。{externalNotice}</p>)}
     {material.metrics_by_source.length === 0 && <p>尚無使用證據。</p>}
     {material.metrics_by_source.map((metrics) => <dl key={metrics.source_ref}>
       <dt>{metrics.source_ref}</dt>
@@ -146,9 +196,8 @@ function MaterialDetail({ commands, material, canCreate }: {
     </dl>)}
     {material.uses.slice().reverse().map((use) => <details key={use.id}>
       <summary>v{use.revision} · {use.placement_ref} · {use.used_at}</summary>
-      <p>回執 <code>{use.id}</code> · 版次 <code>{use.revision_sha256}</code></p>
-      <p>{purposes[use.purpose]}／{audiences[use.audience]}／{channels[use.channel]} · {use.source_ref} · {money(use.cost_twd_cents)} · {use.conversions}／{use.opportunities}</p>
-      <p>使用證據 <Asset evidence={use.evidence} /></p><p>核准證據 <Asset evidence={use.approval_evidence} /></p>
+      <p>版次 <code>{use.revision_sha256}</code> · 轉換 {use.conversions}／{use.opportunities}</p>
+      <UseEvidence use={use} />
       {use.policy_versions.map((row) => <p key={row.document}>{documents[row.document]} v{row.revision} · <code>{row.revision_sha256}</code></p>)}
     </details>)}
   </section>;
@@ -220,7 +269,7 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
         queue.items.length === 0 ? <p>尚無素材。</p> : <ul>
           {queue.items.map((row) => <li key={row.id}><button type="button" aria-pressed={selected === row.id} onClick={() => {
             setSelected(row.id);
-          }}>{row.title} · v{row.latest_revision} · {states[row.state]}{row.effective_revision && ` · 可用 v${row.effective_revision}`}</button></li>)}
+          }}>{row.title} · v{row.latest_revision} · {materialState(row.state)}{row.effective_revision && ` · 可用 v${row.effective_revision}`}</button></li>)}
         </ul>}
       {cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(null); }}>回第一頁</button>}
       {queue?.next_cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(queue.next_cursor); }}>下一頁</button>}
