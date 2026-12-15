@@ -39,6 +39,7 @@ from control_plane.domain.task_records import validate_task_eligibility
 from control_plane.domain.handoff_context import validate_next_text
 from control_plane.domain.dispatch_policy import (
     acceptance_review_snapshot,
+    development_receipt,
     dependencies_satisfied,
     pending_acceptance_review,
 )
@@ -1001,6 +1002,12 @@ def prune_state_for_size(state: dict[str, Any]) -> None:
             dropped = done[:-keep] if keep > 0 else done
             dropped_ids = {t.get("id") for t in dropped if t.get("id")}
             if dropped_ids:
+                # A completed upstream becomes an ordinary archived terminal dependency.
+                for consumer in tasks:
+                    tracks = consumer.get("dependency_tracks")
+                    if isinstance(tracks, dict):
+                        for key in dropped_ids.intersection(tracks):
+                            del tracks[key]
                 archive_task_bodies(dropped)
                 state["tasks"] = [
                     t
@@ -1105,6 +1112,8 @@ def parse_bool_env(name: str) -> bool | None:
 
 def task_metadata_from_env() -> dict[str, Any]:
     metadata = parse_json_env("TASK_METADATA_JSON")
+    if "dependency_tracks" in metadata:
+        raise SystemExit("Use dependency-track to bind a reviewed delivery")
     explicit_fields = {
         "task_class": os.environ.get("TASK_CLASS", "").strip() or None,
         "helper_parent": os.environ.get("TASK_HELPER_PARENT", "").strip() or None,
@@ -1357,7 +1366,7 @@ def recompute_agents(state: dict[str, Any]) -> None:
         ready = [
             task
             for task in queued
-            if all(dependency_is_satisfied(task_map, dep_id) for dep_id in task.get("depends_on", []))
+            if dependencies_satisfied(task, task_map, DEPENDENCY_DONE_STATUSES)
         ]
         waiting = [task for task in queued if task not in ready]
 
@@ -1857,6 +1866,40 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
 
+def command_dependency_track(state: dict[str, Any], args: list[str]) -> None:
+    """Bind a single existing edge before dispatch, preserving the final gate."""
+    if len(args) != 5 or current_actor() != "Supervisor":
+        raise SystemExit("Supervisor: dependency-track <task> <dep> <development|terminal> <merge-sha> <reason>")
+    key, dep, track, merge, reason = args
+    task = get_task(state, key)
+    if (not task or key == dep or dep not in (task.get("depends_on") or [])
+            or task.get("status") not in {"backlog", "todo"} or task.get("candidate_sha")
+            or task.get("task_class") != "implementation" or not required_acceptance(task)
+            or any(task.get(k) for k in ("external_gate", "non_dispatchable", "dispatch_hold_reason",
+                                         "human_required_roles", "operator_hold", "manual_hold"))
+            or not reason.strip()):
+        raise SystemExit("Requires an existing edge on an unstarted implementation with final acceptance")
+    validate_next_text(reason)
+    tracks = dict(task.get("dependency_tracks") or {})
+    if track == "terminal":
+        if tracks.get(dep, {}).get("receipt", {}).get("merge_sha") != merge:
+            raise SystemExit("Expected delivery changed")
+        del tracks[dep]
+    elif track == "development":
+        receipt = development_receipt(get_task(state, dep) or {})
+        if not receipt or receipt["merge_sha"] != merge or merge_reachability(merge) != "verified":
+            raise SystemExit("Unverified development integration")
+        tracks[dep] = {"track": track, "receipt": receipt}
+    else:
+        raise SystemExit("Unsupported dependency track")
+    if tracks == task.get("dependency_tracks", {}):
+        return
+    task["dependency_tracks"] = tracks
+    task["last_update"] = iso_now()
+    append_log({"ts": task["last_update"], "agent": "Supervisor", "type": "dependency_track",
+                "task_id": key, "dependency": dep, "track": track, "merge_sha": merge, "message": reason})
+
+
 def command_assign(state: dict[str, Any], args: list[str]) -> None:
     if len(args) < 3:
         raise SystemExit("Usage: assign <task-id> <owner> <reviewer> [title]")
@@ -1870,6 +1913,9 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit("Reviewer cannot equal owner")
 
     task = get_task(state, task_id)
+    if task and task.get("dependency_tracks") and "TASK_DEPENDS_ON" in os.environ:
+        if list(task.get("depends_on") or []) != parse_csv_env("TASK_DEPENDS_ON"):
+            raise SystemExit("Restore terminal dependency tracks before editing dependencies")
     timestamp = iso_now()
     if task is None:
         task = {
@@ -2727,6 +2773,10 @@ def command_record_acceptance(state: dict[str, Any], args: list[str]) -> None:
     if task.get("status") != "acceptance":
         raise SystemExit(f"{task_id} is not awaiting acceptance evidence")
 
+    if task.get("dependency_tracks") and not dependencies_satisfied(
+        task, {t["id"]: t for t in state["tasks"]}, DEPENDENCY_DONE_STATUSES
+    ):
+        raise SystemExit("Final acceptance requires completed upstream acceptance")
     evidence = parse_json_env("ACCEPTANCE_EVIDENCE_JSON")
     allowed_keys = set(required_acceptance(task))
     unexpected = sorted(set(evidence) - allowed_keys)
@@ -2965,6 +3015,7 @@ def _command_runtime() -> TaskBoardCommandRuntime:
         },
         mutation_commands={
         "assign": command_assign,
+        "dependency-track": command_dependency_track,
         "reassign": command_reassign,
         "resume-blocked": command_resume_blocked,
         "start": command_start,

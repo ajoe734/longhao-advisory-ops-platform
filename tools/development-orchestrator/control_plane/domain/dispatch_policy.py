@@ -124,6 +124,60 @@ def task_index(tasks: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...]) -
     return {record.id: record for record in records if record.id}
 
 
+def development_receipt(task: Mapping[str, Any]) -> dict[str, str] | None:
+    """Freeze the reviewed integration, without awarding any acceptance credit."""
+    snapshot = acceptance_review_snapshot(task)
+    if not snapshot or task.get("task_class") != "implementation":
+        return None
+    if any(task.get(k) for k in ("external_gate", "dispatch_hold_reason", "non_dispatchable",
+                                  "manual_hold", "operator_hold", "pending_review_decision")):
+        return None
+    if task["owner"].casefold() == task["reviewer"].casefold():
+        return None
+    handoff = {k: task.get(k) for k in ("owner", "reviewer", "candidate_sha",
+                                        "candidate_generation", "candidate_branch")}
+    if not handoff["candidate_branch"] or task.get("candidate_review_handoff") != handoff:
+        return None
+    evidence = task.get("acceptance_evidence")
+    if not isinstance(evidence, Mapping) or evidence.get("operational_acceptance_sha") != task["merge_sha"]:
+        return None
+    receipts = task.get("worker_outcomes")
+    if not isinstance(receipts, Mapping) or not any(
+        isinstance(r, Mapping) and r.get("role") == "reviewer" and r.get("agent") == task["reviewer"]
+        and r.get("outcome") == "advanced" and r.get("command") == "approve"
+        and r.get("candidate_generation") == task["candidate_generation"]
+        and r.get("candidate_sha") == task["candidate_sha"] for r in receipts.values()
+    ):
+        return None
+    links = {k: task.get(k) for k in ("pr_url", "ci_run_url")}
+    if not all(isinstance(v, str) and v.strip() for v in links.values()):
+        return None
+    return {**snapshot, **handoff, **links}
+
+
+def _edge_ready(record, index, dep, completed):
+    upstream = index.get(dep)
+    contracts = record.raw.get("dependency_tracks", {})
+    if not isinstance(contracts, Mapping):
+        return False
+    if dep not in contracts:
+        # Native archived/done convention applies to legacy edges.
+        return _dependency_status(index, dep) in (None, *completed)
+    if upstream is None:
+        return False
+    source = _task(upstream)
+    if source.status == "done":
+        return True
+    spec = contracts[dep]
+    if not (isinstance(spec, Mapping) and spec.get("track") == "development"
+            and record.status in {"backlog", "todo", "in_progress"}
+            and record.raw.get("task_class") == "implementation" and record.raw.get("required_acceptance")
+            and source.id == dep and source.status == "acceptance"):
+        return False
+    actual = development_receipt(source.raw)
+    return bool(actual) and spec.get("receipt") == actual
+
+
 def dependencies_satisfied(
     task: TaskRecord | Mapping[str, Any],
     tasks_by_id: Mapping[str, TaskRecord | Mapping[str, Any]],
@@ -139,7 +193,7 @@ def dependencies_satisfied(
     # conversions was 110k object constructions per tick, for a board where
     # every task was already done. That was 21% of a core, continuously.
     return all(
-        _dependency_status(tasks_by_id, dependency_id) in (None, *completed)
+        _edge_ready(record, tasks_by_id, dependency_id, completed)
         for dependency_id in record.depends_on
     )
 
@@ -160,6 +214,11 @@ def dependency_signature(
     tasks_by_id: Mapping[str, TaskRecord | Mapping[str, Any]],
 ) -> str:
     record = _task(task)
+    if record.raw.get("dependency_tracks"):
+        return json.dumps([(dep, _dependency_status(tasks_by_id, dep),
+                            _edge_ready(record, tasks_by_id, dep, {"done"}),
+                            record.raw["dependency_tracks"].get(dep))
+                           for dep in record.depends_on], sort_keys=True)
     # Same shape as dependencies_satisfied: resolve the named dependencies
     # rather than converting the entire board to find a handful of them.
     return "|".join(
