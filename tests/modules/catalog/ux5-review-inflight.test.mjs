@@ -413,3 +413,34 @@ test("App keeps a stale review locked during the 412 detail read and reloads wit
     ["GET", listPath], ["POST", assetPath], ["POST", reviewPath], ["GET", detailPath], ["GET", listPath],
   ]);
 });
+
+test("App manual reload keeps a pending review locked when the same actions return", async t => {
+  const review = Promise.withResolvers();
+  const reload = Promise.withResolvers();
+  let reads = 0;
+  const { actions, button, requests, screen } = await mountApp(t, ({ url }) => {
+    if (url === listPath) return ++reads === 2 ? reload.promise : listResponse(model);
+    if (url === assetPath) return Response.json({ asset_id: "proof-a" });
+    if (url === reviewPath) return review.promise;
+    assert.fail(url);
+  });
+  button("法遵核准上架").click();
+  await until(() => requests.some(r => r.url === reviewPath));
+  screen().querySelector(".catalog-header button").click();
+  await until(() => reads === 2 && !actions());
+  reload.resolve(listResponse(model));
+  await until(() => actions()?.querySelector("button"));
+  button("退回補正").click();
+  await delay(0);
+  assert.equal(requests.filter(r => r.url === reviewPath).length, 1);
+  assert.equal(actions().querySelectorAll("button:disabled").length, 3);
+  assert.match(actions().textContent, /處理中/);
+
+  review.reject(new TypeError("synthetic network failure"));
+  await until(() => screen().querySelector(".action-error") && !actions().querySelector("button:disabled"));
+  assert.match(screen().textContent, /待法遵核准/);
+  assert.doesNotMatch(screen().textContent, /已核准|已退修|處理中/);
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [
+    ["GET", listPath], ["POST", assetPath], ["POST", reviewPath], ["GET", listPath],
+  ]);
+});
