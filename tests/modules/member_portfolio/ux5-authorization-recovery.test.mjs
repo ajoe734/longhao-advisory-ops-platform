@@ -137,6 +137,12 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
     : () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 1, status: "active" }], next_cursor: null });
   const calls = { detail: 0, authorization: 0, withdrawable: 0, portfolio: 0, decision: 0, list: 0 };
   const authorizationKeys = [];
+  // Captured the same way as `authorizationKeys` -- without this, a test can
+  // only count how many times the decision endpoint was hit, never confirm
+  // those calls actually carried the SAME Idempotency-Key (i.e. were really
+  // the original command replaying, not two independent, distinct commands
+  // that merely happened to both land).
+  const decisionKeys = [];
   const fetcher = async (url, options = {}) => {
     if (url === BASE) { calls.list++; return listQueue(); }
     if (url === `${BASE}/withdrawable-authorizations`) { calls.withdrawable++; return withdrawableQueue(); }
@@ -147,7 +153,11 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
       return authorizationQueue();
     }
     if (url === `${BASE}/${CONTRACT}/portfolio`) { calls.portfolio++; return portfolioQueue(); }
-    if (url.startsWith(`${BASE}/${CONTRACT}/decisions/`) && url.endsWith("/adoption-reports")) { calls.decision++; return decisionQueue(); }
+    if (url.startsWith(`${BASE}/${CONTRACT}/decisions/`) && url.endsWith("/adoption-reports")) {
+      calls.decision++;
+      decisionKeys.push(options.headers["Idempotency-Key"]);
+      return decisionQueue();
+    }
     throw new Error(`unexpected fetch ${url}`);
   };
 
@@ -159,7 +169,7 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
   let renders = 0;
   const remount = () => act(() => app.render(createElement(MemberPortfolioScreen, { key: `nav-${++renders}`, fetcher, showWithdrawal })));
   await remount();
-  return { calls, authorizationKeys, remount };
+  return { calls, authorizationKeys, decisionKeys, remount };
 }
 
 const find = (selector) => document.querySelector(selector);
@@ -1322,7 +1332,7 @@ test("an unresolved own-report command, and the entitlement it depends on being 
   });
   const row = (version) => ({ contract_id: CONTRACT, version, authorization_version: 1, scopes: ["member_portfolio_analysis", "member_execution_reporting"] });
   const page = (version) => ({ items: [row(version)], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) });
-  const { authorizationKeys, calls } = await setupScreen(t, {
+  const { authorizationKeys, decisionKeys, calls } = await setupScreen(t, {
     showWithdrawal: true,
     detail: [
       () => ok(workspace(3, TWO_SCOPES, { ...base, adoption_reports: [] })), // initial open
@@ -1366,6 +1376,8 @@ test("an unresolved own-report command, and the entitlement it depends on being 
   await until(() => calls.detail === 2, "the ambiguous read-denial must trigger its own refresh");
   await until(() => anyAlertIncludes("無法檢視此工作區"));
   assert.ok(anyAlertIncludes("尚無法確認儲存結果"), "the report's own pending identity survives the read-denial");
+  assert.equal(decisionKeys.length, 2, "exactly two decision requests so far: the original (lost), and this resend");
+  assert.equal(decisionKeys[0], decisionKeys[1], "the resend while suspended must carry the report's own original Idempotency-Key, never mint a new one");
 
   await click("返回契約清單");
   await until(() => button("撤回這筆授權"));
@@ -1402,6 +1414,11 @@ test("an unresolved own-report command, and the entitlement it depends on being 
   );
   assert.equal(button("重送原請求"), undefined, "a resolved command must stop offering a resend");
   assert.equal(calls.decision, 3, "only the report's own original key was ever sent -- never a second, distinct command");
+  assert.equal(decisionKeys.length, 3);
+  assert.ok(
+    decisionKeys.every((key) => key === decisionKeys[0]),
+    "all three decision requests (the original, the resend while suspended, and the resend once access is restored) must carry the exact same Idempotency-Key -- never a second, distinct command",
+  );
 
   // A different identity (a fresh login session) for the SAME contract id
   // inherits neither the report's pending identity nor the fact that the
@@ -1412,4 +1429,221 @@ test("an unresolved own-report command, and the entitlement it depends on being 
   await openWorkspaceDetail();
   await until(() => callsB.detail === 1);
   assert.ok(button("送出本人回報") && !button("送出本人回報").disabled, "a different identity must start clean -- inheriting neither the report's pending state nor the withdrawal");
+});
+
+// --- Eighth-round findings: an ambiguous read-denial resolving only AFTER a
+// full-screen remount must still reach the CURRENTLY mounted instance, not
+// just the (now-unmounted) one that originated the resend; a command's own
+// shared settlement must surface even in a mount that never itself called
+// `execute()` for it; a verification GET that was started earlier but
+// resolves LATER than one started after it must never overwrite the fresher
+// one; and a success or conflict settling for one command must only ever
+// RAISE the shared stale-version floor, never pull it back down just because
+// a different, slower command's own target version happens to be lower. ---
+
+test("an ambiguous read-denial that resolves only AFTER a full-screen remount still clears stale content in the newly mounted instance -- not just the one (now unmounted) that originated the resend", async (t) => {
+  const decisionRow = {
+    decision_id: "d1", decided_at: "2026-11-01T00:00:00Z", research_kind: "shared",
+    report_version_id: "rv1", publication_id: "pub1", adoption_status: "unknown", execution_status: "unknown",
+  };
+  const base = { decisions: [decisionRow], allowed_actions: ["report_member_portfolio_adoption"] };
+  let resolveDecision;
+  const { calls, remount } = await setupScreen(t, {
+    detail: [
+      () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // initial open
+      () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // the freshly remounted instance's own open -- nothing has denied reading yet
+      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404), // the read-denial's own refresh, reached only via the shared registry
+    ],
+    decision: [
+      lost, // the original submission's response is lost
+      () => new Promise((resolve) => { resolveDecision = resolve; }), // the resend, submitted from the SOON-TO-BE-UNMOUNTED instance; stays unresolved across the remount below
+    ],
+  });
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
+  await click("重送原請求"); // fires the second decision call from THIS (about to be unmounted) instance; stays pending until resolveDecision below
+
+  // A full navigation away and back (same identity) while the resend is still
+  // in flight: the instance that submitted it is gone; only the shared
+  // registry can still reach whoever is mounted when the response arrives.
+  await remount();
+  await openWorkspaceDetail();
+  await until(() => document.querySelector("main").textContent.includes("專屬投組可使用"));
+  assert.equal(calls.detail, 2, "the freshly remounted instance issued its own GET rather than trusting a stale snapshot");
+  assert.ok(
+    find('[role="status"]')?.textContent.includes("送出中"),
+    "the still-unresolved (and still in-flight) resend, submitted by the now-unmounted instance, reads as busy in the freshly mounted one through the shared registry",
+  );
+
+  // The resend finally settles now -- but it settles through the ORIGINAL
+  // (already unmounted) instance's own `execute()` closure; its own `refresh()`
+  // call is a no-op on a component that no longer exists.
+  await act(async () => { resolveDecision(failed("MEMBER_WORKSPACE_NOT_FOUND", 404)); });
+  await until(
+    () => calls.detail === 3,
+    "the read-denial must reach the CURRENTLY mounted instance through the shared registry, not just the instance (now unmounted) whose own execute() actually awaited it",
+  );
+  await until(() => anyAlertIncludes("無法檢視此工作區"));
+  assert.ok(anyAlertIncludes("尚無法確認儲存結果"), "the resend's own pending identity survives, shared across the remount");
+  assert.doesNotMatch(
+    document.querySelector("main").textContent, /專屬投組可使用/,
+    "stale content from before the read-denial was learned must not keep rendering as current in the newly mounted instance",
+  );
+});
+
+test("a command's own shared settlement is shown in a freshly (re)mounted WorkspaceDetail that never itself ran execute() for it -- not silently blank just because this mount's own local state has no memory of it", async (t) => {
+  const decisionRow = {
+    decision_id: "d1", decided_at: "2026-11-01T00:00:00Z", research_kind: "shared",
+    report_version_id: "rv1", publication_id: "pub1", adoption_status: "unknown", execution_status: "unknown",
+  };
+  const base = { decisions: [decisionRow], allowed_actions: ["report_member_portfolio_adoption"] };
+  let resolveDecision;
+  const { calls, remount } = await setupScreen(t, {
+    detail: [
+      () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // initial open
+      () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // the freshly remounted instance's own open, before the command settles
+    ],
+    decision: [() => new Promise((resolve) => { resolveDecision = resolve; })], // stays unresolved across the remount below
+  });
+  await openWorkspaceDetail();
+  await click("送出本人回報"); // fires the only decision call; stays unresolved across the remount below
+
+  await remount();
+  await openWorkspaceDetail();
+  await until(() => calls.detail === 2);
+  assert.ok(
+    find('[role="status"]')?.textContent.includes("送出中"),
+    "the still in-flight command reads as busy in the freshly remounted instance",
+  );
+
+  // The command finally settles now, through the ORIGINAL (already unmounted)
+  // instance's own execute() closure -- its own local `result` state update
+  // is a no-op; this freshly mounted instance's own `result` was never set
+  // either, since it never itself called execute() for this command.
+  await act(async () => { resolveDecision(ok({ contract_id: CONTRACT, version: 4, adoption_report_id: "rep-1" })); });
+  await until(
+    () => !find('[role="status"]')?.textContent?.includes("送出中"),
+    "the busy lock lifts once the in-flight command resolves",
+  );
+  assert.match(
+    find('[role="status"]')?.textContent ?? "", /版本 4/,
+    "the command's own settlement -- recorded in the shared registry, never observed locally by this mount's own execute() -- must still surface the version it actually settled at, not render blank",
+  );
+  assert.ok(button("重新讀取最新版本"), "the settled version is now a stale floor for this mount's still-unrefreshed view");
+});
+
+test("a verification GET started before a full-screen remount, but resolving AFTER one started by the freshly mounted instance, must never overwrite the fresher one's result", async (t) => {
+  const row = { contract_id: CONTRACT, version: 3, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
+  const page = (version) => ({ items: [{ ...row, version }], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) });
+  let resolveFirstGet;
+  let resolveSecondGet;
+  const { calls, remount } = await setupScreen(t, {
+    showWithdrawal: true,
+    detail: [
+      () => new Promise((resolve) => { resolveFirstGet = resolve; }), // the verification GET started BEFORE the remount
+      () => new Promise((resolve) => { resolveSecondGet = resolve; }), // the verification GET started by the freshly mounted instance, AFTER the remount
+    ],
+    // (1) the initial mount, (2) submit()'s own unconditional refresh() once
+    // the withdrawal below settles, (3) the freshly remounted WithdrawalPanel
+    // instance's own fresh mount.
+    withdrawable: [
+      () => ok(page(3)),
+      () => ok({ items: [], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) }),
+      () => ok({ items: [], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) }),
+    ],
+    authorization: [() => ok({ contract_id: CONTRACT, version: 4 })],
+  });
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權"); // settles ok at version 4; the verification effect starts the FIRST GET, held pending
+  await until(() => calls.detail === 1, "the withdrawal's own success starts its post-command verification GET");
+
+  // Full navigation away and back: a brand-new MemberPortfolioScreen/
+  // WithdrawalPanel instance mounts, but the shared registry (including the
+  // still-unresolved settlement and the still-pending first verification
+  // attempt, neither of which this fresh instance itself ever started) is
+  // shared. Its own very first effect pass sees the same settlement with
+  // nothing yet recorded in `verificationByContract` (the first GET has not
+  // resolved) and so starts its OWN, independent, second verification GET --
+  // exactly the shape of a real full-screen remount landing in the middle of
+  // an already in-flight post-command check.
+  await remount();
+  await until(() => calls.detail === 2, "the freshly mounted instance's own first effect pass starts a second verification GET");
+
+  // The SECOND (fresher) GET resolves first, confirming the withdrawal still
+  // holds at the version it actually needs to be checked against.
+  await act(async () => { resolveSecondGet(ok(workspace(5, WITHDRAWN))); });
+  await until(() => document.querySelector("main").textContent.includes("已撤回資料授權"), "the fresher verification result is shown as soon as it resolves");
+
+  // The FIRST (stale, pre-remount) GET finally resolves now, well after the
+  // fresher one already wrote its result -- with a snapshot that, taken in
+  // isolation, would misleadingly look like a re-grant.
+  await act(async () => { resolveFirstGet(ok(workspace(4, { ...AUTHORIZED, version: 3, scopes: ["member_portfolio_analysis", "member_execution_reporting"] }))); });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(
+    document.querySelector("main").textContent.includes("已撤回資料授權"),
+    "the stale, earlier-started GET -- resolving only after a fresher one already wrote its result -- must never overwrite it, even though it resolves later in wall-clock time",
+  );
+});
+
+test("a success or conflict settling for one command must only ever RAISE the shared stale-version floor -- never reduce it back down because a different, slower command's own target version happens to be lower, regardless of which one started first", async (t) => {
+  const decisionRow = {
+    decision_id: "d1", decided_at: "2026-11-01T00:00:00Z", research_kind: "shared",
+    report_version_id: "rv1", publication_id: "pub1", adoption_status: "unknown", execution_status: "unknown",
+  };
+  const base = { decisions: [decisionRow], allowed_actions: ["report_member_portfolio_adoption"] };
+  const TWO_SCOPES = Object.freeze({
+    id: "auth-0001", version: 1, scopes: ["member_portfolio_analysis", "member_execution_reporting"],
+    profile_version: 1, policy_version: "synthetic-member-portfolio-v1", recorded_at: "2026-12-01T00:00:00Z",
+  });
+  const row = (version) => ({ contract_id: CONTRACT, version, authorization_version: 1, scopes: ["member_portfolio_analysis", "member_execution_reporting"] });
+  const page = (version) => ({ items: [row(version)], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) });
+  let resolveDecision;
+  const { remount } = await setupScreen(t, {
+    showWithdrawal: true,
+    detail: [() => ok(workspace(3, TWO_SCOPES, { ...base, adoption_reports: [] }))], // initial open
+    // The report's own submission -- captured by `runCommand` while the
+    // shared floor is still undefined -- stays unresolved across the full
+    // navigation below, well past the point where the withdrawal's own real
+    // 412 (targeting the higher version 4) has already raised the floor.
+    decision: [() => new Promise((resolve) => { resolveDecision = resolve; })],
+    // (1) WithdrawalPanel's own initial mount, BEFORE WorkspaceDetail is ever
+    // opened -- version 3, consistent with the detail GET, so WorkspaceDetail's
+    // own view is not pre-emptively locked by a separately-observed newer
+    // version before the report is ever submitted; (2) the freshly remounted
+    // instance's own mount, now showing a genuinely newer version 4 (an
+    // independent write landed while the report was still in flight); (3)
+    // submit()'s own unconditional refresh() once the 412 below settles,
+    // still 4.
+    withdrawable: [() => ok(page(3)), () => ok(page(4)), () => ok(page(4))],
+    authorization: [() => failed("STALE_AGGREGATE_VERSION", 412)],
+  });
+  await openWorkspaceDetail();
+  await click("送出本人回報"); // targets version 3; stays unresolved (busy) across the full navigation below
+
+  // A full navigation away (a real app-level route change, e.g. #/work --
+  // simulated the same way as the existing full-remount tests above) is NOT
+  // gated by WorkspaceDetail's own in-screen "返回契約清單" button (which stays
+  // disabled while busy) -- the report's in-flight command keeps running
+  // regardless, exactly like every other full-remount scenario in this file.
+  await remount();
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權"); // targets version 4 (the withdrawable row); gets a real, immediate 412
+  await until(() => find('[role="alert"]')?.textContent.includes("無法依原版本撤回"));
+  await until(
+    () => button("撤回這筆授權") && button("撤回這筆授權").disabled,
+    "the real 412 locks the shared floor at version 4",
+  );
+
+  // The report's own response -- captured back when the floor was still
+  // undefined, well before the withdrawal's 412 above -- finally arrives now,
+  // targeting the strictly OLDER version 3.
+  await act(async () => { resolveDecision(ok({ contract_id: CONTRACT, version: 3, adoption_report_id: "rep-1" })); });
+  await new Promise((resolve) => setTimeout(resolve, 20)); // let the settlement propagate
+  assert.equal(
+    button("撤回這筆授權").disabled, true,
+    "the floor must stay at the higher, already-known-rejected version 4 -- a later-settling command's own lower target version must never pull it back down",
+  );
 });
