@@ -107,19 +107,17 @@ type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "ready"; scope: string; view: MatchingView; at: string; error?: string }
 );
 
-// App remounts UI-08 on selection changes. Snapshot the mounted selection
-// after commit, since another tab may have changed the shell's preference.
-// This checks the selector only. The roster can still disagree with App.
-function mountedKey() {
-  return document.querySelector<HTMLSelectElement>(".identity select")?.value ?? null;
-}
-
-async function requestScope(key: string | null, endpoint: string, signal: AbortSignal) {
-  const identities = await fetchDevIdentities(signal);
-  const actor = identities?.find(row => row.key === key);
-  if (!key || mountedKey() !== key
-    || !actor?.actor_id || !actor.roles.includes("suitability_reviewer")) return null;
-  return JSON.stringify(["portfolio-matching:v1", actor.actor_id, endpoint]);
+// Only App knows which identity it used to construct authorizedFetch.
+// A fresh roster can disqualify that identity, never select a replacement.
+async function requestScope(identity: ScreenProps["identity"], endpoint: string, signal: AbortSignal) {
+  const reviewer = "suitability_reviewer";
+  if (!identity?.key || !identity.actor_id || !identity.roles.includes(reviewer)) return null;
+  const matches = (await fetchDevIdentities(signal))?.filter(row => row.key === identity.key);
+  if (matches?.length !== 1) return null;
+  const [actor] = matches;
+  if (actor.actor_id !== identity.actor_id || actor.actor_type !== identity.actor_type
+    || !actor.roles.includes(reviewer)) return null;
+  return JSON.stringify(["portfolio-matching:v1", identity.actor_id, endpoint]);
 }
 
 // The v1 command contract fixes POST, the /evaluations suffix and the entire
@@ -186,13 +184,13 @@ function summary(view: MatchingView) {
   return `評估 ${view.evaluation_version ?? "尚未建立"} · ${view.rule_version ?? "尚無規則版"}`;
 }
 
-export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
-  const identityKey = useRef<string | null>(null);
-  useEffect(() => { identityKey.current = mountedKey(); }, [fetcher]);
+export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "fetcher"> & {
+  identity?: ScreenProps["identity"];
+}) {
   const [lookup, setLookup] = useState("");
   const [page, setPage] = useState<Page | null>(null);
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), [fetcher]);
+  useEffect(() => () => active.current?.abort(), [fetcher, identity]);
 
   function begin() {
     active.current?.abort();
@@ -232,7 +230,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         const data = await readView(response);
         if (signal.aborted) return;
         if (run !== null && data.evaluation_version !== run) throw new Error("WRONG_MATCHING_RUN");
-        const scope = await requestScope(identityKey.current, endpoint, signal);
+        const scope = await requestScope(identity, endpoint, signal);
         if (signal.aborted) return;
         if (!scope) {
           setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
@@ -277,13 +275,13 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         }
         const latest = await readView(current);
         if (latest.version < minimumVersion(replay)) throw new Error("MATCHING_STALE");
-        const verified = await requestScope(identityKey.current, endpoint, signal);
-        if (signal.aborted) return;
-        if (verified !== scope) {
-          setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
-          return;
-        }
         request = { ...replay, minimumVersion: latest.version };
+      }
+      const verified = await requestScope(identity, endpoint, signal);
+      if (signal.aborted) return;
+      if (verified !== scope) {
+        setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
+        return;
       }
       replaceAttempt(scope, replay, request);
     } catch {
