@@ -152,7 +152,7 @@ async function main(origin, output) {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main(...process.argv.slice(2)).catch(() => {
     console.error("UX5 setup or capture failed. Check pinned Playwright, browser channel and synthetic fixture.");
     process.exitCode = 2;
