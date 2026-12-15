@@ -1,5 +1,13 @@
 # UX v5 工程派工與驗收
 
+## 2026-12-15 接回入口：以 PR #123 原稿補強現況與執行
+
+原有23項任務保留，新增一項 `UX5-UAT-PREP`，合計24項；唯一清單仍是 `project/ux-v5-tasks.json`。PREP先準備測試工具／同輪資料，最終UX5-UAT依賴原22項加PREP；未縮減89條業務子流程或60畫面。
+
+先讀 [最新開發評估與派工入口](reviews/2026-12-15-ux5/README.md)、[24份具體任務包](ux-v5-workpackets/README.md)及[原生CLI接回手冊](reviews/2026-12-15-ux5/supervisor-runbook.md)。每卡的 `task_spec_ref` 已指向個別packet。原稿PR123中的199例外、完整次要CTA與UC11C缺段已納入驗收；下面的PR121原始對照仍保留，發生摘要遺漏時按上述原稿補正。
+
+本次只交規劃與文件，未匯入live board或啟動worker。#127/#128等局部DEV成果須接回原卡，不能直接關完整UX5父任務。詳見逐步差異及精確SHA證據。
+
 2026-12-14。設計基線為本分支 `440793a` 的 [docs/ux-v5](../docs/ux-v5/README.md)（Claude Design 版本 `1797255766-7f64`）。開發分支尚未收錄設計時，可用 `git show 440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/text/UC_04.txt` 讀取同版本。機器可讀任務清單在 [ux-v5-tasks.json](ux-v5-tasks.json)，覆蓋表在 [coverage.md](../docs/ux-v5/coverage.md)。
 
 UX v4 的 21 個 UC 已由 UX4-* 任務實作並在 UX4-UAT 驗收中。v5 不重做已合格的功能：每個任務先對照既有實作列出差異表，再補齊 v5 的畫面、子流程步驟、例外與共用狀態。

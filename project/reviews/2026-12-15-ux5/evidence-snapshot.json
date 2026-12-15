@@ -1,0 +1,197 @@
+{
+  "schema_version": "1.0",
+  "observed_at": "2026-12-15T10:04:43+08:00",
+  "timezone": "Asia/Taipei",
+  "repository": "ajoe734/longhao-advisory-ops-platform",
+  "original_design": {
+    "pr": 123,
+    "candidate_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+    "path": "docs/ux-v5-originals/package",
+    "state": "open",
+    "merged": false
+  },
+  "code_baseline_sha": "3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a",
+  "latest_verified_dev_sha": "e30995121f12a34a587e9f1f2928d035939f2f3d",
+  "main_sha": "0931ca7e4a5a62f2fe278617810eb6d373ec976d",
+  "assessment_method": [
+    "static code and mounted route review at baseline",
+    "PR127/128/129 candidate deltas reviewed separately; merged by cutoff",
+    "PR130 candidate source diff and CI metadata read; open by cutoff",
+    "actual GitHub CI job logs; no local product or browser tests in this assessment",
+    "PR123 original JSON compared with PR121 render and task mapping"
+  ],
+  "prs": [
+    {
+      "number": 121,
+      "title": "docs: UX v5 設計原稿歸檔與 23 項執行任務",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/121",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-15T01:20:31Z",
+      "head_sha": "836e09a0a73a1905e7514714733ab2ebaa9c1b68",
+      "head_branch": "docs/ux-v5-design-archive-20261214",
+      "actual_merge_sha": "3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a",
+      "reported_test_merge_sha": null,
+      "updated_at": "2026-12-15T01:20:31Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 122,
+      "title": "UX5-FOUNDATION｜共用外框、角色工作清單與 11 種狀態",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/122",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-14T18:11:45Z",
+      "head_sha": "691e1d9d4c21837894c73e8b1ac4e18ce98eda73",
+      "head_branch": "codex2/ux5-foundation",
+      "actual_merge_sha": "5ea959fdaad8eeaa7b2bb6467c2b5d2dcbe3f1b1",
+      "reported_test_merge_sha": null,
+      "updated_at": "2026-12-14T18:11:45Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 123,
+      "title": "docs: 補存 UX v5 原始流程、畫面規格與設計提示詞",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/123",
+      "state": "open",
+      "merged": false,
+      "merged_at": null,
+      "head_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+      "head_branch": "docs/ux-v5-original-deliverables-20261214",
+      "actual_merge_sha": null,
+      "reported_test_merge_sha": "8403041660c2f8556fd7d1d475e2d4d4bb13e0c8",
+      "updated_at": "2026-12-14T17:55:00Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 124,
+      "title": "UX4-UAT-F20-FOCUS-DEV｜固定 #117 的 Windows 焦點取證與離線收據核驗",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/124",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-14T22:17:38Z",
+      "head_sha": "2c813c2a8d484fce27d63f39aa98555455f5fe0c",
+      "head_branch": "codex/ux4-uat-f20-focus-dev",
+      "actual_merge_sha": "56ffbf8e36704c5a142ce68ea2858ad102896ce7",
+      "reported_test_merge_sha": null,
+      "updated_at": "2026-12-14T22:17:38Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 125,
+      "title": "Allow verified development dependencies while preserving final acceptance",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/125",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-15T00:49:34Z",
+      "head_sha": "e0256f46f6159a575adafa611060b76fcec4d1bd",
+      "head_branch": "codex/orch-development-dependency-1215",
+      "actual_merge_sha": "bfee05c919b6bab1a4e058dafb8b79f2d946e069",
+      "reported_test_merge_sha": null,
+      "updated_at": "2026-12-15T00:49:34Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 126,
+      "title": "ORCH-SINGLE-APPROVAL-1215 同次工具請求只建立一筆審批",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/126",
+      "state": "open",
+      "merged": false,
+      "merged_at": null,
+      "head_sha": "a2e4f882ec7e06c01c8130a273c9d74fcaa5632f",
+      "head_branch": "codex/orch-single-approval-1215",
+      "actual_merge_sha": null,
+      "reported_test_merge_sha": "a1824fc114c280d792a9af8a333dfaa6351375d4",
+      "updated_at": "2026-12-15T00:52:39Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 127,
+      "title": "UX5-PROFILE-DEV｜客戶 360 收件核對、版本比較與通知待查恢復",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/127",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-15T01:39:35Z",
+      "head_sha": "eb4062f9aeca304e01199a277afc9aab3661203e",
+      "head_branch": "codex/ux5-profile-dev",
+      "actual_merge_sha": "2dadb61e3369e38799bd83a56ffae95be15f2ca6",
+      "reported_test_merge_sha": null,
+      "updated_at": "2026-12-15T01:39:35Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 128,
+      "title": "UX5-RESEARCH-DEV｜外部編修上傳保留基底、比較新版與恢復原筆回執",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/128",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-15T01:40:16Z",
+      "head_sha": "17236ffc8126ff26856f4ab79222c157e2872c85",
+      "head_branch": "codex/ux5-research-dev",
+      "actual_merge_sha": "54f75f01921f966ee456ba7eeed309c7aabb5312",
+      "reported_test_merge_sha": null,
+      "updated_at": "2026-12-15T01:40:16Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 129,
+      "title": "UX5-MATCH-DEV 修復匹配評估回應遺失後的重複送出與版本衝突恢復",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/129",
+      "state": "closed",
+      "merged": true,
+      "merged_at": "2026-12-15T01:59:30Z",
+      "head_sha": "633a4124598f08dd6327406b481632c3a145fdd6",
+      "head_branch": "codex/ux5-match-dev",
+      "actual_merge_sha": "e30995121f12a34a587e9f1f2928d035939f2f3d",
+      "reported_test_merge_sha": null,
+      "updated_at": "2026-12-15T01:59:31Z",
+      "base_branch": "dev"
+    },
+    {
+      "number": 130,
+      "title": "UX5-DECISION-DEV｜UC-05-B/C 來源衝突核驗與失效恢復差異",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/130",
+      "state": "open",
+      "merged": false,
+      "merged_at": null,
+      "head_sha": "3a133407d1e32cb6474cba9e55a57939e2d3fdd6",
+      "head_branch": "claude/ux5-decision-dev",
+      "actual_merge_sha": null,
+      "reported_test_merge_sha": "4216e82f8c6ee50edca5d5de87ab63892c8ffd2c",
+      "updated_at": "2026-12-15T01:39:39Z",
+      "base_branch": "dev"
+    }
+  ],
+  "latest_candidate_ci": [
+    {
+      "pr": 129,
+      "head_sha": "633a4124598f08dd6327406b481632c3a145fdd6",
+      "run_id": 49439000013,
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49439000013",
+      "counts_not_rederived": true
+    },
+    {
+      "pr": 130,
+      "head_sha": "3a133407d1e32cb6474cba9e55a57939e2d3fdd6",
+      "run_id": 49440159574,
+      "conclusion": "success",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49440159574",
+      "counts_not_rederived": true
+    }
+  ],
+  "runtime": {
+    "status": "NOT_OBSERVED",
+    "task_board_read": false,
+    "task_board_written": false,
+    "workers_started": false,
+    "release_activated": false,
+    "manifest_imported": false
+  },
+  "limits": [
+    "No full-v5 same-product-SHA browser acceptance proven",
+    "No production launch or policy approval inferred",
+    "Merged partial DEV tasks do not close whole parent task",
+    "No external repository changes"
+  ]
+}
