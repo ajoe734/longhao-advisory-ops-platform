@@ -416,3 +416,55 @@ for (const phase of ["evidence", "post", "lookup"]) {
     if (posts.length > 1) assert.notEqual(posts[0].key, posts[1].key);
   });
 }
+
+test("wrong staff response cannot confirm or display another subject's data", async t => {
+  const ui = await mount(t);
+  const { model, submit, text, posts } = ui;
+  const next = cases[0].committed(model[staffPath]);
+  submit("送出異動", proposal);
+  await until(() => text().includes("結果未知"));
+  await lookup(ui, staffPath, { ...next, staff: { ...next.staff, staff_id: id(37), name: "錯誤人員" } });
+  assert.ok(text().includes(posts[0].key));
+  assert.doesNotMatch(text(), /查到相符|錯誤人員/);
+  await lookup(ui, staffPath, next);
+  await until(() => text().includes("查到相符"));
+  assert.equal(posts.length, 1);
+});
+
+test("wrong tenant or incomplete work history cannot release a lost assignment", async t => {
+  const ui = await mount(t);
+  const { model, submit, text, posts } = ui;
+  const next = cases[1].committed(model["/work-items"]);
+  submit("改派", assignment);
+  await until(() => text().includes("結果未知"));
+  for (const diff of [{ tenant_id: id(37), title: "錯誤租戶" }, { history: null }]) {
+    await lookup(ui, "/work-items", { policy, items: [{ ...next.items[0], ...diff }] });
+    assert.ok(text().includes(posts[0].key));
+    assert.doesNotMatch(text(), /查到相符|錯誤租戶/);
+  }
+  await lookup(ui, "/work-items", next);
+  await until(() => text().includes("查到相符"));
+  assert.equal(posts.length, 1);
+});
+
+test("denied POST removes the stale staff selection as well as the draft", async t => {
+  const { model, text, submit, button, find } = await mount(t);
+  model.post = () => failure(401);
+  submit("送出異動", proposal);
+  await until(() => text().includes("需要授權角色"));
+  assert.doesNotMatch(text(), /合成人員|合成原案|合成原理由|已送出|查到相符/);
+  assert.equal(button("送出異動"), undefined);
+  assert.equal(find(".people-stack > label select"), null);
+});
+
+test("unverified 2xx and missing originals are never success receipts", async t => {
+  const ui = await mount(t);
+  const { model, submit, text, posts } = ui;
+  const earlier = model[staffPath];
+  model.post = () => Response.json({ ...initial, maker_id: other.actor_id }, { status: 201 });
+  submit("送出異動", proposal);
+  await until(() => text().includes("結果未知"));
+  await lookup(ui, staffPath, { ...earlier, staff: { ...person, revision: 4 } });
+  assert.ok(text().includes(posts[0].key));
+  assert.doesNotMatch(text(), /已送出|查到相符/);
+});

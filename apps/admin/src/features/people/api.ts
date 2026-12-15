@@ -88,6 +88,7 @@ export class PeopleError extends Error {
 }
 
 export type WorkList = { items: Work[]; policy: Policy };
+export type StaffList = { items: Staff[]; policy: Policy };
 type Proposal = {
   type: "proposal"; staff: Staff; knownIds: string[];
   body: { kind: ChangeKind; effective_at: string; details: Record<string, unknown>; reason: string; evidence_id: string };
@@ -156,7 +157,7 @@ function matchesWork({ work, body }: Assignment, actor: string, current: Work) {
 
 function matchesOriginal({ intent, actor }: Attempt, view: StaffView | WorkList) {
   if (intent.type === "work") return "items" in view && view.items.some(row => matchesWork(intent, actor, row));
-  if (!("staff" in view)) return false;
+  if (!("staff" in view) || view.staff.staff_id !== target(intent).resource) return false;
   if (intent.type === "proposal") {
     // A proposal has no staff revision on its own history row. Only an isolated
     // insertion immediately following the captured staff snapshot is attributable.
@@ -197,20 +198,47 @@ type Load<T> =
   | { kind: "ready"; value: T }
   | { kind: "error"; error: unknown };
 
-export function usePeopleQuery<T>(fetcher: typeof fetch, path: string) {
+type PeopleData = StaffList | StaffView | WorkList;
+
+// The directory and staff detail are scoped by the authenticated GET. Only
+// work items expose a tenant, which must stay consistent throughout the session.
+function validView(session: PeopleSession, path: string, value: PeopleData) {
+  if (!value?.policy) return false;
+  if ("staff" in value) {
+    const staff = value.staff;
+    return !!staff?.staff_id && path === `/staff/${encodeURIComponent(staff.staff_id)}` &&
+      Number.isSafeInteger(staff.revision) && Array.isArray(staff.roles) && Array.isArray(value.allowed_changes) &&
+      Array.isArray(value.history) && value.history.every(row => row?.staff_id === staff.staff_id && row.id && row.details);
+  }
+  if (!Array.isArray(value.items)) return false;
+  if (path === "/staff") return Array.isArray(value.policy.pending_company_decisions) &&
+    value.items.every(row => row && "staff_id" in row && row.staff_id);
+  if (path !== "/work-items") return false;
+  const items = (value as WorkList).items;
+  const tenant = session.tenant ?? items[0]?.tenant_id;
+  if (!items.every(row => row?.tenant_id && row.tenant_id === tenant && row.report_version_id &&
+    Number.isSafeInteger(row.revision) && Array.isArray(row.history) && row.history.every(Boolean) &&
+    Array.isArray(row.allowed_actions) && Array.isArray(row.eligible_assignees) && Array.isArray(row.instruments))) return false;
+  session.tenant = tenant;
+  return true;
+}
+
+export function usePeopleQuery<T extends PeopleData>(session: PeopleSession, path: string) {
   const [result, setResult] = useState<Load<T>>({ kind: "loading" });
   const [tick, setTick] = useState(0);
   const reader = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
     const controller = new AbortController();
     reader.current = controller;
-    peopleRequest<T>(fetcher, path, { signal: controller.signal })
+    peopleRequest<T>(session.fetcher, path, { signal: controller.signal })
       .then(value => {
-        if (!controller.signal.aborted) setResult({ kind: "ready", value });
+        if (controller.signal.aborted) return;
+        if (!validView(session, path, value)) throw new Error("Invalid People view");
+        setResult({ kind: "ready", value });
       })
       .catch((error: unknown) => { if (!controller.signal.aborted) setResult({ kind: "error", error }); });
     return () => controller.abort();
-  }, [fetcher, path, tick]);
+  }, [session, path, tick]);
   function refresh() {
     reader.current?.abort();
     if (path !== "/staff") setResult({ kind: "loading" });
@@ -227,7 +255,7 @@ export function usePeopleQuery<T>(fetcher: typeof fetch, path: string) {
 // route/row remounts in this session, without persisting credentials or drafts.
 type Update = { receipt: string } | { error: unknown } | { conflict: true };
 type Slot = { attempts: Map<string, Attempt>; notify?: (update?: Update) => void };
-export type PeopleSession = { id: number; scope: string; actor: string; fetcher: typeof fetch; slots: Map<string, Slot> };
+export type PeopleSession = { id: number; scope: string; actor: string; tenant?: string; fetcher: typeof fetch; slots: Map<string, Slot> };
 const sessions = new WeakMap<typeof fetch, PeopleSession>();
 let sequence = 0;
 export function peopleSession(fetcher: typeof fetch, identity: DevIdentity): PeopleSession {
@@ -240,9 +268,11 @@ export function peopleSession(fetcher: typeof fetch, identity: DevIdentity): Peo
   return session;
 }
 
-export function usePeopleCommand<T extends StaffView | WorkList>(session: PeopleSession, route: string, onSaved?: () => void) {
+export function usePeopleCommand<T extends StaffView | WorkList>(
+  session: PeopleSession, route: string, onDenied: (error: unknown) => void, onSaved?: () => void,
+) {
   const { fetcher, actor, slots } = session;
-  const { result, refresh, restrict } = usePeopleQuery<T>(fetcher, route);
+  const { result, refresh, restrict } = usePeopleQuery<T>(session, route);
   if (!slots.has(route)) slots.set(route, { attempts: new Map() });
   const slot = slots.get(route)!;
   const [receipt, setReceipt] = useState("");
@@ -252,6 +282,7 @@ export function usePeopleCommand<T extends StaffView | WorkList>(session: People
 
   useLayoutEffect(() => {
     slot.notify = update => {
+      if (result.kind === "error" && denied(result.error)) return;
       setError(null);
       setReceipt("");
       render();
@@ -271,6 +302,7 @@ export function usePeopleCommand<T extends StaffView | WorkList>(session: People
 
   // Reconcile only on a fresh, authorized GET, never on a form edit or POST failure.
   useLayoutEffect(() => {
+    if (result.kind === "error" && denied(result.error)) onDenied(result.error);
     if (result.kind !== "ready") return;
     for (const [resource, attempt] of slot.attempts) {
       if (attempt.state !== "unknown" || attempt.actor !== actor) continue;

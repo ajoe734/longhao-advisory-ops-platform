@@ -3,7 +3,7 @@ import { attachSyntheticEvidence, type DevIdentity } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import {
   CHANGE_LABELS, ROLE_LABELS, PeopleError, denied, formatTime, peopleSession, usePeopleCommand, usePeopleQuery,
-  type Attempt, type Change, type ChangeKind, type PeopleSession, type WorkList, type Policy, type Staff, type StaffView, type Work,
+  type Attempt, type Change, type ChangeKind, type PeopleSession, type WorkList, type StaffList, type Staff, type StaffView, type Work,
 } from "./api";
 
 const REVIEW_ROLES = ["analyst", "analyst_signer", "research_supervisor"];
@@ -165,11 +165,12 @@ function staffSummary(staff: Staff) {
   return `${STAFF_STATES[staff.employment]}・職務 ${staff.roles.join("、") || "—"}・複核期限 ${formatTime(staff.review_due_at)}`;
 }
 
-function StaffDetail({ id, session, identity, onRefresh }: {
+function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
+  onDenied: (error: unknown) => void;
   id: string; session: PeopleSession; identity: DevIdentity; onRefresh: () => void;
 }) {
-  const command = usePeopleCommand<StaffView>(session, `/staff/${encodeURIComponent(id)}`, onRefresh);
-  const { result, refresh } = command;
+  const command = usePeopleCommand<StaffView>(session, `/staff/${encodeURIComponent(id)}`, onDenied, onRefresh);
+  const { result } = command;
   const attempt = command.attempts.get(id);
   const [selected, setSelected] = useState<ChangeKind | null>(null);
   const { form, setDraft } = useDraftForm();
@@ -327,8 +328,8 @@ function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fet
   </section>;
 }
 
-function ResearchWork({ session }: { session: PeopleSession }) {
-  const command = usePeopleCommand<WorkList>(session, "/work-items");
+function ResearchWork({ session, onDenied }: { session: PeopleSession; onDenied: (error: unknown) => void }) {
+  const command = usePeopleCommand<WorkList>(session, "/work-items", onDenied);
   const { result, attempts } = command;
   if (result.kind === "loading") return <p role="status">正在載入研究簽署待辦…</p>;
   if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
@@ -352,11 +353,12 @@ export function PeopleWorkbench({ fetcher, identity }: { fetcher: typeof fetch; 
 }
 
 function PeopleContent({ session, identity }: { session: PeopleSession; identity: DevIdentity }) {
-  const staff = usePeopleQuery<{ items: Staff[]; policy: Policy }>(session.fetcher, "/staff");
+  const staff = usePeopleQuery<StaffList>(session, "/staff");
   const [chosen, setChosen] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const list = staff.result.kind === "ready" ? staff.result.value.items : [];
   const selected = list.some((row) => row.staff_id === chosen) ? chosen : list[0]?.staff_id;
+  const restricted = staff.result.kind === "error" && denied(staff.result.error);
   return <section className="people-stack" aria-label="人員資格與權限">
     <h2>人員資格與權限</h2>
     {staff.result.kind === "loading" && <p role="status">載入人員名錄…</p>}
@@ -370,9 +372,11 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
         {list.map((row) => <option key={row.staff_id} value={row.staff_id}>{row.name}（{STAFF_STATES[row.employment]}）</option>)}
       </select></label> : <p>沒有可檢視的人員。</p>}
     </>}
-    {selected && <StaffDetail key={selected} id={selected} session={session} identity={identity}
+    {selected && <StaffDetail key={selected} id={selected} session={session} identity={identity} onDenied={staff.restrict}
       onRefresh={() => { staff.refresh(); setReloadKey((value) => value + 1); }} />}
-    {identity?.roles.some((role) => REVIEW_ROLES.includes(role)) &&
-      <ResearchWork key={reloadKey} session={session} />}
+    {!restricted && identity.roles.some(role => REVIEW_ROLES.includes(role)) &&
+      <ResearchWork key={reloadKey} session={session} onDenied={error => {
+        if (error instanceof PeopleError && error.status === 401) staff.restrict(error);
+      }} />}
   </section>;
 }
