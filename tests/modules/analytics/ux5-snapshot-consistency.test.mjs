@@ -34,9 +34,26 @@ const delivery = {
   label: "合成交付", roles: ["delivery_operator"], authorization: "synthetic-delivery",
 };
 
-// AnalyticsWorkbench's own default filters resolve to the current Asia/Taipei month; the harness
-// clock is pinned to 2026-12-15, so the default request period is exactly this fixture window.
+// AnalyticsWorkbench's own default filters (`initialFilters()`) resolve to the current Asia/Taipei
+// month using the real wall clock, not a harness-injected one — jsdom's `Date`/`Intl` reflect the
+// same host clock as this Node process, so recomputing the identical algorithm here tracks the
+// default request period exactly, on whatever day the suite actually runs (including a run that
+// straddles into 2027-01). A fixture that hardcoded one calendar month instead would fail every
+// `/metrics` request's default-period assertion the moment the suite runs in a different month.
+function currentModulePeriod() {
+  const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "numeric" }).formatToParts();
+  const year = Number(parts.find(({ type }) => type === "year")?.value);
+  const month = Number(parts.find(({ type }) => type === "month")?.value);
+  return {
+    start: new Date(Date.UTC(year, month - 1, 1)).toISOString().slice(0, 10),
+    end: new Date(Date.UTC(year, month, 1)).toISOString().slice(0, 10),
+  };
+}
+const DEFAULT_PERIOD = currentModulePeriod();
 const BASE_AS_OF = "2026-12-12T10:20:00Z";
+// An earlier snapshot time than BASE_AS_OF, used to model a drill-down taken out under a stale
+// snapshot that a later date change or same-filter refresh must discard.
+const STALE_AS_OF = "2026-12-02T02:30:00Z";
 const FLOW_KINDS = ["receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid"];
 const COST_CATEGORIES = ["shared_research", "ai", "data", "labor", "fulfilment"];
 
@@ -49,6 +66,9 @@ function metric(overrides) {
   };
 }
 const metricA = metric({});
+// Represents the same metric reissued under a refreshed snapshot (a later as_of/metric_version),
+// carrying its own distinct source_version — a backend refresh is free to hand out a new one.
+const metricARefreshed = metric({ source_version: "v2" });
 const refundMetric = metric({
   id: "refund_completion_time", title: "退款完成時間", unit: "minutes", formula: "核准至執行分鐘數",
   denominator_label: "已核准退款", state: "complete", value: "45", numerator: "45", denominator: "1",
@@ -70,7 +90,7 @@ const deliveryMetric = metric({
 });
 
 function period(overrides = {}) {
-  return { start: "2026-12-01", end: "2027-01-01", timezone: "Asia/Taipei", as_of: BASE_AS_OF, ...overrides };
+  return { start: DEFAULT_PERIOD.start, end: DEFAULT_PERIOD.end, timezone: "Asia/Taipei", as_of: BASE_AS_OF, ...overrides };
 }
 function envelope(metrics, canViewEconomics, overrides = {}) {
   return {
@@ -80,12 +100,13 @@ function envelope(metrics, canViewEconomics, overrides = {}) {
 }
 function recordsPage(metricId, total = 1, overrides = {}) {
   const asOf = overrides.period?.as_of ?? BASE_AS_OF;
+  const group = overrides.group ?? null;
   return {
     period: period(overrides.period), mode: overrides.mode ?? "module_data", metric_version: overrides.metricVersion ?? "mv-test-1",
     metric: overrides.metric ?? metricId, source_version: overrides.sourceVersion ?? "v1",
     records: Array.from({ length: total }, (_, index) => ({
-      id: `${metricId}-rec-${index}`, at: asOf, numerator: "1", denominator: "1", group: null, state: "observed",
-      sources: [{ module: "MOCK", resource: metricId, id: `${metricId}-rec-${index}`, at: asOf, version: "v1", link: null }],
+      id: `${metricId}-rec-${index}`, at: asOf, numerator: "1", denominator: "1", group, state: "observed",
+      sources: [{ module: "MOCK", resource: metricId, id: `${metricId}-rec-${index}`, at: asOf, version: overrides.sourceVersion ?? "v1", link: null }],
     })),
     gaps: [], total, next_offset: null,
   };
@@ -435,4 +456,172 @@ test("a cost-unavailable service-economics response keeps verified revenue visib
   assert.doesNotMatch(text(), /4,999\.99/, "contribution must not render while costs are unavailable");
   assert.doesNotMatch(text(), /800\.01/, "total service cost must not render while costs are unavailable");
   assert.doesNotMatch(text(), /\b300\b/, "a chain's cost must not render while costs are unavailable");
+});
+
+test("a partial group discloses its own observed/pending counts and is marked observation-only, distinct from a complete group with the same displayed value; a partial cost group is marked an estimate", async t => {
+  // Mirrors a real AnalyticsService.view() outcome: a grouped metric's parent is "segmented" (no
+  // gaps at the top), but one group still carries a pending sample of its own — same shape as the
+  // sales_supervisor "same_source_upgrade_rate" S03 (partial, 2 observed/1 pending) vs S04
+  // (complete, 1 observed/0 pending) scenario, both of which land on the same "100%" ratio.
+  const upgradeMetric = metric({
+    id: "same_source_upgrade_rate", title: "同來源升級率", unit: "ratio", formula: "有效升級轉換 ÷ 同來源成熟有效指派",
+    denominator_label: "成熟有效指派", state: "segmented", value: null, numerator: null, denominator: null,
+    observations: null, pending: null,
+    groups: [
+      { key: "S03", state: "partial", value: "1", numerator: "1", denominator: "1", observations: 2, pending: 1, gaps: [] },
+      { key: "S04", state: "complete", value: "1", numerator: "1", denominator: "1", observations: 1, pending: 0, gaps: [] },
+    ],
+  });
+  const costMetric = metric({
+    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", formula: "已歸集分攤的服務成本 ÷ 同期有效服務戶",
+    denominator_label: "各服務鏈的同期有效服務戶", state: "segmented", value: null, numerator: null, denominator: null,
+    observations: null, pending: null,
+    groups: [{ key: "guided_member", state: "partial", value: "313.33", numerator: "626.66", denominator: "2", observations: 2, pending: 1, gaps: [] }],
+  });
+  const { text } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([upgradeMetric, costMetric], false));
+    return problem(404);
+  });
+  await until(() => text().includes("同來源升級率"));
+  const s03Index = text().indexOf("S03");
+  const s04Index = text().indexOf("S04");
+  const s03Segment = text().slice(s03Index, s04Index);
+  const s04Segment = text().slice(s04Index, s04Index + 200);
+  assert.match(s03Segment, /100%（僅供觀察）/, "the partial group's value must be marked observation-only");
+  assert.match(s03Segment, /觀測 2 · 待結果 1/, "the partial group must disclose its own observed/pending counts");
+  assert.doesNotMatch(s04Segment, /僅供觀察/, "the complete group must not be marked observation-only");
+  assert.match(s04Segment, /觀測 1 · 待結果 0/, "the complete group must disclose its own observed/pending counts too");
+
+  const guidedIndex = text().indexOf("guided_member");
+  const guidedSegment = text().slice(guidedIndex, guidedIndex + 200);
+  assert.match(guidedSegment, /313\.33 元（暫估）/, "a partial cost group must render its value as an estimate, not a settled number");
+});
+
+test("a drill-down into one group that answers with another group's records is rejected, and a correctly-scoped reread recovers", async t => {
+  const groupedMetric = metric({
+    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", formula: "已歸集分攤的服務成本 ÷ 同期有效服務戶",
+    denominator_label: "各服務鏈的同期有效服務戶", state: "segmented", value: null, numerator: null, denominator: null,
+    observations: null, pending: null,
+    groups: [{ key: "guided_member", state: "complete", value: "313.33", numerator: "626.66", denominator: "2", observations: 1, pending: 0, gaps: [] }],
+  });
+  let attempt = 0;
+  const seenGroups = [];
+  const { find, text, button } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([groupedMetric], false));
+    if (url.pathname.endsWith("/records")) {
+      attempt += 1;
+      seenGroups.push(url.searchParams.get("group"));
+      // Same snapshot, same metric_version, same metric/source_version — only the records
+      // themselves answer for the wrong group, the one scenario the earlier snapshot/source
+      // checks cannot catch on their own.
+      if (attempt === 1) return Response.json(recordsPage("service_cost_per_customer", 2, { group: "online_model" }));
+      return Response.json(recordsPage("service_cost_per_customer", 2, { group: "guided_member" }));
+    }
+    return problem(404);
+  });
+  await until(() => text().includes("每戶服務成本"));
+  button("查看分層來源").click();
+  await until(() => find('[role="alert"]')?.textContent.includes("分層與目前查詢的分層不一致"));
+  assert.doesNotMatch(text(), /共 2 筆授權紀錄/, "a mismatched group's records must never be displayed");
+
+  find('[role="alert"] button').click();
+  await until(() => text().includes("共 2 筆授權紀錄"));
+  assert.ok(!find('[role="alert"]'), "a correctly-scoped reread recovers without a leftover alert");
+  assert.deepEqual(seenGroups, ["guided_member", "guided_member"], "the drill request itself must always ask for the selected group");
+});
+
+test("changing the date while a drill is pending discards the stale drill, and the refreshed snapshot's own drill reflects the new source version and count", async t => {
+  const pending = {};
+  let metricsCalls = 0;
+  const { find, text, button, setPeriod, submit } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") {
+      metricsCalls += 1;
+      if (metricsCalls === 1) return Response.json(envelope([metricA], false, { period: { as_of: STALE_AS_OF } }));
+      // A genuinely different, later period (crossing into 2027-01) answered by a newer snapshot
+      // with its own metric_version and source_version.
+      return Response.json(envelope([metricARefreshed], false, {
+        period: { start: "2026-12-15", end: "2027-01-15", as_of: BASE_AS_OF }, metricVersion: "mv-test-2",
+      }));
+    }
+    if (url.pathname.endsWith("/records")) {
+      if (!pending.first) {
+        pending.first = Promise.withResolvers();
+        pending.first.request = request;
+        return pending.first.promise;
+      }
+      return Response.json(recordsPage("automatic_reconciliation_rate", 3, {
+        sourceVersion: "v2", metricVersion: "mv-test-2",
+        period: { start: "2026-12-15", end: "2027-01-15", as_of: BASE_AS_OF },
+      }));
+    }
+    return problem(404);
+  });
+  await until(() => text().includes("自動對帳率"));
+  button("查看自動對帳率來源").click();
+  await until(() => pending.first);
+
+  await setPeriod("2026-12-15", "2027-01-15");
+  submit();
+  await until(() => !find('[aria-label="指標來源紀錄"]'));
+  await until(() => pending.first.request.signal.aborted, "the stale drill request must be aborted once the date actually changes");
+  await until(() => text().includes("mv-test-2"));
+  assert.match(text(), /2026-12-15 至 2027-01-15/, "the resolved summary must reflect the newly submitted, cross-month period");
+
+  // The stale drill-down response arrives very late, under the old as_of; it must not resurrect.
+  pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: STALE_AS_OF } })));
+  await delay(20);
+  assert.ok(!find('[aria-label="指標來源紀錄"]'));
+  assert.doesNotMatch(text(), /共 1 筆授權紀錄/);
+
+  // Drilling again under the refreshed snapshot must show the new source version and count.
+  button("查看自動對帳率來源").click();
+  await until(() => text().includes("共 3 筆授權紀錄"));
+  assert.match(text(), /v2/, "the refreshed drill must carry the new source_version");
+  assert.doesNotMatch(text(), /共 1 筆授權紀錄/);
+});
+
+test("resubmitting the exact same filters while a drill is pending (a same-filter refresh) discards the stale drill, and the refreshed snapshot's own drill reflects the new source version and count", async t => {
+  const pending = {};
+  let metricsCalls = 0;
+  const { find, text, button, submit } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") {
+      metricsCalls += 1;
+      if (metricsCalls === 1) return Response.json(envelope([metricA], false, { period: { as_of: STALE_AS_OF } }));
+      // Same period and mode as the first call — only the snapshot itself refreshed.
+      return Response.json(envelope([metricARefreshed], false, { period: { as_of: BASE_AS_OF }, metricVersion: "mv-test-2" }));
+    }
+    if (url.pathname.endsWith("/records")) {
+      if (!pending.first) {
+        pending.first = Promise.withResolvers();
+        pending.first.request = request;
+        return pending.first.promise;
+      }
+      return Response.json(recordsPage("automatic_reconciliation_rate", 3, {
+        sourceVersion: "v2", metricVersion: "mv-test-2", period: { as_of: BASE_AS_OF },
+      }));
+    }
+    return problem(404);
+  });
+  await until(() => text().includes("自動對帳率"));
+  button("查看自動對帳率來源").click();
+  await until(() => pending.first);
+
+  // The draft was never touched — this submit asks for literally the same period_start/end/mode.
+  submit();
+  await until(() => !find('[aria-label="指標來源紀錄"]'));
+  await until(() => pending.first.request.signal.aborted, "the stale drill request must be aborted once the snapshot refreshes");
+  await until(() => text().includes("mv-test-2"));
+
+  pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: STALE_AS_OF } })));
+  await delay(20);
+  assert.ok(!find('[aria-label="指標來源紀錄"]'));
+  assert.doesNotMatch(text(), /共 1 筆授權紀錄/);
+
+  button("查看自動對帳率來源").click();
+  await until(() => text().includes("共 3 筆授權紀錄"));
+  assert.match(text(), /v2/, "the refreshed drill must carry the new source_version");
 });

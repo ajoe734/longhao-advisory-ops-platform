@@ -52,3 +52,72 @@ def test_missing_one_cost_category_nulls_contribution_everywhere_but_keeps_recog
     # a missing cost category must not blank out income the platform already has solid evidence for.
     assert result["consolidated"]["recognized"] == "5800"
     assert all(chain["flows"]["recognized"] is not None for chain in result["chains"])
+
+
+def test_one_pending_sample_marks_only_its_own_group_partial_not_a_sibling_group_with_the_same_ratio():
+    """AnalyticsWorkbench.tsx's MetricRows must disclose a group's own completeness instead of
+    trusting a bare ratio: a parent can be "segmented" (no gaps at the top) while one of its groups
+    still carries a pending sample. Confirms the real AnalyticsService.view()/summarize() path can
+    produce exactly that shape — S03 "partial" (2 observed/1 pending) landing on the identical 100%
+    ratio as S04 "complete" (1 observed/0 pending) — so the UI fix is backed by a real backend state,
+    not a UI-invented one.
+    """
+    from modules.analytics.domain import ZERO
+    from modules.analytics.mock_facts import START, MockFacts
+    from modules.analytics.service import AnalyticsService
+
+    class PendingSecondSample(MockFacts):
+        def metric(self, tenant, identifier, period, principal):
+            dataset = super().metric(tenant, identifier, period, principal)
+            if identifier != "same_source_upgrade_rate":
+                return dataset
+            samples = list(dataset.samples)
+            samples[1] = replace(samples[1], numerator=ZERO, denominator=ZERO, state="pending")
+            return replace(dataset, samples=tuple(samples))
+
+    principal = PERSONAS_BY_KEY["sales-supervisor"].principal()
+    facts = PendingSecondSample(str(principal.tenant_id))
+    service = AnalyticsService(facts, facts, clock=lambda: START + timedelta(days=31))
+    overview = service.view(principal, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
+    metric = index(overview)["same_source_upgrade_rate"]
+    assert metric["state"] == "segmented" and metric["value"] is None
+    groups = {group["key"]: group for group in metric["groups"]}
+    s03 = groups["S03／standard-v1／rule-2／成熟12月"]
+    s04 = groups["S04／guided-v1／rule-3／成熟12月"]
+    assert (s03["state"], s03["value"], s03["denominator"]) == ("partial", "1", "1")
+    assert (s03["observations"], s03["pending"]) == (2, 1)
+    assert (s04["state"], s04["value"], s04["denominator"]) == ("complete", "1", "1")
+    assert (s04["observations"], s04["pending"]) == (1, 0)
+
+
+def test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups():
+    """Documents a real backend-contract asymmetry the frontend cannot resolve on its own: the
+    economics() endpoint treats a missing cost category as a global gap (state "unavailable",
+    AnalyticsWorkbench.tsx already hides contribution/total/chain cost for it), but the
+    "service_cost_per_customer" metric's own per-chain Sample rows (MockFacts.metric()) are built
+    straight from whatever cost pieces currently exist and never check category completeness, so
+    its groups keep reporting state "complete" with a lower, not a flagged-incomplete, number.
+    Resolving this needs a change to mock_facts.py/service.py, outside this task's write_scopes
+    (apps/admin/src/features/analytics/*, tests/modules/analytics/*); this test pins the current
+    behaviour so it is recorded as a known limitation instead of silently assumed fixed.
+    """
+    from modules.analytics.mock_facts import START, MockFacts
+    from modules.analytics.service import AnalyticsService
+
+    class MissingLabor(MockFacts):
+        def economy(self, tenant, period):
+            data = super().economy(tenant, period)
+            return replace(data, costs=tuple(cost for cost in data.costs if cost.category != "labor"))
+
+    principal = PERSONAS_BY_KEY["finance-operator"].principal()
+    facts = MissingLabor(str(principal.tenant_id))
+    service = AnalyticsService(facts, facts, clock=lambda: START + timedelta(days=31))
+
+    economics = service.economics(principal, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
+    assert economics["state"] == "unavailable" and "五類必要成本尚未完整歸集。" in economics["gaps"]
+
+    overview = service.view(principal, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
+    metric = index(overview)["service_cost_per_customer"]
+    assert metric["state"] == "segmented", "the metric view has no gap of its own, so it still segments cleanly"
+    assert metric["groups"], "every chain must still report its own (silently lower) cost group"
+    assert all(group["state"] == "complete" for group in metric["groups"])

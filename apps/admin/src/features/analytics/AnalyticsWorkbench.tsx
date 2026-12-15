@@ -56,6 +56,14 @@ function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
+/** A trusted "partial" number is real but not final: for a ratio/time metric it is disclosed as
+ * observation-only, for a cost (TWD) figure it is an estimate pending the samples still missing.
+ * Parent rows and their groups share this same judgment so a group's own completeness is never
+ * silently flattened into its parent's (a "segmented" parent can still have a "partial" group). */
+function completenessNote(state: string, unit?: Metric["unit"]): string | null {
+  return state === "partial" ? (unit === "TWD" ? "暫估" : "僅供觀察") : null;
+}
+
 const labels: Record<string, string> = {
   complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
   pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
@@ -144,7 +152,12 @@ function DrillRecords({ fetcher, filters, envelope, selected, onSelect }: {
     snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode,
       metric_version: envelope.metric_version, as_of: envelope.period.as_of }, value)
     ?? (value.metric !== selected.metric.id || value.source_version !== selected.metric.source_version
-      ? "回傳資料的來源版本與目前指標不一致，請重新查詢。" : null));
+      ? "回傳資料的來源版本與目前指標不一致，請重新查詢。" : null)
+    // A drill into one group must never render another group's records, even when the snapshot,
+    // metric id and source version all line up — the backend is expected to scope `records` by
+    // `group` itself, but a stale cache or a future backend bug must not reach the screen either.
+    ?? (selected.group !== undefined && value.records.some((record) => record.group !== selected.group)
+      ? "回傳資料的分層與目前查詢的分層不一致，請重新查詢。" : null));
   return <section className="analytics-drill" aria-label="指標來源紀錄">
     <h4>{selected.metric.title}來源紀錄{selected.group && " · " + selected.group}</h4>
     <button type="button" onClick={() => onSelect(null)}>收合來源紀錄</button>
@@ -175,23 +188,32 @@ function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: S
   return <div className="analytics-table"><table>
     <caption>指標與分母</caption>
     <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
-    <tbody>{data.metrics.map((metric) => <tr key={metric.id}>
+    <tbody>{data.metrics.map((metric) => {
+      const metricNote = completenessNote(metric.state, metric.unit);
+      return <tr key={metric.id}>
       <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
       <td>
         <strong>{trusted(metric.state, metric.value) === null ? labels[metric.state] : amount(metric.value, metric.unit)}</strong>
+        {metricNote && <small>（{metricNote}）</small>}
         {metric.observations !== null && <small>分母：{metric.denominator_label} {amount(metric.denominator)} · 觀測 {metric.observations} · 待結果 {metric.pending}</small>}
-        {metric.groups.length > 0 && <ul>{metric.groups.map((group) => <li key={group.key}>
-          {group.key} · {trusted(group.state, group.value) === null ? labels[group.state] : amount(group.value, metric.unit)}
-          {" · "}分母 {amount(group.denominator)}
-          <Gaps gaps={group.gaps} />
-          {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
-        </li>)}</ul>}
+        {metric.groups.length > 0 && <ul>{metric.groups.map((group) => {
+          const groupNote = completenessNote(group.state, metric.unit);
+          return <li key={group.key}>
+            {group.key} · <strong>{trusted(group.state, group.value) === null ? labels[group.state] : amount(group.value, metric.unit)}</strong>
+            {groupNote && <small>（{groupNote}）</small>}
+            {" · "}分母 {amount(group.denominator)}
+            {group.observations !== null && <small>觀測 {group.observations} · 待結果 {group.pending}</small>}
+            <Gaps gaps={group.gaps} />
+            {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
+          </li>;
+        })}</ul>}
       </td>
       <td><strong>{labels[metric.state]}</strong><small>{metric.source}{metric.source_version && " · " + metric.source_version}</small>
         <Gaps gaps={metric.gaps} />
         {metric.can_drill && <button type="button" onClick={() => onSelect({ metric, offset: 0 })}>查看{metric.title}來源</button>}
       </td>
-    </tr>)}</tbody>
+    </tr>;
+    })}</tbody>
   </table></div>;
 }
 
