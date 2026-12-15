@@ -79,8 +79,16 @@ export class FetchM04Api implements M04Api {
   }
 
   private async read<T>(response: Response): Promise<T> {
+    // A gateway may deny access without returning a problem document.
+    if (!response.ok && [401, 403, 404].includes(response.status)) {
+      const problem = await response.json().catch(() => null);
+      throw new M04ApiError({
+        status: response.status, code: problem?.code ?? "access_denied", detail: "無權限或資料不存在。",
+        correlation_id: problem?.correlation_id ?? "unknown", retryable: false,
+      });
+    }
     const body = await response.json();
-    if (!response.ok) throw new M04ApiError(body as ApiProblem);
+    if (!response.ok) throw new M04ApiError({ ...body, status: response.status });
     return body as T;
   }
 }

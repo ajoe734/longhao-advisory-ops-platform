@@ -88,8 +88,9 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
       setState({ kind: "ready", value });
       setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
     } catch (failure) {
-      if (failure instanceof M04ApiError && (failure.problem.status === 403 || failure.problem.status === 404)) {
-        setState({ kind: "denied", correlationId: failure.problem.correlation_id });
+      const reason = failedState<AmlCaseInvestigation>(failure);
+      if (reason.kind === "denied") {
+        setState(reason);
         retry.current = null;
         setUncertain(false);
       } else {
@@ -115,7 +116,7 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
         setState(reason);
         retry.current = null;
         setUncertain(false);
-      } else if (!(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
+      } else if (uncertain || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
         setUncertain(true);
         setError("結果尚未確認。可沿用原請求重送，或查原案件核對處理紀錄。");
       } else {
@@ -138,8 +139,12 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
     let evidence: string;
     try {
       evidence = await attachSyntheticEvidence(fetcher, "AML 合成作業證據", "aml_restricted");
-    } catch {
+    } catch (failure) {
       setPending(false);
+      if (failure instanceof Error && /^EVIDENCE_UPLOAD_FAILED_(401|403|404)$/.test(failure.message)) {
+        setState({ kind: "denied" });
+        return;
+      }
       setError("證據上傳失敗，尚未送出案件作業。請重試。");
       return;
     }

@@ -3,7 +3,7 @@ import type { ViewState } from "./types";
 
 export function failedState<T>(error: unknown, previous?: T): ViewState<T> {
   if (error instanceof M04ApiError) {
-    if (error.problem.status === 403 || error.problem.status === 404) return { kind: "denied", correlationId: error.problem.correlation_id };
+    if ([401, 403, 404].includes(error.problem.status)) return { kind: "denied", correlationId: error.problem.correlation_id };
     if (error.problem.status === 412 && previous && error.problem.current_version) {
       return { kind: "conflict", value: previous, currentVersion: error.problem.current_version, message: "案件已被其他人更新，請重載並檢視差異後再送出核定。" };
     }
