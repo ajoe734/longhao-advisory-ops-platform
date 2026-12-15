@@ -325,3 +325,9 @@ Node v22.23.5。共用依賴缺 jsdom，複製 apps/admin/package.json 到暫存
 - `ANALYTICS_TODAY=2027-01-15 node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs` 39 過、0 敗、0 跳過，exit 0。
 - `npm run build --prefix apps/admin` exit 0，Vite 主 JS 784.57 kB，有超過 500 kB 提示。
 - `git diff --check`、`git diff --check origin/dev...HEAD`、`git diff --check d9ff2a3...HEAD` 均 exit 0。
+- `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py tests/modules/analytics/` 27 passed，exit 0，218.07 秒，Starlette TestClient 棄用警告 1 則。
+
+本輪只改 AnalyticsWorkbench.tsx、上述兩個測試與本文件。App.tsx、樣式、API、後端權限、
+資料庫與 migration 均未改。測試使用合成身分，無真實提供者驗收。候選 SHA 以 handoff 和
+PR head 為準，待 Codex 獨審、同 SHA CI 與合併。VM 禁止開站，1440×900 實機、
+政策核定與完整端對端驗收仍由 UX5-KPI 於 S21.4 接回，沿用前文未完成清單。
