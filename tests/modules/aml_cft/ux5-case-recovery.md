@@ -4,6 +4,26 @@
 
 ## PR #159 獨審退修與本輪驗證
 
+### 2026-12-15 第五組觸發條件
+
+Codex 獨審 PR #159 退回 `f7b48e34062fed1649be782506c5b6d0897d8f07`，generation `a39a5036965440a6a9e6ffed6f18727c`。分支 `codex2/ux5-aml-dev`，merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含 e309951，origin/dev 為 dd11fe58。修前只加測試至 `3123d22477eaa8bb8471008299b5dc1fa6a80e30`。修後程式與測試為 `c47bfa0aa65aaf048525256923216b59a9e80415`，其後僅本文件。最終候選全 SHA 與重跑結果見 handoff。
+
+| 觸發及驗收 | 依據與修正位置 | 修前 → 修後 |
+| --- | --- | --- |
+| 待查 GET 412 v6，原鍵 POST 412 省略版號或回 null，再讀 v4 | App.tsx 的身分及路由 key、Screens.tsx 的 AmlCaseScreen.reread 與掛載讀取均由 noteVersion 提高同案下限。api.ts 的 FetchM04Api.read 保留 HTTP 412。GET 不裁定原鍵，remember 阻擋卸載後更新 | 手動及 A→B→A，調查及核決共 4 例原能確認 v4。修後 4 例皆無確認及輸入，v6 才能比較，兩次 POST 同鍵同內容、一次上傳。遲到 v9 不阻擋有效 v4 |
+| 同鍵取回 200 後自動 GET 過舊 | service.py 的 _run_command 重播無 ETag，decide_aml_case 回 BusinessClearance。Screens.tsx 的 submit 改存 confirmed，只保留租戶和版號。checkedCase 要求超過提交版且達已知案件版，含案件 ETag、調查回執及有效查原版號 | 查原 v3、v6 或 412 v6，兩種作業共 6 例原可再編輯。修後 6 例只可重試讀取，503 可重試，403 隔離，重掛有效新版才可操作。另測首送成功、重掛仍舊、後續 412 再提高下限及 clearance 高版號不影響案件 |
+| 前輪與母卡接回 | main.tsx → App.tsx → UI-10 正式表單，Vite 記憶體建置及 jsdom，僅模擬 HTTP 時序與必要回應欄位。GET 412 為契約情境。Python TestClient 沿用本目錄合成平台及正式命令 | 失聯、查原故障及舊版、原鍵只記一筆調查或核決、422、拒絕、撤權、結案、切案切身分及遲到結果均通過。未改 API、事件、migration、正式設定或外部專案。PG、實機瀏覽器、外部驗收未跑，UX5-AML 保留原驗收 |
+
+Node 22.23.5、Python 3.12。共用依賴缺 jsdom，UI 及 foundation 初次載入各 exit 1，不計重現。使用本機 jsdom 26.1.0，CommonJS 經 NODE_PATH，ESM 經工作樹 apps/node_modules 暫時連結，未改 lockfile。以下 UI 檔為 `tests/modules/aml_cft/ux5-case-recovery.test.mjs`，Python 命令前綴為 `PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider`，均零跳過。
+
+| 命令 | 執行版本與結果 | exit |
+| --- | --- | --- |
+| `node --test --test-name-pattern='unknown GET floor\|receipt waits' tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 3123d22 失敗 10、通過 1，第二項修正後 c47bfa0 提交前通過 11 | 1 → 0 |
+| `node --test --test-name-pattern='unknown GET floor\|GET 412 raises' tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 第一項修正 071bd28b9835f228f4c1958380c69d7a90792c2e 提交前通過 7 | 0 |
+| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs`、`node --test apps/admin/tests/foundation.test.mjs` | c47bfa0 分別通過 50、97 | 0 |
+| Python 前綴分別執行 `tests/modules/aml_cft/`、`qa/test_ux_v4_aml.py` | c47bfa0 分別通過 54、4，各有兩項依賴棄用警告 | 0 |
+| `npm run build --prefix apps/admin`、`git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD` | c47bfa0 通過，Vite 主檔 785.55 kB 警告 | 0 |
+
 ### 2026-12-15 第四組觸發條件
 
 Codex 獨審 PR #159 退回 `26d39669e536934ee96ede6033f394f6e8ab7d3b`，generation `acc3288be0964a03a0227a3f36832a93`。分支 `codex2/ux5-aml-dev`，merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含 e309951，origin/dev 為 dd11fe58。修前只加測試至 `9c1819c5678085fbbbd070e84744d6a79cd8d4c5`。修後程式與測試為 `ac23e32174d47ff040f960348729556e6c0ff047`，其後僅本文件，完整候選 SHA 與同版重跑見 handoff。
