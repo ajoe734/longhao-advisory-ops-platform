@@ -16,6 +16,7 @@ SIGNING_ROLE = "analyst_signer"
 PURPOSE = "analyst_report"
 CLASSIFICATION = "research_confidential"
 POLICY_VERSION = "ux4-people-synthetic-v1"
+REQUIRED_COURSES = {SIGNING_ROLE: frozenset({PURPOSE})}
 
 # The synthetic mode uses explicit, approved dates on each record. Company
 # policies for review cadence, training, declarations and delegability are TBD.
@@ -24,7 +25,7 @@ POLICY = {
     "mode": "synthetic",
     "version": POLICY_VERSION,
     "pending_company_decisions": [
-        "資格與訓練有效期", "定期職權複核週期", "個人交易申報週期",
+        "職務資格對照、訓練時數與有效期", "定期職權複核週期", "個人交易申報週期",
         "利益衝突政策與代理範圍",
     ],
 }
@@ -90,11 +91,28 @@ class Change:
 class StaffState:
     employment: str = "active"
     roles: set[str] = field(default_factory=set)
+    appointed_at: datetime | None = None
     credentials: dict[str, datetime] = field(default_factory=dict)
     training: dict[str, datetime] = field(default_factory=dict)
     reviewed_until: datetime | None = None
     grants: dict[str, Change] = field(default_factory=dict)
     delegations: dict[str, Change] = field(default_factory=dict)
+    qualification_block: str | None = None
+
+    @property
+    def signing_required(self) -> bool:
+        return SIGNING_ROLE in self.roles or bool(self.grants or self.delegations)
+
+    @property
+    def effective_roles(self) -> set[str]:
+        if self.employment != "active":
+            return set()
+        roles = self.roles.copy()
+        if self.signing_required and self.qualification_block is None:
+            roles.add(SIGNING_ROLE)
+        else:
+            roles.discard(SIGNING_ROLE)
+        return roles
 
 
 @dataclass

@@ -13,7 +13,7 @@ from longhao_platform.types import PlatformError, Principal
 
 from .inputs import FIELDS, cas, invalid, object_fields, parse_details, text, timestamp, uuid
 from .policy import (
-    CHECKERS, CLASSIFICATION, COMPLIANCE, HR_MAKERS, POLICY, PURPOSE, SIGNING_ROLE, STAFF_READERS,
+    CHECKERS, CLASSIFICATION, COMPLIANCE, HR_MAKERS, POLICY, PURPOSE, REQUIRED_COURSES, SIGNING_ROLE, STAFF_READERS,
     Change, ResearchQueue, ResearchWork, StaffIdentity, StaffState, WorkAssignment, utc_now, wire,
 )
 
@@ -44,8 +44,8 @@ class PeopleService:
             return principal
         tenant, actor = self._principal_key(principal)
         projection = self.repository.read(tenant)
-        roles, state = self._role_state(projection, tenant, actor, self.clock(), base_roles=principal.roles)
-        return replace(principal, enabled=state.employment == "active", roles=frozenset(roles))
+        state = self._role_state(projection, tenant, actor, self.clock(), base_roles=principal.roles)
+        return replace(principal, enabled=state.employment == "active", roles=frozenset(state.effective_roles))
 
     def list_staff(self, principal: Principal) -> Result:
         tenant, actor = self._staff_actor(principal)
@@ -227,29 +227,47 @@ class PeopleService:
         details = change.details
         if "valid_until" in details and timestamp(details["valid_until"], "valid_until") <= now:
             raise PlatformError(409, "PEOPLE_EXPIRED_BEFORE_APPROVAL", "有效期間已結束，請重提。")
-        if change.kind == "delegate":
-            resource = details.get("resource_id")
-            roles, grantor = self._role_state(projection, change.tenant, details["delegator_id"], now, delegate=False)
-            direct = grantor.employment == "active" and (
-                SIGNING_ROLE in grantor.roles or any(g.details.get("resource_id") in {None, resource}
-                                                   for g in grantor.grants.values())
-            )
-            until = timestamp(details["valid_until"], "valid_until")
-            covering_grant = any(g.details.get("resource_id") in {None, resource}
-                                 and timestamp(g.details["valid_until"], "valid_until") >= until
-                                 for g in grantor.grants.values())
-            if (SIGNING_ROLE not in roles or not direct or self._qualification_denial(grantor, now)
-                    or (SIGNING_ROLE not in grantor.roles and not covering_grant)):
-                raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權或有效期限不足。")
+        if change.kind == "delegate" and not self._can_delegate(projection, change, now):
+            raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權或有效期限不足。")
         if change.kind == "clear_conflict":
             original = projection.changes.get(details["disclosure_id"])
             if not original or original.staff_id != change.staff_id or original.kind not in SELF_REPORTS:
                 raise PlatformError(404, "PEOPLE_DISCLOSURE_NOT_FOUND", "找不到同一人的原始申報。")
 
-    def _role_state(self, projection: Projection, tenant: str, actor: str, now: datetime, *, delegate=True, base_roles=None) -> tuple[set[str], StaffState]:
+    @staticmethod
+    def _covers(change: Change, resource: str | None) -> bool:
+        details = change.details
+        return (details["role"] == SIGNING_ROLE and details["purpose"] == PURPOSE
+                and details["classification"] == CLASSIFICATION and details.get("resource_id") in {None, resource})
+
+    def _can_delegate(self, projection: Projection, change: Change, now: datetime) -> bool:
+        """Both approval and use require the original, still-live direct authority."""
+        details = change.details
+        origin = self._role_state(projection, change.tenant, details["delegator_id"], now, delegate=False)
+        if SIGNING_ROLE not in origin.effective_roles:
+            return False
+        # Rehire, transfer or a new grant cannot revive an earlier delegation.
+        approved_at = change.decided_at or now
+        if SIGNING_ROLE in origin.roles:
+            return origin.appointed_at is None or origin.appointed_at <= approved_at
+        end = timestamp(details["valid_until"], "valid_until")
+        return any(
+            self._covers(grant, details.get("resource_id")) and self._effective_at(grant) <= approved_at
+            and timestamp(grant.details["valid_until"], "valid_until") >= end
+            for grant in origin.grants.values()
+        )
+
+    def _role_state(
+        self, projection: Projection, tenant: str, actor: str, now: datetime, *,
+        delegate: bool = True, base_roles: frozenset[str] | None = None, credential_id: str | None = None,
+    ) -> StaffState:
         identity = self.identities.get((tenant, actor))
-        state = (StaffState(roles=set(identity.principal.roles if base_roles is None else base_roles))
-                 if identity and identity.principal.enabled else StaffState(employment="unknown"))
+        if not identity or not identity.principal.enabled:
+            return StaffState(employment="unknown")
+        # A recheck may receive an already expanded principal. Never treat its
+        # temporary authorities as independent directory appointments.
+        roles = identity.principal.roles
+        state = StaffState(roles=set(roles if base_roles is None else roles & base_roles))
         relevant = (change for change in self._staff_changes(projection, actor) if change.state == "approved"
                     and self._effective_at(change) <= now)
         current = sorted(relevant, key=lambda item: (self._effective_at(item), item.decided_at, item.id))
@@ -260,6 +278,7 @@ class PeopleService:
                     continue
                 state.employment = "departed" if change.kind == "departure" else "active"
                 state.roles = set(payload.get("roles", []))
+                state.appointed_at = self._effective_at(change)
                 state.grants.clear()
                 state.delegations.clear()
                 state.reviewed_until = None
@@ -284,40 +303,26 @@ class PeopleService:
                 state.reviewed_until = timestamp(payload["review_due_at"], "review_due_at")
 
         state.grants = {key: item for key, item in state.grants.items() if now < timestamp(item.details["valid_until"], "valid_until")}
-        eligible_delegations = {}
-        if delegate and state.employment == "active":
-            for key, item in state.delegations.items():
-                payload = item.details
-                if now >= timestamp(payload["valid_until"], "valid_until"):
-                    continue
-                _, origin = self._role_state(projection, tenant, payload["delegator_id"], now, delegate=False)
-                if origin.employment == "active" and not self._qualification_denial(origin, now) and (
-                    SIGNING_ROLE in origin.roles or any(g.details.get("resource_id") in {None, payload.get("resource_id")}
-                                                       for g in origin.grants.values())
-                ):
-                    eligible_delegations[key] = item
-        state.delegations = eligible_delegations
-        expanded = state.roles | {g.details["role"] for g in (*state.grants.values(), *state.delegations.values())}
-        if SIGNING_ROLE in expanded and self._qualification_denial(state, now):
-            expanded.discard(SIGNING_ROLE)
-        return expanded if state.employment == "active" else set(), state
+        state.delegations = {
+            key: item for key, item in state.delegations.items()
+            if delegate and state.employment == "active" and now < timestamp(item.details["valid_until"], "valid_until")
+            and self._can_delegate(projection, item, now)
+        }
+        if state.signing_required:
+            state.qualification_block = self._qualification_denial(state, now, credential_id)
+        return state
 
     def _signing_denial(self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now, *, check_assignment=True):
         if purpose != PURPOSE or classification != CLASSIFICATION:
             return "PEOPLE_SCOPE_DENIED"
-        _, state = self._role_state(projection, tenant, actor, now)
+        state = self._role_state(projection, tenant, actor, now, credential_id=credential_id)
         if state.employment != "active":
             return "PEOPLE_EMPLOYMENT_INACTIVE"
         grants = (*state.grants.values(), *state.delegations.values())
-        if SIGNING_ROLE not in state.roles and not any(
-            change.details.get("resource_id") in {None, resource}
-            and change.details["purpose"] == purpose and change.details["classification"] == classification
-            for change in grants
-        ):
+        if SIGNING_ROLE not in state.roles and not any(self._covers(change, resource) for change in grants):
             return "PEOPLE_ROLE_OUT_OF_SCOPE"
-        blocked = self._qualification_denial(state, now, credential_id)
-        if blocked:
-            return blocked
+        if state.qualification_block:
+            return state.qualification_block
         events = self._staff_changes(projection, actor)
         cleared = {change.details["disclosure_id"] for change in events if change.kind == "clear_conflict"
                    and change.state == "approved" and self._effective_at(change) <= now}
@@ -336,7 +341,8 @@ class PeopleService:
         valid = {identifier for identifier, until in state.credentials.items() if now < until}
         if not valid or (credential_id is not None and credential_id not in valid):
             return "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"
-        if state.training.get(PURPOSE, now) <= now:
+        courses = REQUIRED_COURSES.get(SIGNING_ROLE)
+        if not courses or any(state.training.get(course, now) <= now for course in courses):
             return "PEOPLE_TRAINING_EXPIRED_OR_MISSING"
         if state.reviewed_until is None:
             return "PEOPLE_ACCESS_REVIEW_MISSING"
@@ -385,11 +391,16 @@ class PeopleService:
         identity = self.identities.get((tenant, actor))
         if not identity:
             raise PlatformError(404, "PEOPLE_STAFF_NOT_FOUND", "找不到人員。")
-        roles, state = self._role_state(projection, tenant, actor, now)
+        state = self._role_state(projection, tenant, actor, now)
+        roles = state.effective_roles
+        # The HR directory also shows the original job before any qualification
+        # records exist. This does not issue that role to the bearer.
+        if not state.credentials and not state.training and state.reviewed_until is None:
+            roles = state.roles
         return {
             "staff_id": actor, "name": identity.name, "employment": state.employment,
             "roles": sorted(roles), "revision": projection.revisions.get(actor, 1),
-            "qualification_required": SIGNING_ROLE in roles, "review_due_at": wire(state.reviewed_until),
+            "qualification_required": state.signing_required, "review_due_at": wire(state.reviewed_until),
         }
 
     def _staff_changes(self, projection: Projection, actor: str) -> list[Change]:
