@@ -4,6 +4,27 @@
 
 ## PR #159 獨審退修與本輪驗證
 
+### 2026-12-15 第四組觸發條件
+
+Codex 獨審 PR #159 退回 `26d39669e536934ee96ede6033f394f6e8ab7d3b`，generation `acc3288be0964a03a0227a3f36832a93`。分支 `codex2/ux5-aml-dev`，merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含 e309951，origin/dev 為 dd11fe58。修前只加測試至 `9c1819c5678085fbbbd070e84744d6a79cd8d4c5`。修後程式與測試為 `ac23e32174d47ff040f960348729556e6c0ff047`，其後僅本文件，完整候選 SHA 與同版重跑見 handoff。
+
+| 退修觸發與驗收 | 正式路徑與修正邊界 | 修前 → 修後 |
+| --- | --- | --- |
+| 1 未結案撤權後查原與重送 | UI-10 main.tsx → App → Screens.tsx AmlCaseScreen。CaseCommand 留原 operation，依 AmlWorkbench 的 isAllowed 核對當次 allowed_actions。按鈕與 submit 均檢查。沿 service.py 的 _CASE_RESOLVED 保留已結案原鍵查回執，後端仍核權 | escalate 後無操作、request_information 後僅可調查、403 切案返回僅可核決，原均實發第二筆 POST → 撤權只可查原，新送鎖定。恢復原權或 cleared 無新操作時沿用原 URL、body、鍵與 If-Match，只上傳一次。607f6b57c03501015215ef1eaa2341d6a61a7383 窄測 receipt authority 4/4 |
+| 2 衝突中 GET 412 提高版號 | OpenAPI GET Error412，FetchM04Api.read 已解析 current_version。AmlCaseScreen.reread 保留原比較，useLayoutEffect 僅從有效掛載的讀取結果提升門檻，checkedCase 擋舊版 | v3 POST 412 v4 → 手動重讀或切案返回 GET 412 v6 → GET v4 原均可確認。修後兩路 v4 均無確認與表單，續收缺版號 412 仍保留 v6，讀到 v6 才開放確認，只有首次上傳與 POST。卸載後遲到 200 或 412 v9 均未污染現案。ac23e32 窄測 GET 412、late conflict 4/4 |
+| 原驗收與隔離 | 下節前輪各項保留。正式 UI 以 Vite 記憶體建置與 jsdom 操作，僅 HTTP 合成，GET 412 為契約情境。Python 沿既有合成平台驗證實際命令路徑 | 失聯、查原失敗、舊版、同鍵不重複調查或核決、切案、切身分與受限內容回歸均過。未改 API、事件、migration、正式設定或外部專案 |
+
+Node 22.23.5。初次缺 jsdom，沿前輪 npm install 命令於隔離工作樹安裝 67 套件，未改 lockfile。初探手動重讀等待不足，改等錯誤畫面後以 9c1819c 重現。下列 Node 測試檔均為 `tests/modules/aml_cft/ux5-case-recovery.test.mjs`，零跳過。
+
+| 命令 | 結果 |
+| --- | --- |
+| `node --test --test-name-pattern='receipt authority\|GET 412' tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 修前 1 過、5 敗，exit 1。分別以 `receipt authority`、`GET 412\|late conflict` 窄測修後各 exit 0 |
+| `git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD`、`node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | ac23e32 各 exit 0，37/37 |
+| `PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider` 分別接 `tests/modules/aml_cft/`、`qa/test_ux_v4_aml.py` | ac23e32 各 exit 0，54/54、4/4，各兩則警告，零跳過 |
+| `npm run build --prefix apps/admin` | ac23e32 exit 0，主檔 784.84 kB 大小警告 |
+
+待 Codex 獨審與 GitHub bus 同候選 CI、合併。VM 未啟動服務，未跑 PG、實機瀏覽器或外部驗收。UX5-AML 原交付與驗收照首段保留。
+
 ### 2026-12-15 第三組觸發條件
 
 Codex 獨審 PR #159 退回 `40d4f31f104961a6fa7c5eb9d86e218dc292c8e8`，generation `43089d2d1e9343979758517bbdb40210`。Codex2 在原分支 `codex2/ux5-aml-dev` 續修。merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含指定 e309951，fetch 後 origin/dev 為 `dd11fe58e77778240cc093e7c769a619aa285a19`，無六檔重疊。修前只補測試至 `7d9ce04531ef9d7feee70b76138de956fe9391fc`，修後程式與測試為 `92c12b66c47507604d7846ab5c2232eefac102f2`。其後只改本文件，完整候選 SHA 與同版重跑結果見本卡 handoff。
