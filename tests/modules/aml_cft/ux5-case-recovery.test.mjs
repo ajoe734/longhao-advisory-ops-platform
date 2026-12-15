@@ -723,3 +723,84 @@ test("a late conflict read from an unmounted route cannot advance the live compa
   assert.match(ui.text(), /原送出版本 3，目前版本 4/);
   assert.ok(ui.button("確認差異並使用新版"));
 });
+
+for (const mode of ["investigation", "decision", "denied re-entry", "resolved"]) {
+  test(`receipt authority after reread: ${mode}`, async t => {
+    const review = mode === "decision" || mode === "resolved";
+    const original = review ? ["decide_aml_case"] : ["add_aml_case_action"];
+    let current = baseCase("case-1", { state: review ? "escalated" : "open", allowed_actions: original });
+    const commands = [];
+    const ui = await mount(t, req => {
+      if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+      if (req.method === "GET") return current ? Response.json(current) : problem(403);
+      commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+      if (commands.length === 1) throw new TypeError("lost receipt");
+      return Response.json(current, { headers: { "Idempotency-Replayed": "true" } });
+    }, { as: review ? "supervisor" : "officer" });
+    await until(() => ui.find("input"));
+    if (!review) ui.chooseInvestigation("escalate");
+    ui.fillReason("合成授權測試");
+    ui.button(review ? (mode === "resolved" ? "核定解除" : "退回補正") : "送出調查作業").click();
+    await until(() => ui.button("查原案件"));
+    const updated = { ...current, version: 4,
+      state: mode === "resolved" ? "cleared" : review ? "under_review" : "escalated",
+      allowed_actions: mode === "decision" ? ["add_aml_case_action"] :
+        mode === "denied re-entry" ? ["decide_aml_case"] : [] };
+    current = mode === "denied re-entry" ? null : updated;
+    ui.button("查原案件").click();
+    if (!current) {
+      await until(() => ui.text().includes("無權限"));
+      current = updated;
+      await returnToCase(ui);
+    }
+    await until(() => ui.text().includes("版本 4") && ui.button("查原案件"));
+    if (mode !== "resolved") {
+      ui.button("重送原請求")?.click();
+      await delay(20);
+      assert.equal(commands.length, 1);
+      assert.ok(!ui.button("重送原請求"));
+      assert.ok(!ui.find("input") || ui.find("input").disabled);
+      current = { ...updated, allowed_actions: original };
+      ui.button("查原案件").click();
+    }
+    await until(() => ui.button("重送原請求"));
+    ui.button("重送原請求").click();
+    await until(() => ui.text().includes("作業已記錄"));
+    assert.deepEqual(commands, [commands[0], commands[0]]);
+    assert.equal(ui.evidencePosts().length, 1);
+  });
+}
+
+for (const route of ["manual", "mount"]) {
+  test(`GET 412 raises conflict minimum on ${route} and missing versions preserve it`, async t => {
+    let reads = 0;
+    const ui = await mount(t, req => {
+      if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+      if (req.method === "POST") return Response.json({ current_version: 4 }, { status: 412 });
+      if (++reads === 2) return Response.json({ current_version: 6 }, { status: 412 });
+      if (reads === 4) return problem(412);
+      return Response.json(baseCase("case-1", { version: reads === 1 ? 3 : reads === 3 ? 4 : 6 }));
+    });
+    await submitInvestigation(ui);
+    const reload = () => ui.button("重載並檢視差異") ?? ui.button("重試");
+    await until(() => reload());
+    if (route === "mount") {
+      ui.window.location.hash = "/aml/cases/case-2";
+      await until(() => ui.text().includes("案件 case-2"));
+      ui.window.location.hash = "/aml/cases/case-1";
+    } else reload().click();
+    await until(() => ui.button("重試") || ui.text().includes("重讀案件失敗"));
+    reload().click();
+    await until(() => ui.text().includes("尚未取得") || ui.button("確認差異並使用新版"));
+    assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
+    assert.match(ui.text(), /版本 3.*目前版本：6/);
+    reload().click();
+    await until(() => reads === 4 && ui.text().includes("重讀案件失敗"));
+    assert.match(ui.text(), /目前版本：6/);
+    reload().click();
+    await until(() => ui.button("確認差異並使用新版"));
+    assert.match(ui.text(), /原送出版本 3，目前版本 6/);
+    assert.equal(ui.posts().length, 1);
+    assert.equal(ui.evidencePosts().length, 1);
+  });
+}
