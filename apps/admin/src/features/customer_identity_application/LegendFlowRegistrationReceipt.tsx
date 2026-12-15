@@ -101,16 +101,16 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   state: ViewState<Receipt>;
   onReload: () => void;
   onRequestCorrection: RequestCorrection;
-  onOpenMerge: (mergeCaseId: string) => void;
+  onOpenMerge: (mergeCaseId: string | null) => void;
 }) {
   const { review, outcome, previous, accept } = useReview(state);
   const drafts = useContext(Drafts);
   const select = useContext(ReceiptContext)?.select;
   const active = state.kind === "ready" && outcome?.kind !== "denied" ? state.value : null;
   useLayoutEffect(() => {
-    select?.(active);
+    select?.(active ? { row: active, close: () => onOpenMerge(null) } : null);
     return () => select?.(null);
-  }, [active, select]);
+  }, [active, select, onOpenMerge]);
 
   if (state.kind === "loading") return <StatePanel kind="loading" title="載入網站註冊收件" />;
   if (state.kind === "denied" || outcome?.kind === "denied") return <StatePanel kind="denied"

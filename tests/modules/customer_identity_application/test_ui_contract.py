@@ -332,6 +332,8 @@ def test_merge_review_denied_or_revoked_cannot_decide(admin_bundle):
     button("開啟合併覆核 " + merge.id).click();
     await until(() => text().includes(merge.target_customer_id));
     assert.ok(!button("核准合併") && !button("送出身分判定"));
+    button("關閉覆核").click();
+    await until(() => !find("dialog[open]"));
     readStatus = 403;
     button("查來源證據").click();
     await until(() => find('[data-state="denied"]'));

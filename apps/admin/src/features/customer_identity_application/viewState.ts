@@ -24,9 +24,10 @@ export function localTime(value?: string | null) {
   return value ? new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false }) + "（台北）" : "未提供";
 }
 
+export type ActiveReceipt = { row: LegendFlowRegistration; close: () => void };
 export const ReceiptContext = createContext<{
-  receipt: LegendFlowRegistration | null;
-  select: (receipt: LegendFlowRegistration | null) => void;
+  receipt: ActiveReceipt | null;
+  select: (receipt: ActiveReceipt | null) => void;
 } | null>(null);
 
 const noSubscription = () => () => {};

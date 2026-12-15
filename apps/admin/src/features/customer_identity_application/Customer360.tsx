@@ -1,7 +1,7 @@
 import { type ReactNode, useState } from "react";
-import type { Customer360 as Customer360Model, LegendFlowRegistration, SourceSlice, ViewState } from "./types";
+import type { Customer360 as Customer360Model, SourceSlice, ViewState } from "./types";
 import { StatePanel } from "../../shell/states";
-import { isAllowed, localTime, ReceiptContext } from "./viewState";
+import { isAllowed, localTime, ReceiptContext, type ActiveReceipt } from "./viewState";
 
 const sourceLabel: Record<string, string> = {
   contracts: "契約與權益", profile: "投資 Profile", portfolios: "Portfolio", signals: "訊號與研究交付",
@@ -51,7 +51,7 @@ export function Customer360({
   registrationPanel?: ReactNode;
 }) {
   const [selectedSource, setSelectedSource] = useState<string | null>(null);
-  const [receipt, select] = useState<LegendFlowRegistration | null>(null);
+  const [receipt, select] = useState<ActiveReceipt | null>(null);
   if (state.kind === "loading") return <StatePanel kind="loading" title="載入客戶 360" />;
   if (state.kind === "denied") return <StatePanel kind="denied" title="無權限查看客戶資料" reference={state.correlationId ?? "契約營運"} />;
   if (state.kind === "error") return <StatePanel kind="failed" title="客戶資料載入失敗" reference={state.problem.correlation_id} retry={onReload} />;
