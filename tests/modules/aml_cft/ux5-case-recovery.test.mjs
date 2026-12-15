@@ -306,7 +306,7 @@ test("review replay preserves the full request after a risk change", async t => 
       current = { ...current, version: 4, risk_level: "high" };
       throw new TypeError("lost decision receipt");
     }
-    return Response.json({ status: "cleared" }, { headers: { "Idempotency-Replayed": "true" } });
+    return Response.json(clearance(2), { headers: { "Idempotency-Replayed": "true" } });
   }, { as: "supervisor" });
   await until(() => ui.button("核定解除"));
   ui.fillReason("合成核定");
@@ -333,7 +333,7 @@ test("412 after an unknown result compares the submitted snapshot and blocks sta
       if (reloads === 4) return problem(503);
       return Response.json(baseCase("case-1", { version }));
     }
-    if (request.headers.get("If-Match") === '"4"') return Response.json({});
+    if (request.headers.get("If-Match") === '"4"') return Response.json(baseCase("case-1", { version: 5 }));
     if (version === 3) {
       version = 4;
       throw new TypeError("response lost");
@@ -410,7 +410,7 @@ for (const review of [false, true]) {
       }
       if (commands.length === 2) return Response.json({ status: 422, retryable: false,
         code: "evidence_not_found", detail: "證據不存在" }, { status: 422 });
-      return Response.json(current, { headers: { "Idempotency-Replayed": "true" } });
+      return Response.json(review ? clearance(2) : current, { headers: { "Idempotency-Replayed": "true" } });
     }, { as: review ? "supervisor" : "officer" });
     const action = review ? "核定解除" : "送出調查作業";
     await until(() => ui.button(action));
@@ -611,7 +611,7 @@ for (const replay of [false, true]) {
         if (req.method === "GET") return Response.json(baseCase("case-1", { version }));
         posts++;
         if (replay && posts === 1) throw new TypeError("response lost");
-        if (version === 4) return Response.json({});
+        if (version === 4) return Response.json(baseCase("case-1", { version: 5 }));
         return Response.json({ type: "about:blank", title: "Conflict", status: 412, code: "stale_version",
           correlation_id: "3570184e-e1c3-41ae-a07b-31c9ab17b77e", retryable: false, current_version }, { status: 412 });
       });
@@ -738,7 +738,7 @@ for (const mode of ["investigation", "decision", "denied re-entry", "resolved"])
       if (req.method === "GET") return current ? Response.json(current) : problem(403);
       commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
       if (commands.length === 1) throw new TypeError("lost receipt");
-      return Response.json(current, { headers: { "Idempotency-Replayed": "true" } });
+      return Response.json(review ? clearance(2) : current, { headers: { "Idempotency-Replayed": "true" } });
     }, { as: review ? "supervisor" : "officer" });
     await until(() => ui.find("input"));
     if (!review) ui.chooseInvestigation("escalate");
@@ -869,7 +869,7 @@ for (const review of [false, true]) {
         if (n === 4) return problem(503);
         if (n === 5) return problem(403);
         return Response.json(snapshot(n === 3 ? minimum - 1 : minimum));
-      }, snapshot => Response.json(review ? { version: 9 } : snapshot(4), { headers: { "Idempotency-Replayed": "true" } }));
+      }, snapshot => Response.json(review ? clearance(9) : snapshot(4), { headers: { "Idempotency-Replayed": "true" } }));
       ui.button("查原案件").click();
       await until(() => /重讀案件失敗|原請求結果仍未確認/.test(ui.text()));
       ui.button("重送原請求").click();
@@ -914,7 +914,7 @@ for (const review of [false, true]) {
     const ui = await mount(t, req => {
       if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
       if (req.method === "POST") return review
-        ? Response.json({ version: 11 }, { headers: { ETag: '"6"' } }) : Response.json(snapshot(6));
+        ? Response.json(clearance(11), { headers: { ETag: '"6"' } }) : Response.json(snapshot(6));
       reads++;
       if (reads === 4) return versionConflict(8);
       return Response.json(snapshot([0, 3, 3, 5, 0, 6, 8][reads]));
@@ -967,7 +967,7 @@ for (const review of [false, true]) {
         }
         commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
         if (commands.length === 1) throw new TypeError("lost after commit");
-        return Response.json(review ? { version: 10 } : partialCase(snapshot(4), details),
+        return Response.json(review ? clearance(10) : partialCase(snapshot(4), details),
           { headers: { "Idempotency-Replayed": "true" } });
       }, { as: review ? "supervisor" : "officer" });
       await send(ui);
@@ -1059,7 +1059,7 @@ for (const review of [false, true]) {
     const ui = await mount(t, req => {
       if (req.method === "POST") {
         posts++;
-        return Response.json({ version: review ? 10 : 5 }, { headers: { ETag: '"5"' } });
+        return Response.json(review ? clearance(10) : snapshot(5), { headers: { ETag: '"5"' } });
       }
       const value = baseCase("case-1", { version: [4, 3, 4, 6, 5, 6][reads++],
         state: review ? "escalated" : "open", allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
@@ -1089,7 +1089,7 @@ for (const review of [false, true]) {
       if (n === 2) return Response.json(partialCase(snapshot(6), details));
       if (n === 3) return Response.json({ ...snapshot(6), allowed_actions: [] });
       return Response.json(snapshot(n === 4 ? 6 : 7));
-    }, () => Response.json({ version: 7 }));
+    }, () => Response.json(review ? clearance(7) : baseCase("case-1", { version: 7 })));
     ui.window.location.hash = "/aml/cases/case-2";
     await until(() => ui.text().includes("案件 case-2"));
     ui.window.location.hash = "/aml/cases/case-1";
@@ -1105,4 +1105,180 @@ for (const review of [false, true]) {
     assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
     assert.equal(ui.evidencePosts().length, 1);
   });
+}
+
+function clearance(version) {
+  return { id: "clearance-1", version, tenant_id: "tenant-1", customer_id: "customer-1", application_id: "application-1",
+    created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z", allowed_actions: [],
+    policy_version: "synthetic", decision: "pending", decided_at: null, expires_at: null };
+}
+
+for (const review of [false, true]) {
+  const original = review ? 4 : 3;
+  const action = review ? "退回補正" : "送出調查作業";
+  const snapshot = version => baseCase("case-1", { version, state: review ? "escalated" : "under_review",
+    allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
+  const receipt = () => review ? clearance(12) : partialCase(snapshot(4), [...details, "policy_status"]);
+  const replay = value => Response.json(value, { headers: { "Idempotency-Replayed": "true" } });
+  const send = ui => {
+    if (!review) ui.chooseInvestigation("escalate");
+    ui.fillReason("合成復原");
+    ui.button(action).click();
+  };
+  async function open(t, read, post) {
+    const commands = [];
+    let reads = 0;
+    const ui = await mount(t, req => {
+      if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+      if (req.method === "GET") return read(++reads);
+      commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+      return post(commands.length);
+    }, { as: review ? "supervisor" : "officer" });
+    await until(() => ui.find("input") || ui.button("重試"));
+    return { ...ui, commands };
+  }
+  const lost = () => { throw new TypeError("lost receipt"); };
+  const readCase = n => Response.json(snapshot(n === 1 ? original : 6));
+  async function query(ui) {
+    send(ui);
+    await until(() => ui.button("查原案件"));
+    ui.button("查原案件").click();
+    await until(() => ui.text().includes("版本 6") && ui.button("重送原請求"));
+  }
+  async function tryNew(ui) {
+    if (ui.find("input") && !ui.find("input").disabled) send(ui);
+    await delay(25);
+  }
+
+  for (const mode of ["other case", "correct", "lost", "403"]) {
+    test(`review matrix receipt ${mode}, review=${review}`, async t => {
+      const other = { ...receipt(), id: "case-2", application_id: "PRIVATE-B", customer_id: "customer-2" };
+      const ui = await open(t, readCase, n => {
+        if (n === 1 || mode === "lost") return lost();
+        if (mode === "403") return problem(403);
+        return replay(mode === "other case" && n === 2 ? other : receipt());
+      });
+      await query(ui);
+      ui.button("重送原請求").click();
+      await until(() => ui.commands.length === 2 && /作業已記錄|結果尚未確認|無權限/.test(ui.text()));
+      assert.doesNotMatch(ui.text(), /PRIVATE-B/);
+      if (mode === "403") {
+        assert.match(ui.text(), /無權限/);
+        assert.ok(!ui.find("input") && !ui.button("重送原請求"));
+      } else if (mode === "correct") {
+        await until(() => ui.find("input") && !ui.find("input").disabled);
+        assert.match(ui.text(), /作業已記錄/);
+      } else {
+        await tryNew(ui);
+        assert.equal(ui.commands.length, 2);
+        assert.doesNotMatch(ui.text(), /作業已記錄/);
+        assert.ok(ui.button("重送原請求"));
+        if (mode === "other case") {
+          ui.button("重送原請求").click();
+          await until(() => ui.text().includes("作業已記錄"));
+        }
+      }
+      assert.deepEqual(ui.commands, Array(mode === "other case" ? 3 : 2).fill(ui.commands[0]));
+      assert.equal(ui.evidencePosts().length, 1);
+    });
+  }
+
+  for (const mode of ["initial", "query", "422"]) {
+    test(`review matrix status ${mode}, review=${review}`, async t => {
+      const ui = await open(t, readCase, mode === "422" ? () => problem(422) : lost);
+      if (mode === "query") await query(ui);
+      else send(ui);
+      await until(() => ui.button("查原案件") || ui.text().includes("操作失敗"));
+      if (mode === "422") {
+        assert.match(ui.text(), /操作失敗/);
+        assert.ok(!ui.button("重送原請求"));
+      } else {
+        assert.match(ui.text(), /未確認/);
+        assert.doesNotMatch(ui.text(), /操作失敗/);
+      }
+    });
+  }
+
+  for (const route of ["initial", "conflict", "success", "partial", "partial reentry"]) {
+    for (const stale of [true, false]) {
+      test(`review matrix floor ${route}, stale=${stale}, review=${review}`, async t => {
+        let returning = false;
+        const ui = await open(t, n => {
+          if (returning) return Response.json(snapshot(stale ? original : 6));
+          if (route === "initial") return versionConflict(6);
+          if (route.startsWith("partial")) return n === 1
+            ? Response.json(partialCase(snapshot(original), ["actions"])) : versionConflict(6);
+          return readCase(n);
+        }, n => {
+          if (returning) return problem(422);
+          if (route === "conflict") return versionConflict(6);
+          return n === 1 ? lost() : replay(receipt());
+        });
+        if (route.startsWith("partial")) {
+          ui.button("重試").click();
+          await until(() => ui.text().includes("讀取失敗"));
+        } else if (route === "conflict") {
+          send(ui);
+          await until(() => ui.button("重載並檢視差異"));
+          ui.button("重載並檢視差異").click();
+          await until(() => ui.button("確認差異並使用新版"));
+          ui.button("確認差異並使用新版").click();
+        } else if (route === "success") {
+          send(ui);
+          await until(() => ui.button("重送原請求"));
+          ui.button("重送原請求").click();
+          await until(() => ui.text().includes("作業已記錄"));
+        }
+        const posts = ui.commands.length;
+        const uploads = ui.evidencePosts().length;
+        if (!ui.button("重試")) await until(() => ui.find("input") && !ui.find("input").disabled);
+        returning = true;
+        if (route === "initial" || route === "partial") ui.button("重試").click();
+        else {
+          ui.window.location.hash = "/aml/cases/case-2";
+          await until(() => ui.text().includes("案件 case-2"));
+          ui.window.location.hash = "/aml/cases/case-1";
+        }
+        await until(() => /尚未讀到|案件 case-1/.test(ui.text()));
+        await tryNew(ui);
+        assert.equal(ui.evidencePosts().length, uploads + Number(!stale));
+        assert.equal(ui.commands.length, posts + Number(!stale));
+        if (stale) assert.ok(ui.button("重試") && !ui.find("input") && !ui.button("確認差異並使用新版"));
+        else assert.equal(ui.commands.at(-1)[3], '"6"');
+      });
+    }
+  }
+
+  for (const mode of ["identity", "late", "revoked", "tenant", "case"]) {
+    test(`review matrix isolation ${mode}, review=${review}`, async t => {
+      const late = Promise.withResolvers();
+      const ui = await open(t, n => {
+        if (n === 1) return readCase(n);
+        if (mode === "identity") return Response.json(snapshot(2));
+        if (mode === "late") return n === 2 ? late.promise : readCase(n);
+        if (mode === "revoked") return Response.json({ ...snapshot(6), allowed_actions: [] });
+        return Response.json({ ...snapshot(9), [mode === "tenant" ? "tenant_id" : "id"]: "PRIVATE" });
+      }, lost);
+      send(ui);
+      await until(() => ui.button("查原案件"));
+      if (mode === "identity") {
+        const select = ui.window.document.querySelector(".identity select");
+        select.value = review ? "officer" : "supervisor";
+        select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+        await until(() => ui.text().includes("版本 2"));
+      } else {
+        ui.button("查原案件").click();
+        if (mode === "late") {
+          await until(() => ui.gets().length === 2);
+          await returnToCase(ui);
+          late.resolve(versionConflict(99));
+          await delay(25);
+          assert.ok(ui.button("重送原請求"));
+        } else await until(() => /無權限|版本 6/.test(ui.text()));
+      }
+      if (mode !== "late") assert.ok(!ui.button("重送原請求"));
+      assert.doesNotMatch(ui.text(), /PRIVATE|作業已記錄/);
+      assert.equal(ui.commands.length, 1);
+    });
+  }
 }
