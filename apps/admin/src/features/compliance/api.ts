@@ -25,7 +25,7 @@ export type Use = Pick<Variant, "revision" | "revision_sha256" | "purpose" | "au
   cost_twd_cents: number; opportunities: number; conversions: number; mode: "synthetic";
 };
 export type Material = {
-  id: string; version: number; effective_revision: number | null; versions: Variant[]; uses: Use[]; allowed_actions: string[];
+  id: string; tenant_id: string; created_by: string; version: number; effective_revision: number | null; versions: Variant[]; uses: Use[]; allowed_actions: string[];
   metrics_by_source: Array<{
     source_ref: string; uses: number; first_used_at: string; last_used_at: string; cost_twd_cents: number;
     opportunities: number; conversions: number; conversion_rate_bps: number | null; cost_per_conversion_twd_cents: number | null;
@@ -64,26 +64,47 @@ const problems: Record<string, string> = {
   COMPLIANCE_EVIDENCE_UNAVAILABLE: "找不到可使用的合成證據，請確認資料分級。",
   COMPLIANCE_EVIDENCE_PROVIDER_UNAVAILABLE: "合成證據服務目前不可用。",
 };
-async function unpack<T>(response: Response): Promise<T> {
-  if (response.ok) return response.json() as Promise<T>;
-  const error = await response.json().catch(() => ({})) as { code?: string; detail?: string; correlation_id?: string };
-  const code = error.code ?? String(response.status);
-  const message = problems[code] ?? (typeof error.detail === "string" && error.detail ? error.detail : code);
-  throw new Error(error.correlation_id ? `${message}（${error.correlation_id}）` : message);
+export class ComplianceError extends Error {
+  constructor(readonly status: number, readonly code: string, readonly reference: string) {
+    const message = problems[code] ?? `無法完成操作（HTTP ${status}）`;
+    super(reference ? `${message}（${reference}）` : message);
+  }
 }
 
+export function denied(error: unknown) {
+  return error instanceof ComplianceError && [401, 403, 404].includes(error.status);
+}
+
+async function unpack<T>(response: Response): Promise<T> {
+  const value = await response.json().catch(() => null);
+  if (response.ok && response.status !== 202 && value !== null) return value as T;
+  // A proxy can return an empty/non-JSON 412 or 403. Keep the HTTP status,
+  // and never display raw transport errors or a server's request echo.
+  throw new ComplianceError(response.status, value?.code ?? "",
+    response.headers.get("X-Correlation-Id") ?? value?.correlation_id ?? "");
+}
+
+// App memoizes authorizedFetch for one identity. Keep that boundary across
+// route remounts without copying credentials or using browser storage.
+const sessions = new WeakMap<typeof fetch, object>();
+
 export class ComplianceApi {
-  constructor(private readonly fetcher: typeof fetch) {}
+  readonly session: object;
+
+  constructor(private readonly fetcher: typeof fetch) {
+    this.session = sessions.get(fetcher) ?? {};
+    sessions.set(fetcher, this.session);
+  }
 
   get<T>(path: string, signal?: AbortSignal) {
     return this.fetcher(`/api/v1/compliance${path}`, { signal }).then(unpack<T>);
   }
 
-  post<T>(path: string, data: object, key: string, version?: number) {
+  post<T>(path: string, body: string, key: string, version?: number) {
     const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
     if (version !== undefined) headers["If-Match"] = `"${version}"`;
     return this.fetcher(`/api/v1/compliance${path}`, {
-      method: "POST", headers, body: JSON.stringify(data),
+      method: "POST", headers, body,
     }).then(unpack<T>);
   }
 
