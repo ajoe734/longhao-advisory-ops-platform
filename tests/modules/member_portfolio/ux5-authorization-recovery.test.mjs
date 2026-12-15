@@ -1102,7 +1102,7 @@ test("MEMBER_WORKSPACE_NOT_FOUND on a non-withdrawal resend (e.g. the entitlemen
       () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // initial open
       // The read-permission gate the ambiguous-404 came through applies to a
       // plain GET too (same `_record` check) -- the entitlement really is
-      // suspended right now, so this auto-triggered refresh 404s as well.
+      // suspended right now, so a manual read also returns 404.
       () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404),
       () => ok(workspace(4, AUTHORIZED, { ...base, adoption_reports: [{ id: "rep-1", decision_id: "d1", publication_id: "pub1", adoption: "adopted", report_version_id: "rv1", research_kind: "shared", recorded_at: "2026-11-01T00:20:00Z", authorization_version: 1, execution_evidence: null }] })),
     ],
@@ -1128,7 +1128,9 @@ test("MEMBER_WORKSPACE_NOT_FOUND on a non-withdrawal resend (e.g. the entitlemen
   // from before must be cleared immediately -- not left showing as current
   // until the user happens to click a separate manual reread -- while the
   // resend banner (the command identifier) stays right alongside it.
-  await until(() => calls.detail === 2, "an ambiguous read-denial must trigger its own refresh, not wait for a manual one");
+  assert.equal(calls.detail, 1);
+  await click("重讀資料");
+  assert.equal(calls.detail, 2);
   await until(() => anyAlertIncludes("無法檢視此工作區"));
   assert.ok(anyAlertIncludes("尚無法確認儲存結果"), "the unresolved command's own identifier must stay visible alongside the read-denial");
   assert.doesNotMatch(
@@ -1334,7 +1336,6 @@ test("an unresolved own-report command, and the entitlement it depends on being 
     showWithdrawal: true,
     detail: [
       () => ok(workspace(3, TWO_SCOPES, { ...base, adoption_reports: [] })), // initial open
-      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404), // the ambiguous-404's own immediate refresh, already suspended
       // Known read denial prevents any automatic verification GET.
     ],
     decision: [
@@ -1366,7 +1367,7 @@ test("an unresolved own-report command, and the entitlement it depends on being 
   // it), but definitive for reading -- stale content clears, the report's
   // own pending identity does not.
   await click("重送原請求");
-  await until(() => calls.detail === 2, "the ambiguous read-denial must trigger its own refresh");
+  assert.equal(calls.detail, 1);
   await until(() => anyAlertIncludes("無法檢視此工作區"));
   assert.ok(anyAlertIncludes("尚無法確認儲存結果"), "the report's own pending identity survives the read-denial");
   assert.equal(decisionKeys.length, 2, "exactly two decision requests so far: the original (lost), and this resend");
@@ -1445,7 +1446,6 @@ test("an ambiguous read-denial that resolves only AFTER a full-screen remount st
     detail: [
       () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // initial open
       () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // the freshly remounted instance's own open -- nothing has denied reading yet
-      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404), // the read-denial's own refresh, reached only via the shared registry
     ],
     decision: [
       lost, // the original submission's response is lost
@@ -1473,10 +1473,7 @@ test("an ambiguous read-denial that resolves only AFTER a full-screen remount st
   // (already unmounted) instance's own `execute()` closure; its own `refresh()`
   // call is a no-op on a component that no longer exists.
   await act(async () => { resolveDecision(failed("MEMBER_WORKSPACE_NOT_FOUND", 404)); });
-  await until(
-    () => calls.detail === 3,
-    "the read-denial must reach the CURRENTLY mounted instance through the shared registry, not just the instance (now unmounted) whose own execute() actually awaited it",
-  );
+  assert.equal(calls.detail, 2);
   await until(() => anyAlertIncludes("無法檢視此工作區"));
   assert.ok(anyAlertIncludes("尚無法確認儲存結果"), "the resend's own pending identity survives, shared across the remount");
   assert.doesNotMatch(
@@ -1742,7 +1739,7 @@ test("PR131 late list resend denial clears remounted detail and retains report",
   s.detail = denied;
   s.gets.length = 0;
   await act(async () => release(denied()));
-  assert.deepEqual(s.gets, [detailUrl]);
+  assert.deepEqual(s.gets, []);
   assert.doesNotMatch(document.body.textContent, /會員持倉來源|專屬投組可使用|送出本人回報/);
   s.detail = () => ok(workspace(4));
   await click("重送原請求");
@@ -1886,7 +1883,9 @@ test("PR131 R1 late denial followed by an older detail cannot restore restricted
   s.version = 3;
   s.gets.length = 0;
   await act(async () => release(denied()));
-  assert.deepEqual(s.gets, [detailUrl]);
+  assert.deepEqual(s.gets, []);
+  assert.doesNotMatch(document.body.textContent, restricted);
+  await click("重讀資料");
   assert.doesNotMatch(document.body.textContent, restricted);
   s.version = 4;
   await click("重讀資料");
@@ -2013,7 +2012,7 @@ test("PR131 R1 a pre-denial GET arriving after the new denial cannot restore det
   await click("重讀資料");
   s.detail = denied;
   await click("重送原請求");
-  assert.deepEqual(s.gets, [detailUrl, detailUrl]);
+  assert.deepEqual(s.gets, [detailUrl]);
   assert.ok(anyAlertIncludes("無法檢視此工作區"));
   s.version = 4;
   await act(async () => release(authorized()));

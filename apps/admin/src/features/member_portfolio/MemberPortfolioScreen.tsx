@@ -54,7 +54,7 @@ function useMemberResource<T>(load: () => Promise<T>, onLoaded?: (data: T) => vo
 }
 
 function loadError(error: unknown) {
-  if (error instanceof MemberWorkspaceError && (error.status === 403 || error.status === 404)) {
+  if (error instanceof MemberWorkspaceError && [401, 403, 404].includes(error.status)) {
     return "無法檢視此工作區。請確認使用身分及契約。";
   }
   return "讀取失敗，請重試。";
@@ -89,13 +89,17 @@ type Outcome =
 // definitive conflict, or -- if it never reached the server at all -- applies
 // it for real, for the first time, right now. A plain reread must only ever
 // refresh what is shown; it must never resolve a pending command.
-async function send(api: MemberPortfolioApi, contract: string, command: Mutation): Promise<Outcome> {
+async function send(api: MemberPortfolioApi, contract: string, command: Mutation, retry: boolean): Promise<Outcome> {
   try {
     const receipt = await api.mutate(contract, command.path, command.version, command.key, command.body);
     return { kind: "ok", version: receipt.version };
   } catch (error) {
     // Ownership (withdrawal) or workspace access (all other commands)
     // is checked before the command bus can look up the original receipt.
+    // A refusal of this attempt says nothing about a prior lost response.
+    if (retry && error instanceof MemberWorkspaceError && [401, 403].includes(error.status)) {
+      return { kind: "unknown", readDenied: true };
+    }
     const ambiguousNotFound = error instanceof MemberWorkspaceError
       && error.status === 404 && error.code === "MEMBER_WORKSPACE_NOT_FOUND";
     if (
@@ -147,7 +151,6 @@ type SessionState = {
   observedByContract: Record<string, number>;
   verificationByContract: Record<string, Verification>;
   deniedByContract: Record<string, boolean>;
-  denialRevision: Record<string, number>;
   listRevision: number;
 };
 
@@ -167,7 +170,7 @@ class ContractSession {
   private state: SessionState = {
     pendingBySlot: {}, busyBySlot: {}, settlementBySlot: {}, staleByContract: {},
     observedByContract: {}, verificationByContract: {}, deniedByContract: {},
-    denialRevision: {}, listRevision: 0,
+    listRevision: 0,
   };
   private listeners = new Set<() => void>();
   private generations: Record<string, number> = {};
@@ -188,15 +191,14 @@ class ContractSession {
     if (version > (observed[id] ?? 0)) this.patch({ observedByContract: { ...observed, [id]: version } });
   }
 
-  private deny(id: string, invalidateDetail: boolean) {
+  private deny(id: string) {
     this.generations[id] = (this.generations[id] ?? 0) + 1;
-    const { verificationByContract, deniedByContract, denialRevision } = this.state;
+    const { verificationByContract, deniedByContract } = this.state;
     const verification = { ...verificationByContract };
     delete verification[id];
     this.patch({
       deniedByContract: { ...deniedByContract, [id]: true },
       verificationByContract: verification,
-      denialRevision: invalidateDetail ? { ...denialRevision, [id]: (denialRevision[id] ?? 0) + 1 } : denialRevision,
     });
   }
 
@@ -211,12 +213,15 @@ class ContractSession {
       pendingBySlot: { ...previous.pendingBySlot, [key]: command },
       settlementBySlot: settlements,
     });
-    const outcome = await send(api, id, command);
+    const outcome = await send(api, id, command, !!previous.pendingBySlot[key]);
+    if ((outcome.kind === "unknown" && outcome.readDenied)
+        || (outcome.kind === "conflict" && [401, 403].includes(outcome.status))) {
+      this.deny(id);
+    }
     const state = this.state;
     const busyBySlot = { ...state.busyBySlot };
     delete busyBySlot[key];
     if (outcome.kind === "unknown") {
-      if (outcome.readDenied) this.deny(id, true);
       this.patch({ busyBySlot, listRevision: state.listRevision + (outcome.readDenied && isWithdrawal(command) ? 1 : 0) });
       return outcome;
     }
@@ -260,7 +265,7 @@ class ContractSession {
       return data;
     } catch (error) {
       if (generation === this.generations[id]) {
-        if (error instanceof MemberWorkspaceError && [403, 404].includes(error.status)) this.deny(id, false);
+        if (error instanceof MemberWorkspaceError && [401, 403, 404].includes(error.status)) this.deny(id);
         else if (autoFloor !== undefined) this.noteAttempt(id, autoFloor);
       }
       throw error;
@@ -298,7 +303,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   // they can both mutate the very same authorization for the same contract.
   const session = useMemo(() => sessionFor(fetcher), [fetcher]);
   const state = useSyncExternalStore(session.subscribe, session.snapshot);
-  const { settlementBySlot, listRevision, denialRevision } = state;
+  const { settlementBySlot, listRevision } = state;
   const read = useMemo(() => () => api.list(cursor), [api, cursor]);
   const [page, refreshPage] = useMemberResource(read, (data) => {
     data.items.forEach(item => session.recordVersion(item.contract_id, item.version));
@@ -336,7 +341,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   return <section className="member-workspace" id="ux4-12" aria-labelledby="member-workspace-heading">
     <h1 id="member-workspace-heading">會員專屬 Portfolio</h1>
     {contract
-      ? <WorkspaceDetail key={contract + ":" + (denialRevision[contract] ?? 0)}
+      ? <WorkspaceDetail key={contract}
           api={api} contract={contract} session={session} state={state}
           onBack={() => { setContract(null); refreshPage(); }} />
       : <>
@@ -547,8 +552,11 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
     <CommandResults api={api} session={session} state={state} contract={contract} execute={execute} />
     {pending && <button onClick={refresh}>重讀資料</button>}
     {locked && <p role="alert">工作區已更新。請重新讀取最新版本後再送出。 <button onClick={refresh}>重新讀取最新版本</button></p>}
+    {state.deniedByContract[contract] && <p role="alert">
+      無法檢視此工作區。請確認使用身分及契約。{!pending && <button onClick={refresh}>重試</button>}
+    </p>}
     {view.kind === "loading" && <p role="status">載入工作區…</p>}
-    {view.kind === "failed" && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
+    {view.kind === "failed" && !state.deniedByContract[contract] && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
     {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}

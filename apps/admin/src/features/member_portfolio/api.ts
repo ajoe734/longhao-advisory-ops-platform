@@ -33,6 +33,11 @@ export class MemberPortfolioApi {
 
   private async request<T>(path: string, init?: RequestInit): Promise<T> {
     const response = await this.fetcher(`${BASE}${path}`, init);
+    // Authentication failures can arrive without a JSON problem body.
+    if (response.status === 401 || response.status === 403) {
+      const problem = await response.json().catch(() => null);
+      throw new MemberWorkspaceError(response.status, problem?.code ?? "MEMBER_REQUEST_FAILED");
+    }
     const body = await response.json();
     if (!response.ok) throw new MemberWorkspaceError(response.status, body.code ?? "MEMBER_REQUEST_FAILED");
     return body as T;
