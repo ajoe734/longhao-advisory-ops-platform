@@ -262,6 +262,19 @@ test("closing while the POST is pending preserves its lock and original reason",
   assert.equal(ui.writes.length, 1);
 });
 
+test("reopened drawer observes a late successful POST with a still-listed case", async t => {
+  const ui = await screen(t);
+  await ui.submit("reject");
+  await ui.close();
+  await ui.open();
+  assert.ok(!ui.button("送出身分判定"));
+  ui.server.merge = { ...merge, version: 2, reviewer_id: reviewer.actor_id, status: "rejected", allowed_actions: [] };
+  ui.post.resolve(json(ui.server.merge));
+  await ui.until(() => ui.text().includes("rejected") && ui.find('[data-state="changed"]'));
+  assert.equal(ui.drafts.size, 0);
+  assert.equal(ui.writes.length, 1);
+});
+
 test("closing during preflight cancels dispatch and returns the reason without a choice", async t => {
   const ui = await screen(t);
   const preflight = Promise.withResolvers();
