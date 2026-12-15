@@ -287,3 +287,41 @@ Node v22.23.5，共用 node_modules 缺 jsdom，將 admin 套件清單複製到�
 沿用 API、授權、設計元件與既有樣式，無資料庫或 migration 變更。App.tsx 由 FOUNDATION 管理。
 待 Codex 在 PR #148 新 SHA 獨審、同 SHA CI 及正常合併後接回 UX5-KPI。
 舊 CI 49536399849 未跑本 Node 專項。VM 禁止開站，1440×900 實機、跨域實績、政策核定與上列母卡其餘驗收仍待辦。
+
+## Codex 第五輪獨審退修與 Codex2 接續驗證
+
+第四輪候選 `5d9443ed01c3344360528a64a4e703882f6b64e1` → 第五輪候選
+`d9ff2a397cd61bb41ed70864b4157c1c194f1acf`（PR #148，Codex 2026-12-15 15:31 UTC 退修）。
+本輪保留上述歷史，沿用 `codex2/ux5-kpi-dev`。與 dev 共同基準為
+`dd11fe58e77778240cc093e7c769a619aa285a19`，本輪 fetch 時 origin/dev 為
+`6915181a8ae40968bd425805fc155994533567ae`。原開工 SHA 見文件首段。
+本輪受測程式與測試為 `5f7f4c5c9c9e063d7cc8815f548c4806fbc32718`，其後僅補本文件。
+原 PR head 分支為 claude/ux5-kpi-dev，另由指定分支送交同 SHA 獨審與 CI。
+
+### 重現、定位及修正範圍
+
+以下以 `F=tests/modules/analytics/ux5-snapshot-consistency.test.mjs` 執行。
+各 checkpoint 在指定 worktree 依序提交，重現時保留原受測邏輯。沿用前文 UC-21-H 對照，
+正式入口為 App → /crm/funnel → FunnelScreen → AnalyticsWorkbench。
+`tests/modules/analytics/test_ux5_snapshot_consistency.py` 的 workbench_fixtures
+用 PERSONAS_BY_KEY、AnalyticsService、MockFacts 產生合成資料。Node mount 只替換 HTTP，
+所有送往 React 的成功分析回應先經 qa.test_ux_v4_analytics.response_contract 驗證，
+任何錯誤同時令套件失敗。語意錯配仍須符合 schema。
+
+| Codex finding 與設計 | 修前定位及命令（均 exit 1） | 修後可觀察行為（下列雙月份均過） |
+| --- | --- | --- |
+| #4 固件重複缺欄 | 獨審 d9ff2a3 抽驗 75 份，9 份缺 numerator、12 份缺 currency。1803875 執行 `node --test --test-name-pattern='same URL refresh' "$F"` 於第一份 groups[0] 缺 numerator 即拒絕 | costView、costStatement 改沿用正式分組、帳務及分攤資料。獨立負例逐一刪 numerator、entries.currency、allocations.currency，各得一項契約錯誤。未改 schema |
+| #1 S21.4 彙總可見 | 7f72b2c 執行 `node --test "$F"` 26 過 2 敗。service-agent、service-supervisor 的合法三組被 checkCosts 誤標權限不足 | metricState 保留摘要並標暫估，顯示 156.665、124.175、238.33 元，兩者財務請求皆 0。只有主管可下鑽並實際讀取。delivery-operator 仍 restricted，明確 403、unavailable 仍遮蔽 |
+| #2 UC-21-H 02、例外 2 | 144a303 執行 `node --test --test-name-pattern='service summary\|missing cost blocks' "$F"` 角色 3 過、成本 4 敗。全體 total_cost 缺值仍列 4,999.99，親帶 total_cost 或 costs.labor 缺值各仍列 3,086.67。cost_totals.labor 缺值原已遮數字，缺明確欄位提示 | ServiceEconomics 逐欄核對總額與五類成本，缺值列不可計算，保留 5,800 已認列收入。線上訂閱人工為 0 仍可見 351.65，重讀恢復。無推算或補零。僅缺收入仍見每戶值 |
+| #3 UC-21-H 03、S21.4 同時點 | 80c5ea2 執行 `node --test --test-name-pattern='microsecond\|half-open' "$F"` 1 過 4 敗。快照 .123456Z，record、source、recognized entry 及 labor allocation 單獨改 .123457Z 皆誤顯 | instantMicros 供 snapshotMismatch 與 notAfterSnapshot 共用，四例拒顯、同刻重試恢復。台北月初含、下月初不含，合法早期引用仍可見。6c57930 試用 +08:00 回應遭契約拒絕，已獨立為拒絕例。正式 Period 與 wire 驗證台北同刻轉 UTC Z 及晚一微秒 |
+| 前輪回歸、例外 1 | d9ff2a3 獨審刷新及恢復 6/6，保留其授權範圍內的行為 | 同網址同版本及換版重讀立即清舊值，換身分後等待舊財務回應實際送達仍不污染。切期間與身分捨棄遲到下鑽，核對來源 ID、版本。樣本不足列觀察或暫估，空資料、拒絕、503、錯快照可區分與重試 |
+
+### 本輪執行
+
+Node v22.23.5。共用依賴缺 jsdom，複製 apps/admin/package.json 到暫存目錄，
+`npm install --offline --no-audit --no-fund`，僅本工作樹暫用該 node_modules，已還原原連結。
+
+- `node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs` 2026-12，39 過、0 敗、0 跳過，exit 0。
+- `ANALYTICS_TODAY=2027-01-15 node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs` 39 過、0 敗、0 跳過，exit 0。
+- `npm run build --prefix apps/admin` exit 0，Vite 主 JS 784.57 kB，有超過 500 kB 提示。
+- `git diff --check`、`git diff --check origin/dev...HEAD`、`git diff --check d9ff2a3...HEAD` 均 exit 0。
