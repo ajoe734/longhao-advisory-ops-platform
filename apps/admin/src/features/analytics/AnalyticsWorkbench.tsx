@@ -57,14 +57,14 @@ function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
-type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals" | "allocationGap" | "currencyGap";
+type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals" | "allocationGap" | "currencyGap" | "conflict";
 
 function traceable(source: Source) {
   return Boolean(source.id.trim() && source.version.trim());
 }
 
 // Check conservation in exact cents, without deriving weights, costs or contributions.
-function costCents(value: string) {
+function costCents(value: Amount) {
   if (!isAmount(value) || !/^\d+(?:\.\d{1,2}0*)?$/.test(value)) return null;
   const [whole = "", fraction = ""] = value.split(".");
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
@@ -111,8 +111,31 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
     ? "incompleteTotals" : "complete";
 }
 
+// Both adapters emit one observed unit-cost sample per service chain. Compare
+// only available evidence. A revenue gap can legitimately suppress finance totals.
+function costConflict(summary: Metrics, data: Economics, page?: RecordPage) {
+  const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
+  if (!metric || metric.state === "restricted" || metric.state === "unavailable") return false;
+  return metric.groups.some(group => {
+    if (group.state !== "complete") return false;
+    const total = data.chains.find(chain => chain.id === group.key)?.total_cost;
+    const numerator = costCents(group.numerator);
+    if (isAmount(total) && (numerator === null || numerator !== costCents(total))) return true;
+    if (page?.metric !== metric.id) return false;
+    return page.records.some(record => {
+      if (record.group !== group.key || record.state !== "observed") return false;
+      if (numerator === null || costCents(record.numerator) !== numerator) return true;
+      return record.sources.some(ref => data.allocations.some(({ source }) =>
+        source.module === ref.module && source.resource === ref.resource &&
+        source.id === ref.id && source.version !== ref.version));
+    });
+  });
+}
+
 function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
-  if (metric.state === "unavailable" || metric.state === "restricted") return metric.state;
+  if (metric.state === "restricted") return metric.state;
+  if (!metric.source_version?.trim()) return "unversioned";
+  if (metric.state === "unavailable") return metric.state;
   if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
     // Summary access is independent of financial detail access and drill permission.
     if (costs === "incompleteTotals") return "missing";
@@ -159,6 +182,7 @@ function completenessNote(state: string, unit?: Metric["unit"]): string | null {
 
 const labels: Record<string, string> = {
   complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
+  conflict: "成本來源不一致，待核對", unversioned: "來源版本缺漏，無法核對，請重新套用篩選。",
   allocationGap: "不可計算（分攤來源或分鏈依據不完整）", currencyGap: "不可計算（幣別缺漏或與新臺幣口徑不符）",
   missing: "不可計算（成本缺類）", failed: "成本核對失敗", checking: "成本待核對", pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
 };
@@ -198,8 +222,8 @@ function apiPath(path: string, filters: Filters, options: Record<string, string>
   return "/api/v1/analytics/" + path + "?" + new URLSearchParams({ ...filters, ...options });
 }
 
-function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number, validate: (value: T) => string | null, summary?: Metrics): Load<T> {
-  const [result, setResult] = useState<{ path: string; fetcher: typeof fetch; retry: number; summary?: Metrics; state: Load<T> }>();
+function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number, validate: (value: T) => string | null, scope?: Metrics | Selection): Load<T> {
+  const [result, setResult] = useState<{ path: string; fetcher: typeof fetch; retry: number; scope?: Metrics | Selection; state: Load<T> }>();
   useEffect(() => {
     if (path === null) return;
     const requestPath = path;
@@ -214,16 +238,16 @@ function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: numb
         if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : "無法載入經營分析。");
         const mismatch = validate(body as T);
         if (mismatch) throw new Error(mismatch);
-        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, summary, state: { kind: "ready", value: body as T } });
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, scope, state: { kind: "ready", value: body as T } });
       } catch (error) {
-        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, summary, state: { kind: "error", forbidden,
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, scope, state: { kind: "error", forbidden,
           message: error instanceof Error ? error.message : "無法載入經營分析。" } });
       }
     }
     void load();
     return () => request.abort();
-  }, [fetcher, path, retry, summary]);
-  return result?.path === path && result.fetcher === fetcher && result.retry === retry && result.summary === summary ? result.state : { kind: "loading" };
+  }, [fetcher, path, retry, scope]);
+  return result?.path === path && result.fetcher === fetcher && result.retry === retry && result.scope === scope ? result.state : { kind: "loading" };
 }
 
 function Status<T>({ result, onRetry }: { result: Load<T>; onRetry: () => void }) {
@@ -242,17 +266,15 @@ function SourceRef({ source }: { source: Source }) {
     {" · "}{time.format(new Date(source.at))}{" · "}{source.version}</>;
 }
 
-function DrillRecords({ fetcher, filters, envelope, selected, onSelect }: {
-  fetcher: typeof fetch; filters: Filters; envelope: Envelope; selected: Selection; onSelect: (selection: Selection | null) => void;
-}) {
+function useDrill(fetcher: typeof fetch, filters: Filters, envelope: Metrics | undefined, selected: Selection | null) {
   const [retry, setRetry] = useState(0);
-  const options: Record<string, string> = { as_of: envelope.period.as_of, offset: String(selected.offset) };
-  if (selected.group) options.group = selected.group;
-  const query = apiPath("metrics/" + encodeURIComponent(selected.metric.id) + "/records", filters, options);
-  const result = useAnalytics<RecordPage>(fetcher, query, retry, (value) =>
+  const options: Record<string, string> = { as_of: envelope?.period.as_of ?? "", offset: String(selected?.offset) };
+  if (selected?.group) options.group = selected.group;
+  const query = selected && envelope ? apiPath("metrics/" + encodeURIComponent(selected.metric.id) + "/records", filters, options) : null;
+  const result = useAnalytics<RecordPage>(fetcher, query, retry, (value) => !selected || !envelope ? null :
     snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode,
       metric_version: envelope.metric_version, as_of: envelope.period.as_of }, value)
-    ?? (value.metric !== selected.metric.id || value.source_version !== selected.metric.source_version
+    ?? (!value.source_version?.trim() || value.metric !== selected.metric.id || value.source_version !== selected.metric.source_version
       ? "回傳資料的來源版本與目前指標不一致，請重新查詢。" : null)
     // A drill into one group must never render another group's records, even when the snapshot,
     // metric id and source version all line up — the backend is expected to scope `records` by
@@ -265,11 +287,17 @@ function DrillRecords({ fetcher, filters, envelope, selected, onSelect }: {
     // otherwise-correct envelope). Reject per-record, matching the backend's own Period.contains
     // and source-at-snapshot rules instead of trusting the envelope alone.
     ?? (value.records.some((record) => !recordMatchesSnapshot(record, envelope.period))
-      ? "回傳資料含不屬於目前查詢期間或快照的紀錄，請重新查詢。" : null));
+      ? "回傳資料含不屬於目前查詢期間或快照的紀錄，請重新查詢。" : null), selected ?? undefined);
+  return { result, onRetry: () => setRetry(retry + 1) };
+}
+
+function DrillRecords({ result, onRetry, selected, onSelect }: {
+  result: Load<RecordPage>; onRetry: () => void; selected: Selection; onSelect: (selection: Selection | null) => void;
+}) {
   return <section className="analytics-drill" aria-label="指標來源紀錄">
     <h4>{selected.metric.title}來源紀錄{selected.group && " · " + selected.group}</h4>
     <button type="button" onClick={() => onSelect(null)}>收合來源紀錄</button>
-    <Status result={result} onRetry={() => setRetry(retry + 1)} />
+    <Status result={result} onRetry={onRetry} />
     {result.kind === "ready" && <>
       <Gaps gaps={result.value.gaps} />
       {result.value.total === 0 ? <p>這個期間沒有可檢視的來源紀錄。</p> :
@@ -300,6 +328,8 @@ function MetricRows({ data, costs, onSelect }: {
     <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
     <tbody>{data.metrics.map((metric) => {
       const state = metricState(metric, metric, costs);
+      const canDrill = metric.can_drill && state !== "restricted" && state !== "unversioned" &&
+        !(costs === "conflict" && metric.id === "service_cost_per_customer");
       const metricNote = completenessNote(state, metric.unit);
       return <tr key={metric.id}>
       <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
@@ -316,13 +346,13 @@ function MetricRows({ data, costs, onSelect }: {
             {" · "}分母 {amount(group.denominator)}
             {group.observations !== null && <small>觀測 {group.observations} · 待結果 {group.pending}</small>}
             <Gaps gaps={group.gaps.length || groupState === group.state ? group.gaps : metric.gaps} />
-            {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
+            {canDrill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
           </li>;
         })}</ul>}
       </td>
-      <td><strong>{labels[state]}</strong><small>{metric.source}{metric.source_version && " · " + metric.source_version}</small>
+      <td><strong>{labels[state]}</strong><small>{metric.source}{metric.source_version?.trim() && " · " + metric.source_version}</small>
         <Gaps gaps={metric.gaps} />
-        {metric.can_drill && <button type="button" onClick={() => onSelect({ metric, offset: 0 })}>查看{metric.title}來源</button>}
+        {canDrill && <button type="button" onClick={() => onSelect({ metric, offset: 0 })}>查看{metric.title}來源</button>}
       </td>
     </tr>;
     })}</tbody>
@@ -405,12 +435,25 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
     snapshotMismatch({ ...filters, metric_version: summary?.metric_version, as_of: summary?.period.as_of }, value)
     ?? ([...value.entries, ...value.allocations].some(row => !notAfterSnapshot(row.source.at, value.period.as_of))
       ? "財務紀錄或分攤來源晚於目前快照，請重新查詢。" : null), summary);
-  const costs = checkCosts(!!summary?.can_view_economics, economicsResult);
+  const drill = useDrill(fetcher, filters, summary, selection);
+  const checked = checkCosts(!!summary?.can_view_economics, economicsResult);
+  // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
+  const [disputed, setDisputed] = useState<Metrics>();
+  const conflict = summary && (disputed === summary ||
+    ((checked === "complete" || checked === "incompleteTotals") && economicsResult.kind === "ready" &&
+      costConflict(summary, economicsResult.value, drill.result.kind === "ready" ? drill.result.value : undefined)));
+  useEffect(() => {
+    setDisputed(conflict ? summary : undefined);
+  }, [conflict, summary]);
+  const costs = conflict ? "conflict" : checked;
+  function reload() {
+    setSelection(null);
+    setRetry(retry + 1);
+  }
   function submit(event: FormEvent) {
     event.preventDefault();
-    setSelection(null);
     setFilters(draft);
-    setRetry(retry + 1);
+    reload();
   }
   return <section className="panel analytics" aria-label="經營分析與單位服務經濟">
     <h2>經營分析與單位服務經濟</h2>
@@ -426,14 +469,16 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
         onChange={(event) => setDraft({ ...draft, period_end: event.target.value })} /></label>
       <button type="submit">套用</button>
     </form>
-    <Status result={result} onRetry={() => { setSelection(null); setRetry(retry + 1); }} />
+    <Status result={result} onRetry={reload} />
     {result.kind === "ready" && <>
       {filters.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
       <p>{result.value.period.start} 至 {result.value.period.end}（不含） · {result.value.period.timezone}
         {" · "}快照 {time.format(new Date(result.value.period.as_of))} · 指標口徑 {result.value.metric_version}</p>
       <MetricRows data={result.value} costs={costs} onSelect={setSelection} />
-      {selection && <DrillRecords fetcher={fetcher} filters={filters} selected={selection}
-        envelope={{ period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version }} onSelect={setSelection} />}
+      {conflict && <div role="alert">成本來源不一致，請重讀摘要與財務資料。
+        <button type="button" onClick={reload}>重新核對成本</button></div>}
+      {selection && !(conflict && selection.metric.id === "service_cost_per_customer") &&
+        <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}
       {result.value.can_view_economics && <ServiceEconomics costs={costs} result={economicsResult} onRetry={() => setEconRetry(econRetry + 1)} />}
     </>}
   </section>;

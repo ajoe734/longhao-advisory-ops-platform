@@ -1307,3 +1307,19 @@ test("blank dataset version blocks just the affected metric and its drill until 
   await until(() => view.find(".analytics-drill tbody"));
   assert.match(view.find(".analytics-drill").textContent, /313\.33 \/ 2/);
 });
+
+test("blank dataset version on records alone is rejected and can be retried", async t => {
+  const view = await serviceView(t, finance.key, data => {
+    Object.assign(data, data.original);
+    data.records.source_version = " ";
+  });
+  await until(() => view.find(".analytics-economics table"));
+  guidedDrill(view).click();
+  await until(() => view.find('.analytics-drill [role="alert"]'));
+  assert.match(view.find(".analytics-drill").textContent, /來源版本/);
+  assert.equal(view.find(".analytics-drill tbody"), null);
+  view.data.records = fixtures[finance.key].original.records;
+  view.find('.analytics-drill [role="alert"] button').click();
+  await until(() => view.find(".analytics-drill tbody"));
+  assert.match(view.find(".analytics-drill").textContent, /313\.33 \/ 2/);
+});
