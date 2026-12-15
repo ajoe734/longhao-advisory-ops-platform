@@ -88,10 +88,13 @@ type CaseMemory = { tenant?: string; floor: number; recovery?: Recovery };
 // for a cookie session. No case data goes into browser storage.
 const sessions = new WeakMap<object, Map<string, CaseMemory>>();
 
+function hasSubject(item: CaseSnapshot) {
+  return !!(item.tenant_id && item.application_id && item.customer_id);
+}
+
 function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): CaseView {
   const { tenant, floor, recovery } = memory;
-  if (snapshot.id !== id || !snapshot.tenant_id || (tenant && snapshot.tenant_id !== tenant)
-    || !snapshot.application_id || !snapshot.customer_id || !Number.isSafeInteger(snapshot.version)
+  if (snapshot.id !== id || (tenant && snapshot.tenant_id !== tenant) || !Number.isSafeInteger(snapshot.version)
     || snapshot.version < 1) return { kind: "denied" };
   // A case with no restricted references needs no previews. Never substitute
   // empty history or reuse previously authorized evidence for a partial GET.
@@ -105,6 +108,10 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
     ...snapshot, actions, screenings, third_party_payments, evidence_previews: previews,
     policy_status: snapshot.policy_status ?? "TBD",
   };
+  // A worklist summary without ownership can show the empty, read-only shell
+  // only. It cannot authorize evidence, recovery, or an operation.
+  if (!hasSubject(value) && (recovery || actions.length || screenings.length || third_party_payments.length
+    || previews.length || value.restricted_evidence_ids.length)) return { kind: "denied" };
   // An authorized lookup of the original key remains possible on a lagging read.
   if (recovery?.kind === "unknown") return { kind: "ready", value };
   if (!recovery) return version < floor ? { kind: "waiting", value: { tenant_id, version } } : { kind: "ready", value };
@@ -161,12 +168,14 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   }, [memory]);
   useLayoutEffect(() => {
     if (state.kind === "ready" || state.kind === "stale" || state.kind === "waiting" || state.kind === "incomplete") {
+      if (!state.value.tenant_id || (state.kind === "ready" && !hasSubject(state.value))) return;
       memory.tenant = state.value.tenant_id;
       noteVersion(state.value.version);
     }
     if (state.kind === "error" && state.problem.status === 412) noteVersion(state.problem.current_version);
     if (state.kind === "conflict") noteVersion(state.currentVersion);
   }, [state, memory, noteVersion]);
+  const missingSubject = state.kind === "ready" && !hasSubject(state.value);
   const retry = state.kind === "ready" && recovery?.kind === "unknown" ? recovery.command : null;
   const replayAllowed = state.kind === "ready" && retry && canReplay(state.value, retry);
   // GET has no command identifier. Even matching history cannot release the key.
@@ -244,7 +253,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
   };
   const act = async (scope: "investigation" | "review", kind: InvestigationAction | ReviewAction, reason: string) => {
-    if (!id || pending || state.kind !== "ready" || memory.recovery || state.value.version < memory.floor) return;
+    if (!id || pending || state.kind !== "ready" || missingSubject || memory.recovery || state.value.version < memory.floor) return;
     const { tenant_id, application_id, customer_id, version, risk_level, actions } = state.value;
     const original = { id, tenant_id, application_id, customer_id, version, risk_level, actionCount: actions.length };
     const etag = `"${original.version}"`;
@@ -279,6 +288,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     <a href="#/aml/cases">返回工作佇列</a>
     {message && <p role="status">{message}</p>}
     <ActionError error={error} />
+    {missingSubject && <div role="alert">案件歸屬資料不完整，請重新讀取。<button onClick={reload}>重試</button></div>}
     {readError && <p role="alert">{readError}</p>}
     {recovery?.kind === "unknown" && (retry || state.kind === "error") && !pending && !message && !readError
       && <p role="status">原請求結果仍未確認，請查原案件。</p>}
@@ -305,7 +315,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         <p>原送出版本 {state.value.version}，{state.message}（目前版本：{state.currentVersion ?? "待重讀"}）</p>
         <button disabled={pending} onClick={() => void reread()}>重載並檢視差異</button>
       </div>
-    </section> : <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
+    </section> : <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery || missingSubject} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
       onReview={(kind, reason) => act("review", kind, reason)} onReload={reread} />}
   </div>;
 }

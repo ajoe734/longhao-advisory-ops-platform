@@ -1152,6 +1152,17 @@ for (const review of [false, true]) {
     await delay(25);
   }
 
+  test(`worklist summary needs ownership before upload, review=${review}`, async t => {
+    const ui = await open(t, n => n === 1 ? Response.json({ ...snapshot(original), tenant_id: undefined,
+      application_id: undefined, customer_id: undefined }) : readCase(n), lost);
+    assert.ok(ui.find("#aml-case-detail-title") && ui.button(action).disabled);
+    ui.button(action).click();
+    assert.equal(ui.evidencePosts().length, 0);
+    ui.button("重試").click();
+    await until(() => ui.find("input") && !ui.find("input").disabled);
+    assert.match(ui.text(), /版本 6/);
+  });
+
   for (const field of ["tenant_id", "application_id", "customer_id", "id", "version"]) {
     test(`unverified direct receipt ${field}, review=${review}`, async t => {
       const bad = { ...receipt(), [field]: ["id", "version"].includes(field) ? undefined : "PRIVATE" };
