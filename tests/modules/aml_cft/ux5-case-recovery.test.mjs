@@ -905,3 +905,34 @@ test("unknown GET floor ignores late 412 after unmount", async t => {
   await until(() => ui.button("確認差異並使用新版"));
   assert.match(ui.text(), /原送出版本 3，目前版本 4/);
 });
+
+for (const review of [false, true]) {
+  test(`direct receipt retains case floor through re-entry and later GET 412, review=${review}`, async t => {
+    let reads = 0;
+    const snapshot = version => baseCase("case-1", { version, state: review ? "escalated" : "open",
+      allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
+    const ui = await mount(t, req => {
+      if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+      if (req.method === "POST") return review
+        ? Response.json({ version: 11 }, { headers: { ETag: '"6"' } }) : Response.json(snapshot(6));
+      reads++;
+      if (reads === 4) return versionConflict(8);
+      return Response.json(snapshot([0, 3, 3, 5, 0, 6, 8][reads]));
+    }, { as: review ? "supervisor" : "officer" });
+    await until(() => ui.find("input"));
+    ui.fillReason("合成直接送出");
+    ui.button(review ? "退回補正" : "送出調查作業").click();
+    await until(() => ui.text().includes("作業已記錄") && ui.button("重試"));
+    ui.window.location.hash = "/aml/cases/case-2";
+    await until(() => ui.text().includes("案件 case-2"));
+    ui.window.location.hash = "/aml/cases/case-1";
+    for (const count of [3, 4, 5]) {
+      await until(() => reads === count && ui.button("重試"));
+      assert.ok(!ui.find("input") && !ui.button("重送原請求"));
+      ui.button("重試").click();
+    }
+    await until(() => ui.text().includes("版本 8") && !ui.find("input")?.disabled);
+    assert.ok(ui.find("input"));
+    assert.equal(ui.evidencePosts().length, 1);
+  });
+}
