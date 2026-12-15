@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from datetime import timedelta
 import sqlite3
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
@@ -14,6 +14,7 @@ from qa.test_ux_v4_people import (
     SIGNER, approved, change_work, decide, frozen_report, iso, people, propose,
     request_signature, signing_ready, staff, work,
 )
+from qa.test_ux_v4_recovery import QUEUE, act, auth, get, signature_list
 
 SUPERVISOR = "research-supervisor"
 PROXY = "analyst-2"
@@ -66,6 +67,30 @@ def no_business_change(runtime, seed, version):
         assert latest_event(seed.world, event, report_version_id=version) is None
 
 
+def test_only_the_signature_post_resolves_a_signing_resource(people):
+    runtime, seed = people
+    version = str(uuid4())
+    path = f"/api/v1/report-versions/{version}/signature"
+    headers = identity_request(SIGNER).headers
+    authenticate = runtime.authenticator.authenticate
+    ordinary = authenticate(identity_request(SIGNER))
+    assert ordinary.roles == {"analyst"}
+    for method, route in (
+        ("GET", path), ("PUT", path), ("DELETE", path), ("POST", path + "/"),
+        ("POST", path + "s"), ("POST", "/other" + path), ("POST", path + "/actions"),
+        ("POST", path.replace(version, "not-a-uuid")), ("POST", path.replace(version, "")),
+        ("POST", path.replace(version, f"other/{version}")), ("POST", "/api/v1/webhooks/analyst-signatures"),
+    ):
+        assert authenticate(Request(method, route, headers, body={"report_version_id": version})) == ordinary
+    invalid = seed.client.post(path.replace(version, "not-a-uuid"), headers=auth(SIGNER), json={})
+    assert invalid.status_code == 422
+    # M07 normalizes all of these UUID spellings before matching the receipt.
+    for identifier in (version, version.upper(), UUID(version).hex):
+        with pytest.raises(PlatformError) as denied:
+            authenticate(Request("POST", path.replace(version, identifier), headers))
+        assert (denied.value.status, denied.value.code) == (403, "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING")
+
+
 @pytest.mark.parametrize(("limit", "code"), [
     ("credential_until", "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"),
     ("training_until", "PEOPLE_TRAINING_EXPIRED_OR_MISSING"),
@@ -86,7 +111,7 @@ def test_existing_identity_loses_only_the_affected_role_at_expiry(people, limit,
 
     at(runtime, seed, end)
     with no_business_change(runtime, seed, version):
-        request_signature(seed, version, content, etag, expected=(403,))
+        assert request_signature(seed, version, content, etag, expected=(403,)).body["code"] == code
         assert seed.call(SIGNER, "GET", "/people/work-items").body["items"] == []
         assert seed.actor(SIGNER) not in {p["staff_id"] for p in work(seed, SUPERVISOR, version)["eligible_assignees"]}
         resolved = runtime.authenticator.authenticate(token)
@@ -362,3 +387,133 @@ def test_unrelated_live_grant_does_not_keep_signature_receipt_visible(people):
         assert work(seed, PROXY, other)["signing_block"] is None
         denied = seed.call(PROXY, "POST", path, body, etag=etag, headers=key, expect=(403,))
         assert denied.body["code"] == "PEOPLE_ROLE_OUT_OF_SCOPE"
+        for equivalent in (version.upper(), UUID(version).hex):
+            denied = seed.call(PROXY, "POST", path.replace(version, equivalent), body, etag=etag,
+                               headers=key, expect=(403,))
+            assert denied.body["code"] == "PEOPLE_ROLE_OUT_OF_SCOPE"
+
+
+@contextmanager
+def no_recovery_change(runtime, seed, version, uid):
+    tenant, resource = UUID(seed.world.tenant_id), UUID(uid)
+    store = runtime.store
+
+    def snapshot():
+        return (store.aggregate(tenant, "provider_recovery", resource),
+                [row for row in store.outbox(tenant) if row.aggregate_id == resource],
+                [row for row in store.audits(tenant) if row.resource_id == resource and row.outcome == "success"],
+                set(store._receipts))
+
+    before = snapshot()
+    with no_business_change(runtime, seed, version):
+        yield
+    assert before == snapshot()
+
+
+def test_original_signer_can_investigate_without_a_new_signing_review(people, monkeypatch):
+    runtime, seed = people
+    version, body, etag = frozen_report(seed)
+    signing_ready(seed, body["credential_id"])
+    uid = request_signature(seed, version, body, etag).body["id"]
+    for actor in (PROXY, SIGNER):
+        approved(seed, "transfer", {"roles": [ROLE]}, subject=actor)
+        assert not runtime.authenticator.authenticate(identity_request(actor)).roles
+
+    client = seed.client
+    provider = seed.service("M07", "signature_provider")
+    lookup, calls = provider.lookup, []
+
+    def counted(ref):
+        calls.append(ref)
+        return lookup(ref)
+
+    monkeypatch.setattr(provider, "lookup", counted)
+    with no_recovery_change(runtime, seed, version, uid):
+        assert signature_list(client, uid, PROXY) == []
+        assert get(client, "signature", uid, PROXY).status_code == 404
+        assert request_signature(seed, version, body, etag, expected=(403,)).body["code"] == "PEOPLE_ACCESS_REVIEW_MISSING"
+        pending = get(client, "signature", uid, SIGNER)
+        assert pending.status_code == 200 and pending.json()["allowed_actions"] == ["query_original"]
+        assert act(client, "signature", pending, PROXY).status_code == 404
+        assert client.get(QUEUE, params={"kind": "refund"}, headers=auth(SIGNER)).status_code == 403
+        rows = client.get(QUEUE, headers=auth(SIGNER)).json()["items"]
+        assert [row["id"] for row in rows] == [uid]
+        assert calls == []
+
+    key = f"original:{uuid4()}"
+    with no_business_change(runtime, seed, version):
+        queried = act(client, "signature", pending, SIGNER, key=key)
+        assert queried.status_code == 200 and queried.headers["Idempotency-Replayed"] == "false"
+        assert queried.json()["timeline"][0]["actor_role"] == ROLE
+        assert queried.json()["allowed_actions"] == ["query_original", "handoff"]
+    with no_recovery_change(runtime, seed, version, uid):
+        replay = act(client, "signature", pending, SIGNER, key=key)
+        assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == queried.json()
+        assert calls == [pending.json()["provider_ref"]]
+        assert not runtime.authenticator.authenticate(identity_request(SIGNER)).roles
+    tenant, resource = UUID(seed.world.tenant_id), UUID(uid)
+    assert runtime.store.aggregate(tenant, "provider_recovery", resource).version == 1
+    assert len([row for row in runtime.store.outbox(tenant) if row.aggregate_id == resource]) == 1
+
+
+@pytest.mark.parametrize("cause", ["departure", "transfer", "revoke", "scope_expiry", "training_expiry"])
+def test_signature_recovery_rechecks_authority_during_lookup_and_before_replay(people, monkeypatch, cause):
+    runtime, seed = people
+    version, body, etag = frozen_report(seed)
+    end = seed.now + timedelta(minutes=5)
+    signing_ready(seed, body["credential_id"], training_until=end if cause == "training_expiry" else None)
+    if cause == "scope_expiry":
+        other, _, _ = frozen_report(seed, instrument="0050", title="合成另一筆授權")
+        approved(seed, "grant", scope(version, end))
+        approved(seed, "grant", scope(other, end + timedelta(hours=1)))
+    elif cause != "training_expiry":
+        details = {"departure": {}, "transfer": {"roles": ["analyst_reviewer"]}, "revoke": {"role": ROLE}}
+        approved(seed, cause, details[cause], effective=end)
+
+    at(runtime, seed, end - TICK)
+    uid = request_signature(seed, version, body, etag).body["id"]
+    client = seed.client
+    pending = get(client, "signature", uid, SIGNER)
+    ref = pending.json()["provider_ref"]
+    provider = seed.service("M07", "signature_provider")
+    lookup, calls = provider.lookup, []
+
+    def cross_boundary(reference):
+        result = lookup(reference)
+        calls.append(reference)
+        if len(calls) == 2:
+            at(runtime, seed, end)
+        return result
+
+    monkeypatch.setattr(provider, "lookup", cross_boundary)
+    key = f"original:{uuid4()}"
+    first = act(client, "signature", pending, SIGNER, key=key)
+    assert first.status_code == 200
+    with no_recovery_change(runtime, seed, version, uid):
+        assert act(client, "signature", pending, SIGNER, key=key).headers["Idempotency-Replayed"] == "true"
+        assert calls == [ref]
+    if cause == "training_expiry":
+        with no_business_change(runtime, seed, version):
+            checked = act(client, "signature", first, SIGNER)
+            assert checked.status_code == 200 and len(checked.json()["timeline"]) == 2
+            assert ROLE not in runtime.authenticator.authenticate(identity_request(SIGNER)).roles
+            assert request_signature(seed, version, body, etag, expected=(403,)).body["code"] == "PEOPLE_TRAINING_EXPIRED_OR_MISSING"
+        assert calls == [ref, ref]
+        return
+
+    with no_recovery_change(runtime, seed, version, uid):
+        attempted = act(client, "signature", first, SIGNER)
+        assert runtime.people.clock() == end
+        replay = act(client, "signature", pending, SIGNER, key=key)
+        for response in (attempted, replay):
+            assert response.status_code == (404 if cause == "scope_expiry" else 403)
+            assert "timeline" not in response.text and "last_lookup" not in response.text
+        assert calls == [ref, ref]
+        detail = get(client, "signature", uid, SIGNER)
+        if cause == "transfer":
+            assert detail.json()["allowed_actions"] == [] and len(detail.json()["timeline"]) == 1
+        elif cause == "scope_expiry":
+            assert work(seed, SIGNER, other)["signing_block"] is None
+            assert signature_list(client, uid, SIGNER) == [] and detail.status_code == 404
+        else:
+            assert detail.status_code == 403
