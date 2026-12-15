@@ -2025,3 +2025,98 @@ test("PR131 R1 a pre-denial GET arriving after the new denial cannot restore det
   assert.match(document.body.textContent, /會員持倉來源.*決策 d1/s);
   assert.ok(button("重送原請求"));
 });
+
+// Codex #163 fec6f3c after #131 441a8ee. Exercise the real entitlements
+// route and session store. Only the HTTP transport is simulated here.
+for (const status of [401, 403, 404]) {
+  const refuse = () => status === 404 ? denied() : failed("COMPANY_CAPABILITY_NOT_APPROVED", status);
+  test("PR163 late report refusal keeps original request and hides same-version data " + status, async t => {
+    let release;
+    const s = await recovery(t, [lost, () => new Promise(resolve => { release = resolve; }), () => receipt(4)], []);
+    await openWorkspaceDetail();
+    await click("送出本人回報");
+    s.version = 4;
+    await click("返回契約清單");
+    await click("重送原請求");
+    await s.remount();
+    await openWorkspaceDetail();
+    assert.ok(button("送出本人回報").disabled);
+    s.gets.length = 0;
+    await act(async () => release(refuse()));
+    assert.ok(button("重送原請求"));
+    assert.doesNotMatch(document.body.textContent, restricted);
+    assert.deepEqual(s.gets, []);
+    await click("重讀資料");
+    assert.ok(button("送出本人回報").disabled);
+    await click("重送原請求");
+    assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+    assert.match(document.body.textContent, /版本 4 生效/);
+  });
+
+  test("PR163 withdrawal refusal after denied read never preloads detail " + status, async t => {
+    const s = await recovery(t, [], [lost, refuse, () => receipt(4)]);
+    const active = () => ok(workspace(3, AUTHORIZED, { portfolio: portfolioRef() }));
+    s.detail = active;
+    await openWorkspaceDetail();
+    await click("撤回資料授權");
+    s.detail = denied;
+    await click("重讀資料");
+    s.detail = active;
+    s.gets.length = 0;
+    await click("重送原請求");
+    assert.ok(button("重送原請求"));
+    assert.deepEqual(s.gets, []);
+    assert.doesNotMatch(document.body.textContent, restricted);
+    s.detail = () => ok(workspace(4, WITHDRAWN));
+    await click("重讀資料");
+    await click("重送原請求");
+    assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+    assert.match(document.body.textContent, /版本 4 生效/);
+  });
+}
+
+test("PR163 independent withdrawal survives disabled principal and route change", async t => {
+  const s = await recovery(t, [], [lost, () => failed("MEMBER_ACTION_FORBIDDEN", 403), () => receipt(4)]);
+  await withdraw();
+  await click("確認撤回資料授權");
+  s.own = false;
+  await s.remount();
+  assert.ok(anyAlertIncludes("尚無法確認撤回結果"));
+  await click("重送原請求");
+  assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+  assert.match(document.body.textContent, /版本 4 生效/);
+});
+
+test("PR163 grant refusal cannot revive an earlier withdrawal", async t => {
+  const s = await recovery(t, [], [() => receipt(4), lost, () => failed("COMPANY_CAPABILITY_NOT_APPROVED", 403), () => receipt(5)]);
+  s.detail = () => ok(workspace(4, WITHDRAWN));
+  await withdraw();
+  assert.match(document.body.textContent, /已撤回資料授權/);
+  s.version = 4;
+  await openWorkspaceDetail();
+  await click("確認授權用途");
+  s.listFailure = true;
+  await click("返回契約清單");
+  await click("重送原請求");
+  assert.match(document.body.textContent, /現況待查/);
+  assert.doesNotMatch(document.body.textContent, /已撤回資料授權/);
+  await click("重送原請求");
+  assert.deepEqual(s.posts.slice(1), Array(3).fill(s.posts[1]));
+});
+
+for (const detail of [false, true]) test("PR163 obsolete active status after verified withdrawal detail=" + detail, async t => {
+  const s = await recovery(t, [], [() => receipt(4)]);
+  const active = s.detail;
+  s.detail = () => ok(workspace(4, WITHDRAWN, { status: "authorization_required" }));
+  await withdraw();
+  assert.match(document.body.textContent, /已撤回資料授權/);
+  s.detail = active;
+  await s.remount();
+  if (detail) await openWorkspaceDetail();
+  assert.doesNotMatch(document.body.textContent, /專屬投組可使用|決策 d1/);
+  assert.ok(button("重新讀取最新版本"));
+  s.version = 4;
+  s.detail = () => ok(workspace(4, WITHDRAWN, { status: "authorization_required" }));
+  await click("重新讀取最新版本");
+  assert.equal(button("重新讀取最新版本"), undefined);
+});
