@@ -56,10 +56,10 @@ function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
-type CostCheck = "pending" | "restricted" | "failed" | "complete" | "missing";
+type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing";
 
 function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
-  if (!authorized) return "restricted";
+  if (!authorized) return "unchecked";
   if (result.kind === "loading") return "pending";
   if (result.kind === "error") return result.forbidden ? "restricted" : "failed";
   // A revenue gap also nulls cost totals. Allocations still identify the cost categories.
@@ -73,6 +73,8 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
 function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
   if (metric.state === "unavailable" || metric.state === "restricted") return metric.state;
   if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
+    // Summary access is independent of financial detail access and drill permission.
+    if (costs === "unchecked") return "partial";
     return costs === "pending" ? "checking" : costs;
   }
   return row.state;

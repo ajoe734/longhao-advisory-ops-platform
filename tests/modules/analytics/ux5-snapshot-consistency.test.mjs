@@ -1030,3 +1030,25 @@ for (const key of ["service-agent", "service-supervisor", "delivery-operator"]) 
     assert.equal(view.requests.filter(r => r.url.includes("/service-economics")).length, 0);
   });
 }
+
+for (const field of ["total_cost", "chain total_cost", "chain labor", "cost_totals labor"]) {
+  test("missing cost blocks contribution: " + field, async t => {
+    const view = await serviceView(t, finance.key, ({ economics }) => {
+      const guided = economics.chains.find(c => c.id === "guided_member");
+      if (field === "total_cost") economics.total_cost = null;
+      if (field === "chain total_cost") guided.total_cost = null;
+      if (field === "chain labor") guided.costs.labor = null;
+      if (field === "cost_totals labor") economics.cost_totals.labor = null;
+    });
+    await until(() => view.find(".analytics-economics"));
+    const table = () => view.find(".analytics-economics table").textContent;
+    assert.match(table(), /已認列收入5,800/);
+    assert.doesNotMatch(table(), field.startsWith("chain") ? /3,086\.67/ : /4,999\.99/);
+    assert.match(table(), /服務貢獻.*不可計算/);
+    if (field.startsWith("chain")) assert.match(table(), /351\.65/); // online_model labor is legitimately zero
+    view.data.economics = fixtures[finance.key].economics;
+    view.submit();
+    await until(() => view.text().includes("3,086.67") && view.text().includes("4,999.99"));
+    assert.match(table(), /351\.65/);
+  });
+}
