@@ -13,8 +13,8 @@ from longhao_platform.types import PlatformError, Principal
 
 from .inputs import FIELDS, cas, invalid, object_fields, parse_details, text, timestamp, uuid
 from .policy import (
-    CHECKERS, CLASSIFICATION, COMPLIANCE, HR_MAKERS, POLICY, PURPOSE, SIGNING_ROLE, STAFF_READERS,
-    Change, ResearchQueue, ResearchWork, StaffIdentity, StaffState, WorkAssignment, utc_now, wire,
+    CHECKERS, CLASSIFICATION, COMPLIANCE, HR_MAKERS, POLICY, PURPOSE, REQUIRED_COURSES, SIGNING_ROLE, STAFF_READERS,
+    Change, RecoveryAccess, ResearchQueue, ResearchWork, StaffIdentity, StaffState, WorkAssignment, utc_now, wire,
 )
 
 from .repository import Projection, Result, SQLitePeopleRepository
@@ -38,40 +38,72 @@ class PeopleService:
         self.clock = clock
         self.repository = repository
 
-    def access_principal(self, principal: Principal) -> Principal:
+    def access_principal(self, principal: Principal, *, signing_resource: str | None = None) -> Principal:
         """Resolve current HR roles before shared or module-specific HTTP authorization."""
         if principal.actor_type != "human" or not principal.enabled or self._principal_key(principal) not in self.identities:
             return principal
         tenant, actor = self._principal_key(principal)
         projection = self.repository.read(tenant)
-        roles, state = self._role_state(projection, tenant, actor, self.clock(), base_roles=principal.roles)
-        return replace(principal, enabled=state.employment == "active", roles=frozenset(roles))
+        state = self._role_state(projection, tenant, actor, self.clock(), base_roles=principal.roles)
+        # A signature receipt can be replayed before M07 evaluates eligibility.
+        # Only narrow access here. M07 still checks the specific credential,
+        # report, assignment and conflicts when starting a new session.
+        if signing_resource is not None and state.signing_required:
+            denial = self._authority_denial(state, signing_resource)
+            if denial:
+                raise PlatformError(403, denial, "目前職權或資格不允許處理此報告的簽署。")
+        return replace(principal, enabled=state.employment == "active", roles=frozenset(state.effective_roles))
+
+    def recovery_access(self, principal: Principal) -> RecoveryAccess:
+        """An active signer may investigate their own original without signing again."""
+        if not principal.enabled or principal.actor_type != "human":
+            return RecoveryAccess.from_roles(frozenset())
+        tenant, actor = self._principal_key(principal)
+        identity = self.identities.get((tenant, actor))
+        if identity is None:
+            return RecoveryAccess.from_roles(principal.roles)
+        # The authenticated roles already exclude unqualified signers. Resolve
+        # their appointment from HR, never from a prior session or receipt.
+        duties = principal.roles | (identity.principal.roles & {SIGNING_ROLE})
+        state = self._role_state(self.repository.read(tenant), tenant, actor, self.clock(), base_roles=duties)
+        if state.employment != "active":
+            return RecoveryAccess.from_roles(frozenset())
+        roles = principal.roles & state.roles
+        if SIGNING_ROLE in state.roles:
+            return RecoveryAccess.from_roles(roles | {SIGNING_ROLE})
+        resources = frozenset(
+            grant.details.get("resource_id") for grant in (*state.grants.values(), *state.delegations.values())
+            if self._covers(grant, grant.details.get("resource_id"))
+        )
+        return RecoveryAccess(roles | {SIGNING_ROLE} if resources else roles, resources)
 
     def list_staff(self, principal: Principal) -> Result:
         tenant, actor = self._staff_actor(principal)
         projection = self.repository.read(tenant)
         now = self.clock()
-        keys = [key for key in self.identities if key[0] == tenant and (key[1] == actor or principal.roles & STAFF_READERS)]
+        roles = self._staff_roles(principal, projection, now)
+        keys = [key for key in self.identities if key[0] == tenant and (key[1] == actor or roles & STAFF_READERS)]
         return Result({"items": [self._staff_summary(projection, *key, now) for key in sorted(keys)], "policy": POLICY})
 
     def get_staff(self, principal: Principal, staff_id: str) -> Result:
         tenant, actor = self._staff_actor(principal)
         staff_id = uuid(staff_id, "staff_id")
-        if staff_id != actor and not principal.roles & STAFF_READERS:
-            raise PlatformError(404, "PEOPLE_STAFF_NOT_FOUND", "找不到人員。")
         projection = self.repository.read(tenant)
         now = self.clock()
+        roles = self._staff_roles(principal, projection, now)
+        if staff_id != actor and not roles & STAFF_READERS:
+            raise PlatformError(404, "PEOPLE_STAFF_NOT_FOUND", "找不到人員。")
         result = self._staff_summary(projection, tenant, staff_id, now)
         events = [row.project() for row in self._staff_changes(projection, staff_id)]
         actions = []
-        if principal.roles & HR_MAKERS:
+        if roles & HR_MAKERS:
             actions.extend(kind for kind in FIELDS if kind not in SELF_REPORTS | {"clear_conflict"})
-        if principal.roles & COMPLIANCE:
+        if roles & COMPLIANCE:
             actions.append("clear_conflict")
         if staff_id == actor:
             actions.extend(sorted(SELF_REPORTS))
         return Result({"staff": result, "history": events, "policy": POLICY, "allowed_changes": sorted(actions),
-                       "can_review": bool(principal.roles & CHECKERS)}, result["revision"])
+                       "can_review": bool(roles & CHECKERS)}, result["revision"])
 
     def request_change(self, principal: Principal, staff_id: str, body: dict, expected: int | None, key: str) -> Result:
         tenant, actor = self._staff_actor(principal)
@@ -80,10 +112,15 @@ class PeopleService:
         kind = text(body["kind"], "kind", 32)
         if kind not in FIELDS:
             raise invalid("不支援此人員異動")
-        permitted = (staff_id == actor if kind in SELF_REPORTS else principal.roles & COMPLIANCE if kind == "clear_conflict"
-                     else principal.roles & HR_MAKERS)
-        if not permitted:
-            raise PlatformError(403, "PEOPLE_CHANGE_DENIED", "目前身分無權提出該異動。")
+
+        def authorize(projection: Projection, now: datetime):
+            roles = self._staff_roles(principal, projection, now)
+            permitted = (staff_id == actor if kind in SELF_REPORTS else roles & COMPLIANCE if kind == "clear_conflict"
+                         else roles & HR_MAKERS)
+            if not permitted:
+                raise PlatformError(403, "PEOPLE_CHANGE_DENIED", "目前身分無權提出該異動。")
+
+        authorize(self.repository.read(tenant), self.clock())
         effective = timestamp(body["effective_at"], "effective_at")
         details = parse_details(kind, body["details"], effective)
         reason = text(body["reason"], "reason")
@@ -93,6 +130,7 @@ class PeopleService:
             if not self.evidence_exists(tenant, evidence):
                 raise invalid("找不到本租戶的證據參照")
             now = self.clock()
+            authorize(projection, now)
             summary = self._staff_summary(projection, tenant, staff_id, now)
             cas(summary["revision"], expected)
             if kind in SELF_REPORTS and effective > now:
@@ -104,12 +142,18 @@ class PeopleService:
             projection.revisions[staff_id] = summary["revision"] + 1
             return Result(resource.project(), resource.revision)
 
-        return self._command(tenant, actor, "request_change", key, {"staff": staff_id, **body}, apply)
+        return self._command(tenant, actor, "request_change", key, {"staff": staff_id, **body}, apply, authorize)
 
     def decide_change(self, principal: Principal, change_id: str, body: dict, expected: int | None, key: str) -> Result:
         tenant, actor = self._staff_actor(principal)
-        if not principal.roles & CHECKERS:
-            raise PlatformError(403, "PEOPLE_DECISION_DENIED", "需要獨立覆核職務。")
+
+        def authorize(projection: Projection, now: datetime):
+            roles = self._staff_roles(principal, projection, now)
+            if not roles & CHECKERS:
+                raise PlatformError(403, "PEOPLE_DECISION_DENIED", "需要獨立覆核職務。")
+            return roles
+
+        authorize(self.repository.read(tenant), self.clock())
         change_id = uuid(change_id, "change_id")
         body = object_fields(body, {"decision", "reason"})
         decision = text(body["decision"], "decision", 12)
@@ -118,19 +162,23 @@ class PeopleService:
             raise invalid("請選擇核准或退回")
 
         def apply(projection: Projection):
+            now = self.clock()
+            roles = authorize(projection, now)
             change = projection.changes.get(change_id)
             if change is None:
                 raise PlatformError(404, "PEOPLE_CHANGE_NOT_FOUND", "找不到異動。")
             if actor in {change.maker_id, change.staff_id}:
                 raise PlatformError(403, "PEOPLE_MAKER_CHECKER", "提出人及異動對象不可核准此件。")
-            if change.kind in SELF_REPORTS | {"clear_conflict"} and "compliance_supervisor" not in principal.roles:
+            if change.kind in SELF_REPORTS | {"clear_conflict"} and "compliance_supervisor" not in roles:
                 raise PlatformError(403, "PEOPLE_DECISION_DENIED", "申報及利益衝突須由法遵主管覆核。")
             cas(change.revision, expected)
             if change.state != "requested":
                 raise PlatformError(409, "PEOPLE_CHANGE_DECIDED", "此異動已有決定。")
-            now = self.clock()
             if decision == "approve":
                 self._validate_approval(projection, change, now)
+                # The repository serializes decisions for this tenant. Proposal
+                # order and random UUIDs cannot break ties between approvals.
+                change.approval_order = 1 + max(item.approval_order for item in projection.changes.values())
             change.state = "approved" if decision == "approve" else "returned"
             change.checker_id = actor
             change.decided_at = now
@@ -139,7 +187,7 @@ class PeopleService:
             projection.revisions[change.staff_id] += 1
             return Result(change.project(), change.revision)
 
-        return self._command(tenant, actor, "decide_change", key, {"change": change_id, **body}, apply)
+        return self._command(tenant, actor, "decide_change", key, {"change": change_id, **body}, apply, authorize)
 
     def signing_denial(
         self, tenant: str, actor: str, resource: str, instruments: tuple[str, ...],
@@ -151,14 +199,18 @@ class PeopleService:
 
     def list_work(self, principal: Principal) -> Result:
         tenant, actor = self._staff_actor(principal)
-        supervisor = REVIEWER in principal.roles
         if principal.roles.isdisjoint({REVIEWER, "analyst", SIGNING_ROLE}):
             raise PlatformError(403, "PEOPLE_WORK_DENIED", "需要研究工作區權限。")
         rows = self.research.list_for_tenant(tenant)
         projection = self.repository.read(tenant)
         now = self.clock()
+        authority = self._role_state(projection, tenant, actor, now, base_roles=principal.roles)
+        roles = self._staff_roles(principal, projection, now, authority=authority)
+        supervisor = REVIEWER in roles
         items = []
         for row in rows:
+            if not supervisor and self._authority_denial(authority, row.version_id):
+                continue
             assignment = projection.work.get(row.version_id, WorkAssignment())
             if row.status in SIGNABLE and row.expires_at <= now:
                 row = replace(row, status="expired")
@@ -166,7 +218,8 @@ class PeopleService:
                 if assignment.history and (supervisor or self._participated(assignment, actor)):
                     items.append(self._work_view(projection, tenant, row, assignment, actor, supervisor, None, now))
                 continue
-            blocked = self._signing_denial(projection, tenant, actor, row.version_id, row.instruments, None, PURPOSE, CLASSIFICATION, now)
+            blocked = self._signing_denial(projection, tenant, actor, row.version_id, row.instruments, None, PURPOSE,
+                                           CLASSIFICATION, now, authority=authority)
             if supervisor or blocked is None or assignment.assignee == actor or actor in assignment.recusals:
                 items.append(self._work_view(projection, tenant, row, assignment, actor, supervisor, blocked, now))
         return Result({"items": items, "policy": POLICY})
@@ -180,28 +233,45 @@ class PeopleService:
         evidence = uuid(body["evidence_id"], "evidence_id")
         supervisor = REVIEWER in principal.roles
         if action not in {"recuse", "assign"} or (action == "assign" and not supervisor) or (
-            action == "recuse" and principal.roles.isdisjoint({"analyst", SIGNING_ROLE})
+            action == "recuse" and SIGNING_ROLE not in principal.roles
         ):
             raise PlatformError(403, "PEOPLE_WORK_DENIED", "目前身分無權操作此待辦。")
         if (action == "assign") != ("assignee_id" in body):
             raise invalid("只有改派須提供承辦人")
         assignee = uuid(body["assignee_id"], "assignee_id") if action == "assign" else None
+
+        def authorize(projection: Projection, now: datetime):
+            authority = self._role_state(projection, tenant, actor, now, base_roles=principal.roles)
+            roles = self._staff_roles(principal, projection, now, authority=authority)
+            if supervisor and REVIEWER not in roles:
+                raise PlatformError(403, "PEOPLE_WORK_DENIED", "目前身分無權操作此待辦。")
+            if action == "recuse" and self._authority_denial(authority, resource):
+                raise PlatformError(403, "PEOPLE_WORK_DENIED", "僅可迴避本人有權處理的待辦。")
+            return authority
+
         # Read the owning module before taking the People lock. M07 takes its
         # repository lock before revalidating People on a verified callback.
         row = next((item for item in self.research.list_for_tenant(tenant) if item.version_id == resource), None)
+        # An appointment may have ended during that read. Recheck before a
+        # potential receipt replay as well as inside the write transaction.
+        authorize(self.repository.read(tenant), self.clock())
+
         def apply(projection: Projection):
             if row is None:
                 raise PlatformError(404, "PEOPLE_WORK_NOT_FOUND", "找不到待辦。")
             if not self.evidence_exists(tenant, evidence):
                 raise invalid("找不到本租戶的證據參照")
             now = self.clock()
+            authority = authorize(projection, now)
             assignment = projection.work.get(resource, WorkAssignment())
             cas(assignment.revision, expected)
             if row.status not in SIGNABLE or row.expires_at <= now or (action == "assign" and row.status != "ready_to_sign"):
                 raise PlatformError(409, "PEOPLE_WORK_CLOSED", "待辦目前不可改派或迴避。")
             previous = assignment.assignee
             if action == "recuse":
-                if previous not in {None, actor} or (previous is None and SIGNING_ROLE not in principal.roles):
+                blocked = self._signing_denial(projection, tenant, actor, resource, row.instruments, None, PURPOSE,
+                                               CLASSIFICATION, now, authority=authority)
+                if not self._can_recuse(assignment, actor, blocked):
                     raise PlatformError(403, "PEOPLE_WORK_DENIED", "僅可迴避本人有權處理的待辦。")
                 assignment.recusals.add(actor)
                 if previous == actor:
@@ -218,41 +288,72 @@ class PeopleService:
                                        "evidence_id": evidence, "previous_assignee_id": previous,
                                        "assignee_id": assignment.assignee, "revision": assignment.revision})
             projection.work[resource] = assignment
-            blocked = self._signing_denial(projection, tenant, actor, resource, row.instruments, None, PURPOSE, CLASSIFICATION, now)
+            blocked = self._signing_denial(projection, tenant, actor, resource, row.instruments, None, PURPOSE,
+                                           CLASSIFICATION, now, authority=authority)
             return Result(self._work_view(projection, tenant, row, assignment, actor, supervisor, blocked, now), assignment.revision)
 
-        return self._command(tenant, actor, "change_work", key, {"resource": resource, **body}, apply)
+        return self._command(tenant, actor, "change_work", key, {"resource": resource, **body}, apply, authorize)
 
     def _validate_approval(self, projection: Projection, change: Change, now: datetime):
         details = change.details
         if "valid_until" in details and timestamp(details["valid_until"], "valid_until") <= now:
             raise PlatformError(409, "PEOPLE_EXPIRED_BEFORE_APPROVAL", "有效期間已結束，請重提。")
-        if change.kind == "delegate":
-            resource = details.get("resource_id")
-            roles, grantor = self._role_state(projection, change.tenant, details["delegator_id"], now, delegate=False)
-            direct = grantor.employment == "active" and (
-                SIGNING_ROLE in grantor.roles or any(g.details.get("resource_id") in {None, resource}
-                                                   for g in grantor.grants.values())
-            )
-            until = timestamp(details["valid_until"], "valid_until")
-            covering_grant = any(g.details.get("resource_id") in {None, resource}
-                                 and timestamp(g.details["valid_until"], "valid_until") >= until
-                                 for g in grantor.grants.values())
-            if (SIGNING_ROLE not in roles or not direct or self._qualification_denial(grantor, now)
-                    or (SIGNING_ROLE not in grantor.roles and not covering_grant)):
-                raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權或有效期限不足。")
+        if change.kind == "delegate" and not self._can_delegate(projection, change, now):
+            raise PlatformError(409, "PEOPLE_DELEGATOR_UNAUTHORIZED", "被代理人的職權或有效期限不足。")
         if change.kind == "clear_conflict":
             original = projection.changes.get(details["disclosure_id"])
             if not original or original.staff_id != change.staff_id or original.kind not in SELF_REPORTS:
                 raise PlatformError(404, "PEOPLE_DISCLOSURE_NOT_FOUND", "找不到同一人的原始申報。")
 
-    def _role_state(self, projection: Projection, tenant: str, actor: str, now: datetime, *, delegate=True, base_roles=None) -> tuple[set[str], StaffState]:
+    @staticmethod
+    def _covers(change: Change, resource: str | None) -> bool:
+        details = change.details
+        return (details["role"] == SIGNING_ROLE and details["purpose"] == PURPOSE
+                and details["classification"] == CLASSIFICATION and details.get("resource_id") in {None, resource})
+
+    def _can_delegate(self, projection: Projection, change: Change, now: datetime) -> bool:
+        """Both approval and use require the original, still-live direct authority."""
+        details = change.details
+        origin = self._role_state(projection, change.tenant, details["delegator_id"], now, delegate=False)
+        if SIGNING_ROLE not in origin.effective_roles:
+            return False
+
+        def existed_at_approval(source: Change) -> bool:
+            if change.decided_at is None:
+                return True  # Currently deciding, only live sources are considered.
+            effective = self._effective_at(source)
+            if effective == change.decided_at:
+                return source.approval_order < change.approval_order
+            return effective < change.decided_at
+
+        # Rehire, transfer or a new grant cannot revive an earlier delegation.
+        if SIGNING_ROLE in origin.roles:
+            return origin.appointment is None or existed_at_approval(origin.appointment)
+        end = timestamp(details["valid_until"], "valid_until")
+        return any(
+            self._covers(grant, details.get("resource_id")) and existed_at_approval(grant)
+            and timestamp(grant.details["valid_until"], "valid_until") >= end
+            for grant in origin.grants.values()
+        )
+
+    def _role_state(
+        self, projection: Projection, tenant: str, actor: str, now: datetime, *,
+        delegate: bool = True, base_roles: frozenset[str] | None = None, credential_id: str | None = None,
+    ) -> StaffState:
         identity = self.identities.get((tenant, actor))
-        state = (StaffState(roles=set(identity.principal.roles if base_roles is None else base_roles))
-                 if identity and identity.principal.enabled else StaffState(employment="unknown"))
+        if not identity or not identity.principal.enabled:
+            return StaffState(employment="unknown")
+        # Keep the issuer's other duties. Only signing can come from a
+        # temporary grant, which must be resolved again from approved changes.
+        roles = identity.principal.roles if base_roles is None else base_roles
+        state = StaffState(roles=set(roles))
+        if SIGNING_ROLE not in identity.principal.roles:
+            state.roles.discard(SIGNING_ROLE)
         relevant = (change for change in self._staff_changes(projection, actor) if change.state == "approved"
                     and self._effective_at(change) <= now)
-        current = sorted(relevant, key=lambda item: (self._effective_at(item), item.decided_at, item.id))
+        current = sorted(relevant, key=lambda item: (
+            self._effective_at(item), item.decided_at, item.approval_order, item.id,
+        ))
         for change in current:
             payload = change.details
             if change.kind in {"hire", "transfer", "departure"}:
@@ -260,6 +361,7 @@ class PeopleService:
                     continue
                 state.employment = "departed" if change.kind == "departure" else "active"
                 state.roles = set(payload.get("roles", []))
+                state.appointment = change
                 state.grants.clear()
                 state.delegations.clear()
                 state.reviewed_until = None
@@ -284,36 +386,31 @@ class PeopleService:
                 state.reviewed_until = timestamp(payload["review_due_at"], "review_due_at")
 
         state.grants = {key: item for key, item in state.grants.items() if now < timestamp(item.details["valid_until"], "valid_until")}
-        eligible_delegations = {}
-        if delegate and state.employment == "active":
-            for key, item in state.delegations.items():
-                payload = item.details
-                if now >= timestamp(payload["valid_until"], "valid_until"):
-                    continue
-                _, origin = self._role_state(projection, tenant, payload["delegator_id"], now, delegate=False)
-                if origin.employment == "active" and not self._qualification_denial(origin, now) and (
-                    SIGNING_ROLE in origin.roles or any(g.details.get("resource_id") in {None, payload.get("resource_id")}
-                                                       for g in origin.grants.values())
-                ):
-                    eligible_delegations[key] = item
-        state.delegations = eligible_delegations
-        expanded = state.roles | {g.details["role"] for g in (*state.grants.values(), *state.delegations.values())}
-        return expanded if state.employment == "active" else set(), state
+        state.delegations = {
+            key: item for key, item in state.delegations.items()
+            if delegate and state.employment == "active" and now < timestamp(item.details["valid_until"], "valid_until")
+            and self._can_delegate(projection, item, now)
+        }
+        if state.signing_required:
+            state.qualification_block = self._qualification_denial(state, now, credential_id)
+        return state
 
-    def _signing_denial(self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now, *, check_assignment=True):
-        if purpose != PURPOSE or classification != CLASSIFICATION:
-            return "PEOPLE_SCOPE_DENIED"
-        roles, state = self._role_state(projection, tenant, actor, now)
+    def _authority_denial(self, state: StaffState, resource: str) -> str | None:
         if state.employment != "active":
             return "PEOPLE_EMPLOYMENT_INACTIVE"
         grants = (*state.grants.values(), *state.delegations.values())
-        if SIGNING_ROLE not in roles or (SIGNING_ROLE not in state.roles and not any(
-            change.details.get("resource_id") in {None, resource}
-            and change.details["purpose"] == purpose and change.details["classification"] == classification
-            for change in grants
-        )):
+        if SIGNING_ROLE not in state.roles and not any(self._covers(change, resource) for change in grants):
             return "PEOPLE_ROLE_OUT_OF_SCOPE"
-        blocked = self._qualification_denial(state, now, credential_id)
+        return state.qualification_block
+
+    def _signing_denial(
+        self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now,
+        *, check_assignment=True, authority: StaffState | None = None,
+    ):
+        if purpose != PURPOSE or classification != CLASSIFICATION:
+            return "PEOPLE_SCOPE_DENIED"
+        state = authority or self._role_state(projection, tenant, actor, now, credential_id=credential_id)
+        blocked = self._authority_denial(state, resource)
         if blocked:
             return blocked
         events = self._staff_changes(projection, actor)
@@ -334,7 +431,8 @@ class PeopleService:
         valid = {identifier for identifier, until in state.credentials.items() if now < until}
         if not valid or (credential_id is not None and credential_id not in valid):
             return "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"
-        if state.training.get(PURPOSE, now) <= now:
+        courses = REQUIRED_COURSES.get(SIGNING_ROLE)
+        if not courses or any(state.training.get(course, now) <= now for course in courses):
             return "PEOPLE_TRAINING_EXPIRED_OR_MISSING"
         if state.reviewed_until is None:
             return "PEOPLE_ACCESS_REVIEW_MISSING"
@@ -346,6 +444,12 @@ class PeopleService:
     def _effective_at(change: Change) -> datetime:
         return max(change.effective_at, change.decided_at or change.proposed_at)
 
+    @staticmethod
+    def _can_recuse(work: WorkAssignment, actor: str, blocked: str | None) -> bool:
+        if actor in work.recusals or work.assignee not in {None, actor}:
+            return False
+        return blocked is None or (work.assignee == actor and blocked == "PEOPLE_INSTRUMENT_CONFLICT")
+
     def _work_view(
         self, projection: Projection, tenant: str, row: ResearchWork, work: WorkAssignment, actor: str,
         supervisor: bool, blocked: str | None, now: datetime,
@@ -353,9 +457,7 @@ class PeopleService:
         actions = []
         if supervisor and row.status == "ready_to_sign":
             actions.append("assign")
-        if row.status in SIGNABLE and actor not in work.recusals and (
-            work.assignee == actor or (work.assignee is None and blocked is None)
-        ):
+        if row.status in SIGNABLE and self._can_recuse(work, actor, blocked):
             actions.append("recuse")
         eligible = []
         if "assign" in actions:
@@ -383,21 +485,30 @@ class PeopleService:
         identity = self.identities.get((tenant, actor))
         if not identity:
             raise PlatformError(404, "PEOPLE_STAFF_NOT_FOUND", "找不到人員。")
-        roles, state = self._role_state(projection, tenant, actor, now)
+        state = self._role_state(projection, tenant, actor, now)
+        roles = state.effective_roles
+        # The HR directory also shows the original job before any qualification
+        # records exist. This does not issue that role to the bearer.
+        if not state.credentials and not state.training and state.reviewed_until is None:
+            roles = state.roles
         return {
             "staff_id": actor, "name": identity.name, "employment": state.employment,
             "roles": sorted(roles), "revision": projection.revisions.get(actor, 1),
-            "qualification_required": SIGNING_ROLE in roles, "review_due_at": wire(state.reviewed_until),
+            "qualification_required": state.signing_required, "review_due_at": wire(state.reviewed_until),
         }
 
     def _staff_changes(self, projection: Projection, actor: str) -> list[Change]:
         return [change for change in projection.changes.values() if change.staff_id == actor]
 
-    def _command(self, tenant, actor, operation, key, body, apply):
+    def _command(self, tenant, actor, operation, key, body, apply, authorize):
         if not IDEMPOTENCY_KEY.fullmatch(key):
             raise invalid("Idempotency-Key 格式不符")
         digest = sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        return self.repository.command(tenant, actor, operation, key, digest, self.clock(), apply)
+        result = self.repository.command(tenant, actor, operation, key, digest, self.clock(), apply)
+        if result.replayed:
+            # A matching receipt skips apply after waiting for the SQLite writer.
+            authorize(self.repository.read(tenant), self.clock())
+        return result
 
     @staticmethod
     def _principal_key(principal: Principal) -> tuple[str, str]:
@@ -408,3 +519,15 @@ class PeopleService:
         if principal.actor_type != "human" or not principal.enabled:
             raise PlatformError(403, "PEOPLE_STAFF_REQUIRED", "此工作區只供有效人員使用。")
         return key
+
+    def _staff_roles(
+        self, principal: Principal, projection: Projection, now: datetime, *, authority: StaffState | None = None,
+    ) -> frozenset[str]:
+        """Revalidate a previously resolved staff principal without adding privileges."""
+        key = self._principal_key(principal)
+        if key not in self.identities:
+            return principal.roles  # Separate issuer tenant, as in access_principal.
+        state = authority or self._role_state(projection, *key, now, base_roles=principal.roles)
+        if state.employment != "active":
+            raise PlatformError(403, "PEOPLE_STAFF_REQUIRED", "此工作區只供有效人員使用。")
+        return principal.roles & state.effective_roles

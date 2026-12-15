@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type AuditApi, type DirectoryActor, type Finding, type Plan, type Sample, type Snapshot, type SourcePage,
   findingStates, kinds, planStates, severities, sources, units,
@@ -52,19 +52,25 @@ export function FindingHistory({ finding }: { finding: Finding }) {
 }
 
 function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sample: Sample }) {
-  const [snapshot, setSnapshot] = useState<Snapshot>();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [{ snapshot, loading, error }, setRead] = useState<{ snapshot?: Snapshot; loading?: boolean; error?: string }>({});
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
   const id = `audit-sample-${sample.id}`;
   const load = async () => {
-    setLoading(true);
-    setError("");
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    // Rechecking access replaces the whole result, including the previous snapshot.
+    setRead({ loading: true });
     try {
-      setSnapshot(await api.get<Snapshot>(`${base}/samples/${sample.id}/evidence`));
+      const data = await api.get<Snapshot>(`${base}/samples/${sample.id}/evidence`, controller.signal);
+      if (!controller.signal.aborted) setRead({ snapshot: data });
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "證據暫時無法載入。");
+      if (!controller.signal.aborted) {
+        setRead({ error: failure instanceof Error && failure.message ? failure.message : "證據暫時無法載入。" });
+      }
     } finally {
-      setLoading(false);
+      if (request.current === controller) request.current = null;
     }
   };
   return <details id={id} tabIndex={-1}>
@@ -90,9 +96,13 @@ function SourceSelection({ api, base, plan, onSave }: { api: AuditApi; base: str
   useEffect(() => {
     const controller = new AbortController();
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-    api.get<SourcePage>(`${base}/source-events${query}`, controller.signal).then(setSource).catch((failure: Error) => {
-        if (!controller.signal.aborted) setError(failure.message);
-      });
+    api.get<SourcePage>(`${base}/source-events${query}`, controller.signal).then((page) => {
+      if (controller.signal.aborted) return;
+      setSource(page);
+    }, (failure: unknown) => {
+      if (controller.signal.aborted) return;
+      setError(failure instanceof Error && failure.message ? failure.message : "來源事件暫時無法載入。");
+    });
     return () => controller.abort();
   }, [api, base, cursor, tick]);
   const next = (value: string) => { setSource(undefined); setError(""); setCursor(value); setTick((now) => now + 1); };
@@ -119,6 +129,10 @@ function SourceSelection({ api, base, plan, onSave }: { api: AuditApi; base: str
 }
 
 export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan: Plan; owners: DirectoryActor[]; onSave: (plan: Plan) => void }) {
+  // AuditApi is bound to the signed-in fetcher. Discard the previous reader's
+  // cursor, form and evidence before rendering a new identity or plan.
+  const [session, setSession] = useState({ api, key: 0 });
+  if (session.api !== api) setSession({ api, key: session.key + 1 });
   const base = `/plans/${plan.id}`;
   const can = (action: string) => plan.allowed_actions.includes(action);
   const post = async (segment: string, body: object, key: string) =>
@@ -129,7 +143,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
   const samples = Object.fromEntries(plan.samples.map((row) => [row.id, row.source.action + " · " + row.source.occurred_at]));
   const papers = Object.fromEntries(plan.workpapers.map((row) => [row.id, row.title]));
   const findings = Object.fromEntries(plan.findings.map((row) => [row.id, row.title]));
-  return <section className="panel">
+  return <section className="panel" key={`${session.key}:${plan.id}:${plan.scope_sha256}`}>
     <h3>{plan.title}</h3>
     <p>{kinds[plan.kind]} · {planStates[plan.state]} · 制度狀態 {plan.policy_status} · {plan.objective}</p>
     <p>來源期間 {plan.period_start} 至 {plan.period_end}（UTC，含起日、不含迄日）</p>
@@ -143,7 +157,8 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
     {can("sample_audit_evidence") && <SourceSelection api={api} base={base} plan={plan} onSave={onSave} />}
     <h4>證據索引與工時</h4>
     {!plan.samples.length && <p>尚未選樣。</p>}
-    {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row} key={row.id} />)}
+    {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row}
+      key={`${row.id}:${row.source.id}:${row.source_sha256}`} />)}
     {plan.evidence_pack && <dl>
       <dt>取證工時／範圍提出至證據可查耗時</dt>
       <dd>{plan.evidence_pack.collection_minutes} 分鐘／{plan.evidence_pack.elapsed_seconds} 秒</dd>

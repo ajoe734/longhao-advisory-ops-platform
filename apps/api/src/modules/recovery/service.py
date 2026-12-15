@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from hashlib import sha256
 from typing import Any, Callable
@@ -10,14 +10,15 @@ from uuid import UUID, uuid4
 
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
+from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import wire_time
 
-from .sources import HANDOFF_ROLES, READ_ROLES, WRITE_ROLES, Observation, Original, RecoverySources
+from .sources import HANDOFF_ROLES, ORIGINAL_SIGNER, READ_ROLES, WRITE_ROLES, Observation, Original, RecoverySources
 
 
 RECOVERY_AGGREGATE = "provider_recovery"
 RECOVERY_COMMAND = "m14.act_on_provider_recovery_case"
-RECOVERY_WRITERS = frozenset().union(*WRITE_ROLES.values())
+RECOVERY_WRITERS = frozenset().union(*WRITE_ROLES.values(), {ORIGINAL_SIGNER})
 
 
 @dataclass
@@ -39,24 +40,33 @@ class RecoveryWorkbench:
             RECOVERY_COMMAND, RECOVERY_AGGREGATE, "M14", RECOVERY_WRITERS, self._handle_command,
         ))
 
-    @staticmethod
-    def _authorize(principal: Principal, kind: str | None = None) -> None:
+    def _authorize(
+        self, principal: Principal, kind: str | None, *, previous: RecoveryAccess | None = None,
+    ) -> RecoveryAccess:
+        people = self.runtime.people
+        access = people.recovery_access(principal) if people is not None else RecoveryAccess.from_roles(principal.roles)
         roles = READ_ROLES[kind] if kind else frozenset().union(*READ_ROLES.values())
-        if not principal.enabled or principal.actor_type != "human" or principal.roles.isdisjoint(roles):
+        if not principal.enabled or principal.actor_type != "human" or access.roles.isdisjoint(roles):
             raise PlatformError(403, "RECOVERY_ACCESS_DENIED", "請使用有該業務範圍的工作身分。")
+        if previous is not None and access != previous:
+            raise PlatformError(403, "RECOVERY_ACCESS_DENIED", "查詢期間職權已變更，請重新載入。")
+        return access
 
-    def _original(self, principal: Principal, kind: str, original_id: str, now: datetime) -> Original:
-        self._authorize(principal, kind)
-        rows = self.sources.read(principal, kind, now, original_id)
+    def _original(
+        self, principal: Principal, kind: str, original_id: str, now: datetime,
+    ) -> tuple[Original, str | None]:
+        access = self._authorize(principal, kind)
+        rows = self.sources.read(principal, kind, now, original_id, access=access)
+        # The domain read itself can span revocation. A replay skips the handler.
+        self._authorize(principal, kind, previous=access)
         if not rows:
             raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
-        return rows[0]
+        return rows[0], self._action_role(rows[0], principal, access)
 
     def _action_target(
         self, principal: Principal, kind: str, original_id: str, now: datetime,
     ) -> tuple[Original, str]:
-        original = self._original(principal, kind, original_id, now)
-        role = self._action_role(original, principal)
+        original, role = self._original(principal, kind, original_id, now)
         if role is None:
             raise PlatformError(403, "RECOVERY_ACTION_DENIED", "此身分只可讀取原業務結果。")
         return original, role
@@ -75,21 +85,23 @@ class RecoveryWorkbench:
     def list(
         self, principal: Principal, kind: str | None, status: str | None, q: str, after: str | None, limit: int,
     ) -> dict[str, Any]:
-        self._authorize(principal, kind)
+        access = self._authorize(principal, kind)
         now = self._clock()
         rows = []
         for source_kind in (kind,) if kind else READ_ROLES:
-            for source in self.sources.read(principal, source_kind, now):
+            for source in self.sources.read(principal, source_kind, now, access=access):
                 info, version = self._investigation(principal, source)
                 if source.state in {"succeeded", "closed"} and not source.prior_anomaly and not info.timeline:
                     continue
-                summary = self._view(source, info, principal, now, version=version, detail=False)
+                role = self._action_role(source, principal, access)
+                summary = self._view(source, info, role, now, version=version, detail=False)
                 if (status and status != summary["state"]) or q and not any(
                     q in (value or "").casefold()
                     for value in (source.id, source.related_id, source.correlation_id, source.reference, source.provider)
                 ):
                     continue
                 rows.append(summary)
+        self._authorize(principal, kind, previous=access)
         rows.sort(key=lambda item: (item["started_at"], item["kind"], item["id"]), reverse=True)
         counts = {state: sum(row["state"] == state for row in rows)
                   for state in ("waiting", "unknown", "failed", "succeeded", "closed")}
@@ -104,9 +116,9 @@ class RecoveryWorkbench:
 
     def get(self, principal: Principal, kind: str, original_id: str) -> dict[str, Any]:
         now = self._clock()
-        original = self._original(principal, kind, original_id, now)
+        original, role = self._original(principal, kind, original_id, now)
         info, version = self._investigation(principal, original)
-        return self._view(original, info, principal, now, version=version)
+        return self._view(original, info, role, now, version=version)
 
     def act(
         self, principal: Principal, kind: str, original_id: str, action: str, reason: str | None,
@@ -127,8 +139,16 @@ class RecoveryWorkbench:
         try:
             # The store can return a receipt or version conflict before invoking
             # the handler. Recheck the actor's current scope even on those paths.
-            self._action_target(principal, kind, original_id, self._clock())
-            result = self.runtime.commands.execute(command, principal)
+            _, role = self._action_target(principal, kind, original_id, self._clock())
+            command_actor = principal
+            if role == SIGNING_ROLE and role not in principal.roles:
+                command_actor = replace(principal, roles=frozenset({ORIGINAL_SIGNER}))
+            result = self.runtime.commands.execute(command, command_actor)
+            if result.replayed:
+                # The store may have waited for a writer before reading the receipt.
+                _, current_role = self._action_target(principal, kind, original_id, self._clock())
+                if current_role != role:
+                    raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
         except PlatformError as exc:
             # CommandBus already audits its own broad-role denials. The detailed
             # original-object boundary below is ours, so record only that denial.
@@ -154,14 +174,16 @@ class RecoveryWorkbench:
         if action == "query_original":
             digest = sha256(f"{principal.tenant_id}:{kind}:{principal.actor_id}:{command.idempotency_key}".encode()).hexdigest()
             result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id)
-            # A scheduled transfer can take effect while the provider is answering.
-            # The original acting role must still be valid, even if read access remains.
-            if self.runtime.people is not None:
-                current = self.runtime.people.access_principal(principal)
-                if not current.enabled or role not in current.roles:
-                    raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
-            # Recheck the original's scope and include any receipt applied by delivery.
-            original = self._original(principal, kind, str(command.aggregate_id), self._clock())
+            # Re-read HR and the owning domain after provider I/O. A remaining
+            # read role cannot substitute for the role that started the lookup.
+            current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())
+            if current_role != role:
+                raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
+            if kind == "signature" and (current.related_id != original.related_id
+                                        or current.owner_actor_id != original.owner_actor_id
+                                        or current.key_fingerprint != original.key_fingerprint):
+                raise PlatformError(412, "RECOVERY_SOURCE_CHANGED", "原業務物件已有更新，請重新載入。")
+            original = current
             investigation.last_lookup = self._observation(result, self._clock(), correlation_id)
             investigation.observed_ambiguity |= result.state != "waiting"
         else:
@@ -177,7 +199,7 @@ class RecoveryWorkbench:
             "kind": original.kind, "timeline": investigation.timeline, "last_lookup": investigation.last_lookup,
             "handed_off": investigation.handed_off, "observed_ambiguity": investigation.observed_ambiguity,
         }
-        response = self._view(original, investigation, principal, self._clock(), version=command.expected_version + 1)
+        response = self._view(original, investigation, role, self._clock(), version=command.expected_version + 1)
         event = PendingEvent("operations.recovery_recorded", {
             "original_id": original.id, "kind": original.kind, "action": action, "state": response["state"],
             "responsible_role": response["responsible_role"], "observed_at": wire_time(now),
@@ -195,10 +217,10 @@ class RecoveryWorkbench:
         }
 
     @staticmethod
-    def _action_role(original: Original, principal: Principal) -> str | None:
+    def _action_role(original: Original, principal: Principal, access: RecoveryAccess) -> str | None:
         return next((
-            role for role in WRITE_ROLES[original.kind] if role in principal.roles
-            and (role != "analyst_signer" or original.owner_actor_id == str(principal.actor_id))
+            role for role in WRITE_ROLES[original.kind] if role in access.roles
+            and (role != SIGNING_ROLE or original.owner_actor_id == str(principal.actor_id))
         ), None)
 
     @staticmethod
@@ -211,9 +233,8 @@ class RecoveryWorkbench:
         return actions
 
     def _view(
-        self, original: Original, info: Investigation, principal: Principal, now: datetime, *, version: int, detail: bool = True,
+        self, original: Original, info: Investigation, role: str | None, now: datetime, *, version: int, detail: bool = True,
     ) -> dict[str, Any]:
-        role = self._action_role(original, principal)
         state = original.state
         if state == "waiting" and info.observed_ambiguity:
             state = "unknown"
