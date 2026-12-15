@@ -357,3 +357,46 @@ test("a delayed original GET cannot expose its data after an identity switch", a
   assert.ok(!text().includes(posts[0].key));
   assert.equal(posts.length, 1);
 });
+
+test("a 200 without a recorded handoff cannot invent a responsible role", async t => {
+  const { button, find, model, posts, text } = await mount(t);
+  choose(find(".recovery-actions select"), reason);
+  model.post = () => detail(newer); // newer version but no handoff
+  button("開啟人工核對").click();
+  await until(() => find(unknown) || text().includes("已記錄交接"));
+  assert.doesNotMatch(text(), /已記錄交接/);
+  assert.ok(find(unknown) && text().includes(posts[0].key));
+});
+
+test("checking a receipt reauthorizes the original and a denial hides all previous evidence", async t => {
+  const { button, find, model, posts, text } = await mount(t);
+  choose(find(".recovery-actions select"), reason);
+  button("開啟人工核對").click();
+  await until(() => find(unknown));
+  model.get = () => detail(recorded);
+  button("查詢原筆").click();
+  await until(() => button(checkReceipt));
+  model.post = () => failure(403);
+  model.items = [];
+  button(checkReceipt).click();
+  await until(() => find(".recovery-detail [role=alert]") && !find(".recovery-link"));
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+  assert.ok(!find(".recovery-facts") && !find(unknown) && !button(checkReceipt));
+  for (const privateValue of [posts[0].key, row.id, trace.id, trace.actor_id, "待核對原始回執"]) {
+    assert.ok(!text().includes(privateValue));
+  }
+});
+
+test("reopening the route retains an unresolved key without using browser storage", async t => {
+  const { window, button, find, model, posts, text, open } = await mount(t);
+  button("查詢原始結果").click();
+  await until(() => find(unknown));
+  model.get = () => detail(newer);
+  window.location.hash = "#/unregistered";
+  await until(() => !find(".provider-recovery"));
+  window.location.hash = "#/operations/jobs";
+  await open();
+  assert.ok(find(unknown) && text().includes(posts[0].key));
+  assert.equal(posts.length, 1);
+  assert.ok(!JSON.stringify([window.localStorage, window.sessionStorage]).includes(posts[0].key));
+});
