@@ -1,5 +1,6 @@
-import { M01ApiError } from "./api";
-import type { ViewState } from "./types";
+import { createContext, useLayoutEffect, useState, useSyncExternalStore } from "react";
+import { M01ApiError, reviewFor } from "./api";
+import type { LegendFlowRegistration, MergeCase, ViewState } from "./types";
 
 export function failedState<T>(error: unknown, previous?: T): ViewState<T> {
   if (error instanceof M01ApiError) {
@@ -21,4 +22,28 @@ export function isAllowed(allowedActions: string[], operationId: string): boolea
 
 export function localTime(value?: string | null) {
   return value ? new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", hour12: false }) + "（台北）" : "未提供";
+}
+
+export const ReceiptContext = createContext<{
+  receipt: LegendFlowRegistration | null;
+  select: (receipt: LegendFlowRegistration | null) => void;
+} | null>(null);
+
+const noSubscription = () => () => {};
+const noReview = () => undefined;
+
+// Keep the version on screen through the shell's transient loading state.
+// Changing record or losing access discards the previous comparison.
+export function useReview<T extends LegendFlowRegistration | MergeCase>(state: ViewState<T>) {
+  const current = state.kind === "ready" ? state.value : undefined;
+  const review = current && reviewFor(current);
+  const outcome = useSyncExternalStore(review?.subscribe ?? noSubscription, review?.snapshot ?? noReview);
+  const [viewed, setViewed] = useState<T>();
+  const changed = current && viewed && current.id === viewed.id && current.tenant_id === viewed.tenant_id
+    && current.version !== viewed.version;
+  useLayoutEffect(() => {
+    if (state.kind === "denied" || outcome?.kind === "denied") setViewed(undefined);
+    else if (current && !changed) setViewed(current);
+  }, [current, changed, state.kind, outcome]);
+  return { review, outcome, previous: changed ? viewed : undefined, accept: () => setViewed(current) };
 }

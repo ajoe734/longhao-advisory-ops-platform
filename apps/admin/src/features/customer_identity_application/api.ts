@@ -35,7 +35,7 @@ function denied(status?: number) {
   return status === 401 || status === 403 || status === 404;
 }
 
-class Review {
+export class Review {
   private listeners = new Set<() => void>();
   private outcome: Outcome = { kind: "idle" };
   private pinned?: Reviewed;
