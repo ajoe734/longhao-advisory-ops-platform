@@ -139,10 +139,26 @@ _executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="quota")
 _checks: dict[str, tuple[Probe, float, Future]] = {}
 
 
+def _inferred_pool_pause(pause: dict) -> bool:
+    return (pause.get("kind") == "quota" and pause.get("scope") == "quota_pool"
+            and pause.get("resume_at_source") == "reason_hint" and bool(pause.get("paused_at")))
+
+
+def held_for_other_model(pause: dict, info: dict) -> bool:
+    """Switching models can leave a pool unused until the lane switches back."""
+    ident = info.get("identity")
+    deadline = pause.get("resume_at")
+    return (_inferred_pool_pause(pause)
+            and isinstance(deadline, (int, float)) and time.time() < deadline < math.inf
+            and info.get("delivery_mode") == "codex" and bool(info.get("selected_model"))
+            and info["selected_model"] != pause.get("model")
+            and isinstance(ident, dict) and ident.get("provider_family") == "codex"
+            and bool(ident.get("fingerprint")) and ident["fingerprint"] == pause.get("identity_fingerprint"))
+
+
 def recovered(config: dict, pause: dict, info: dict) -> bool:
     """Only a fresh probe for this exact inferred pause can retire it."""
-    if (pause.get("kind") != "quota" or pause.get("scope") != "quota_pool"
-            or pause.get("resume_at_source") != "reason_hint" or not pause.get("paused_at")
+    if (not _inferred_pool_pause(pause)
             or info.get("delivery_mode") != "codex" or info.get("verified") != "verified"
             or info.get("auth_ready") is not True or info.get("installed") is not True):
         return False

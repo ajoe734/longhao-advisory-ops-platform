@@ -4095,6 +4095,14 @@ def prune_unmatched_provider_pauses(
         if any(pause_covers_lane(config, provider_report, entry, agent_id) for agent_id in agent_ids):
             kept[key] = entry
             continue
+        # A different model on the same account can use its own pool without
+        # losing the original model's hold before its stated reset.
+        lane = str(entry.get("lane_id") or "")
+        if lane in agent_ids and codex_quota.held_for_other_model(
+            entry, provider_info_for_agent(config, provider_report, lane)
+        ):
+            kept[key] = entry
+            continue
         retired.append(key)
     if not retired:
         return False

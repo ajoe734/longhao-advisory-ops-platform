@@ -101,8 +101,24 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual([], self.tick())
         self.job.set_result(True)
         self.assertEqual([], self.tick())
+        # Reconciliation and finalization prune unmatched pools after expiry.
+        with patch.object(runtime, "write_activity_log"):
+            self.assertFalse(runtime.prune_unmatched_provider_pauses({}, self.config, self.state, self.report))
         self.assertIn(self.key, self.state["provider_pauses"])
         quota._executor.submit.assert_not_called()
+        self.assertFalse(runtime.is_agent_dispatch_paused(
+            self.config, self.state, "lane", provider_report=self.report))
+        self.select_model("model-a")
+        self.assertTrue(runtime.is_agent_dispatch_paused(
+            self.config, self.state, "lane", provider_report=self.report))
+
+    def test_model_switch_does_not_keep_an_abandoned_account(self):
+        self.pause_worker(None)
+        self.select_model("model-b")
+        self.info["identity"].update(fingerprint="other", quota_pool=quota_pool_key("codex", "other", "model-b"))
+        with patch.object(runtime, "write_activity_log"):
+            self.assertTrue(runtime.prune_unmatched_provider_pauses({}, self.config, self.state, self.report))
+        self.assertNotIn(self.key, self.state["provider_pauses"])
 
     def test_legacy_shared_pool_waits_for_deadline_even_if_scope_equals_model(self):
         for scope in ("shared", "model-a"):
