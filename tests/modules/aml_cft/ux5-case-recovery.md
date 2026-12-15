@@ -2,6 +2,39 @@
 
 本卡接回 [UX5-AML](../../../project/ux-v5-execution.md#ux5-aml-aml-例外比對edd-與受限申報) 的 S17.1、S17.2 操作列。入口為 `#/aml/cases/:id`（UI-10），由 `apps/admin/src/screens/index.ts` 掛載正式 `AmlCaseScreen`。依據為 [UC_17](../../../docs/ux-v5/text/UC_17.txt)、[S17.1](../../../docs/ux-v5/text/S17_1.txt)、[S17.2](../../../docs/ux-v5/text/S17_2.txt)、[S17.3](../../../docs/ux-v5/text/S17_3.txt) 與 [States §2.2](../../../docs/ux-v5/text/States.txt) 的「外部處理中」「結果未知」「恢復完成」狀態。本卡只處理「原命令已提交但回應遺失」之後，查原重讀失敗或回舊版本時的安全恢復；**UC-17 全流程、EDD、申報、1440×900 繁中瀏覽器驗收及正式政策核定仍由母卡保留**。
 
+## Codex2 接續修正與驗證
+
+依 UX5-AML-DEV 派工的兩項反例修正。2026-12-15 原生 worker 租約 `codex-20261215T124529Z-44074868`，owner Codex2，指定獨審 Codex。原卡 UX5-AML 與原分支未改動。
+
+- 指定工作樹 `codex2/ux5-aml-dev` 從已 fetch 的 `origin/dev` **4fa14736e32f7537b57f834c35e5d3409b93de8e** 起步，含 `e30995121f12a34a587e9f1f2928d035939f2f3d`。以一般 merge 納入 `claude2/ux5-aml-dev` **42485e75fc620de62e733baada165b349b0be4ba**，保留雙親與原作者，合併點 `4f03eef5f3e3f482f247666aae3609c70eff7f35`。未發現原分支另掛工作樹或已鎖候選。
+- 修前含反例 **8dfb7d0a3cf8183814e796050cf19061e5ce53f0**。修後程式與測試 **b4bc81bb53f8411b14dd0582d45c3fd559c166aa**。本文件另提交，含文件 HEAD 及重跑結果記於任務 progress。
+- 相對 dev 異動為 `apps/admin/src/features/aml_cft/Screens.tsx` 與本目錄 `ux5-case-recovery.test.mjs`、`test_ux5_case_recovery.py`、本文件。核對六檔範圍，沿用 `api.ts` 的 FetchM04Api 及 `viewState.ts` 的 failedState，兩檔無差異。API、事件、資料庫及視覺設計未變，無 migration。
+
+| 情境 | 正式依據與處理 | 修前 → 修後 |
+| --- | --- | --- |
+| 他人同動作同證據 | service.py 的 get_aml_case 只投影歷程，無命令鍵。AmlCaseScreen.queryOriginal 移除 expectedActionCode 與成功推論 | 他人紀錄使重送按鈕消失 → 同動作、理由、證據甚至相同承辦都無法證明命令身分。舊版、讀取失敗與相似歷程均保留待查，GET 不觸發 POST |
+| 核決失聯後風險更新 | act 首次上傳後以閉包保存 URL 所用案件、操作、鍵、版本及完整 body。submit 呼叫同一 send。上傳失敗尚未送出案件命令 | 同鍵重送由 standard 漂移至 high → URL、方法、鍵、If-Match、body 全等，證據上傳一次。Python 驗證改值回 409，原命令回放 200 且 Idempotency-Replayed 為 true |
+| 調查、核決與新操作 | service.py 的 _run_command 依原鍵與內容回放。取得原 POST 成功回執後 refresh | 各自重播只留一筆事實。承辦裁決 403，主管通過，業務摘要不含案號、證據或理由。確認後新意圖才另用新鍵 |
+| 412 | failedState 使用 command.original，AmlCaseDetail 關閉操作 | 查到 v4 後重送 v3 遇衝突，原送出 v3 與目前 v4 可比較，重載無額外 POST |
+| 撤權、換案與換身分 | App.tsx 以身分與位置重新掛載，403 進 denied | 晚到資料未覆蓋新案或新身分，原理由與重送入口不殘留。待查只存在當次掛載，未新增跨工作階段儲存 |
+
+### 實跑命令
+
+原工作樹的 node_modules 連結缺 jsdom，第一次載入失敗不計反例。暫移連結，在隔離工作樹執行 `npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --no-package-lock --prefer-offline --fetch-retries=1` 安裝 67 套件，未寫入 lockfile。Node 22.23.5，Python 使用 /tmp/ux4d5-venv。
+
+| 命令 | 結果與 exit code |
+| --- | --- |
+| `node --test --test-name-pattern='another officer\|review replay' tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 修前 2 例均因上述斷言失敗，exit 1。修後 2/2，exit 0 |
+| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 9/9，exit 0。中途曾有新操作測試先讀到前次成功訊息，改等第 3 次 POST 後重跑通過 |
+| `PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider tests/modules/aml_cft/test_ux5_case_recovery.py` | 4/4，exit 0 |
+| 同上替換路徑為 `tests/modules/aml_cft/` 與 `qa/test_ux_v4_aml.py` 分別執行 | 54/54（含專項）與 4/4，各 exit 0。OpenTelemetry、Starlette 棄用警告 |
+| `npm run build --prefix apps/admin` | tsc 及 Vite 207 模組通過，exit 0。主檔 781.42 kB 超過 500 kB 警告門檻 |
+
+以上無跳過。Node 以 jsdom 掛載正式入口，HTTP 使用合成回應。Python 走本機合成平台路由。未執行 PG、實機、外部申報或變更正式權限。唯讀 ls-remote 查到上述 dev，未見兩個任務分支，GitHub bus 未見對應紀錄。前輪 HTTPS 推送缺件未解除，未讀取或補設憑證、未重試 push。待既有授權管道普通推送，核對同分支遠端與 PR HEAD 後交 Codex 獨審及同 SHA CI。合併後按頁首接回母卡。
+
+<details>
+<summary>Claude2 原輪歷史證據（歷程比對解鎖已由上方修正取代，以下結果僅適用舊版）</summary>
+
 ## 重現與定位
 
 - 分支 `claude2/ux5-aml-dev`，分支點 `origin/dev` 為 `e30995121f12a34a587e9f1f2928d035939f2f3d`（task brief 指定的最小基準）。本輪重新喚醒後，以 `git merge origin/dev` 合併至 `origin/dev` 當時 HEAD `b0916bc4386994337d701b884f18cc14f3e58913`（merge commit `3806a85d6072f968a03d0d627a5379b543e6d909`），無檔案衝突；新納入 `d195250`（UX5-PEOPLE-DEV）、`884c89b`（UX5-OPS-DEV）、`3459564`／`2f09e20`（ORCH-LIVE-QUOTA-RECOVERY-1215）、`b0916bc`（UX5-UAT-DEV）等不相關任務，均未觸及 `apps/admin/src/features/aml_cft/` 或 `tests/modules/aml_cft/`。
@@ -74,3 +107,5 @@
 - 依 task brief 指示：不讀取、更換或補設憑證，不重複嘗試推送；本機已完成之改動（含合併與本輪驗證）維持於分支 `claude2/ux5-aml-dev` 本機提交，尚未可供 `handoff` 鎖定候選，待 Supervisor／平台提供推送管道後再行確認同一 SHA。
 
 `python3 scripts/validate_contracts.py` 本次 `NOT_RUN`：本機 venv 缺 `openapi_spec_validator`（`requirements-dev.txt` 項目之一，未安裝）。本卡未改 `api/openapi.yaml`、`events/registry.json` 或任何 API 契約，純屬前端畫面行為修正，故未另行安裝依賴補跑；留待整合者在有該套件的環境核對。
+
+</details>
