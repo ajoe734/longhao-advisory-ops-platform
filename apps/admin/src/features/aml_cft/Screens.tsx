@@ -144,6 +144,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   };
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
+  const [readError, setReadError] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [state, reload, setState] = useViewState<CaseView>(
     () => id ? api.getCase(id).then(({ value }) => checkedCase(value, id, memory))
@@ -171,7 +172,9 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
     if (!id || pending) return;
+    setReadError("");
     if (!recovery || state.kind === "error") return reload();
+    setMessage("");
     setPending(true);
     setError(null);
     try {
@@ -179,7 +182,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       const next = checkedCase(value, id, memory);
       setState(next);
       if (next.kind === "ready" && recovery.kind === "unknown" && canReplay(next.value, recovery.command)) {
-        setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
+        setMessage("原請求結果仍未確認，待查。可沿用原請求重送，或稍後再查。");
       }
     } catch (failure) {
       const reason = recovery.kind === "conflict" ? failedState(failure, recovery.value) : failedState(failure);
@@ -189,7 +192,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         const known = Math.max(reason.currentVersion ?? 0, memory.floor);
         setState({ ...recovery, currentVersion: known > recovery.value.version ? known : null });
       }
-      setError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
+      setReadError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
         : "重讀案件失敗，原請求仍待查。請稍後再查。");
     } finally {
       setPending(false);
@@ -200,6 +203,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     if (retry ? command !== retry || !canReplay(state.value, command) : !isAllowed(state.value.allowed_actions, command.operation)) return;
     // A route change while POST is in flight also leaves its result unknown.
     remember({ kind: "unknown", command });
+    setReadError("");
     setPending(true);
     setError(null);
     setMessage("");
@@ -230,7 +234,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       } else if (retry || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
         // Evidence validation precedes receipt lookup, so a rejected replay
         // cannot establish that the original request failed.
-        setError("結果尚未確認。可沿用原請求重送，或查原案件核對處理紀錄。");
+        setMessage("結果尚未確認，原請求待查。可沿用原請求重送，或查原案件核對處理紀錄。");
       } else {
         remember();
         setError(describe(failure));
@@ -275,7 +279,9 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     <a href="#/aml/cases">返回工作佇列</a>
     {message && <p role="status">{message}</p>}
     <ActionError error={error} />
-    {retry && !pending && !error && <p role="status">原請求結果仍未確認，請查原案件。</p>}
+    {readError && <p role="alert">{readError}</p>}
+    {recovery?.kind === "unknown" && (retry || state.kind === "error") && !pending && !message && !readError
+      && <p role="status">原請求結果仍未確認，請查原案件。</p>}
     {retry && !pending && <div className="m04-buttons">
       {replayAllowed && <button onClick={() => void submit(retry)}>重送原請求</button>}
       <button onClick={() => void reread()}>查原案件</button>

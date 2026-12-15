@@ -123,6 +123,8 @@ test("a lost investigation response survives a stale reread and a failed reread;
 
   button("查原案件").click(); // reread #2: fails outright
   await until(() => /重讀案件失敗/.test(text()));
+  assert.match(text(), /原請求仍待查/);
+  assert.doesNotMatch(text(), /操作失敗/);
   assert.ok(button("查原案件") && button("重送原請求"), "a failed reread must not release the lock");
   assert.equal(posts().length, 1);
 
@@ -1148,6 +1150,22 @@ for (const review of [false, true]) {
   async function tryNew(ui) {
     if (ui.find("input") && !ui.find("input").disabled) send(ui);
     await delay(25);
+  }
+
+  for (const field of ["tenant_id", "application_id", "customer_id", "id", "version"]) {
+    if (!review && ["application_id", "customer_id"].includes(field)) continue;
+    test(`unverified direct receipt ${field}, review=${review}`, async t => {
+      const bad = { ...receipt(), [field]: ["id", "version"].includes(field) ? undefined : "PRIVATE" };
+      const ui = await open(t, readCase, n => n === 1
+        ? Response.json(bad, { headers: { ETag: '"99"' } }) : replay(receipt()));
+      send(ui);
+      await until(() => ui.button("重送原請求") || ui.text().includes("作業已記錄"));
+      assert.doesNotMatch(ui.text(), /作業已記錄|PRIVATE|操作失敗/);
+      ui.button("重送原請求").click();
+      await until(() => ui.text().includes("版本 6") && ui.find("input") && !ui.find("input").disabled);
+      assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
+      assert.equal(ui.evidencePosts().length, 1);
+    });
   }
 
   for (const mode of ["other case", "correct", "lost", "403"]) {
