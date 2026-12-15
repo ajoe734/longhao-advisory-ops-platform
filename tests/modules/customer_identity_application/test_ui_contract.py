@@ -1,4 +1,8 @@
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -30,12 +34,6 @@ def test_ui_has_keyboard_focus_and_non_color_status_text():
 
 # Exercise the production bundle and its real routes. Only the HTTP boundary and
 # native browser dialogs are synthetic. CI's Python job precedes npm install.
-import shutil
-import subprocess
-
-import pytest
-
-
 ADMIN = ROOT / "apps" / "admin"
 
 
@@ -98,7 +96,7 @@ const mergePath = "/api/v1/customer-merges/" + merge.id;
 const json = value => Response.json(value, { headers: { ETag: '"' + value.version + '"' } });
 const failure = status => Response.json({ status, code: "synthetic", detail: "private-detail",
   correlation_id: id(12), retryable: false }, { status });
-let readStatus = 200, post = () => failure(503);
+let beforeRead = () => {}, readStatus = 200, post = () => failure(503);
 const queue = [];
 globalThis.fetch = async (url, init) => {
   if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M01", status: "loaded" }] });
@@ -112,6 +110,7 @@ globalThis.fetch = async (url, init) => {
   reads.push(url);
   if (url === "/api/v1/customers?limit=50") return Response.json({ items: [customer], as_of: at });
   if (url === "/api/v1/customers/" + customer.id + "/360") return json({ customer, sources });
+  if (url === registrationPath) await beforeRead();
   if (url === registrationPath) return readStatus !== 200 ? failure(readStatus)
     : json(auth === actor.authorization ? receipt : { ...receipt, allowed_actions: [], duplicate_review_case_ids: [] });
   if (url === mergePath) return json(merge);
@@ -365,4 +364,90 @@ def test_authorized_independent_merge_reviewer_rejects_without_auto_link(admin_b
     assert.equal(writes[0].headers.get("If-Match"), '"1"');
     assert.deepEqual(writes[0].body, { decision: "reject", reason_code: "不同本人" });
     assert.ok(confirmations.some(msg => msg.includes(customer.id) && msg.includes(merge.target_customer_id)));
+    """)
+
+
+def test_412_without_visible_new_version_keeps_old_action_locked(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    post = () => failure(412);
+    const count = reads.length;
+    await correct();
+    await until(() => reads.length >= count + 2 && (button("提出更正要求") || find('[data-state="failed"]')));
+    assert.ok(!button("提出更正要求"), "old read after conflict cannot authorize another attempt");
+    Object.assign(receipt, { version: 2, event_version: 2, answers_version: "Q-02" });
+    button("重新載入").click();
+    await until(() => find('[data-state="changed"]'));
+    button("比較差異").click();
+    await until(() => text().includes("請回網站更正附件日期"));
+    assert.equal(writes.length, 1);
+    """)
+
+
+def test_account_change_during_preflight_does_not_dispatch_for_previous_actor(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    let resolve;
+    beforeRead = () => new Promise(done => { resolve = done; });
+    await correct();
+    await until(() => resolve !== undefined);
+    change(find(".identity select"), "viewer");
+    await until(() => find(".screen input")?.value === "" && button("開啟收件"));
+    beforeRead = () => {};
+    resolve();
+    await lookup();
+    assert.equal(writes.length, 0);
+    assert.ok(!button("提出更正要求") && !text().includes("請回網站更正附件日期"));
+    """)
+
+
+def test_gateway_failure_and_read_errors_never_unlock_unknown_submission(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    post = () => Response.json({ detail: "upstream unavailable" }, { status: 502 });
+    await correct();
+    await until(() => find('[data-state="unknown"]') || find('[data-state="failed"]'));
+    assert.ok(find('[data-state="unknown"]'));
+    readStatus = 503;
+    button("查詢原筆").click();
+    await until(() => find('[data-state="failed"]'));
+    assert.ok(!button("提出更正要求"));
+    readStatus = 200;
+    button("重新載入").click();
+    await until(() => find('[data-state="unknown"]'));
+    assert.ok(!button("提出更正要求"));
+    assert.equal(writes.length, 1);
+    """)
+
+
+def test_correction_draft_validation_cancel_and_technical_checksum_block(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    button("提出更正要求").click();
+    await until(() => find("dialog[open]"));
+    button("送出更正要求").click();
+    await until(() => find('[data-state="invalid"] button'));
+    find('[data-state="invalid"] button').click();
+    assert.equal(document.activeElement.type, "checkbox");
+    change(find('input[name="reason_code"]'), "日期待更正");
+    await delay(10);
+    button("關閉並保留草稿").click();
+    button("提出更正要求").click();
+    assert.equal(find('input[name="reason_code"]').value, "日期待更正");
+    button("關閉並保留草稿").click();
+    Object.assign(receipt, { version: 2, event_version: 2, answers_version: "Q-02",
+      state: "data_inconsistent", inconsistency_codes: ["answer_sha256_mismatch"] });
+    button("查來源證據").click();
+    await until(() => find('[data-state="changed"]'));
+    button("比較差異").click();
+    await until(() => button("核對新版"));
+    button("核對新版").click();
+    await until(() => !find('[data-state="changed"]'));
+    assert.match(text(), /文件校驗不符/);
+    assert.ok(!button("提出更正要求"));
+    assert.equal(writes.length, 0);
     """)

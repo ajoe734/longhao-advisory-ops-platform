@@ -115,7 +115,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   if (state.kind === "loading") return <StatePanel kind="loading" title="載入網站註冊收件" />;
   if (state.kind === "denied" || outcome?.kind === "denied") return <StatePanel kind="denied"
     title="無權限查看此收件" reference={state.kind === "denied" ? state.correlationId ?? "契約營運" : "契約營運"} />;
-  if (state.kind === "error") return <StatePanel kind="failed" title="收件載入失敗" reference={state.problem.correlation_id} retry={onReload} />;
+  if (state.kind === "error") return <StatePanel kind="failed" title={state.problem.code === "awaiting_new_version" ? "新版尚未可讀，原版已停止送出" : "收件載入失敗"} reference={state.problem.correlation_id} retry={onReload} />;
   if (state.kind === "empty") return <StatePanel kind="empty" scope={state.message} updated="未提供" clear={onReload} />;
   if (state.kind === "processing") return <StatePanel kind="pending" request={state.receiptId} owner="契約營運"
     sent="未提供" last="未提供" next="重查收件" query={onReload} />;
@@ -139,7 +139,8 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   return <section className="m01-panel" aria-labelledby="legendflow-receipt-title">
     <h2 id="legendflow-receipt-title">客戶 360・資料核對模式</h2>
     {previous && <>
-      <p>網站已有新版，本次結果尚未送出。請重新核對受影響項目。</p>
+      <p>{outcome?.kind === "queued" || outcome?.kind === "unknown" ? "網站已有新版，原更正通知仍待核對。"
+        : "網站已有新版，本次結果尚未送出。"}請重新核對受影響項目。</p>
       <StatePanel kind="changed" viewed={`v${previous.version}`} current={`v${receipt.version}`} differences={<>
         <h3>原版</h3>{evidence(previous)}
         {priorDraft?.reason && <p>原版未送出草稿（僅供參考）　{priorDraft.fields.join("、")}　{priorDraft.reason}</p>}

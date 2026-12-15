@@ -39,6 +39,9 @@ export function useReview<T extends LegendFlowRegistration | MergeCase>(state: V
   const current = state.kind === "ready" ? state.value : undefined;
   const review = current && reviewFor(current);
   const outcome = useSyncExternalStore(review?.subscribe ?? noSubscription, review?.snapshot ?? noReview);
+  useLayoutEffect(() => {
+    if (current && review) return () => review.detach(current);
+  }, [current, review]);
   const [viewed, setViewed] = useState<T>();
   const changed = current && viewed && current.id === viewed.id && current.tenant_id === viewed.tenant_id
     && current.version !== viewed.version;

@@ -12,7 +12,6 @@ export interface Versioned<T> {
   replayed: boolean;
 }
 
-
 // Customer360Screen re-reads just before writing and handles errors itself.
 // Bind its existing callback to the actual row the reviewer saw. A newer GET
 // cannot silently become the basis for a decision. The shell creates a new
@@ -39,6 +38,15 @@ export class Review {
   private listeners = new Set<() => void>();
   private outcome: Outcome = { kind: "idle" };
   private pinned?: Reviewed;
+  private cancelled = false;
+  private staleVersion?: number;
+
+  // A preflight can finish after the shell has left this subject or account.
+  // Once a POST has started, its outcome must still be recorded for the owner.
+  detach(row: Reviewed) {
+    if (this.pinned === row && this.outcome.kind === "checking") this.cancelled = true;
+  }
+
   snapshot = () => this.outcome;
   subscribe = (notify: () => void) => {
     this.listeners.add(notify);
@@ -52,6 +60,7 @@ export class Review {
   async submit(row: Reviewed, action: () => Promise<void>) {
     if (this.outcome.kind !== "idle") return;
     this.pinned = row;
+    this.cancelled = false;
     this.update({ kind: "checking" });
     try {
       await action();
@@ -62,12 +71,19 @@ export class Review {
   }
 
   observe(row: Reviewed, etag: string, operation: string) {
+    // After a 412 a lagging reader can still serve the rejected version.
+    if (this.staleVersion !== undefined && row.version <= this.staleVersion) {
+      throw new M01ApiError({ status: 409, code: "awaiting_new_version", detail: "新版尚未可讀。",
+        correlation_id: "awaiting_new_version", retryable: true });
+    }
+    this.staleVersion = undefined;
     if (this.pinned && this.outcome.kind === "checking") {
       if (!sameSubject(this.pinned, row) || !row.allowed_actions.includes(operation)) {
         this.update({ kind: "denied" });
         throw new Error("權限或資料歸屬已變更。");
       }
       if (this.pinned.version !== row.version || etag !== '"' + this.pinned.version + '"') {
+        if (this.pinned.version !== row.version) this.staleVersion = this.pinned.version;
         this.update({ kind: "reload" });
         throw new Error("資料已更新，請檢視差異。");
       }
@@ -89,6 +105,10 @@ export class Review {
     etag: string, key: string, command: () => Promise<Versioned<T>>,
   ) {
     const row = this.pinned;
+    if (this.cancelled && this.outcome.kind === "checking") {
+      this.update({ kind: "idle" });
+      throw new Error("原核對畫面已關閉，未送出。");
+    }
     if (!row || this.outcome.kind !== "checking" || etag !== '"' + row.version + '"') {
       throw new Error("請重新核對原件。");
     }
@@ -115,6 +135,7 @@ export class Review {
         this.update({ kind: "unknown", ...request });
         throw new Error("未取得可確認的回覆，請查原筆，勿重送。");
       }
+      if (problem.status === 412) this.staleVersion = row.version;
       this.update(denied(problem.status) ? { kind: "denied" } : problem.status === 412 ? { kind: "reload" }
         : { kind: "failed", reference: problem.correlation_id });
       throw new Error("請重新核對原件及權限。");
@@ -266,8 +287,13 @@ export class FetchM01Api implements M01Api {
   }
 
   private async read<T>(response: Response): Promise<T> {
-    const body = await response.json();
-    if (!response.ok) throw new M01ApiError(body as ApiProblem);
-    return body as T;
+    if (response.ok) return await response.json() as T;
+    // Gateway and authentication errors need not have an RFC 7807 body.
+    const body = await response.json().catch(() => null);
+    throw new M01ApiError({
+      status: response.status, code: body?.code ?? "http_error", detail: body?.detail ?? "無法完成操作。",
+      correlation_id: body?.correlation_id ?? response.headers.get("X-Correlation-Id") ?? "未提供",
+      retryable: body?.retryable ?? false, current_version: body?.current_version,
+    });
   }
 }
