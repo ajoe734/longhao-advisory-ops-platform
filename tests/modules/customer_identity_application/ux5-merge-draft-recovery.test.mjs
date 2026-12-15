@@ -87,16 +87,19 @@ async function screen(t) {
     reads.push(url);
     if (url === "/api/v1/customers/" + server.customer.id + "/360") return json({ customer: server.customer, sources: [] });
     if (url === registrationPath) return json(server.receipt);
-    if (url === mergePath) return json(server.merge);
+    if (url === mergePath) return server.readMerge ? server.readMerge() : json(server.merge);
     unexpected.push(url);
     return failure(404);
   };
   window.eval(script);
-  window.mount(customer.id, reviewer, drafts);
-  await until(() => button("開啟收件"));
-  change(find('input[placeholder="UUID"]'), receipt.id);
-  await delay(0);
-  button("開啟收件").click();
+  async function mount(actor = reviewer, store = drafts) {
+    window.mount(server.customer.id, actor, store);
+    await until(() => button("開啟收件") && !find('input[placeholder="UUID"]').value);
+    change(find('input[placeholder="UUID"]'), receipt.id);
+    await delay(0);
+    button("開啟收件").click();
+    await open();
+  }
   async function open() {
     await until(() => button("開啟合併覆核 " + merge.id));
     button("開啟合併覆核 " + merge.id).click();
@@ -125,8 +128,8 @@ async function screen(t) {
     assert.deepEqual(writes[0].body, { decision: choice, reason_code: reason.trim() });
     assert.ok(!button("送出身分判定"));
   }
-  await open();
-  return { window, drafts, server, post, reads, writes, confirmations, find, button, text, input, until, open, close, fill, submit };
+  await mount();
+  return { drafts, server, post, reads, writes, confirmations, find, button, text, input, until, mount, open, close, fill, submit };
 }
 
 for (const [status, outcome] of [[422, "failed"], [503, "unknown"]]) {
@@ -210,3 +213,96 @@ test("a peer's matching decision after 412 is not a confirmation of this POST", 
   assert.ok(!ui.text().includes(reason) && !ui.button("送出身分判定"));
   assert.equal(ui.writes.length, 1);
 });
+
+test("closing while the POST is pending preserves its lock and original reason", async t => {
+  const ui = await screen(t);
+  await ui.submit("reject");
+  await ui.close();
+  await ui.open();
+  assert.ok(ui.find('dialog [data-state="loading"]') && !ui.button("送出身分判定"));
+  ui.post.reject(new TypeError("connection lost"));
+  await ui.until(() => ui.find('[data-state="unknown"]'));
+  assert.ok(ui.text().includes(reason) && !ui.button("送出身分判定"));
+  assert.equal(ui.writes.length, 1);
+});
+
+test("closing during preflight cancels dispatch and returns the reason without a choice", async t => {
+  const ui = await screen(t);
+  const preflight = Promise.withResolvers();
+  ui.server.readMerge = () => preflight.promise;
+  await ui.fill();
+  ui.button("送出身分判定").click();
+  await ui.until(() => ui.reads.filter(url => url === mergePath).length === 2);
+  await ui.close();
+  ui.server.readMerge = undefined;
+  preflight.resolve(json(merge));
+  await ui.open();
+  await ui.until(ui.input);
+  assert.equal(ui.input().value, reason);
+  assert.ok(!ui.find('input[name="decision"]:checked'));
+  assert.equal(ui.writes.length, 0);
+});
+
+test("maker and revoked reviewer cannot view or send a saved reason", async t => {
+  const ui = await screen(t);
+  await ui.fill();
+  ui.server.merge = { ...merge, allowed_actions: [] };
+  ui.button("送出身分判定").click();
+  await ui.until(() => ui.find('[data-state="denied"]'));
+  assert.ok(!ui.input() && !ui.text().includes(reason) && !ui.text().includes(merge.target_customer_id));
+  const maker = { ...reviewer, key: "maker", actor_id: merge.proposer_id, authorization: "synthetic-maker" };
+  await ui.mount(maker, new Map());
+  assert.ok(!ui.input() && !ui.button("送出身分判定"));
+  assert.match(ui.text(), /與提案人不同/);
+  assert.equal(ui.writes.length, 0);
+});
+
+test("POST 403 and a read-only reopen hide the submitted draft", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.post.resolve(failure(403));
+  await ui.until(() => ui.find('[data-state="denied"]'));
+  assert.ok(!ui.text().includes(reason) && !ui.text().includes(merge.target_customer_id));
+  ui.server.merge = { ...merge, allowed_actions: [] };
+  ui.button("開啟收件").click();
+  await ui.until(() => !ui.find('[data-state="denied"]'));
+  await ui.open();
+  assert.ok(!ui.text().includes(reason) && !ui.input() && !ui.button("送出身分判定"));
+  assert.equal(ui.writes.length, 1);
+});
+
+test("the other customer of the same case and another login do not inherit the reason", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.post.resolve(failure(409));
+  await ui.until(() => ui.find('dialog [data-state="failed"]'));
+  ui.button("重新載入").click();
+  await ui.until(ui.input);
+  assert.equal(ui.input().value, reason);
+  await ui.close();
+  ui.server.customer = { ...customer, id: merge.target_customer_id };
+  ui.server.receipt = { ...receipt, customer_id: merge.target_customer_id };
+  await ui.mount();
+  assert.equal(ui.input().value, "");
+  assert.ok(!ui.text().includes(reason));
+  ui.server.customer = customer;
+  ui.server.receipt = receipt;
+  await ui.mount();
+  assert.equal(ui.input().value, reason);
+  await ui.mount({ ...reviewer, key: "other", actor_id: id(11), authorization: "synthetic-other" }, new Map());
+  assert.equal(ui.input().value, "");
+  assert.ok(!ui.text().includes(reason));
+  assert.equal(ui.writes.length, 1);
+});
+
+for (const field of ["tenant_id", "source_customer_id", "target_customer_id"]) {
+  test("changed " + field + " at preflight blocks the original decision", async t => {
+    const ui = await screen(t);
+    await ui.fill();
+    ui.server.merge = { ...merge, [field]: id(12) };
+    ui.button("送出身分判定").click();
+    await ui.until(() => ui.find('[data-state="denied"]'));
+    assert.ok(!ui.button("送出身分判定") && !ui.input() && !ui.text().includes(reason));
+    assert.equal(ui.writes.length, 0);
+  });
+}
