@@ -1,7 +1,12 @@
 import { M04ApiError } from "./api";
 import type { ViewState } from "./types";
 
-export function failedState<T>(error: unknown, previous?: T): ViewState<T> {
+type Failure = Extract<ViewState<never>, { kind: "denied" | "error" }>;
+type Conflict<T> = Extract<ViewState<T>, { kind: "conflict" }>;
+
+export function failedState<T>(error: unknown): Failure;
+export function failedState<T>(error: unknown, previous: T): Failure | Conflict<T>;
+export function failedState<T>(error: unknown, previous?: T): Failure | Conflict<T> {
   if (error instanceof M04ApiError) {
     if ([401, 403, 404].includes(error.problem.status)) return { kind: "denied", correlationId: error.problem.correlation_id };
     if (error.problem.status === 412 && previous && error.problem.current_version) {

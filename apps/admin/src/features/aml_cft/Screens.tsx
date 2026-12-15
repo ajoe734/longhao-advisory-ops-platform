@@ -52,13 +52,15 @@ function RestrictedQueue({ api }: { api: FetchM04Api }) {
   </section>;
 }
 
+type Comparison = Pick<AmlCaseInvestigation, "tenant_id" | "version" | "risk_level"> & { actionCount: number };
+
 type CaseCommand = {
-  readonly original: AmlCaseInvestigation;
+  readonly original: Comparison;
   readonly send: () => Promise<unknown>;
 };
 
-type CaseView = ViewState<AmlCaseInvestigation>;
-type Conflict = Extract<CaseView, { kind: "conflict" }>;
+type Conflict = { kind: "conflict"; value: Comparison; currentVersion: number; message: string };
+type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict;
 type Recovery = Conflict | { kind: "unknown"; command: CaseCommand };
 
 // App retains identity objects across routes and memoizes the authorized fetcher
@@ -78,7 +80,7 @@ function checkedCase(value: AmlCaseInvestigation, id: string, recovery?: Recover
     kind: "stale", value,
     message: `原送出版本 ${before.version}，目前版本 ${value.version}。`
       + `風險等級 ${risk[before.risk_level]} → ${risk[value.risk_level]}，`
-      + `處理紀錄 ${before.actions.length} → ${value.actions.length} 筆。請檢視新版內容後確認。`,
+      + `處理紀錄 ${before.actionCount} → ${value.actions.length} 筆。請檢視新版內容後確認。`,
   };
 }
 
@@ -175,7 +177,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   };
   const act = async (scope: "investigation" | "review", kind: InvestigationAction | ReviewAction, reason: string) => {
     if (!id || pending || state.kind !== "ready" || sessions.get(session)?.has(id)) return;
-    const original = state.value;
+    const { tenant_id, version, risk_level, actions } = state.value;
+    const original = { tenant_id, version, risk_level, actionCount: actions.length };
     const etag = `"${original.version}"`;
     const key = idempotencyKey("aml_case");
     setPending(true);
@@ -217,7 +220,13 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       remember();
       setState({ kind: "ready", value: state.value });
     }}>確認差異並使用新版</button>}
-    <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
-      onReview={(kind, reason) => act("review", kind, reason)} onReload={reread} />
+    {state.kind === "conflict" ? <section className="m04-panel m04-stack">
+      <h1>案件 {id}</h1>
+      <div role="alert">
+        <p>原送出版本 {state.value.version}，{state.message}（目前版本：{state.currentVersion}）</p>
+        <button disabled={pending} onClick={() => void reread()}>重載並檢視差異</button>
+      </div>
+    </section> : <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
+      onReview={(kind, reason) => act("review", kind, reason)} onReload={reread} />}
   </div>;
 }
