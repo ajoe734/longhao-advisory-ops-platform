@@ -3386,6 +3386,13 @@ def clear_provider_pause(
                     return False
             elif entry.get("paused_at") != quota_paused_at:
                 return False
+            elif entry.get("worker_run_id") and any(
+                isinstance(hold, dict) and hold.get("worker_run_id") == entry["worker_run_id"]
+                for hold in registry.values()
+            ):
+                # A legacy timestamp can coincide with another model's
+                # failure. Its surviving hold still owns that run.
+                return False
         return normalize_agent_id(str(entry.get("provider") or "")) in lanes
 
     retired = [entry for entry in state.get("dispatch_pauses", []) if cleared and matches_failure(entry)]

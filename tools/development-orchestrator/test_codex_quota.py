@@ -427,6 +427,7 @@ class QuotaTest(unittest.TestCase):
             self.config["paths"].update(state_file=f"{tmp}/state.json", event_queue=f"{tmp}/queue.jsonl")
             save_runtime_state(self.config, self.state)
             self.assertEqual([], self.tick())
+            self.assertIn(pool, quota._checks)
             self.assertEqual(first["run_id"], quota._checks[pool][0].worker_run_id)
             self.job.set_result(True)
             self.state = load_runtime_state(self.config)
@@ -451,6 +452,23 @@ class QuotaTest(unittest.TestCase):
         self.assertFalse(self.blocked())
         self.assertFalse(self.state["dispatch_pauses"])
         self.assertEqual("model-b", quota.worker_model(self.start_codex()))
+
+    def test_legacy_recovery_keeps_other_models_same_second_dispatch_record(self):
+        # Legacy dispatch matching falls back to provider == lane and paused_at.
+        self.config["agents"]["lane"]["provider"] = "lane"
+        self.config["providers"]["lane"] = self.config["providers"]["engine"]
+        self.report["providers"]["lane"] = self.info
+        with patch.object(runtime, "utc_now", return_value=self.pause["paused_at"]):
+            _, second = self.fail_concurrent_models("model-a", "model-b", live=True)
+        key = self.select_model("model-a", "shared")
+        legacy = self.state["provider_pauses"][key]
+        legacy.pop("worker_run_id")
+        legacy.pop("quota_scope")
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        self.assertEqual([key], self.tick())
+        self.assertTrue(self.blocked())
+        self.assertEqual([second["run_id"]], [p["worker_run_id"] for p in self.state["dispatch_pauses"]])
 
     def test_shared_pool_repeat_after_independent_expiry_replaces_only_its_own_hold(self):
         _, second = self.fail_concurrent_models("model-a", "model-b", live=False)
