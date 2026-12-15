@@ -161,32 +161,7 @@ function contractOfSlotKey(key: string): string {
   return key.slice(0, key.indexOf(SLOT_SEPARATOR));
 }
 
-// Narrows a slot-keyed registry down to one slot, re-keyed back to the plain
-// contract id -- used wherever a consumer (WithdrawalPanel) only ever cares
-// about ONE slot across every contract, not the contract it happens to be
-// mounted for.
-function narrowToSlot<T>(bySlot: Record<string, T>, slot: Slot): Record<string, T> {
-  const result: Record<string, T> = {};
-  for (const [key, value] of Object.entries(bySlot)) {
-    if (key.endsWith(SLOT_SEPARATOR + slot)) result[contractOfSlotKey(key)] = value;
-  }
-  return result;
-}
-
-// A command's definitive settlement (never "unknown" -- that is `pending`'s
-// job): the exact command submitted, together with its own receipt or
-// rejection. Kept in the SAME shared, contract-keyed registry as
-// pending/stale/busy, for the same reason: whichever entry point originated
-// the command (WorkspaceDetail, WithdrawalPanel, or the orphaned-command
-// entry) may be unmounted entirely by the time the response actually
-// arrives -- a settlement reply reaching a since-unmounted component's own
-// local state would be silently lost; only a shared, subscribed store
-// notifies whichever entry point is CURRENTLY mounted when it settles.
 type Settlement = { command: Mutation; outcome: Extract<Outcome, { kind: "ok" } | { kind: "conflict" }> };
-
-function isLocked(stale: number | undefined, observed: number | undefined, version: number) {
-  return version <= (stale ?? -1) || version < (observed ?? 0);
-}
 
 type Verification = { attemptedFloor: number; current?: Pick<Workspace, "version" | "authorization"> };
 type SessionState = {
@@ -362,7 +337,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
       startedChecks.current[id] = floor;
       void session.read(api, id, floor).catch(() => { /* The session records failed attempts. */ });
     }
-  }, [api, showWithdrawal, contract, page, session, settlementBySlot, state.observedByContract, state.staleByContract]);
+  }, [api, showWithdrawal, contract, page, session, settlementBySlot, state]);
 
   useEffect(() => {
     if (!contract && page.kind === "ready" && focusedContract.current) {
@@ -372,9 +347,6 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
     }
   }, [contract, page]);
 
-  // WithdrawalPanel only ever acts on the withdrawal slot, across every
-  // contract it lists -- narrow the slot-keyed registries down once here
-  // rather than have it reason about slot keys itself.
   return <section className="member-workspace" id="ux4-12" aria-labelledby="member-workspace-heading">
     <h1 id="member-workspace-heading">會員專屬 Portfolio</h1>
     {contract
@@ -407,19 +379,10 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   </section>;
 }
 
-// A dedicated entry for a command whose contract has no row left in any
-// list. Its own result (a definitive receipt or conflict) is reported via
-// `onResolved` instead of being discarded -- the parent keeps it visible
-// (see `orphanResults` above) even after this component's own `<li>`
-// disappears the moment `pending` clears. This never preloads the workspace
-// detail itself (which may now be inaccessible); it only ever resends the
-// exact stored command.
 type SessionProps = { api: MemberPortfolioApi; session: ContractSession; state: SessionState };
 
 function WithdrawalPanel({ api, session, state }: SessionProps) {
-  const { staleByContract, observedByContract, listRevision } = state;
-  const pendingByContract = narrowToSlot(state.pendingBySlot, "withdrawal");
-  const busyByContract = narrowToSlot(state.busyBySlot, "withdrawal");
+  const { listRevision } = state;
   type Selected = { row: WithdrawableAuthorization; key: string; policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256"> };
   const [cursor, setCursor] = useState<string>();
   const [selected, setSelected] = useState<Selected>();
@@ -428,34 +391,21 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
     data.items.forEach((row) => session.recordVersion(row.contract_id, row.version));
   });
 
-  // A `selected` confirmation targets one exact (version, key) pair, chosen
-  // when "撤回這筆授權" was first clicked. Once the SHARED registry learns --
-  // through ANY entry point, including the orphaned-command section above --
-  // that this exact version is no longer safe (a 412, or a newer version
-  // observed anywhere), that stale selection must stop being offered; it
-  // would otherwise still render below (a leftover local state nothing else
-  // clears) and let "確認撤回資料授權" resubmit the identical, already-dead
-  // request a second time. A still-pending command for the very same
-  // contract is handled the same way, since resolving it is more urgent than
-  // honouring a stale local selection.
+  // A definitive outcome from any entry also retires the original confirmation.
   useEffect(() => {
     if (!selected) return;
-    const contractId = selected.row.contract_id;
-    const stillMatchesSelection = pendingByContract[contractId]?.key === selected.key;
-    const nowLocked = isLocked(staleByContract[contractId], observedByContract[contractId], selected.row.version);
-    if ((pendingByContract[contractId] && !stillMatchesSelection) || nowLocked) setSelected(undefined);
-  }, [selected, pendingByContract, staleByContract, observedByContract]);
+    const id = selected.row.contract_id;
+    const key = slotKey(id, "withdrawal");
+    const pending = state.pendingBySlot[key];
+    if ((pending && pending.key !== selected.key) || state.settlementBySlot[key]?.command.key === selected.key
+        || selected.row.version < requiredVersion(state, id)) setSelected(undefined);
+  }, [selected, state]);
 
   function withdrawCommand(row: WithdrawableAuthorization, key: string, policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256">): Mutation {
     return {
       path: "/authorization", version: row.version, key,
       body: { scopes: [], policy_version: policy.policy_version, policy_sha256: policy.policy_sha256 },
     };
-  }
-
-  async function submit(contractId: string, command: Mutation) {
-    const outcome = await session.run(api, contractId, command);
-    if (outcome && outcome.kind !== "unknown") setSelected(prev => prev?.key === command.key ? undefined : prev);
   }
 
   return <section className="member-workspace" aria-labelledby="member-withdrawal-heading">
@@ -465,50 +415,27 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
     {view.kind === "ready" && <>
       {view.data.items.length === 0 ? <p>目前沒有可撤回的資料授權。</p> : <ul>
         {view.data.items.map((row) => {
-          const pending = pendingByContract[row.contract_id];
-          const busy = !!busyByContract[row.contract_id];
-          const stale = staleByContract[row.contract_id];
-          const observed = observedByContract[row.contract_id];
-          const locked = isLocked(stale, observed, row.version);
+          const key = slotKey(row.contract_id, "withdrawal");
+          const pending = state.pendingBySlot[key];
+          const busy = !!state.busyBySlot[key];
+          const locked = row.version < requiredVersion(state, row.contract_id);
           return <li key={row.contract_id}>
             <p>契約 {row.contract_id} · 授權第 {row.authorization_version} 版 · {
               row.scopes.map((scope) => scope === ANALYSIS ? "專屬投組分析" : "會員執行回報").join("、")
             }</p>
-            {/* `selected` only still drives the confirm/cancel form while it
-                remains VALID: not locked, and -- once a submission is in
-                flight or unresolved -- only while that pending command is
-                still exactly the one `selected` itself produced. Once a
-                DIFFERENT entry point (e.g. the orphaned-command section
-                above) learns, through the shared registry, that this exact
-                version is now locked (rejected, or a newer one is already
-                known), `selected` stops being honoured here immediately --
-                not just once the effect above gets around to clearing it --
-                so the very next paint never offers a resubmission of a
-                request already known to be dead. */}
             {(() => {
-              const activeSelection = selected?.row.contract_id === row.contract_id ? selected : undefined;
+              const activeSelection = selected?.row.contract_id === row.contract_id && selected.row.version === row.version
+                && state.settlementBySlot[key]?.command.key !== selected.key ? selected : undefined;
               const showSelected = !!activeSelection && (!pending || pending.key === activeSelection.key) && !locked;
               if (busy) return <p role="status">送出中，請稍候…</p>;
               if (showSelected && activeSelection) return <div className="member-actions">
-                {/* `pending` here (when present) is, by `showSelected`'s own
-                    condition above, this exact selection's own command --
-                    i.e. its previous submission came back unknown. Driven
-                    directly off the shared, reactive registry (never a local
-                    copy), this disappears the instant ANY entry point learns
-                    a definitive result for it, instead of lingering stale. */}
                 {pending && <p role="alert">尚無法確認撤回結果，可重送原請求。</p>}
-                <button onClick={() => void submit(row.contract_id, pending ?? withdrawCommand(activeSelection.row, activeSelection.key, activeSelection.policy))}>確認撤回資料授權</button>
+                <button onClick={() => void session.run(api, row.contract_id, pending ?? withdrawCommand(activeSelection.row, activeSelection.key, activeSelection.policy))}>確認撤回資料授權</button>
                 <button onClick={() => setSelected(undefined)}>取消</button>
               </div>;
-              // `pending` here is always a withdrawal command -- this panel is
-              // only ever given the withdrawal slot (see the comment above
-              // `WithdrawalPanel`). An unresolved, non-withdrawal command for
-              // the same contract (left behind by WorkspaceDetail) lives in a
-              // completely separate slot and is simply invisible here; it
-              // neither blocks nor is ever offered under this label.
               if (pending) return <div className="member-actions">
                 <p role="alert">尚無法確認撤回結果，可重送原請求。</p>
-                <button onClick={() => void submit(row.contract_id, pending)}>確認撤回資料授權</button>
+                <button onClick={() => void session.run(api, row.contract_id, pending)}>確認撤回資料授權</button>
               </div>;
               if (locked) return <div className="member-actions">
                 <button disabled>撤回這筆授權</button>

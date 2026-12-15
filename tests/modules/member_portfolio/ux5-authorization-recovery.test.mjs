@@ -168,7 +168,7 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
   // (even back to the identical route), while `fetcher` (this same closure)
   // stays identical, the way it does for one unchanged login identity.
   let renders = 0;
-  const remount = () => act(() => app.render(createElement(MemberPortfolioScreen, { key: `nav-${++renders}`, fetcher, showWithdrawal })));
+  const remount = (login = fetcher) => act(() => app.render(createElement(MemberPortfolioScreen, { key: `nav-${++renders}`, fetcher: login, showWithdrawal })));
   await remount();
   return { calls, authorizationKeys, decisionKeys, remount };
 }
@@ -1336,12 +1336,7 @@ test("an unresolved own-report command, and the entitlement it depends on being 
     detail: [
       () => ok(workspace(3, TWO_SCOPES, { ...base, adoption_reports: [] })), // initial open
       () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404), // the ambiguous-404's own immediate refresh, already suspended
-      // The fix's own post-withdrawal verification GET (showWithdrawal is
-      // true): the entitlement is still suspended, so even the member's own
-      // read of the CURRENT authorization 404s the same way -- this must
-      // leave the withdrawal's own settled version honestly unresolved
-      // rather than fabricate "already confirmed withdrawn".
-      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404),
+      // Known read denial prevents any automatic verification GET.
     ],
     decision: [
       lost, // the report actually lands server-side (aggregate -> v4), but the response never reaches the client
@@ -1392,7 +1387,7 @@ test("an unresolved own-report command, and the entitlement it depends on being 
   assert.equal(authorizationKeys.length, 1);
   assert.doesNotMatch(
     find('[role="status"]')?.textContent ?? "", /已撤回資料授權/,
-    "with the entitlement still suspended, the post-withdrawal verification read itself 404s -- this must stay honestly unresolved, never fabricated as confirmed",
+    "with the entitlement still suspended, the denied detail must not be preloaded -- this must stay honestly unresolved, never fabricated as confirmed",
   );
 
   // The report's own unresolved identity must still be exactly as it was --
@@ -1799,7 +1794,7 @@ test("PR131 known denial prevents detail preload after independent withdrawal", 
   await click("送出本人回報");
   s.detail = denied;
   await click("重送原請求");
-  s.visible = false;
+  // Even a lagging main list still showing this contract cannot override a denial.
   s.version = 4;
   await click("返回契約清單");
   s.gets.length = 0;
@@ -1808,4 +1803,28 @@ test("PR131 known denial prevents detail preload after independent withdrawal", 
   assert.match(document.body.textContent, /現況待查/);
   assert.deepEqual(s.posts[0], s.posts[1]);
   checkPost(s.posts[2], authUrl, 4, withdrawalBody);
+});
+
+test("PR131 late list denial belongs only to the submitting login", async t => {
+  let release;
+  const s = await recovery(t, [lost, () => new Promise(resolve => { release = resolve; })], []);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.visible = false;
+  await click("返回契約清單");
+  await click("重送原請求");
+  const otherGets = [];
+  await s.remount(async url => {
+    otherGets.push(url);
+    if (url === detailUrl) return ok(workspace(3));
+    return ok({ items: url === BASE ? [workspace(3)] : [], next_cursor: null });
+  });
+  await openWorkspaceDetail();
+  await act(async () => release(denied()));
+  assert.deepEqual(otherGets.sort(), [BASE, ownUrl, detailUrl].sort());
+  assert.equal(button("確認授權用途").disabled, false);
+  assert.equal(button("重送原請求"), undefined);
+  assert.doesNotMatch(document.body.textContent, /尚無法確認|命令結果|無法檢視/);
+  checkPost(s.posts[0], reportUrl, 3, { adoption: "adopted", executed_at: null });
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
 });
