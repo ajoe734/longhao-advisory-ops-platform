@@ -2,6 +2,7 @@
 from concurrent.futures import Future
 from copy import deepcopy
 import json
+import subprocess
 import sys
 import time
 import unittest
@@ -55,7 +56,66 @@ class QuotaTest(unittest.TestCase):
     def tick(self):
         return runtime.expire_provider_pauses(self.config, self.state, self.report)
 
+    def select_model(self, model, scope=None):
+        settings = self.config["providers"]["engine"]["codex"]
+        settings.update(model=model, quota_scope=scope)
+        self.info["selected_model"] = model
+        pool = quota_pool_key("codex", "account", scope or model)
+        self.info["identity"]["quota_pool"] = pool
+        return "pool:" + pool
+
+    def pause_worker(self, scope):
+        self.key = self.select_model("model-a", scope)
+        worker = {"agent_id": "lane", "mode": "codex", "identity": deepcopy(self.info["identity"]),
+                  "command": ["codex", "exec", "--model", "model-a", "task"]}
+        self.state = {}
+        runtime.maybe_pause_provider_for_terminal_failure(
+            self.config, self.state, worker, "You've hit your usage limit. Resets in 96h.")
+        self.pause = self.state["provider_pauses"][self.key]
+        self.assertEqual("reason_hint", self.pause["resume_at_source"])
+
+    def test_shared_pool_recovers_for_the_failed_model(self):
+        self.pause_worker("shared")
+        self.assertEqual("model-a", self.pause["model"])
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        self.assertEqual([self.key], self.tick())
+        quota._executor.submit.assert_called_once()
+
+    def test_shared_pool_rejects_switch_before_probe_even_if_only_new_model_listed(self):
+        self.pause_worker("shared")
+        original = deepcopy(self.pause)
+        self.assertEqual(self.key, self.select_model("model-b", "shared"))
+        self.assertEqual([], self.tick())
+        with self.fake_cli("model-b") as proc:
+            self.assertFalse(quota._read_limits(proc, "model-a"))
+            self.job.set_result(quota._read_limits(proc, "model-b"))
+        self.assertTrue(self.job.result())
+        self.assertEqual([], self.tick())
+        self.assertEqual(original, self.state["provider_pauses"][self.key])
+        quota._executor.submit.assert_not_called()
+
+    def test_model_scoped_pool_survives_switch(self):
+        self.pause_worker(None)
+        self.assertNotEqual(self.key, self.select_model("model-b"))
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        self.assertEqual([], self.tick())
+        self.assertIn(self.key, self.state["provider_pauses"])
+        quota._executor.submit.assert_not_called()
+
+    def test_legacy_shared_pool_waits_for_deadline_even_if_scope_equals_model(self):
+        for scope in ("shared", "model-a"):
+            with self.subTest(scope=scope):
+                self.pause_worker(scope)
+                self.pause.pop("model", None)
+                self.assertEqual([], self.tick())
+                quota._executor.submit.assert_not_called()
+                self.pause["resume_at"] = time.time() - 1
+                self.assertEqual([self.key], self.tick())
+
     def test_same_generation_clears_only_its_own_terminal_record(self):
+        self.assertNotIn("model", self.pause)  # Legacy model-scoped pool.
         untouched = [dict(self.failure, **change) for change in [
             {"provider": "peer"}, {"paused_at": "later"}, {"blocked_until": "tomorrow"},
             {"failure_kind": "auth"}, {"failure_kind": "manual"}]]
@@ -151,8 +211,7 @@ class QuotaTest(unittest.TestCase):
             with self.subTest(group=group):
                 self.assertFalse(quota.has_headroom(dict(limits(), rateLimitsByLimitId={"other": group}), now))
 
-    def test_protocol_reads_matching_model_and_rejects_rpc_errors(self):
-        import subprocess
+    def fake_cli(self, model, *, rpc_error=False):
         code = """
 import json, sys
 responses = json.loads(sys.argv[1])
@@ -170,15 +229,18 @@ for line in sys.stdin:
             "initialize": {"result": {}},
             "account/read": {"result": {"account": {"type": "chatgpt"}}},
             "account/rateLimits/read": {"result": limits()},
-            "model/list": {"result": {"data": [{"model": self.model}]}},
+            "model/list": {"result": {"data": [{"model": model}]}},
         }
-        with subprocess.Popen([sys.executable, "-c", code, json.dumps(responses)],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        if rpc_error:
+            responses["account/rateLimits/read"] = {"error": {"code": 401}}
+        return subprocess.Popen([sys.executable, "-c", code, json.dumps(responses)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+    def test_protocol_reads_matching_model_and_rejects_rpc_errors(self):
+        with self.fake_cli(self.model) as proc:
             self.assertTrue(quota._read_limits(proc, self.model))
             self.assertFalse(quota._read_limits(proc, "not-available"))
-        responses["account/rateLimits/read"] = {"error": {"code": 401}}
-        with subprocess.Popen([sys.executable, "-c", code, json.dumps(responses)],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+        with self.fake_cli(self.model, rpc_error=True) as proc:
             with self.assertRaises(ValueError):
                 quota._read_limits(proc, self.model)
 
