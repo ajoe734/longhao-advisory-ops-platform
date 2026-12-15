@@ -70,3 +70,50 @@ Node 22.23.5、jsdom 26.1.0，Node 測試先設 `export NODE_PATH=/tmp/match-dev
 | R1 原鍵曝光與重播 | App.useDevIdentity → authorizedFetch(identity) → SuitabilityMatchingScreen → MatchingScreen | `node --test tests/modules/matching/*.test.mjs` 退出 1，20 過、上述新例及原 R1 stale roster 共 2 敗、0 跳過。原例仍有 2 筆合成 POST | 尚無可交審修正版，未驗真實副作用 |
 
 本機另以 `node --input-type=module` 將本檔對應的 .test.mjs 送入 stdin，在 Vite build(write:false) 加入記憶體 pre-transform 做定位。唯一呼叫端 `screens/suitabilityMatching.tsx:9` 試傳 `identity={props.identity}`。MatchingScreen 試用 Pick<ScreenProps, "fetcher" | "identity">，移除 mountedKey 和 identityKey，load 與重播前皆傳 identity 給 requestScope。要求掛載者與新名冊同 key、actor_id、actor_type，兩者都有 suitability_reviewer，矛盾時回 MATCHING_IDENTITY。整頁重載 11 過、0 敗、0 跳過，退出 0。此結果僅驗證修改邊界，未寫入產品碼，不計入正式回歸。無契約、migration 或視覺變更。仍需 Supervisor 解決共享 screens 限制，正式接線後重跑並交 Codex 與 CI。
+
+### R1 名冊隔離續驗，正式 UI-08 尚缺身分傳遞
+
+PR #160，接回 UX5-MATCH W01／W05。merge-base `dd11fe58e77778240cc093e7c769a619aa285a19`。本次 fetch 的 origin/dev `6915181a8ae40968bd425805fc155994533567ae` 仍在 screens/suitabilityMatching.tsx:9 只傳 fetcher，未合入此分支。核對舊版 `8aa87ab2f648b5ca268409ad49e392407d22223b` 後的增量如下。
+
+- `5b8afbf95d98ff7b3e37e4d15192fe213efebcd1` 的 MatchingScreen.requestScope 使用 App 掛載身分，要求重新取得的名冊中相同 key 唯一、actor_id 與 actor_type 相同且仍有 suitability_reviewer。load 和 command 在首次送出及重播前都核對。缺 prop 直接拒絕，無選單或偏好備援。
+- `0e1cfb149e52986b329bac7e14c114e85efbc9b8` 增測查詢至 POST 間更換 key、actor_id、actor_type 或撤權。`0f8cd1411119c0794ebea265ad5fb55460169a5a` 增加解構後缺列防護。
+- `0f35e32e7f204c433bba3f46c93de5434c671bbe` 沿用上述產品碼，在 ux5-document-reload-recovery.test.mjs 加入空名冊、同鍵兩列且第一列合法，六種變化都驗首次送出、整頁恢復查詢、重播前拒絕與合法身分再取回原鍵。HTTP 合成，逐文件重建 App 與 authorizedFetch。
+
+| 驗收與觸發 | 同一測試集的觀察 | 結論 |
+|---|---|---|
+| R1 兩向 stale roster、查詢後身分或角色變化 | 下方 old 探針 9 過、8 敗，退出 1。兩向歸屬錯誤仍在，六例首次送出未出現 MATCHING_IDENTITY | 舊版可重現 |
+| R1 合法整頁恢復、跨分頁偏好、名冊拒絕、原 POST URL／本文／鍵／If-Match，R2 版本下限 | 下方 wire 探針整頁 17 過、既有 evaluation 11 過，各退出 0。見 v8 後 v7 不可確認衝突、v6 不可解鎖重播，見 v9 後 v8 仍鎖定 | 僅定位，未改共享入口 |
+| 正式 App 全回歸 | `node --test tests/modules/matching/*.test.mjs` 退出 1，0 過、28 敗。未取得掛載身分，合法查詢也無法進入結果或送出命令 | R1 未解，正式 R2 與重播契約待重驗，不交審 |
+
+以上 Node 測試均 0 跳過，Node 22.23.5、jsdom 26.1.0。以下從 repo 根目錄重跑定位，僅 Vite 記憶體轉換。old 使用舊 MatchingScreen，wire 只在呼叫端試傳 App 已有的 identity。每次執行各自讀取退出碼。
+
+```bash
+export NODE_PATH=/tmp/match-dev2.ufHfjy/node_modules
+probe_matching() {
+  node --input-type=module - "$1" "$2" <<'JS'
+import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+const [mode, suite] = process.argv.slice(2);
+const old = execFileSync("git", ["show", "8aa87ab2:apps/admin/src/features/matching/MatchingScreen.tsx"], {encoding:"utf8"});
+const source = readFileSync("tests/modules/matching/ux5-"+suite+"-recovery.test.mjs","utf8")
+  .replace("../../../apps/admin/", "./apps/admin/")
+  .replace("root: fileURLToPath(admin),", `plugins:[{name:"probe",enforce:"pre",transform(code,id) {
+    if (${JSON.stringify(mode)} === "old") {
+      if(id.endsWith("/features/matching/MatchingScreen.tsx")) return ${JSON.stringify(old)};
+    } else if(id.endsWith("/screens/suitabilityMatching.tsx")) {
+      return code.replace("<MatchingScreen fetcher=", "<MatchingScreen identity={props.identity} fetcher=");
+    }
+  }}],root: fileURLToPath(admin),`);
+execFileSync("node", ["--input-type=module"], {input:source,stdio:["pipe","inherit","inherit"]});
+JS
+}
+probe_matching old document-reload
+probe_matching wire document-reload
+probe_matching wire evaluation
+```
+
+同一 0f35e32 版另跑下列檢查，期間僅追加本文。
+
+- `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q tests/modules/matching qa/test_ux_v4_matching.py` 退出 0，11 過，Starlette TestClient 的 httpx 棄用警告一次。合成 M03 驗原鍵重播只留一次評估、收據、稽核與事件。
+- `npm --prefix apps/admin run build` 退出 0，tsc 與 Vite 8.3.8 建置 207 模組，主 JS 超過 500 kB 警告。型別允許省略 identity，建置成功不能證明接線。
+- `git diff --check origin/dev...HEAD` 退出 0。未改 API、migration、樣式或正式設定，未執行瀏覽器或外部驗收。待 FOUNDATION 接線合併後同步 dev 並重跑正式檢查，再交 Codex 同 SHA 獨審與 CI。
