@@ -4,6 +4,29 @@
 
 ## PR #159 獨審退修與本輪驗證
 
+### 2026-12-15 第六組觸發條件，GET 200 省略明細
+
+Codex 獨審 PR #159 退回 `39f29a6f26d7098559117bd370f0be5785792b2a`，generation `fe7aca619b034632b6d57222a81a874b`。分支 `codex2/ux5-aml-dev`，merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含 e309951。修前只補測試至 `d4cfb747a1123ab0787ef4d0b9e18467f3b84acd`、`d967879391887e5d7d453aaa6e7f9185138643bc`。修正 `cd11880f5f4d2a3a281e1710f369e27f9f5741e3`，補初讀、重掛與首送對照至 `b631a44b4b398742e9c4a9089717e24e9c4a3f33`。工作佇列相容修正 `72ef67db5fb3fcec81afbc863c0318ddca467e13`，其後僅本文件，最終 SHA 與同版重跑結果見 handoff。
+
+| 觸發與驗收 | 定位及修正邊界 | 修前 → 修後 |
+| --- | --- | --- |
+| 承辦 v3 移交或主管 v4 退回失聯，查原 v6 省略 actions、screenings、third_party_payments、evidence_previews 任一或只回必填欄 | OpenAPI AmlCase required 未含這四欄及 policy_status。service.py 的 _case_detail 通常提供明細。api.ts 的 FetchM04Api.getCase 改用 CaseSnapshot。Screens.tsx 的 checkedCase 在交給 AmlCaseDetail 前核對案號、原租戶及明細 | d4cfb74 共 10 例因 length、map、find 例外卸載 #main。修後保留查原，隱藏受限引用、舊預覽及表單，不假報空歷程。完整且有權才可原鍵原 body 重送，僅一次上傳。取回 200 後缺欄 v7 只重讀，完整 v6 仍鎖定，完整 v7 恢復 |
+| POST 412 明示 v4 或 v5，手動重載或切案返回 v6 缺 actions，再讀完整 v4 或 v5 | 原 checkedCase 在 actions.length 拋錯，未記下 v6。App.tsx 依身分及路由重掛，AmlCaseScreen 的 useLayoutEffect 對有效 incomplete 狀態呼叫 noteVersion，保留原比較及較高版號 | d4cfb74 手動兩例等待逾時，調整測試等畫面更新後 d967879 四例均出現過期確認。修後低版無確認、輸入或追加上傳，完整 v6 才可比較重填，實送 If-Match 6。錯案、錯租戶及卸載後遲到 v6 的六例均不阻擋有效 v4 或 v5 |
+| 初讀、待查重掛、首送成功、撤權、切案及身分隔離 | 同一讀取路徑只留租戶和版號作為初讀下限。現有 sessions 以身分、案件隔離。確認成功後無重送入口 | 兩角色初讀及首送成功缺欄後阻擋低版。待查重掛後完整但撤權仍無重送，重新授權可沿原鍵恢復。既有 GET 412、422、拒絕、遲到與 TestClient 同鍵去重回歸一併執行 |
+
+Node 22.23.5、Python 3.12.3，以 git archive 隔離副本執行。共用 node_modules 缺 jsdom，初次載入及副本無 npm lock 的 npm ci 各 exit 1，皆不計重現。副本 `npm install --prefix apps/admin --offline --no-package-lock --no-audit --no-fund` exit 0。Vite 記憶體建置 main.tsx，由 jsdom 實掛 UI-10，HTTP、角色及證據均合成。UI 檔為 `tests/modules/aml_cft/ux5-case-recovery.test.mjs`。下列測試均零跳過。
+
+| 命令 | SHA 與結果 | exit |
+| --- | --- | --- |
+| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | d4cfb74 通過 56、失敗 14，b631a44 通過 74 | 1 → 0 |
+| `node --test --test-name-pattern='partial GET conflict' tests/modules/aml_cft/ux5-case-recovery.test.mjs` | d967879 通過 6、失敗 4 | 1 |
+| `node --test --test-name-pattern='partial GET' tests/modules/aml_cft/ux5-case-recovery.test.mjs` | cd11880 通過 20，b631a44 通過 24 | 0 |
+| `node --test apps/admin/tests/foundation.test.mjs` | b631a44 通過 94、失敗 3。工作佇列開案無受限引用，省略預覽與 policy_status。72ef67d 只在引用清單為空時允許無預覽，未提供政策狀態依唯一列舉值顯示待核定。加 `--test-name-pattern='AML decision filter'` 重跑三角色通過 3 | 1 → 0（窄測） |
+| `PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider` 分別接 `tests/modules/aml_cft/`、`qa/test_ux_v4_aml.py` | b631a44 通過 54、4，各兩項依賴棄用警告 | 0 |
+| `npm run build --prefix apps/admin` | b631a44、72ef67d 通過，後者 Vite 主檔 786.74 kB 警告 | 0 |
+
+交審以文件提交後的完整 SHA 重跑 UI、foundation、兩組 Python、build 及 `git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD`，結果記於該 SHA 的 handoff。未改共用契約、事件、migration 或正式設定。PG、實機瀏覽器及外部驗收未跑，UX5-AML 母卡保留。Codex 獨審與 GitHub bus CI 待同候選收錄。
+
 ### 2026-12-15 第五組觸發條件
 
 Codex 獨審 PR #159 退回 `f7b48e34062fed1649be782506c5b6d0897d8f07`，generation `a39a5036965440a6a9e6ffed6f18727c`。分支 `codex2/ux5-aml-dev`，merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含 e309951，origin/dev 為 dd11fe58。修前只加測試至 `3123d22477eaa8bb8471008299b5dc1fa6a80e30`。修後程式與測試為 `c47bfa0aa65aaf048525256923216b59a9e80415`，其後僅本文件。最終候選全 SHA 與重跑結果見 handoff。
