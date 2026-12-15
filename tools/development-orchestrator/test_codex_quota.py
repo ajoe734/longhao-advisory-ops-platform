@@ -1,6 +1,8 @@
 """Quota checks never require an online account in the test suite."""
 from concurrent.futures import Future
+from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import subprocess
 import sys
@@ -9,7 +11,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 from adapters.base import DeliveryRequest
-from adapters.codex import CodexAdapter
 from control_plane.domain.lane_health import quota_pool_key
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.runtime import codex_quota as quota
@@ -58,6 +59,285 @@ class QuotaTest(unittest.TestCase):
     def tick(self):
         return runtime.expire_provider_pauses(self.config, self.state, self.report)
 
+    def blocked(self, lane="lane"):
+        return runtime.is_agent_dispatch_paused(self.config, self.state, lane, provider_report=self.report)
+
+    @contextmanager
+    def fake_launcher(self):
+        self.config["agents"]["lane"]["adapter"] = "codex"
+        with (patch("adapters.codex.command_exists", return_value=sys.executable),
+              patch("adapters.codex.worker_result_path", return_value="/work/result.json"),
+              patch("adapters.codex.spawn_background_process", return_value=(Mock(pid=42), None)) as spawn,
+              patch.object(runtime, "write_activity_log")):
+            yield spawn
+
+    def start_codex(self, **metadata):
+        with self.fake_launcher():
+            request = runtime.build_request(self.config, {
+                "target_agent": "lane", "message": "task", "metadata": metadata})
+            ok, run_id, _ = runtime.start_worker_for_request(
+                self.config, self.state, self.report, request, queue_event_id="event",
+                attempt_count=1, event_id_for_log="event")
+        self.assertTrue(ok, run_id)
+        return self.state["workers"][run_id]
+
+    def fail_worker(self, worker, *, live=False):
+        reason = " ".join(("You've hit", "your usage", "limit.", "Resets in", "96h."))
+        if not live:
+            runtime.maybe_pause_provider_for_terminal_failure(self.config, self.state, worker, reason)
+            return
+        signal = runtime.WorkerFailureSignal(reason, "worker", True)
+        with (patch.object(runtime, "terminate_worker_pid"),
+              patch.object(runtime, "maybe_reassign_task_after_worker_failure", return_value=None),
+              patch.object(runtime, "finalize_terminal_worker_outcome")):
+            runtime.handle_worker_failure_signal(
+                self.config, self.state, self.report, worker, signal, current_mode="execution", live=True)
+
+    def test_override_survives_default_change_until_matching_probe(self):
+        self.state = {}
+        self.config["agents"]["lane"]["model_preference"] = "model-a"
+        self.select_model("model-b")
+        worker = self.start_codex()
+        self.assertEqual("model-a", quota.worker_model(worker))
+        self.fail_worker(worker)
+        self.assertTrue(self.blocked())
+        key = self.select_model("model-a")
+        self.assertTrue(self.blocked())
+        with patch.object(runtime, "write_activity_log"):
+            self.assertFalse(runtime.prune_unmatched_provider_pauses({}, self.config, self.state, self.report))
+        self.assertEqual([key], list(self.state["provider_pauses"]))
+        self.assertEqual([], self.tick())
+        self.assertTrue(self.blocked())
+        self.job.set_result(True)
+        self.assertEqual([key], self.tick())
+        self.assertFalse(self.blocked())
+
+    def test_launch_identity_and_probe_follow_agent_or_provider_preference(self):
+        for source in ("provider", "agent", "provider-default"):
+            with self.subTest(source=source):
+                self.state = {}
+                quota._checks.clear()
+                self.config["agents"]["lane"] = {"provider": "engine"}
+                provider = self.config["providers"]["engine"]
+                provider["model_preference"] = {"lane": "model-a"}
+                if source == "agent":
+                    self.config["agents"]["lane"]["model_preference"] = "model-a"
+                    provider["model_preference"]["lane"] = "ignored"
+                if source == "provider-default":
+                    self.config["agents"]["lane"] = {"provider": "lane"}
+                    self.config["providers"]["lane"] = provider
+                    self.report["providers"]["lane"] = self.info
+                    provider["model_preference"] = {"default": "model-a"}
+                worker = self.start_codex()
+                self.assertEqual("model-a", quota.worker_model(worker))
+                pool = quota_pool_key("codex", "account", "model-a")
+                self.assertEqual(pool, worker["identity"]["quota_pool"])
+                self.assertEqual(self.pool, self.info["identity"]["quota_pool"])
+                self.fail_worker(worker, live=True)
+                self.assertEqual(["pool:" + pool], list(self.state["provider_pauses"]))
+                self.assertTrue(self.blocked())
+                self.assertFalse(self.blocked("peer"))
+                self.assertEqual([], self.tick())
+                self.assertEqual("model-a", quota._checks[pool][0].model)
+
+    def test_preference_change_during_probe_retains_the_old_pool(self):
+        self.state = {}
+        lane = self.config["agents"]["lane"]
+        lane["model_preference"] = "model-a"
+        self.fail_worker(self.start_codex())
+        self.assertEqual([], self.tick())
+        lane["model_preference"] = "model-b"
+        self.job.set_result(True)
+        self.assertEqual([], self.tick())
+        with patch.object(runtime, "write_activity_log"):
+            self.assertFalse(runtime.prune_unmatched_provider_pauses({}, self.config, self.state, self.report))
+        self.assertFalse(self.blocked())
+        lane["model_preference"] = "model-a"
+        self.assertTrue(self.blocked())
+        self.assertEqual(1, len(self.tick()))
+        quota._executor.submit.assert_called_once()
+
+    def test_fixed_scope_is_pinned_at_launch_and_requires_matching_override(self):
+        self.state = {}
+        key = self.select_model("model-b", "shared")
+        self.config["agents"]["lane"]["model_preference"] = "model-a"
+        worker = self.start_codex()
+        self.select_model("model-b")
+        self.fail_worker(worker)
+        self.assertEqual([key], list(self.state["provider_pauses"]))
+        self.assertEqual([], self.tick())
+        quota._executor.submit.assert_not_called()
+        self.select_model("model-b", "shared")
+        self.assertTrue(self.blocked("peer"))
+        self.assertEqual([], self.tick())
+        self.assertEqual("model-a", quota._checks[key.removeprefix("pool:")][0].model)
+        self.job.set_result(True)
+        self.assertEqual([key], self.tick())
+        self.assertFalse(self.blocked("peer"))
+
+    def test_old_worker_command_corrects_provider_pool_at_both_failure_entries(self):
+        for live in (False, True):
+            with self.subTest(live=live):
+                self.state = {}
+                self.select_model("model-b")
+                self.config["agents"]["lane"]["model_preference"] = "model-a"
+                worker = {"agent_id": "lane", "mode": "codex", "identity": deepcopy(self.info["identity"]),
+                          "command": ["codex", "exec", "--model", "model-a", "task"], "pid": 42}
+                self.fail_worker(worker, live=live)
+                self.assertTrue(self.blocked())
+                self.assertFalse(self.blocked("peer"))
+                key = self.select_model("model-a")
+                self.assertTrue(self.blocked())
+                self.assertEqual([key], list(self.state["provider_pauses"]))
+
+    def test_legacy_miskeyed_pause_does_not_move_to_the_default_model(self):
+        self.pause["model"] = "model-a"
+        self.config["agents"]["lane"]["model_preference"] = "model-a"
+        self.assertTrue(self.blocked())
+        self.assertFalse(self.blocked("peer"))
+        self.select_model("model-a")
+        self.assertTrue(self.blocked("peer"))
+        with patch.object(runtime, "write_activity_log"):
+            self.assertFalse(runtime.prune_unmatched_provider_pauses({}, self.config, self.state, self.report))
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        self.assertEqual([self.key], self.tick())
+        self.assertFalse(self.blocked())
+
+    def test_default_failure_cannot_overwrite_a_miskeyed_legacy_hold(self):
+        self.pause["model"] = "model-a"
+        self.config["agents"]["peer"]["model_preference"] = "model-a"
+        self.assertTrue(self.blocked("peer"))
+        self.fail_worker(self.start_codex())
+        self.assertTrue(self.blocked())
+        self.assertTrue(self.blocked("peer"))
+        self.assertEqual(2, len(self.state["provider_pauses"]))
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        self.assertEqual([self.key], self.tick())
+        self.assertFalse(self.blocked())
+        self.assertTrue(self.blocked("peer"))
+
+    def test_new_failure_in_same_second_never_reuses_an_earlier_probe(self):
+        self.state = {}
+        with patch.object(runtime, "utc_now", return_value=self.failure["paused_at"]):
+            worker = self.start_codex()
+            self.fail_worker(worker)
+            self.assertEqual([], self.tick())
+            self.job.set_result(True)
+            self.fail_worker(dict(worker, run_id="new"))
+            self.assertEqual([], self.tick())
+        self.assertTrue(self.blocked())
+        quota._executor.submit.assert_called_once()
+
+    def test_recovery_clears_only_matching_worker_record_for_a_shared_provider(self):
+        self.state = {}
+        worker = self.start_codex()
+        self.fail_worker(worker)
+        self.assertEqual([], self.tick())
+        record = dict(self.failure, provider=worker["provider"], worker_run_id=worker["run_id"],
+                      paused_at=self.state["provider_pauses"][self.key]["paused_at"])
+        other = [dict(record, worker_run_id="other"), dict(record, provider="other"),
+                 dict(record, failure_kind="auth"),
+                 dict(record, blocked_until="operator")]
+        self.state["dispatch_pauses"] = [record, *other]
+        self.job.set_result(True)
+        self.assertEqual([self.key], self.tick())
+        self.assertEqual(other, self.state["dispatch_pauses"])
+
+    def test_chair_clear_must_check_every_target_before_clearing(self):
+        self.state["provider_pauses"] = {
+            "login": dict(self.pause, scope="identity", kind="auth", resume_at=None),
+            self.key: self.pause,
+        }
+        action = {"action": "clear_pause", "agent": "lane", "reason": "login restored"}
+        with patch.object(runtime, "write_activity_log"):
+            self.assertFalse(runtime.apply_chair_provider_action(self.config, self.state, action))
+        self.assertTrue(self.blocked())
+        self.assertIn(self.key, self.state["provider_pauses"])
+
+    def test_queue_checks_explicit_override_then_resumes_on_its_own_evidence(self):
+        self.state = {}
+        self.config["agents"]["lane"]["model_preference"] = "model-b"
+        worker = self.start_codex(model_preference="model-a")
+        self.fail_worker(worker, live=True)
+        worker["status"] = "failed"
+        pool = quota_pool_key("codex", "account", "model-a")
+        self.assertEqual(pool, worker["identity"]["quota_pool"])
+        self.assertFalse(self.blocked())
+        self.assertEqual([], self.tick())
+        quota._executor.submit.assert_not_called()
+        event = {"event_id": "queued", "target_agent": "lane", "message": "task",
+                 "metadata": {"model_preference": "model-a"}}
+        with (self.fake_launcher() as spawn,
+              patch.object(runtime, "load_status", return_value={"tasks": []}),
+              patch.object(runtime, "load_event_queue", return_value=[event])):
+            self.assertTrue(runtime.process_queue(self.config, self.state, self.report))
+            record = runtime.queue_status(self.state, "queued")
+            self.assertEqual("waiting_capacity", record["status"])
+            self.assertEqual(0, record["attempt_count"])
+            spawn.assert_not_called()
+            self.assertEqual("model-a", quota._checks[pool][0].model)
+            self.job.set_result(True)
+            record["next_retry_at"] = "2020-01-01T00:00:00Z"
+            self.assertTrue(runtime.process_queue(self.config, self.state, self.report))
+            self.assertEqual("started", record["status"])
+            self.assertNotIn("pool:" + pool, self.state["provider_pauses"])
+            self.assertEqual("model-a", quota.worker_model(self.state["workers"][record["run_id"]]))
+            spawn.assert_called_once()
+            quota._executor.submit.assert_called_once()
+
+    def test_explicit_independent_pool_does_not_bypass_other_restrictions(self):
+        self.config["agents"]["lane"]["model_preference"] = self.model
+        self.assertTrue(self.blocked())
+        worker = self.start_codex(model_preference="model-b")
+        self.assertEqual("model-b", quota.worker_model(worker))
+        self.assertIn(self.key, self.state["provider_pauses"])
+        worker["status"] = "failed"
+        for kind in ("auth", "manual", "capacity"):
+            with self.subTest(kind=kind), self.fake_launcher() as spawn:
+                self.state["provider_pauses"]["lane"] = {"kind": kind, "scope": "lane", "lane_id": "lane"}
+                request = runtime.request_for_worker(self.config, worker)
+                ok, _, _ = runtime.start_worker_for_request(
+                    self.config, self.state, self.report, request, queue_event_id="queued",
+                    attempt_count=1, event_id_for_log="queued")
+                self.assertFalse(ok)
+                spawn.assert_not_called()
+
+    def test_retry_uses_snapshot_model_instead_of_new_preference(self):
+        # The retry parent occupies one slot under the existing capacity policy.
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
+        self.config["agents"]["lane"].update(adapter="codex", model_preference="another")
+        request = DeliveryRequest("lane", "engine", "codex", "retry", metadata={"model_preference": self.model})
+        worker = {"status": "retry_backoff", "next_retry_at": "2020-01-01T00:00:00Z", "run_id": "old",
+                  "queue_event_id": "retry", "agent_id": "lane", "request_snapshot": runtime.request_snapshot(request)}
+        self.state["workers"] = {"old": worker}
+        with self.fake_launcher() as spawn:
+            self.assertTrue(runtime.retry_due_workers(
+                self.config, self.state, self.report, datetime.now(timezone.utc)))
+            self.assertEqual("retry_backoff", worker["status"])
+            spawn.assert_not_called()
+            self.pause["resume_at"] = time.time() - 1
+            self.assertEqual([self.key], self.tick())
+            worker["next_retry_at"] = "2020-01-01T00:00:00Z"
+            self.assertTrue(runtime.retry_due_workers(
+                self.config, self.state, self.report, datetime.now(timezone.utc)))
+            self.assertEqual("retried", worker["status"])
+            spawn.assert_called_once()
+
+    def test_login_recovery_cannot_clear_quota_or_manual_holds_on_the_same_lane(self):
+        self.state["chair_review"] = {"blocked": {"reason": "no lane"}}
+        self.state["provider_pauses"].update({
+            "login": dict(self.pause, kind="auth", scope="identity"),
+            "manual": {"kind": "manual", "scope": "lane", "lane_id": "lane"},
+        })
+        with (patch.object(runtime, "_force_recovery_probe", return_value=self.report),
+              patch.object(runtime, "write_activity_log")):
+            self.assertTrue(runtime.break_full_deadlock(
+                self.config, self.state, {"tasks": [{"id": "task", "status": "todo"}]}))
+        self.assertEqual({self.key, "manual"}, set(self.state["provider_pauses"]))
+        self.assertEqual([self.failure], self.state["dispatch_pauses"])
+
     def select_model(self, model, scope=None):
         settings = self.config["providers"]["engine"]["codex"]
         settings.update(model=model, quota_scope=scope)
@@ -71,8 +351,7 @@ class QuotaTest(unittest.TestCase):
         worker = {"agent_id": "lane", "mode": "codex", "identity": deepcopy(self.info["identity"]),
                   "command": ["codex", "exec", "--model", "model-a", "task"]}
         self.state = {}
-        runtime.maybe_pause_provider_for_terminal_failure(
-            self.config, self.state, worker, "You've hit your usage limit. Resets in 96h.")
+        self.fail_worker(worker)
         self.pause = self.state["provider_pauses"][self.key]
         self.assertEqual("reason_hint", self.pause["resume_at_source"])
 
@@ -86,21 +365,8 @@ class QuotaTest(unittest.TestCase):
 
     def test_live_failure_uses_launch_override_and_rechecks_model_after_probe(self):
         key = self.select_model("model-b", "shared")
-        request = DeliveryRequest("lane", "engine", "codex", "task", metadata={"model_preference": "model-a"})
-        with (patch("adapters.codex.command_exists", return_value=sys.executable),
-              patch("adapters.codex.worker_result_path", return_value="/work/result.json"),
-              patch("adapters.codex.spawn_background_process", return_value=(Mock(pid=42), None))):
-            result = CodexAdapter(config=self.config, provider_capabilities=self.report).deliver(request)
-        self.assertTrue(result.ok)
-        worker = {"agent_id": "lane", "mode": result.mode, "identity": deepcopy(self.info["identity"]),
-                  "command": result.command, "pid": result.pid}
         self.state = {}
-        signal = runtime.WorkerFailureSignal("You've hit your usage limit. Resets in 96h.", "worker", True)
-        with (patch.object(runtime, "terminate_worker_pid"),
-              patch.object(runtime, "maybe_reassign_task_after_worker_failure", return_value=None),
-              patch.object(runtime, "finalize_terminal_worker_outcome")):
-            runtime.handle_worker_failure_signal(
-                self.config, self.state, self.report, worker, signal, current_mode="execution", live=True)
+        self.fail_worker(self.start_codex(model_preference="model-a"), live=True)
         self.assertEqual("model-a", self.state["provider_pauses"][key]["model"])
         self.assertEqual([], self.tick())
         quota._executor.submit.assert_not_called()

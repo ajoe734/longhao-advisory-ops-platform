@@ -2330,6 +2330,18 @@ def start_worker_for_request(
                                      "dispatch_agent": target,
                                      "dispatch_candidate_sha": task.get("candidate_sha") or "",
                                      "dispatch_candidate_generation": task.get("candidate_generation") or ""})
+    adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
+    if adapter_name == "codex":
+        # Queued events and retries can predate the failure, or override the
+        # model used by the scheduler. Apply the same admission check to the
+        # request the adapter will actually deliver.
+        lane = agent["id"]
+        if (state.get("provider_pauses") and
+                codex_quota.dispatch_model(config, lane, request_metadata) != codex_quota.dispatch_model(config, lane)):
+            expire_provider_pauses(config, state, provider_report, request=request)
+        if is_agent_dispatch_paused(config, state, lane, provider_report=provider_report or {"providers": {}},
+                                    request_metadata=request_metadata):
+            return False, "resource_admission:provider_paused", None
     admission = resource_admission_decision(config, state, request_metadata, agent_id=agent["id"])
     if not admission.allowed:
         reason = f"resource_admission:{admission.reason}"
@@ -2484,7 +2496,6 @@ def start_worker_for_request(
         if error:
             return False, error, None
 
-    adapter_name = delivery_mode_override or agent.get("adapter", "file_inbox")
     adapter = build_adapter(adapter_name, config=config, provider_capabilities=provider_report)
     result = adapter.deliver(request)
     if not result.ok:
@@ -2551,6 +2562,8 @@ def start_worker_for_request(
         "gate_layer": "feat" if routing else None,
         "routing_matched_rule": routing.matched_rule_index if routing else None,
     }
+    worker = state["workers"][worker_run_id]
+    worker["identity"] = codex_quota.worker_identity(config, worker)
     clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
     write_activity_log(
         config,
@@ -3070,6 +3083,7 @@ def pause_provider(
     reset_seconds: int | None = None,
     identity: dict[str, Any] | None = None,
     model: str | None = None,
+    worker_run_id: str | None = None,
 ) -> None:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     resume_at = (
@@ -3102,6 +3116,10 @@ def pause_provider(
         if model is not None or (identity or {}).get("provider_family") == "codex":
             # Explicit None distinguishes an unknown launch model from a legacy pause.
             entry["model"] = model
+            if "quota_scope" in (identity or {}):
+                entry["quota_scope"] = identity["quota_scope"]
+            if worker_run_id:
+                entry["worker_run_id"] = worker_run_id
         registry_key = f"pool:{pool}"
     elif fingerprint:
         entry.update({"scope": "identity", "identity_fingerprint": fingerprint})
@@ -3118,6 +3136,27 @@ def pause_provider(
     )
 
 
+def _pause_worker_quota(config: dict, state: dict, worker: dict, agent_id: str, reason: str) -> None:
+    identity = codex_quota.worker_identity(config, worker)
+    if (identity or {}).get("quota_pool"):
+        # A legacy override may still occupy this default model's key. Move
+        # that hold to its own pool before registering the independent failure.
+        registry = provider_pause_registry(state)
+        key = f"pool:{identity['quota_pool']}"
+        previous = registry.get(key)
+        if isinstance(previous, dict):
+            actual = codex_quota.effective_pause(config, previous)
+            if actual.get("quota_pool") != previous.get("quota_pool"):
+                registry.setdefault(f"pool:{actual['quota_pool']}", actual)
+    # A native rejected event supplies an authoritative reset. Other
+    # textual hints retain the existing four-hour minimum.
+    pause_provider(
+        state, agent_id, reason, kind="quota",
+        reset_seconds=None if infer_rejected_rate_limit_resume_at(reason) is not None else 14400,
+        identity=identity, model=codex_quota.worker_model(worker), worker_run_id=worker.get("run_id"),
+    )
+
+
 def maybe_pause_provider_for_terminal_failure(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -3129,12 +3168,7 @@ def maybe_pause_provider_for_terminal_failure(
     if not agent_id:
         return
     if failure.get("kind") == "quota_terminal":
-        pause_provider(
-            state, agent_id, reason, kind="quota",
-            reset_seconds=None if infer_rejected_rate_limit_resume_at(reason) is not None else 14400,
-            identity=worker.get("identity"),
-            model=codex_quota.worker_model(worker),
-        )
+        _pause_worker_quota(config, state, worker, agent_id, reason)
     elif failure.get("kind") == "auth":
         pause_provider(state, agent_id, reason, kind="auth", reset_seconds=None, identity=worker.get("identity"))
 
@@ -3294,6 +3328,8 @@ def clear_provider_pause(
     state: dict[str, Any], agent_id: str, *,
     pause_keys: list[str] | None = None, affected_lanes: set[str] | None = None,
     quota_paused_at: str | None = None,
+    quota_worker_run_id: str | None = None,
+    auth_only: bool = False,
 ) -> dict[str, Any]:
     """Retire a provider pause and the failure records that could resurrect it."""
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
@@ -3302,15 +3338,30 @@ def clear_provider_pause(
         key for key, entry in registry.items()
         if key == normalized or (isinstance(entry, dict) and entry.get("lane_id") == normalized)
     ]
+    if auth_only:
+        keys = [key for key in keys if (registry.get(key) or {}).get("kind") == "auth"]
     cleared = {key: registry.pop(key) for key in keys if key in registry}
     lanes = affected_lanes or {normalized}
-    retired = [entry for entry in state.get("dispatch_pauses", [])
-               if cleared and normalize_agent_id(str(entry.get("provider") or "")) in lanes
-               and entry.get("failure_kind") in {"quota/terminal", "quota_terminal", "auth"}
-               and (quota_paused_at is None or (
-                   entry.get("failure_kind") != "auth" and not entry.get("blocked_until")
-                   and entry.get("paused_at") == quota_paused_at
-               ))]
+
+    def matches_failure(entry: dict) -> bool:
+        kind = entry.get("failure_kind")
+        if kind not in {"quota/terminal", "quota_terminal", "auth"}:
+            return False
+        if auth_only and kind != "auth":
+            return False
+        if quota_paused_at is not None:
+            if kind == "auth" or entry.get("blocked_until"):
+                return False
+            # The failure record names the provider, which may serve many
+            # lanes. Prefer the exact run to the legacy lane/timestamp pair.
+            if quota_worker_run_id:
+                if entry.get("worker_run_id") != quota_worker_run_id:
+                    return False
+            elif entry.get("paused_at") != quota_paused_at:
+                return False
+        return normalize_agent_id(str(entry.get("provider") or "")) in lanes
+
+    retired = [entry for entry in state.get("dispatch_pauses", []) if cleared and matches_failure(entry)]
     state["dispatch_pauses"] = [entry for entry in state.get("dispatch_pauses", [])
                                 if entry not in retired]
     return {"cleared_provider_pauses": cleared, "retired_dispatch_pauses": retired}
@@ -3336,6 +3387,8 @@ def pause_covers_lane(
     provider_report: dict[str, Any],
     pause: dict[str, Any],
     agent_id: str,
+    *,
+    request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     """Whether one pause entry applies to one lane.
 
@@ -3351,8 +3404,8 @@ def pause_covers_lane(
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     provider_info = provider_info_for_agent(config, provider_report, normalized)
     identity = provider_info.get("identity") if isinstance(provider_info.get("identity"), dict) else None
-    pool = str((identity or {}).get("quota_pool") or "") or None
-    if not pause_matches_lane(pause, identity, pool, normalized):
+    pool = codex_quota.dispatch_pool(config, normalized, provider_info, request_metadata)
+    if not pause_matches_lane(codex_quota.effective_pause(config, pause), identity, pool, normalized):
         return False
     if str(pause.get("scope") or "lane") == "lane" and pause.get("lane_id") not in {None, normalized}:
         return False
@@ -3378,6 +3431,7 @@ def is_agent_dispatch_paused(
     agent_id: str,
     *,
     provider_report: dict[str, Any] | None = None,
+    request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     report = provider_report or load_provider_report(config)
@@ -3385,7 +3439,8 @@ def is_agent_dispatch_paused(
     if provider_info.get("auth_ready") is False:
         return True
     for entry in provider_pause_registry(state).values():
-        if not isinstance(entry, dict) or not pause_covers_lane(config, report, entry, normalized):
+        if not isinstance(entry, dict) or not pause_covers_lane(
+                config, report, entry, normalized, request_metadata=request_metadata):
             continue
         if str(entry.get("kind") or "") == "auth":
             return True
@@ -3435,6 +3490,8 @@ def expire_provider_pauses(
     config: dict[str, Any],
     state: dict[str, Any],
     provider_report: dict[str, Any],
+    *,
+    request: DeliveryRequest | None = None,
 ) -> list[str]:
     pauses = provider_pause_registry(state)
     expired: list[str] = []
@@ -3442,6 +3499,11 @@ def expire_provider_pauses(
     for pause_key, entry in list(pauses.items()):
         agent_id = str(entry.get("lane_id") or pause_key)
         kind = str(entry.get("kind") or "")
+        if request is not None and (
+                kind != "quota" or entry.get("scope") != "quota_pool"
+                or agent_id != normalize_agent_id(request.agent_id)
+                or not pause_covers_lane(config, provider_report, entry, agent_id, request_metadata=request.metadata)):
+            continue
         if kind == "auth":
             # Auth failures from real worker runs are stronger evidence than a
             # lightweight capability probe. Keep the lane paused until a human or
@@ -3456,9 +3518,13 @@ def expire_provider_pauses(
             expired.append(pause_key)
             console_log(f"provider pause expired: scope={pause_key} now available", quiet=SUPERVISOR_LOG_QUIET)
         elif (resume_at is not None and pause_key == f"pool:{entry.get('quota_pool')}"
-              and codex_quota.recovered(config, entry, provider_info_for_agent(config, provider_report, agent_id))):
+              and codex_quota.recovered(config, entry, provider_info_for_agent(config, provider_report, agent_id),
+                                        request.metadata if request is not None else None)):
             result = clear_provider_pause(
                 state, agent_id, pause_keys=[pause_key], quota_paused_at=entry["paused_at"],
+                quota_worker_run_id=entry.get("worker_run_id"),
+                affected_lanes={agent_id, normalize_agent_id(provider_report_key_for_agent(config, agent_id))}
+                if entry.get("worker_run_id") else None,
             )
             expired.append(pause_key)
             retired = len(result["retired_dispatch_pauses"])
@@ -4097,10 +4163,8 @@ def prune_unmatched_provider_pauses(
             continue
         # A different model on the same account can use its own pool without
         # losing the original model's hold before its stated reset.
-        lane = str(entry.get("lane_id") or "")
-        if lane in agent_ids and codex_quota.held_for_other_model(
-            entry, provider_info_for_agent(config, provider_report, lane)
-        ):
+        if any(codex_quota.held_for_other_model(
+                entry, provider_info_for_agent(config, provider_report, lane)) for lane in agent_ids):
             kept[key] = entry
             continue
         retired.append(key)
@@ -5308,17 +5372,7 @@ def handle_worker_failure_signal(
     authorized = failure_signal.provider_pause_authorized
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if failure.get("kind") == "quota_terminal" and authorized and agent_id:
-        pause_provider(
-            state,
-            agent_id,
-            failure_reason,
-            kind="quota",
-            # A native rejected event supplies an authoritative reset. Other
-            # textual hints retain the existing four-hour minimum.
-            reset_seconds=None if infer_rejected_rate_limit_resume_at(failure_reason) is not None else 14400,
-            identity=worker.get("identity"),
-            model=codex_quota.worker_model(worker),
-        )
+        _pause_worker_quota(config, state, worker, agent_id, failure_reason)
     if failure.get("kind") == "auth" and authorized and agent_id:
         pause_provider(
             state,
@@ -9005,15 +9059,11 @@ def apply_chair_provider_action(
             },
         )
         return True
-    existing = next(
-        (
-            entry
-            for entry in provider_pause_registry(state).values()
-            if isinstance(entry, dict) and entry.get("lane_id") == agent_id
-        ),
-        None,
-    )
-    if isinstance(existing, dict):
+    # A single clear targets every record for this lane. An earlier login
+    # record must not hide a future reset on a different key.
+    targets = [entry for key, entry in provider_pause_registry(state).items()
+               if isinstance(entry, dict) and (key == agent_id or entry.get("lane_id") == agent_id)]
+    for existing in targets:
         resume_at = existing.get("resume_at")
         if resume_at is not None and float(resume_at) > datetime.now(timezone.utc).timestamp():
             write_activity_log(
@@ -9033,7 +9083,7 @@ def apply_chair_provider_action(
             return False
         if str(existing.get("kind") or "") == "auth" and not reason:
             return False
-    if existing is not None:
+    if targets:
         clear_provider_pause(state, agent_id)
         write_activity_log(
             config,
@@ -9623,7 +9673,7 @@ def break_full_deadlock(
         and _lane_probe_healthy(config, fresh_report, agent_id) is True
     ]
     for agent_id in recovered:
-        clear_provider_pause(state, agent_id)
+        clear_provider_pause(state, agent_id, auth_only=True)
     if recovered:
         rec.pop("operator_attention", None)
         console_log(f"deadlock breaker cleared lanes {recovered} via fresh healthy probe", quiet=False)
