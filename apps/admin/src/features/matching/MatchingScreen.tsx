@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
-import { fetchDevIdentities, idempotencyKey, storedIdentityKey } from "../../shell/runtime";
+import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
 
 type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
@@ -107,14 +107,17 @@ type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "ready"; scope: string; view: MatchingView; at: string; error?: string }
 );
 
-// UI-08 passes only authorizedFetch. The synthetic shell keys the mounted screen
-// by selected identity. A shared localStorage preference alone can change in another
-// tab. Check the mounted selection too, and resolve the actor from the current roster.
-// Neither the selection nor storage grants access: the staff GET and POST do that.
+// App remounts UI-08 on selection changes. Snapshot the mounted selection
+// after commit, since another tab may have changed the shell's preference.
+// This checks the selector only. The roster can still disagree with App.
+function mountedKey() {
+  return document.querySelector<HTMLSelectElement>(".identity select")?.value ?? null;
+}
+
 async function requestScope(key: string | null, endpoint: string, signal: AbortSignal) {
   const identities = await fetchDevIdentities(signal);
   const actor = identities?.find(row => row.key === key);
-  if (!key || document.querySelector<HTMLSelectElement>(".identity select")?.value !== key
+  if (!key || mountedKey() !== key
     || !actor?.actor_id || !actor.roles.includes("suitability_reviewer")) return null;
   return JSON.stringify(["portfolio-matching:v1", actor.actor_id, endpoint]);
 }
@@ -184,7 +187,8 @@ function summary(view: MatchingView) {
 }
 
 export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
-  const [identityKey] = useState(storedIdentityKey);
+  const identityKey = useRef<string | null>(null);
+  useEffect(() => { identityKey.current = mountedKey(); }, [fetcher]);
   const [lookup, setLookup] = useState("");
   const [page, setPage] = useState<Page | null>(null);
   const active = useRef<AbortController | null>(null);
@@ -228,7 +232,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         const data = await readView(response);
         if (signal.aborted) return;
         if (run !== null && data.evaluation_version !== run) throw new Error("WRONG_MATCHING_RUN");
-        const scope = await requestScope(identityKey, endpoint, signal);
+        const scope = await requestScope(identityKey.current, endpoint, signal);
         if (signal.aborted) return;
         if (!scope) {
           setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
@@ -273,7 +277,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         }
         const latest = await readView(current);
         if (latest.version < minimumVersion(replay)) throw new Error("MATCHING_STALE");
-        const verified = await requestScope(identityKey, endpoint, signal);
+        const verified = await requestScope(identityKey.current, endpoint, signal);
         if (signal.aborted) return;
         if (verified !== scope) {
           setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
