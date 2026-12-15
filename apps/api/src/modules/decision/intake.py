@@ -40,8 +40,23 @@ class PortfolioSource:
 
 
 class MemberSourceQuarantined(PlatformError):
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str, *, source_time: datetime | None = None) -> None:
         super().__init__(409, code, detail)
+        # The authority's own timestamp for the condition (e.g. when a
+        # binding's validity window actually ended), not the receive time.
+        self.source_time = source_time
+
+
+class SourceAuthorityUnknown(PlatformError):
+    """No real Pantheon/M02 source-authority query exists yet (adapter gap).
+
+    Any lookup or evidence adapter may raise an arbitrary exception to mean
+    "cannot currently confirm"; this turns that into an explicit, retryable,
+    non-mutating signal instead of quarantining or guessing an answer.
+    """
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(503, code, detail, retryable=True)
 
 
 class DecisionIntake:
@@ -79,7 +94,12 @@ class DecisionIntake:
         self, tenant: str, actor: str, claimed: dict[str, Any], decided_at: datetime, now: datetime,
     ) -> PortfolioSource:
         portfolio_ref = claimed["portfolio_ref"]
-        binding = self._member_lookup.lookup(tenant, portfolio_ref)
+        try:
+            binding = self._member_lookup.lookup(tenant, portfolio_ref)
+        except Exception as exc:
+            # The authority adapter could not answer at all (e.g. a timeout);
+            # that is a different, retryable condition from a confirmed answer.
+            raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "會員來源目前無法查核，請稍後重試。") from exc
         if binding is None:
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISSING", "查無會員投組的可信歸屬，事件已隔離。")
         if (
@@ -90,6 +110,20 @@ class DecisionIntake:
         ):
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISMATCH", "會員／Agent 歸屬或版本不符，事件已隔離。")
         if not binding.usable_at(decided_at, now):
+            # A validity window that has simply elapsed since it was granted
+            # is a distinct terminal condition from one explicitly suspended
+            # or revoked (still DECISION_MEMBER_BINDING_INACTIVE), and keeps
+            # the authority's own effective_until as the real source time.
+            if (
+                binding.authorization_active and binding.entitlement_active
+                and min(binding.authorization_version, binding.profile_version, binding.entitlement_version) > 0
+                and binding.effective_from <= decided_at
+                and binding.effective_until is not None and now >= binding.effective_until
+            ):
+                raise MemberSourceQuarantined(
+                    "DECISION_MEMBER_BINDING_EXPIRED", "會員授權或投組權益已逾有效期間，事件已隔離。",
+                    source_time=binding.effective_until,
+                )
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。")
         return PortfolioSource(
             tenant, actor, "member", portfolio_ref, binding.approved_agent_ref, binding.customer_id, None,
@@ -129,11 +163,15 @@ class DecisionIntake:
 
     def verify_evidence(self, source: PortfolioSource, event: dict[str, Any]) -> None:
         refs = event["evidence"]
-        if (
-            len({ref["asset_id"] for ref in refs}) != len(refs)
-            or not all(self._evidence_exists(source, ref) for ref in refs)
-        ):
+        if len({ref["asset_id"] for ref in refs}) != len(refs):
             raise PlatformError(422, "DECISION_EVIDENCE_INVALID", "證據重複、不存在、雜湊不符或超出 Portfolio 範圍。")
+        for ref in refs:
+            try:
+                exists = self._evidence_exists(source, ref)
+            except Exception as exc:
+                raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "證據來源目前無法查核，請稍後重試。") from exc
+            if not exists:
+                raise PlatformError(422, "DECISION_EVIDENCE_INVALID", "證據重複、不存在、雜湊不符或超出 Portfolio 範圍。")
 
     def validate_new(
         self, source: PortfolioSource, event: dict[str, Any], received_at: datetime,

@@ -106,7 +106,9 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
     {detail.conflicts.length > 0 && <details open>
       <summary>異 hash 隔離回執</summary>
       <ul>{detail.conflicts.map((row) => <li key={row.payload_sha256}>
-        v{row.event_version} · {timeText(row.received_at)} · {row.resolved_at ? `已確認原件 ${timeText(row.resolved_at)}` : "待研究主管核對"}
+        v{row.event_version} · {timeText(row.received_at)} · {row.resolved_at
+          ? `已確認原件 ${timeText(row.resolved_at)}${row.resolution_reason ? `：${row.resolution_reason}` : ""}`
+          : "待研究主管核對"}
         <br /><code>{row.payload_sha256}</code>
       </li>)}</ul>
     </details>}

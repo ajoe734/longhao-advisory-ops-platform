@@ -109,6 +109,9 @@ class DecisionInbox:
                         store.source_quarantine[quarantine_key] = {
                             "event_id": event_id, "payload_sha256": digest, "reason_code": exc.code,
                             "received_at": wire_time(now), "resolved_at": None, "correlation_id": correlation_id,
+                            # The authority's own timestamp for the condition (e.g. an
+                            # EXPIRED binding's effective_until), distinct from received_at.
+                            "source_time": wire_time(exc.source_time) if exc.source_time else None,
                         }
                         self._record_quarantine(store, tenant, event_id, actor, exc.code, now, correlation_id)
                     store.ingest_keys.setdefault(request_key, (event_id, digest))
@@ -117,7 +120,7 @@ class DecisionInbox:
                 if digest not in case.conflicts:
                     case.conflicts[digest] = {
                         "payload_sha256": digest, "event_version": event["event_version"],
-                        "received_at": wire_time(now), "resolved_at": None,
+                        "received_at": wire_time(now), "resolved_at": None, "resolution_reason": None,
                     }
                     case.version += 1
                     case.updated_at = now
@@ -247,6 +250,9 @@ class DecisionInbox:
                 for row in case.conflicts.values():
                     if row["resolved_at"] is None:
                         row["resolved_at"] = wire_time(now)
+                        # Preserve the supervisor's verification conclusion for this
+                        # specific isolated version, not just the case-level timeline.
+                        row["resolution_reason"] = reason
             elif action == "assign_research":
                 self._assign(case, principal, analyst_id, key, correlation_id)
                 case.assigned_analyst_id = analyst_id
