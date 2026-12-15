@@ -799,6 +799,41 @@ def apply_worker_unit_env(
     return unit_name
 
 
+def _bind_claude_prompt(command: list[str], env: dict[str, str]) -> list[str]:
+    """Bind one native prompt to this launch, including resumed workers."""
+    env.pop("ORCH_MCP_APPROVAL", None)
+    # Both the adapter and resume builder put these exact flags last.
+    if not env.get("ORCH_RUN_ID") or command[-2:] != [
+        "--permission-prompt-tool", "mcp__orchestrator_approval_broker__approval_prompt"
+    ]:
+        return command
+    # A missing bridge must block prompts without crashing the supervisor tick.
+    env["ORCH_MCP_APPROVAL"] = "unavailable"
+    configured = len(command) >= 4 and command[-4] == "--mcp-config"
+    if configured:
+        try:
+            config = json.loads(Path(command[-3]).read_text(encoding="utf-8"))
+            server = config.get("mcpServers", {}).get("orchestrator_approval_broker", {})
+            if server.get("command") and any(
+                Path(str(arg)).name == "claude_permission_prompt_mcp.py" for arg in server.get("args", [])
+            ):
+                env["ORCH_MCP_APPROVAL"] = uuid.uuid4().hex
+        except (OSError, ValueError, AttributeError, TypeError):
+            pass  # Invalid or missing config leaves the permission prompt disabled.
+    if command[1] == "--resume":
+        # A new process must not carry forward a blanket tool allow-list
+        # derived from a previous live prompt, even if its run ID survives.
+        command = list(command)
+        mode = len(command) - (6 if configured else 4)
+        if command[mode] != "--permission-mode":
+            raise ValueError("Unexpected Claude resume permission flags")
+        if command[mode + 1] == "bypassPermissions":
+            command[mode + 1] = "default"
+        if "--allowedTools" in command[5:mode]:
+            del command[command.index("--allowedTools", 5):mode]
+    return command
+
+
 def spawn_background_process(
     command: list[str],
     *,
@@ -807,8 +842,9 @@ def spawn_background_process(
     env: dict[str, str] | None = None,
 ) -> tuple[subprocess.Popen[str], Path]:
     ensure_parent(log_path)
-    handle = log_path.open("w", encoding="utf-8")
     child_env = dict(env) if env is not None else os.environ.copy()
+    command = _bind_claude_prompt(command, child_env)
+    handle = log_path.open("w", encoding="utf-8")
     for key in ("NOTIFY_SOCKET", "WATCHDOG_USEC", "WATCHDOG_PID"):
         child_env.pop(key, None)
     worker_unit = str(child_env.get("ORCH_WORKER_UNIT") or "").strip()
