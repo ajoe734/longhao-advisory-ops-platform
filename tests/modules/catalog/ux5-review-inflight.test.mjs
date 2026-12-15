@@ -96,7 +96,7 @@ test("same-turn double click calls the real workbench onReview once until settle
   assert.equal(calls.length, 1);
   pending.resolve();
   await until(() => !approve.disabled);
-  assert.equal(actions().querySelector('[role="status"]'), null);
+  assert.ok(!actions().querySelector('[role="status"]'));
 });
 
 test("an immediate conflicting click cannot reenter and a second record can finish independently", async t => {
@@ -131,7 +131,7 @@ test("an immediate conflicting click cannot reenter and a second record can fini
 test("rejected callbacks and synchronous throws release the row without claiming approval", async t => {
   const pending = Promise.withResolvers();
   let calls = 0;
-  const { actions, button, window } = mount(t, () => {
+  const { actions, button, window, render } = mount(t, () => {
     if (++calls === 1) return pending.promise;
     throw new Error("synthetic callback failure");
   });
@@ -139,13 +139,17 @@ test("rejected callbacks and synchronous throws release the row without claiming
   await until(() => button("退回補正").disabled);
   pending.reject(new Error("synthetic callback failure"));
   await until(() => actions().querySelector('[role="alert"]'));
-  assert.equal(actions().querySelector("button:disabled"), null);
+  assert.ok(!actions().querySelector("button:disabled"));
   assert.match(actions().textContent, /無法確認/);
   button("退回補正").click();
   await delay(0);
   assert.equal(calls, 2);
-  assert.equal(actions().querySelector("button:disabled"), null);
+  assert.ok(!actions().querySelector("button:disabled"));
   assert.doesNotMatch(window.document.body.textContent, /已核准|處理中|synthetic callback failure/);
+  render({ kind: "ready", value: [{ ...model, version: 5, allowed_actions: ["pause"] }] });
+  assert.doesNotMatch(actions().textContent, /無法確認/);
+  assert.ok(!button("法遵核准上架"));
+  assert.ok(!button("暫停上架").disabled);
 });
 
 test("a reload, revoked actions and denied access take precedence over a late settlement", async t => {
@@ -155,9 +159,9 @@ test("a reload, revoked actions and denied access take precedence over a late se
   const old = button("法遵核准上架");
   old.click();
   render({ kind: "loading" });
-  assert.equal(actions(), undefined);
+  assert.ok(!actions());
   render({ kind: "ready", value: [{ ...model, allowed_actions: ["request_changes"] }] });
-  assert.equal(button("法遵核准上架"), undefined);
+  assert.ok(!button("法遵核准上架"));
   assert.ok(button("退回補正").disabled);
   render({ kind: "ready", value: [{ ...model, allowed_actions: [] }] });
   assert.equal(actions().textContent, "");
@@ -168,7 +172,7 @@ test("a reload, revoked actions and denied access take precedence over a late se
   assert.equal(calls, 1);
   assert.match(window.document.body.textContent, /沒有此型錄工作區權限.*request-403/);
   assert.doesNotMatch(window.document.body.textContent, /合成模型甲|已核准|處理中/);
-  assert.equal(window.document.querySelector("button"), null);
+  assert.ok(!window.document.querySelector("button"));
 });
 
 test("unmount isolates a new workbench from the old callback's late rejection", async t => {
@@ -187,7 +191,7 @@ test("unmount isolates a new workbench from the old callback's late rejection", 
   await delay(0);
   assert.equal(calls, 2);
   assert.ok(button("法遵核准上架").disabled);
-  assert.equal(actions().querySelector('[role="alert"]'), null);
+  assert.ok(!actions().querySelector('[role="alert"]'));
   current.resolve();
   await until(() => !button("退回補正").disabled);
   assert.doesNotMatch(window.document.body.textContent, /已核准|處理中|無法確認/);
@@ -308,7 +312,7 @@ test("App double click sends one command and waits for the reloaded listing befo
   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath]);
   reload.resolve(listResponse(approved));
   await until(() => screen().textContent.includes("已核准上架"));
-  assert.equal(button("法遵核准上架"), undefined);
+  assert.ok(!button("法遵核准上架"));
   assert.ok(!button("退回補正").disabled);
   assert.equal(requests.length, 4);
 });
