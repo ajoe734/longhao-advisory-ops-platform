@@ -1701,7 +1701,7 @@ async function recovery(t, decision, authorization) {
       return url === reportUrl ? report() : auth();
     }
     state.gets.push(url);
-    const row = { contract_id: CONTRACT, version: state.version, status: "active", authorization_version: 1, scopes: AUTHORIZED.scopes };
+    const row = { contract_id: CONTRACT, version: state.version, status: state.status ?? "active", authorization_version: 1, scopes: AUTHORIZED.scopes };
     if (state.listFailure && [BASE, ownUrl].includes(url)) return failed("UNAVAILABLE", 503);
     if (url === BASE) return ok({ items: state.visible ? [row] : [], next_cursor: null });
     if (url === ownUrl) return ok({ items: state.rows ?? (state.own ? [row] : []), next_cursor: null,
@@ -2028,7 +2028,8 @@ test("PR131 R1 a pre-denial GET arriving after the new denial cannot restore det
 // Codex #163 fec6f3c after #131 441a8ee. Exercise the real entitlements
 // route and session store. Only the HTTP transport is simulated here.
 for (const status of [401, 403, 404]) {
-  const refuse = () => status === 404 ? denied() : failed("COMPANY_CAPABILITY_NOT_APPROVED", status);
+  const refuse = () => status === 404 ? denied()
+    : failed(status === 401 ? "AUTHENTICATION_REQUIRED" : "COMPANY_CAPABILITY_NOT_APPROVED", status);
   test("PR163 late report refusal keeps original request and hides same-version data " + status, async t => {
     let release;
     const s = await recovery(t, [lost, () => new Promise(resolve => { release = resolve; }), () => receipt(4)], []);
@@ -2101,6 +2102,8 @@ test("PR163 grant refusal cannot revive an earlier withdrawal", async t => {
   assert.doesNotMatch(document.body.textContent, /已撤回資料授權/);
   await click("重送原請求");
   assert.deepEqual(s.posts.slice(1), Array(3).fill(s.posts[1]));
+  assert.match(document.body.textContent, /版本 5 生效/);
+  assert.equal(button("重送原請求"), undefined);
 });
 
 for (const detail of [false, true]) test("PR163 obsolete active status after verified withdrawal detail=" + detail, async t => {
@@ -2110,13 +2113,17 @@ for (const detail of [false, true]) test("PR163 obsolete active status after ver
   await withdraw();
   assert.match(document.body.textContent, /已撤回資料授權/);
   s.detail = active;
+  s.own = false;
   await s.remount();
   if (detail) await openWorkspaceDetail();
   assert.doesNotMatch(document.body.textContent, /專屬投組可使用|決策 d1/);
   assert.ok(button("重新讀取最新版本"));
   s.version = 4;
-  s.detail = () => ok(workspace(4, WITHDRAWN, { status: "authorization_required" }));
+  s.status = "authorization_required";
+  s.detail = () => ok(workspace(4, WITHDRAWN, { status: s.status }));
   await click("重新讀取最新版本");
+  assert.match(document.body.textContent, /待會員確認資料用途/);
+  assert.doesNotMatch(document.body.textContent, restricted);
   assert.equal(button("重新讀取最新版本"), undefined);
 });
 
