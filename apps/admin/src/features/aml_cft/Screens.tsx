@@ -76,7 +76,9 @@ function matchesReceipt(command: CaseCommand, receipt: AmlCase | BusinessClearan
   return "decision" in receipt && receipt.decision === command.expectedDecision;
 }
 
-function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
+type CaseAuthority = Pick<AmlCase, "version" | "allowed_actions"> & { state?: AmlCase["state"] };
+
+function canReplay(item: CaseAuthority, command: CaseCommand) {
   // Resolved cases offer no new actions. The server still authorizes receipt lookup.
   return item.state === "cleared" || item.state === "rejected" || item.state === "closed"
     || isAllowed(item.allowed_actions, command.operation);
@@ -84,10 +86,10 @@ function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
 
 type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
 type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting"; value: CaseVersion }
-  | { kind: "incomplete"; value: CaseVersion }
-  | { kind: "unavailable"; replayAllowed: boolean; olderVersion?: number };
+  | { kind: "incomplete"; value: CaseVersion & { allowed_actions?: string[] } }
+  | { kind: "unavailable"; older?: CaseAuthority };
 type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
-type CaseMemory = { tenant?: string; floor: number; recovery?: Recovery };
+type CaseMemory = { tenant?: string; floor: number; authority?: CaseAuthority; recovery?: Recovery };
 
 // App retains identity objects across routes and memoizes the authorized fetcher
 // for a cookie session. No case data goes into browser storage.
@@ -107,7 +109,8 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
   const previews = snapshot.evidence_previews ?? (snapshot.restricted_evidence_ids?.length === 0 ? [] : undefined);
   if (!Array.isArray(actions) || !Array.isArray(screenings) || !Array.isArray(third_party_payments)
     || !Array.isArray(snapshot.allowed_actions) || !Array.isArray(snapshot.restricted_evidence_ids) || !Array.isArray(previews)) {
-    return { kind: "incomplete", value: { tenant_id, version } };
+    const allowed_actions = Array.isArray(snapshot.allowed_actions) ? snapshot.allowed_actions : undefined;
+    return { kind: "incomplete", value: { tenant_id, version, allowed_actions } };
   }
   const value: AmlCaseInvestigation = {
     ...snapshot, actions, screenings, third_party_payments, evidence_previews: previews,
@@ -119,7 +122,7 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
     || previews.length || value.restricted_evidence_ids.length)) return { kind: "denied" };
   // An authorized lookup of the original key remains possible on a lagging read.
   if (recovery?.kind === "unknown") {
-    if (version < floor) return { kind: "unavailable", olderVersion: version, replayAllowed: canReplay(value, recovery.command) };
+    if (version < floor) return { kind: "unavailable", older: { version, state: value.state, allowed_actions: value.allowed_actions } };
     return { kind: "ready", value };
   }
   if (!recovery) return version < floor ? { kind: "waiting", value: { tenant_id, version } } : { kind: "ready", value };
@@ -178,15 +181,28 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     if (state.kind === "ready" || state.kind === "stale" || state.kind === "waiting" || state.kind === "incomplete") {
       if (!state.value.tenant_id || (state.kind === "ready" && !hasSubject(state.value))) return;
       memory.tenant = state.value.tenant_id;
-      noteVersion(state.value.version);
+      const { version } = state.value;
+      const previous = memory.authority;
+      // Commit only live reads. Partial details can narrow permissions, never restore them.
+      if (version >= memory.floor && version >= (previous?.version ?? 0)) {
+        if (state.kind === "ready" || state.kind === "stale") {
+          memory.authority = { version, state: state.value.state, allowed_actions: state.value.allowed_actions };
+        } else if (state.kind === "incomplete" && state.value.allowed_actions) {
+          const allowed = state.value.allowed_actions;
+          memory.authority = { version, state: undefined,
+            allowed_actions: previous?.allowed_actions.filter(action => allowed.includes(action)) ?? [] };
+        }
+      }
+      noteVersion(version);
     }
     if (state.kind === "error" && state.problem.status === 412) noteVersion(state.problem.current_version);
     if (state.kind === "conflict") noteVersion(state.currentVersion);
   }, [state, memory, noteVersion]);
   const missingSubject = state.kind === "ready" && !hasSubject(state.value);
   const retry = (state.kind === "ready" || state.kind === "unavailable") && recovery?.kind === "unknown" ? recovery.command : null;
-  const replayAllowed = state.kind === "unavailable" ? state.replayAllowed
-    : state.kind === "ready" && !!retry && canReplay(state.value, retry);
+  const replayAllowed = !!retry && (state.kind === "ready" ? canReplay(state.value, retry)
+    : state.kind === "unavailable" && !!memory.authority && canReplay(memory.authority, retry)
+      && (!state.older || canReplay(state.older, retry)));
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
     if (!id || pending) return;
@@ -211,7 +227,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         setState({ ...recovery, currentVersion: known > recovery.value.version ? known : null });
       }
       // Drop the snapshot, including previews. Keep only access to the original request.
-      if (retry) return setState({ kind: "unavailable", replayAllowed });
+      if (retry) return setState({ kind: "unavailable", older: state.kind === "unavailable" ? state.older : undefined });
       setReadError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
         : "重讀案件失敗，原請求仍待查。請稍後再查。");
     } finally {
@@ -320,7 +336,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     {state.kind === "unavailable" ? <section className="m04-panel m04-stack">
       <h1>案件 {id}</h1>
       <p role="alert">
-        {state.olderVersion ? `查原僅取得舊版（版本 ${state.olderVersion}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
+        {state.older ? `查原僅取得舊版（版本 ${state.older.version}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
         原請求仍待查，請稍後再查。
       </p>
     </section> : state.kind === "incomplete" ? <div role="alert">
