@@ -4,6 +4,31 @@
 
 ## PR #159 獨審退修與本輪驗證
 
+### 2026-12-15 第三組觸發條件
+
+Codex 獨審 PR #159 退回 `40d4f31f104961a6fa7c5eb9d86e218dc292c8e8`，generation `43089d2d1e9343979758517bbdb40210`。Codex2 在原分支 `codex2/ux5-aml-dev` 續修。merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含指定 e309951，fetch 後 origin/dev 為 `dd11fe58e77778240cc093e7c769a619aa285a19`，無六檔重疊。修前只補測試至 `7d9ce04531ef9d7feee70b76138de956fe9391fc`，修後程式與測試為 `92c12b66c47507604d7846ab5c2232eefac102f2`。其後只改本文件，完整候選 SHA 與同版重跑結果見本卡 handoff。
+
+| 退修觸發與驗收 | 正式路徑與修正邊界 | 原版重現 → 修後結果 |
+| --- | --- | --- |
+| 1 受限預覽與重授權 | `service.py` 的 restricted_preview 由當次 GET 決定。`Screens.tsx` 的 CaseCommand、sessions 僅留比較用的租戶、版號、風險與紀錄筆數，待查另留原命令。衝突期間沿用工作台面板與重載控制，停止向 AmlCaseDetail 傳舊快照 | #21 原 v3 於 412 指明 v5 後讀取 403，切案返回仍 403，再返回 v4 無預覽卻出現舊文字 → 拒絕時隱藏，v4 無預覽、不可確認，v5 僅見新預覽且無權操作。84fa0affb34fb616f321e214c52442217741c545 窄測 3/3 |
+| 2 412 缺省或 null | OpenAPI Error412 → Problem 的 current_version 可缺省或為 null。`api.ts` FetchM04Api.read 保留 HTTP 412，`viewState.ts` failedState 依狀態判斷，AmlCaseScreen.submit、checkedCase 要求高於原版本，有已知新版時亦須達到該版 | #22–27 原首送可再發第二筆、失聯重播後可再發第三筆，明示 v4 對照通過 → 未知版顯示待重讀，v3 不開放重播或新作業，單次上傳。v4 比較確認才可另填理由並以 If-Match 4 新送。ccbe46689445cb7765364e33561ab01253334dec 窄測 8/8 |
+| 3 切案版本倒退與遲到隔離 | App.tsx 依身分與位置重掛 UI-10。Screens.tsx 在 useLayoutEffect 僅以本次掛載已驗同案同租戶的 ready、stale 提升待查或衝突的最高版號 | #28 先見 v6 未確認，再返回 v4 原可確認。#29 核決待查見 v6，切案回 v4 重播遇空本文 412 亦可確認舊版。#30 已卸載讀取遲到 v9 對照。以最終測試跑 ccbe466 程式為 1 過 2 敗 → 92c12b6 三例通過，前兩例阻擋 v4，第三例仍可比較有效 v4 |
+| 原卡接回及前輪回歸 | UI-10 正式 main.tsx → App → AmlCaseScreen，Vite 記憶體建置及 jsdom，僅 HTTP 合成。Python 沿用 test_ux5_case_recovery.py 的合成平台與正式命令路徑 | #1–20 全過，含失聯重讀失敗、舊版、原鍵與證據、422、拒絕、身分切換、遲到結果。Python 調查與核決重播各只新增一筆。下節保留前輪逐項證據 |
+
+Node 22.23.5、Python 3.12.3。隔離工作樹原共用 node_modules 連結缺 jsdom，沿用下節 npm install 命令本地安裝 67 套件，exit 0，未改 lockfile。首次修前斷言輸出整個 DOM 節點過大而中止，改比對文字並等待 POST 畫面更新後重跑，以 7d9ce04 為重現依據。
+
+| 命令 | 結果 |
+| --- | --- |
+| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 7d9ce04 原程式 22 過 6 敗，exit 1。92c12b6 加入核決與遲到對照後 30/30，exit 0 |
+| 上述 node --test 在檔名前依序加入 `--test-name-pattern='conflict re-entry after\|first 412\|412 after'`、`--test-name-pattern='412'`、`--test-name-pattern='highest\|late conflict'` | 各修正點分別 3、8、3 過，exit 0。第三組修前 exit 1 |
+| `PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider tests/modules/aml_cft/` | 92c12b6 54/54，exit 0 |
+| `PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider qa/test_ux_v4_aml.py` | 92c12b6 4/4，exit 0。兩組各有 OpenTelemetry 與 TestClient 棄用警告 |
+| `npm run build --prefix apps/admin`、`git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD` | 92c12b6 皆 exit 0，Vite 主檔 784.21 kB 警告 |
+
+以上完整套件零跳過。此次只改前端三檔、本目錄 Node 測試及本文件。沿用既有 API、事件、資料型別及資料庫，無 migration 或新政策設定。未跑 PG、真實瀏覽器或外部驗收，VM 不啟服務。BIZ-AML-01 與母卡 UX5-AML 原驗收不變。新候選待 Codex 獨審、GitHub bus CI 及合併。
+
+### 前輪退修 368bf9e
+
 2026-12-15，Codex 獨審退回 `368bf9ed44fc3db1d10b4d5d93f17524126b4128`。Codex2 沿用 `codex2/ux5-aml-dev`，merge base 為 `4fa14736e32f7537b57f834c35e5d3409b93de8e`，含指定基準 e309951。fetch 時 origin/dev 為 `dd11fe58e77778240cc093e7c769a619aa285a19`，前進的提交未改本卡六檔，保留已發布歷史。修前測試點 `947f7ccc6d3c3caff22020b10b463687ef2413ac`，第一組修正 `1bd8adc2b1db731907e8e4efa107abd75637a994`，修後程式與測試 `1a0bfdb6da2cf57123b9487f926bbc578267985d`。其後僅本文件，含文件的完整候選 SHA 及重跑結果以 UX5-AML-DEV handoff 為準。下方舊輪的掛載限制及推送缺件已由本節取代。
 
 | 退修與驗收 | 正式呼叫與修正邊界 | 退修版實測 → 修後實測 |
