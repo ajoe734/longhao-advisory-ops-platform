@@ -2299,3 +2299,123 @@ test("R2 main list 401 revokes both summaries until fresh reads", async t => {
   assert.equal(button("撤回這筆授權").disabled, false);
   assert.deepEqual(s.posts, []);
 });
+
+// PR #163, Codex review of 3888809 after fc05749. The self list has
+// independent ownership checks, even when company approval is missing.
+for (const access of ["disabled", "moved", "unavailable", "company"]) {
+  test("R4 report refusal rechecks self access: " + access, async t => {
+    const refuse = access === "moved" ? denied : () => failed("COMPANY_CAPABILITY_NOT_APPROVED", 403);
+    const s = await recovery(t, [lost, refuse, () => receipt(4)], [() => receipt(5)]);
+    await openWorkspaceDetail();
+    await click("送出本人回報");
+    s.version = 4;
+    await click("返回契約清單");
+    await click("撤回這筆授權");
+    assert.ok(button("確認撤回資料授權"));
+    s.gets.length = 0;
+    if (access === "moved") s.own = s.visible = false;
+    else s.mainRead = refuse;
+    if (access === "disabled") s.ownRead = () => failed("MEMBER_ACTION_FORBIDDEN", 403);
+    if (access === "unavailable") s.ownRead = () => failed("UNAVAILABLE", 503);
+    await click("重送原請求");
+    assert.ok(s.gets.includes(ownUrl));
+    assert.ok(!s.gets.includes(detailUrl));
+    assert.equal(button("確認撤回資料授權"), undefined);
+    assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+    if (access === "company") {
+      await withdraw();
+      checkPost(s.posts[2], authUrl, 4, withdrawalBody);
+      assert.ok(!s.gets.includes(detailUrl));
+      return;
+    }
+    assert.doesNotMatch(document.body.textContent, /授權第|撤回這筆授權|專屬投組分析/);
+    s.mainRead = s.ownRead = undefined;
+    s.own = s.visible = true;
+    await click("重送原請求");
+    assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+    assert.equal(button("確認撤回資料授權"), undefined);
+    assert.equal(button("撤回這筆授權").disabled, false);
+  });
+}
+
+test("R4 pre-refusal self read cannot restore a removed authorization", async t => {
+  let release;
+  const s = await recovery(t, [lost, denied], []);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.ownRead = () => new Promise(resolve => { release = resolve; });
+  await click("返回契約清單");
+  s.ownRead = undefined;
+  s.own = s.visible = false;
+  await click("重送原請求");
+  await act(async () => release(ok({ items: [
+    { contract_id: CONTRACT, version: 4, authorization_version: 1, scopes: AUTHORIZED.scopes },
+  ], next_cursor: null })));
+  assert.doesNotMatch(document.body.textContent, /授權第|撤回這筆授權/);
+  assert.ok(button("重送原請求"));
+});
+
+test("R5 lost reporting revocation keeps analysis and independent withdrawal", async t => {
+  const s = await recovery(t, [], [lost, () => receipt(4)]);
+  const both = { ...AUTHORIZED, scopes: [...AUTHORIZED.scopes, "member_execution_reporting"] };
+  s.rows = [{ contract_id: CONTRACT, version: 3, authorization_version: 1, scopes: both.scopes }];
+  s.detail = () => ok(workspace(3, both, {
+    portfolio: portfolioRef(), decisions: [{ decision_id: "d1" }],
+    allowed_actions: ["set_member_portfolio_authorization", "report_member_portfolio_adoption"],
+  }));
+  await openWorkspaceDetail();
+  const checkbox = () => find('#ux4-12 input[type="checkbox"]');
+  assert.equal(checkbox().checked, true);
+  await act(async () => checkbox().click());
+  await click("確認授權用途");
+  checkPost(s.posts[0], authUrl, 3, { ...withdrawalBody, scopes: AUTHORIZED.scopes, policy_sha256: "a".repeat(64) });
+  await click("重讀資料");
+  assert.match(document.body.textContent, /會員執行回報待核對/);
+  assert.equal(checkbox().checked, false);
+  assert.ok(button("送出本人回報").disabled);
+  assert.match(document.body.textContent, /會員持倉來源/);
+  await click("返回契約清單");
+  assert.match(document.body.textContent, /專屬投組分析、會員執行回報待核對/);
+  assert.equal(button("撤回這筆授權").disabled, false);
+  assert.equal(button("確認撤回資料授權"), undefined);
+  s.version = 4;
+  s.rows = undefined;
+  await click("重送原請求");
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+  assert.doesNotMatch(document.body.textContent, /會員執行回報待核對/);
+});
+
+for (const access of ["owned", "empty", "refused"]) {
+  test("R6 stale empty self page can be rechecked after regrant: " + access, async t => {
+    const s = await recovery(t, [], [lost, () => receipt(4)]);
+    await withdraw();
+    s.version = 4;
+    s.own = false;
+    s.detail = () => ok(workspace(4, WITHDRAWN));
+    await openWorkspaceDetail();
+    await click("返回契約清單");
+    s.listFailure = true;
+    await click("重送原請求");
+    s.listFailure = false;
+    s.detail = () => ok(workspace(5, { ...AUTHORIZED, version: 3 }));
+    await s.remount();
+    assert.match(document.body.textContent, /目前已有新的授權/);
+    assert.doesNotMatch(document.body.textContent, /目前沒有可撤回/);
+    assert.equal(button("撤回這筆授權"), undefined);
+    s.version = 5;
+    if (access === "owned") s.rows = [{ contract_id: CONTRACT, version: 5, authorization_version: 3, scopes: AUTHORIZED.scopes }];
+    if (access === "refused") s.ownRead = () => failed("MEMBER_ACTION_FORBIDDEN", 403);
+    await click("重新讀取最新版本");
+    s.gets.length = 0;
+    await click("重新讀取本人授權");
+    assert.deepEqual(s.gets, [ownUrl]);
+    if (access === "owned") {
+      assert.match(document.body.textContent, /授權第 3 版/);
+      assert.equal(button("撤回這筆授權").disabled, false);
+    } else {
+      assert.equal(button("撤回這筆授權"), undefined);
+      assert.match(document.body.textContent, access === "empty" ? /清單未列出可撤回/ : /無法讀取授權/);
+    }
+    assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+  });
+}
