@@ -87,7 +87,7 @@ async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
   };
 }
 
-test("a lost investigation response survives a stale reread and a failed reread; only a matching history entry releases the key", async t => {
+test("a lost investigation response survives a stale reread and a failed reread; even matching history cannot release the key", async t => {
   const caseId = "lost-1";
   let visible = baseCase(caseId);
   let committed = null;
@@ -97,7 +97,7 @@ test("a lost investigation response survives a stale reread and a failed reread;
       getCount += 1;
       if (getCount <= 2) return Response.json(visible); // initial load + one stale reread
       if (getCount === 3) throw new TypeError("read failed");
-      return Response.json(committed); // confirmed on the third reread
+      return Response.json(committed); // history visible on third reread
     }
     const body = JSON.parse(request.body);
     committed = { ...visible, version: visible.version + 1, actions: [
@@ -126,11 +126,11 @@ test("a lost investigation response survives a stale reread and a failed reread;
   assert.ok(button("查原案件") && button("重送原請求"), "a failed reread must not release the lock");
   assert.equal(posts().length, 1);
 
-  button("查原案件").click(); // reread #3: confirms the committed action
-  await until(() => /已查明原請求完成/.test(text()));
-  assert.ok(!button("查原案件") && !button("重送原請求"), "a confirmed reread releases the lock");
-  assert.equal(posts().length, 1, "confirmation must never resend or duplicate the original command");
-  assert.ok(!button("送出調查作業").disabled, "the form is usable again once resolved");
+  button("查原案件").click(); // reread #3: shows the committed action
+  await until(() => find(".m04-timeline"));
+  assert.ok(button("查原案件") && button("重送原請求"));
+  assert.equal(posts().length, 1);
+  assert.ok(button("送出調查作業").disabled);
   const timeline = find(".m04-timeline");
   assert.equal(timeline.querySelectorAll("li").length, 1, "the committed action must appear exactly once");
   assert.equal(requests.filter(r => r.method === "GET").length, 4);
@@ -184,6 +184,7 @@ test("a confirmed command releases the key so a distinct new command can use a f
     if (request.method === "GET") return Response.json(committed ?? visible);
     postCount += 1;
     const body = JSON.parse(request.body);
+    if (postCount === 2) return Response.json(committed, { headers: { "Idempotency-Replayed": "true" } });
     const nextActions = [...(committed ?? visible).actions, { id: `action-${postCount}`, actor_id: "officer",
       action: body.action, reason_code: body.reason_code, occurred_at: "2026-12-15T05:20:00Z",
       note_asset_id: body.restricted_note_asset_id }];
@@ -199,16 +200,18 @@ test("a confirmed command releases the key so a distinct new command can use a f
   await until(() => button("查原案件"));
 
   button("查原案件").click();
-  await until(() => /已查明原請求完成/.test(text()));
-  assert.equal(posts().length, 1);
+  await until(() => /原請求結果仍未確認/.test(text()));
+  button("重送原請求").click();
+  await until(() => text().includes("作業已記錄") && button("送出調查作業") && !button("送出調查作業").disabled);
+  assert.equal(posts()[0].headers.get("Idempotency-Key"), posts()[1].headers.get("Idempotency-Key"));
 
   chooseInvestigation("record_investigation");
   fillReason("第二次合成理由");
   button("送出調查作業").click();
-  await until(() => text().includes("作業已記錄"));
+  await until(() => posts().length === 3 && text().includes("作業已記錄"));
 
-  assert.equal(posts().length, 2);
-  assert.notEqual(posts()[0].headers.get("Idempotency-Key"), posts()[1].headers.get("Idempotency-Key"));
+  assert.equal(posts().length, 3);
+  assert.notEqual(posts()[0].headers.get("Idempotency-Key"), posts()[2].headers.get("Idempotency-Key"));
   assert.equal(evidencePosts().length, 2, "a genuinely new intent uploads its own evidence");
   await until(() => find(".m04-timeline").querySelectorAll("li").length === 2);
   assert.match(text(), /移交主管/);
@@ -317,4 +320,54 @@ test("review replay preserves the full request after a risk change", async t => 
   assert.equal(JSON.parse(commands[0].body).risk_level, "standard");
   assert.deepEqual(commands, [commands[0], commands[0]]);
   assert.equal(ui.evidencePosts().length, 1);
+});
+
+test("412 after an unknown result compares the submitted snapshot and blocks stale commands", async t => {
+  let version = 3;
+  const ui = await mount(t, request => {
+    if (request.method === "GET") return Response.json(baseCase("case-1", { version }));
+    if (version === 3) {
+      version = 4;
+      throw new TypeError("response lost");
+    }
+    return Response.json({ status: 412, code: "stale_version", current_version: 4 }, { status: 412 });
+  });
+  await until(() => ui.find("input"));
+  ui.fillReason("合成比較");
+  ui.button("送出調查作業").click();
+  await until(() => ui.button("查原案件"));
+  ui.button("查原案件").click();
+  await until(() => ui.text().includes("版本 4"));
+  ui.button("重送原請求").click();
+  await until(() => ui.button("重載並檢視差異"));
+  assert.match(ui.text(), /版本 3.*目前版本：4/);
+  assert.ok(!ui.button("重送原請求") && !ui.button("送出調查作業"));
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.text().includes("版本 4"));
+  assert.equal(ui.posts().length, 2);
+});
+
+test("identity switch isolates a late restricted result on the same case", async t => {
+  const late = Promise.withResolvers();
+  let reads = 0;
+  const ui = await mount(t, request => {
+    if (request.method !== "GET") throw new TypeError("response lost");
+    if (++reads === 2) return late.promise;
+    return Response.json(baseCase("case-1", { version: reads === 1 ? 3 : 9 }));
+  });
+  await until(() => ui.find("input"));
+  ui.fillReason("PRIVATE-REASON");
+  ui.button("送出調查作業").click();
+  await until(() => ui.button("查原案件"));
+  ui.button("查原案件").click();
+  await until(() => reads === 2);
+  const select = ui.window.document.querySelector(".identity select");
+  select.value = "supervisor";
+  select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+  await until(() => ui.text().includes("版本 9"));
+  late.resolve(Response.json(baseCase("case-1", { application_id: "PRIVATE-LATE" })));
+  await delay(30);
+  assert.match(ui.text(), /版本 9/);
+  assert.doesNotMatch(ui.text(), /PRIVATE-LATE|重送原請求|查原案件/);
+  assert.equal(ui.find("input").value, "");
 });

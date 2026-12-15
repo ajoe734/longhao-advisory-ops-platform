@@ -53,19 +53,9 @@ function RestrictedQueue({ api }: { api: FetchM04Api }) {
 }
 
 type CaseCommand = {
-  version: number;
-  scope: "investigation" | "review";
-  kind: InvestigationAction | ReviewAction;
-  reason: string;
-  key: string;
-  evidence?: string;
+  readonly original: AmlCaseInvestigation;
+  readonly send: () => Promise<unknown>;
 };
-
-// decide_aml_case records its own action trail under a derived code (service.py's
-// action_code), distinct from add_aml_case_action's raw action values.
-function expectedActionCode(command: CaseCommand): string {
-  return command.scope === "review" ? `decision_${command.kind}` : command.kind;
-}
 
 export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
@@ -87,30 +77,16 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
     setError(null);
     reload();
   };
-  // Re-reading while a command's result is unknown must not assume success from a
-  // version bump alone (another officer can advance the case too), and must not
-  // assume failure from a stale or failed read either. Only a matching action in
-  // the case's own history - the same evidence asset recorded under the expected
-  // action code - resolves the pending command; anything else keeps the original
-  // key available via "重送原請求" instead of unlocking a fresh one.
+  // GET exposes case history without a command identifier. Even an identical
+  // action and evidence can belong to another request. Only POST has a receipt.
   const queryOriginal = async () => {
     if (!id || pending || !retry.current) return;
-    const command = retry.current;
     setPending(true);
     setError(null);
     try {
-      const result = await api.getCase(id);
-      const value = result.value;
-      const confirmed = value.version > command.version && value.actions.some((row) =>
-        row.note_asset_id === command.evidence && row.action === expectedActionCode(command));
+      const { value } = await api.getCase(id);
       setState({ kind: "ready", value });
-      if (confirmed) {
-        retry.current = null;
-        setUncertain(false);
-        setMessage("已查明原請求完成，案件紀錄已更新。");
-      } else {
-        setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
-      }
+      setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
     } catch (failure) {
       if (failure instanceof M04ApiError && (failure.problem.status === 403 || failure.problem.status === 404)) {
         setState({ kind: "denied", correlationId: failure.problem.correlation_id });
@@ -130,22 +106,11 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
     setError(null);
     setMessage("");
     try {
-      command.evidence ??= await attachSyntheticEvidence(fetcher, "AML 合成作業證據", "aml_restricted");
-      const etag = `"${command.version}"`;
-      if (command.scope === "investigation") {
-        await api.addCaseAction(id, etag, {
-          action: command.kind, reason_code: command.reason, restricted_note_asset_id: command.evidence,
-        }, command.key);
-      } else {
-        await api.decideCase(id, etag, {
-          decision: command.kind, risk_level: command.kind === "deny" ? "high" : state.value.risk_level,
-          reason_code: command.reason, restricted_evidence_ids: [command.evidence],
-        }, command.key);
-      }
+      await command.send();
       setMessage("作業已記錄。");
       refresh();
     } catch (failure) {
-      const reason = failedState(failure, state.value);
+      const reason = failedState(failure, command.original);
       if (reason.kind === "conflict" || reason.kind === "denied") {
         setState(reason);
         retry.current = null;
@@ -162,9 +127,31 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
       setPending(false);
     }
   };
-  const act = (scope: CaseCommand["scope"], kind: CaseCommand["kind"], reason: string) => {
-    if (state.kind === "ready" && !retry.current) {
-      void submit({ scope, kind, reason, version: state.value.version, key: idempotencyKey("aml_case") });
+  const act = async (scope: "investigation" | "review", kind: InvestigationAction | ReviewAction, reason: string) => {
+    if (!id || pending || state.kind !== "ready" || retry.current) return;
+    const original = state.value;
+    const etag = `"${original.version}"`;
+    const key = idempotencyKey("aml_case");
+    setPending(true);
+    setMessage("");
+    setError(null);
+    let evidence: string;
+    try {
+      evidence = await attachSyntheticEvidence(fetcher, "AML 合成作業證據", "aml_restricted");
+    } catch {
+      setPending(false);
+      setError("證據上傳失敗，尚未送出案件作業。請重試。");
+      return;
+    }
+    if (scope === "investigation") {
+      const body = { action: kind, reason_code: reason, restricted_note_asset_id: evidence };
+      await submit({ original, send: () => api.addCaseAction(id, etag, body, key) });
+    } else {
+      const body = {
+        decision: kind, risk_level: kind === "deny" ? "high" : original.risk_level,
+        reason_code: reason, restricted_evidence_ids: [evidence],
+      };
+      await submit({ original, send: () => api.decideCase(id, etag, body, key) });
     }
   };
   return <div className="m04-stack">

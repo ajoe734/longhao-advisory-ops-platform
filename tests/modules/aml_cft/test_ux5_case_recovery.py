@@ -3,9 +3,7 @@ in Screens.tsx) depends on: resubmitting an add_aml_case_action/decide_aml_case
 command with the SAME Idempotency-Key always replays the committed outcome,
 even against a stale If-Match version, while a DIFFERENT key for what looks
 like the same intent is a genuinely new command with its own action record.
-The case's own action trail exposes the restricted_note_asset_id and action
-code the UI needs to correlate a lost response against the case it actually
-produced, instead of inferring success from a version bump alone.
+History has no command key. Only the original POST receipt confirms success.
 """
 from uuid import uuid4
 
@@ -69,7 +67,7 @@ def test_a_different_key_for_the_same_intent_is_a_genuinely_new_command_not_a_re
     assert first.etag == f'"{version + 1}"'
 
     # The UI must never do this unless it has confirmed the first command's
-    # fate from the case's own history: the server has no way to tell this
+    # fate from the original receipt: the server has no way to tell this
     # apart from a legitimate second, distinct investigation action.
     second = s.call("aml-officer", "POST", f"{path}/actions", _investigation_body(second_asset.asset_id),
                      etag=f'"{version + 1}"')
@@ -107,7 +105,13 @@ def test_decision_actions_are_recorded_under_their_own_code_alongside_investigat
     decision_key = f"ui-decide:{uuid4()}"
     decision_body = {"decision": "approve", "risk_level": "standard", "reason_code": "synthetic_approve",
                       "restricted_evidence_ids": [decision_asset.asset_id]}
-    _raw_post(s, "aml-supervisor", f"{path}/decision", decision_body, version=decide_version, key=decision_key)
+    denied = _raw_post(s, "aml-officer", f"{path}/decision", decision_body, version=decide_version, key=decision_key)
+    assert denied.status_code == 403
+    committed = _raw_post(s, "aml-supervisor", f"{path}/decision", decision_body, version=decide_version, key=decision_key)
+    assert committed.status_code == 200
+    changed = _raw_post(s, "aml-supervisor", f"{path}/decision", {**decision_body, "risk_level": "high"},
+                        version=decide_version, key=decision_key)
+    assert changed.status_code == 409 and changed.json()["code"] == "idempotency_conflict"
     replay = _raw_post(s, "aml-supervisor", f"{path}/decision", decision_body, version=decide_version, key=decision_key)
     assert replay.status_code == 200
     assert replay.headers["Idempotency-Replayed"] == "true"
@@ -117,3 +121,10 @@ def test_decision_actions_are_recorded_under_their_own_code_alongside_investigat
     assert len(current["actions"]) == 2
     assert actions["escalate"]["note_asset_id"] == investigate_asset.asset_id
     assert actions["decision_approve"]["note_asset_id"] == decision_asset.asset_id
+    assert replay.json() == committed.json()
+    assert current["version"] == decide_version + 1
+    assert actions["escalate"]["actor_id"] != actions["decision_approve"]["actor_id"]
+    summary = s.call("sales", "GET", f"/aml/check-statuses?application_id={current['application_id']}").body
+    assert summary["items"][0]["status"] == "approved"
+    for restricted in (case_id, investigate_asset.asset_id, decision_asset.asset_id, "synthetic_approve"):
+        assert restricted not in str(summary)
