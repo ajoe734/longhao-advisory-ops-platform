@@ -4,7 +4,7 @@
 
 ## 重現與定位
 
-- 分支 `claude2/ux5-aml-dev`，分支點 `origin/dev` 為 `e30995121f12a34a587e9f1f2928d035939f2f3d`（task brief 指定的最小基準），本輪工作時已快轉合併至 `1b83e503bc39a4fc10c958fd936747ad94381d8d`（UX5-COMPLIANCE-DEV、UX5-PROFILE-DEV-2 等不相關任務，均未觸及 `apps/admin/src/features/aml_cft/` 或 `tests/modules/aml_cft/`）。
+- 分支 `claude2/ux5-aml-dev`，分支點 `origin/dev` 為 `e30995121f12a34a587e9f1f2928d035939f2f3d`（task brief 指定的最小基準）。本輪重新喚醒後，以 `git merge origin/dev` 合併至 `origin/dev` 當時 HEAD `b0916bc4386994337d701b884f18cc14f3e58913`（merge commit `3806a85d6072f968a03d0d627a5379b543e6d909`），無檔案衝突；新納入 `d195250`（UX5-PEOPLE-DEV）、`884c89b`（UX5-OPS-DEV）、`3459564`／`2f09e20`（ORCH-LIVE-QUOTA-RECOVERY-1215）、`b0916bc`（UX5-UAT-DEV）等不相關任務，均未觸及 `apps/admin/src/features/aml_cft/` 或 `tests/modules/aml_cft/`。
 - 缺口位於 `apps/admin/src/features/aml_cft/Screens.tsx` 的 `AmlCaseScreen`：原 `submit()` 在回應遺失（網路中斷或對方逾時）時設 `uncertain=true` 並保留 `retry.current`（含原 Idempotency-Key、版本、證據與理由）。但「重讀案件」按鈕原本直接呼叫 `refresh()`，不論查原 GET 成功、失敗、或回傳舊版本（版本未前進），都無條件先 `retry.current = null; setUncertain(false)` 再查詢——查原本身不能判斷原命令是否已生效，就先把鎖解掉，允許 `act()` 立刻用全新 Idempotency-Key 再送一次同一操作，對 `add_aml_case_action`／`decide_aml_case` 產生第二筆調查或裁決事實。
 - 後端（`apps/api/src/modules/aml_cft/service.py` 的 `_run_command`）在比對版本（CAS）之前先查 idempotency receipt：同鍵重送一律回放原結果，不受目前版本影響；但不同鍵一律視為全新命令，各自落地一筆 `case_actions`。前端查原的判斷邊界因此完全落在 UI，後端無法替代。
 
@@ -53,5 +53,24 @@
 | `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_aml.py` | 4 通過 | 0 |
 
 兩組 pytest 均有既存的 Starlette TestClient／httpx 棄用警告，與本次改動無關。Node 測試以 Vite 在記憶體中打包正式 `src/main.tsx` 後交 jsdom 執行，僅替換 `/health`、`/internal/platform/dev-identities`、`/internal/platform/world/assets` 與 `/api/v1/aml/cases/*` 的 HTTP 邊界；表單、授權標頭、Idempotency-Key／If-Match 組裝與 `AmlCaseScreen`／`AmlCaseDetail`／`AmlWorkbench` 元件均為正式程式碼，未另造替身元件。版面、實際瀏覽器 1440×900、真實 AML provider 與外部服務結果另驗，本次 VM 未啟動瀏覽器或預覽伺服器。
+
+### 合併 origin/dev 後重跑（HEAD `3806a85d6072f968a03d0d627a5379b543e6d909`）
+
+程式碼本身不變，僅合併上述不相關任務後於乾淨 isolated worktree 重跑專項檢查，確認合併未影響本卡範圍。
+
+| 指令 | 結果 | 退出碼 |
+| --- | --- | --- |
+| `npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --no-package-lock --prefer-offline --fetch-retries=1` | 安裝 67 個套件 | 0 |
+| `npx tsc -b`（`apps/admin`） | 無錯誤 | 0 |
+| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 5 通過，0 跳過 | 0 |
+| `npm run build --prefix apps/admin` | tsc 與 Vite 通過，207 個模組 | 0 |
+| `node --test apps/admin/tests/foundation.test.mjs` | 95 通過，0 跳過 | 0 |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/aml_cft/` | 54 通過（含本卡新增 4 例） | 0 |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_aml.py` | 4 通過 | 0 |
+
+### 推送缺件（本輪未解除）
+
+- `git push origin claude2/ux5-aml-dev`（含 dry-run）持續回 `fatal: could not read Username for 'https://github.com': No such device or address`；本 worker session 無 GitHub 推送憑證，與前兩輪喚醒的紀錄一致。
+- 依 task brief 指示：不讀取、更換或補設憑證，不重複嘗試推送；本機已完成之改動（含合併與本輪驗證）維持於分支 `claude2/ux5-aml-dev` 本機提交，尚未可供 `handoff` 鎖定候選，待 Supervisor／平台提供推送管道後再行確認同一 SHA。
 
 `python3 scripts/validate_contracts.py` 本次 `NOT_RUN`：本機 venv 缺 `openapi_spec_validator`（`requirements-dev.txt` 項目之一，未安裝）。本卡未改 `api/openapi.yaml`、`events/registry.json` 或任何 API 契約，純屬前端畫面行為修正，故未另行安裝依賴補跑；留待整合者在有該套件的環境核對。
