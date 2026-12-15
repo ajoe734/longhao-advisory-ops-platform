@@ -20,8 +20,12 @@
      （`codex-20261215T072113Z-1ec32399`：快照/版本不符、成本未知仍列數字、測試固件不符 OpenAPI）。
   2. 修正後候選 `0e160bec532d011d43b340f23b9b494c16aae548`（整合基準含 `8c74b30`/`b0916bc`/`2f09e20`/
      `3459564`/`884c89b`）經 Codex 第二輪獨審 `reopen` 退修（`codex-20261215T101430Z-12724eff`：分層完整性
-     判斷缺口、下鑽分層與回應不符、延遲操作證據不足、evidence.md 目錄授權敘述）。本文件接續記錄
-     第二輪四項 finding 的修正與驗證；UC-21-H/S21.4 逐項對照表沿用前版第一輪結論並補上本輪新增的
+     判斷缺口、下鑽分層與回應不符、延遲操作證據不足、evidence.md 目錄授權敘述）。
+  3. 修正後候選 `514d3390afad3a368266849f5955f57901c3b4e5`（整合基準
+     `ff4ebf14543d1a4a47b88b1948778c2066dab16b`）經 Codex 第三輪獨審 `reopen` 退修
+     （`codex-20261215T111547Z-e65ea1a9`：前輪 finding 1 的分層成本缺漏連續兩輪退修未消除、
+     DrillRecords 未核對 `record.at`／`sources[].at` 與查詢期間或快照是否一致）。本文件接續記錄
+     第三輪兩項 finding 的修正與驗證；UC-21-H/S21.4 逐項對照表沿用前版第一輪結論並補上先前新增的
      步驟 01／04／05 與預測/實現欄位更正（見下表）。
 
 ## Codex 第一輪退修 finding 逐項修正（候選 `79bdc977`→`0e160be`）
@@ -40,6 +44,34 @@
 | 2. 指定分層下鑽卻收到另一分層的回應（沿用 finance-operator／guided_member，`DrillRecords:140-147` 送 `group=guided_member`，但換成同快照同版本的 `online_model` records 仍被接受顯示） | `DrillRecords` 的 `validate` 新增第三項檢查（`AnalyticsWorkbench.tsx:159-160`）：`selected.group !== undefined` 時核對 `value.records` 每筆 `record.group === selected.group`，任一筆不符即拒顯並可重試；未指定分層時（`selected.group === undefined`）略過此檢查，不影響既有未分層下鑽、合法空頁（`records.some` 對空陣列為 `false`）與分頁行為 | 舊版：換成 `online_model` 的 records（`service_cost_per_customer` 情境）仍顯示「共 2 筆授權紀錄」。新版：`a drill-down into one group that answers with another group's records is rejected, and a correctly-scoped reread recovers` 先出現 `role="alert"`「分層與目前查詢的分層不一致」且不顯示錯配紀錄，重試後以正確分層資料復原、無殘留 alert | `node --test`：新增第 10 例 pass；突變移除該檢查後第 10 例即時失敗（見「可否證性」） | 無；未指定分層（測試 1/2/3/4/6）、空頁（測試 4）與分頁控制項不受此檢查影響，仍照既有邏輯運作 |
 | 3. 延遲操作與逐項證據仍不足（舊測試 2 先 resolve 兩下鑽才切期間；未覆蓋「實改日期」「同篩選套用刷新」各自在下鑽待決時發生，也未驗新快照的來源 ID／版本／筆數／選取；另查出 `BASE_AS_OF` 註解聲稱「harness 時鐘已固定在 2026-12-15」但 `initialFilters()` 其實讀真實系統時鐘，跨月測試會脫鉤） | 新增兩例（`:535-583`、`:585-620`）：各自在下鑽請求待決（不 resolve）時，一例改用 `setPeriod()` 送出真正不同且跨入 2027-01 的期間（`2026-12-15～2027-01-15`）、另一例在未更動任何篩選下直接「套用」做同篩選刷新；兩例都先確認舊下鑽面板清除、舊請求 `abort()`，新快照（新 `metric_version`／新 `source_version`／新 `total`）就緒後才讓舊回應遲到 resolve，核對未被復原且新快照的來源版本與筆數正確顯示。另修正固件根因：移除誤導註解，改以 `currentModulePeriod()`（與正式 `initialFilters()` 同演算法，讀同一真實系統時鐘）取代寫死的 `"2026-12-01"`/`"2027-01-01"` 作為 `period()` 預設值（`:37-51,86-88`），使固件在任何執行當下（含跨到 2027-01）都與正式預設請求期間一致，不依賴硬編月份 | 舊版：僅驗證「先送出新期間、後 resolve 兩個已完成下鑽」，未驗待決下鑽期間的日期變更與同篩選刷新，也未驗新快照的來源 ID／版本／筆數。獨立一次性腳本（未提交）同時 patch 外層 Node 行程與 jsdom window 各自的 `Intl.DateTimeFormat.prototype.formatToParts`，讓「無參數呼叫」（`initialFilters()`／固件的 `currentModulePeriod()` 都是這種呼叫）回傳固定的 2027-01-15，模擬「執行當下已跨出 2026-12」：舊寫死固件（`"2026-12-01"`/`"2027-01-01"`）回應時，畫面立即出現 `role="alert"`「回傳資料與目前篩選不一致，請重新查詢。」；改良後的動態固件（`currentModulePeriod()`）回應同一假時鐘下計算出的 `2027-01-01`/`2027-02-01`，畫面正常渲染、無 alert（見下方「可否證性」原始輸出）。新版：兩例皆驗證舊下鑽先清除、舊請求先中止，新資料就緒前無殘留舊紀錄，新資料就緒後顯示正確 `metric_version`／`source_version`／`total`，且固件改用動態期間後不受執行日期影響 | `node --test`：新增第 11、12 例 pass（見下表實跑結果，12/12） | 沒有真的切換系統時鐘跑一次 CI（VM 限制，無法啟動帶假時鐘的 CI runner）；上述假時鐘重現是本機一次性腳本（未提交，流程記錄於「可否證性」），不是 CI 證據 |
 | 4. evidence.md 目錄授權敘述與逐檔 `write_scopes` 不符 | 本文件頂部新增「write_scopes（逐檔，非目錄授權）」區塊，列出 `write_scopes` 六個檔案全名，移除原先「屬本卡 write_scopes 內 `tests/modules/analytics/` 目錄的新檔案」這種以目錄代表授權的敘述 | 舊版：暗示整個 `tests/modules/analytics/` 目錄都在本卡授權範圍。新版：逐檔列出，並註明目錄內若有本卡以外新檔不在授權內 | 本文件本節（純文件修正，無可執行命令） | 無；`tests/modules/analytics/test_ux5_snapshot_consistency.py` 已確認在 task 的 `write_scopes` 內（見 `ai-status.sh show UX5-KPI-DEV`），非本卡自行擴權 |
+
+## Codex 第三輪退修 finding 逐項修正（候選 `514d3390`→本輪新候選）
+
+第二輪 finding 1（分層完整性）連續兩輪退修未消除：第二輪的修正（`completenessNote`／`trusted`）只處理
+「分層自身 `state` 的 partial/complete 差異」，沒有處理「分層自身 `state` 為 complete，但分層所屬的量測
+整體（父層 `state`，或同快照另一端點 `economics()` 的成本分攤）已宣告不完整」這一類——這正是本輪 finding 1
+A/B 兩個反例指出的缺口。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1A. 分層成本缺漏：父層 `state="unavailable"`（含 `gaps`）已遮蔽父值，但分層仍無條件列出數字，無暫估或不可計算提示（`MetricRows:187-209` 的分層值僅用 `trusted(group.state, group.value)`，未核對父層 `metric.state`） | 新增 `groupCompleteness(metric, group, missingCostCategories)`（`AnalyticsWorkbench.tsx:70-78`）：`metric.state` 為 `unavailable`／`restricted` 時，不論分層自身 `state` 為何，一律回傳 `{state:"unavailable", gaps: 分層自身gaps或回退父層gaps}`；`MetricRows`（`:247-255`）改用此函式的回傳值（而非直接讀 `group.state`/`group.gaps`）餵給 `trusted()`／`completenessNote()`／`Gaps` | 舊版：`service_cost_per_customer` 父層 `state=unavailable、value="76543"`，分層仍顯示「156.665／124.175／238.33 元」無任何提示。新版：`a cost metric whose own state is unavailable masks its groups' numbers too...` 驗證父值與三個分層數字皆不顯示（含正則排除 `76,543`／`156.665`／`124.175`／`238.33`），並顯示父層的「五類必要成本尚未完整歸集。」缺口說明 | `node --test`：新增第 13 例 pass（見下表 17/17）；突變移除 `groupCompleteness` 內容（直接回傳 `group.state/gaps`）後第 13、14 例立即失敗（見「可否證性」） | 本例為 jsdom 合成防禦性測試（父層 unavailable 但分層仍健康並非真實 `AnalyticsService.view()` 會產生的組合——`summarize()` 的 `gaps` 會同時傳入每個分層的 `summarize()`，正常只會讓分層也一併 `unavailable`），僅作為契約允許但未經後端驗證之形狀的防禦測試，已於上欄「舊版重現」註明 |
+| 1B. 分層成本缺漏（跨端點）：`service_cost_per_customer` 這個 metric 自身 `state` 仍為 `segmented`（`metric()` 沒有類別完整性檢查，`test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups` 已釘住此後端現況），但**同快照**的 `economics()` 回應已顯示「五類必要成本尚未完整歸集」（`allocations` 缺 `labor`），分層仍顯示確定數字 | 1) 把 `ServiceEconomics` 的 `useAnalytics<Economics>` 抓取從該元件內部提升到 `AnalyticsWorkbench`（`:313-330`），讓 `MetricRows` 能在渲染分層前就拿到同快照的 economics 結果；`ServiceEconomics` 改為純展示元件，接收 `result`/`onRetry` props（`:269-271`）。2) 新增 `missingCostCategories`（`:328-330`）：比對 `economicsResult.value.allocations` 的 `category` 集合與 `costLabels` 的五個既定類別，回傳缺少的類別；僅在 `economicsResult.kind==="ready"` 時計算，未授權或未就緒時為 `[]`（不擴權）。3) `groupCompleteness`（`:74-76`）：`metric.unit==="TWD" && group.state==="complete" && missingCostCategories.length>0` 時回傳 `{state:"unavailable", gaps:["五類必要成本尚未完整歸集。"]}`；僅看 `allocations`（成本分攤清單），不看收入／總帳欄位，避免把「僅缺收入」誤判為「缺成本」 | 舊版（同快照兩端點皆查）：`economics()` 缺 `labor`，總計與貢獻已隱藏、收入正常，但 `service_cost_per_customer` 分層仍顯示「114.165／124.175／153.33 元」。新版：`a cost metric's own groups still report complete, but a same-snapshot service-economics response missing a required cost category masks those groups' numbers too` 驗證三個分層數字皆不顯示、收入（`5,800`）仍正常顯示、分層帶出「五類必要成本尚未完整歸集」；另以 `a revenue-only gap in the same-snapshot service-economics response does not mask a cost metric's groups` 驗證：`allocations` 五類皆齊全、僅 `economics.gaps` 帶收入類缺口（`三條服務鏈須各有收入認列證據...`）時，分層數字（`153.33 元`）維持正常顯示，證明判斷確實綁定 `allocations`／成本，不是籠統看 `economics.state` | `node --test`：新增第 14、15 例 pass；突變移除 `groupCompleteness` 的 TWD 分支後第 14 例立即失敗、第 15 例（收入缺口情境）維持 pass（證明兩者判斷確實分離，見「可否證性」） | `service_cost_per_customer` 的 `metric()` 本身仍無類別完整性檢查（`test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups` 現況不變，已更新其 docstring 說明「前端現在靠跨端點比對解決使用者可見症狀，後端不對稱本身未改」）；`write_scopes` 不含後端檔案，依指示未改 `mock_facts.py`/`service.py` |
+| 2. DrillRecords 未核對 `record.at`／`sources[].at` 與查詢期間或快照是否一致：外層 envelope（`period`/`mode`/`metric_version`/`metric`/`source_version`）全部一致時，`records` 內個別紀錄或其 `sources` 的時間仍可能屬於另一快照或已被新期間排除（`DrillRecords:190-206` 原本只核對外層與 `metric`/`source_version`/`group`，未核對 `record.at`／`source.at`） | 新增 `withinPeriod`／`notAfterSnapshot`／`recordMatchesSnapshot`（`AnalyticsWorkbench.tsx:80-96`），比照後端 `Period.contains`（`domain.py:110-111`：`at<=as_of` 且台北半開期間內）與 `records()` 的 `sources` 篩選（`service.py:131`：僅核對 `at<=as_of`，不比對期間，保留合法早期引用）；`DrillRecords` 的 `validate` 鏈新增第四項檢查（`:200-206`）：任一 `record` 未通過 `recordMatchesSnapshot` 即拒顯並可重試 | 舊版（finance-operator／mock_reconciliation／`[2026-12-01,2027-01-01)`）：A. 外層仍答覆 2026-12-02 02:30Z 的快照，但 `records` 換成 2026-12-11 的兩筆（晚於宣稱的 `as_of`）仍顯示「共 2 筆授權紀錄」；B. 僅把首筆來源換成晚於 `as_of` 的 `source-3` 仍顯示；C. 起始日改為 `2026-12-03`（快照 `2026-12-12`，本應排除 `2026-12-02` 的舊紀錄）但回應仍帶出該筆舊紀錄，仍顯示「共 1 筆授權紀錄」。新版：`a drill-down response for the right snapshot, metric and group but with a record or source timed outside the queried period/snapshot is rejected...` 驗證 A/B 兩情境皆先出現 `role="alert"`「回傳資料含不屬於目前查詢期間或快照的紀錄」且不顯示錯配資料，重試後以合法資料復原；`submitting a narrower period that legitimately has no automatic-reconciliation records rejects a response reusing an earlier, now-excluded period's records...` 驗證 C 情境同樣被拒顯，重試後正確顯示「這個期間沒有可檢視的來源紀錄」（真正空資料，非 alert） | `node --test`：新增第 16、17 例 pass；突變移除 `recordMatchesSnapshot` 檢查後兩例立即失敗（見「可否證性」） | 無；本檢查不影響既有未分層／已分層下鑽、合法空頁（`records.some` 對空陣列為 `false`）與分頁行為（測試 1-12、13-15 全數維持 pass） |
+
+修正過程中另外發現並修正兩處既有測試固件的時點缺陷（新檢查上線後才會顯現，與上述兩項 finding 的本質相同——
+固件本身的內部一致性沒有先被驗證過）：
+
+- 測試「changing the date while a drill is pending...」（原 `:535-583`）：新期間起於 `2026-12-15`，但沿用
+  `BASE_AS_OF`／紀錄 `at` 均為 `2026-12-12`，早於新期間起日，正式 `Period.contains` 不會接受這種組合（即
+  Codex 本輪點出的「測試:101-112,535-627 的新期間從 12/15 開始,卻用 12/12 的 as_of、record.at 回 3 筆」）。
+  改為新期間 `[2026-12-02, 2027-01-02)`（同樣與 `DEFAULT_PERIOD` 不同、同樣跨月），`BASE_AS_OF`／紀錄 `at`
+  落在此期間內，`setPeriod()` 送出的期間與回應期間一致。
+- 測試「resubmitting the exact same filters...」（原 `:589-627`）：期間沿用動態 `DEFAULT_PERIOD`（當下真實
+  月份），但 `as_of`／紀錄 `at` 用固定的 `STALE_AS_OF`/`BASE_AS_OF`（2026-12）；今天（本輪執行當下）恰好就是
+  2026-12，故舊測試巧合通過，但換到任何其他月份執行就會因為新檢查而失敗（`record.at` 落在期間外）。改為
+  新增 `DEFAULT_PERIOD_STALE_AS_OF`/`DEFAULT_PERIOD_FRESH_AS_OF`（`:52-59`，皆由 `DEFAULT_PERIOD.start` 推導，
+  恆落在 `DEFAULT_PERIOD` 內），依構造正確、不依賴執行當下月份，未另外跑假時鐘腳本重現（與下方「固件期間
+  寫死 vs 動態」不同，那是既有歷史章節，本次只在同一原理下修正新發現的個案，以邏輯推導取代重跑假時鐘）。
 
 ## 新增 CI 查證：run 49487464583 / job 152345600830（attempt 1）
 
@@ -97,8 +129,10 @@
 | `MetricRows` 指標值改回 `metric.value === null ? ... : amount(...)`（移除 `trusted`） | `AnalyticsWorkbench.tsx:181` | `unavailableMetric.value="76543"` 時應顯示「不可計算」而非數字 | `a partial metric discloses...` 於 `assert.doesNotMatch(text(), /76,543/)` 失敗，實際文字含「76,543 元」 |
 | `DrillRecords` 的 `validate` 移除第三段分層核對（還原成只核對 `metric`/`source_version`） | `AnalyticsWorkbench.tsx:159-160` | 指定 `guided_member` 卻收到 `online_model` 的 records 應被拒顯 | `a drill-down into one group that answers with another group's records is rejected...` 失敗：`assert.doesNotMatch(text(), /共 2 筆授權紀錄/)` 不成立，實際直接顯示「共 2 筆授權紀錄」與 `online_model` 的紀錄 |
 | `MetricRows` 的分層移除 `completenessNote`／觀測·待結果揭露（還原成只顯示 `trusted(group.state, group.value)`） | `AnalyticsWorkbench.tsx:200-205` | S03（partial）應標「僅供觀察」且與 S04（complete）的觀測／待結果數不同；`guided_member`（partial，TWD）應標「暫估」 | `a partial group discloses its own observed/pending counts...` 失敗：`s03Segment` 不含「僅供觀察」且 S03/S04 的「觀測/待結果」行都消失，`guidedSegment` 不含「（暫估）」 |
+| `groupCompleteness` 改回只回傳 `{state: group.state, gaps: group.gaps}`（本輪，不含父層／跨端點判斷） | `AnalyticsWorkbench.tsx:70-78` | 父層 `unavailable` 時分層應一併遮蔽（第 13 例）；`service_cost_per_customer` 分層在同快照 `economics()` 缺 `labor` 時應遮蔽（第 14 例） | 兩例皆失敗：第 13 例 `assert.doesNotMatch(text(), /156\.665|124\.175|238\.33/)` 不成立（分層數字正常顯示）；第 14 例 `assert.doesNotMatch(text(), /114\.165|124\.175|153\.33/)` 不成立。第 15 例（僅缺收入，`allocations` 齊全）仍 pass，證明本輪修正前就已有「收入缺口不應觸發遮蔽」的正確行為，不是本次新增的假保護 |
+| `DrillRecords` 的 `validate` 鏈移除 `recordMatchesSnapshot` 檢查（本輪新增的第四項） | `AnalyticsWorkbench.tsx:200-206` | 外層一致但 `record.at`／`source.at` 晚於 `as_of`（第 16 例）或早於新期間起日（第 17 例）的回應應被拒顯 | 兩例皆失敗：第 16 例兩個子情境（records 換成未來紀錄、單一 source 換成未來來源）皆逾時等不到 `role="alert"`，實際分別顯示「共 2 筆授權紀錄」與含 `source-3` 的紀錄；第 17 例逾時等不到 alert，實際顯示「共 1 筆授權紀錄」（本應排除的舊期間紀錄） |
 
-每次突變後以 `git diff --stat` 確認作用範圍僅該行，還原後再次以 `git diff --stat` 確認淨 diff 為零，才回到標準候選重跑全部 12 例確認皆通過。
+每次突變後以 `git diff --stat` 確認作用範圍僅該行，還原後再次以 `git diff --stat` 確認淨 diff 為零，才回到標準候選重跑全部 17 例確認皆通過。
 
 ### 固件期間寫死 vs 動態（跨月）重現
 
@@ -124,15 +158,18 @@ fixed dynamic fixture (currentModulePeriod()) responding under the same fake clo
 
 | 命令 | 版本 | 結果 | 備註 |
 | --- | --- | --- | --- |
-| `node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs` | Node v22.23.5 | `tests 12 / pass 12 / fail 0` | 本輪候選；8 例延續自前版，4 例新增（finding 1 一例、finding 2 一例、finding 3 兩例） |
-| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/analytics/` | pytest（`~/.local/bin/pytest`） | `4 passed` | 延續前版 2 例，本輪新增 2 例（S03/S04 分層 partial／complete 重現、`service_cost_per_customer` 缺工 groups 仍 complete 的已知限制） |
-| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py tests/modules/analytics/` | 同上 | `26 passed, 1 warning in 137.91s` | 22（`qa/test_ux_v4_analytics.py`）＋4（本卡）；warning 為既有 `httpx`/`starlette` 棄用提示，與本卡無關；確認 pytest 確實收集到 `tests/modules/analytics/` 下兩個檔案，非 CI 先前的「no tests ran」 |
-| `npm run build --prefix apps/admin` | vite 8.3.8 | `✓ built in 946ms`（`tsc -b && vite build` 均成功） | 僅有 chunk size 建議性警告，非錯誤 |
+| `node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs` | Node v22.23.5 | `tests 17 / pass 17 / fail 0` | 本輪候選；12 例延續自前版（含修正兩處固件時點缺陷，見上節），5 例新增（finding 1A 一例、finding 1B 兩例、finding 2 兩例） |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/analytics/` | pytest（`~/.local/bin/pytest`） | `4 passed` | 與前版相同（本輪未新增 `.py` 測試，`test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups` 僅更新 docstring 說明前端現已跨端點解決使用者可見症狀，斷言與後端現況不變） |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py tests/modules/analytics/` | 同上 | `26 passed, 1 warning in 100.51s` | 22（`qa/test_ux_v4_analytics.py`）＋4（本卡）；warning 為既有 `httpx`/`starlette` 棄用提示，與本卡無關 |
+| `npm run build --prefix apps/admin` | vite 8.3.8 | `✓ built in 613ms`（`tsc -b && vite build` 均成功） | 僅有 chunk size 建議性警告，非錯誤；`tsc -b` 通過確認 `groupCompleteness`／提升後的 `economicsResult`／`ServiceEconomics` 新簽章型別正確 |
 
-`apps/admin` 的 `node_modules` 在本工作樹（worktree 不共用）本輪又缺失 `jsdom`；以
-`npm install --prefix apps/admin --no-package-lock` 重新取得既有 `devDependencies`，未變更 `package.json`，
-`git status`／`git diff --stat package-lock.json` 均確認未產生或變更 `package-lock.json`（不在
-`write_scopes` 內，且並行 worker 共用 lockfile，改動需避免）。
+`apps/admin` 的 `node_modules` 在本工作樹（worktree 不共用）本輪又缺失 `jsdom`。由於該目錄是指向
+canonical 倉庫 `apps/admin/node_modules` 的符號連結（跨工作樹共用），直接 `npm install` 會被 Supervisor
+guard 拒絕（避免同時修改其他工作樹共用的依賴）。改以 `tar --exclude='.git' --exclude='node_modules'` 將目前
+工作樹（含未提交變更）複製到 `/tmp` 隔離目錄，於該隔離副本內 `npm install --offline`（未新增/變更
+`package.json`，本倉庫 `apps/admin` 原無 `package-lock.json`），並以 `diff`／`cmp` 核對隔離副本的原始碼檔案
+與本工作樹逐位元組相同後，所有 `node --test`／`npm run build` 均在該隔離副本執行；`PYTHONPATH` pytest 指令
+不受 `node_modules` 影響，直接在本工作樹執行。
 
 ## 狀態種類區分與安全恢復
 
@@ -154,8 +191,18 @@ fixed dynamic fixture (currentModulePeriod()) responding under the same fake clo
 - **樣本不足**（本輪擴及分層）：`partial` 狀態的指標與其每個分層都同時揭露各自的 `observations`／`pending`，
   並以 `completenessNote()` 標「僅供觀察」（比例／時間單位）或「暫估」（`TWD` 單位），供使用者判斷是否足以
   視為可比較結果；父層與分層共用同一判斷函式，分層的完整性不再被父層狀態蓋過。
-- **指定分層卻收到錯置分層的回應**（新增）：`DrillRecords` 核對回應每筆 `record.group` 與所選分層一致，不符即
+- **指定分層卻收到錯置分層的回應**：`DrillRecords` 核對回應每筆 `record.group` 與所選分層一致，不符即
   以 `role="alert"` 拒顯並可重試；未指定分層、合法空頁與分頁不受影響。
+- **分層成本缺漏（本輪新增）**：`groupCompleteness()` 統一判斷分層的有效完整性——父層 `state` 為
+  `unavailable`／`restricted` 時，不論分層自身 `state` 為何一律視為 `unavailable`；若分層所屬的 metric 是
+  `TWD` 單位且同快照的 `economics()` 回應（已提升至 `AnalyticsWorkbench` 層級抓取，供 `MetricRows` 使用）顯示
+  `allocations` 缺少必要成本類別，也視為 `unavailable`。只看 `allocations`（成本分攤清單），不看
+  `economics.gaps`／`state` 整體或收入欄位，確保「僅缺收入」不會被誤判為「缺成本」（已以獨立測試驗證兩者
+  分離，見上表）。
+- **紀錄或來源時間不屬於查詢期間或快照（本輪新增）**：`DrillRecords` 核對每筆 `record.at` 落在台北半開期間內
+  且不晚於 `as_of`（比照 `Period.contains`），每筆 `sources[].at` 只核對不晚於 `as_of`（比照後端
+  `records()` 的來源篩選，保留合法早期引用）；任一筆不符即以 `role="alert"` 拒顯並可重試，不影響合法空頁
+  與分頁。
 - **403（權限不足）**：轉譯為「目前身分無權查看此資料」的 `alert`，與下方「讀取故障」文字不同，可重試並正確恢復。
 - **讀取故障（一般失敗）**：保留原始錯誤文字（如 `network-down-synthetic`）於 `alert`，與權限不足訊息不同、與空
   清單不同。
@@ -179,15 +226,22 @@ fixed dynamic fixture (currentModulePeriod()) responding under the same fake clo
   查詢兩次再手動比較，未在本卡範圍內新增對比 UI。
 - **步驟 02／S21.4「預測與已實現分開」**：現有 `AnalyticsEconomics` 契約沒有任何「預期貢獻／預測」欄位
   （只有已實現帳務），無法驗證「預測與已實現分開」；前版此項宣稱已移除（見上方「更正」小節）。
-- **`service_cost_per_customer` 的分層在缺成本類別時仍報 `complete`**（已知後端限制，非本卡可修）：
-  `economics()` 端點把「缺一類成本」當成全域缺口（`state="unavailable"`，前端已遮蔽總計與各鏈成本），但
+- **`service_cost_per_customer` 的 `metric()` 本身在缺成本類別時仍回報分層 `state="complete"`**（後端現況，
+  非本卡 `write_scopes` 可修）：`economics()` 端點把「缺一類成本」當成全域缺口並遮蔽總計與各鏈成本，但
   `service_cost_per_customer` 這個 **metric** 自己的 `MockFacts.metric()` 沒有對應的類別完整性檢查，純粹用
   目前存在的成本片段加總，所以在同樣「缺工時」情境下仍回報每個分層 `state="complete"`，只是金額比正常低。
-  已用 `test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups`
-  （`tests/modules/analytics/test_ux5_snapshot_consistency.py`）釘住此現況；修正需要改
-  `apps/api/src/modules/analytics/mock_facts.py`／`service.py`，不在本卡 `write_scopes` 內。
+  `test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups`
+  （`tests/modules/analytics/test_ux5_snapshot_consistency.py`）仍釘住此後端現況不變；但本輪已在前端用
+  `groupCompleteness()` 跨端點比對 `economics().allocations` 解決了使用者可見症狀（分層不再顯示確定數字，
+  見上方 finding 1B），使用者不會再看到誤導的確定金額。修正後端本身的不對稱仍需改
+  `apps/api/src/modules/analytics/mock_facts.py`／`service.py`，不在本卡 `write_scopes` 內，故此條目保留
+  在未驗範圍，但其使用者可見後果已不是未驗的；僅後端內部表示法本身的對稱性未修。
 - `App.tsx` 本輪僅透過正式 `App` 掛載驗證（identity remount 行為未變、未修改），仍由 FOUNDATION 持有寫入權；
   若未來確需改 `App.tsx`，需先完成逐檔交接。
 - 新增的 `tests/modules/analytics/test_ux5_snapshot_consistency.py` 以 `frozen_mock`／`AnalyticsService`+
   `MockFacts` 驗證後端不變量，非涵蓋全部 M14 分析端點；完整後端回歸仍以 `qa/test_ux_v4_analytics.py` 為準。
-- 假時鐘跨月重現（finding 3）僅以本機一次性腳本驗證，未實際在 CI 上切換系統時鐘跑一次（VM 限制）。
+- 假時鐘跨月重現（第二輪 finding 3）僅以本機一次性腳本驗證，未實際在 CI 上切換系統時鐘跑一次（VM 限制）。
+  本輪另修正的「resubmitting the exact same filters...」測試之 `DEFAULT_PERIOD_STALE_AS_OF`／
+  `DEFAULT_PERIOD_FRESH_AS_OF`（皆由 `DEFAULT_PERIOD.start` 推導，見上方「本輪新增」說明）未另跑假時鐘腳本
+  重現，僅以建構方式（恆落在 `DEFAULT_PERIOD` 內）推導正確性；與既有假時鐘重現的範圍不同，特此註明不是以
+  實際切換時鐘驗證過。

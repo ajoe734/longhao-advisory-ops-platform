@@ -91,15 +91,21 @@ def test_one_pending_sample_marks_only_its_own_group_partial_not_a_sibling_group
 
 
 def test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups():
-    """Documents a real backend-contract asymmetry the frontend cannot resolve on its own: the
-    economics() endpoint treats a missing cost category as a global gap (state "unavailable",
-    AnalyticsWorkbench.tsx already hides contribution/total/chain cost for it), but the
-    "service_cost_per_customer" metric's own per-chain Sample rows (MockFacts.metric()) are built
-    straight from whatever cost pieces currently exist and never check category completeness, so
-    its groups keep reporting state "complete" with a lower, not a flagged-incomplete, number.
-    Resolving this needs a change to mock_facts.py/service.py, outside this task's write_scopes
-    (apps/admin/src/features/analytics/*, tests/modules/analytics/*); this test pins the current
-    behaviour so it is recorded as a known limitation instead of silently assumed fixed.
+    """Pins a real backend-contract asymmetry: the economics() endpoint treats a missing cost
+    category as a global gap (state "unavailable", which AnalyticsWorkbench.tsx already hides
+    contribution/total/chain cost for), but the "service_cost_per_customer" metric's own per-chain
+    Sample rows (MockFacts.metric()) are built straight from whatever cost pieces currently exist
+    and never check category completeness, so its groups keep reporting state "complete" with a
+    lower, not a flagged-incomplete, number -- this asymmetry is unchanged here and would need
+    mock_facts.py/service.py to fix at the source.
+
+    AnalyticsWorkbench.tsx now resolves the user-visible symptom without touching the backend: it
+    cross-checks this same-snapshot economics() response's `allocations` list (which this test
+    confirms omits "labor") against the metric's TWD-unit groups, and masks a "complete" group's
+    number whenever a required cost category never got allocated (see `groupCompleteness()` and
+    the two "...masks those groups' numbers too" / "...does not mask..." cases in
+    ux5-snapshot-consistency.test.mjs). This test documents why that cross-check is necessary --
+    the metric()-level state alone cannot catch it -- not that the asymmetry itself is fixed.
     """
     from modules.analytics.mock_facts import START, MockFacts
     from modules.analytics.service import AnalyticsService

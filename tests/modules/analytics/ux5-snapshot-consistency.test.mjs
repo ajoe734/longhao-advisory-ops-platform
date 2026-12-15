@@ -54,6 +54,14 @@ const BASE_AS_OF = "2026-12-12T10:20:00Z";
 // An earlier snapshot time than BASE_AS_OF, used to model a drill-down taken out under a stale
 // snapshot that a later date change or same-filter refresh must discard.
 const STALE_AS_OF = "2026-12-02T02:30:00Z";
+// For the one test that deliberately leaves the period at its dynamic default and only changes
+// the snapshot itself: two as_of timestamps that stay inside DEFAULT_PERIOD regardless of which
+// real month the suite runs in (unlike BASE_AS_OF/STALE_AS_OF, which are fixed to 2026-12 and are
+// only valid alongside an explicitly fixed period). DrillRecords now checks that every record it
+// renders actually falls inside the queried period (domain.py's Period.contains), so a record
+// fixture's `at` must track whichever period it is claimed to belong to.
+const DEFAULT_PERIOD_STALE_AS_OF = `${DEFAULT_PERIOD.start}T02:30:00Z`;
+const DEFAULT_PERIOD_FRESH_AS_OF = `${DEFAULT_PERIOD.start}T10:20:00Z`;
 const FLOW_KINDS = ["receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid"];
 const COST_CATEGORIES = ["shared_research", "ai", "data", "labor", "fulfilment"];
 
@@ -540,10 +548,13 @@ test("changing the date while a drill is pending discards the stale drill, and t
     if (url.pathname === "/api/v1/analytics/metrics") {
       metricsCalls += 1;
       if (metricsCalls === 1) return Response.json(envelope([metricA], false, { period: { as_of: STALE_AS_OF } }));
-      // A genuinely different, later period (crossing into 2027-01) answered by a newer snapshot
-      // with its own metric_version and source_version.
+      // A genuinely different, later period answered by a newer snapshot with its own
+      // metric_version and source_version. The new period must legitimately contain BASE_AS_OF
+      // (and the records below, which carry that same timestamp) under the real Period.contains
+      // rule (domain.py:110-111) -- a period starting after the records' own timestamp would make
+      // this fixture internally inconsistent now that DrillRecords checks exactly that.
       return Response.json(envelope([metricARefreshed], false, {
-        period: { start: "2026-12-15", end: "2027-01-15", as_of: BASE_AS_OF }, metricVersion: "mv-test-2",
+        period: { start: "2026-12-02", end: "2027-01-02", as_of: BASE_AS_OF }, metricVersion: "mv-test-2",
       }));
     }
     if (url.pathname.endsWith("/records")) {
@@ -554,7 +565,7 @@ test("changing the date while a drill is pending discards the stale drill, and t
       }
       return Response.json(recordsPage("automatic_reconciliation_rate", 3, {
         sourceVersion: "v2", metricVersion: "mv-test-2",
-        period: { start: "2026-12-15", end: "2027-01-15", as_of: BASE_AS_OF },
+        period: { start: "2026-12-02", end: "2027-01-02", as_of: BASE_AS_OF },
       }));
     }
     return problem(404);
@@ -563,12 +574,12 @@ test("changing the date while a drill is pending discards the stale drill, and t
   button("查看自動對帳率來源").click();
   await until(() => pending.first);
 
-  await setPeriod("2026-12-15", "2027-01-15");
+  await setPeriod("2026-12-02", "2027-01-02");
   submit();
   await until(() => !find('[aria-label="指標來源紀錄"]'));
   await until(() => pending.first.request.signal.aborted, "the stale drill request must be aborted once the date actually changes");
   await until(() => text().includes("mv-test-2"));
-  assert.match(text(), /2026-12-15 至 2027-01-15/, "the resolved summary must reflect the newly submitted, cross-month period");
+  assert.match(text(), /2026-12-02 至 2027-01-02/, "the resolved summary must reflect the newly submitted period");
 
   // The stale drill-down response arrives very late, under the old as_of; it must not resurrect.
   pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: STALE_AS_OF } })));
@@ -590,9 +601,9 @@ test("resubmitting the exact same filters while a drill is pending (a same-filte
     const url = new URL(request.url, "https://example.invalid");
     if (url.pathname === "/api/v1/analytics/metrics") {
       metricsCalls += 1;
-      if (metricsCalls === 1) return Response.json(envelope([metricA], false, { period: { as_of: STALE_AS_OF } }));
+      if (metricsCalls === 1) return Response.json(envelope([metricA], false, { period: { as_of: DEFAULT_PERIOD_STALE_AS_OF } }));
       // Same period and mode as the first call — only the snapshot itself refreshed.
-      return Response.json(envelope([metricARefreshed], false, { period: { as_of: BASE_AS_OF }, metricVersion: "mv-test-2" }));
+      return Response.json(envelope([metricARefreshed], false, { period: { as_of: DEFAULT_PERIOD_FRESH_AS_OF }, metricVersion: "mv-test-2" }));
     }
     if (url.pathname.endsWith("/records")) {
       if (!pending.first) {
@@ -601,7 +612,7 @@ test("resubmitting the exact same filters while a drill is pending (a same-filte
         return pending.first.promise;
       }
       return Response.json(recordsPage("automatic_reconciliation_rate", 3, {
-        sourceVersion: "v2", metricVersion: "mv-test-2", period: { as_of: BASE_AS_OF },
+        sourceVersion: "v2", metricVersion: "mv-test-2", period: { as_of: DEFAULT_PERIOD_FRESH_AS_OF },
       }));
     }
     return problem(404);
@@ -616,7 +627,7 @@ test("resubmitting the exact same filters while a drill is pending (a same-filte
   await until(() => pending.first.request.signal.aborted, "the stale drill request must be aborted once the snapshot refreshes");
   await until(() => text().includes("mv-test-2"));
 
-  pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: STALE_AS_OF } })));
+  pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: DEFAULT_PERIOD_STALE_AS_OF } })));
   await delay(20);
   assert.ok(!find('[aria-label="指標來源紀錄"]'));
   assert.doesNotMatch(text(), /共 1 筆授權紀錄/);
@@ -624,4 +635,227 @@ test("resubmitting the exact same filters while a drill is pending (a same-filte
   button("查看自動對帳率來源").click();
   await until(() => text().includes("共 3 筆授權紀錄"));
   assert.match(text(), /v2/, "the refreshed drill must carry the new source_version");
+});
+
+test("a cost metric whose own state is unavailable masks its groups' numbers too, even when the groups themselves still claim complete", async t => {
+  // A metric-level cost gap (gaps non-empty, state "unavailable") shares the same underlying,
+  // declared-incomplete data with every one of its groups — a defensive client must not trust a
+  // group that still individually claims "complete" just because its own `state` field says so.
+  const unavailableCostMetric = metric({
+    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", formula: "已歸集分攤的服務成本 ÷ 同期有效服務戶",
+    denominator_label: "各服務鏈的同期有效服務戶", state: "unavailable", value: "76543", numerator: null, denominator: null,
+    observations: 3, pending: 0, gaps: ["五類必要成本尚未完整歸集。"], can_drill: false,
+    groups: [
+      { key: "online_model", state: "complete", value: "156.665", numerator: "313.33", denominator: "2", observations: 2, pending: 0, gaps: [] },
+      { key: "standard_advisory", state: "complete", value: "124.175", numerator: "248.35", denominator: "2", observations: 2, pending: 0, gaps: [] },
+      { key: "guided_member", state: "complete", value: "238.33", numerator: "476.66", denominator: "2", observations: 2, pending: 0, gaps: [] },
+    ],
+  });
+  const { text } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([unavailableCostMetric], false));
+    return problem(404);
+  });
+  await until(() => text().includes("每戶服務成本"));
+  assert.doesNotMatch(text(), /76,543/, "the parent's own value must stay masked (unchanged from the prior round)");
+  assert.doesNotMatch(text(), /156\.665|124\.175|238\.33/,
+    "a group reporting complete must not render a number while the parent metric it belongs to is unavailable");
+  assert.match(text(), /五類必要成本尚未完整歸集/, "the parent's own gap explanation must still reach the affected groups");
+});
+
+test("a cost metric's own groups still report complete, but a same-snapshot service-economics response missing a required cost category masks those groups' numbers too", async t => {
+  // Mirrors a real AnalyticsService outcome (test_missing_labor_cost_category_is_invisible_to_the_
+  // service_cost_per_customer_groups in test_ux5_snapshot_consistency.py): service_cost_per_
+  // customer's own metric() samples have no category-completeness check, so its groups stay
+  // "complete" even when economics() -- for the exact same snapshot -- never allocated the
+  // "labor" category. The only way to catch this without touching the backend is to cross-check
+  // the already-authorized, same-snapshot ServiceEconomics response's `allocations` list.
+  const costMetricSegmented = metric({
+    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", formula: "已歸集分攤的服務成本 ÷ 同期有效服務戶",
+    denominator_label: "各服務鏈的同期有效服務戶", state: "segmented", value: null, numerator: null, denominator: null,
+    observations: null, pending: null, can_drill: false,
+    groups: [
+      { key: "online_model", state: "complete", value: "114.165", numerator: "228.33", denominator: "2", observations: 2, pending: 0, gaps: [] },
+      { key: "standard_advisory", state: "complete", value: "124.175", numerator: "248.35", denominator: "2", observations: 2, pending: 0, gaps: [] },
+      { key: "guided_member", state: "complete", value: "153.33", numerator: "306.66", denominator: "2", observations: 2, pending: 0, gaps: [] },
+    ],
+  });
+  const costSource = (id) => ({ module: "MOCK", resource: "cost", id, at: BASE_AS_OF, version: "v1", link: null });
+  const { text } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([costMetricSegmented], true));
+    if (url.pathname === "/api/v1/analytics/service-economics") return Response.json(economics({
+      fields: {
+        state: "unavailable", gaps: ["五類必要成本尚未完整歸集。"],
+        consolidated: { ...Object.fromEntries(FLOW_KINDS.map((key) => [key, null])), recognized: "5800" },
+        // "labor" is deliberately absent -- the other four required categories are all present,
+        // so this is specifically a missing-cost-category signal, not a missing-revenue one.
+        allocations: ["shared_research", "ai", "data", "fulfilment"].map((category, index) =>
+          ({ category, source_cost: "100", currency: "TWD", shares: [], source: costSource(`c-${index + 1}`) })),
+      },
+    }));
+    return problem(404);
+  });
+  await until(() => text().includes("三條服務鏈的收入與成本"));
+  assert.match(text(), /5,800/, "verified revenue must still render -- a missing cost category is not a missing-revenue problem");
+  assert.doesNotMatch(text(), /114\.165|124\.175|153\.33/,
+    "a service-cost group reporting complete must not render a number while the cross-checked economics response is missing a required cost category");
+  assert.match(text(), /五類必要成本尚未完整歸集/, "the affected groups must disclose why their number is withheld");
+});
+
+test("a revenue-only gap in the same-snapshot service-economics response does not mask a cost metric's groups", async t => {
+  // The counterpart to the previous test: the required cost categories are ALL allocated, but the
+  // economics response is still "unavailable" because of a revenue/ledger-only gap. A missing
+  // income record must never be treated as a missing cost category.
+  const costMetricSegmented = metric({
+    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", formula: "已歸集分攤的服務成本 ÷ 同期有效服務戶",
+    denominator_label: "各服務鏈的同期有效服務戶", state: "segmented", value: null, numerator: null, denominator: null,
+    observations: null, pending: null, can_drill: false,
+    groups: [{ key: "guided_member", state: "complete", value: "153.33", numerator: "306.66", denominator: "2", observations: 2, pending: 0, gaps: [] }],
+  });
+  const costSource = (id) => ({ module: "MOCK", resource: "cost", id, at: BASE_AS_OF, version: "v1", link: null });
+  const { text } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([costMetricSegmented], true));
+    if (url.pathname === "/api/v1/analytics/service-economics") return Response.json(economics({
+      fields: {
+        state: "unavailable", gaps: ["三條服務鏈須各有收入認列證據，零收入也需明確記錄。"],
+        allocations: COST_CATEGORIES.map((category, index) =>
+          ({ category, source_cost: "100", currency: "TWD", shares: [], source: costSource(`c-${index + 1}`) })),
+      },
+    }));
+    return problem(404);
+  });
+  await until(() => text().includes("三條服務鏈的收入與成本"));
+  assert.match(text(), /153\.33 元/, "a complete cost group must keep rendering its number when only revenue, not cost, is incomplete");
+});
+
+test("a drill-down response for the right snapshot, metric and group but with a record or source timed outside the queried period/snapshot is rejected, and a correctly-scoped reread recovers", async t => {
+  // The envelope (period/mode/metric_version) and the metric/source_version both lining up is not
+  // enough: a record's own `at`, or one of its `sources[].at`, can still answer for a different
+  // snapshot entirely (domain.py's Period.contains and the `sources` filter in service.py:131 are
+  // what the real backend enforces; a defensive client checks the same thing itself).
+  const FIXED_PERIOD = { start: "2026-12-01", end: "2027-01-01", as_of: STALE_AS_OF };
+  let attempt = 0;
+  const { find, text, button, selectMode, submit } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") {
+      const mode = url.searchParams.get("mode");
+      if (mode !== "mock_reconciliation") return Response.json(envelope([metricA], false));
+      return Response.json(envelope([metricA], false, { mode: "mock_reconciliation", period: FIXED_PERIOD }));
+    }
+    if (url.pathname.endsWith("/records")) {
+      attempt += 1;
+      const base = () => recordsPage("automatic_reconciliation_rate", 1, { mode: "mock_reconciliation", period: FIXED_PERIOD });
+      // Attempts 1, 3 and 5: a legitimately-timed record (at the queried stale snapshot itself).
+      if (attempt === 1 || attempt === 3 || attempt === 5) return Response.json(base());
+      if (attempt === 2) {
+        // The envelope answers for the queried stale (2026-12-02) snapshot, but the records
+        // themselves are smuggled in from the later (2026-12-12/BASE_AS_OF) snapshot -- after the
+        // as_of the response itself claims.
+        const page = base();
+        page.records = ["2026-12-11T03:00:00Z", "2026-12-11T04:00:00Z"].map((at, index) => ({
+          ...page.records[0], id: `rec-future-${index}`, at, sources: [{ ...page.records[0].sources[0], at }],
+        }));
+        page.total = 2;
+        return Response.json(page);
+      }
+      // Attempt 4: a legitimately-timed record whose own cited source is swapped in from the
+      // later snapshot.
+      const page = base();
+      page.records[0] = { ...page.records[0], sources: [{ ...page.records[0].sources[0], id: "source-3", at: BASE_AS_OF }] };
+      return Response.json(page);
+    }
+    return problem(404);
+  });
+  await selectMode("mock_reconciliation");
+  submit();
+  // Wait for the mock_reconciliation-only note's own wording, not "合成對帳情境" alone -- that
+  // phrase is also the <option> label, always present in the DOM regardless of load state, so it
+  // cannot distinguish the switched-mode render from stale pre-switch content. Today's real-clock
+  // default module_data period also happens to equal the fixed 2026-12/2027-01 span used here, so
+  // the period text is not a reliable signal either; only the note's distinct wording (rendered
+  // solely once `filters.mode` is actually "mock_reconciliation" and the fetch has resolved) is.
+  await until(() => text().includes("固定測試資料"));
+
+  button("查看自動對帳率來源").click();
+  await until(() => text().includes("共 1 筆授權紀錄"));
+
+  // Collapsing and reopening the same selection must actually remount DrillRecords (issuing a
+  // fresh request) rather than React batching the null-then-reselect into a single update that
+  // never commits the collapsed state -- an un-awaited click pair would otherwise leave the old
+  // DrillRecords instance (and its already-resolved result) in place, with no second request ever
+  // firing.
+  button("收合來源紀錄").click();
+  await delay(0);
+  button("查看自動對帳率來源").click();
+  await until(() => find('[role="alert"]')?.textContent.includes("回傳資料含不屬於目前查詢期間或快照的紀錄"));
+  assert.doesNotMatch(text(), /共 2 筆授權紀錄/, "records timed after the claimed snapshot must never be displayed");
+  find('[role="alert"] button').click();
+  await until(() => text().includes("共 1 筆授權紀錄"));
+  assert.ok(!find('[role="alert"]'), "a correctly-scoped reread recovers without a leftover alert");
+
+  button("收合來源紀錄").click();
+  await delay(0);
+  button("查看自動對帳率來源").click();
+  await until(() => find('[role="alert"]')?.textContent.includes("回傳資料含不屬於目前查詢期間或快照的紀錄"));
+  assert.doesNotMatch(text(), /source-3/, "a source timed after the claimed snapshot must never be displayed");
+  find('[role="alert"] button').click();
+  await until(() => text().includes("共 1 筆授權紀錄"));
+  assert.ok(!find('[role="alert"]'), "a correctly-scoped reread recovers without a leftover alert");
+});
+
+test("submitting a narrower period that legitimately has no automatic-reconciliation records rejects a response reusing an earlier, now-excluded period's records, and an honestly empty reread recovers", async t => {
+  // A response can carry a perfectly consistent, newly-submitted envelope (period/as_of) while
+  // still smuggling in records whose own `at` belongs to an earlier period the user just narrowed
+  // away from -- the one case the as_of/source_version/group checks above cannot catch on their
+  // own, since the envelope itself is exactly what was asked for.
+  const WIDE_PERIOD = { start: "2026-12-01", end: "2027-01-01", as_of: STALE_AS_OF };
+  const NARROW_PERIOD = { start: "2026-12-03", end: "2027-01-01", as_of: BASE_AS_OF };
+  let metricsCalls = 0;
+  let recordAttempt = 0;
+  const { find, text, button, selectMode, setPeriod, submit } = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname === "/api/v1/analytics/metrics") {
+      const mode = url.searchParams.get("mode");
+      if (mode !== "mock_reconciliation") return Response.json(envelope([metricA], false));
+      metricsCalls += 1;
+      if (metricsCalls === 1) return Response.json(envelope([metricA], false, { mode: "mock_reconciliation", period: WIDE_PERIOD }));
+      return Response.json(envelope([metricA], false, { mode: "mock_reconciliation", period: NARROW_PERIOD }));
+    }
+    if (url.pathname.endsWith("/records")) {
+      recordAttempt += 1;
+      if (recordAttempt === 1) return Response.json(recordsPage("automatic_reconciliation_rate", 1, { mode: "mock_reconciliation", period: WIDE_PERIOD }));
+      if (recordAttempt === 2) {
+        // The narrower period [12-03, 1-01) legitimately excludes the one 12-02 record; a
+        // response that keeps the new period/as_of in its own envelope but still hands back that
+        // now-excluded earlier record must be rejected, not just a records page that answers for
+        // the wrong as_of/source_version outright.
+        const page = recordsPage("automatic_reconciliation_rate", 1, { mode: "mock_reconciliation", period: NARROW_PERIOD });
+        page.records = recordsPage("automatic_reconciliation_rate", 1, { mode: "mock_reconciliation", period: WIDE_PERIOD }).records;
+        return Response.json(page);
+      }
+      return Response.json(recordsPage("automatic_reconciliation_rate", 0, { mode: "mock_reconciliation", period: NARROW_PERIOD }));
+    }
+    return problem(404);
+  });
+  await selectMode("mock_reconciliation");
+  submit();
+  // See the identical comment in the previous test for why the note's own distinct wording, not
+  // "合成對帳情境" (also the <option> label) or the period text, is the reliable signal here.
+  await until(() => text().includes("固定測試資料"));
+  button("查看自動對帳率來源").click();
+  await until(() => text().includes("共 1 筆授權紀錄"));
+  button("收合來源紀錄").click();
+
+  await setPeriod("2026-12-03", "2027-01-01");
+  submit();
+  await until(() => text().includes("2026-12-03 至 2027-01-01"));
+  button("查看自動對帳率來源").click();
+  await until(() => find('[role="alert"]')?.textContent.includes("回傳資料含不屬於目前查詢期間或快照的紀錄"));
+  assert.doesNotMatch(text(), /共 1 筆授權紀錄/, "a record from the now-excluded earlier period must never be displayed");
+
+  find('[role="alert"] button').click();
+  await until(() => text().includes("這個期間沒有可檢視的來源紀錄"));
+  assert.ok(!find('[role="alert"]'), "an honestly empty reread recovers without a leftover alert");
 });

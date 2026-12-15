@@ -56,6 +56,45 @@ function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
+type Group = Summary & { key: string };
+
+/** A grouped metric's own groups are slices of the same underlying metric, not independent facts:
+ * (a) if the parent itself is a hard failure (unavailable/restricted) a group that still claims
+ * "complete" shares the same declared-incomplete data and must not render a confident number, and
+ * (b) for a TWD (cost) metric specifically, `metric()`'s own per-row samples have no category-
+ * completeness check of their own (unlike `economics()`), so a same-snapshot, already-authorized
+ * service-economics response that never allocated a required cost category is the only signal
+ * available — without touching the backend — that a "complete" cost group is actually short a
+ * category. A revenue-only gap must never trigger this: it is gated on `missingCostCategories`,
+ * which is derived purely from the cost `allocations` list, never from revenue/ledger fields. */
+function groupCompleteness(metric: Metric, group: Group, missingCostCategories: string[]): { state: string; gaps: string[] } {
+  if (metric.state === "unavailable" || metric.state === "restricted") {
+    return { state: "unavailable", gaps: group.gaps.length > 0 ? group.gaps : metric.gaps };
+  }
+  if (metric.unit === "TWD" && group.state === "complete" && missingCostCategories.length > 0) {
+    return { state: "unavailable", gaps: ["五類必要成本尚未完整歸集。"] };
+  }
+  return { state: group.state, gaps: group.gaps };
+}
+
+/** Mirrors `Period.contains` (domain.py) and the `sources` filter in `records()` (service.py):
+ * a record must fall inside the queried Taipei half-open period and not be later than the
+ * snapshot; a source reference is only checked against the snapshot, since a legitimate source
+ * may predate the period it is cited from. */
+function withinPeriod(at: string, period: Period): boolean {
+  const date = new Date(at);
+  if (Number.isNaN(date.getTime()) || date > new Date(period.as_of)) return false;
+  const localDate = new Intl.DateTimeFormat("en-CA", { timeZone: period.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
+  return period.start <= localDate && localDate < period.end;
+}
+function notAfterSnapshot(at: string, asOf: string): boolean {
+  const date = new Date(at);
+  return !Number.isNaN(date.getTime()) && date <= new Date(asOf);
+}
+function recordMatchesSnapshot(record: RecordPage["records"][number], period: Period): boolean {
+  return withinPeriod(record.at, period) && record.sources.every((source) => notAfterSnapshot(source.at, period.as_of));
+}
+
 /** A trusted "partial" number is real but not final: for a ratio/time metric it is disclosed as
  * observation-only, for a cost (TWD) figure it is an estimate pending the samples still missing.
  * Parent rows and their groups share this same judgment so a group's own completeness is never
@@ -157,7 +196,14 @@ function DrillRecords({ fetcher, filters, envelope, selected, onSelect }: {
     // metric id and source version all line up — the backend is expected to scope `records` by
     // `group` itself, but a stale cache or a future backend bug must not reach the screen either.
     ?? (selected.group !== undefined && value.records.some((record) => record.group !== selected.group)
-      ? "回傳資料的分層與目前查詢的分層不一致，請重新查詢。" : null));
+      ? "回傳資料的分層與目前查詢的分層不一致，請重新查詢。" : null)
+    // The envelope (period/mode/metric_version/metric/source_version) lining up is not enough on
+    // its own: a record or one of its sources can still be timed outside the period/snapshot the
+    // response itself claims to answer for (e.g. a stale snapshot's records spliced into an
+    // otherwise-correct envelope). Reject per-record, matching the backend's own Period.contains
+    // and source-at-snapshot rules instead of trusting the envelope alone.
+    ?? (value.records.some((record) => !recordMatchesSnapshot(record, envelope.period))
+      ? "回傳資料含不屬於目前查詢期間或快照的紀錄，請重新查詢。" : null));
   return <section className="analytics-drill" aria-label="指標來源紀錄">
     <h4>{selected.metric.title}來源紀錄{selected.group && " · " + selected.group}</h4>
     <button type="button" onClick={() => onSelect(null)}>收合來源紀錄</button>
@@ -184,7 +230,9 @@ function DrillRecords({ fetcher, filters, envelope, selected, onSelect }: {
   </section>;
 }
 
-function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: Selection) => void }) {
+function MetricRows({ data, missingCostCategories, onSelect }: {
+  data: Metrics; missingCostCategories: string[]; onSelect: (selection: Selection) => void;
+}) {
   return <div className="analytics-table"><table>
     <caption>指標與分母</caption>
     <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
@@ -197,13 +245,14 @@ function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: S
         {metricNote && <small>（{metricNote}）</small>}
         {metric.observations !== null && <small>分母：{metric.denominator_label} {amount(metric.denominator)} · 觀測 {metric.observations} · 待結果 {metric.pending}</small>}
         {metric.groups.length > 0 && <ul>{metric.groups.map((group) => {
-          const groupNote = completenessNote(group.state, metric.unit);
+          const effective = groupCompleteness(metric, group, missingCostCategories);
+          const groupNote = completenessNote(effective.state, metric.unit);
           return <li key={group.key}>
-            {group.key} · <strong>{trusted(group.state, group.value) === null ? labels[group.state] : amount(group.value, metric.unit)}</strong>
+            {group.key} · <strong>{trusted(effective.state, group.value) === null ? labels[effective.state] : amount(group.value, metric.unit)}</strong>
             {groupNote && <small>（{groupNote}）</small>}
             {" · "}分母 {amount(group.denominator)}
             {group.observations !== null && <small>觀測 {group.observations} · 待結果 {group.pending}</small>}
-            <Gaps gaps={group.gaps} />
+            <Gaps gaps={effective.gaps} />
             {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
           </li>;
         })}</ul>}
@@ -217,12 +266,8 @@ function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: S
   </table></div>;
 }
 
-function ServiceEconomics({ fetcher, filters, envelope }: { fetcher: typeof fetch; filters: Filters; envelope: Envelope }) {
-  const [retry, setRetry] = useState(0);
-  const result = useAnalytics<Economics>(fetcher, apiPath("service-economics", filters, { as_of: envelope.period.as_of }), retry, (value) =>
-    snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode,
-      metric_version: envelope.metric_version, as_of: envelope.period.as_of }, value));
-  if (result.kind !== "ready") return <Status result={result} onRetry={() => setRetry(retry + 1)} />;
+function ServiceEconomics({ result, onRetry }: { result: Load<Economics>; onRetry: () => void }) {
+  if (result.kind !== "ready") return <Status result={result} onRetry={onRetry} />;
   const data = result.value;
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
@@ -263,9 +308,26 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
   const [draft, setDraft] = useState(initialFilters);
   const [filters, setFilters] = useState(draft);
   const [retry, setRetry] = useState(0);
+  const [econRetry, setEconRetry] = useState(0);
   const [selection, setSelection] = useState<Selection | null>(null);
   const result = useAnalytics<Metrics>(fetcher, apiPath("metrics", filters), retry, (value) =>
     snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode }, value));
+  // Lifted above MetricRows (rather than left inside ServiceEconomics, which only renders further
+  // down the page) so a TWD cost metric's groups can be cross-checked against this same-snapshot
+  // economics response's `allocations` before MetricRows ever renders them — see
+  // `groupCompleteness()`. `path` is null whenever there is nothing to fetch yet, which
+  // `useAnalytics` already treats as "loading" rather than issuing a request.
+  const topEnvelope = result.kind === "ready"
+    ? { period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version } : null;
+  const canViewEconomics = result.kind === "ready" && result.value.can_view_economics;
+  const economicsPath = canViewEconomics && topEnvelope ? apiPath("service-economics", filters, { as_of: topEnvelope.period.as_of }) : null;
+  const economicsResult = useAnalytics<Economics>(fetcher, economicsPath, econRetry, (value) => topEnvelope
+    ? snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode,
+        metric_version: topEnvelope.metric_version, as_of: topEnvelope.period.as_of }, value)
+    : null);
+  const missingCostCategories = economicsResult.kind === "ready"
+    ? Object.keys(costLabels).filter((category) => !economicsResult.value.allocations.some((allocation) => allocation.category === category))
+    : [];
   function submit(event: FormEvent) {
     event.preventDefault();
     setSelection(null);
@@ -291,11 +353,10 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
       {filters.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
       <p>{result.value.period.start} 至 {result.value.period.end}（不含） · {result.value.period.timezone}
         {" · "}快照 {time.format(new Date(result.value.period.as_of))} · 指標口徑 {result.value.metric_version}</p>
-      <MetricRows data={result.value} onSelect={setSelection} />
+      <MetricRows data={result.value} missingCostCategories={missingCostCategories} onSelect={setSelection} />
       {selection && <DrillRecords fetcher={fetcher} filters={filters} selected={selection}
         envelope={{ period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version }} onSelect={setSelection} />}
-      {result.value.can_view_economics && <ServiceEconomics fetcher={fetcher} filters={filters}
-        envelope={{ period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version }} />}
+      {result.value.can_view_economics && <ServiceEconomics result={economicsResult} onRetry={() => setEconRetry(econRetry + 1)} />}
     </>}
   </section>;
 }
