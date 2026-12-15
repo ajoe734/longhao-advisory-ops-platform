@@ -317,10 +317,13 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       remember();
       setState({ kind: "ready", value: state.value });
     }}>確認差異並使用新版</button>}
-    {state.kind === "unavailable" ? <p role="alert">
-      {state.olderVersion ? `查原僅取得舊版（版本 ${state.olderVersion}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
-      原請求仍待查，請稍後再查。
-    </p> : state.kind === "incomplete" ? <div role="alert">
+    {state.kind === "unavailable" ? <section className="m04-panel m04-stack">
+      <h1>案件 {id}</h1>
+      <p role="alert">
+        {state.olderVersion ? `查原僅取得舊版（版本 ${state.olderVersion}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
+        原請求仍待查，請稍後再查。
+      </p>
+    </section> : state.kind === "incomplete" ? <div role="alert">
       <p>案件明細不完整，請重新讀取。{recovery?.kind === "unknown" && "原請求仍待查。"}</p>
       {recovery?.kind === "conflict" && <p>原送出版本 {recovery.value.version}，目前版本：{Math.max(state.value.version, memory.floor)}</p>}
       <button disabled={pending} onClick={() => void reread()}>

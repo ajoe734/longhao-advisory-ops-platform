@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from longhao_platform.synthetic_seed import onboard_customer
 from modules.aml_cft.ports import FakeEvidenceStore
-from qa.test_ux_v4_aml import auth, post_callback, scenario  # noqa: F401 (scenario is a fixture)
+from qa.test_ux_v4_aml import auth, post_callback, response_validator, scenario, validate_response  # noqa: F401
 
 
 def _restricted_case(s, config, member="member-a"):
@@ -141,3 +141,42 @@ def test_decision_actions_are_recorded_under_their_own_code_alongside_investigat
     assert summary["items"][0]["status"] == "approved"
     for restricted in (case_id, investigate_asset.asset_id, decision_asset.asset_id, "synthetic_approve"):
         assert restricted not in str(summary)
+
+
+def test_case_receipts_identify_the_original_transition_after_later_commands(scenario, response_validator):
+    s, config = scenario
+    path = f"/aml/cases/{_restricted_case(s, config)}"
+    receipts = []
+    steps = [
+        ("record_investigation", "under_review"), ("request_edd", "under_review"),
+        ("escalate", "escalated"), ("request_information", "pending"),
+        ("record_investigation", "under_review"), ("approve", "approved"),
+    ]
+    for version, (kind, expected) in enumerate(steps, 1):
+        review = kind in {"request_information", "approve"}
+        actor = "aml-supervisor" if review else "aml-officer"
+        url = path + ("/decision" if review else "/actions")
+        asset = s.asset(f"note-{uuid4()}", content="合成案件證據", classification="aml_restricted")
+        body = ({"decision": kind, "reason_code": "synthetic_probe", "risk_level": "standard",
+                 "restricted_evidence_ids": [asset.asset_id]} if review else _investigation_body(asset.asset_id, kind))
+        request = dict(persona=actor, path=url, body=body, version=version, key=f"probe:{uuid4()}")
+        result = _raw_post(s, **request)
+        assert result.status_code == 200
+        value = result.json()
+        validate_response(response_validator, "BusinessClearance" if review else "AmlCase", value)
+        assert value["decision" if review else "state"] == expected
+        if not review:
+            assert value["version"] == version + 1 and asset.asset_id in value["restricted_evidence_ids"]
+        receipts.append((request, value))
+        if kind in {"escalate", "request_information"}:
+            stale_body = ({**body, "decision": "approve"} if review else {**body, "action": "request_edd"})
+            stale = _raw_post(s, actor, url, stale_body, version=version, key=f"stale:{uuid4()}")
+            assert stale.status_code == 412 and stale.json()["current_version"] == version + 1
+            validate_response(response_validator, "Problem", stale.json())
+
+    for request, value in receipts:
+        replay = _raw_post(s, **request)
+        assert replay.status_code == 200 and replay.json() == value
+        assert replay.headers["Idempotency-Replayed"] == "true" and "ETag" not in replay.headers
+    current = s.call("aml-supervisor", "GET", path).body
+    assert current["version"] == 7 and len(current["actions"]) == 6
