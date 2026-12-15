@@ -38,7 +38,7 @@ async function until(check) {
 function tab(t, respond) {
   let previous;
   const requests = [];
-  return async (actor = "a", key = actor) => {
+  return async (actor = "a", key = actor, laterActor = actor) => {
     const entries = previous ? Object.entries(previous.sessionStorage) : [];
     previous?.close();
     const { window } = new JSDOM('<div id="root"></div>', {
@@ -50,9 +50,14 @@ function tab(t, respond) {
     for (const [name, value] of entries) window.sessionStorage.setItem(name, value);
     const identity = { actor_id: actor, key, actor_type: "human", label: "合成", group: "審查",
       roles: ["suitability_reviewer"], authorization: "synthetic-" + actor };
+    let rosterReads = 0;
     window.fetch = async (url, init) => {
       if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
-      if (url === "/internal/platform/dev-identities") return Response.json({ items: [identity] });
+      if (url === "/internal/platform/dev-identities") {
+        const row = rosterReads++ === 0 ? identity
+          : { ...identity, actor_id: laterActor, authorization: "synthetic-" + laterActor };
+        return Response.json({ items: [row] });
+      }
       const request = { url, method: init.method ?? "GET", body: init.body, headers: Object.fromEntries(init.headers) };
       requests.push(request);
       return respond(request);
@@ -262,4 +267,109 @@ test("explicit replay can execute a never-delivered clarification exactly once a
   await until(() => next.button("重新評估"));
   assert.ok(!next.button("重新評估").disabled && next.button("請求釐清").disabled);
   assert.ok(!next.text().includes(original.headers["idempotency-key"]));
+});
+
+test("R1 stale roster cannot give the mounted reviewer another actor's command", async t => {
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+  const original = await lose(reload);
+  const ui = await reload("b", "a", "a");
+  ui.lookup();
+  await until(() => ui.button("重新評估") || ui.text().includes("MATCHING_IDENTITY"));
+  assert.equal(ui.requests.at(-1).headers.authorization, "synthetic-b");
+  const exposed = ui.text().includes(original.headers["idempotency-key"]);
+  const replay = ui.button("以原鍵重播");
+  if (replay && !replay.disabled) {
+    replay.click();
+    await until(() => ui.posts().length > 1 || ui.text().includes("MATCHING_IDENTITY"));
+  }
+  assert.deepEqual({ exposed, replay: !!replay, posts: ui.posts().length },
+    { exposed: false, replay: false, posts: 1 });
+});
+
+test("R1 another tab's preference cannot replace the mounted identity on return", async t => {
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+  const original = await lose(reload);
+  const ui = await reload();
+  const { location, document, localStorage } = ui.window;
+  const route = location.hash;
+  location.hash = "/applications";
+  await until(() => !document.getElementById("matching-title"));
+  localStorage.setItem("longhao.admin.identity", "sales");
+  location.hash = route;
+  await until(() => document.getElementById("matching-title"));
+  assert.equal(document.querySelector(".identity select").value, "a");
+  ui.lookup();
+  await until(() => ui.button("以原鍵重播") || ui.text().includes("MATCHING_IDENTITY"));
+  assert.equal(ui.requests.at(-1).headers.authorization, "synthetic-a");
+  assert.ok(ui.text().includes(original.headers["idempotency-key"]));
+  ui.button("以原鍵重播").click();
+  await until(() => ui.posts().length === 2);
+  assert.deepEqual(ui.posts()[1], original);
+});
+
+test("R2 conflict cannot be acknowledged below the highest version seen before reload", async t => {
+  let version = 4;
+  let writes = 0;
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(++writes === 1 ? 503 : 412)
+    : Response.json({ ...view, version, rule_version: "current-" + version }));
+  const original = await lose(reload);
+  const ui = await reload();
+  version = 6;
+  ui.lookup();
+  await until(() => ui.button("以原鍵重播"));
+  ui.button("以原鍵重播").click();
+  await until(() => ui.text().includes("request-412"));
+  version = 8;
+  ui.button("重新整理").click();
+  await until(() => ui.button("比較差異") && ui.text().includes("current-8"));
+  const next = await reload();
+  version = 7;
+  next.lookup();
+  await until(() => next.button("重新評估"));
+  assert.ok(!next.button("比較差異") && next.button("重新評估").disabled);
+  assert.deepEqual(next.posts(), [original, original]);
+  version = 8;
+  next.button("重新整理").click();
+  await until(() => next.button("比較差異"));
+  next.button("比較差異").click();
+  await until(() => next.button("已核對最新版本"));
+  next.button("已核對最新版本").click();
+  await until(() => !next.button("重新評估").disabled);
+  next.button("重新評估").click();
+  await until(() => writes === 3);
+  assert.equal(next.posts()[2].headers["if-match"], '"8"');
+  assert.notEqual(next.posts()[2].headers["idempotency-key"], original.headers["idempotency-key"]);
+});
+
+test("R2 unknown command remembers both lookup and preflight versions across reloads", async t => {
+  let version = 4;
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503)
+    : Response.json({ ...view, version, profile_version: "private-" + version }));
+  const original = await lose(reload, "請求釐清");
+  const ui = await reload();
+  version = 8;
+  ui.lookup();
+  await until(() => ui.text().includes("private-8"));
+  assert.doesNotMatch(JSON.stringify(ui.window.sessionStorage), /private-/);
+  const next = await reload();
+  version = 6;
+  next.lookup();
+  await until(() => next.button("以原鍵重播"));
+  next.button("以原鍵重播").click();
+  if (!next.button("以原鍵重播")?.disabled) {
+    await until(() => next.posts().length > 1 || next.button("重新載入"));
+  }
+  assert.deepEqual(next.posts(), [original]);
+  version = 8;
+  next.lookup();
+  await until(() => next.text().includes("private-8"));
+  version = 9;
+  next.button("以原鍵重播").click();
+  await until(() => next.button("查詢原筆") && !next.button("以原鍵重播"));
+  assert.deepEqual(next.posts(), [original, original]);
+  const last = await reload();
+  version = 8;
+  last.lookup();
+  await until(() => last.button("以原鍵重播"));
+  assert.ok(last.button("以原鍵重播").disabled);
 });
