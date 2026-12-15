@@ -80,7 +80,10 @@ async function mount(t) {
     const control = button(label);
     const form = control.form;
     form.closest("details").open = true;
-    for (const [name, value] of Object.entries(values)) form.elements.namedItem(name).value = value;
+    for (const [name, value] of Object.entries(values)) {
+      if (name === "roles") form.querySelector(`[name=roles][value="${value}"]`).checked = true;
+      else form.elements.namedItem(name).value = value;
+    }
     assert.ok(form.checkValidity(), label);
     form.requestSubmit(control);
   };

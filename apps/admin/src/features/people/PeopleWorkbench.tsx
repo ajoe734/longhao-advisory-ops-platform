@@ -1,8 +1,9 @@
-import { useRef, useState, type FormEvent } from "react";
-import { attachSyntheticEvidence, idempotencyKey, type DevIdentity } from "../../shell/runtime";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { attachSyntheticEvidence, type DevIdentity } from "../../shell/runtime";
+import { StatePanel } from "../../shell/states";
 import {
-  CHANGE_LABELS, ROLE_LABELS, PeopleError, formatTime, peopleRequest, usePeopleQuery,
-  type Change, type ChangeKind, type Policy, type Staff, type StaffView, type Work,
+  CHANGE_LABELS, ROLE_LABELS, PeopleError, denied, formatTime, peopleSession, usePeopleCommand, usePeopleQuery,
+  type Attempt, type Change, type ChangeKind, type PeopleSession, type WorkList, type Policy, type Staff, type StaffView, type Work,
 } from "./api";
 
 const REVIEW_ROLES = ["analyst", "analyst_signer", "research_supervisor"];
@@ -26,47 +27,70 @@ const BLOCKS: Record<string, string> = {
 
 function Failure({ error, refresh }: { error: unknown; refresh?: () => void }) {
   const problem = error instanceof PeopleError ? error : null;
+  if (denied(error)) return <StatePanel kind="denied" reference={problem?.reference ?? "PEOPLE_ACCESS"} />;
   return <div role="alert" className="action-error"><p>
-    {problem ? `${problem.message}${problem.reference ? `（${problem.reference}）` : ""}` : "無法確認結果。可重新查詢或重送相同操作。"}
-    {problem?.status === 412 && " 重新載入後請核對案件版本。"}
+    {problem ? `${problem.message}${problem.reference ? `（${problem.reference}）` : ""}` : "作業未完成，請確認連線或重新查詢。"}
   </p>{refresh && <button type="button" onClick={refresh}>重新載入</button>}</div>;
 }
 
-function usePeopleCommand(fetcher: typeof fetch) {
-  const [busy, setBusy] = useState(false);
-  const [receipt, setReceipt] = useState("");
-  const [error, setError] = useState<unknown>(null);
-  const pending = useRef<{ fingerprint: string; key: string } | null>(null);
+type Command = ReturnType<typeof usePeopleCommand>;
 
-  async function submit(path: string, revision: number, body: unknown, message: string, refresh: () => void) {
-    setBusy(true);
-    setError(null);
-    setReceipt("");
-    const fingerprint = JSON.stringify([path, body]);
-    if (pending.current?.fingerprint !== fingerprint) {
-      pending.current = { fingerprint, key: idempotencyKey("people") };
+function CommandStatus({ command, attempt, current, before, after, reapply }: {
+  command: Command; attempt: Attempt; current?: number; before: string; after: string; reapply?: () => void;
+}) {
+  const { intent, state, revision, sent, key, reference } = attempt;
+  const subject = intent.type === "work" ? intent.work.report_version_id :
+    intent.type === "proposal" ? intent.staff.staff_id : intent.change.id;
+  if (state === "pending") return <p role="status">處理中，請勿重複送出。</p>;
+  if (state === "unknown") return <StatePanel kind="unknown" request={`${subject}・版本 ${revision}・${key}`}
+    sent={sent} owner="目前登入者" last={command.last} query={command.refresh}
+    guidance={`尚無可核對的原筆紀錄。${reference ?? ""}`} />;
+  if (!current || current <= revision) return <p role="alert">版本衝突，尚未取得可比較的新版。
+    <button type="button" onClick={command.refresh}>查詢原筆</button></p>;
+  return <StatePanel kind="changed" viewed={String(revision)} current={String(current)}
+    differences={<>
+      <p>原件 {subject}・{reference}</p>
+      <p>原版 {before}</p><p>新版 {after}</p>
+      {reapply ? <>
+        <p>原草稿理由 {intent.body.reason}</p>
+        {"evidence_id" in intent.body && <p>原證據 {intent.body.evidence_id}，請重新確認並填入證據。</p>}
+        <p>套入後請重新核對，再送出新版操作。</p>
+      </> : <p>目前狀態或權限不允許套回。</p>}
+      <button type="button" onClick={() => command.release(attempt)}>捨棄原輸入，查看新版</button>
+    </>} reapplyValid={reapply} />;
+}
+
+// Restore only editable inputs after comparison. Evidence and decisions require
+// an explicit selection again. The incoming form is mounted on the new revision.
+function useDraftForm() {
+  const form = useRef<HTMLFormElement>(null);
+  const [draft, setDraft] = useState<FormData>();
+  useLayoutEffect(() => {
+    if (!draft || !form.current) return;
+    for (const field of form.current.elements) {
+      if (field instanceof HTMLInputElement && field.type === "checkbox") field.checked = draft.getAll(field.name).includes(field.value);
+      else if ((field instanceof HTMLInputElement || field instanceof HTMLSelectElement) &&
+        field.name !== "evidence_id" && draft.has(field.name)) field.value = String(draft.get(field.name));
     }
-    try {
-      await peopleRequest(fetcher, path, { body, revision, key: pending.current.key });
-      pending.current = null;
-      setReceipt(message);
-      refresh();
-    } catch (failure) { setError(failure); }
-    finally { setBusy(false); }
-  }
-  return { submit, busy, receipt, error };
+    form.current.closest("details")?.setAttribute("open", "");
+    setDraft(undefined);
+  }, [draft]);
+  return { form, setDraft };
 }
 
 function EvidenceField({ fetcher }: { fetcher: typeof fetch }) {
   const [value, setValue] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
+  const creating = useRef(false);
   async function create() {
+    if (creating.current) return;
+    creating.current = true;
     setBusy(true);
     setError(null);
     try { setValue(await attachSyntheticEvidence(fetcher, "UX4 人員與權限合成證據")); }
     catch (failure) { setError(failure); }
-    finally { setBusy(false); }
+    finally { creating.current = false; setBusy(false); }
   }
   return <>
     <label>證據 ID <input name="evidence_id" required value={value} onChange={(event) => setValue(event.target.value)} /></label>
@@ -131,36 +155,68 @@ function changeDetails(kind: ChangeKind, fields: FormData): Record<string, unkno
   }
 }
 
-function StaffDetail({ id, fetcher, identity, onRefresh }: {
-  id: string; fetcher: typeof fetch; identity: DevIdentity | null; onRefresh: () => void;
+function canDecide(view: StaffView, change: Change, identity: DevIdentity) {
+  return view.can_review && change.state === "requested" && change.staff_id === view.staff.staff_id &&
+    change.maker_id !== identity.actor_id && change.staff_id !== identity.actor_id &&
+    (!["trade_declaration", "conflict_disclosure", "clear_conflict"].includes(change.kind) || identity.roles.includes("compliance_supervisor"));
+}
+
+function staffSummary(staff: Staff) {
+  return `${STAFF_STATES[staff.employment]}・職務 ${staff.roles.join("、") || "—"}・複核期限 ${formatTime(staff.review_due_at)}`;
+}
+
+function StaffDetail({ id, session, identity, onRefresh }: {
+  id: string; session: PeopleSession; identity: DevIdentity; onRefresh: () => void;
 }) {
-  const route = `/staff/${encodeURIComponent(id)}`;
-  const { result, refresh } = usePeopleQuery<StaffView>(fetcher, route);
-  const command = usePeopleCommand(fetcher);
+  const command = usePeopleCommand<StaffView>(session, `/staff/${encodeURIComponent(id)}`, onRefresh);
+  const { result, refresh } = command;
+  const attempt = command.attempts.get(id);
   const [selected, setSelected] = useState<ChangeKind | null>(null);
+  const { form, setDraft } = useDraftForm();
+  const [reviewId, setReviewId] = useState("");
   if (result.kind === "loading") return <p role="status">正在載入人員資格與職權歷史…</p>;
-  if (result.kind === "error") return <Failure error={result.error} refresh={refresh} />;
+  if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
   const view = result.value;
   const kind = selected && view.allowed_changes.includes(selected) ? selected : view.allowed_changes[0];
-  const thisActor = identity?.actor_id;
-  const reload = () => { refresh(); onRefresh(); };
 
   function propose(event: FormEvent<HTMLFormElement>, proposal: ChangeKind) {
     event.preventDefault();
+    if (attempt) return;
     const fields = new FormData(event.currentTarget);
-    void command.submit(route + "/changes", view.staff.revision, {
+    void command.submit({ type: "proposal", staff: view.staff, knownIds: view.history.map(item => item.id), body: {
       kind: proposal, effective_at: taipeiDate(String(fields.get("effective_at"))), details: changeDetails(proposal, fields),
-      reason: fields.get("reason"), evidence_id: fields.get("evidence_id"),
-    }, "異動已送出，等待獨立覆核。", reload);
+      reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
+    } }, fields, "異動已送出，等待獨立覆核。");
   }
 
   function review(event: FormEvent<HTMLFormElement>, change: Change) {
     event.preventDefault();
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
-    if (!action) return;
+    if (attempt || (action !== "approve" && action !== "return")) return;
     const fields = new FormData(event.currentTarget);
-    void command.submit(`/changes/${change.id}/decision`, change.revision,
-      { decision: action, reason: fields.get("reason") }, action === "approve" ? "核准已記錄。" : "退回原因已記錄。", reload);
+    void command.submit({ type: "decision", change, body: { decision: action, reason: String(fields.get("reason")) } },
+      fields, action === "approve" ? "核准已記錄。" : "退回原因已記錄。");
+  }
+
+  function status(original: Attempt) {
+    const intent = original.intent;
+    if (intent.type === "proposal") return <CommandStatus command={command} attempt={original}
+      before={staffSummary(intent.staff)} after={staffSummary(view.staff)} current={view.staff.revision}
+      reapply={!view.allowed_changes.includes(intent.body.kind) ? undefined : () => {
+        setSelected(intent.body.kind);
+        setReviewId("");
+        setDraft(original.fields);
+        command.release(original);
+      }} />;
+    if (intent.type !== "decision") return null;
+    const row = view.history.find(item => item.id === intent.change.id && item.staff_id === id);
+    return <CommandStatus command={command} attempt={original} current={row?.revision}
+      before={CHANGE_STATES[intent.change.state]} after={row ? CHANGE_STATES[row.state] : "無可見紀錄"}
+      reapply={!row || !canDecide(view, row, identity) || row.evidence_id !== intent.change.evidence_id ? undefined : () => {
+        setReviewId(row.id);
+        setDraft(original.fields);
+        command.release(original);
+      }} />;
   }
 
   return <section className="panel people-stack">
@@ -168,18 +224,19 @@ function StaffDetail({ id, fetcher, identity, onRefresh }: {
     <p>人員 ID {view.staff.staff_id}・版本 {view.staff.revision}</p>
     <p>有效職務 {view.staff.roles.join("、") || "—"}・複核期限 {formatTime(view.staff.review_due_at)}</p>
     {command.receipt && <p role="status">{command.receipt}</p>}
-    {command.error !== null && <Failure error={command.error} refresh={reload} />}
-    {kind && <details>
+    {command.error !== null && <Failure error={command.error} />}
+    {attempt && status(attempt)}
+    {kind && attempt?.state !== "changed" && <details key={view.staff.revision}>
       <summary>提出人員異動或申報</summary>
-      <form className="people-form" onSubmit={(event) => propose(event, kind)}>
+      <form className="people-form" ref={!reviewId ? form : undefined} inert={!!attempt} onSubmit={(event) => propose(event, kind)}>
         <label>異動類型 <select value={kind} onChange={(event) => setSelected(event.target.value as ChangeKind)}>
           {view.allowed_changes.map((item) => <option key={item} value={item}>{CHANGE_LABELS[item]}</option>)}
         </select></label>
         <label>預定生效時間（台北時間）<input required name="effective_at" type="datetime-local" /></label>
         <ChangeFields key={kind} kind={kind} />
         <label>提出原因 <input required name="reason" maxLength={400} /></label>
-        <EvidenceField fetcher={fetcher} />
-        <button type="submit" disabled={command.busy}>送出異動</button>
+        <EvidenceField fetcher={session.fetcher} />
+        <button type="submit" disabled={!!attempt}>送出異動</button>
       </form>
     </details>}
     <h4>沿革與證據</h4>
@@ -191,12 +248,11 @@ function StaffDetail({ id, fetcher, identity, onRefresh }: {
       {item.checker_id && <p>核決人 {item.checker_id}・{formatTime(item.decided_at)}・{item.decision_reason}</p>}
       <dl>{Object.entries(item.details).filter(([, value]) => value !== null).map(([field, value]) =>
         <div key={field}><dt>{detailLabel(field)}</dt><dd>{Array.isArray(value) ? (value.join("、") || "—") : value}</dd></div>)}</dl>
-      {view.can_review && item.state === "requested" && item.maker_id !== thisActor && id !== thisActor &&
-        (!["trade_declaration", "conflict_disclosure", "clear_conflict"].includes(item.kind) || identity?.roles.includes("compliance_supervisor")) &&
-        <form className="people-form" onSubmit={(event) => review(event, item)}>
+      {attempt?.state !== "changed" && canDecide(view, item, identity) &&
+        <form className="people-form" ref={reviewId === item.id ? form : undefined} inert={!!attempt} onSubmit={(event) => review(event, item)}>
           <label>決定原因 <input required name="reason" maxLength={400} /></label>
-          <button type="submit" value="approve" disabled={command.busy}>核准</button>
-          <button type="submit" value="return" disabled={command.busy}>退回</button>
+          <button type="submit" value="approve" disabled={!!attempt}>核准</button>
+          <button type="submit" value="return" disabled={!!attempt}>退回</button>
         </form>}
     </details>)}
   </section>;
@@ -211,55 +267,92 @@ function detailLabel(value: string) {
   return labels[value] ?? value;
 }
 
-function ResearchWork({ fetcher }: { fetcher: typeof fetch }) {
-  const { result, refresh } = usePeopleQuery<{ items: Work[] }>(fetcher, "/work-items");
-  const command = usePeopleCommand(fetcher);
+function QueryFailure({ command, error }: { command: Command; error: unknown }) {
+  if (denied(error) || !command.attempts.size) return <Failure error={error} refresh={command.refresh} />;
+  return <>
+    <p role="alert">原筆讀取失敗，請重新查詢。</p>
+    {[...command.attempts.values()].map(attempt => <CommandStatus key={attempt.key} command={command}
+      attempt={attempt} before="" after="" />)}
+  </>;
+}
+
+function workSummary(row: Pick<Work, "state" | "assignee_id">) {
+  return `${WORK_STATES[row.state]}・承辦 ${row.assignee_id ?? "待安排"}`;
+}
+
+function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fetcher: typeof fetch }) {
+  const { form, setDraft } = useDraftForm();
+  const attempt = command.attempts.get(work.report_version_id);
+  const intent = attempt?.intent;
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
+    if (attempt || (action !== "assign" && action !== "recuse") || !work.allowed_actions.includes(action)) return;
+    const fields = new FormData(event.currentTarget);
+    const { tenant_id, report_version_id, assignee_id, state, revision } = work;
+    void command.submit({ type: "work", work: { tenant_id, report_version_id, assignee_id, state, revision }, body: {
+      ...(action === "assign" ? { action, assignee_id: String(fields.get("assignee_id")) } : { action }),
+      reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
+    } }, fields, action === "assign" ? "改派已記錄。" : "迴避已記錄。");
+  }
+  const eligible = intent?.type === "work" && intent.work.tenant_id === work.tenant_id &&
+    work.allowed_actions.includes(intent.body.action) &&
+    (intent.body.action === "recuse" || work.eligible_assignees.map(row => row.staff_id).includes(intent.body.assignee_id));
+  return <section className="people-work">
+    {attempt && intent?.type === "work" && <CommandStatus attempt={attempt} command={command}
+      current={work.revision} before={workSummary(intent.work)} after={workSummary(work)}
+      reapply={!eligible ? undefined : () => { setDraft(attempt.fields); command.release(attempt); }} />}
+    <h4>{work.title}</h4>
+    <p>{work.instruments.join("、")}・{WORK_STATES[work.state]}・{formatTime(work.expires_at)}</p>
+    <p>承辦 {work.assignee_id ?? "待安排"}{work.signing_block ? `・本人簽署狀態：${BLOCKS[work.signing_block] ?? work.signing_block}` : ""}</p>
+    {!work.signing_block && work.state === "ready_to_sign" && <a href={`#/report-versions/${work.report_version_id}/sign`}>開啟簽署</a>}
+    {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details>
+      <summary>記錄迴避或改派</summary>
+      <form className="people-form" inert={!!attempt} onSubmit={submit} ref={form}>
+        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id">
+          <option value="">選擇承辦人</option>{work.eligible_assignees.map((person) =>
+            <option key={person.staff_id} value={person.staff_id}>{person.name}</option>)}
+        </select></label>}
+        <label>原因 <input required name="reason" maxLength={400} /></label>
+        <EvidenceField fetcher={fetcher} />
+        {work.allowed_actions.includes("recuse") && <button type="submit" value="recuse" disabled={!!attempt}>迴避此件</button>}
+        {work.allowed_actions.includes("assign") && <button type="submit" value="assign" disabled={!!attempt || !work.eligible_assignees.length}>改派</button>}
+      </form>
+    </details>}
+    {work.history.length > 0 && <details>
+      <summary>待辦異動歷史</summary>
+      <ul>{work.history.map((row) => <li key={row.revision}>{row.action === "recuse" ? "迴避" : "改派"}・{formatTime(row.at)}
+        ・{row.reason}・證據 {row.evidence_id}</li>)}</ul>
+    </details>}
+  </section>;
+}
+
+function ResearchWork({ session }: { session: PeopleSession }) {
+  const command = usePeopleCommand<WorkList>(session, "/work-items");
+  const { result, attempts } = command;
   if (result.kind === "loading") return <p role="status">正在載入研究簽署待辦…</p>;
-  if (result.kind === "error") return <Failure error={result.error} refresh={refresh} />;
+  if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
   const items = result.value.items;
+  const missing = [...attempts.keys()].some(id => !items.some(item => item.report_version_id === id));
   return <section className="panel people-stack">
     <h3>研究簽署待辦與沿革</h3>
-    {items.length === 0 && <p>目前沒有可處理的簽署待辦。</p>}
+    {missing && <p role="alert">原待辦目前無法核對，仍待查。
+      <button type="button" onClick={command.refresh}>查詢原筆</button></p>}
+    {!missing && items.length === 0 && <p>目前沒有可處理的簽署待辦。</p>}
     {command.receipt && <p role="status">{command.receipt}</p>}
-    {command.error !== null && <Failure error={command.error} refresh={refresh} />}
-    {items.map((work) => <section className="people-work" key={work.report_version_id}>
-      <h4>{work.title}</h4>
-      <p>{work.instruments.join("、")}・{WORK_STATES[work.state]}・{formatTime(work.expires_at)}</p>
-      <p>承辦 {work.assignee_id ?? "待安排"}{work.signing_block ? `・本人簽署狀態：${BLOCKS[work.signing_block] ?? work.signing_block}` : ""}</p>
-      {!work.signing_block && work.state === "ready_to_sign" && <a href={`#/report-versions/${work.report_version_id}/sign`}>開啟簽署</a>}
-      {work.allowed_actions.length > 0 && <details>
-        <summary>記錄迴避或改派</summary>
-        <form className="people-form" onSubmit={(event) => {
-          event.preventDefault();
-          const fields = new FormData(event.currentTarget);
-          const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
-          if (!action) return;
-          void command.submit(`/work-items/${work.report_version_id}/actions`, work.revision, {
-            action, reason: fields.get("reason"), evidence_id: fields.get("evidence_id"),
-            ...(action === "assign" ? { assignee_id: fields.get("assignee_id") } : {}),
-          }, action === "assign" ? "改派已記錄。" : "迴避已記錄。", refresh);
-        }}>
-          {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id">
-            <option value="">選擇承辦人</option>{work.eligible_assignees.map((person) =>
-              <option key={person.staff_id} value={person.staff_id}>{person.name}</option>)}
-          </select></label>}
-          <label>原因 <input required name="reason" maxLength={400} /></label>
-          <EvidenceField fetcher={fetcher} />
-          {work.allowed_actions.includes("recuse") && <button type="submit" value="recuse" disabled={command.busy}>迴避此件</button>}
-          {work.allowed_actions.includes("assign") && <button type="submit" value="assign" disabled={command.busy || !work.eligible_assignees.length}>改派</button>}
-        </form>
-      </details>}
-      {work.history.length > 0 && <details>
-        <summary>待辦異動歷史</summary>
-        <ul>{work.history.map((row) => <li key={row.revision}>{row.action === "recuse" ? "迴避" : "改派"}・{formatTime(row.at)}
-          ・{row.reason}・證據 {row.evidence_id}</li>)}</ul>
-      </details>}
-    </section>)}
+    {command.error !== null && <Failure error={command.error} />}
+    {items.map(work => <WorkRow key={work.report_version_id} work={work} command={command} fetcher={session.fetcher} />)}
   </section>;
 }
 
 export function PeopleWorkbench({ fetcher, identity }: { fetcher: typeof fetch; identity: DevIdentity | null }) {
-  const staff = usePeopleQuery<{ items: Staff[]; policy: Policy }>(fetcher, "/staff");
+  if (!identity) return <StatePanel kind="denied" reference="PEOPLE_ACCESS" />;
+  const session = peopleSession(fetcher, identity);
+  return <PeopleContent key={session.id} session={session} identity={identity} />;
+}
+
+function PeopleContent({ session, identity }: { session: PeopleSession; identity: DevIdentity }) {
+  const staff = usePeopleQuery<{ items: Staff[]; policy: Policy }>(session.fetcher, "/staff");
   const [chosen, setChosen] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const list = staff.result.kind === "ready" ? staff.result.value.items : [];
@@ -277,9 +370,9 @@ export function PeopleWorkbench({ fetcher, identity }: { fetcher: typeof fetch; 
         {list.map((row) => <option key={row.staff_id} value={row.staff_id}>{row.name}（{STAFF_STATES[row.employment]}）</option>)}
       </select></label> : <p>沒有可檢視的人員。</p>}
     </>}
-    {selected && <StaffDetail key={selected} id={selected} fetcher={fetcher} identity={identity}
+    {selected && <StaffDetail key={selected} id={selected} session={session} identity={identity}
       onRefresh={() => { staff.refresh(); setReloadKey((value) => value + 1); }} />}
     {identity?.roles.some((role) => REVIEW_ROLES.includes(role)) &&
-      <ResearchWork key={reloadKey} fetcher={fetcher} />}
+      <ResearchWork key={reloadKey} session={session} />}
   </section>;
 }
