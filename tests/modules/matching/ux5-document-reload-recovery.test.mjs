@@ -400,15 +400,17 @@ test("R1 stale roster on first lookup cannot file B's pending command under A", 
     { posts: 0, replay: false });
 });
 
-for (const [reason, change] of [
-  ["key", { key: "other" }],
-  ["actor_id", { actor_id: "b" }],
-  ["actor_type", { actor_type: "service" }],
-  ["reviewer role", { roles: ["sales"] }],
+for (const [reason, changedRoster] of [
+  ["missing row", () => []],
+  ["duplicate key", row => [row, { ...row, actor_id: "b" }]],
+  ["key", row => [{ ...row, key: "other" }]],
+  ["actor_id", row => [{ ...row, actor_id: "b" }]],
+  ["actor_type", row => [{ ...row, actor_type: "service" }]],
+  ["reviewer role", row => [{ ...row, roles: ["sales"] }]],
 ]) {
   test(`R1 changed ${reason} after lookup blocks both first send and replay`, async t => {
     const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
-    const changedBeforePost = (row, read) => [read < 3 ? row : { ...row, ...change }];
+    const changedBeforePost = (row, read) => read < 3 ? [row] : changedRoster(row);
     const first = await reload("a", "a", "a", changedBeforePost);
     first.lookup();
     await until(() => first.button("重新評估"));
@@ -417,6 +419,14 @@ for (const [reason, change] of [
     assert.equal(first.posts().length, 0);
 
     const original = await lose(reload);
+    const denied = await reload("a", "a", "a", (row, read) => read === 1 ? [row] : changedRoster(row));
+    denied.lookup();
+    await until(() => denied.text().includes("MATCHING_IDENTITY"));
+    assert.equal(denied.button("以原鍵重播"), undefined);
+    assert.equal(denied.button("重新評估"), undefined);
+    assert.ok(!denied.text().includes(original.headers["idempotency-key"]));
+    assert.equal(denied.posts().length, 1);
+
     const next = await reload("a", "a", "a", changedBeforePost);
     next.lookup();
     await until(() => next.button("以原鍵重播"));
