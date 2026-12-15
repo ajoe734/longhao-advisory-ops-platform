@@ -202,7 +202,9 @@ test("a confirmed command releases the key so a distinct new command can use a f
   button("查原案件").click();
   await until(() => /原請求結果仍未確認/.test(text()));
   button("重送原請求").click();
-  await until(() => text().includes("作業已記錄") && button("送出調查作業") && !button("送出調查作業").disabled);
+  await until(() => text().includes("作業已記錄") && find(".m04-timeline"));
+  assert.equal(find("input").value, "");
+  assert.ok(button("送出調查作業").disabled);
   assert.equal(posts()[0].headers.get("Idempotency-Key"), posts()[1].headers.get("Idempotency-Key"));
 
   chooseInvestigation("record_investigation");
@@ -213,12 +215,12 @@ test("a confirmed command releases the key so a distinct new command can use a f
   assert.equal(posts().length, 3);
   assert.notEqual(posts()[0].headers.get("Idempotency-Key"), posts()[2].headers.get("Idempotency-Key"));
   assert.equal(evidencePosts().length, 2, "a genuinely new intent uploads its own evidence");
-  await until(() => find(".m04-timeline").querySelectorAll("li").length === 2);
+  await until(() => find(".m04-timeline")?.querySelectorAll("li").length === 2);
   assert.match(text(), /移交主管/);
   assert.match(text(), /記錄調查/);
 });
 
-test("switching to a different case drops a pending confirmation for the previous case and never shows its late content", async t => {
+test("switching to a different case hides a pending confirmation for the previous case and never shows its late content", async t => {
   const late = Promise.withResolvers();
   let case1Gets = 0;
   const { window, button, text, fillReason } = await mount(t, request => {
@@ -358,6 +360,7 @@ test("412 after an unknown result compares the submitted snapshot and blocks sta
   await until(() => ui.text().includes("版本 4"));
   assert.equal(ui.posts().length, 2);
   assert.ok(!ui.find("input"));
+  assert.match(ui.text(), /原送出版本 3，目前版本 4/);
   ui.button("確認差異並使用新版").click();
   await until(() => ui.find("input"));
   assert.equal(ui.find("input").value, "");
@@ -505,4 +508,48 @@ test("returning A after B reauthorizes before restoring the exact unresolved com
   assert.equal(ui.posts()[1].body, ui.posts()[0].body);
   assert.equal(ui.posts()[1].headers.get("If-Match"), '"3"');
   assert.equal(ui.posts()[1].headers.get("Idempotency-Key"), ui.posts()[0].headers.get("Idempotency-Key"));
+});
+
+test("first 412 keeps comparison after a failed reload and a stale return from another case", async t => {
+  let reads = 0;
+  const ui = await mount(t, req => {
+    if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+    if (req.method !== "GET") return Response.json({ status: 412, current_version: 5 }, { status: 412 });
+    if (++reads === 2) throw new TypeError("read failed");
+    return Response.json(baseCase("case-1", { version: reads === 1 ? 3 : reads === 3 ? 4 : 6,
+      risk_level: reads === 1 ? "standard" : "high" }));
+  });
+  await until(() => ui.find("input"));
+  ui.fillReason("合成比較");
+  ui.button("送出調查作業").click();
+  await until(() => ui.button("重載並檢視差異"));
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.text().includes("失敗"));
+  assert.match(ui.text(), /版本 3.*目前版本：5/);
+  ui.window.location.hash = "/aml/cases/case-2";
+  await until(() => ui.text().includes("案件 case-2"));
+  ui.window.location.hash = "/aml/cases/case-1";
+  await until(() => ui.text().includes("案件 case-1"));
+  assert.match(ui.text(), /版本 3.*目前版本：5/);
+  assert.ok(!ui.find("input"));
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.button("確認差異並使用新版"));
+  assert.match(ui.text(), /原送出版本 3，目前版本 6.*一般 → 高/);
+  assert.equal(ui.posts().length, 1);
+});
+
+test("a late evidence upload cannot start a command after leaving the case", async t => {
+  const late = Promise.withResolvers();
+  const ui = await mount(t, req => Response.json(baseCase(req.url === path("case-1") ? "case-1" : "case-2")),
+    { upload: () => late.promise });
+  await until(() => ui.find("input"));
+  ui.fillReason("PRIVATE");
+  ui.button("送出調查作業").click();
+  await until(() => ui.evidencePosts().length === 1);
+  ui.window.location.hash = "/aml/cases/case-2";
+  await until(() => ui.text().includes("案件 case-2"));
+  late.resolve(Response.json({ asset_id: "late-asset" }));
+  await delay(30);
+  assert.equal(ui.posts().length, 0);
+  assert.equal(ui.find("input").value, "");
 });

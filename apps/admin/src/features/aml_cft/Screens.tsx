@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../../shell/runtime";
 import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
@@ -57,71 +57,116 @@ type CaseCommand = {
   readonly send: () => Promise<unknown>;
 };
 
-export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
+type CaseView = ViewState<AmlCaseInvestigation>;
+type Conflict = Extract<CaseView, { kind: "conflict" }>;
+type Recovery = Conflict | { kind: "unknown"; command: CaseCommand };
+
+// App retains identity objects across routes and memoizes the authorized fetcher
+// for a cookie session. No case data goes into browser storage.
+const sessions = new WeakMap<object, Map<string, Recovery>>();
+
+function checkedCase(value: AmlCaseInvestigation, id: string, recovery?: Recovery): CaseView {
+  const original = recovery?.kind === "unknown" ? recovery.command.original : recovery?.value;
+  if (value.id !== id || (original && value.tenant_id !== original.tenant_id)) return { kind: "denied" };
+  if (recovery?.kind !== "conflict") return { kind: "ready", value };
+  if (!Number.isSafeInteger(value.version) || value.version < recovery.currentVersion) {
+    return { ...recovery, message: "重讀尚未取得最新版本，請稍後再試。" };
+  }
+  const before = recovery.value;
+  const risk = { low: "低", standard: "一般", high: "高" };
+  return {
+    kind: "stale", value,
+    message: `原送出版本 ${before.version}，目前版本 ${value.version}。`
+      + `風險等級 ${risk[before.risk_level]} → ${risk[value.risk_level]}，`
+      + `處理紀錄 ${before.actions.length} → ${value.actions.length} 筆。請檢視新版內容後確認。`,
+  };
+}
+
+export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM04Api("/api/v1", fetcher), [fetcher]);
-  const retry = useRef<CaseCommand | null>(null);
+  const session = identity ?? fetcher;
+  const [recovery, setRecovery] = useState(() => id ? sessions.get(session)?.get(id) : undefined);
+  const active = useRef(false);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const remember = (next?: Recovery) => {
+    if (!id || !active.current) return;
+    if (next) {
+      const cases = sessions.get(session) ?? new Map<string, Recovery>();
+      cases.set(id, next);
+      sessions.set(session, cases);
+    } else {
+      sessions.get(session)?.delete(id);
+    }
+    setRecovery(next);
+  };
   const [pending, setPending] = useState(false);
-  const [uncertain, setUncertain] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [state, reload, setState] = useViewState<ViewState<AmlCaseInvestigation>>(
-    () => id ? api.getCase(id).then((result) => ({ kind: "ready" as const, value: result.value }))
+  const [state, reload, setState] = useViewState<CaseView>(
+    () => id ? api.getCase(id).then(({ value }) => checkedCase(value, id, recovery))
       .catch((failure) => failedState<AmlCaseInvestigation>(failure))
       : Promise.resolve({ kind: "empty", message: "請由工作佇列選擇一筆案件。" }),
     { kind: "loading" }, [api, id],
   );
-  const refresh = () => {
-    retry.current = null;
-    setUncertain(false);
-    setError(null);
-    reload();
-  };
-  // GET exposes case history without a command identifier. Even an identical
-  // action and evidence can belong to another request. Only POST has a receipt.
-  const queryOriginal = async () => {
-    if (!id || pending || !retry.current) return;
+  const retry = state.kind === "ready" && recovery?.kind === "unknown" ? recovery.command : null;
+  // GET has no command identifier. Even matching history cannot release the key.
+  const reread = async () => {
+    if (!id || pending) return;
+    if (!recovery || state.kind === "error") return reload();
     setPending(true);
     setError(null);
     try {
       const { value } = await api.getCase(id);
-      setState({ kind: "ready", value });
-      setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
+      const next = checkedCase(value, id, recovery);
+      setState(next);
+      if (next.kind === "stale" && recovery.kind === "conflict") {
+        remember({ ...recovery, currentVersion: value.version });
+      } else if (next.kind === "ready") {
+        setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
+      }
     } catch (failure) {
       const reason = failedState<AmlCaseInvestigation>(failure);
-      if (reason.kind === "denied") {
-        setState(reason);
-        retry.current = null;
-        setUncertain(false);
-      } else {
-        setError("重讀案件失敗，原請求仍待查。可沿用原請求重送，或稍後再查。");
-      }
+      if (reason.kind === "denied") setState(reason);
+      else setError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
+        : "重讀案件失敗，原請求仍待查。可沿用原請求重送，或稍後再查。");
     } finally {
       setPending(false);
     }
   };
   const submit = async (command: CaseCommand) => {
-    if (!id || pending || state.kind !== "ready") return;
-    retry.current = command;
+    if (!active.current || !id || pending || state.kind !== "ready") return;
+    // A route change while POST is in flight also leaves its result unknown.
+    remember({ kind: "unknown", command });
     setPending(true);
     setError(null);
     setMessage("");
     try {
       await command.send();
+      if (!active.current) return;
+      remember();
       setMessage("作業已記錄。");
-      refresh();
+      setState({ kind: "loading" });
+      reload();
     } catch (failure) {
+      if (!active.current) return;
       const reason = failedState(failure, command.original);
-      if (reason.kind === "conflict" || reason.kind === "denied") {
+      if (reason.kind === "conflict") {
+        reason.currentVersion = Math.max(reason.currentVersion, state.value.version, command.original.version + 1);
+        remember(reason);
         setState(reason);
-        retry.current = null;
-        setUncertain(false);
-      } else if (uncertain || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
-        setUncertain(true);
+      } else if (reason.kind === "denied") {
+        if (!retry) remember();
+        setState(reason);
+      } else if (retry || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
+        // Evidence validation precedes receipt lookup, so a rejected replay
+        // cannot establish that the original request failed.
         setError("結果尚未確認。可沿用原請求重送，或查原案件核對處理紀錄。");
       } else {
-        retry.current = null;
-        setUncertain(false);
+        remember();
         setError(describe(failure));
       }
     } finally {
@@ -129,7 +174,7 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
     }
   };
   const act = async (scope: "investigation" | "review", kind: InvestigationAction | ReviewAction, reason: string) => {
-    if (!id || pending || state.kind !== "ready" || retry.current) return;
+    if (!id || pending || state.kind !== "ready" || sessions.get(session)?.has(id)) return;
     const original = state.value;
     const etag = `"${original.version}"`;
     const key = idempotencyKey("aml_case");
@@ -163,11 +208,16 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
     <a href="#/aml/cases">返回工作佇列</a>
     {message && <p role="status">{message}</p>}
     <ActionError error={error} />
-    {uncertain && <div className="m04-buttons">
-      <button onClick={() => retry.current && void submit(retry.current)} disabled={pending}>重送原請求</button>
-      <button onClick={() => void queryOriginal()} disabled={pending}>查原案件</button>
+    {retry && !pending && !error && <p role="status">原請求結果仍未確認，請查原案件或重送原請求。</p>}
+    {retry && !pending && <div className="m04-buttons">
+      <button onClick={() => void submit(retry)}>重送原請求</button>
+      <button onClick={() => void reread()}>查原案件</button>
     </div>}
-    <AmlCaseDetail state={state} busy={pending || uncertain} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
-      onReview={(kind, reason) => act("review", kind, reason)} onReload={refresh} />
+    {state.kind === "stale" && recovery?.kind === "conflict" && <button onClick={() => {
+      remember();
+      setState({ kind: "ready", value: state.value });
+    }}>確認差異並使用新版</button>}
+    <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
+      onReview={(kind, reason) => act("review", kind, reason)} onReload={reread} />
   </div>;
 }
