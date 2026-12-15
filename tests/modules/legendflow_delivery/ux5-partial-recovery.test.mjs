@@ -366,3 +366,54 @@ test("late completion cannot override a different selection, a route remount, or
   assert.ok(!ui.text().includes(key) && !ui.text().includes(failed.customer_id));
   assert.equal(ui.posts().length, 1);
 });
+
+test("an inconclusive retry keeps the failed lookup reference and the original key", async t => {
+  let tries = 0;
+  const ui = await mount(t, (_, data) => {
+    if (++tries === 1) return problem(503, "provider_lookup_failure");
+    const stillUnknown = { ...unknown, version: 5, attempt_count: 2 };
+    data.items = [delivered, stillUnknown, failed];
+    return answer(stillUnknown);
+  });
+  await ui.select(unknown);
+  await ui.reason();
+  ui.button(query).click();
+  await until(() => ui.text().includes("provider_lookup_failure"));
+  ui.button(query).click();
+  await until(() => ui.detail()?.textContent.includes("交付更新為 v5"));
+  assert.match(ui.detail().textContent, /ref-provider_lookup_failure/);
+  assert.ok(ui.detail().textContent.includes(ui.posts()[0].headers.get("Idempotency-Key")));
+  assert.deepEqual(ui.posts().map(r => r.url), [lookup, lookup]);
+  assert.ok(!ui.button(redrive));
+});
+
+test("412 reports the server version even while the list still has the viewed job", async t => {
+  const ui = await mount(t, () => problem(412, "version_conflict", 10));
+  await ui.select(failed);
+  await ui.reason();
+  ui.button(redrive).click();
+  await until(() => ui.button("比較差異"));
+  assert.match(ui.find('[data-state="changed"]').textContent, /v9.*v10/);
+  ui.button("比較差異").click();
+  await delay(20);
+  assert.ok(!ui.button("重新套入仍有效內容") && !ui.button(redrive));
+  assert.equal(ui.posts().length, 1);
+});
+
+test("late success refreshes only matching evidence and keeps another member's draft", async t => {
+  const pending = Promise.withResolvers();
+  const ui = await mount(t, () => pending.promise);
+  await ui.select(unknown);
+  await ui.reason();
+  ui.button(query).click();
+  await ui.select(failed);
+  await ui.reason();
+  const matched = { ...unknown, version: 5, state: "accepted", provider_message_ref: "late-ref" };
+  ui.data.items = [delivered, matched, failed];
+  pending.resolve(answer(matched));
+  await until(() => ui.text().includes("late-ref") && enabled(ui.button(redrive)));
+  assert.doesNotMatch(ui.detail().textContent, /late-ref/);
+  assert.ok(ui.detail().textContent.includes(failed.id));
+  assert.equal(ui.find("#m09-reason").value, "query original");
+  assert.equal(ui.posts().length, 1);
+});
