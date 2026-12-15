@@ -38,18 +38,22 @@ async function bundle(entry) {
 const component = await bundle(fixture);
 const app = await bundle("src/main.tsx");
 const at = "2026-12-12T02:20:00Z";
+const sources = ["legal_entity", "pool", "agent", "portfolio", "risk_snapshot", "performance_snapshot"];
 const model = {
   id: "00000000-0000-0000-0000-000000000001", tenant_id: "00000000-0000-0000-0000-000000000010",
   version: 4, created_at: at, updated_at: at, snapshot_version: 2, portfolio_ref: "model-a",
   portfolio_name: "合成模型甲", strategy_category: "平衡", market: "TW", agent_ref: "agent-a",
   pool_ref: "pool-a", pool_legal_entity_name: "合成投資公司", source_occurred_at: at,
   risk_level: "moderate", risk_as_of: at, performance_as_of: at, performance_verified: true,
-  performance_period_start: "2026-12-01T00:00:00Z", performance_period_end: at,
+  performance_period_start: "2026-12-01T00:00:00Z", performance_period_end: at, performance_return_bps: 375,
   description_version: "v2", risk_disclosure_version: "v1", published_listing_version: null,
-  source_snapshot_sha256: "a".repeat(64), client_description: "合成說明", source_refs: {}, reviews: [],
+  source_snapshot_sha256: "a".repeat(64), client_description: "合成說明", reviews: [],
+  source_refs: Object.fromEntries(sources.map(kind => [kind, { system: "pantheon", external_id: "demo-" + kind, kind }])),
   integrity_codes: [], listing_state: "pending_compliance",
   allowed_actions: ["compliance_approved", "request_changes", "pause"],
 };
+const other = { ...model, id: "00000000-0000-0000-0000-000000000002",
+  portfolio_ref: "model-b", portfolio_name: "合成模型乙" };
 
 async function until(check) {
   for (let i = 0; i < 200; i++) {
@@ -100,8 +104,6 @@ test("same-turn double click calls the real workbench onReview once until settle
 });
 
 test("an immediate conflicting click cannot reenter and a second record can finish independently", async t => {
-  const other = { ...model, id: "00000000-0000-0000-0000-000000000002",
-    portfolio_ref: "model-b", portfolio_name: "合成模型乙" };
   const first = Promise.withResolvers();
   const second = Promise.withResolvers();
   const calls = [];
@@ -142,14 +144,17 @@ test("rejected callbacks and synchronous throws release the row without claiming
   assert.ok(!actions().querySelector("button:disabled"));
   assert.match(actions().textContent, /無法確認/);
   button("退回補正").click();
-  await delay(0);
+  await until(() => actions().querySelector('[role="alert"]'));
   assert.equal(calls, 2);
   assert.ok(!actions().querySelector("button:disabled"));
   assert.doesNotMatch(window.document.body.textContent, /已核准|處理中|synthetic callback failure/);
-  render({ kind: "ready", value: [{ ...model, version: 5, allowed_actions: ["pause"] }] });
+  render({ kind: "ready", value: [{ ...model, allowed_actions: ["pause"] }] });
   assert.doesNotMatch(actions().textContent, /無法確認/);
   assert.ok(!button("法遵核准上架"));
   assert.ok(!button("暫停上架").disabled);
+  render({ kind: "ready", value: [{ ...model, version: 5 }] });
+  assert.doesNotMatch(actions().textContent, /無法確認/);
+  assert.ok(!button("退回補正").disabled);
 });
 
 test("a reload, revoked actions and denied access take precedence over a late settlement", async t => {
@@ -200,12 +205,12 @@ test("unmount isolates a new workbench from the old callback's late rejection", 
 const listPath = "/api/v1/catalog/portfolios";
 const reviewPath = `${listPath}/${model.id}/reviews`;
 const assetPath = "/internal/platform/world/assets";
-const listResponse = record => Response.json({ items: [record], as_of: at, next_cursor: null });
+const listResponse = (...items) => Response.json({ items, as_of: at, next_cursor: null });
 
 async function mountApp(t, respond) {
   const ui = page(t);
   const { window } = ui;
-  const actor = { key: "reviewer", roles: ["compliance_reviewer"], actor_id: "reviewer",
+  const actor = { key: "reviewer", roles: ["compliance_reviewer"], actor_type: "human", actor_id: "reviewer",
     group: "合成", label: "合成法遵", authorization: "synthetic-reviewer" };
   const requests = [];
   window.prompt = () => "  check_source  ";
@@ -267,6 +272,38 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
 });
 
+test("App can review a second record and reload without unlocking the first or restoring revoked actions", async t => {
+  const first = Promise.withResolvers();
+  const secondPath = `${listPath}/${other.id}/reviews`;
+  const returned = { ...other, version: 5, listing_state: "changes_requested", allowed_actions: [] };
+  let reads = 0;
+  let uploads = 0;
+  const { button, actions, requests, screen } = await mountApp(t, ({ url }) => {
+    if (url === listPath) return ++reads === 1 ? listResponse(model, other)
+      : listResponse(returned, { ...model, allowed_actions: ["request_changes"] });
+    if (url === assetPath) return Response.json({ asset_id: "proof-" + ++uploads });
+    if (url === reviewPath) return first.promise;
+    if (url === secondPath) return Response.json(returned, { headers: { ETag: '"5"' } });
+    assert.fail(url);
+  });
+  button("法遵核准上架").click();
+  await until(() => requests.some(r => r.url === reviewPath));
+  button("退回補正", 1).click();
+  await until(() => reads === 2 && screen().textContent.includes("已退修"));
+  assert.ok(!button("法遵核准上架", 1));
+  assert.ok(button("退回補正", 1).disabled);
+  assert.equal(actions().textContent, "");
+  button("退回補正", 1).click();
+  first.resolve(Response.json({ status: 409, code: "catalog_source_version_stale", detail: "來源已變更",
+    correlation_id: "request-409", retryable: false }, { status: 409 }));
+  await until(() => screen().querySelector(".action-error") && !button("退回補正", 1).disabled);
+  assert.ok(!button("法遵核准上架", 1));
+  assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+  assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, assetPath, secondPath, listPath]);
+  assert.equal(JSON.parse(requests[4].body).action, "request_changes");
+  assert.notEqual(requests[2].headers.get("Idempotency-Key"), requests[4].headers.get("Idempotency-Key"));
+});
+
 test("App cancellation and failed evidence upload never send a review", async t => {
   const { button, requests, screen, window } = await mountApp(t, ({ url }) => {
     if (url === listPath) return listResponse(model);
@@ -315,4 +352,30 @@ test("App double click sends one command and waits for the reloaded listing befo
   assert.ok(!button("法遵核准上架"));
   assert.ok(!button("退回補正").disabled);
   assert.equal(requests.length, 4);
+});
+
+test("App failed reload after review offers a read retry and never presents approval from the POST", async t => {
+  let reads = 0;
+  const { button, actions, requests, screen } = await mountApp(t, ({ url }) => {
+    if (url === listPath) {
+      if (++reads === 1) return listResponse(model);
+      const status = reads === 2 ? 503 : 403;
+      return Response.json({ status, code: "catalog_read_failed", detail: "無法讀取",
+        correlation_id: "read-" + status, retryable: status === 503 }, { status });
+    }
+    if (url === assetPath) return Response.json({ asset_id: "proof-a" });
+    if (url === reviewPath) return Response.json({ ...model, version: 5, listing_state: "approved",
+      published_listing_version: 2, allowed_actions: ["request_changes", "pause"] });
+    assert.fail(url);
+  });
+  button("法遵核准上架").click();
+  await until(() => screen().textContent.includes("型錄讀取失敗"));
+  assert.ok(!actions());
+  assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+  screen().querySelector('[role="alert"] button').click();
+  await until(() => screen().textContent.includes("read-403"));
+  assert.doesNotMatch(screen().textContent, /合成模型甲|已核准|處理中/);
+  assert.ok(!actions());
+  assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath, listPath]);
+  assert.equal(requests.at(-1).method, "GET");
 });
