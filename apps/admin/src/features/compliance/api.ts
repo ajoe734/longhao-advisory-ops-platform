@@ -35,7 +35,7 @@ export type Queue = {
   items: Array<{ id: string; title: string; latest_revision: number; effective_revision: number | null; state: keyof typeof states }>;
   next_cursor: string | null;
 };
-export type PolicyVersion = Revision & {
+export type PolicyVersion = Revision & Pick<PolicyLine, "service_scope" | "document"> & {
   change_summary: string; applicability: string; system_impact: string; filing_note: string;
   document_evidence: Evidence; training_evidence: Evidence; filing_receipt: Evidence | null; decision: Decision | null;
 };
@@ -84,17 +84,8 @@ async function unpack<T>(response: Response): Promise<T> {
     response.headers.get("X-Correlation-Id") ?? value?.correlation_id ?? "");
 }
 
-// App memoizes authorizedFetch for one identity. Keep that boundary across
-// route remounts without copying credentials or using browser storage.
-const sessions = new WeakMap<typeof fetch, object>();
-
 export class ComplianceApi {
-  readonly session: object;
-
-  constructor(private readonly fetcher: typeof fetch) {
-    this.session = sessions.get(fetcher) ?? {};
-    sessions.set(fetcher, this.session);
-  }
+  constructor(readonly fetcher: typeof fetch) {}
 
   get<T>(path: string, signal?: AbortSignal) {
     return this.fetcher(`/api/v1/compliance${path}`, { signal }).then(unpack<T>);

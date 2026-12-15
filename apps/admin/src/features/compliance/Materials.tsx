@@ -3,6 +3,7 @@ import {
   audiences, channels, ComplianceApi, denied, documents, purposes, services, states, target,
   type Material, type Queue, type Variant,
 } from "./api";
+import { StatePanel } from "../../shell/states";
 import { ActionForm, Asset, Choices, DecisionRecord, Notes, Text, sameEvidence, useCommands, value, type Commands } from "./forms";
 
 const money = (cents: number) => `NT$ ${(cents / 100).toLocaleString("zh-TW", { minimumFractionDigits: 2 })}`;
@@ -161,6 +162,21 @@ function Selected({ api, id, canCreate, refresh, restrict }: {
   return <>{panel}{current && <MaterialDetail key={current.version} commands={commands} material={current} canCreate={canCreate} />}</>;
 }
 
+function CreateMaterial({ api, selected, restrict, saved }: {
+  api: ComplianceApi; selected?: string; restrict: () => void; saved: (material: Material) => void;
+}) {
+  const [create, setCreate] = useState(false);
+  const draft = useCommands<Material>(api, "/materials", {
+    createLookup: selected ? `/materials/${selected}` : undefined, onDenied: restrict,
+    onSaved: next => { setCreate(false); saved(next); },
+  });
+  return <>
+    <button type="button" onClick={() => setCreate(shown => !shown)}>{create ? "關閉新增表單" : "新增素材"}</button>
+    {draft.panel}
+    {create && <Draft commands={draft.commands} />}
+  </>;
+}
+
 export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
   const [queue, setQueue] = useState<Queue>();
   const [selected, setSelected] = useState<string>();
@@ -169,17 +185,11 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
   const [reloadId, setReloadId] = useState(0);
   const [error, setError] = useState("");
   const [restricted, setRestricted] = useState(false);
-  const [create, setCreate] = useState(false);
-  const restrict = () => {
-    setRestricted(true); setQueue(undefined); setCreate(false); setError("無權讀取此素材，請重新確認權限。");
-  };
+  const restrict = () => { setRestricted(true); setQueue(undefined); };
   const refresh = () => setTick(n => n + 1);
-  const draft = useCommands<Material>(api, "/materials", {
-    createLookup: selected ? `/materials/${selected}` : undefined, onDenied: restrict,
-    onSaved: next => { setSelected(next.id); setCreate(false); refresh(); setReloadId(n => n + 1); },
-  });
 
   useEffect(() => {
+    if (restricted) return;
     const abort = new AbortController();
     const suffix = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
     api.get<Queue>(`/materials${suffix}`, abort.signal).then(next => {
@@ -190,20 +200,21 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
       else setError("無法取得素材清單，請重新載入。");
     });
     return () => abort.abort();
-  }, [api, cursor, tick]);
+  }, [api, cursor, tick, restricted]);
 
   const reload = () => {
     setQueue(undefined); setRestricted(false); setError(""); setReloadId(n => n + 1); refresh();
   };
+  if (restricted) return <>
+    <StatePanel kind="denied" title="目前無權讀取素材" reference="COMPLIANCE_ACCESS" />
+    <button type="button" onClick={reload}>重新載入</button>
+  </>;
   return <>
     <section className="panel">
       <h3>素材與使用證據</h3>
       <button type="button" onClick={reload}>重新載入</button>
-      {!restricted && canCreate && <>
-        <button type="button" onClick={() => setCreate(shown => !shown)}>{create ? "關閉新增表單" : "新增素材"}</button>
-        {draft.panel}
-        {create && <Draft commands={draft.commands} />}
-      </>}
+      {canCreate && queue && <CreateMaterial api={api} selected={selected} restrict={restrict}
+        saved={next => { setSelected(next.id); refresh(); setReloadId(n => n + 1); }} />}
       {error ? <p role="alert">{error}</p> : !queue ? <p role="status">載入素材中…</p> :
         queue.items.length === 0 ? <p>尚無素材。</p> : <ul>
           {queue.items.map((row) => <li key={row.id}><button type="button" aria-pressed={selected === row.id} onClick={() => {
@@ -213,7 +224,7 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
       {cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(null); }}>回第一頁</button>}
       {queue?.next_cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(queue.next_cursor); }}>下一頁</button>}
     </section>
-    {!restricted && selected && <Selected key={`${selected}:${reloadId}`} api={api} id={selected}
+    {selected && <Selected key={`${selected}:${reloadId}`} api={api} id={selected}
       canCreate={canCreate} refresh={refresh} restrict={restrict} />}
   </>;
 }
