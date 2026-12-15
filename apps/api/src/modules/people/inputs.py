@@ -8,7 +8,7 @@ from uuid import UUID
 
 from longhao_platform.types import PlatformError
 
-from .policy import CLASSIFICATION, MANAGED_ROLES, PURPOSE, wire
+from .policy import CLASSIFICATION, MANAGED_ROLES, PURPOSE, SIGNING_ROLE, wire
 
 SYMBOL = re.compile(r"^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$")
 MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -81,7 +81,7 @@ def parse_details(kind: str, body, at: datetime) -> dict:
     if "role" in details and (not isinstance(details["role"], str) or details["role"] not in MANAGED_ROLES):
         raise invalid("職務超出可管理範圍")
     if kind in {"grant", "delegate"}:
-        if details["role"] != "analyst_signer" or details["purpose"] != PURPOSE or details["classification"] != CLASSIFICATION:
+        if details["role"] != SIGNING_ROLE or details["purpose"] != PURPOSE or details["classification"] != CLASSIFICATION:
             raise invalid("此工作區僅核發分析師簽署用途與研究機密範圍的權限")
         if details.get("resource_id") is not None:
             details["resource_id"] = uuid(details["resource_id"], "resource_id")
