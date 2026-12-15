@@ -331,3 +331,61 @@ Node v22.23.5。共用依賴缺 jsdom，複製 apps/admin/package.json 到暫存
 資料庫與 migration 均未改。測試使用合成身分，無真實提供者驗收。候選 SHA 以 handoff 和
 PR head 為準，待 Codex 獨審、同 SHA CI 與合併。VM 禁止開站，1440×900 實機、
 政策核定與完整端對端驗收仍由 UX5-KPI 於 S21.4 接回，沿用前文未完成清單。
+
+## PR #165 第六輪退修與再交審
+
+接續 PR #148 `d9ff2a397cd61bb41ed70864b4157c1c194f1acf`。本輪舊候選
+`e7df728d4680936ba6ed2c32923110fc7377cc2a`，與 origin/dev 的共同基準
+`dd11fe58e77778240cc093e7c769a619aa285a19`。重新 fetch 的 dev 為
+`6915181a8ae40968bd425805fc155994533567ae`，兩筆增量未碰本卡，保留分支歷史。
+修正版程式及測試 `79df8f3b818e22757fb7a2b5c7920e32a959a7bd`，以下證據隨後單獨提交。
+候選以 handoff、遠端分支與 PR head 一致的完整 SHA 為準。
+
+### 定位與邊界
+
+- 沿用 App → UI-21 /crm/funnel → screens/operations.tsx 的 FunnelScreen →
+  AnalyticsWorkbench(fetcher) → ServiceEconomics。screens/finance.tsx 亦共用工作台。
+  本輪僅改 `apps/admin/src/features/analytics/AnalyticsWorkbench.tsx`、
+  `tests/modules/analytics/ux5-snapshot-consistency.test.mjs`（下稱 F）及本文件。
+- serviceView 取 workbench_fixtures 的正式合成身分 finance-operator 和 AnalyticsService +
+  MockFacts，mock_reconciliation、台北 [2026-12-01, 2027-01-01)、as_of
+  2026-12-12T10:20:00.123456Z。在 HTTP 邊界保留 complete，每個負例只改一處，
+  讀取實際表頭對應欄格，再還原並按套用。矛盾回應是受控注入，未主張服務會主動送出。
+- api/openapi.yaml AnalyticsEconomics 金額沿用 id129 字串或可空欄位，空白亦可通過 schema。
+  apps/api/src/modules/analytics/domain.py 的 decimal_wire 輸出定點十進位。
+  service.py 的 economics 要求各鏈明記認列，qa/test_ux_v4_analytics.py 的
+  test_source_identity_and_period_control_three_chain_totals 覆蓋移除認列。
+  僅依既有 can_view_economics、同一快照的 entries 與 allocations 判斷，不發額外查詢或重算金額。
+  沿用原狀態與表格，未變更視覺、API、授權、後端、資料型別或資料庫，無 migration。
+
+### 單變因重現及驗收
+
+先在僅加測試的 `2c9a22e6db3f4f1b2c874f2382f1cf281a140247` 執行
+`F=tests/modules/analytics/ux5-snapshot-consistency.test.mjs`、
+`node --test --test-name-pattern='contribution evidence' "$F"`，exit 1，10 敗 1 過。
+明記零收入的正例原已通過。舊版 Number 將空白解作零，貢獻檢查只擋 null 成本，
+沒有檢查已認列收入和來源。
+
+另用 `git archive e7df728` 隔離副本只覆入 79df8f3 的 F，執行
+`node --test --test-name-pattern='contribution evidence|blank allocation' "$F"`，
+exit 1，13 敗 1 過，以下新增案例在修正版雙月份均過。
+
+| 驗收與定位 | 舊候選觀察 | 修正版行為 |
+| --- | --- | --- |
+| #1 S21.4 62–65、94–96，isAmount、amount、checkCosts、metricState | total_cost 或 cost_totals.labor 空字串仍列 4,999.99，親帶人工空格或總成本 0x10 仍列 3,086.67，貢獻 NaN 列非數值 | 無效金額顯示「—」，相應貢獻顯示不可計算，狀態提示部分貢獻不可計算。保留線上訂閱人工 0、貢獻 351.65。分攤來源成本或分攤額空白則成本核對失敗，保留認列 5,800 |
+| #2 UC-21-H 淨服務貢獻，ServiceEconomics.hasRecognition、contribution | consolidated.recognized 為 null 仍列 4,999.99。親帶 flows.recognized 為 null 或空白、移除認列 entry、金額 Infinity、版本空白均仍列 3,086.67 | 逐欄要求認列金額及可追溯認列紀錄。全體須三鏈皆有來源，親帶缺來源時全體亦拒列。僅缺收入證據時每戶 156.665 元仍在。每例還原後重新套用恢復完整 |
+| #2 正向對照 | 明記零收入可列負貢獻 | jsdom 保留 0、-313.33 與全體 1,599.99。另以 PYTHONPATH=.:apps/api/src python3 執行合成 Replay(MockFacts).economy，僅移除親帶 recognized 或改其 amount 為 Decimal('0')，呼叫正式 AnalyticsService.economics，依序得到 unavailable 且兩貢獻皆 None、complete 且兩貢獻為 -313.33 與 1599.99，2/2 exit 0 |
+| 快照、隔離、恢復與前輪回歸 | 沿用前輪可重跑案例 | 摘要、下鑽、財務同期間、微秒與來源版本檢查，切換身分與日期、同條件刷新、延遲回應、樣本不足、客服摘要與主管下鑽、403、503、真正空頁與重試皆過 |
+
+### 執行結果
+
+Node v22.23.5，共用依賴缺 jsdom，沿用上輪方式在暫存目錄離線安裝 admin 的 package.json，
+已還原本工作樹原有 node_modules 連結。無鎖檔變更。
+
+- `node --test "$F"` 與 `ANALYTICS_TODAY=2027-01-15 node --test "$F"` 各 53 過、0 敗、0 跳過，exit 0。OpenAPI 回應驗證無非預期錯誤。
+- `npm run build --prefix apps/admin` 初次 5c1fb92 因索引認列值可能 undefined 出現 TS2345，exit 1。79df8f3 已納入缺鍵處理，重跑 exit 0，主 JS 785.10 kB 有超過 500 kB 提示。
+- `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py tests/modules/analytics/` 27 passed，exit 0，281.78 秒，Starlette TestClient 棄用警告 1 則。測試自舊版重現期間啟動，本輪未改任何 Python 程式、契約或測試。
+- `git diff --check origin/dev...HEAD`、`git diff --check e7df728...HEAD` 均 exit 0。
+
+候選待 Codex 同 SHA 獨審、CI 與合併。VM 禁止開站，未跑實機 1440×900 或外部驗收。
+母卡 UX5-KPI 仍由原流程接回 S21.4，政策核定與完整端對端驗收沿用前文未完成項目。
