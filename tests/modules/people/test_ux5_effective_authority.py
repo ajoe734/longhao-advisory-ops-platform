@@ -229,3 +229,27 @@ def test_departure_precedes_handover_and_successor_uses_own_credential(people):
     assert pending.signer_id == seed.actor(PROXY) and pending.credential_id == credential
     assert pending.status == "pending"
     assert latest_event(seed.world, "publication.created", report_version_id=version) is None
+
+
+def test_unrelated_live_grant_does_not_keep_expired_receipt_visible(people):
+    runtime, seed = people
+    version, _, _ = frozen_report(seed)
+    other, _, _ = frozen_report(seed, instrument="0050", title="合成仍有效報告")
+    end = seed.now + timedelta(minutes=5)
+    qualified_proxy(seed)
+    approved(seed, "grant", scope(version, end), subject=PROXY)
+    approved(seed, "grant", scope(other, end + timedelta(hours=1)), subject=PROXY)
+    at(runtime, seed, end - TICK)
+    path = f"/people/work-items/{version}/actions"
+    body = {"action": "recuse", "reason": "合成迴避", "evidence_id": seed.asset("synthetic recusal").asset_id}
+    key = {"Idempotency-Key": f"recusal:{uuid4()}"}
+    receipt = seed.call(PROXY, "POST", path, body, etag='"1"', headers=key)
+    assert receipt.body["revision"] == 2
+    assert seed.call(PROXY, "POST", path, body, etag='"1"', headers=key).body == receipt.body
+
+    at(runtime, seed, end)
+    assert ROLE in runtime.authenticator.authenticate(identity_request(PROXY)).roles
+    with no_business_change(runtime, seed, version):
+        seed.call(PROXY, "POST", path, body, etag='"1"', headers=key, expect=(403,))
+        assert [row["report_version_id"] for row in seed.call(PROXY, "GET", "/people/work-items").body["items"]] == [other]
+    change_work(seed, PROXY, other, 1, "recuse")
