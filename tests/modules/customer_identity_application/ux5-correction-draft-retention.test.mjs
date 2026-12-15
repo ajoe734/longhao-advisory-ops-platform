@@ -332,8 +332,7 @@ test("an unknown request stays private on a read-only refresh and after the acco
   assert.equal(ui.writes.length, 1);
 });
 
-test("customer switch and return during POST keep the original lock until the late 202 and GET", async t => {
-  const ui = await screen(t);
+async function returnDuringPost(ui) {
   await ui.submit();
   ui.server.customer = { ...customer, id: id(12) };
   ui.server.receipt = { ...receipt, customer_id: ui.server.customer.id };
@@ -346,6 +345,11 @@ test("customer switch and return during POST keep the original lock until the la
   await ui.mount();
   assert.ok(ui.text().includes(reason) && !ui.button("提出更正要求") && !ui.input());
   assert.equal(ui.drafts.size, 2);
+}
+
+test("customer switch and return during POST keep the original lock until the late 202 and GET", async t => {
+  const ui = await screen(t);
+  await returnDuringPost(ui);
   ui.server.receipt = withOpen(receipt);
   ui.server.post.resolve(acknowledged());
   await ui.until(() => ui.button("查詢原筆"));
@@ -355,6 +359,28 @@ test("customer switch and return during POST keep the original lock until the la
   assert.ok(!ui.text().includes("草稿"));
   assert.equal(ui.writes.length, 1);
 });
+
+for (const status of [412, 503]) {
+  test("a late " + status + " on return allows GET recovery without losing either customer's draft", async t => {
+    const ui = await screen(t);
+    await returnDuringPost(ui);
+    const count = ui.reads.length;
+    if (status === 412) ui.server.receipt = newer;
+    ui.server.post.resolve(failure(status));
+    if (status === 412) {
+      await ui.until(() => ui.button("比較差異"));
+      ui.button("比較差異").click();
+      await ui.until(() => ui.button("核對新版"));
+    } else {
+      await ui.until(() => ui.button("查詢原筆"));
+      ui.button("查詢原筆").click();
+      await ui.until(() => ui.reads.length > count && ui.find('[data-state="unknown"]'));
+    }
+    assert.ok(ui.text().includes(reason) && !ui.text().includes("另一客戶的草稿") && !ui.input());
+    assert.equal(ui.drafts.size, 2);
+    assert.equal(ui.writes.length, 1);
+  });
+}
 
 test("a late acknowledgment cannot affect another login editing the same customer and version", async t => {
   const ui = await screen(t);
