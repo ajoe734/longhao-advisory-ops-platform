@@ -1,6 +1,7 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
+import type { Review } from "./api";
 import type { LegendFlowRegistration as Receipt, OpenCorrection, ViewState } from "./types";
 import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
 
@@ -15,8 +16,8 @@ const stateLabel: Record<Receipt["state"], string> = {
 type RequestCorrection = (fields: string[], reason: string) => Promise<void>;
 type Correction = { fields: string[]; reason: string };
 
-function draftKey(row: Receipt) {
-  return JSON.stringify(["correction", row.tenant_id, row.customer_id, row.id, row.version]);
+function draftKey(row: Receipt, version = row.version) {
+  return JSON.stringify(["correction", row.tenant_id, row.customer_id, row.id, version]);
 }
 
 function correction(draft?: string): Correction {
@@ -26,6 +27,23 @@ function correction(draft?: string): Correction {
 function savedCorrection(drafts: Map<string, string> | null, row: Receipt) {
   const key = draftKey(row);
   return correction(drafts?.get(key + ":edit") ?? drafts?.get(key));
+}
+
+// Review is scoped to the login, customer and receipt. An open request resets
+// its outcome to idle, so keep the 202 identity across reloads of that Review.
+type Submission = {
+  key: string; draft: string; version: number; answers: string | null; request?: string;
+};
+const submissions = new WeakMap<Review, Submission>();
+
+function confirmsCorrection(row: Receipt, sent: Submission) {
+  if (!sent.request || draftKey(row, sent.version) !== sent.key) return false;
+  const { fields, reason } = correction(sent.draft);
+  return row.open_corrections?.some(({ request, original_registration_version }) =>
+    request.id === sent.request && original_registration_version === sent.version
+    && request.original_answers_version === sent.answers && request.reason_code === reason.trim()
+    // M01 sorts the fields on write. Preserve the operator's order in Drafts.
+    && request.requested_fields.length === fields.length && fields.every(field => request.requested_fields.includes(field)));
 }
 
 function sourceIssue(row: Receipt) {
@@ -162,6 +180,13 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   const outside = state.kind === "ready" &&
     (state.value.customer_id !== scope?.customerId || state.value.tenant_id !== scope.tenantId);
   const active = state.kind === "ready" && !outside && outcome?.kind !== "denied" ? state.value : null;
+  const sent = review && submissions.get(review);
+  const confirmed = active && sent && confirmsCorrection(active, sent) ? sent : null;
+  useLayoutEffect(() => {
+    if (!review || !confirmed || submissions.get(review) !== confirmed) return;
+    if (drafts?.get(confirmed.key) === confirmed.draft) drafts.delete(confirmed.key);
+    submissions.delete(review);
+  }, [review, confirmed, drafts]);
   useLayoutEffect(() => {
     select?.(active ? { row: active, close: () => onOpenMerge(null) } : null);
     return () => select?.(null);
@@ -185,18 +210,40 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   const open = receipt.open_corrections ?? [];
   const editable = !open.length && permitted && receipt.submission_state === "submitted" && !issue
     && (receipt.state === "validated" || receipt.state === "data_inconsistent");
-  const priorDraft = previous && previous.customer_id === receipt.customer_id && (permitted || open.length)
-    ? savedCorrection(drafts, previous) : null;
-  const saved = open.length || (permitted && outcome?.kind !== "idle") ? savedCorrection(drafts, receipt) : null;
+  const reference = (row: Receipt, label: string) => {
+    if (!permitted && !open.length || row.customer_id !== receipt.customer_id) return null;
+    const key = draftKey(row);
+    const draft = savedCorrection(drafts, row);
+    if (!draft.reason || (confirmed?.key === key && drafts?.get(key) === confirmed.draft)) return null;
+    const unsent = sent?.key !== key && outcome?.kind === "idle";
+    return <p>{label}{unsent ? "未送出" : "更正"}草稿（僅供參考）　{draft.fields.join("、")}　{draft.reason}</p>;
+  };
   const send: RequestCorrection = async (fields, reason) => {
     if (!review || !editable || previous || review.snapshot().kind !== "idle") return;
-    await review.submit(receipt, () => onRequestCorrection(fields, reason));
+    const key = draftKey(receipt);
+    const draft = drafts?.get(key);
+    submissions.delete(review);
+    // Capture the acknowledgment before the screen's automatic GET can
+    // replace it. A lost response has no request ID to match, even if the
+    // next GET returns an identical request from another operator.
+    const unsubscribe = review.subscribe(() => {
+      const result = review.snapshot();
+      if (draft && (result.kind === "acknowledged" || result.kind === "reconciling")) {
+        submissions.set(review, { key, draft, version: result.version, answers: receipt.answers_version,
+          request: result.kind === "acknowledged" ? result.request : undefined });
+      }
+    });
+    try {
+      await review.submit(receipt, () => onRequestCorrection(fields, reason));
+    } finally {
+      unsubscribe();
+    }
     if (review.snapshot().kind === "reload") onReload();
   };
   return <section className="m01-panel" aria-labelledby="legendflow-receipt-title">
     <h2 id="legendflow-receipt-title">客戶 360・資料核對模式</h2>
     {open.map(item => <OriginalCorrection key={item.request.id} item={item} query={onReload} />)}
-    {saved?.reason && <p>本版{open.length ? "未送出" : "更正"}草稿（僅供參考）　{saved.fields.join("、")}　{saved.reason}</p>}
+    {(open.length > 0 || outcome?.kind !== "idle") && reference(receipt, "本版")}
     {!open.length && (permitted || receipt.open_corrections) &&
       (outcome?.kind === "unknown" || outcome?.kind === "acknowledged") &&
       <CorrectionStatus request={outcome.request} sent={outcome.sent} queued={outcome.kind === "acknowledged"} query={onReload} />}
@@ -204,7 +251,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
       <p>網站已有新版，請重新核對受影響項目。檢視新版不會完成核對或關閉更正要求。</p>
       <StatePanel kind="changed" viewed={`v${previous.version}`} current={`v${receipt.version}`} differences={<>
         <h3>原版</h3>{evidence(previous)}
-        {priorDraft?.reason && <p>原版未送出草稿（僅供參考）　{priorDraft.fields.join("、")}　{priorDraft.reason}</p>}
+        {reference(previous, "原版")}
         <h3>新版</h3>{evidence(receipt)}
         <button type="button" onClick={accept}>核對新版</button>
       </>} />

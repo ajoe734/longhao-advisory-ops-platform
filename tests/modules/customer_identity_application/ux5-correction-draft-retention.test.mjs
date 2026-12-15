@@ -55,6 +55,17 @@ const receipt = { ...base, id: id(4), customer_id: customer.id, event_id: id(5),
 const path = "/api/v1/legendflow/registrations/" + receipt.id;
 const reason = "  請回網站核對合成問卷與授權日期  ";
 const fields = ["consents", "answers_version"];
+const newer = { ...receipt, version: 2, event_version: 2, answers_version: "Q-02" };
+// M01 sorts requested_fields and increments the request version independently.
+const request = { ...base, id: id(7), customer_id: customer.id, registration_id: receipt.id,
+  original_answers_version: receipt.answers_version, requested_fields: [...fields].sort(),
+  reason_code: reason.trim(), state: "queued", provider_reference: null };
+const acknowledged = () => Response.json(request, { status: 202 });
+function withOpen(row, changes = {}, originalVersion = 1) {
+  return { ...row, allowed_actions: [], open_corrections: [
+    { request: { ...request, ...changes }, job_id: id(8), original_registration_version: originalVersion },
+  ] };
+}
 const json = value => Response.json(value, { headers: { ETag: '"' + value.version + '"' } });
 const failure = status => Response.json({ code: "synthetic", detail: "private-detail", correlation_id: id(6) }, { status });
 
@@ -166,3 +177,65 @@ for (const [status, state] of [[422, "failed"], [503, "unknown"]]) {
     assert.equal(ui.writes.length, 1);
   });
 }
+
+test("202 waits for the original GET and a queued request clears only the exact draft", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  const [[key, draft]] = ui.drafts;
+  ui.drafts.set("other", "保留其他草稿");
+  ui.server.post.resolve(acknowledged());
+  await ui.until(() => ui.reads.length === 3 && ui.find('[data-state="pending"]'));
+  assert.equal(ui.drafts.get(key), draft, "a 202 alone is not the original GET");
+  assert.ok(ui.text().includes(reason) && !ui.button("提出更正要求"));
+  ui.server.receipt = withOpen(receipt);
+  ui.button("查詢原筆").click();
+  await ui.until(() => ui.text().includes(id(8)));
+  assert.deepEqual([...ui.drafts.keys()], ["other"]);
+  assert.equal(ui.drafts.get("other"), "保留其他草稿");
+  assert.ok(ui.find('[data-state="pending"]') && ui.text().includes(request.id));
+  assert.doesNotMatch(ui.text(), /草稿|網站通知已送出/);
+  assert.equal(ui.writes.length, 1);
+});
+
+for (const [label, row] of [
+  ["peer with identical text", withOpen(receipt, { id: id(9) })],
+  ["missing original version", withOpen(receipt, {}, null)],
+  ["different original version", withOpen(receipt, {}, 2)],
+  ["different questionnaire", withOpen(receipt, { original_answers_version: "Q-02" })],
+  ["different reason", withOpen(receipt, { reason_code: "另一原因" })],
+  ["different selection", withOpen(receipt, { requested_fields: ["answers_version"] })],
+  ["newer receipt alone", newer],
+]) {
+  test("202 followed by " + label + " cannot settle this draft", async t => {
+    const ui = await screen(t);
+    await ui.submit();
+    ui.server.receipt = row;
+    ui.server.post.resolve(acknowledged());
+    await ui.until(() => ui.text().includes(id(8)) || ui.find('[data-state="changed"]'));
+    assert.deepEqual([...ui.drafts.values()].map(JSON.parse), [{ fields, reason }]);
+    assert.ok(!ui.button("提出更正要求"));
+    if (row === newer) {
+      ui.button("比較差異").click();
+      await ui.until(() => ui.button("核對新版"));
+      assert.ok(ui.text().includes(reason));
+      ui.button("核對新版").click();
+      await ui.until(() => !ui.find('[data-state="changed"]'));
+      assert.ok(!ui.text().includes(reason) && !ui.button("送出更正要求"));
+    }
+    assert.equal(ui.writes.length, 1);
+  });
+}
+
+test("lost POST has no acknowledged ID even if a matching open request appears", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.server.post.reject(new TypeError("lost response"));
+  await ui.until(() => ui.find('[data-state="unknown"]'));
+  assert.ok(ui.text().includes(reason) && !ui.button("提出更正要求"));
+  ui.server.receipt = withOpen(receipt, { state: "sent", provider_reference: "synthetic-receipt" });
+  ui.button("查詢原筆").click();
+  await ui.until(() => ui.text().includes("synthetic-receipt"));
+  assert.deepEqual([...ui.drafts.values()].map(JSON.parse), [{ fields, reason }]);
+  assert.ok(!ui.button("提出更正要求"));
+  assert.equal(ui.writes.length, 1);
+});
