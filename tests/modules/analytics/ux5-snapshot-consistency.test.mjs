@@ -1113,3 +1113,59 @@ test("same version refresh and identity switch discard a late financial response
   assert.doesNotMatch(view.text(), /4,999\.99|三條服務鏈|自動對帳率/);
   assert.equal(calls, 2);
 });
+
+function economicCell(view, row, column) {
+  const table = view.find(".analytics-economics table");
+  const index = [...table.rows[0].cells].findIndex(cell => cell.textContent === column);
+  return [...table.rows].find(r => r.cells[0].textContent === row).cells[index].textContent;
+}
+
+function guidedRecognition(entry) {
+  return entry.chain === "guided_member" && entry.kind === "recognized";
+}
+
+for (const [name, column, field, mutate] of [
+  ["empty total", "全體", "總服務成本", e => { e.total_cost = ""; }],
+  ["empty labor", "全體", "人工", e => { e.cost_totals.labor = ""; }],
+  ["space labor", "親帶會員", "人工", (_, c) => { c.costs.labor = " "; }],
+  ["hex total", "親帶會員", "總服務成本", (_, c) => { c.total_cost = "0x10"; }],
+  ["invalid contribution", "親帶會員", null, (_, c) => { c.contribution = "NaN"; }],
+  ["missing income", "全體", "已認列收入", e => { e.consolidated.recognized = null; }],
+  ["missing chain income", "親帶會員", "已認列收入", (_, c) => { c.flows.recognized = null; }],
+  ["blank chain income", "親帶會員", "已認列收入", (_, c) => { c.flows.recognized = " "; }],
+  ["missing entry", "親帶會員", null, e => { e.entries = e.entries.filter(row => !guidedRecognition(row)); }],
+  ["invalid entry", "親帶會員", null, e => { e.entries.find(guidedRecognition).amount = "Infinity"; }],
+]) {
+  test("contribution evidence: " + name, async t => {
+    const view = await serviceView(t, finance.key, ({ economics }) =>
+      mutate(economics, economics.chains.find(c => c.id === "guided_member")));
+    await until(() => view.find(".analytics-economics table"));
+    const cell = (row, col = column) => economicCell(view, row, col);
+    assert.equal(cell("服務貢獻"), "不可計算");
+    if (field) assert.equal(cell(field), "—");
+    assert.match(view.find(".analytics-economics p").textContent, /不可計算/);
+    if (name.endsWith("entry")) assert.equal(cell("服務貢獻", "全體"), "不可計算");
+    if (name.includes("income") || name.endsWith("entry")) assert.match(view.text(), /156\.665 元/);
+    assert.equal(cell("人工", "線上訂閱"), "0");
+    assert.equal(cell("服務貢獻", "線上訂閱"), "351.65");
+    view.data.economics = fixtures[finance.key].economics;
+    view.submit();
+    await until(() => view.find(".analytics-economics table") &&
+      cell("服務貢獻", "全體") === "4,999.99" && cell("服務貢獻", "親帶會員") === "3,086.67");
+    assert.match(view.find(".analytics-economics p").textContent, /完整/);
+  });
+}
+
+test("contribution evidence: explicit zero recognition keeps negative contribution", async t => {
+  const view = await serviceView(t, finance.key, ({ economics }) => {
+    const guided = economics.chains.find(c => c.id === "guided_member");
+    economics.entries.find(guidedRecognition).amount = guided.flows.recognized = "0";
+    guided.contribution = "-313.33";
+    economics.consolidated.recognized = "2400";
+    economics.contribution = "1599.99";
+  });
+  await until(() => view.find(".analytics-economics table"));
+  assert.equal(economicCell(view, "已認列收入", "親帶會員"), "0");
+  assert.equal(economicCell(view, "服務貢獻", "親帶會員"), "-313.33");
+  assert.equal(economicCell(view, "服務貢獻", "全體"), "1,599.99");
+});
