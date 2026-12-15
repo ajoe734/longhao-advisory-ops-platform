@@ -131,6 +131,29 @@ def test_invalid_cli_source_or_path_is_not_echoed(options, capsys):
     assert not captured.out and "private-path" not in captured.err
 
 
+def test_explicit_m10_still_runs_original_replay(capsys):
+    assert drill.main(["--source", "m10"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["source"] == "m10" and report["duplicate_inbox"] == 4
+    assert report["before"] == report["restored"] == report["after_replay"]
+
+
+def test_evidence_changed_during_backup_is_rejected_before_initialization(monkeypatch, capsys):
+    opened = Mock(wraps=SQLitePeopleRepository)
+    copyfile = drill.shutil.copyfile
+
+    def damage_first_copy(source, target):
+        copyfile(source, target)
+        if target.name == drill.PEOPLE_EVIDENCE and source.parent.name.startswith("ux5-source-"):
+            target.write_text("{}")
+
+    monkeypatch.setattr(drill, "SQLitePeopleRepository", opened)
+    monkeypatch.setattr(drill.shutil, "copyfile", damage_first_copy)
+    assert drill.main(["--source", "people"]) == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "corrupt:governance.json"
+    assert opened.call_count == 1
+
+
 @pytest.fixture
 def archive(tmp_path):
     source, backup, target = (tmp_path / name for name in ("source", "backup", "target"))

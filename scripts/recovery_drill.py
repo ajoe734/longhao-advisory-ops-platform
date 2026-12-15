@@ -320,8 +320,12 @@ def _backup(source: Path, backup: Path, *, dataset: str = "m10") -> dict:
             manifest["schema_sha256"] = _schema_digest(live)
             manifest["records_sha256"] = canonical_hash(_people_records(live))
         live.backup(image)
+    # Evidence is a byte-for-byte copy. Pin the original before copying it.
+    manifest["sha256"] = {
+        database: sha256((backup / database).read_bytes()).hexdigest(),
+        evidence: sha256((source / evidence).read_bytes()).hexdigest(),
+    }
     shutil.copyfile(source / evidence, backup / evidence)
-    manifest["sha256"] = {name: sha256((backup / name).read_bytes()).hexdigest() for name in (database, evidence)}
     (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
 
