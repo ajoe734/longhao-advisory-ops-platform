@@ -58,6 +58,7 @@ def test_sqlite_backup_is_opened_once_after_source_closes_without_commands_or_se
     opened, backups, commands = [], [], []
     connect = sqlite3.connect
     command = SQLitePeopleRepository.command
+    actors = {"request_change": "hr-operator", "decide_change": "hr-supervisor", "change_work": "research-supervisor"}
 
     class ObservedConnection(sqlite3.Connection):
         def backup(self, image, **kwargs):
@@ -82,10 +83,7 @@ def test_sqlite_backup_is_opened_once_after_source_closes_without_commands_or_se
         return repo
 
     def observe_command(self, tenant, actor, operation, *args):
-        assert actor == str(PERSONAS_BY_KEY[{
-            "request_change": "hr-operator", "decide_change": "hr-supervisor",
-            "change_work": "research-supervisor",
-        }[operation]].id)
+        assert actor == str(PERSONAS_BY_KEY[actors[operation]].id)
         commands.append((self.path, operation))
         return command(self, tenant, actor, operation, *args)
 
@@ -168,20 +166,52 @@ def test_manifest_must_match_the_current_run(archive, damage, reason, monkeypatc
     assert not list(target.iterdir())
 
 
-@pytest.mark.parametrize("damage", [
-    "DROP TABLE people_command",
-    "ALTER TABLE people_command RENAME COLUMN digest TO incompatible_digest",
-    "DROP TRIGGER people_command_no_update",
+@pytest.mark.parametrize(("damage", "reason"), [
+    ("DROP TABLE people_command", "incompatible_people_schema"),
+    ("ALTER TABLE people_command RENAME COLUMN digest TO incompatible_digest", "incompatible_people_schema"),
+    ("DROP TRIGGER people_command_no_update", "incompatible_people_schema"),
+    ("DELETE FROM staff_work_projection", "people_records_mismatch"),
+    ("UPDATE staff_work_projection SET payload = replace(payload, 'Synthetic revoke', 'changed')",
+     "people_records_mismatch"),
 ])
-def test_incompatible_image_even_if_damaged_before_hashing(archive, damage, monkeypatch):
+def test_incompatible_image_even_if_damaged_before_hashing(damage, reason, monkeypatch):
+    connect = sqlite3.connect
+    opened = Mock(wraps=SQLitePeopleRepository)
+
+    class DamagedBackup(sqlite3.Connection):
+        def backup(self, image, **kwargs):
+            super().backup(image, **kwargs)
+            # Fault only the disposable SQLite image, before it has a file hash.
+            with image:
+                image.execute(damage)
+            assert image.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **kw: connect(*a, factory=DamagedBackup, **kw))
+    monkeypatch.setattr(drill, "SQLitePeopleRepository", opened)
+    with pytest.raises(drill.DrillError, match=reason):
+        drill.run_drill(source="people")
+    assert opened.call_count == 1
+
+
+def test_restored_history_is_verified_against_live_policy_and_immutable_receipts(archive):
     backup, target, trusted = archive
-    image = backup / drill.PEOPLE_DATABASE
-    with closing(sqlite3.connect(image)) as db:
-        db.execute(damage)
-        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
-    # Simulate a structurally valid but incompatible SQLite image at backup time.
-    trusted["sha256"][image.name] = sha256(image.read_bytes()).hexdigest()
-    (backup / "manifest.json").write_text(json.dumps(trusted))
-    monkeypatch.setattr(drill, "SQLitePeopleRepository", lambda path: pytest.fail("opened destination"))
-    with pytest.raises(drill.DrillError, match="incompatible_people_schema"):
-        drill._restore(backup, target, trusted, dataset="people")
+    service, asset = drill._restore(backup, target, trusted, dataset="people")
+    signer = PERSONAS_BY_KEY["analyst-signer"].principal()
+    assert service.access_principal(signer).roles == {"analyst"}
+    with closing(sqlite3.connect(service.repository.path)) as db:
+        with pytest.raises(sqlite3.IntegrityError, match="immutable people command evidence"):
+            db.execute("DELETE FROM people_command")
+        tenant, payload = db.execute("SELECT tenant, payload FROM staff_work_projection").fetchone()
+        document = json.loads(payload)
+        revoke, = [item for item in document["changes"].values() if item["kind"] == "revoke"]
+        assert revoke["state"] == "approved" and revoke["staff_id"] == str(signer.actor_id)
+        revoke["reason"] = "simulated divergence"
+        with db:
+            db.execute("UPDATE staff_work_projection SET payload = ? WHERE tenant = ?", (json.dumps(document), tenant))
+        with pytest.raises(drill.DrillError, match="people_history_mismatch"):
+            drill._measure_people(service, asset)
+        revoke["state"] = "returned"
+        with db:
+            db.execute("UPDATE staff_work_projection SET payload = ? WHERE tenant = ?", (json.dumps(document), tenant))
+        with pytest.raises(drill.DrillError, match="people_revocation_lost"):
+            drill._measure_people(service, asset)

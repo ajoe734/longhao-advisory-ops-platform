@@ -195,9 +195,12 @@ def _authority(service: PeopleService, asset: AssetRecord) -> dict:
     version = record["version_id"]
     staff = service.get_staff(_principal("hr-supervisor"), str(issued.actor_id)).body["staff"]
     _require(staff["roles"] == sorted(current.roles), "people_roles_mismatch")
+    access = service.recovery_access(issued)
+    _require(access.signer_resources == ({version} if SIGNING_ROLE in current.roles else set()),
+             "people_signature_scope")
     return {
         "employment": staff["employment"], "enabled": current.enabled, "roles": sorted(current.roles),
-        "can_recover_signature": service.recovery_access(issued).covers_signature(version),
+        "can_recover_signature": access.covers_signature(version),
         "signing_denial": service.signing_denial(
             str(issued.tenant_id), str(issued.actor_id), version, (), record["credential_id"],
             PURPOSE, CLASSIFICATION, service.clock(),
@@ -247,6 +250,15 @@ def _seed_people(source: Path):
     return _measure_people(service, asset), active
 
 
+def _people_records(db: sqlite3.Connection) -> dict:
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    return {
+        "staff_work_projection": [dict(row) for row in cursor.execute("SELECT * FROM staff_work_projection ORDER BY tenant")],
+        "people_command": [dict(row) for row in cursor.execute("SELECT * FROM people_command ORDER BY sequence")],
+    }
+
+
 def _measure_people(service: PeopleService, asset: AssetRecord) -> dict:
     repo = service.repository
     issued = _principal("analyst-signer")
@@ -262,9 +274,8 @@ def _measure_people(service: PeopleService, asset: AssetRecord) -> dict:
     # The command ledger is the immutable audit and receipt store. Reconstruct
     # the published histories from it without running any command on the copy.
     with closing(sqlite3.connect(repo.path.as_uri() + "?mode=ro", uri=True)) as db:
-        db.row_factory = sqlite3.Row
-        stored = [dict(row) for row in db.execute("SELECT * FROM staff_work_projection ORDER BY tenant")]
-        commands = [dict(row) for row in db.execute("SELECT * FROM people_command ORDER BY sequence")]
+        records = _people_records(db)
+    stored, commands = records["staff_work_projection"], records["people_command"]
     _require(len(stored) == 1 and stored[0]["tenant"] == tenant
              and all(row["tenant"] == tenant for row in commands), "people_tenant_mismatch")
     history = [json.loads(row["body"]) for row in commands if row["event_type"] == "people.change_approved"]
@@ -282,8 +293,7 @@ def _measure_people(service: PeopleService, asset: AssetRecord) -> dict:
     for item in rows["work"].values():
         item["recusals"] = sorted(item["recusals"])
     rows.update({
-        "staff_work_projection": stored, "people_command": commands, "history": history,
-        "work_history": work["history"], "authority": {staff_id: authority},
+        **records, "history": history, "work_history": work["history"], "authority": {staff_id: authority},
     })
     return {
         "counts": {key: len(value) for key, value in rows.items()},
@@ -308,6 +318,7 @@ def _backup(source: Path, backup: Path, *, dataset: str = "m10") -> dict:
             closing(sqlite3.connect(backup / database)) as image:
         if dataset == "people":
             manifest["schema_sha256"] = _schema_digest(live)
+            manifest["records_sha256"] = canonical_hash(_people_records(live))
         live.backup(image)
     shutil.copyfile(source / evidence, backup / evidence)
     manifest["sha256"] = {name: sha256((backup / name).read_bytes()).hexdigest() for name in (database, evidence)}
@@ -353,6 +364,7 @@ def _restore(backup: Path, target: Path, trusted: dict, *, dataset: str = "m10")
         _require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "sqlite_integrity")
         if dataset == "people":
             _require(_schema_digest(db) == trusted.get("schema_sha256"), "incompatible_people_schema")
+            _require(canonical_hash(_people_records(db)) == trusted.get("records_sha256"), "people_records_mismatch")
     world = SyntheticWorld()
     record = json.loads((target / evidence).read_text(encoding="utf-8"))
     digest = record.pop("sha256")
