@@ -1,0 +1,268 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+// Bundle the production UI-10 route in memory. Only the HTTP boundary is synthetic.
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const require = createRequire(new URL("package.json", admin));
+const { JSDOM } = require("jsdom");
+const { build } = require("vite");
+const [bundle] = await build({
+  root: fileURLToPath(admin), logLevel: "error",
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  build: { write: false, sourcemap: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "Admin" } },
+});
+const script = bundle.output.find(item => item.type === "chunk").code;
+
+const path = id => `/api/v1/aml/cases/${id}`;
+
+function baseCase(id, overrides = {}) {
+  return {
+    id, tenant_id: "tenant-1", version: 3, created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z",
+    allowed_actions: ["add_aml_case_action"], customer_id: "customer-1", application_id: "application-1",
+    screening_ids: ["screening-1"], state: "under_review", risk_level: "standard", assignee_id: "officer",
+    restricted_evidence_ids: [], opened_at: "2026-12-10T00:00:00Z", next_review_due_at: null,
+    policy_status: "TBD", evidence_previews: [], screenings: [], third_party_payments: [], actions: [],
+    ...overrides,
+  };
+}
+
+function problem(status, detail = "合成錯誤") {
+  return Response.json({ status, code: `HTTP_${status}`, detail, correlation_id: `ref-${status}`, retryable: status >= 500 },
+    { status });
+}
+
+async function until(check) {
+  for (let i = 0; i < 300; i++) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.fail(String(check));
+}
+
+async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
+  const { window } = new JSDOM('<div id="root"></div>', {
+    url: `https://example.invalid/admin/?as=${as}#/aml/cases/${caseId}`,
+    runScripts: "outside-only", pretendToBeVisual: true,
+  });
+  t.after(() => window.close());
+  const officer = { key: "officer", roles: ["aml_officer"], label: "合成承辦", group: "合成",
+    actor_id: "officer", authorization: "synthetic-officer" };
+  const supervisor = { key: "supervisor", roles: ["aml_supervisor"], label: "合成主管", group: "合成",
+    actor_id: "supervisor", authorization: "synthetic-supervisor" };
+  const requests = [];
+  let evidenceSeq = 0;
+  window.fetch = async (url, init = {}) => {
+    if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M04", status: "loaded" }] });
+    if (url === "/internal/platform/dev-identities") return Response.json({ items: [officer, supervisor] });
+    const request = { url, method: init.method ?? "GET", headers: new Headers(init.headers), body: init.body, signal: init.signal };
+    requests.push(request);
+    if (url === "/internal/platform/world/assets") return Response.json({ asset_id: `evidence-${++evidenceSeq}` });
+    return respond(request);
+  };
+  window.eval(script);
+  const main = () => window.document.getElementById("main");
+  await until(() => main()?.querySelector('a[href="#/aml/cases"]'));
+  const find = selector => main().querySelector(selector);
+  const button = label => [...main().querySelectorAll("button")].find(node =>
+    typeof label === "string" ? node.textContent === label : label.test(node.textContent));
+  const fillReason = (value) => {
+    const field = find("input");
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, value);
+    field.dispatchEvent(new window.Event("input", { bubbles: true }));
+  };
+  const chooseInvestigation = (value) => {
+    const select = find("select");
+    Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value").set.call(select, value);
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  };
+  return {
+    window, main, button, find, requests, fillReason, chooseInvestigation,
+    text: () => main().textContent,
+    posts: () => requests.filter(r => r.method === "POST" && r.url.endsWith("/actions")),
+    evidencePosts: () => requests.filter(r => r.url === "/internal/platform/world/assets"),
+    gets: () => requests.filter(r => r.method === "GET"),
+  };
+}
+
+test("a lost investigation response survives a stale reread and a failed reread; only a matching history entry releases the key", async t => {
+  const caseId = "lost-1";
+  let visible = baseCase(caseId);
+  let committed = null;
+  let getCount = 0;
+  const { button, find, text, posts, requests, fillReason } = await mount(t, request => {
+    if (request.method === "GET") {
+      getCount += 1;
+      if (getCount <= 2) return Response.json(visible); // initial load + one stale reread
+      if (getCount === 3) throw new TypeError("read failed");
+      return Response.json(committed); // confirmed on the third reread
+    }
+    const body = JSON.parse(request.body);
+    committed = { ...visible, version: visible.version + 1, actions: [
+      { id: "action-1", actor_id: "officer", action: body.action, reason_code: body.reason_code,
+        occurred_at: "2026-12-15T05:00:00Z", note_asset_id: body.restricted_note_asset_id },
+    ] };
+    throw new TypeError("response lost after commit");
+  }, { caseId });
+
+  await until(() => text().includes(`案件 ${caseId}`));
+  // default investigation action is record_investigation; fill the reason and submit
+  fillReason("合成調查理由");
+  button("送出調查作業").click();
+
+  await until(() => button("查原案件"));
+  assert.match(text(), /結果尚未確認/);
+  assert.equal(posts().length, 1, "only the lost original command should have been sent so far");
+
+  button("查原案件").click(); // reread #1: stale/old version
+  await until(() => /原請求結果仍未確認/.test(text()));
+  assert.ok(button("查原案件") && button("重送原請求"), "a stale reread must not release the lock");
+  assert.equal(posts().length, 1);
+
+  button("查原案件").click(); // reread #2: fails outright
+  await until(() => /重讀案件失敗/.test(text()));
+  assert.ok(button("查原案件") && button("重送原請求"), "a failed reread must not release the lock");
+  assert.equal(posts().length, 1);
+
+  button("查原案件").click(); // reread #3: confirms the committed action
+  await until(() => /已查明原請求完成/.test(text()));
+  assert.ok(!button("查原案件") && !button("重送原請求"), "a confirmed reread releases the lock");
+  assert.equal(posts().length, 1, "confirmation must never resend or duplicate the original command");
+  assert.ok(!button("送出調查作業").disabled, "the form is usable again once resolved");
+  const timeline = find(".m04-timeline");
+  assert.equal(timeline.querySelectorAll("li").length, 1, "the committed action must appear exactly once");
+  assert.equal(requests.filter(r => r.method === "GET").length, 4);
+});
+
+test("重送原請求 replays the original key and evidence; it never re-uploads evidence or creates a second action", async t => {
+  const caseId = "resend-1";
+  let visible = baseCase(caseId);
+  let committed = null;
+  let postCount = 0;
+  const { button, find, text, posts, evidencePosts, fillReason } = await mount(t, request => {
+    if (request.method === "GET") return Response.json(committed ?? visible);
+    postCount += 1;
+    const body = JSON.parse(request.body);
+    committed = { ...visible, version: visible.version + 1, actions: [
+      { id: "action-1", actor_id: "officer", action: body.action, reason_code: body.reason_code,
+        occurred_at: "2026-12-15T05:10:00Z", note_asset_id: body.restricted_note_asset_id },
+    ] };
+    if (postCount === 1) throw new TypeError("response lost after commit");
+    return Response.json(committed); // idempotent replay on the same key, regardless of the stale If-Match sent
+  }, { caseId });
+
+  await until(() => text().includes(`案件 ${caseId}`));
+  fillReason("合成調查理由");
+  button("送出調查作業").click();
+  await until(() => button("重送原請求"));
+
+  const key1 = posts()[0].headers.get("Idempotency-Key");
+  const evidence1 = JSON.parse(posts()[0].body).restricted_note_asset_id;
+  assert.equal(posts()[0].headers.get("If-Match"), '"3"');
+  assert.equal(evidencePosts().length, 1);
+
+  button("重送原請求").click();
+  await until(() => text().includes("作業已記錄"));
+  assert.equal(posts().length, 2, "the resend is the only extra command");
+  assert.equal(posts()[1].headers.get("Idempotency-Key"), key1, "resend must reuse the original key");
+  assert.equal(posts()[1].headers.get("If-Match"), '"3"', "resend must reuse the original submitted version");
+  assert.equal(JSON.parse(posts()[1].body).restricted_note_asset_id, evidence1);
+  assert.equal(evidencePosts().length, 1, "resend must not upload a second evidence asset");
+  await until(() => find(".m04-timeline"));
+  assert.ok(!button("重送原請求") && !button("查原案件"));
+  assert.equal(find(".m04-timeline").querySelectorAll("li").length, 1, "replay must not duplicate the action");
+});
+
+test("a confirmed command releases the key so a distinct new command can use a fresh key without duplicating the first", async t => {
+  const caseId = "confirm-1";
+  let visible = baseCase(caseId, { version: 5 });
+  let committed = null;
+  let postCount = 0;
+  const { button, find, text, posts, evidencePosts, fillReason, chooseInvestigation } = await mount(t, request => {
+    if (request.method === "GET") return Response.json(committed ?? visible);
+    postCount += 1;
+    const body = JSON.parse(request.body);
+    const nextActions = [...(committed ?? visible).actions, { id: `action-${postCount}`, actor_id: "officer",
+      action: body.action, reason_code: body.reason_code, occurred_at: "2026-12-15T05:20:00Z",
+      note_asset_id: body.restricted_note_asset_id }];
+    committed = { ...(committed ?? visible), version: (committed ?? visible).version + 1, actions: nextActions };
+    if (postCount === 1) throw new TypeError("response lost after commit");
+    return Response.json(committed);
+  }, { caseId });
+
+  await until(() => text().includes(`案件 ${caseId}`));
+  chooseInvestigation("escalate");
+  fillReason("第一次合成理由");
+  button("送出調查作業").click();
+  await until(() => button("查原案件"));
+
+  button("查原案件").click();
+  await until(() => /已查明原請求完成/.test(text()));
+  assert.equal(posts().length, 1);
+
+  chooseInvestigation("record_investigation");
+  fillReason("第二次合成理由");
+  button("送出調查作業").click();
+  await until(() => text().includes("作業已記錄"));
+
+  assert.equal(posts().length, 2);
+  assert.notEqual(posts()[0].headers.get("Idempotency-Key"), posts()[1].headers.get("Idempotency-Key"));
+  assert.equal(evidencePosts().length, 2, "a genuinely new intent uploads its own evidence");
+  await until(() => find(".m04-timeline").querySelectorAll("li").length === 2);
+  assert.match(text(), /移交主管/);
+  assert.match(text(), /記錄調查/);
+});
+
+test("switching to a different case drops a pending confirmation for the previous case and never shows its late content", async t => {
+  const late = Promise.withResolvers();
+  let case1Gets = 0;
+  const { window, button, text, fillReason } = await mount(t, request => {
+    if (request.url.startsWith(path("case-1"))) {
+      if (request.method !== "GET") throw new TypeError("response lost after commit");
+      case1Gets += 1;
+      return case1Gets === 1 ? Response.json(baseCase("case-1")) : late.promise;
+    }
+    return Response.json(baseCase("case-2", { version: 9 }));
+  }, { caseId: "case-1" });
+
+  await until(() => text().includes("案件 case-1"));
+  fillReason("合成調查理由");
+  button("送出調查作業").click();
+  await until(() => button("查原案件"));
+  button("查原案件").click(); // leaves a GET for case-1 permanently pending
+
+  window.location.hash = "/aml/cases/case-2";
+  await until(() => text().includes("案件 case-2"));
+  assert.ok(!button("查原案件") && !button("重送原請求"), "the new case must mount without the old case's lock");
+  assert.doesNotMatch(text(), /案件 case-1/);
+
+  late.resolve(Response.json(baseCase("case-1", { version: 4,
+    actions: [{ id: "a1", actor_id: "officer", action: "record_investigation", reason_code: "CASE1-ONLY-MARKER",
+      occurred_at: "2026-12-15T05:30:00Z", note_asset_id: "evidence-1" }] })));
+  await delay(30);
+  assert.doesNotMatch(text(), /CASE1-ONLY-MARKER|案件 case-1/, "a late response for a left case must not leak into the new one");
+  assert.ok(text().includes("案件 case-2"));
+});
+
+test("access revoked during a reread is shown as denied, not as a resolved or retryable command", async t => {
+  const caseId = "denied-1";
+  const visible = baseCase(caseId);
+  let getCount = 0;
+  const { button, text, fillReason } = await mount(t, request => {
+    if (request.method !== "GET") throw new TypeError("response lost after commit");
+    getCount += 1;
+    return getCount === 1 ? Response.json(visible) : problem(403, "案件存取權限已變更");
+  }, { caseId });
+
+  await until(() => text().includes(`案件 ${caseId}`));
+  fillReason("合成調查理由");
+  button("送出調查作業").click();
+  await until(() => button("查原案件"));
+
+  button("查原案件").click();
+  await until(() => /無權限/.test(text()));
+  assert.ok(!button("查原案件") && !button("重送原請求"));
+  assert.doesNotMatch(text(), /合成調查理由|under_review/);
+});

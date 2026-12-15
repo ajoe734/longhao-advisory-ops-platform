@@ -61,6 +61,12 @@ type CaseCommand = {
   evidence?: string;
 };
 
+// decide_aml_case records its own action trail under a derived code (service.py's
+// action_code), distinct from add_aml_case_action's raw action values.
+function expectedActionCode(command: CaseCommand): string {
+  return command.scope === "review" ? `decision_${command.kind}` : command.kind;
+}
+
 export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM04Api("/api/v1", fetcher), [fetcher]);
@@ -80,6 +86,42 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
     setUncertain(false);
     setError(null);
     reload();
+  };
+  // Re-reading while a command's result is unknown must not assume success from a
+  // version bump alone (another officer can advance the case too), and must not
+  // assume failure from a stale or failed read either. Only a matching action in
+  // the case's own history - the same evidence asset recorded under the expected
+  // action code - resolves the pending command; anything else keeps the original
+  // key available via "重送原請求" instead of unlocking a fresh one.
+  const queryOriginal = async () => {
+    if (!id || pending || !retry.current) return;
+    const command = retry.current;
+    setPending(true);
+    setError(null);
+    try {
+      const result = await api.getCase(id);
+      const value = result.value;
+      const confirmed = value.version > command.version && value.actions.some((row) =>
+        row.note_asset_id === command.evidence && row.action === expectedActionCode(command));
+      setState({ kind: "ready", value });
+      if (confirmed) {
+        retry.current = null;
+        setUncertain(false);
+        setMessage("已查明原請求完成，案件紀錄已更新。");
+      } else {
+        setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
+      }
+    } catch (failure) {
+      if (failure instanceof M04ApiError && (failure.problem.status === 403 || failure.problem.status === 404)) {
+        setState({ kind: "denied", correlationId: failure.problem.correlation_id });
+        retry.current = null;
+        setUncertain(false);
+      } else {
+        setError("重讀案件失敗，原請求仍待查。可沿用原請求重送，或稍後再查。");
+      }
+    } finally {
+      setPending(false);
+    }
   };
   const submit = async (command: CaseCommand) => {
     if (!id || pending || state.kind !== "ready") return;
@@ -110,7 +152,7 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
         setUncertain(false);
       } else if (!(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
         setUncertain(true);
-        setError("結果尚未確認。可沿用原請求重送，或重讀案件核對處理紀錄。");
+        setError("結果尚未確認。可沿用原請求重送，或查原案件核對處理紀錄。");
       } else {
         retry.current = null;
         setUncertain(false);
@@ -131,7 +173,7 @@ export function AmlCaseScreen({ path, template, fetcher }: ScreenProps) {
     <ActionError error={error} />
     {uncertain && <div className="m04-buttons">
       <button onClick={() => retry.current && void submit(retry.current)} disabled={pending}>重送原請求</button>
-      <button onClick={refresh} disabled={pending}>重讀案件</button>
+      <button onClick={() => void queryOriginal()} disabled={pending}>查原案件</button>
     </div>}
     <AmlCaseDetail state={state} busy={pending || uncertain} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
       onReview={(kind, reason) => act("review", kind, reason)} onReload={refresh} />
