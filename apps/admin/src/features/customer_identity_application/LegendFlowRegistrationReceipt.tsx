@@ -23,6 +23,11 @@ function correction(draft?: string): Correction {
   return draft ? JSON.parse(draft) : { fields: [], reason: "" };
 }
 
+function savedCorrection(drafts: Map<string, string> | null, row: Receipt) {
+  const key = draftKey(row);
+  return correction(drafts?.get(key + ":edit") ?? drafts?.get(key));
+}
+
 function sourceIssue(row: Receipt) {
   if (row.state === "sync_failed") return "同步待查";
   if (row.state === "attachment_unreadable" || row.attachments.some(item => item.state === "unreadable")) return "文件不可讀";
@@ -46,8 +51,16 @@ function evidence(row: Receipt) {
 }
 
 function CorrectionForm({ receipt, send }: { receipt: Receipt; send: RequestCorrection }) {
-  const [draft, setDraft] = useDraft(draftKey(receipt));
+  const key = draftKey(receipt);
+  const drafts = useContext(Drafts);
+  const [edit, setEdit] = useDraft(key + ":edit");
+  const draft = edit || drafts?.get(key);
   const { fields, reason } = correction(draft);
+  const setDraft = (next: string) => {
+    drafts?.delete(key);
+    setEdit(next);
+  };
+  const submitting = useRef(false);
   const dialog = useRef<HTMLDialogElement>(null);
   const first = useId();
   const reasonId = useId();
@@ -60,13 +73,20 @@ function CorrectionForm({ receipt, send }: { receipt: Receipt; send: RequestCorr
   const issue = !fields.length ? { id: first, message: "請選擇至少一項已確認的內容問題。" }
     : !reason.trim() ? { id: reasonId, message: "請填寫原因與可接受的修正方式。" } : null;
   const submit = () => {
+    if (submitting.current) return;
     setAttempted(true);
-    if (issue || !confirmImpact({
+    if (issue || !draft || !confirmImpact({
       subject: `客戶 ${receipt.customer_id}・收件 ${receipt.id}`, version: receipt.version, amount: "不適用",
       effective: "以網站回執為準", consequence: `向網站提出 ${fields.join("、")} 更正要求。${reason.trim()}。原始資料不變。`,
     })) return;
+    submitting.current = true;
+    // Preflight unmounts the editor. Preserve the exact input before releasing
+    // useDraft's unsaved edit so the unmount cannot prompt for its disposal.
+    if (drafts) {
+      drafts.set(key, draft);
+      setEdit("");
+    }
     dialog.current?.close();
-    setDraft("");
     void send(fields, reason.trim());
   };
   return <>
@@ -165,21 +185,18 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   const open = receipt.open_corrections ?? [];
   const editable = !open.length && permitted && receipt.submission_state === "submitted" && !issue
     && (receipt.state === "validated" || receipt.state === "data_inconsistent");
-  const priorDraft = previous && (permitted || open.length) ? correction(drafts?.get(draftKey(previous))) : null;
-  const unsent = open.length ? correction(drafts?.get(draftKey(receipt))) : null;
+  const priorDraft = previous && previous.customer_id === receipt.customer_id && (permitted || open.length)
+    ? savedCorrection(drafts, previous) : null;
+  const saved = open.length || (permitted && outcome?.kind !== "idle") ? savedCorrection(drafts, receipt) : null;
   const send: RequestCorrection = async (fields, reason) => {
-    if (!review || !editable || previous) return;
+    if (!review || !editable || previous || review.snapshot().kind !== "idle") return;
     await review.submit(receipt, () => onRequestCorrection(fields, reason));
-    const result = review.snapshot();
-    if (result.kind === "reload" || result.kind === "failed") {
-      drafts?.set(draftKey(receipt), JSON.stringify({ fields, reason }));
-      if (result.kind === "reload") onReload();
-    }
+    if (review.snapshot().kind === "reload") onReload();
   };
   return <section className="m01-panel" aria-labelledby="legendflow-receipt-title">
     <h2 id="legendflow-receipt-title">客戶 360・資料核對模式</h2>
     {open.map(item => <OriginalCorrection key={item.request.id} item={item} query={onReload} />)}
-    {unsent?.reason && <p>本版未送出草稿（僅供參考）　{unsent.fields.join("、")}　{unsent.reason}</p>}
+    {saved?.reason && <p>本版{open.length ? "未送出" : "更正"}草稿（僅供參考）　{saved.fields.join("、")}　{saved.reason}</p>}
     {!open.length && (permitted || receipt.open_corrections) &&
       (outcome?.kind === "unknown" || outcome?.kind === "acknowledged") &&
       <CorrectionStatus request={outcome.request} sent={outcome.sent} queued={outcome.kind === "acknowledged"} query={onReload} />}
