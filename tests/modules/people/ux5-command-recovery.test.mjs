@@ -468,3 +468,27 @@ test("unverified 2xx and missing originals are never success receipts", async t 
   assert.ok(text().includes(posts[0].key));
   assert.doesNotMatch(text(), /已送出|查到相符/);
 });
+
+test("a confirmed second report does not report success against the first pending report", async t => {
+  const second = { ...work, report_version_id: id(30), title: "第二份合成研究" };
+  const list = { items: [work, second], policy };
+  const { model, submit, window, text, posts } = await mount(t, { "/work-items": list });
+  submit("改派", assignment);
+  await until(() => text().includes("結果未知"));
+  const confirmed = { ...cases[1].committed(list).items[0], report_version_id: second.report_version_id, title: second.title };
+  model.post = () => {
+    model["/work-items"] = { items: [work, confirmed], policy };
+    return Response.json(confirmed);
+  };
+  const rows = () => window.document.querySelectorAll(".people-work");
+  const form = rows()[1].querySelector("form");
+  form.closest("details").open = true;
+  for (const [name, value] of Object.entries(assignment)) form.elements.namedItem(name).value = value;
+  form.requestSubmit(form.querySelector('[value="assign"]'));
+  await until(() => text().includes("改派已記錄。"));
+  assert.equal(posts.length, 2);
+  assert.ok(rows()[0].textContent.includes(posts[0].key));
+  assert.doesNotMatch(rows()[0].textContent, /已記錄。|查到相符/);
+  assert.match(rows()[1].textContent, /改派已記錄。/);
+  assert.ok(rows()[0].querySelector('[value="assign"]').disabled);
+});

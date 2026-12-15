@@ -90,7 +90,7 @@ export class PeopleError extends Error {
 export type WorkList = { items: Work[]; policy: Policy };
 export type StaffList = { items: Staff[]; policy: Policy };
 type Proposal = {
-  type: "proposal"; staff: Staff; knownIds: string[];
+  type: "proposal"; staff: Staff; knownIds: Set<string>;
   body: { kind: ChangeKind; effective_at: string; details: Record<string, unknown>; reason: string; evidence_id: string };
 };
 type Decision = { type: "decision"; change: Change; body: { decision: "approve" | "return"; reason: string } };
@@ -101,7 +101,7 @@ type Assignment = {
 type Intent = Proposal | Decision | Assignment;
 export type Attempt = {
   intent: Intent; actor: string; path: string; revision: number; key: string; body: string; sent: string;
-  state: "pending" | "unknown" | "changed"; reference?: string;
+  state: "pending" | "unknown" | "changed"; reference?: string; last?: string;
   fields: FormData;
 };
 
@@ -132,7 +132,7 @@ function sameDetails(expected: Record<string, unknown>, actual: Change["details"
 function matchesChange(command: Proposal | Decision, actor: string, row: Change) {
   if (command.type === "proposal") {
     const { staff, body, knownIds } = command;
-    return row.staff_id === staff.staff_id && !!row.id && !knownIds.includes(row.id) &&
+    return row.staff_id === staff.staff_id && !!row.id && !knownIds.has(row.id) &&
       row.maker_id === actor && row.state === "requested" && row.revision === 1 && row.kind === body.kind &&
       row.evidence_id === body.evidence_id.toLowerCase() && row.reason === body.reason.trim() &&
       Date.parse(row.effective_at) === Date.parse(body.effective_at) && sameDetails(body.details, row.details);
@@ -161,9 +161,9 @@ function matchesOriginal({ intent, actor }: Attempt, view: StaffView | WorkList)
   if (intent.type === "proposal") {
     // A proposal has no staff revision on its own history row. Only an isolated
     // insertion immediately following the captured staff snapshot is attributable.
-    if (view.staff.revision !== intent.staff.revision + 1 || view.history.length !== intent.knownIds.length + 1) return false;
+    if (view.staff.revision !== intent.staff.revision + 1 || view.history.length !== intent.knownIds.size + 1) return false;
     const ids = new Set(view.history.map(row => row.id));
-    if (!intent.knownIds.every(id => ids.has(id))) return false;
+    for (const id of intent.knownIds) if (!ids.has(id)) return false;
   }
   return view.history.some(row => matchesChange(intent, actor, row));
 }
@@ -253,8 +253,8 @@ export function usePeopleQuery<T extends PeopleData>(session: PeopleSession, pat
 
 // App memoizes authorizedFetch per login. Keep only unresolved commands across
 // route/row remounts in this session, without persisting credentials or drafts.
-type Update = { receipt: string } | { error: unknown } | { conflict: true };
-type Slot = { attempts: Map<string, Attempt>; notify?: (update?: Update) => void };
+type Feedback = { receipt: string } | { error: unknown };
+type Slot = { attempts: Map<string, Attempt>; notify?: (resource: string, update?: Feedback | "conflict") => void };
 export type PeopleSession = { id: number; scope: string; actor: string; tenant?: string; fetcher: typeof fetch; slots: Map<string, Slot> };
 const sessions = new WeakMap<typeof fetch, PeopleSession>();
 let sequence = 0;
@@ -275,26 +275,28 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
   const { result, refresh, restrict } = usePeopleQuery<T>(session, route);
   if (!slots.has(route)) slots.set(route, { attempts: new Map() });
   const slot = slots.get(route)!;
-  const [receipt, setReceipt] = useState("");
-  const [error, setError] = useState<unknown>(null);
-  const [last, setLast] = useState("尚未查詢");
+  const [feedback, setFeedback] = useState(new Map<string, Feedback>());
   const [, render] = useReducer(value => value + 1, 0);
 
+  function report(resource: string, update?: Feedback) {
+    setFeedback(previous => {
+      const next = new Map(previous);
+      if (update) next.set(resource, update);
+      else next.delete(resource);
+      return next;
+    });
+  }
+
   useLayoutEffect(() => {
-    slot.notify = update => {
+    slot.notify = (resource, update) => {
       if (result.kind === "error" && denied(result.error)) return;
-      setError(null);
-      setReceipt("");
-      render();
-      if (update && "error" in update) {
+      report(resource, update === "conflict" ? undefined : update);
+      if (update === "conflict") refresh();
+      else if (update && "error" in update) {
         if (denied(update.error)) restrict(update.error);
-        else setError(update.error);
       } else if (update) {
         refresh();
-        if ("receipt" in update) {
-          setReceipt(update.receipt);
-          onSaved?.();
-        }
+        onSaved?.();
       }
     };
     return () => { delete slot.notify; };
@@ -306,11 +308,13 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
     if (result.kind !== "ready") return;
     for (const [resource, attempt] of slot.attempts) {
       if (attempt.state !== "unknown" || attempt.actor !== actor) continue;
-      setLast(new Date().toISOString());
       if (matchesOriginal(attempt, result.value)) {
         slot.attempts.delete(resource);
-        setReceipt("已查到相符的原筆紀錄，請核對沿革與證據。");
+        report(resource, { receipt: "已查到相符的原筆紀錄，請核對沿革與證據。" });
         onSaved?.();
+      } else {
+        slot.attempts.set(resource, { ...attempt, last: new Date().toISOString() });
+        render();
       }
     }
   }, [result, slot, actor]);
@@ -321,8 +325,7 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
     const attempt: Attempt = { intent, fields, actor, revision, path, key: idempotencyKey("people"),
       body: JSON.stringify(intent.body), sent: new Date().toISOString(), state: "pending" };
     slot.attempts.set(resource, attempt);
-    setLast("尚未查詢");
-    slot.notify();
+    slot.notify(resource);
     try {
       const saved = await peopleRequest<Work | Change>(fetcher, path, attempt);
       const verified = intent.type === "work"
@@ -330,16 +333,16 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
         : "staff_id" in saved && matchesChange(intent, actor, saved);
       if (!verified) throw new Error("Unverified People receipt");
       slot.attempts.delete(resource);
-      slot.notify?.({ receipt: message });
+      slot.notify?.(resource, { receipt: message });
     } catch (failure) {
       const http = failure instanceof PeopleError ? failure : null;
       if (!http || http.status === 408 || http.status >= 500 || http.status === 412) {
         const conflict = http?.status === 412;
         slot.attempts.set(resource, { ...attempt, state: conflict ? "changed" : "unknown", reference: http?.reference });
-        slot.notify?.(conflict ? { conflict: true } : undefined);
+        slot.notify?.(resource, conflict ? "conflict" : undefined);
       } else {
         slot.attempts.delete(resource);
-        slot.notify?.({ error: failure });
+        slot.notify?.(resource, { error: failure });
       }
     }
   }
@@ -350,7 +353,7 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
     slot.attempts.delete(resource);
     render();
   }
-  return { submit, attempts: slot.attempts, result, refresh, release, last, receipt, error };
+  return { submit, attempts: slot.attempts, result, refresh, release, feedback };
 }
 
 export function formatTime(value: string | null): string {

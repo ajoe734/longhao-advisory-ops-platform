@@ -35,6 +35,12 @@ function Failure({ error, refresh }: { error: unknown; refresh?: () => void }) {
 
 type Command = ReturnType<typeof usePeopleCommand>;
 
+function CommandFeedback({ command, resource }: { command: Command; resource: string }) {
+  const result = command.feedback.get(resource);
+  if (!result) return null;
+  return "receipt" in result ? <p role="status">{result.receipt}</p> : <Failure error={result.error} />;
+}
+
 function CommandStatus({ command, attempt, current, before, after, reapply }: {
   command: Command; attempt: Attempt; current?: number; before: string; after: string; reapply?: () => void;
 }) {
@@ -43,7 +49,7 @@ function CommandStatus({ command, attempt, current, before, after, reapply }: {
     intent.type === "proposal" ? intent.staff.staff_id : intent.change.id;
   if (state === "pending") return <p role="status">處理中，請勿重複送出。</p>;
   if (state === "unknown") return <StatePanel kind="unknown" request={`${subject}・版本 ${revision}・${key}`}
-    sent={sent} owner="目前登入者" last={command.last} query={command.refresh}
+    sent={sent} owner="目前登入者" last={attempt.last ?? "尚未查詢"} query={command.refresh}
     guidance={`尚無可核對的原筆紀錄。${reference ?? ""}`} />;
   if (!current || current <= revision) return <p role="alert">版本衝突，尚未取得可比較的新版。
     <button type="button" onClick={command.refresh}>查詢原筆</button></p>;
@@ -78,7 +84,7 @@ function useDraftForm() {
   return { form, setDraft };
 }
 
-function EvidenceField({ fetcher }: { fetcher: typeof fetch }) {
+function EvidenceField({ fetcher, locked }: { fetcher: typeof fetch; locked: boolean }) {
   const [value, setValue] = useState("");
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
@@ -94,7 +100,7 @@ function EvidenceField({ fetcher }: { fetcher: typeof fetch }) {
   }
   return <>
     <label>證據 ID <input name="evidence_id" required value={value} onChange={(event) => setValue(event.target.value)} /></label>
-    <button type="button" disabled={busy} onClick={() => void create()}>建立合成證據</button>
+    <button type="button" disabled={busy || locked} onClick={() => void create()}>建立合成證據</button>
     {error !== null && <Failure error={error} />}
   </>;
 }
@@ -184,7 +190,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     event.preventDefault();
     if (attempt) return;
     const fields = new FormData(event.currentTarget);
-    void command.submit({ type: "proposal", staff: view.staff, knownIds: view.history.map(item => item.id), body: {
+    void command.submit({ type: "proposal", staff: view.staff, knownIds: new Set(view.history.map(item => item.id)), body: {
       kind: proposal, effective_at: taipeiDate(String(fields.get("effective_at"))), details: changeDetails(proposal, fields),
       reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
     } }, fields, "異動已送出，等待獨立覆核。");
@@ -224,8 +230,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     <h3>{view.staff.name}・{STAFF_STATES[view.staff.employment]}</h3>
     <p>人員 ID {view.staff.staff_id}・版本 {view.staff.revision}</p>
     <p>有效職務 {view.staff.roles.join("、") || "—"}・複核期限 {formatTime(view.staff.review_due_at)}</p>
-    {command.receipt && <p role="status">{command.receipt}</p>}
-    {command.error !== null && <Failure error={command.error} />}
+    <CommandFeedback command={command} resource={id} />
     {attempt && status(attempt)}
     {kind && attempt?.state !== "changed" && <details key={view.staff.revision}>
       <summary>提出人員異動或申報</summary>
@@ -236,7 +241,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
         <label>預定生效時間（台北時間）<input required name="effective_at" type="datetime-local" /></label>
         <ChangeFields key={kind} kind={kind} />
         <label>提出原因 <input required name="reason" maxLength={400} /></label>
-        <EvidenceField fetcher={session.fetcher} />
+        <EvidenceField locked={!!attempt} fetcher={session.fetcher} />
         <button type="submit" disabled={!!attempt}>送出異動</button>
       </form>
     </details>}
@@ -304,6 +309,7 @@ function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fet
       current={work.revision} before={workSummary(intent.work)} after={workSummary(work)}
       reapply={!eligible ? undefined : () => { setDraft(attempt.fields); command.release(attempt); }} />}
     <h4>{work.title}</h4>
+    <CommandFeedback command={command} resource={work.report_version_id} />
     <p>{work.instruments.join("、")}・{WORK_STATES[work.state]}・{formatTime(work.expires_at)}</p>
     <p>承辦 {work.assignee_id ?? "待安排"}{work.signing_block ? `・本人簽署狀態：${BLOCKS[work.signing_block] ?? work.signing_block}` : ""}</p>
     {!work.signing_block && work.state === "ready_to_sign" && <a href={`#/report-versions/${work.report_version_id}/sign`}>開啟簽署</a>}
@@ -315,7 +321,7 @@ function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fet
             <option key={person.staff_id} value={person.staff_id}>{person.name}</option>)}
         </select></label>}
         <label>原因 <input required name="reason" maxLength={400} /></label>
-        <EvidenceField fetcher={fetcher} />
+        <EvidenceField locked={!!attempt} fetcher={fetcher} />
         {work.allowed_actions.includes("recuse") && <button type="submit" value="recuse" disabled={!!attempt}>迴避此件</button>}
         {work.allowed_actions.includes("assign") && <button type="submit" value="assign" disabled={!!attempt || !work.eligible_assignees.length}>改派</button>}
       </form>
@@ -340,8 +346,6 @@ function ResearchWork({ session, onDenied }: { session: PeopleSession; onDenied:
     {missing && <p role="alert">原待辦目前無法核對，仍待查。
       <button type="button" onClick={command.refresh}>查詢原筆</button></p>}
     {!missing && items.length === 0 && <p>目前沒有可處理的簽署待辦。</p>}
-    {command.receipt && <p role="status">{command.receipt}</p>}
-    {command.error !== null && <Failure error={command.error} />}
     {items.map(work => <WorkRow key={work.report_version_id} work={work} command={command} fetcher={session.fetcher} />)}
   </section>;
 }
