@@ -81,7 +81,7 @@ function mount(t, onReview, records = [model]) {
 test("same-turn double click calls the real workbench onReview once until settlement", async t => {
   const pending = Promise.withResolvers();
   const calls = [];
-  const { button } = mount(t, (record, action) => {
+  const { button, actions } = mount(t, (record, action) => {
     calls.push([record.id, action]);
     return pending.promise;
   });
@@ -90,13 +90,113 @@ test("same-turn double click calls the real workbench onReview once until settle
   approve.click();
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], [model.id, "compliance_approved"]);
+  await until(() => approve.disabled);
+  assert.match(actions().querySelector('[role="status"]').textContent, /處理中/);
+  approve.click();
+  assert.equal(calls.length, 1);
   pending.resolve();
-  await pending.promise;
+  await until(() => !approve.disabled);
+  assert.equal(actions().querySelector('[role="status"]'), null);
+});
+
+test("an immediate conflicting click cannot reenter and a second record can finish independently", async t => {
+  const other = { ...model, id: "00000000-0000-0000-0000-000000000002",
+    portfolio_ref: "model-b", portfolio_name: "合成模型乙" };
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const calls = [];
+  const { button, actions, render } = mount(t, (record, action) => {
+    calls.push([record.id, action]);
+    // Reenter before the first callback has even returned its promise.
+    if (calls.length === 1) button("退回補正").click();
+    return record.id === model.id ? first.promise : second.promise;
+  }, [model, other]);
+  button("法遵核准上架").click();
+  button("暫停上架").click();
+  assert.deepEqual(calls, [[model.id, "compliance_approved"]]);
+  await until(() => actions().querySelectorAll("button:disabled").length === 3);
+  assert.equal(actions(1).querySelectorAll("button:disabled").length, 0);
+  button("退回補正", 1).click();
+  await until(() => actions(1).querySelectorAll("button:disabled").length === 3);
+  render({ kind: "ready", value: [other, { ...model, version: 5 }] });
+  second.resolve();
+  await until(() => !button("退回補正").disabled);
+  assert.ok(button("退回補正", 1).disabled);
+  button("退回補正", 1).click();
+  first.resolve();
+  await until(() => !button("退回補正", 1).disabled);
+  assert.deepEqual(calls, [[model.id, "compliance_approved"], [other.id, "request_changes"]]);
+});
+
+test("rejected callbacks and synchronous throws release the row without claiming approval", async t => {
+  const pending = Promise.withResolvers();
+  let calls = 0;
+  const { actions, button, window } = mount(t, () => {
+    if (++calls === 1) return pending.promise;
+    throw new Error("synthetic callback failure");
+  });
+  button("法遵核准上架").click();
+  await until(() => button("退回補正").disabled);
+  pending.reject(new Error("synthetic callback failure"));
+  await until(() => actions().querySelector('[role="alert"]'));
+  assert.equal(actions().querySelector("button:disabled"), null);
+  assert.match(actions().textContent, /無法確認/);
+  button("退回補正").click();
+  await delay(0);
+  assert.equal(calls, 2);
+  assert.equal(actions().querySelector("button:disabled"), null);
+  assert.doesNotMatch(window.document.body.textContent, /已核准|處理中|synthetic callback failure/);
+});
+
+test("a reload, revoked actions and denied access take precedence over a late settlement", async t => {
+  const pending = Promise.withResolvers();
+  let calls = 0;
+  const { button, actions, render, window } = mount(t, () => { calls++; return pending.promise; });
+  const old = button("法遵核准上架");
+  old.click();
+  render({ kind: "loading" });
+  assert.equal(actions(), undefined);
+  render({ kind: "ready", value: [{ ...model, allowed_actions: ["request_changes"] }] });
+  assert.equal(button("法遵核准上架"), undefined);
+  assert.ok(button("退回補正").disabled);
+  render({ kind: "ready", value: [{ ...model, allowed_actions: [] }] });
+  assert.equal(actions().textContent, "");
+  old.click();
+  render({ kind: "denied", correlationId: "request-403" });
+  pending.resolve();
+  await delay(0);
+  assert.equal(calls, 1);
+  assert.match(window.document.body.textContent, /沒有此型錄工作區權限.*request-403/);
+  assert.doesNotMatch(window.document.body.textContent, /合成模型甲|已核准|處理中/);
+  assert.equal(window.document.querySelector("button"), null);
+});
+
+test("unmount isolates a new workbench from the old callback's late rejection", async t => {
+  const old = Promise.withResolvers();
+  const current = Promise.withResolvers();
+  let calls = 0;
+  const { button, actions, window, render } = mount(t, () => ++calls === 1 ? old.promise : current.promise);
+  button("法遵核准上架").click();
+  await until(() => button("退回補正").disabled);
+  window.unmount();
+  window.eval(component);
+  render({ kind: "ready", value: [model] });
+  button("退回補正").click();
+  await until(() => button("退回補正").disabled);
+  old.reject(new Error("old request"));
+  await delay(0);
+  assert.equal(calls, 2);
+  assert.ok(button("法遵核准上架").disabled);
+  assert.equal(actions().querySelector('[role="alert"]'), null);
+  current.resolve();
+  await until(() => !button("退回補正").disabled);
+  assert.doesNotMatch(window.document.body.textContent, /已核准|處理中|無法確認/);
 });
 
 const listPath = "/api/v1/catalog/portfolios";
 const reviewPath = `${listPath}/${model.id}/reviews`;
 const assetPath = "/internal/platform/world/assets";
+const listResponse = record => Response.json({ items: [record], as_of: at, next_cursor: null });
 
 async function mountApp(t, respond) {
   const ui = page(t);
@@ -121,7 +221,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
   const upload = Promise.withResolvers();
   const review = Promise.withResolvers();
   const { button, actions, requests, screen } = await mountApp(t, ({ url }) => {
-    if (url === listPath) return Response.json({ items: [model], as_of: at, next_cursor: null });
+    if (url === listPath) return listResponse(model);
     if (url === assetPath) return upload.promise.then(() => Response.json({ asset_id: "proof-a" }));
     if (url === reviewPath) return review.promise;
     assert.fail(url);
@@ -157,4 +257,58 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
   assert.match(screen().textContent, /來源已變更.*request-409/);
   assert.match(screen().textContent, /待法遵核准/);
   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+  screen().querySelector(".catalog-header button").click();
+  await until(() => requests.length === 4 && actions()?.querySelector("button"));
+  assert.deepEqual([requests.at(-1).method, requests.at(-1).url], ["GET", listPath]);
+  assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+});
+
+test("App cancellation and failed evidence upload never send a review", async t => {
+  const { button, requests, screen, window } = await mountApp(t, ({ url }) => {
+    if (url === listPath) return listResponse(model);
+    if (url === assetPath) return new Response(null, { status: 503 });
+    assert.fail(url);
+  });
+  let prompts = 0;
+  window.prompt = () => ++prompts === 1 ? null : "check_source";
+  button("法遵核准上架").click();
+  await delay(0);
+  await until(() => !button("退回補正").disabled);
+  assert.equal(requests.length, 1);
+  button("退回補正").click();
+  await until(() => screen().querySelector(".action-error") && !button("法遵核准上架").disabled);
+  assert.equal(prompts, 2);
+  assert.deepEqual(requests.map(r => r.url), [listPath, assetPath]);
+  assert.match(screen().textContent, /EVIDENCE_UPLOAD_FAILED_503/);
+  assert.doesNotMatch(screen().textContent, /已核准|已退修|處理中/);
+});
+
+test("App double click sends one command and waits for the reloaded listing before showing approval", async t => {
+  const upload = Promise.withResolvers();
+  const reload = Promise.withResolvers();
+  const approved = { ...model, version: 5, listing_state: "approved", published_listing_version: 2,
+    allowed_actions: ["request_changes", "pause"] };
+  let reads = 0;
+  const { button, requests, screen } = await mountApp(t, ({ url }) => {
+    if (url === listPath) return ++reads === 1 ? listResponse(model) : reload.promise;
+    if (url === assetPath) return upload.promise.then(() => Response.json({ asset_id: "proof-a" }));
+    if (url === reviewPath) return Response.json(approved, { headers: { ETag: '"5"' } });
+    assert.fail(url);
+  });
+  const approve = button("法遵核准上架");
+  approve.click();
+  approve.click();
+  button("退回補正").click();
+  await until(() => approve.disabled);
+  button("退回補正").click();
+  assert.deepEqual(requests.map(r => r.url), [listPath, assetPath]);
+  upload.resolve();
+  await until(() => reads === 2 && screen().textContent.includes("載入模型"));
+  assert.doesNotMatch(screen().textContent, /已核准/);
+  assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath]);
+  reload.resolve(listResponse(approved));
+  await until(() => screen().textContent.includes("已核准上架"));
+  assert.equal(button("法遵核准上架"), undefined);
+  assert.ok(!button("退回補正").disabled);
+  assert.equal(requests.length, 4);
 });
