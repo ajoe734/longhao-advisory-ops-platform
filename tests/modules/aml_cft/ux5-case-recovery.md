@@ -2,7 +2,29 @@
 
 本卡接回 [UX5-AML](../../../project/ux-v5-execution.md#ux5-aml-aml-例外比對edd-與受限申報) 的 S17.1、S17.2 操作列。入口為 `#/aml/cases/:id`（UI-10），由 `apps/admin/src/screens/index.ts` 掛載正式 `AmlCaseScreen`。依據為 [UC_17](../../../docs/ux-v5/text/UC_17.txt)、[S17.1](../../../docs/ux-v5/text/S17_1.txt)、[S17.2](../../../docs/ux-v5/text/S17_2.txt)、[S17.3](../../../docs/ux-v5/text/S17_3.txt) 與 [States §2.2](../../../docs/ux-v5/text/States.txt) 的「外部處理中」「結果未知」「恢復完成」狀態。本卡只處理「原命令已提交但回應遺失」之後，查原重讀失敗或回舊版本時的安全恢復；**UC-17 全流程、EDD、申報、1440×900 繁中瀏覽器驗收及正式政策核定仍由母卡保留**。
 
-## Codex2 接續修正與驗證
+## PR #159 獨審退修與本輪驗證
+
+2026-12-15，Codex 獨審退回 `368bf9ed44fc3db1d10b4d5d93f17524126b4128`。Codex2 沿用 `codex2/ux5-aml-dev`，merge base 為 `4fa14736e32f7537b57f834c35e5d3409b93de8e`，含指定基準 e309951。fetch 時 origin/dev 為 `dd11fe58e77778240cc093e7c769a619aa285a19`，前進的提交未改本卡六檔，保留已發布歷史。修前測試點 `947f7ccc6d3c3caff22020b10b463687ef2413ac`，第一組修正 `1bd8adc2b1db731907e8e4efa107abd75637a994`，修後程式與測試 `1a0bfdb6da2cf57123b9487f926bbc578267985d`。其後僅本文件，含文件的完整候選 SHA 及重跑結果以 UX5-AML-DEV handoff 為準。下方舊輪的掛載限制及推送缺件已由本節取代。
+
+| 退修與驗收 | 正式呼叫與修正邊界 | 退修版實測 → 修後實測 |
+| --- | --- | --- |
+| 1 未知後 422，調查及核決 | `apps/api/src/modules/aml_cft/service.py` 的 add_aml_case_action、decide_aml_case 先驗證證據才進 _run_command 查 tenant、actor、operation、key 回執。前端 `apps/admin/src/features/aml_cft/Screens.tsx` 的 AmlCaseScreen.submit 分辨首送與重播 | Node #10–12 原本兩種操作重播被拒都解鎖 → 保留待查，只接受人工重播，三次 POST 的 URL、版本、鍵、body 相同，只上傳一次。首次明確 422 仍可更正。Python 兩條路徑首送 200，僅在第二次令 FakeEvidenceStore.exists 回 False，得 422 evidence_not_found、retryable=false，恢復後同鍵 200 replayed=true，各自只新增一筆。另驗不同鍵確實可再新增、核決改內容 409、承辦核決 403、主管成功、業務只見中性摘要 |
+| 2 已知版本後舊讀或讀取失敗 | Screens.tsx 的 checkedCase、reread、submit 及 AmlCaseDetail 的 conflict、stale 狀態。GET 須為同案同租戶且達已知版本，使用原畫面元件及文字，無新增樣式 | Node #8、19 原 v3 遇 412 指明 v4，重讀 v3 回到表單，另首送衝突後 GET 故障遺失比較 → 舊讀、503、網路故障、切案返回未達 v5 均不能送出。有效 v4 或 v6 顯示原版、新版、風險和歷程筆數，使用者確認才以空白表單開始新版作業，實驗第三筆 If-Match 為 4 |
+| 3 失去存取權 | `api.ts` FetchM04Api.read 以 HTTP 狀態處理無本文的拒絕，`viewState.ts` failedState 統一 401/403/404。Screens.tsx 的 act 辨識 shell/runtime.ts attachSyntheticEvidence 的上傳錯誤，依 docs/09-api-events.md §4 與 longhao_platform/http.py 的受限資產授權分流 | Node #5、12–17 原先 GET 401、重播空本文 401、附件 401/403 留有舊案 → denied 無預覽、理由輸入、重播及新作業。GET 403/404 繼續通過。附件 503 可再試，未送案件 POST |
+| 4 同身分往返與遲到結果 | App.tsx 的身分與位置 key 會卸載 UI-10。Screens.tsx 的 sessions 以 App 持有的身分物件（無開發身分時用本次 fetcher）及案號暫存待查或衝突。送 POST 前登記，卸載後不再更新共用狀態，返回須先 GET 授權 | Node #4、9、18、20 原 A→B→A 丟鍵，另離開後上傳才完成仍發 POST → B 與另身分不見 A 資料，晚到 GET 不污染畫面，晚到上傳零案件 POST，回 A 等授權後使用原鍵、v3、原 body、單次上傳。無跨登入或整頁刷新持久化 |
+| 既有查原與新意圖 | Screens.tsx 的 reread 沿用原 GET，只有命令回執能證明成功 | Node #1–3、6–7 舊讀、失敗、他人相同動作與相同證據皆維持待查，核決風險更新不改原文。原本成功後仍填舊理由 → 重掛空白表單，另填理由才送第二個新意圖 |
+
+### 命令與結果
+
+在指定工作樹，Node 22.23.5。原 node_modules 連結缺 jsdom，以前輪同一 npm install 命令安裝 67 個套件，未改 lockfile。Node 以 Vite 記憶體建置正式 main.tsx 並在 jsdom 操作，僅 HTTP 用合成回應。Python 走本地合成平台與正式路由，測試檔為本目錄 `test_ux5_case_recovery.py` 和 `ux5-case-recovery.test.mjs`。
+
+- `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` 於 947f7cc 通過 10、失敗 8，exit 1。1bd8adc 加 `--test-name-pattern='422|denial|revoked'` 窄驗 9/9，exit 0。中途 #3 仍等舊理由啟用按鈕，改驗空白表單與新意圖，並等重新載入後才讀歷程。1a0bfdb 全部 20/20，exit 0。
+- 另以最終 20 例於測試目錄執行 `node --input-type=module`，在 Vite load 階段以 `git show 368bf9e:apps/admin/src/features/aml_cft/<檔名>` 載入舊版 Screens.tsx、api.ts、viewState.ts，其餘程式相同。9 通過、11 失敗（#3、8、10、11、13、15–20），exit 1。可在隔離的舊 SHA archive 套入 1a0bfdb 測試檔及 admin 相依後重跑上述 node --test。
+- `PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider tests/modules/aml_cft/test_ux5_case_recovery.py` 於 947f7cc 通過 4/4。1a0bfdb 以同一命令分別替換路徑為 `tests/modules/aml_cft/`（含專項）及 `qa/test_ux_v4_aml.py`，54/54、4/4，均 exit 0，OpenTelemetry 與 Starlette 棄用警告。首次批次包裝誤將環境變數作為命令，exit 127，已用 env 分別重跑。以上測試零跳過。
+- 1a0bfdb 執行 `npm run build --prefix apps/admin` 和 `git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD` 均 exit 0。Vite 主檔 783.14 kB，超過 500 kB 警告門檻。
+- 異動僅表列三個前端檔、兩個測試及本文件。沿用既有 API、事件、授權與資料型別，無 migration。未跑 PG、瀏覽器或外部服務，未修改政策或正式權限。新 SHA 獨審、CI、合併由既有流程記錄，合併後依頁首接回母卡，外部驗收範圍不變。
+
+## Codex2 前輪修正與驗證
 
 依 UX5-AML-DEV 派工的兩項反例修正。2026-12-15 原生 worker 租約 `codex-20261215T124529Z-44074868`，owner Codex2，指定獨審 Codex。原卡 UX5-AML 與原分支未改動。
 
