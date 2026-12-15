@@ -455,6 +455,26 @@ def test_original_signer_can_investigate_without_a_new_signing_review(people, mo
     assert runtime.store.aggregate(tenant, "provider_recovery", resource).version == 1
     assert len([row for row in runtime.store.outbox(tenant) if row.aggregate_id == resource]) == 1
 
+    # The command bus can return a receipt without entering the handler.
+    # Advance the HR clock while reading the actual M07 original for that replay.
+    end = seed.now + timedelta(minutes=5)
+    approved(seed, "departure", {}, effective=end)
+    at(runtime, seed, end - TICK)
+    service = seed.service("M07", "service")
+    read = service.authorize_signature_recovery
+
+    def leave_during_read(*args, **kwargs):
+        rows = read(*args, **kwargs)
+        at(runtime, seed, end)
+        return rows
+
+    monkeypatch.setattr(service, "authorize_signature_recovery", leave_during_read)
+    with no_recovery_change(runtime, seed, version, uid):
+        denied = act(client, "signature", pending, SIGNER, key=key)
+        assert runtime.people.clock() == end
+        assert denied.status_code == 403 and "timeline" not in denied.text
+        assert calls == [pending.json()["provider_ref"]]
+
 
 @pytest.mark.parametrize("cause", ["departure", "transfer", "revoke", "scope_expiry", "training_expiry"])
 def test_signature_recovery_rechecks_authority_during_lookup_and_before_replay(people, monkeypatch, cause):
