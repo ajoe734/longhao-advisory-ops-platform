@@ -147,7 +147,7 @@ test("重送原請求 replays the original key and evidence; it never re-uploads
     if (request.method === "GET") return Response.json(committed ?? visible);
     postCount += 1;
     const body = JSON.parse(request.body);
-    committed = { ...visible, version: visible.version + 1, actions: [
+    committed = { ...visible, restricted_evidence_ids: [body.restricted_note_asset_id], version: visible.version + 1, actions: [
       { id: "action-1", actor_id: "officer", action: body.action, reason_code: body.reason_code,
         occurred_at: "2026-12-15T05:10:00Z", note_asset_id: body.restricted_note_asset_id },
     ] };
@@ -190,7 +190,8 @@ test("a confirmed command releases the key so a distinct new command can use a f
     const nextActions = [...(committed ?? visible).actions, { id: `action-${postCount}`, actor_id: "officer",
       action: body.action, reason_code: body.reason_code, occurred_at: "2026-12-15T05:20:00Z",
       note_asset_id: body.restricted_note_asset_id }];
-    committed = { ...(committed ?? visible), version: (committed ?? visible).version + 1, actions: nextActions };
+    committed = { ...(committed ?? visible), version: (committed ?? visible).version + 1, state: "escalated", actions: nextActions,
+      restricted_evidence_ids: nextActions.map(item => item.note_asset_id) };
     if (postCount === 1) throw new TypeError("response lost after commit");
     return Response.json(committed);
   }, { caseId });
@@ -308,7 +309,7 @@ test("review replay preserves the full request after a risk change", async t => 
       current = { ...current, version: 4, risk_level: "high" };
       throw new TypeError("lost decision receipt");
     }
-    return Response.json(clearance(2), { headers: { "Idempotency-Replayed": "true" } });
+    return Response.json(clearance(2, "approved"), { headers: { "Idempotency-Replayed": "true" } });
   }, { as: "supervisor" });
   await until(() => ui.button("核定解除"));
   ui.fillReason("合成核定");
@@ -405,14 +406,14 @@ for (const review of [false, true]) {
       if (req.method === "GET") return Response.json(current);
       commands.push([req.url, req.headers.get("If-Match"), req.headers.get("Idempotency-Key"), req.body]);
       if (commands.length === 1) {
-        current = { ...current, version: 4, actions: [{ id: "a", actor_id: review ? "supervisor" : "officer",
+        current = { ...current, version: 4, restricted_evidence_ids: ["evidence-1"], actions: [{ id: "a", actor_id: review ? "supervisor" : "officer",
           action: review ? "decision_approve" : "record_investigation", reason_code: "合成理由",
           note_asset_id: "evidence-1", occurred_at: current.updated_at }] };
         throw new TypeError("lost receipt");
       }
       if (commands.length === 2) return Response.json({ status: 422, retryable: false,
         code: "evidence_not_found", detail: "證據不存在" }, { status: 422 });
-      return Response.json(review ? clearance(2) : current, { headers: { "Idempotency-Replayed": "true" } });
+      return Response.json(review ? clearance(2, "approved") : current, { headers: { "Idempotency-Replayed": "true" } });
     }, { as: review ? "supervisor" : "officer" });
     const action = review ? "核定解除" : "送出調查作業";
     await until(() => ui.button(action));
@@ -475,7 +476,7 @@ test("returning A after B reauthorizes before restoring the exact unresolved com
   const back = Promise.withResolvers();
   let reads = 0;
   let writes = 0;
-  const current = baseCase("case-1", { version: 4, actions: [{ id: "a", actor_id: "officer",
+  const current = baseCase("case-1", { version: 4, restricted_evidence_ids: ["evidence-1"], actions: [{ id: "a", actor_id: "officer",
     action: "record_investigation", reason_code: "PRIVATE", note_asset_id: "evidence-1",
     occurred_at: "2026-12-15T05:00:00Z" }] });
   const ui = await mount(t, req => {
@@ -613,7 +614,7 @@ for (const replay of [false, true]) {
         if (req.method === "GET") return Response.json(baseCase("case-1", { version }));
         posts++;
         if (replay && posts === 1) throw new TypeError("response lost");
-        if (version === 4) return Response.json(baseCase("case-1", { version: 5 }));
+        if (version === 4) return Response.json(baseCase("case-1", { version: 5, restricted_evidence_ids: ["evidence-2"] }));
         return Response.json({ type: "about:blank", title: "Conflict", status: 412, code: "stale_version",
           correlation_id: "3570184e-e1c3-41ae-a07b-31c9ab17b77e", retryable: false, current_version }, { status: 412 });
       });
@@ -740,7 +741,7 @@ for (const mode of ["investigation", "decision", "denied re-entry", "resolved"])
       if (req.method === "GET") return current ? Response.json(current) : problem(403);
       commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
       if (commands.length === 1) throw new TypeError("lost receipt");
-      return Response.json(review ? clearance(2) : current, { headers: { "Idempotency-Replayed": "true" } });
+      return Response.json(review ? clearance(2, mode === "resolved" ? "approved" : "pending") : { ...current, restricted_evidence_ids: ["evidence-1"] }, { headers: { "Idempotency-Replayed": "true" } });
     }, { as: review ? "supervisor" : "officer" });
     await until(() => ui.find("input"));
     if (!review) ui.chooseInvestigation("escalate");
@@ -871,7 +872,7 @@ for (const review of [false, true]) {
         if (n === 4) return problem(503);
         if (n === 5) return problem(403);
         return Response.json(snapshot(n === 3 ? minimum - 1 : minimum));
-      }, snapshot => Response.json(review ? clearance(9) : snapshot(4), { headers: { "Idempotency-Replayed": "true" } }));
+      }, snapshot => Response.json(review ? clearance(9) : recordReceipt(4), { headers: { "Idempotency-Replayed": "true" } }));
       ui.button("查原案件").click();
       await until(() => /重讀案件失敗|原請求結果仍未確認/.test(ui.text()));
       ui.button("重送原請求").click();
@@ -916,10 +917,10 @@ for (const review of [false, true]) {
     const ui = await mount(t, req => {
       if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
       if (req.method === "POST") return review
-        ? Response.json(clearance(11), { headers: { ETag: '"6"' } }) : Response.json(snapshot(6));
+        ? Response.json(clearance(11), { headers: { ETag: '"6"' } }) : Response.json(recordReceipt(6));
       reads++;
       if (reads === 4) return versionConflict(8);
-      return Response.json(snapshot([0, 3, 3, 5, 0, 6, 8][reads]));
+      return Response.json(snapshot([0, 5, 3, 5, 0, 6, 8][reads]));
     }, { as: review ? "supervisor" : "officer" });
     await until(() => ui.find("input"));
     ui.fillReason("合成直接送出");
@@ -969,7 +970,7 @@ for (const review of [false, true]) {
         }
         commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
         if (commands.length === 1) throw new TypeError("lost after commit");
-        return Response.json(review ? clearance(10) : partialCase(snapshot(4), details),
+        return Response.json(review ? clearance(10) : escalationReceipt(snapshot(4)),
           { headers: { "Idempotency-Replayed": "true" } });
       }, { as: review ? "supervisor" : "officer" });
       await send(ui);
@@ -1061,7 +1062,7 @@ for (const review of [false, true]) {
     const ui = await mount(t, req => {
       if (req.method === "POST") {
         posts++;
-        return Response.json(review ? clearance(10) : baseCase("case-1", { version: 5 }), { headers: { ETag: '"5"' } });
+        return Response.json(review ? clearance(10) : baseCase("case-1", { version: 5, restricted_evidence_ids: ["evidence-1"] }), { headers: { ETag: '"5"' } });
       }
       const value = baseCase("case-1", { version: [4, 3, 4, 6, 5, 6][reads++],
         state: review ? "escalated" : "open", allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
@@ -1091,7 +1092,7 @@ for (const review of [false, true]) {
       if (n === 2) return Response.json(partialCase(snapshot(6), details));
       if (n === 3) return Response.json({ ...snapshot(6), allowed_actions: [] });
       return Response.json(snapshot(n === 4 ? 6 : 7));
-    }, () => Response.json(review ? clearance(7) : baseCase("case-1", { version: 7 })));
+    }, () => Response.json(review ? clearance(7) : recordReceipt(4)));
     ui.window.location.hash = "/aml/cases/case-2";
     await until(() => ui.text().includes("案件 case-2"));
     ui.window.location.hash = "/aml/cases/case-1";
@@ -1109,10 +1110,19 @@ for (const review of [false, true]) {
   });
 }
 
-function clearance(version) {
+function recordReceipt(version) {
+  return baseCase("case-1", { version, restricted_evidence_ids: ["evidence-1"] });
+}
+
+function escalationReceipt(value) {
+  return { ...partialCase(value, [...details, "policy_status"]), state: "escalated",
+    restricted_evidence_ids: ["restricted-ref", "evidence-1"] };
+}
+
+function clearance(version, decision = "pending") {
   return { id: "clearance-1", version, tenant_id: "tenant-1", customer_id: "customer-1", application_id: "application-1",
     created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z", allowed_actions: [],
-    policy_version: "synthetic", decision: "pending", decided_at: null, expires_at: null };
+    policy_version: "synthetic", decision, decided_at: null, expires_at: null };
 }
 
 for (const review of [false, true]) {
@@ -1120,7 +1130,7 @@ for (const review of [false, true]) {
   const action = review ? "退回補正" : "送出調查作業";
   const snapshot = version => baseCase("case-1", { version, state: review ? "escalated" : "under_review",
     allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
-  const receipt = () => review ? clearance(12) : partialCase(snapshot(4), [...details, "policy_status"]);
+  const receipt = () => review ? clearance(12) : escalationReceipt(snapshot(4));
   const replay = value => Response.json(value, { headers: { "Idempotency-Replayed": "true" } });
   const send = ui => {
     if (!review) ui.chooseInvestigation("escalate");

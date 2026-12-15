@@ -55,10 +55,12 @@ function RestrictedQueue({ api }: { api: FetchM04Api }) {
 type Comparison = Pick<AmlCaseInvestigation, "tenant_id" | "version" | "risk_level"> & { actionCount: number };
 
 type CaseCommand = {
-  readonly operation: "add_aml_case_action" | "decide_aml_case";
   readonly original: Comparison & Pick<AmlCase, "id" | "application_id" | "customer_id">;
   readonly send: () => Promise<Versioned<AmlCase | BusinessClearance>>;
-};
+} & (
+  | { operation: "add_aml_case_action"; evidence: string; expectedState: AmlCase["state"] }
+  | { operation: "decide_aml_case"; expectedDecision: BusinessClearance["decision"] }
+);
 
 function matchesReceipt(command: CaseCommand, receipt: AmlCase | BusinessClearance) {
   const original = command.original;
@@ -66,10 +68,12 @@ function matchesReceipt(command: CaseCommand, receipt: AmlCase | BusinessClearan
     || receipt.application_id !== original.application_id || receipt.customer_id !== original.customer_id
     || !Number.isSafeInteger(receipt.version) || receipt.version < 1) return false;
   if (command.operation === "add_aml_case_action") {
-    // The action response may omit every investigation detail.
-    return receipt.id === original.id && receipt.version > original.version && "state" in receipt;
+    // The service increments once under CAS and includes the note even without history.
+    return receipt.id === original.id && receipt.version === original.version + 1
+      && "state" in receipt && receipt.state === command.expectedState
+      && Array.isArray(receipt.restricted_evidence_ids) && receipt.restricted_evidence_ids.includes(command.evidence);
   }
-  return "decision" in receipt && ["pending", "approved", "denied", "expired"].includes(receipt.decision);
+  return "decision" in receipt && receipt.decision === command.expectedDecision;
 }
 
 function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
@@ -252,7 +256,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       setPending(false);
     }
   };
-  const act = async (scope: "investigation" | "review", kind: InvestigationAction | ReviewAction, reason: string) => {
+  const act = async (...[scope, kind, reason]: ["investigation", InvestigationAction, string] | ["review", ReviewAction, string]) => {
     if (!id || pending || state.kind !== "ready" || missingSubject || memory.recovery || state.value.version < memory.floor) return;
     const { tenant_id, application_id, customer_id, version, risk_level, actions } = state.value;
     const original = { id, tenant_id, application_id, customer_id, version, risk_level, actionCount: actions.length };
@@ -275,13 +279,18 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
     if (scope === "investigation") {
       const body = { action: kind, reason_code: reason, restricted_note_asset_id: evidence };
-      await submit({ original, operation: "add_aml_case_action", send: () => api.addCaseAction(id, etag, body, key) });
+      const expectedState = kind === "escalate" ? "escalated"
+        : kind === "record_investigation" && state.value.state !== "open" ? state.value.state : "under_review";
+      await submit({ original, operation: "add_aml_case_action", expectedState, evidence,
+        send: () => api.addCaseAction(id, etag, body, key) });
     } else {
       const body = {
         decision: kind, risk_level: kind === "deny" ? "high" : original.risk_level,
         reason_code: reason, restricted_evidence_ids: [evidence],
       };
-      await submit({ original, operation: "decide_aml_case", send: () => api.decideCase(id, etag, body, key) });
+      const expectedDecision = { approve: "approved", deny: "denied", request_information: "pending" } as const;
+      await submit({ original, operation: "decide_aml_case", expectedDecision: expectedDecision[kind],
+        send: () => api.decideCase(id, etag, body, key) });
     }
   };
   return <div className="m04-stack">
