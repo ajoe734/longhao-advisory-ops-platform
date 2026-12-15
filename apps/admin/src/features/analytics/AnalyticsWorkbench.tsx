@@ -59,6 +59,10 @@ function trusted<T>(state: string, value: T | null): T | null {
 
 type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals" | "allocationGap" | "currencyGap" | "conflict";
 
+function sourceKey(source: Source) {
+  return JSON.stringify([source.module, source.resource, source.id]);
+}
+
 function traceable(source: Source) {
   return Boolean(source.id.trim() && source.version.trim());
 }
@@ -126,8 +130,7 @@ function costConflict(summary: Metrics, data: Economics, page?: RecordPage) {
       if (record.group !== group.key || record.state !== "observed") return false;
       if (numerator === null || costCents(record.numerator) !== numerator) return true;
       return record.sources.some(ref => data.allocations.some(({ source }) =>
-        source.module === ref.module && source.resource === ref.resource &&
-        source.id === ref.id && source.version !== ref.version));
+        sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
     });
   });
 }
@@ -306,7 +309,7 @@ function DrillRecords({ result, onRetry, selected, onSelect }: {
           <tbody>{result.value.records.map((record) => <tr key={record.id}>
             <td>{time.format(new Date(record.at))}</td><td>{labels[record.state] ?? record.state}</td>
             <td>{amount(record.numerator)} / {amount(record.denominator)}</td>
-            <td><ul>{record.sources.map((source) => <li key={source.resource + source.id}><SourceRef source={source} /></li>)}</ul></td>
+            <td><ul>{record.sources.map((source) => <li key={sourceKey(source)}><SourceRef source={source} /></li>)}</ul></td>
           </tr>)}</tbody>
         </table></div>}
       <div className="analytics-controls">
@@ -407,7 +410,7 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
       {data.entries.length === 0 ? <p>沒有可用財務紀錄。</p> : <ul>{data.entries.map((entry) => <li key={entry.kind + entry.source.id}>
         {flowLabels[entry.kind]} {entry.chain ? chainLabels[entry.chain] : "待歸屬"} {amount(entry.amount)} {entry.currency.trim() || "幣別待確認"} · <SourceRef source={entry.source} />
       </li>)}</ul>}
-      {data.allocations.map((allocation) => <section key={allocation.source.id}>
+      {data.allocations.map((allocation) => <section key={sourceKey(allocation.source)}>
         <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)} {allocation.currency.trim() || "幣別待確認"}</h4>
         {!allocation.source.id.trim() && <p>缺少分攤來源識別碼。</p>}
         {!allocation.source.version.trim() && <p>缺少分攤來源版本。</p>}
