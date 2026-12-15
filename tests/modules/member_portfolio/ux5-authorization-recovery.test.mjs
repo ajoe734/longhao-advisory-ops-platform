@@ -124,10 +124,17 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
   // always-available fixed response (not a one-shot queue item) so a "返回
   // 契約清單"/remount-triggered reload never exhausts it. Only a test that
   // explicitly cares what the main list contains (e.g. a contract vanishing
-  // from it) needs to pass its own queue.
+  // from it) needs to pass its own queue. `version: 1` is a deliberate floor
+  // sentinel, not a meaningful scenario value: the main list now feeds the
+  // SAME shared observed-version floor as the withdrawable list and a
+  // workspace detail GET (a real backend can never disagree with itself about
+  // one contract's aggregate version the way two independently authored
+  // fixtures can) -- it must never look newer than whatever a given test's
+  // own `detail`/`withdrawable` fixtures describe, or every one of them would
+  // spuriously read as already-locked the instant this default list loads.
   const listQueue = list
     ? queue(...list)
-    : () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 5, status: "active" }], next_cursor: null });
+    : () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 1, status: "active" }], next_cursor: null });
   const calls = { detail: 0, authorization: 0, withdrawable: 0, portfolio: 0, decision: 0, list: 0 };
   const authorizationKeys = [];
   const fetcher = async (url, options = {}) => {
@@ -1057,8 +1064,15 @@ test("MEMBER_WORKSPACE_NOT_FOUND on a non-withdrawal resend (e.g. the entitlemen
     report_version_id: "rv1", publication_id: "pub1", adoption_status: "unknown", execution_status: "unknown",
   };
   const base = { decisions: [decisionRow], allowed_actions: ["report_member_portfolio_adoption"] };
-  await setupScreen(t, {
-    detail: [() => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] }))],
+  const { calls } = await setupScreen(t, {
+    detail: [
+      () => ok(workspace(3, AUTHORIZED, { ...base, adoption_reports: [] })), // initial open
+      // The read-permission gate the ambiguous-404 came through applies to a
+      // plain GET too (same `_record` check) -- the entitlement really is
+      // suspended right now, so this auto-triggered refresh 404s as well.
+      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404),
+      () => ok(workspace(4, AUTHORIZED, { ...base, adoption_reports: [{ id: "rep-1", decision_id: "d1", publication_id: "pub1", adoption: "adopted", report_version_id: "rv1", research_kind: "shared", recorded_at: "2026-11-01T00:20:00Z", authorization_version: 1, execution_evidence: null }] })),
+    ],
     decision: [
       lost,
       () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404), // entitlement suspended between the lost response and this resend
@@ -1068,6 +1082,7 @@ test("MEMBER_WORKSPACE_NOT_FOUND on a non-withdrawal resend (e.g. the entitlemen
   await openWorkspaceDetail();
   await click("送出本人回報");
   await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
+  assert.ok(find('[role="status"]')?.textContent.includes("專屬投組可使用"), "the workspace content is still shown before the ambiguous read-denial is ever learned");
 
   await click("重送原請求");
   await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
@@ -1075,10 +1090,24 @@ test("MEMBER_WORKSPACE_NOT_FOUND on a non-withdrawal resend (e.g. the entitlemen
     button("重送原請求") && button("重讀資料"),
     "MEMBER_WORKSPACE_NOT_FOUND on resend must be treated like a lost response, not a clean rejection",
   );
+  // The read-permission gate's 404 is definitive for READING even though the
+  // command's own outcome stays unknown: the stale "專屬投組可使用" content
+  // from before must be cleared immediately -- not left showing as current
+  // until the user happens to click a separate manual reread -- while the
+  // resend banner (the command identifier) stays right alongside it.
+  await until(() => calls.detail === 2, "an ambiguous read-denial must trigger its own refresh, not wait for a manual one");
+  await until(() => anyAlertIncludes("無法檢視此工作區"));
+  assert.ok(anyAlertIncludes("尚無法確認儲存結果"), "the unresolved command's own identifier must stay visible alongside the read-denial");
+  assert.doesNotMatch(
+    document.querySelector("main").textContent, /專屬投組可使用/,
+    "stale workspace content from before the read-denial was learned must not keep rendering as current",
+  );
 
   await click("重送原請求");
   await until(() => find('[role="status"]')?.textContent.includes("已儲存"));
   assert.equal(button("重送原請求"), undefined, "once access is restored, the exact same resend's real receipt (a replay of its own past success) resolves it");
+  await until(() => calls.detail === 3);
+  assert.doesNotMatch(document.querySelector("main").textContent, /無法檢視此工作區/, "access being restored must lift the read-denial banner once this success's own refresh lands");
 });
 
 test("a different 404 (MEMBER_SOURCE_NOT_FOUND) on a resend remains a definitive rejection -- it must not be swallowed into the ambiguous read-permission-gate treatment reserved for MEMBER_WORKSPACE_NOT_FOUND", async (t) => {
@@ -1102,4 +1131,146 @@ test("a different 404 (MEMBER_SOURCE_NOT_FOUND) on a resend remains a definitive
   await click("重送原請求");
   await until(() => find('[role="alert"]')?.textContent.includes("找不到屬於本會員的已驗證資料來源"));
   assert.equal(button("重送原請求"), undefined, "a genuine MEMBER_SOURCE_NOT_FOUND must remain a definitive rejection, distinct from MEMBER_WORKSPACE_NOT_FOUND's ambiguous read-permission-gate treatment");
+});
+
+// --- Sixth-round findings: the main contract list is a plain read like any
+// other and must feed the SAME session-wide observed-version floor as the
+// withdrawable list and a workspace detail GET (previously it fed nothing at
+// all); a withdrawal's "is this still withdrawn?" banner must correct itself
+// once a LATER read -- through any entry point -- contradicts a check that
+// already came back looking sufficient; and a command's shared, definitive
+// settlement reaching a DIFFERENT entry point (the orphaned-command resend)
+// must not leave a stale, frozen "still unresolved" banner behind in the
+// entry point that originally submitted it. ---
+
+test("the main contract list observing a re-authorization the withdrawable list itself has not refreshed to yet must still block a false 'still withdrawn' claim", async (t) => {
+  const row = { contract_id: CONTRACT, version: 3, authorization_version: 2, scopes: ["member_portfolio_analysis", "member_execution_reporting"] };
+  const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
+  const REGRANTED = Object.freeze({
+    id: "auth-0005", version: 5, scopes: ["member_portfolio_analysis", "member_execution_reporting"],
+    profile_version: 1, policy_version: "synthetic-member-portfolio-v1", recorded_at: "2026-12-01T00:20:00Z",
+  });
+  const { calls } = await setupScreen(t, {
+    showWithdrawal: true,
+    detail: [
+      // The withdrawal's own post-resend verification GET, issued before the
+      // main list's refresh (below) has resolved: scopes empty, at exactly
+      // this command's own settled version -- indistinguishable from
+      // genuinely still withdrawn by itself.
+      () => ok(workspace(4, { ...AUTHORIZED, version: 3, scopes: [] })),
+      // Once the main list's refresh reveals a newer version, the fix
+      // re-checks again -- this time landing on the concurrent re-grant.
+      () => ok(workspace(5, REGRANTED)),
+    ],
+    // Deliberately NEVER reflects the concurrent re-authorization -- only the
+    // main list (below) ever reveals it, exercising the exact gap a sixth
+    // reopen found: the main list previously fed this session's observed-
+    // version floor NOTHING AT ALL.
+    withdrawable: [() => ok(page), () => ok(page)],
+    // The first read is consistent with the withdrawable list (version 3);
+    // by the time the withdrawal's own resend settles and `onWithdrawn`
+    // refreshes this list, a concurrent, independent re-authorization has
+    // already bumped the aggregate to version 5.
+    list: [
+      () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 3, status: "active" }], next_cursor: null }),
+      () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 5, status: "active" }], next_cursor: null }),
+    ],
+    authorization: [lost, () => ok({ contract_id: CONTRACT, version: 4 })],
+  });
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認撤回結果"));
+
+  await click("確認撤回資料授權");
+  await until(() => calls.list === 2, "a successful withdrawal must refresh the main list too");
+  await until(
+    () => !(find('[role="status"]')?.textContent ?? "").includes("已撤回資料授權"),
+    "the main list alone having observed a newer (re-authorized) version must eventually block the claim, even though the withdrawable list and the first verification GET both still looked exactly like 'still withdrawn'",
+  );
+  assert.match(find('[role="alert"]').textContent, /版本 4/, "the command's own settled version is still reported");
+});
+
+test("a withdrawal's 'still withdrawn' banner self-corrects once a LATER read -- through any entry point -- contradicts a check that had already looked sufficient", async (t) => {
+  const row = { contract_id: CONTRACT, version: 3, authorization_version: 2, scopes: ["member_portfolio_analysis", "member_execution_reporting"] };
+  const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
+  const REGRANTED = Object.freeze({
+    id: "auth-0005", version: 5, scopes: ["member_portfolio_analysis", "member_execution_reporting"],
+    profile_version: 1, policy_version: "synthetic-member-portfolio-v1", recorded_at: "2026-12-01T00:20:00Z",
+  });
+  const { calls } = await setupScreen(t, {
+    showWithdrawal: true,
+    detail: [
+      () => ok(workspace(4, { ...AUTHORIZED, version: 3, scopes: [] })), // the withdrawal's own verification GET
+      () => ok(workspace(4, REGRANTED)), // opening the contract's own detail, still unaware of the later bump below
+      () => ok(workspace(5, REGRANTED)), // re-checked again once onBack's refresh reveals the newer version
+    ],
+    // Never itself reveals the concurrent re-grant -- stays consistent with
+    // version 3 throughout.
+    withdrawable: [() => ok(page), () => ok(page)],
+    // Both list reads, up to and including the withdrawal's own settlement,
+    // stay consistent with version 3/4 -- nothing yet contradicts the
+    // verification GET's own "still withdrawn" snapshot. Only the THIRD
+    // read, triggered by returning from the contract's own detail view
+    // (`onBack` -> `refreshPage`) -- nothing to do with this withdrawal --
+    // is the first read anywhere to reveal the concurrent re-grant.
+    list: [
+      () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 3, status: "active" }], next_cursor: null }),
+      () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 4, status: "active" }], next_cursor: null }),
+      () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 5, status: "active" }], next_cursor: null }),
+    ],
+    authorization: [lost, () => ok({ contract_id: CONTRACT, version: 4 })],
+  });
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認撤回結果"));
+
+  await click("確認撤回資料授權");
+  await until(() => find('[role="status"]')?.textContent.includes("已撤回資料授權"), "nothing yet contradicts the fresh-enough verification GET");
+
+  // Opening the SAME contract's own detail view and returning -- no full
+  // screen remount, the SAME still-mounted WithdrawalPanel instance -- is
+  // the first read anywhere to learn of the concurrent re-grant (via
+  // `onBack`'s `refreshPage`). The shared session (settlement and
+  // verification alike) must notice without needing a remount at all.
+  await click(CONTRACT);
+  await until(() => find("h2")?.textContent.includes(CONTRACT));
+  await click("返回契約清單");
+  await until(() => calls.list === 3);
+  await until(
+    () => !(find('[role="status"]')?.textContent ?? "").includes("已撤回資料授權"),
+    "a later read observed through ANY entry point contradicting the earlier check must retract the stale 'still withdrawn' claim, not leave it frozen",
+  );
+  assert.match(find('[role="alert"]').textContent, /版本 4/, "the command's own settled version is still reported once retracted");
+});
+
+test("a command's shared settlement reaching a DIFFERENT entry point (the orphaned-command resend) must not leave the originating entry point's own frozen 'still unresolved' banner behind", async (t) => {
+  const row = { contract_id: CONTRACT, version: 3, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
+  const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
+  const { authorizationKeys } = await setupScreen(t, {
+    showWithdrawal: true,
+    // The entitlement is already suspended: the main list is empty from the
+    // start, so the pending withdrawal is orphaned relative to it even
+    // though the withdrawable list itself still shows the row.
+    list: [() => ok({ items: [], next_cursor: null }), () => ok({ items: [], next_cursor: null })],
+    withdrawable: [() => ok(page), () => ok({ ...page, items: [] })],
+    // The confirm's own response is lost; a real, definitive 412 is only
+    // ever learned later, through the orphaned-command entry's own resend.
+    authorization: [lost, () => failed("STALE_AGGREGATE_VERSION", 412)],
+  });
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => anyAlertIncludes("尚無法確認撤回結果"));
+
+  await until(() => find("#member-unresolved-heading"));
+  await click("重送原請求");
+  await until(() => authorizationKeys.length === 2);
+  await until(() => anyAlertIncludes("工作區已更新"), "the real, definitive 412 learned through the orphaned entry must be reported");
+  assert.ok(
+    !anyAlertIncludes("尚無法確認撤回結果"),
+    "the withdrawal entry's own banner for this exact command must disappear once the shared registry learns its real outcome through a DIFFERENT entry point -- it must never be a frozen local copy that only ever clears from its own submit()",
+  );
+  assert.equal(authorizationKeys.length, 2, "the already-rejected command must never be resent a third time just because the stale local banner would otherwise have offered to");
 });
