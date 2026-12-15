@@ -59,3 +59,14 @@ Node 22.23.5、jsdom 26.1.0，Node 測試先設 `export NODE_PATH=/tmp/match-dev
 - fd0ef6a 在 apps/admin 執行 `node_modules/.bin/tsc --noEmit -p tsconfig.app.json && node_modules/.bin/tsc --noEmit -p tsconfig.node.json && node --input-type=module -e 'import {build} from "vite"; await build({build:{write:false}})'` 退出 0，Vite 8.3.8 建置 207 模組。a8176ea 執行 `git diff --check origin/dev HEAD` 退出 0。
 - fd0ef6a 啟動 `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q tests/modules/matching qa/test_ux_v4_matching.py`，Python 3.12.3 退出 0，11 過，Starlette TestClient 的 httpx 棄用警告 1 次。執行期間僅增補前端測試與本檔。
 - VM 未啟動產品服務、真瀏覽器或外部驗收。本輪仍待 R1 修正、完整回歸、Codex 重新獨審與同 SHA hosted CI，尚未合併。
+
+### R1 補充定位與共享入口協調
+
+基準 `origin/dev dd11fe58e77778240cc093e7c769a619aa285a19`，PR #160 的 `495d499fb642e265096a219923a214256ad41568` 重跑 R1 stale roster 仍失敗。新增測試 `39cf0212b6e42644f5b30e86b61f1a6c633e0598` 沿用同一產品碼。Node 22.23.5、jsdom 26.1.0，沿用上節 NODE_PATH。
+
+| 觸發與驗收 | 原始碼依據 | 實測 | 限制 |
+|---|---|---|---|
+| R1 首次查詢錯認歸屬，跨身分隔離 | MatchingScreen.load 以 requestScope 的第二份名冊決定 scope，command 將未明命令寫入該 scope | 新例 R1 stale roster on first lookup，B 查詢成功但名冊回 A，實際送出 1 筆合成 POST，503 後重載為 A 出現重播。預期 0 筆且無重播 | 與原 R1 共用身分來源缺陷 |
+| R1 原鍵曝光與重播 | App.useDevIdentity → authorizedFetch(identity) → SuitabilityMatchingScreen → MatchingScreen | `node --test tests/modules/matching/*.test.mjs` 退出 1，20 過、上述新例及原 R1 stale roster 共 2 敗、0 跳過。原例仍有 2 筆合成 POST | 尚無可交審修正版，未驗真實副作用 |
+
+本機另以 `node --input-type=module` 將本檔對應的 .test.mjs 送入 stdin，在 Vite build(write:false) 加入記憶體 pre-transform 做定位。唯一呼叫端 `screens/suitabilityMatching.tsx:9` 試傳 `identity={props.identity}`。MatchingScreen 試用 Pick<ScreenProps, "fetcher" | "identity">，移除 mountedKey 和 identityKey，load 與重播前皆傳 identity 給 requestScope。要求掛載者與新名冊同 key、actor_id、actor_type，兩者都有 suitability_reviewer，矛盾時回 MATCHING_IDENTITY。整頁重載 11 過、0 敗、0 跳過，退出 0。此結果僅驗證修改邊界，未寫入產品碼，不計入正式回歸。無契約、migration 或視覺變更。仍需 Supervisor 解決共享 screens 限制，正式接線後重跑並交 Codex 與 CI。
