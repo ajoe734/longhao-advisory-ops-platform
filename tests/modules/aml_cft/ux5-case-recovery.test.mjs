@@ -1157,6 +1157,54 @@ for (const review of [false, true]) {
     ui.button("查原案件").click();
     await until(() => ui.text().includes("版本 6") && ui.button("重送原請求"));
   }
+  for (const source of ["manual", "remount", "replay"]) {
+    for (const status of [401, 403, 404]) {
+      test(`HTTP denial before stale read ${source} ${status} review=${review}`, async t => {
+        const denied = () => status === 403 ? problem(status) : new Response(null, { status });
+        let read = readCase;
+        const expected = source === "replay" ? 2 : 1;
+        const ui = await open(t, n => read(n), n => {
+          if (n === 1) return lost();
+          return n === expected ? denied() : replay(receipt());
+        });
+        await query(ui);
+        read = denied;
+        if (source === "remount") await returnToCase(ui);
+        else ui.button(source === "manual" ? "查原案件" : "重送原請求").click();
+        await until(() => ui.text().includes("無權限"));
+        assert.ok(!ui.button("重送原請求"));
+
+        read = () => Response.json(snapshot(original));
+        await returnToCase(ui);
+        await until(() => ui.text().includes("已知版本 6") && ui.button("查原案件"));
+        ui.button("重送原請求")?.click();
+        await delay(20);
+        assert.equal(ui.commands.length, expected);
+        assert.ok(!ui.button("重送原請求") && !ui.find("input"));
+        read = () => Response.json(partialCase(snapshot(6), ["actions"]));
+        ui.button("查原案件").click();
+        await until(() => ui.text().includes("明細不完整"));
+        assert.ok(!ui.button("重送原請求"));
+        read = () => Response.json(snapshot(original));
+        ui.button("查原案件").click();
+        await until(() => ui.text().includes("已知版本 6"));
+        assert.ok(!ui.button("重送原請求"));
+        read = () => { throw new TypeError("offline"); };
+        ui.button("查原案件").click();
+        await until(() => ui.text().includes("重讀案件失敗"));
+        assert.ok(!ui.button("重送原請求"));
+
+        read = readCase;
+        ui.button("查原案件").click();
+        await until(() => ui.button("重送原請求"));
+        ui.button("重送原請求").click();
+        await until(() => ui.text().includes("作業已記錄"));
+        assert.deepEqual(ui.commands, Array(expected + 1).fill(ui.commands[0]));
+        assert.equal(ui.evidencePosts().length, 1);
+      });
+    }
+  }
+
   async function tryNew(ui) {
     if (ui.find("input") && !ui.find("input").disabled) send(ui);
     await delay(25);
