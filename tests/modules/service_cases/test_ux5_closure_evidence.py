@@ -384,6 +384,36 @@ def test_resolve_allowed_for_access_case_once_a_response_is_processed_after_the_
     assert resolved["state"] == "resolved"
 
 
+def test_resolve_stays_blocked_after_the_case_is_re_escalated_to_a_different_queue(m13, agent):
+    """Codex retry finding 2 (round 4, adjacent reproduction): re-escalating
+    a case away from the technical queue (e.g. to a supervisor for sign-off)
+    must not erase the still-unmet technical-result obligation the first
+    escalation created -- checking only the *current* escalated_queue let a
+    second handoff silently clear the first one's own requirement."""
+    service = m13["service"]
+    case = create_case(service, agent, "re-escalate-create-001", category="access").data
+    escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "technical", "reason_code": "repair_login_required", "due_at": wire_time(NOW),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=case["version"], idempotency_key="re-escalate-technical-001").data
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+
+    re_escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "service_supervisor", "reason_code": "needs_supervisor", "due_at": wire_time(NOW),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=escalated["version"], idempotency_key="re-escalate-supervisor-001").data
+
+    latest2 = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest2["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=re_escalated["version"], idempotency_key="re-escalate-resolve-001",
+        )
+    assert failure.value.code == "technical_result_pending"
+
+
 # ---- a linked refund cannot be substituted --------------------------------
 
 def test_resolve_blocked_when_resolve_tries_to_substitute_a_different_refund(m13, agent):
@@ -441,6 +471,92 @@ def test_resolve_blocked_when_refund_port_reports_an_unrecognized_status(m13, ag
             expected_version=case["version"], idempotency_key="refund-garbage-status-resolve-001",
         )
     assert failure.value.code == "refund_outcome_pending"
+
+
+def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_case(m13, agent):
+    """Codex retry finding 3 (round 4, adjacent reproduction): linking a
+    case's first refund result to a refund id that actually belongs to a
+    *different* case's contract and originating payment must be refused
+    outright, not accepted just because the port reports it "confirmed" --
+    the same ownership test consumer.py's finance.refund_confirmed handler
+    already applies before linking a refund automatically."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    contract_a, payment_a = str(uuid4()), str(uuid4())
+    contract_b, payment_b = str(uuid4()), str(uuid4())
+    case_a = create_case(
+        service, agent, "refund-owner-a-create-001", category="refund", contract_id=contract_a, payment_id=payment_a,
+    ).data
+    case_b = create_case(
+        service, agent, "refund-owner-b-create-001", category="refund", contract_id=contract_b, payment_id=payment_b,
+    ).data
+    refund_a = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_a, "confirmed")
+    refund_outcomes.link(TENANT, refund_a, contract_a, payment_a)
+
+    resolved_a = service.resolve_service_case(
+        agent, case_a["id"], _resolve_body(linked_refund_id=refund_a),
+        expected_version=case_a["version"], idempotency_key="refund-owner-a-resolve-001",
+    ).data
+    assert resolved_a["linked_refund_id"] == refund_a
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case_b["id"], _resolve_body(linked_refund_id=refund_a),
+            expected_version=case_b["version"], idempotency_key="refund-owner-b-resolve-001",
+        )
+    assert failure.value.code == "refund_ownership_mismatch"
+
+    snapshot = m13["repository"].snapshot()
+    stored_b = snapshot.cases[(TENANT, case_b["id"])]
+    assert stored_b.status != "resolved"
+    assert stored_b.linked_refund_id is None
+
+
+def test_resolve_keeps_the_case_s_own_linked_refund_when_the_request_omits_it(m13, agent):
+    """Codex retry finding 3 (round 4, adjacent reproduction): a case already
+    linked to its refund (e.g. by the finance.refund_confirmed consumer) must
+    still have that refund recorded on the resolution even when the resolve
+    request itself omits linked_refund_id -- omitting it must not silently
+    store null for a refund the case is already linked to."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    consumer = M13EventConsumer(m13["repository"])
+    contract_id, payment_id = str(uuid4()), str(uuid4())
+    case = create_case(
+        service, agent, "refund-omitted-create-001", category="refund", contract_id=contract_id, payment_id=payment_id,
+    ).data
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+
+    payload = {
+        "refund_id": refund_id, "contract_id": contract_id, "original_payment_id": payment_id,
+        "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
+    }
+    envelope = {
+        "event_id": str(uuid4()), "event_type": "finance.refund_confirmed", "schema_version": "1.0.0", "tenant_id": TENANT,
+        "producer": "M14", "aggregate_type": "refund", "aggregate_id": refund_id, "aggregate_version": 1,
+        "sequence_no": 1, "occurred_at": wire_time(NOW), "emitted_at": wire_time(NOW),
+        "correlation_id": str(uuid4()), "causation_id": None, "idempotency_key": "refund-omitted-event-001",
+        "classification": "customer_confidential", "payload_sha256": canonical_hash(payload), "payload": payload,
+    }
+    result = consumer.consume(envelope)
+    assert result.result_code == "refund_link_confirmed:1"
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert latest["linked_refund_id"] == refund_id
+
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(),
+        expected_version=latest["version"], idempotency_key="refund-omitted-resolve-001",
+    ).data
+    assert resolved["linked_refund_id"] == refund_id
+
+    snapshot = m13["repository"].snapshot()
+    resolution = next(r for (tenant, _), r in snapshot.case_resolutions.items() if tenant == TENANT and r.case_id == case["id"])
+    assert resolution.linked_refund_id == refund_id
 
 
 # ---- an unconfirmed-unknown dispatch cannot be masked by a newer one -----
@@ -900,6 +1016,60 @@ def test_resolve_stays_blocked_when_the_receipt_does_not_match_the_dead_lettered
             expected_version=latest["version"], idempotency_key="unrelated-receipt-resolve-001",
         )
     assert failure.value.code == "response_outcome_unknown"
+
+
+def test_resolve_does_not_treat_the_dispatch_as_delivered_once_a_later_matching_receipt_reports_failure(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 4 (round 4, adjacent reproduction): an unrelated
+    receipt arriving first must not poison dispatch.status to "delivered" --
+    that let a *later*, correctly matched receipt reporting the attempt's
+    real "failed" outcome be silently discarded by _apply_receipt's own
+    "never downgrade from delivered" rule, leaving the case able to claim
+    customer_no_response for a response that was never actually delivered."""
+    service = m13["service"]
+    case = create_case(service, agent, "poisoned-receipt-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "poisoned-receipt")
+    provider = LocalMessagingProvider()
+    provider.failure_mode = "unknown"
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=1)
+    result = sender.run_once("worker-1")
+    assert result.dead_lettered == 1
+
+    snapshot = m13["repository"].snapshot()
+    attempt = next(a for (tenant, _), a in snapshot.response_attempts.items() if tenant == TENANT and a.response_id == dispatch["id"])
+
+    # An unrelated receipt (wrong ref, reporting "delivered") arrives first --
+    # must not move dispatch.status away from its real dead-lettered outcome.
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "unrelated-ref-never-sent",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="poisoned-receipt-wrong-ref-001")
+    mid_snapshot = m13["repository"].snapshot()
+    assert mid_snapshot.response_dispatches[(TENANT, dispatch["id"])].status != "delivered"
+
+    # The attempt's own, correctly matched receipt then reports the real outcome: failed.
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
+        "provider_status": "failed", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="poisoned-receipt-true-ref-001")
+
+    final_snapshot = m13["repository"].snapshot()
+    assert final_snapshot.response_dispatches[(TENANT, dispatch["id"])].status == "failed"
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" in latest["allowed_actions"]
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "poisoned-receipt")
+    with pytest.raises(ValidationError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+            expected_version=version, idempotency_key="poisoned-receipt-resolve-001",
+        )
+    assert failure.value.code == "customer_no_response_unsupported"
+
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(resolution_code="fixed"),
+        expected_version=version, idempotency_key="poisoned-receipt-resolve-002",
+    ).data
+    assert resolved["state"] == "resolved"
 
 
 # ---- customer_no_response/customer_rejected must match this round's own evidence

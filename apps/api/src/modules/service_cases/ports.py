@@ -130,6 +130,20 @@ class RefundOutcomePort(Protocol):
 
     def status(self, tenant_id: str, refund_id: str) -> str | None: ...
 
+    def owner(self, tenant_id: str, refund_id: str) -> tuple[str, str] | None:
+        """The refund's own ``(contract_id, original_payment_id)``, if known.
+
+        Lets resolve_service_case refuse to link a case's first refund
+        result to a refund that actually belongs to a different contract or
+        originating payment -- the same ownership test
+        workers/tasks/service_cases/consumer.py's finance.refund_confirmed
+        handler already applies before linking a refund automatically.
+        ``None`` means the port has no ownership information for this
+        refund_id (e.g. not yet synced); callers must not treat that as a
+        match.
+        """
+        ...
+
 
 class FakeRefundOutcomes:
     """Synthetic read-only refund status feed; never connects to finance_control.
@@ -143,12 +157,20 @@ class FakeRefundOutcomes:
 
     def __init__(self) -> None:
         self._statuses: dict[tuple[str, str], str] = {}
+        self._owners: dict[tuple[str, str], tuple[str, str]] = {}
 
     def set_status(self, tenant_id: str, refund_id: str, status: str) -> None:
         self._statuses[(tenant_id, refund_id)] = status
 
     def status(self, tenant_id: str, refund_id: str) -> str | None:
         return self._statuses.get((tenant_id, refund_id))
+
+    def link(self, tenant_id: str, refund_id: str, contract_id: str, payment_id: str) -> None:
+        """Registers this refund's own contract/payment ownership for tests."""
+        self._owners[(tenant_id, refund_id)] = (contract_id, payment_id)
+
+    def owner(self, tenant_id: str, refund_id: str) -> tuple[str, str] | None:
+        return self._owners.get((tenant_id, refund_id))
 
 
 class FakeIntegrationKeys:

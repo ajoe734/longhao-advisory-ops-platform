@@ -952,7 +952,7 @@ class ServiceCaseService:
                 raise ConflictError("closed cases must be reopened before resolving again", code="case_closed")
             if case.status == "resolved":
                 raise ConflictError("case is already resolved", code="case_already_resolved")
-            refund_block = self._pending_refund_block(case, linked_refund_id)
+            refund_block = self._pending_refund_block(state, case, linked_refund_id)
             if refund_block is not None:
                 raise refund_block
             technical_block = self._unknown_technical_result_block(state, case)
@@ -964,18 +964,24 @@ class ServiceCaseService:
             notice_block = self._notice_evidence_block(state, case, notice_evidence_id)
             if notice_block is not None:
                 raise notice_block
+            # A case already linked to its refund (e.g. by the finance.refund_confirmed
+            # consumer) still has that obligation even if this particular resolve
+            # call omits linked_refund_id -- the resolution record must capture
+            # the case's own actual linkage, not silently drop it to null just
+            # because the caller did not repeat it.
+            effective_refund_id = linked_refund_id or case.linked_refund_id
             resolution = CaseResolution(
                 id=new_id(), tenant_id=context.tenant_id, case_id=case_id, resolution_code=resolution_code,
                 resolution_summary=resolution_summary, customer_notice_evidence_id=notice_evidence_id,
-                resolved_by=context.actor_id, resolved_at=now, linked_refund_id=linked_refund_id,
+                resolved_by=context.actor_id, resolved_at=now, linked_refund_id=effective_refund_id,
                 follow_up_due_at=follow_up_due_at,
             )
             state.case_resolutions[(context.tenant_id, resolution.id)] = resolution
             case.status = "resolved"
             case.resolved_at = now
             case.resolution_code = resolution_code
-            if linked_refund_id:
-                case.linked_refund_id = linked_refund_id
+            if effective_refund_id:
+                case.linked_refund_id = effective_refund_id
             case.version += 1
             case.updated_at = now
             breached = bool(case.resolution_due_at and now > case.resolution_due_at)
@@ -1342,18 +1348,32 @@ class ServiceCaseService:
                 payload_sha256=payload_sha256,
             )
             state.response_receipts[(context.tenant_id, receipt.id)] = receipt
-            self._apply_receipt(dispatch, provider_status, provider_occurred_at)
             # A provider receipt that genuinely matches one of this dispatch's
             # own recorded send attempts (not just any string the caller
             # supplied) proves *that* attempt is no longer an unconfirmed
             # "provider_unknown" dead letter -- UC-14-C "unknown 查原筆；只按
             # 安全條件重試" means a matching receipt is exactly how the
             # original attempt gets its unknown status resolved. An unrelated
-            # receipt (no matching attempt at all) must not clear it.
-            if any(
-                attempt.response_id == response_id and attempt.provider_request_id == provider_message_ref
-                for (tenant, _), attempt in state.response_attempts.items() if tenant == context.tenant_id
-            ):
+            # receipt (no matching attempt at all) must not clear it -- and,
+            # once this dispatch has gone through the worker's own attempts at
+            # all, must not move dispatch.status either: applying an
+            # unrelated receipt's status (e.g. a stray "delivered") let a
+            # later *correctly* matched receipt (e.g. the attempt's real
+            # "failed" outcome) get silently discarded by _apply_receipt's
+            # own "never downgrade from delivered" rule, leaving the case
+            # showing a delivery that never actually happened. A dispatch
+            # that has never gone through any worker attempt at all (e.g. a
+            # simpler direct webhook flow with no response_attempts tracked)
+            # has nothing to match against, so any receipt for it is accepted
+            # as before.
+            case_attempts = [
+                attempt for (tenant, _), attempt in state.response_attempts.items()
+                if tenant == context.tenant_id and attempt.response_id == response_id
+            ]
+            ref_matches_attempt = any(attempt.provider_request_id == provider_message_ref for attempt in case_attempts)
+            if not case_attempts or ref_matches_attempt:
+                self._apply_receipt(dispatch, provider_status, provider_occurred_at)
+            if ref_matches_attempt:
                 dispatch.last_error_code = None
             dispatch.version += 1
             dispatch.updated_at = now
@@ -1571,7 +1591,9 @@ class ServiceCaseService:
             return self._is_assigned_specialist(context, case)
         return self._authorized(context, _SERVICE_AGENT)
 
-    def _pending_refund_block(self, case: ServiceCase, candidate_refund_id: str | None = None) -> DomainError | None:
+    def _pending_refund_block(
+        self, state: StoreState, case: ServiceCase, candidate_refund_id: str | None = None,
+    ) -> DomainError | None:
         """None once the case's necessary refund result is known.
 
         A refund still in a finance_control working state (not yet confirmed,
@@ -1584,12 +1606,20 @@ class ServiceCaseService:
         exemption. Once a case is linked to one refund, resolving it against
         a *different* refund id is refused outright: that would silently
         discard the first refund's still-open obligation instead of
-        resolving it. A case of any category currently escalated to the
-        finance queue (UC-14-C step 03 "付款交財會") is handed off for
-        exactly this result; omitting linked_refund_id there is "not yet
-        known", not an exemption just because the case's own category isn't
-        literally "refund" (e.g. "billing" escalated to finance for a
-        requested refund).
+        resolving it. A case of any category that was escalated to the
+        finance queue *this round* (UC-14-C step 03 "付款交財會") is handed
+        off for exactly this result; omitting linked_refund_id there is "not
+        yet known", not an exemption just because the case's own category
+        isn't literally "refund" (e.g. "billing" escalated to finance for a
+        requested refund) -- and a later re-escalation to a different queue
+        (e.g. a supervisor sign-off) does not erase that still-open
+        obligation, since checking only the *current* escalated_queue let a
+        second handoff silently clear the first one's unmet requirement.
+        Linking a refund for the first time must also belong to this case's
+        own contract and originating payment, not merely share a status with
+        some other case's refund in the same tenant -- the same ownership
+        test workers/tasks/service_cases/consumer.py's finance.refund_confirmed
+        handler already applies before linking automatically.
         """
         if case.linked_refund_id and candidate_refund_id and candidate_refund_id != case.linked_refund_id:
             return ConflictError(
@@ -1598,7 +1628,7 @@ class ServiceCaseService:
             )
         refund_id = candidate_refund_id or case.linked_refund_id
         if not refund_id:
-            if case.category == "refund" or case.escalated_queue == "finance":
+            if case.category == "refund" or self._case_ever_escalated_to(state, case, "finance"):
                 return ConflictError(
                     "a refund case requires its refund linked and confirmed before resolving",
                     code="refund_outcome_pending",
@@ -1606,6 +1636,13 @@ class ServiceCaseService:
             return None
         if self.refund_outcomes is None:
             return DependencyUnavailableError("refund outcome confirmation is unavailable")
+        if case.linked_refund_id is None and case.contract_id and case.payment_id:
+            owner = self.refund_outcomes.owner(case.tenant_id, refund_id)
+            if owner is not None and owner != (case.contract_id, case.payment_id):
+                return ConflictError(
+                    "linked refund does not belong to this case's own contract and originating payment",
+                    code="refund_ownership_mismatch",
+                )
         status = self.refund_outcomes.status(case.tenant_id, refund_id)
         if status not in _REFUND_OUTCOME_KNOWN_STATES:
             return ConflictError(
@@ -1613,6 +1650,21 @@ class ServiceCaseService:
                 code="refund_outcome_pending",
             )
         return None
+
+    def _case_ever_escalated_to(self, state: StoreState, case: ServiceCase, queue: str) -> bool:
+        """True if this round escalated the case to ``queue`` at least once.
+
+        A case's own necessary-result obligation is created by the handoff to
+        that queue, not by whatever queue it currently sits in -- re-escalating
+        it elsewhere afterward (e.g. to a supervisor for sign-off) must not
+        quietly erase an unmet obligation the first handoff already created.
+        """
+        round_start = self._case_round_start(state, case)
+        return any(
+            event.occurred_at >= round_start
+            for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated" and event.reason_code == queue
+        )
 
     def _unknown_technical_result_block(self, state: StoreState, case: ServiceCase) -> DomainError | None:
         """None unless the case's necessary technical/response result is unknown.
@@ -1643,7 +1695,7 @@ class ServiceCaseService:
                 "a response delivery result is unknown; confirm the technical result before resolving",
                 code="response_outcome_unknown",
             )
-        if case.category == "technical" or case.escalated_queue == "technical":
+        if case.category == "technical" or self._case_ever_escalated_to(state, case, "technical"):
             start = self._case_queue_escalated_at(state, case, "technical")
             if not any(row.status in _DISPATCH_PROCESSED_STATES and row.created_at >= start for row in dispatches):
                 return ConflictError(
@@ -1925,7 +1977,7 @@ class ServiceCaseService:
                 actions.extend(["add_case_interaction", "escalate_service_case", "draft_service_response"])
         if (
             case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case)
-            and self._pending_refund_block(case) is None
+            and self._pending_refund_block(state, case) is None
             and self._unknown_technical_result_block(state, case) is None
         ):
             actions.append("resolve_service_case")

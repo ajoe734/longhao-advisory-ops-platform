@@ -362,8 +362,15 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const previousModel = (): CaseDetailModel | undefined =>
     state.kind === "ready" || state.kind === "stale" || state.kind === "conflict" ? state.value : undefined;
   const currentCase = previousModel()?.case ?? null;
+  // Guards against a double-click firing a second, concurrent attempt (e.g.
+  // on a slow attachSyntheticEvidence call) before the first one's result
+  // lands -- two concurrent attempts against the same signature could each
+  // mint their own evidence asset and race to use the same Idempotency-Key
+  // with different bodies, turning a single click into an idempotency_conflict.
+  const actionInFlight = useRef(false);
   const act = async (operation: string, signature: string, run: (etag: string, key: string) => Promise<unknown>) => {
-    if (!currentCase) return;
+    if (!currentCase || actionInFlight.current) return;
+    actionInFlight.current = true;
     try {
       await run(etagOf(currentCase), stableIdempotencyKey(operation, signature));
       setError(null);
@@ -378,6 +385,8 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
         return;
       }
       setError(describe(failure));
+    } finally {
+      actionInFlight.current = false;
     }
   };
   const escalate = () => act(
@@ -392,22 +401,18 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
         // customer_notice_evidence_id must cite a notice that actually
         // belongs to this case's current round (UC-14/S14.3 "對客交付與回執
         // ...通路證據"), not a floating asset nobody can trace back to the
-        // case -- log it as a real outbound interaction first, then resolve
-        // cites that same interaction's own evidence asset. Not every actor
-        // who may resolve a case may also log one (e.g. a compliance_reviewer
-        // specialist handling a complaint has only resolve_service_case in
-        // allowed_actions): attempting the interaction call for them would
-        // 403 and block a legitimate resolution, so they instead cite the
-        // case's own handoff evidence (visible to them as the assigned
-        // specialist) as the record of what was actually reviewed.
+        // case. Not every actor who may resolve a case may also log one
+        // (e.g. a compliance_reviewer specialist handling a complaint has
+        // only resolve_service_case in allowed_actions): attempting the
+        // interaction call for them would 403 and block a legitimate
+        // resolution, so they instead cite the case's own handoff evidence
+        // (visible to them as the assigned specialist) as the record of
+        // what was actually reviewed.
         const canLogNotice = isAllowed(currentCase?.allowed_actions ?? [], "add_case_interaction");
         let noticeAssetId: string;
+        let notice: { assetId: string; occurredAt: string } | null = null;
         if (canLogNotice) {
-          const notice = await stableResolutionNotice(signature, `resolution notice ${id}: ${resolutionSummary}`);
-          await api.addInteraction(id, etag, {
-            channel: "email", direction: "outbound", occurred_at: notice.occurredAt,
-            content_asset_id: notice.assetId, summary: `已回覆客戶，處置結果：${resolutionSummary}`,
-          }, stableIdempotencyKey("log_resolution_notice", signature));
+          notice = await stableResolutionNotice(signature, `resolution notice ${id}: ${resolutionSummary}`);
           noticeAssetId = notice.assetId;
         } else {
           const handoffEvidence = (currentCase as unknown as { handoff_context_asset_id?: string | null } | null)?.handoff_context_asset_id;
@@ -416,10 +421,25 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
           }
           noticeAssetId = handoffEvidence;
         }
-        return api.resolveCase(id, `"${(currentCase?.version ?? 0) + 1}"`, {
+        const resolved = await api.resolveCase(id, etag, {
           resolution_code: resolutionCode, resolution_summary: resolutionSummary,
           customer_notice_evidence_id: noticeAssetId,
         }, key);
+        if (notice) {
+          // Only record this round's notice in the customer-visible timeline
+          // once resolve has actually accepted it as this round's own result
+          // -- logging the interaction *before* resolve let a rejected
+          // attempt (e.g. an unsupported closure claim) leave a fabricated
+          // "customer was emailed" record behind even though the case never
+          // actually closed (UC-14 拒絕不寫歷程). A failure here is
+          // best-effort only: the case is already resolved by this point,
+          // so it must not be reported as if the resolve itself failed.
+          await api.addInteraction(id, resolved.etag, {
+            channel: "email", direction: "outbound", occurred_at: notice.occurredAt,
+            content_asset_id: notice.assetId, summary: `已回覆客戶，處置結果：${resolutionSummary}`,
+          }, stableIdempotencyKey("log_resolution_notice", signature)).catch(() => {});
+        }
+        return resolved;
       },
     );
   };

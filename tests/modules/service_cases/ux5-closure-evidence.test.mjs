@@ -266,7 +266,7 @@ async function mountScreen(t, fetcher) {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
-test("resolve sends the If-Match of the version actually displayed, not a version silently re-fetched first", async (t) => {
+test("resolve sends the If-Match of the version actually displayed, not a version silently re-fetched first, and logs nothing once it hits a conflict", async (t) => {
   const { state, requests, fetcher } = fakeServer();
   await mountScreen(t, fetcher);
   assert.equal(state.case.version, 3);
@@ -279,11 +279,11 @@ test("resolve sends the If-Match of the version actually displayed, not a versio
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-  const noticeRequests = requests.filter((row) => row.method === "POST" && row.url.endsWith("/service-cases/case-1/interactions"));
   const resolveRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution"));
-  assert.equal(noticeRequests.length, 1, "a 412 must stop for comparison, not be silently retried with the newer version");
-  assert.equal(noticeRequests[0].headers["if-match"], '"3"', "must use the version displayed on screen, not a freshly re-fetched one");
-  assert.equal(resolveRequests.length, 0, "resolve must not be sent once logging this round's own notice already hit a conflict");
+  const noticeRequests = requests.filter((row) => row.method === "POST" && row.url.endsWith("/service-cases/case-1/interactions"));
+  assert.equal(resolveRequests.length, 1, "resolve must still be attempted with what is displayed on screen");
+  assert.equal(resolveRequests[0].headers["if-match"], '"3"', "must use the version displayed on screen, not a freshly re-fetched one");
+  assert.equal(noticeRequests.length, 0, "a resolve rejected on a version conflict must not leave a fabricated notice interaction behind");
   assert.match(document.querySelector("main").outerHTML, /版本衝突/);
 });
 
@@ -302,26 +302,54 @@ test("resolve submits the operator's actual chosen closure type and summary, not
   assert.notEqual(resolveRequest.body.resolution_summary, "已回覆客戶並確認處理完畢。");
 });
 
-test("resolve logs a real outbound interaction documenting the notice before resolving, and cites that same evidence -- not a self-fabricated asset disconnected from the case", async (t) => {
+// Codex retry finding 1 (round 4, adjacent reproduction): logging the notice
+// interaction *before* resolve let a resolve attempt rejected by a business
+// rule (e.g. an unsupported closure claim) still leave a fabricated
+// "customer was emailed" interaction behind even though the case never
+// closed (UC-14 拒絕不寫歷程) -- the notice must only be recorded once
+// resolve has actually accepted it as this round's own evidence, and a
+// resolve that is rejected must write nothing to the case's own history.
+test("resolve logs a real outbound interaction documenting the notice only after resolve succeeds, citing that same evidence -- not a self-fabricated asset disconnected from the case", async (t) => {
   const { requests, fetcher } = fakeServer();
   await mountScreen(t, fetcher);
   await fillResolutionForm("resolved", "已確認問題排除");
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-  const noticeRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/interactions"));
-  const resolveRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/resolution"));
-  assert.ok(noticeRequest, "an outbound interaction documenting the notice must be logged before resolving");
+  const resolveIndex = requests.findIndex((row) => row.url.endsWith("/service-cases/case-1/resolution"));
+  const noticeIndex = requests.findIndex((row) => row.url.endsWith("/service-cases/case-1/interactions"));
+  assert.ok(resolveIndex >= 0, "resolve request must have been sent");
+  assert.ok(noticeIndex >= 0, "an outbound interaction documenting the notice must be logged");
+  assert.ok(noticeIndex > resolveIndex, "the notice must only be logged after resolve has actually succeeded, not before");
+  const resolveRequest = requests[resolveIndex];
+  const noticeRequest = requests[noticeIndex];
   assert.equal(noticeRequest.body.direction, "outbound");
   assert.ok(noticeRequest.body.content_asset_id);
-  assert.ok(resolveRequest, "resolve request must have been sent");
   assert.equal(
     resolveRequest.body.customer_notice_evidence_id, noticeRequest.body.content_asset_id,
-    "resolve must cite the exact evidence it just logged as this case's own notice, not a separate disconnected asset",
+    "resolve must cite the exact evidence it then logs as this case's own notice, not a separate disconnected asset",
   );
 });
 
-// Codex retry finding 1 (round 3): a specialist (e.g. compliance_reviewer
+test("resolve rejected by a business rule (not a version conflict) leaves no notice interaction behind", async (t) => {
+  const { state, requests, fetcher } = fakeServer();
+  state.onResolve = () => new Response(JSON.stringify({
+    status: 422, code: "customer_no_response_unsupported", detail: "customer_no_response requires a delivered response with no reply",
+    correlation_id: "corr-5", retryable: false,
+  }), { status: 422 });
+  await mountScreen(t, fetcher);
+  await fillResolutionForm("customer_no_response", "已送達，客戶無回覆");
+  await act(async () => button("結案").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  assert.equal(requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution")).length, 1);
+  assert.equal(
+    requests.filter((row) => row.url.endsWith("/service-cases/case-1/interactions")).length, 0,
+    "a rejected resolve must not have logged a notice interaction the customer could see even though the case never closed",
+  );
+});
+
+// Codex retry finding 1 (round 3/4): a specialist (e.g. compliance_reviewer
 // handling a complaint) can have only resolve_service_case in
 // allowed_actions -- not add_case_interaction, which is reserved for
 // service_agent/the owning customer. Blindly calling /interactions before
@@ -329,8 +357,8 @@ test("resolve logs a real outbound interaction documenting the notice before res
 // ever resolving. They instead cite the case's own handoff evidence
 // (visible to them via handoff_context_asset_id, the same field the
 // assigned-specialist view already exposes) as this round's notice.
-test("resolve cites the case's own handoff evidence instead of logging a new interaction, for a specialist who cannot log one", async (t) => {
-  const { requests, fetcher } = fakeServer({
+test("resolve cites the case's own handoff evidence instead of logging a new interaction, for a specialist who cannot log one, using the version actually displayed", async (t) => {
+  const { state, requests, fetcher } = fakeServer({
     allowed_actions: ["resolve_service_case"], handoff_context_asset_id: "handoff-evidence-1",
   });
   await mountScreen(t, fetcher);
@@ -342,7 +370,14 @@ test("resolve cites the case's own handoff evidence instead of logging a new int
   const resolveRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/resolution"));
   assert.equal(noticeRequest, undefined, "must not attempt to log an interaction this actor is not authorized to create");
   assert.ok(resolveRequest, "resolve request must still have been sent");
+  // No interaction is logged in this branch, so the case's version is never
+  // bumped before resolve -- the If-Match must be the version actually
+  // displayed (3), not that version incremented as if a notice had been
+  // logged first.
+  assert.equal(resolveRequest.headers["if-match"], '"3"');
   assert.equal(resolveRequest.body.customer_notice_evidence_id, "handoff-evidence-1");
+  assert.equal(state.case.version, 4, "resolve must actually have succeeded, not merely have been sent and then rejected");
+  assert.equal(state.case.state, "resolved");
 });
 
 test("resolve is blocked with a clear message, not a silent 403, when a specialist has no interaction permission and no handoff evidence either", async (t) => {
@@ -358,13 +393,13 @@ test("resolve is blocked with a clear message, not a silent 403, when a speciali
 });
 
 test("retrying the same resolve attempt after a transient failure reuses the same notice evidence and Idempotency-Key, not a freshly minted asset", async (t) => {
-  let interactionAttempt = 0;
+  let resolveAttempt = 0;
   const { requests, fetcher } = fakeServer();
   const wrapped = async (input, init) => {
     const url = String(input);
-    if (String(init?.method) === "POST" && url.endsWith("/service-cases/case-1/interactions")) {
-      interactionAttempt += 1;
-      if (interactionAttempt === 1) {
+    if (String(init?.method) === "POST" && url.endsWith("/service-cases/case-1/resolution")) {
+      resolveAttempt += 1;
+      if (resolveAttempt === 1) {
         requests.push({ url, method: "POST", headers: Object.fromEntries(new Headers(init.headers)), body: JSON.parse(String(init.body)) });
         return new Response(JSON.stringify({
           status: 503, code: "dependency_unavailable", detail: "temporarily unavailable", correlation_id: "corr-4", retryable: true,
@@ -384,16 +419,16 @@ test("retrying the same resolve attempt after a transient failure reuses the sam
   const assetRequests = requests.filter((row) => row.url.includes("/internal/platform/world/assets"));
   assert.equal(assetRequests.length, 1, "a retried resolve attempt must cite the same notice evidence, not mint a fresh asset every click");
 
-  const noticeRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/interactions"));
-  assert.equal(noticeRequests.length, 2, "the first attempt failed transiently and the operator retried the identical attempt");
-  assert.equal(noticeRequests[0].headers["idempotency-key"], noticeRequests[1].headers["idempotency-key"],
+  const resolveRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution"));
+  assert.equal(resolveRequests.length, 2, "the first attempt failed transiently and the operator retried the identical attempt");
+  assert.equal(resolveRequests[0].headers["idempotency-key"], resolveRequests[1].headers["idempotency-key"],
     "an unchanged retry of the same attempt must reuse the same Idempotency-Key, not mint a fresh one");
-  assert.equal(noticeRequests[0].body.content_asset_id, noticeRequests[1].body.content_asset_id,
+  assert.equal(resolveRequests[0].body.customer_notice_evidence_id, resolveRequests[1].body.customer_notice_evidence_id,
     "the retried attempt must cite the same evidence asset created on the first attempt");
 
-  const resolveRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/resolution"));
-  assert.ok(resolveRequest, "resolve must succeed once the retried notice goes through");
-  assert.equal(resolveRequest.body.customer_notice_evidence_id, noticeRequests[1].body.content_asset_id);
+  const noticeRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/interactions"));
+  assert.ok(noticeRequest, "the notice must be logged once the retried resolve actually succeeds");
+  assert.equal(noticeRequest.body.content_asset_id, resolveRequests[1].body.customer_notice_evidence_id);
 });
 
 test("reopen submits the operator's actual chosen reason and note, not a fixed reason_code", async (t) => {
