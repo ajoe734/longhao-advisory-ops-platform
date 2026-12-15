@@ -410,6 +410,53 @@ def no_recovery_change(runtime, seed, version, uid):
     assert before == snapshot()
 
 
+@pytest.mark.parametrize("store", ["people", "recovery"])
+def test_departure_while_waiting_for_command_receipt(people, monkeypatch, store):
+    runtime, seed = people
+    version, body, etag = frozen_report(seed)
+    signing_ready(seed, body["credential_id"])
+    uid = request_signature(seed, version, body, etag).body["id"]
+    end = seed.now + timedelta(minutes=5)
+    approved(seed, "departure", {}, effective=end)
+    at(runtime, seed, end - TICK)
+    key = f"receipt:{uuid4()}"
+    if store == "people":
+        repository, method = runtime.people.repository, "command"
+        path = f"/api/v1/people/work-items/{version}/actions"
+        recusal = {"action": "recuse", "reason": "合成迴避", "evidence_id": seed.asset("recusal").asset_id}
+
+        def submit():
+            return seed.client.post(path, json=recusal, headers={
+                **auth(SIGNER), "If-Match": '"1"', "Idempotency-Key": key,
+            })
+    else:
+        repository, method = runtime.store, "execute"
+        pending = get(seed.client, "signature", uid, SIGNER)
+
+        def submit():
+            return act(seed.client, "signature", pending, SIGNER, key=key)
+
+    first = submit()
+    assert first.status_code == 200
+    read = getattr(repository, method)
+
+    def wait_for_receipt(*args, **kwargs):
+        # Model waiting on the writer lock. The real store must return the
+        # original receipt, skipping the command handler on a matching key.
+        at(runtime, seed, end)
+        result = read(*args, **kwargs)
+        assert result.replayed
+        return result
+
+    with no_recovery_change(runtime, seed, version, uid):
+        assert submit().json() == first.json()
+        monkeypatch.setattr(repository, method, wait_for_receipt)
+        denied = submit()
+        assert runtime.people.clock() == end
+        assert denied.status_code == 403
+        assert "history" not in denied.json() and "timeline" not in denied.json()
+
+
 def test_original_signer_can_investigate_without_a_new_signing_review(people, monkeypatch):
     runtime, seed = people
     version, body, etag = frozen_report(seed)
