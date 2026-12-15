@@ -150,6 +150,56 @@ class DecisionIntake:
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
 
+    # A validity window that has simply elapsed, or an authorization/entitlement
+    # explicitly suspended, are recoverable terminal conditions distinct enough
+    # to persist on an already-received case; custody loss or a scope mismatch
+    # stay collapsed into the existing DECISION_MEMBER_BINDING_CHANGED signal.
+    _DISTINCT_TERMINAL_CODES = frozenset({"DECISION_MEMBER_BINDING_EXPIRED", "DECISION_MEMBER_BINDING_INACTIVE"})
+
+    def check_current_member(
+        self, source: PortfolioSource, event: dict[str, Any], now: datetime,
+    ) -> MemberSourceQuarantined | None:
+        """Like verify_current_member, but for an expiry or explicit deactivation
+        returns the specific source-authority condition instead of collapsing it
+        into DECISION_MEMBER_BINDING_CHANGED, so a caller holding an
+        already-received case can persist the distinct reason and the
+        authority's own timestamp rather than only raising an ephemeral error.
+        """
+        if source.member_binding is None:
+            return None
+        try:
+            current = self._verify_member(
+                source.tenant_id, source.integration_actor_id, event["portfolio"],
+                datetime.fromisoformat(event["decided_at"]), now,
+            )
+        except MemberSourceQuarantined as exc:
+            if exc.code in self._DISTINCT_TERMINAL_CODES:
+                return exc
+            raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "目前會員來源綁定無法驗證，交接暫停。") from exc
+        if current.member_binding != source.member_binding:
+            raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
+        return None
+
+    def query_conflict_source(
+        self, source: PortfolioSource, conflicting_event: dict[str, Any], now: datetime,
+    ) -> tuple[str, datetime | None]:
+        """Explicitly re-verify ONE isolated conflicting version's own claim
+        against the source authority (the same fake adapter a real lookup/evidence
+        call would use), distinguishing an authority that still cannot answer from
+        one that has definitively confirmed or rejected this exact version.
+
+        Returns ('unknown' | 'not_found' | 'confirmed', source_time).
+        """
+        try:
+            self.verify_source(source.tenant_id, source.integration_actor_id, conflicting_event, now)
+        except SourceAuthorityUnknown:
+            return "unknown", None
+        except MemberSourceQuarantined as exc:
+            return "not_found", exc.source_time
+        except PlatformError:
+            return "not_found", None
+        return "confirmed", None
+
     def authorize_research(self, source: PortfolioSource, event: dict, now: datetime,
                            actor_id: str, assignee_id: str) -> None:
         grants = self._grants(source.member_binding)

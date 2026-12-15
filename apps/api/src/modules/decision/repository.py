@@ -262,6 +262,7 @@ def _case_to_json(case: Any) -> dict[str, Any]:
         "linked_research": case.linked_research,
         "conflicts": case.conflicts,
         "timeline": case.timeline,
+        "source_block": case.source_block,
     }
 
 
@@ -279,6 +280,7 @@ def _case_from_json(value: dict[str, Any], case_type: type[Any]) -> Any:
         candidate_id=value["candidate_id"], review_case_id=value["review_case_id"],
         assigned_analyst_id=value["assigned_analyst_id"], linked_research=value["linked_research"],
         conflicts=value["conflicts"], timeline=value["timeline"],
+        source_block=value.get("source_block"),
     )
 
 

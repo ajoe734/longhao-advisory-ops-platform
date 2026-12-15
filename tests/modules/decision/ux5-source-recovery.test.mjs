@@ -1,21 +1,61 @@
-// UX5-DECISION-DEV: contract-layer evidence for the formal DecisionDetails
-// entry point (apps/admin/src/features/decision/{api.ts,DecisionDetails.tsx}).
+// UX5-DECISION-DEV: contract-layer and real-component evidence for the formal
+// DecisionDetails entry point (apps/admin/src/features/decision/{api.ts,
+// DecisionDetails.tsx}).
 //
 // UX5-DECISION keeps its own real-browser acceptance; this file only proves,
-// through DecisionApi (the exact boundary DecisionDetails.tsx calls), that:
+// first through DecisionApi (the exact boundary DecisionDetails.tsx calls)
+// and then through the real, jsdom-mounted DecisionDetails component (the
+// same build-then-require idiom already used by
+// tests/modules/audit/ux5-read-recovery.test.mjs and
+// tests/modules/ownership_pool/ux5-claim-inflight.test.mjs), that:
 //   - a denied request (negative permission) surfaces as a typed, readable
-//     DecisionProblem instead of being swallowed or crashing the client;
+//     DecisionProblem instead of being swallowed or crashing the client, and
+//     the mounted detail view shows no case content for it;
 //   - a stale version (412) and a not-yet-confirmed source query (503,
 //     retryable) are both distinguishable DecisionProblem shapes, and a
 //     retry of the exact same action/idempotency key against the same case
-//     recovers cleanly (the contract DecisionActionForm's retry button and
-//     onStale handler rely on);
+//     recovers cleanly -- the mounted component's retry button resends the
+//     identical attempt, and the operator's typed draft is never silently
+//     cleared by either failure;
 //   - the new per-conflict resolution_reason field (UX5 gap: preserving the
 //     supervisor's verification conclusion for an isolated version) passes
-//     through DecisionApi unchanged.
+//     through DecisionApi unchanged, and a persisted source_block renders
+//     its reason/source time and clears once the case recovers.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { DecisionApi, DecisionProblem } from "../../../apps/admin/src/features/decision/api.ts";
+
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const nodeRequire = createRequire(new URL("package.json", admin));
+const { JSDOM } = nodeRequire("jsdom");
+const { build } = nodeRequire("vite");
+const { window } = new JSDOM("<main></main>");
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+test.after(() => window.close());
+const { act, createElement } = nodeRequire("react");
+const { createRoot } = nodeRequire("react-dom/client");
+
+const adminRoot = fileURLToPath(admin);
+const outDir = await mkdtemp(join(adminRoot, "node_modules/.decision-details-test-"));
+test.after(() => rm(outDir, { recursive: true, force: true }));
+await build({
+  root: adminRoot, configFile: false, logLevel: "error",
+  build: {
+    outDir,
+    lib: {
+      entry: { details: "src/features/decision/DecisionDetails.tsx", api: "src/features/decision/api.ts" },
+      formats: ["cjs"], fileName: (_, name) => name + ".cjs",
+    },
+    rolldownOptions: { external: ["react", "react/jsx-runtime"] },
+  },
+});
+const { DecisionDetails } = nodeRequire(join(outDir, "details.cjs"));
+const { DecisionApi: BuiltDecisionApi } = nodeRequire(join(outDir, "api.cjs"));
 
 const problem = (status, code, detail, extra = {}) =>
   Response.json({ type: "about:blank", title: code, status, code, detail, correlation_id: "corr-1", ...extra }, { status });
@@ -81,4 +121,181 @@ test("the per-conflict verification conclusion (resolution_reason) passes throug
   assert.deepEqual(value.conflicts, [conflict, pending]);
   assert.equal(value.conflicts[0].resolution_reason, "已核對來源時間與法人，確認原版正確");
   assert.equal(value.conflicts[1].resolution_reason, null);
+});
+
+// Everything below actually mounts the real DecisionDetails component (not a
+// stub). The api-level tests above only proved DecisionApi's contract
+// shapes; these prove the negative-permission and recovery behaviour the
+// real component renders.
+const uid = (n) => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+
+function baseCase(overrides = {}) {
+  const event = {
+    event_id: uid(1), event_version: 1, payload_sha256: "a".repeat(64),
+    portfolio: {
+      kind: "member", portfolio_ref: "MEMBER-SYN-01", agent_ref: "AGENT-SYN-MEMBER",
+      agent_ref_version: "1", owner_ref: uid(2), pool_ref: null,
+    },
+    instrument: { market: "TWSE", instrument_code: "2317" },
+    decision_type: "entry", rationale: "合成理由", data_at: "2026-12-12T08:00:00.000000Z",
+    decided_at: "2026-12-12T09:00:00.000000Z", executed_at: null, research_at: null,
+    before: [], after: [{ instrument: { market: "TWSE", instrument_code: "2317" }, weight_pct: "8" }],
+    evidence: [{ asset_id: uid(3), sha256: "b".repeat(64) }],
+  };
+  return {
+    id: uid(4), version: 1, state: "received", event, received_at: "2026-12-12T09:05:00.000000Z",
+    changes: [{ instrument: event.instrument, before_pct: "0", after_pct: "8", delta_pct: "8" }],
+    owner_actor_id: null, review_case_id: null, assigned_analyst_id: null, eligible_analysts: [],
+    allowed_actions: ["take"], linked_research: null, formal_research: [], member_binding: null,
+    conflicts: [], conflict_pending: false, timeline: [], source_block: null,
+    ...overrides,
+  };
+}
+const withEtag = (value, headers = {}) =>
+  Response.json(value, { headers: { ETag: `"${value.version}"`, ...headers } });
+
+function source() {
+  const reads = [];
+  const api = new BuiltDecisionApi((_url, _options = {}) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    reads.push({
+      url: _url, options: _options,
+      succeed: (value, headers) => act(async () => resolve(withEtag(value, headers))),
+      fail: (message) => act(async () => reject(new Error(message))),
+      problem: (status, code, detail, extra = {}) => act(async () => resolve(Response.json(
+        { type: "about:blank", title: code, status, code, detail, correlation_id: "corr-1", ...extra }, { status },
+      ))),
+    });
+    return promise;
+  });
+  const take = (count = 1) => reads.splice(0, count);
+  return { api, take };
+}
+
+const page = () => document.body.textContent;
+const alertText = () => document.querySelector('[role="alert"]')?.textContent ?? null;
+// React tracks each controlled element's "last known value" on the instance;
+// writing `.value =` directly leaves that tracker unaware a change happened,
+// so the dispatched event is ignored. Go through the native prototype setter
+// instead, exactly as @testing-library/react's fireEvent does.
+function setNativeValue(element, value) {
+  const proto = Object.getPrototypeOf(element);
+  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set
+    ?? Object.getOwnPropertyDescriptor(Object.getPrototypeOf(proto), "value")?.set;
+  setter.call(element, value);
+}
+async function choose(select, value) {
+  setNativeValue(select, value);
+  await act(async () => select.dispatchEvent(new window.Event("change", { bubbles: true })));
+}
+async function type(textarea, value) {
+  setNativeValue(textarea, value);
+  await act(async () => textarea.dispatchEvent(new window.Event("input", { bubbles: true })));
+}
+function field(labelText) {
+  const label = [...document.querySelectorAll("label")].find((item) => item.textContent.startsWith(labelText));
+  assert.ok(label, "找不到欄位 " + labelText);
+  return label.querySelector("select, textarea");
+}
+async function click(label, within = document) {
+  const button = [...within.querySelectorAll("button")].find((item) => item.textContent.startsWith(label));
+  assert.ok(button && !button.disabled, "可操作的按鈕 " + label);
+  await act(async () => button.click());
+}
+
+async function mount(t) {
+  const app = createRoot(document.querySelector("main"));
+  const render = (api, id = uid(4)) => act(async () => app.render(createElement(DecisionDetails, {
+    api, id, onChanged: () => {}, onClose: () => {},
+  })));
+  t.after(async () => { await act(async () => app.unmount()); });
+  return { render };
+}
+
+test("negative permission on the mounted detail view shows no case facts and a retry that re-reads the case", async (t) => {
+  const { render } = await mount(t);
+  const { api, take } = source();
+  await render(api);
+  const [first] = take();
+  assert.equal(first.url, `/api/v1/decision-cases/${uid(4)}`);
+  await first.problem(403, "DECISION_ACCESS_DENIED", "需要有效研究職務及其授權範圍。");
+  assert.match(alertText(), /需要有效研究職務及其授權範圍/);
+  assert.doesNotMatch(page(), /事件 SHA-256|決策與持倉/, "a denied request must not leak any case content");
+  await click("重新載入案件");
+  const [retry] = take();
+  assert.equal(retry.url, first.url);
+});
+
+test("a stale version (412) keeps the operator's typed draft and shows the old/new version instead of clearing it", async (t) => {
+  const { render } = await mount(t);
+  const { api, take } = source();
+  await render(api);
+  const [initial] = take();
+  await initial.succeed(baseCase({ allowed_actions: ["take"] }));
+  await choose(field("選擇操作"), "take");
+  const draftReason = "操作人輸入中的草稿理由";
+  await type(field("操作原因"), draftReason);
+  await click("確認送出");
+  const [attempt] = take();
+  await attempt.problem(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。");
+  const [reget] = take();
+  await reget.succeed(baseCase({ version: 3, allowed_actions: ["take"] }));
+  assert.match(page(), /案件已從 v1 更新到 v3/);
+  assert.equal(field("操作原因").value, draftReason, "the stale-version reload must not silently clear the draft");
+});
+
+test("an unknown source-authority query during an action keeps the draft and the failure visible, then the identical retry recovers", async (t) => {
+  const { render } = await mount(t);
+  const { api, take } = source();
+  await render(api);
+  const [initial] = take();
+  const original = baseCase({ allowed_actions: ["supplement"] });
+  await initial.succeed(original);
+  await choose(field("選擇操作"), "supplement");
+  const draftReason = "合成補研理由";
+  await type(field("操作原因"), draftReason);
+  await click("確認送出");
+  const [attempt] = take();
+  await attempt.problem(503, "DECISION_SOURCE_QUERY_UNKNOWN", "會員來源目前無法查核，請稍後重試。", { retryable: true });
+  assert.match(alertText(), /會員來源目前無法查核/, "the unknown-query failure must stay visible, not just offer a bare retry");
+  assert.equal(field("操作原因").value, draftReason, "an unknown-query failure must not clear the draft");
+  await click("重送原操作");
+  const [retry] = take();
+  assert.equal(retry.options.body, attempt.options.body);
+  assert.equal(retry.options.headers["Idempotency-Key"], attempt.options.headers["Idempotency-Key"]);
+  await retry.succeed({ ...original, version: 2, state: "handed_off", review_case_id: uid(9) });
+  const [reget] = take();
+  await reget.succeed({ ...original, version: 2, state: "handed_off", review_case_id: uid(9) });
+  assert.match(page(), /已交研究/, "a successful retry must reveal the now-updated, persisted case facts");
+});
+
+test("a persisted source-authority block renders its reason and source time, and clears once the action recovers", async (t) => {
+  const { render } = await mount(t);
+  const { api, take } = source();
+  await render(api);
+  const [initial] = take();
+  await initial.succeed(baseCase({
+    allowed_actions: ["take"],
+    source_block: {
+      reason_code: "DECISION_MEMBER_BINDING_EXPIRED", source_time: "2026-12-12T08:59:00.000000Z",
+      blocked_at: "2026-12-12T09:10:00.000000Z", resolved_at: null,
+    },
+  }));
+  assert.match(page(), /DECISION_MEMBER_BINDING_EXPIRED/);
+  assert.match(page(), /待來源權威重新確認/);
+  await choose(field("選擇操作"), "take");
+  await type(field("操作原因"), "恢復後重新接案");
+  await click("確認送出");
+  const recovered = baseCase({
+    version: 2, state: "opened", allowed_actions: ["link_research", "supplement", "request_evidence", "return_to_source"],
+    source_block: {
+      reason_code: "DECISION_MEMBER_BINDING_EXPIRED", source_time: "2026-12-12T08:59:00.000000Z",
+      blocked_at: "2026-12-12T09:10:00.000000Z", resolved_at: "2026-12-12T09:20:00.000000Z",
+    },
+  });
+  const [recovery] = take();
+  await recovery.succeed(recovered);
+  const [reget] = take();
+  await reget.succeed(recovered);
+  assert.match(page(), /已恢復/);
 });

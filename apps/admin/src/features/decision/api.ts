@@ -49,9 +49,13 @@ export type CaseSummary = {
 
 type Conflict = {
   payload_sha256: string; received_at: string; resolved_at: string | null; resolution_reason: string | null;
+  query_state: "not_found" | "confirmed" | null; source_time: string | null;
 };
-type SourceQuarantine = Conflict & {
-  event_id: string; reason_code: string; correlation_id: string; source_time: string | null;
+type SourceQuarantine = Omit<Conflict, "query_state"> & {
+  event_id: string; reason_code: string; correlation_id: string;
+};
+export type SourceBlock = {
+  reason_code: string; source_time: string | null; blocked_at: string; resolved_at: string | null;
 };
 type FormalResearch = {
   report_id: string;
@@ -88,6 +92,7 @@ export type DecisionCase = {
   member_binding: MemberBinding | null;
   conflicts: Array<Conflict & { event_version: number }>;
   conflict_pending: boolean;
+  source_block: SourceBlock | null;
   timeline: Array<{
     action: InboxAction | "receive" | "quarantine";
     actor_id: string;
@@ -99,7 +104,10 @@ export type DecisionCase = {
   }>;
 };
 
-export type ActionRequest = { action: InboxAction; reason: string; report_version_id?: string; analyst_id?: string };
+export type ActionRequest = {
+  action: InboxAction; reason: string; report_version_id?: string; analyst_id?: string;
+  target_payload_sha256?: string;
+};
 type InboxQuery = { portfolio_kind?: string; q?: string; after_id?: string; review_case_id?: string };
 type InboxPage = {
   items: CaseSummary[];

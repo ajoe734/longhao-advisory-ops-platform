@@ -10,7 +10,7 @@ from uuid import uuid4
 from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.pantheon_intake.domain import canonical_hash, wire_time
 
-from .intake import DecisionIntake, MemberSourceQuarantined, PortfolioSource
+from .intake import DecisionIntake, MemberSourceQuarantined, PortfolioSource, SourceAuthorityUnknown
 from .repository import DecisionStore, InMemoryDecisionRepository
 
 READ_ROLES = frozenset({"analyst", "analyst_reviewer", "research_supervisor"})
@@ -20,6 +20,17 @@ STAGES = {
     "reopen": "opened", "link_research": "handed_off", "supplement": "handed_off",
 }
 HANDOFF_ACTIONS = frozenset({"link_research", "supplement"})
+
+
+def _conflict_view(row: dict[str, Any]) -> dict[str, Any]:
+    # The stored row also carries the full conflicting event payload for
+    # query_conflict_source/diffing; that is never part of the wire contract.
+    return {
+        "payload_sha256": row["payload_sha256"], "event_version": row["event_version"],
+        "received_at": row["received_at"], "resolved_at": row["resolved_at"],
+        "resolution_reason": row.get("resolution_reason"),
+        "query_state": row.get("query_state"), "source_time": row.get("source_time"),
+    }
 
 
 @dataclass
@@ -39,6 +50,11 @@ class DecisionCase:
     linked_research: dict[str, Any] | None = None
     conflicts: dict[str, dict[str, Any]] = field(default_factory=dict)
     timeline: list[dict[str, Any]] = field(default_factory=list)
+    # Set when a case already received and opened later fails a live
+    # source-authority re-check (e.g. a member binding that has since expired
+    # or been deactivated); distinct from `conflicts`, which only covers a
+    # differently-hashed resend of the same event_id.
+    source_block: dict[str, Any] | None = None
 
     @property
     def conflict_pending(self) -> bool:
@@ -116,11 +132,38 @@ class DecisionInbox:
                         self._record_quarantine(store, tenant, event_id, actor, exc.code, now, correlation_id)
                     store.ingest_keys.setdefault(request_key, (event_id, digest))
                     return None, False, (exc.status, exc.code, exc.detail)
+                except SourceAuthorityUnknown as exc:
+                    if case is None:
+                        # No established case exists yet; nothing to block, let the
+                        # whole transaction roll back so a retry is a plain fresh ingest.
+                        raise
+                    # An existing case must keep its original receipt untouched and
+                    # stay blocked -- query time, version and reason persist -- until
+                    # this exact resent version is itself re-verified; the authority
+                    # merely answering again later must not silently clear the block.
+                    entry = case.conflicts.get(digest)
+                    if entry is None:
+                        case.conflicts[digest] = {
+                            "payload_sha256": digest, "event_version": event["event_version"],
+                            "received_at": wire_time(now), "resolved_at": None, "resolution_reason": None,
+                            "query_state": None, "source_time": None, "event": deepcopy(event),
+                        }
+                        case.version += 1
+                        case.updated_at = now
+                        self._record_change(store, case, "quarantine", actor, "pantheon_adapter", "research_supervisor", exc.code, now, correlation_id)
+                    store.ingest_keys.setdefault(request_key, (event_id, digest))
+                    return None, False, (exc.status, exc.code, exc.detail)
+                if case is not None and digest in case.conflicts and case.conflicts[digest]["resolved_at"] is None:
+                    # The same previously-unknown version has now been positively
+                    # re-verified; record that it is no longer unknown, but a human
+                    # decision (retain_original) still has to resolve it.
+                    case.conflicts[digest]["query_state"] = "confirmed"
             if case is not None and case.event["payload_sha256"] != digest:
                 if digest not in case.conflicts:
                     case.conflicts[digest] = {
                         "payload_sha256": digest, "event_version": event["event_version"],
                         "received_at": wire_time(now), "resolved_at": None, "resolution_reason": None,
+                        "query_state": None, "source_time": None, "event": deepcopy(event),
                     }
                     case.version += 1
                     case.updated_at = now
@@ -136,7 +179,8 @@ class DecisionInbox:
                 self._record_change(store, case, "receive", actor, "pantheon_adapter", "analyst", None, now, correlation_id)
                 store.cases[case.id] = store.events[(tenant, event_id)] = case
             store.ingest_keys[request_key] = (event_id, digest)
-            if quarantine_key in store.source_quarantine:
+            quarantine_row = store.source_quarantine.get(quarantine_key)
+            if quarantine_row is not None and quarantine_row["resolved_at"] is None:
                 store.source_quarantine[quarantine_key]["resolved_at"] = wire_time(now)
             return {
                 "decision_case_id": case.id, "event_id": event_id, "payload_sha256": digest,
@@ -208,19 +252,20 @@ class DecisionInbox:
         action, reason = body["action"], body["reason"].strip()
         report_version_id = body.get("report_version_id")
         analyst_id = body.get("analyst_id")
+        target_payload_sha256 = body.get("target_payload_sha256")
         if (
             not reason or (action == "link_research") != (report_version_id is not None)
             or (action == "assign_research") != (analyst_id is not None)
         ):
             raise PlatformError(422, "DECISION_ACTION_INVALID", "請填寫操作原因及該操作要求的研究版本或分析師。")
 
-        def transaction(store: DecisionStore) -> tuple[dict[str, Any], bool]:
+        def transaction(store: DecisionStore) -> tuple[dict[str, Any] | None, bool, tuple[int, str, str] | None]:
             case = self._stored_case(store, principal, case_id)
             prior = store.receipts.get(receipt_key)
             if prior:
                 if prior[0] != fingerprint:
                     raise PlatformError(409, "DECISION_IDEMPOTENCY_CONFLICT", "此冪等鍵已用於其他操作。")
-                return deepcopy(prior[1]), True
+                return deepcopy(prior[1]), True, None
             if case.version != expected_version:
                 raise PlatformError(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。")
             if action in {"retain_original", "assign_research"} and role != "research_supervisor":
@@ -232,7 +277,25 @@ class DecisionInbox:
 
             now = self._clock()
             if action in {"take", "reopen", "retain_original", "assign_research", *HANDOFF_ACTIONS}:
-                self.intake.verify_current_member(case.source, case.event, now)
+                # A live re-check against the source authority, not just the hash
+                # recorded at intake; a binding that has since expired or been
+                # deactivated must be a distinct, persisted terminal condition
+                # instead of only an ephemeral error that leaves the case looking
+                # untouched on the next read.
+                quarantine = self.intake.check_current_member(case.source, case.event, now)
+                if quarantine is not None:
+                    if case.source_block is None or case.source_block["resolved_at"] is not None:
+                        case.source_block = {
+                            "reason_code": quarantine.code,
+                            "source_time": wire_time(quarantine.source_time) if quarantine.source_time else None,
+                            "blocked_at": wire_time(now), "resolved_at": None,
+                        }
+                        case.version += 1
+                        case.updated_at = now
+                        self._record_change(store, case, "quarantine", actor, "pantheon_adapter", "research_supervisor", quarantine.code, now, correlation_id)
+                    return None, False, (409, quarantine.code, quarantine.detail)
+                if case.source_block is not None and case.source_block["resolved_at"] is None:
+                    case.source_block["resolved_at"] = wire_time(now)
                 self.intake.verify_evidence(case.source, case.event)
             research = self._find_research(case, now) if action == "link_research" else None
             if research is not None:
@@ -247,12 +310,30 @@ class DecisionInbox:
             if action in {"take", "reopen"}:
                 case.owner_actor_id = actor
             if action == "retain_original":
-                for row in case.conflicts.values():
-                    if row["resolved_at"] is None:
-                        row["resolved_at"] = wire_time(now)
-                        # Preserve the supervisor's verification conclusion for this
-                        # specific isolated version, not just the case-level timeline.
-                        row["resolution_reason"] = reason
+                pending = [sha for sha, row in case.conflicts.items() if row["resolved_at"] is None]
+                if not pending:
+                    raise PlatformError(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。")
+                if target_payload_sha256 is None:
+                    if len(pending) != 1:
+                        return None, False, (422, "DECISION_CONFLICT_TARGET_REQUIRED", "待處置的衝突版本不只一筆，請指定 target_payload_sha256。")
+                    target = pending[0]
+                elif target_payload_sha256 in pending:
+                    target = target_payload_sha256
+                else:
+                    return None, False, (409, "DECISION_CONFLICT_TARGET_UNAVAILABLE", "指定的衝突版本不存在或已處理。")
+                row = case.conflicts[target]
+                # A typed reason is never a substitute for an actual source-authority
+                # check: only an isolated version that this explicit re-verification
+                # can conclusively place (confirmed or not found) may be resolved;
+                # an authority that still cannot answer keeps the block in place.
+                query_state, source_time = self.intake.query_conflict_source(case.source, row["event"], now)
+                if query_state == "unknown":
+                    row["query_state"] = None
+                    return None, False, (503, "DECISION_SOURCE_QUERY_UNKNOWN", "會員來源目前無法查核，請稍後重試。")
+                row["resolved_at"] = wire_time(now)
+                row["resolution_reason"] = reason
+                row["query_state"] = query_state
+                row["source_time"] = wire_time(source_time) if source_time else None
             elif action == "assign_research":
                 self._assign(case, principal, analyst_id, key, correlation_id)
                 case.assigned_analyst_id = analyst_id
@@ -266,9 +347,13 @@ class DecisionInbox:
             # cannot turn a committed staff action into an ambiguous HTTP response.
             value = self._view(case, principal, research=research if research is not None else [])
             store.receipts[receipt_key] = (fingerprint, value)
-            return value, False
+            return value, False, None
 
-        return self.repository.atomic(transaction)
+        value, replayed, error = self.repository.atomic(transaction)
+        if error is not None:
+            raise PlatformError(*error)
+        assert value is not None
+        return value, replayed
 
     def _stored_case(self, store: DecisionStore, principal: Principal, case_id: str) -> DecisionCase:
         case = store.cases.get(case_id)
@@ -327,9 +412,10 @@ class DecisionInbox:
             "review_case_id": case.review_case_id, "linked_research": case.linked_research,
             "assigned_analyst_id": case.assigned_analyst_id,
             "eligible_analysts": self._eligible_analysts(case) if "assign_research" in actions else [],
-            "formal_research": research, "conflicts": list(case.conflicts.values()),
+            "formal_research": research, "conflicts": [_conflict_view(row) for row in case.conflicts.values()],
             "conflict_pending": case.conflict_pending, "timeline": case.timeline,
             "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,
+            "source_block": case.source_block,
         })
 
     @staticmethod
