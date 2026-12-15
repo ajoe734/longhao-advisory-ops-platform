@@ -1,6 +1,6 @@
 # UX5-AUDIT-DEV 稽核工作區讀取與重試
 
-本次只處理 [Workbench.tsx](../../../apps/admin/src/features/audit/Workbench.tsx) 的工作區及計畫明細讀取，附 [實掛測試](ux5-read-recovery.test.mjs) 與本表。接回 `UX5-AUDIT` 的 UI-32「稽核計畫與改善」入口及 S20.1–S20.3 的載入、失敗和恢復狀態。原卡、原候選及外部驗收維持原狀。
+本次處理 [Workbench.tsx](../../../apps/admin/src/features/audit/Workbench.tsx) 的工作區及計畫明細讀取，附 [實掛測試](ux5-read-recovery.test.mjs)、[HTTP 回歸](test_ux5_read_recovery.py) 與本表。合併後接回 `UX5-AUDIT` 的 UI-32「稽核計畫與改善」入口及 S20.1–S20.3 的載入、失敗和恢復狀態。原卡維持 backlog，原候選及外部驗收維持原狀。
 
 ## 版本與範圍
 
@@ -13,7 +13,10 @@
 | 換頁及局部重試重現 | `db2538fc9ef3cb0ebba9a3696c82775dc137f6dc` | 加入 2 案，命令 B 共 5 案，1 過、4 敗、0 略過，退出 1 |
 | 讀取修正 | `2df9d24c134baa8be6780ed958e7d6d7cf34c820` | B 全過，A 當時 13 案全過，退出 0。完成 C–G |
 | 程式與測試 head | `fec8bbb1318ca01938446d6f782bce893a1b89a0` | 多測同計畫 ID 換 API 後的成功與失敗。相同 15 案對基準回放 4 過、11 敗，修後 15 過 |
-| 候選及整合 | 其後只新增本表。最終完整 SHA 見 PR head 與本卡 handoff 的 `CANDIDATE_SHA`，以 `git rev-parse HEAD` 核對 | 須對該 SHA 複跑並在 PR 記錄結果。Claude 獨審、完整 CI、merge SHA 待原生流程記錄，排隊不計通過。H 有收集阻礙 |
+| 前次候選 | `92a2fae1b370e534f55174daaadb484989f481e9` | Claude 於 2026-12-15 核准此版並重現 H。[CI 逐模組步驟失敗](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49458692413/job/152250078275)，後續建置略過。此版的獨審及資料庫 job 不沿用 |
+| 同步 PR #139 | `origin/dev` 為 `1b83e503bc39a4fc10c958fd936747ad94381d8d`，同步提交 `77b43910fda95a2a0e7a5508b7b217f54b414430` | 本機、遠端分支、PR head 同為前次候選，共同基準為分支起點。以 `git merge origin/dev` 保留兩側歷史，無衝突，新 merge-base 為該遠端 dev。同步後 H 仍退出 5 |
+| H 修正及回歸 | `256901fdc2f7c7f32a6b4b30441fa1cd58e52337` | 增加 Python 行為測試。原元件和實掛測試未改。下表為此提交的本機結果 |
+| 新候選及整合 | 其後只更新本表。最終完整 SHA 及同版複跑結果見 [PR #139](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/139) 與本卡 handoff 的 `CANDIDATE_SHA` | Claude 重新獨審、完整 CI 與合併結果由原生流程按新 SHA 記錄。合併 SHA 另記 |
 
 依據為 `836e09a0a73a1905e7514714733ab2ebaa9c1b68:project/ux-v5-execution.md` 的 UX5-AUDIT 及 `440793a2bfeb10e4de378e16ebeac3c19ca7b7a2:docs/ux-v5/text/` 的 UC_20、S20_1、S20_2、S20_3、States。沿用 [元件契約](../../../design/component-contracts.md)、[tokens](../../../design/tokens.json) 及 [UI-32](../../../docs/10-ui-ux.md) 的既有原生按鈕、文字提示、status 與 alert，未加視覺參數。
 
@@ -34,28 +37,43 @@
 | 工作區載入失敗、同頁重試 | 單獨重試既有可用。明細已成功但清單失敗時仍顯示載入計畫 | changePage 保留失敗游標，清除錯誤並只重查清單。取得清單後才顯示同次成功明細 | A 11、13，B |
 | 換頁或重選 | 舊頁明細未取消，同筆重讀顯示舊內容 | 換頁取消舊選取，select 清除資料和錯誤。舊成功不能掩蓋新的拒絕 | A 12、15，B |
 | 明細失敗後恢復 | 錯誤區沒有單獨重試按鈕 | 透過「重新載入計畫」重用 select，清單仍可用。等待時錯誤消失，成功顯示選定計畫 | A 14，B |
-| 稽核回歸、建置及整合 | 本卡未變更業務操作 | A、C–G 有本機結果。完整 CI 另受 H 影響 | PR、handoff 及 GitHub bus。尚無獨審與合併結論 |
+| H 逐模組 pytest 零收集 | 舊版只有 .mjs 與 .md，本機無案例退出 5，CI 迴圈退出 1 | 增加 `test_workspace_cursor_and_plan_access_after_identity_change`，實跑 1 案通過，退出 0 | H 見下方。未變更 workflow 或業務邏輯 |
+| 稽核回歸、建置及整合 | 前次 CI 略過管理端建置 | H、A、C–G 本機通過 | 新候選仍須獨審、完整 CI 及正常合併，含逐模組、管理端建置和資料庫 job |
 
 ## 命令與結果
 
-從 repo 根目錄執行。Node 22.23.5、npm 10.9.9、Python 3.12.3、pytest 9.2.0。先以 `npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --no-package-lock --prefer-offline` 安裝原有依賴，退出 0。A 從 admin/package.json 解析 React、React DOM、Vite 與 jsdom，正式元件及 API 只替換 HTTP 傳輸，以可控 Promise 模擬取消後仍完成。卸載案另包裝並轉呼真正的 React hook 和 setter 計次。D–F 使用合成資料及行程內測試。各列略過均為 0，條件篩選列只計選中案例。
+從隔離工作樹根目錄執行。Node 22.23.5、npm 10.9.9、Python 3.12.3、pytest 9.2.0。以 `npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --no-package-lock --prefer-offline` 安裝原有依賴，退出 0。先 `export PYTHONPATH=.:apps/api/src` 讓 Python 使用本工作樹的 API 與契約。先跑 H，再跑 A、C–G。B 是 A 的子集。A 從 admin/package.json 解析 React、React DOM、Vite 與 jsdom，只替換 HTTP 傳輸，以可控 Promise 模擬取消後仍完成。卸載案另包裝並轉呼真正的 React hook 和 setter 計次。
 
 | 代碼 | 命令 | 本機結果 |
 | --- | --- | --- |
 | A | `node --test tests/modules/audit/ux5-read-recovery.test.mjs` | 15 過，退出 0 |
 | B | `node --test --test-name-pattern='retry\|changing page\|reselecting' tests/modules/audit/ux5-read-recovery.test.mjs` | 修後 5 過，退出 0，已含在 A |
-| C | `npm run build --prefix apps/admin` | tsc -b、Vite 通過，退出 0。主 JS 750.00 kB，超過 500 kB 警告 |
+| C | `npm run build --prefix apps/admin` | tsc -b、Vite 通過，退出 0。主 JS 760.68 kB，超過 500 kB 警告 |
 | D | `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs qa/test_ux_v4_audit.py` | 5 過，退出 0，建置後執行以涵蓋 /admin/ bundle。含自核拒絕、跨租戶、AML、版本衝突、冪等及 audit/outbox |
 | E | `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs qa/test_ux_v4_analytics.py::test_audit_pack_must_be_sealed_and_assigned qa/test_ux_v4_uat.py qa/test_ux_v5_foundation.py::test_staff_home_and_authoritative_read_boundaries` | 3 過，退出 0，含封存、指派、取證工時及工作區權限 |
 | F | `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider tests/modules/finance_control/` | 41 過，退出 0，含受限稽核證據及獨立結案 |
 | G | `node --test --test-name-pattern='single role landing pages\|shared recovery actions\|built App recovery' apps/admin/tests/foundation.test.mjs` | 選中 3 案全過，退出 0 |
-| H | `python3 -m pytest -q -p no:cacheprovider tests/modules/audit/` | **0 收集，退出 5**。無 Python 案例，不能列為通過 |
+| H | `python3 -m pytest -q -p no:cacheprovider tests/modules/audit/` | 前次 0 收集，退出 5。本輪收集 1、實跑 1、通過 1、失敗 0、略過 0，退出 0 |
 
-D、E 有 Starlette TestClient 的 httpx 棄用警告。[CI 的逐模組步驟](../../../.github/workflows/ci.yml#L31-L38) 對每個 tests/modules 子目錄跑 pytest。新增 audit 目錄限定 .mjs、.md，pytest 不收集兩者。已提請 Supervisor 協調可收集的正式 HTTP 回歸或由 CI steward 依測試類型執行。未改 workflow、加空測試或略過該步。完整 CI 結果以同候選的 hosted run 為準。
+| 本輪本機測試 | 實跑 | 通過 | 失敗 | 略過 |
+| --- | ---: | ---: | ---: | ---: |
+| H、A、D、E、F、G 合計，篩選只計選中項 | 68 | 68 | 0 | 0 |
+| B 另跑，已含於 A | 5 | 5 | 0 | 0 |
+| 修前回放，另計 | 15 | 4 | 11 | 0 |
+
+H、D、E 有 Starlette TestClient 的 httpx 棄用警告。[CI 的逐模組步驟](../../../.github/workflows/ci.yml#L30-L38) 對每個目錄分開執行 pytest，舊版在 `tests/modules/audit/` 記錄 `no tests ran`。本機 H 驗證該目錄，完整 CI 結果以新候選的 hosted run 為準。
+
+### H 換身分時重查游標及明細
+
+[沿用 UX4 的 platform、schemas 與 HTTP 輔助函式](../../../qa/test_ux_v4_audit.py)，透過 `PlatformRuntime.bootstrap`、`create_app` 及行程內 TestClient 呼叫正式路由。使用合成身分、M14 來源及記憶體儲存。以 OpenAPI 的 `AuditWorkspace`、`AuditPlanDetail` 驗回應，明細另驗 ETag，拒絕另驗錯誤碼及關聯 ID。
+
+- 主辦人經 POST 建立年度、專案兩筆草案，各產生一筆 `audit.plan_changed`。以 `limit=1` 取得首頁與續頁游標。
+- `AuditService.workspace` 依當前租戶和指派重算可見範圍。未受派的內稽角色、跨租戶人員、財會改善責任人使用舊游標均收到 422 `AUDIT_CURSOR_INVALID`。重新讀首頁均無計畫、改善指派或下一頁。前兩者查原明細收到 404 `AUDIT_PLAN_NOT_FOUND`，責任人收到 403 `AUTHORIZATION_DENIED`。
+- 切回指定複查員及主辦人，重查同一草案。`AuditService._view` 回傳的 `allowed_actions` 分別為 `["approve_audit_plan"]` 及 `[]`。主辦人可沿原游標讀到另一筆草案且無第三頁。全部 GET 與拒絕前後的 `runtime.store.outbox()` 快照一致。
 
 ### 同組回放修前版本
 
-先以 `git diff --name-only df9eb85f46c35799d7e7b60aa29a60c7dc42f403 HEAD -- apps/admin` 確認僅 Workbench.tsx 有差異。以下在記憶體內讓 Vite 讀取該檔原版，其他來源與 15 個斷言沿用 A，不切換工作樹。實跑退出 1，通過 5、6、8、11，其餘 11 案失敗，略過 0。
+先以 `git diff --name-only 1b83e503bc39a4fc10c958fd936747ad94381d8d HEAD -- apps/admin` 確認僅 Workbench.tsx 有差異。同步前後的基準在 `apps/admin/src/features/audit/` 無差異。以下在記憶體內讓 Vite 讀取該檔原版，其他來源與 15 個斷言沿用 A，不切換工作樹。實跑退出 1，通過 5、6、8、11，其餘 11 案失敗，略過 0。
 
 ```bash
 (
