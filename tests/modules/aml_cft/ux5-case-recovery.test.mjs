@@ -1408,6 +1408,48 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
   }
 
   if (!["escalate", "request_information"].includes(kind)) continue;
+  for (const route of ["manual", "remount"]) {
+    for (const partial of [false, true]) {
+      test(`revoked before stale read ${kind} ${route} partial=${partial}`, async t => {
+        const commands = [];
+        const revoked = { ...snapshot(version + 1), state: label ? "under_review" : "escalated",
+          allowed_actions: [label ? "add_aml_case_action" : "decide_aml_case"] };
+        if (partial) delete revoked.actions;
+        let current = snapshot(version);
+        const ui = await mount(t, req => {
+          if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+          if (req.method === "GET") return Response.json(current);
+          commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+          if (commands.length === 1) throw new TypeError("lost");
+          if (current.version === version) return problem(403);
+          return Response.json(receipt(true), { headers: { "Idempotency-Replayed": "true" } });
+        }, { as: label ? "supervisor" : "officer" });
+        await until(() => ui.find("input"));
+        send(ui);
+        await until(() => ui.button("查原案件"));
+        current = revoked;
+        ui.button("查原案件").click();
+        await until(() => ui.text().includes(partial ? "案件明細不完整" : `版本 ${version + 1}`) && ui.button("查原案件"));
+        assert.ok(!ui.button("重送原請求"));
+        current = snapshot(version);
+        if (route === "manual") ui.button("查原案件").click();
+        else await returnToCase(ui);
+        await until(() => ui.text().includes("查原僅取得舊版") && ui.button("查原案件"));
+        ui.button("重送原請求")?.click();
+        await delay(20);
+        assert.equal(commands.length, 1);
+        assert.ok(!ui.button("重送原請求") && !ui.find("input"));
+        assert.equal(ui.evidencePosts().length, 1);
+        current = snapshot(version + 1);
+        ui.button("查原案件").click();
+        await until(() => ui.button("重送原請求"));
+        ui.button("重送原請求").click();
+        await until(() => ui.text().includes("作業已記錄"));
+        assert.deepEqual(commands, [commands[0], commands[0]]);
+        assert.equal(ui.evidencePosts().length, 1);
+      });
+    }
+  }
   for (const mode of ["503", "network", "older"]) {
     test(`unknown reread ${mode} ${kind}`, async t => {
       let reads = 0;
