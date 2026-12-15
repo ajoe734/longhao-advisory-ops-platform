@@ -41,7 +41,7 @@ const at = "2026-12-12T02:20:00Z";
 const sources = ["legal_entity", "pool", "agent", "portfolio", "risk_snapshot", "performance_snapshot"];
 const model = {
   id: "00000000-0000-0000-0000-000000000001", tenant_id: "00000000-0000-0000-0000-000000000010",
-  version: 4, created_at: at, updated_at: at, snapshot_version: 2, portfolio_ref: "model-a",
+  version: 3, created_at: at, updated_at: at, snapshot_version: 2, portfolio_ref: "model-a",
   portfolio_name: "合成模型甲", strategy_category: "平衡", market: "TW", agent_ref: "agent-a",
   pool_ref: "pool-a", pool_legal_entity_name: "合成投資公司", source_occurred_at: at,
   risk_level: "moderate", risk_as_of: at, performance_as_of: at, performance_verified: true,
@@ -120,7 +120,7 @@ test("an immediate conflicting click cannot reenter and a second record can fini
   assert.equal(actions(1).querySelectorAll("button:disabled").length, 0);
   button("退回補正", 1).click();
   await until(() => actions(1).querySelectorAll("button:disabled").length === 3);
-  render({ kind: "ready", value: [other, { ...model, version: 5 }] });
+  render({ kind: "ready", value: [other, { ...model, version: 4 }] });
   second.resolve();
   await until(() => !button("退回補正").disabled);
   assert.ok(button("退回補正", 1).disabled);
@@ -152,7 +152,7 @@ test("rejected callbacks and synchronous throws release the row without claiming
   assert.doesNotMatch(actions().textContent, /無法確認/);
   assert.ok(!button("法遵核准上架"));
   assert.ok(!button("暫停上架").disabled);
-  render({ kind: "ready", value: [{ ...model, version: 5 }] });
+  render({ kind: "ready", value: [{ ...model, version: 4 }] });
   assert.doesNotMatch(actions().textContent, /無法確認/);
   assert.ok(!button("退回補正").disabled);
 });
@@ -255,7 +255,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
     label: "catalog compliance_approved model-a", classification: "research_confidential",
   });
   assert.equal(command.headers.get("Authorization"), "synthetic-reviewer");
-  assert.equal(command.headers.get("If-Match"), '"4"');
+  assert.equal(command.headers.get("If-Match"), '"3"');
   assert.match(command.headers.get("Idempotency-Key"), /^review_portfolio_catalog:[a-f0-9-]+$/);
   assert.deepEqual(JSON.parse(command.body), {
     action: "compliance_approved", reason_code: "check_source", evidence_ref: "proof-a",
@@ -275,7 +275,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
 test("App can review a second record and reload without unlocking the first or restoring revoked actions", async t => {
   const first = Promise.withResolvers();
   const secondPath = `${listPath}/${other.id}/reviews`;
-  const returned = { ...other, version: 5, listing_state: "changes_requested", allowed_actions: [] };
+  const returned = { ...other, version: 4, listing_state: "changes_requested", allowed_actions: [] };
   let reads = 0;
   let uploads = 0;
   const { button, actions, requests, screen } = await mountApp(t, ({ url }) => {
@@ -283,7 +283,7 @@ test("App can review a second record and reload without unlocking the first or r
       : listResponse(returned, { ...model, allowed_actions: ["request_changes"] });
     if (url === assetPath) return Response.json({ asset_id: "proof-" + ++uploads });
     if (url === reviewPath) return first.promise;
-    if (url === secondPath) return Response.json(returned, { headers: { ETag: '"5"' } });
+    if (url === secondPath) return Response.json(returned, { headers: { ETag: '"4"' } });
     assert.fail(url);
   });
   button("法遵核准上架").click();
@@ -327,13 +327,13 @@ test("App cancellation and failed evidence upload never send a review", async t 
 test("App double click sends one command and waits for the reloaded listing before showing approval", async t => {
   const upload = Promise.withResolvers();
   const reload = Promise.withResolvers();
-  const approved = { ...model, version: 5, listing_state: "approved", published_listing_version: 2,
+  const approved = { ...model, version: 4, listing_state: "approved", published_listing_version: 2,
     allowed_actions: ["request_changes", "pause"] };
   let reads = 0;
   const { button, requests, screen } = await mountApp(t, ({ url }) => {
     if (url === listPath) return ++reads === 1 ? listResponse(model) : reload.promise;
     if (url === assetPath) return upload.promise.then(() => Response.json({ asset_id: "proof-a" }));
-    if (url === reviewPath) return Response.json(approved, { headers: { ETag: '"5"' } });
+    if (url === reviewPath) return Response.json(approved, { headers: { ETag: '"4"' } });
     assert.fail(url);
   });
   const approve = button("法遵核准上架");
@@ -364,7 +364,7 @@ test("App failed reload after review offers a read retry and never presents appr
         correlation_id: "read-" + status, retryable: status === 503 }, { status });
     }
     if (url === assetPath) return Response.json({ asset_id: "proof-a" });
-    if (url === reviewPath) return Response.json({ ...model, version: 5, listing_state: "approved",
+    if (url === reviewPath) return Response.json({ ...model, version: 4, listing_state: "approved",
       published_listing_version: 2, allowed_actions: ["request_changes", "pause"] });
     assert.fail(url);
   });
@@ -378,4 +378,38 @@ test("App failed reload after review offers a read retry and never presents appr
   assert.ok(!actions());
   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath, listPath]);
   assert.equal(requests.at(-1).method, "GET");
+});
+
+test("App keeps a stale review locked during the 412 detail read and reloads without resubmitting", async t => {
+  const detailPath = `${listPath}/${model.id}`;
+  const detail = Promise.withResolvers();
+  const paused = { ...model, version: 4, listing_state: "paused", allowed_actions: [] };
+  let reads = 0;
+  const { actions, button, requests, screen } = await mountApp(t, ({ url }) => {
+    if (url === listPath) return listResponse(++reads === 1 ? model : paused);
+    if (url === assetPath) return Response.json({ asset_id: "proof-a" });
+    if (url === reviewPath) return Response.json({ status: 412, code: "stale_version", current_version: 4,
+      detail: "版本已更新", correlation_id: "request-412", retryable: false }, { status: 412 });
+    if (url === detailPath) return detail.promise;
+    assert.fail(url);
+  });
+  button("法遵核准上架").click();
+  await until(() => requests.some(r => r.url === detailPath));
+  button("退回補正").click();
+  await delay(0);
+  assert.equal(requests.filter(r => r.url === reviewPath).length, 1);
+  assert.equal(actions().querySelectorAll("button:disabled").length, 3);
+  assert.match(actions().textContent, /處理中/);
+  detail.resolve(Response.json(paused, { headers: { ETag: '"4"' } }));
+  await until(() => screen().querySelector('[data-state="changed"]'));
+  assert.match(screen().textContent, /v3.*v4/);
+  assert.ok(!actions());
+  const reload = [...screen().querySelectorAll("button")].find(b => b.textContent === "重新載入並核對新版");
+  reload.click();
+  await until(() => screen().textContent.includes("已暫停"));
+  assert.equal(actions().textContent, "");
+  assert.doesNotMatch(screen().textContent, /已核准|處理中/);
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [
+    ["GET", listPath], ["POST", assetPath], ["POST", reviewPath], ["GET", detailPath], ["GET", listPath],
+  ]);
 });
