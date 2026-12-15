@@ -4,6 +4,25 @@
 
 ## PR #159 獨審退修與本輪驗證
 
+### 第八輪，同案回執與待查時的舊資料
+
+Codex 獨審 PR #159 退回 `2433e251b0d709932db6347ad67914de3ed19744`，generation `b980b0d8ecb34540b9983ba1fa685c32`。分支 `codex2/ux5-aml-dev` 與 origin/dev 的 merge base 為 `4fa14736e32f7537b57f834c35e5d3409b93de8e`，包含 `e30995121f12a34a587e9f1f2928d035939f2f3d`。修正版程式及測試為 `047bf9c3a15d63f33bd56ae23e14200136e97e95`。其後只更新本文件，最終 SHA 見本節提交與 handoff。
+
+| 觸發與驗收 | 正式路徑及修正邊界 | 退回版 → 修正版 |
+| --- | --- | --- |
+| 同案異命令首送或失聯後查到 v6 再重播 | `apps/admin/src/features/aml_cft/Screens.tsx` 的 act 固定原始命令預期，submit 在採計 ETag、清鍵之前呼叫 matchesReceipt。依 service.py add_aml_case_action 的 CAS，版本只加一且 restricted_evidence_ids 必含本次 note。移交為 escalated，EDD 為 under_review，記錄調查僅將 open 改為 under_review。主管核定解除、限制、退回必須分別回 approved、denied、pending。歷程可缺，clearance 版號不作案件版號。 | 六種命令各兩路共 12 例誤報成功 → 12 過。錯配保留待查並停用新送，錯誤 ETag 99 不提高下限。正確回執可恢復，逐筆比對 URL、body、鍵、If-Match 與一次上傳。校正原正例的裁決、狀態、版本及證據。 |
+| v3 要求 EDD 或 v4 核定解除失聯，查到 v4 或 v5，先收到矛盾回執再收到原 412 | 同一 submit 保留原鍵，412 依原比較流程鎖定。 | 2 例誤報成功 → 2 過，重讀後比較原版與新版，確認前無新表單。 |
+| 兩角色查到 v6 後再遇 503、網路例外或完整 v3／v4 | checkedCase、reread 以 unavailable 取代明細，顯示案號、已知版本與失敗或舊版提示。依 States 16–20、44–48，未保留舊明細或證據預覽，無舊資料須標載入時點。保留查原與可用的同鍵重播。 | 6 例缺少已知版本並顯示舊「目前階段」 → 6 過。完整 v6 恢復後仍鎖新送，收到正確回執才解鎖。跨案、切身分、撤權、遲到結果與前輪錯配防護納入完整回歸。 |
+| 重播去重、雙人核決、摘要隔離 | `tests/modules/aml_cft/test_ux5_case_recovery.py` 新增 test_case_receipts_identify_the_original_transition_after_later_commands。TestClient 經正式路由與服務，合成身分及假證據，依序調查、EDD、移交、退回、調查、核准。 | OpenAPI 驗 AmlCase、BusinessClearance、Problem。兩筆舊版新鍵回 412。v7 重播六筆均為原 200、無 ETag，仍為六筆歷程。既有越權拒絕、業務摘要隔離併跑。矛盾回執僅在 UI 的 HTTP 邊界注入。 |
+
+重現採 Node 22.23.5、jsdom 26.1.0，Vite 記憶體打包 main.tsx → App → UI-10 → AmlCaseScreen。共用安裝缺 jsdom，首試載入 exit 1 不計重現。使用 `NODE_PATH=/tmp/ux5-89339593/node_modules`，foundation 的 ESM 解析暫連 apps/node_modules 至同一位置。未改依賴清單或 lockfile。
+
+- `98188425492ffa0d6c1c92ab22480be6bf6f6531` 初測 18 敗。回執修正 `a9cad8e94395fc42a55b5211df27d38efe6088d9` 窄測 12 過，舊讀修正 `442e999cb2e2deb9fc4b1e7fe318d8bff5642da4` 窄測 6 過。首次全跑 147 過 1 敗，跨路由 412 等不到案件標題，`d1e49a7bb5cd51ca1c1d21d9f6cd6d409977677c` 補回案號並加入 API 序列，窄測 1 過。再補兩筆 412。
+- `git archive 2433e251b0d709932db6347ad67914de3ed19744 apps/admin` 解至隔離目錄，連結相同依賴，複製修正版同路徑測試。執行 `node --test --test-name-pattern='same case contradictory|unknown reread|contradictory receipt before actual' tests/modules/aml_cft/ux5-case-recovery.test.mjs`，0 過 20 敗 0 跳過，exit 1。
+- 修正版完整回歸均 exit 0、零跳過。`node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` 150 過。`npm run build --prefix apps/admin && node --test apps/admin/tests/foundation.test.mjs` 建置成功、97 過，Vite 主檔 788.17 kB 警告。`PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider --import-mode=importlib -o pythonpath=tests/modules/aml_cft tests/modules/aml_cft/ qa/test_ux_v4_aml.py` 59 過，Python 3.12 的 OpenTelemetry、Starlette 各一項棄用警告。`git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD` 通過。
+
+無共享 API、事件、資料型別或 migration 異動。PG、實機、外部驗收未跑。待同 SHA Codex 獨審與 hosted CI，合併後由 UX5-AML 接回 UI-10，保留完整 UC、政策及外部驗收。
+
 ### 第七輪，回執歸屬、已知版本與待查提示
 
 Codex 獨審 PR #159，退回 `88e6935defea38ebc569d436d092436823301842`，generation `ed29b76488434caabc0a5cad330aba14`。原分支 `codex2/ux5-aml-dev` 的 merge base 為 `4fa14736e32f7537b57f834c35e5d3409b93de8e`，包含 `e30995121f12a34a587e9f1f2928d035939f2f3d`。實作與測試 HEAD 為 `623a47fe655a91bea9a31e31ef6ad9e194378226`。其後只提交本文件，最終候選完整 SHA 由該提交的 `git rev-parse HEAD` 及 handoff 記錄。未重寫歷史或同步無衝突的其他模組。
