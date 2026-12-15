@@ -34,7 +34,7 @@
         "scripts/check_public_repository.py"
       ],
       "exit_code": 0,
-      "stdout": "PASS targeted public-repository checks: 1428 files; no claim of comprehensive secret/PII scanning",
+      "stdout": "PASS targeted public-repository checks: 1429 files; no claim of comprehensive secret/PII scanning",
       "stderr": ""
     },
     {
@@ -204,12 +204,12 @@
     "worker_launch": "NOT_EXECUTED"
   },
   "artifacts_sha256": {
-    "project/ux-v5-tasks.json": "faab5b89c9926e831bc9fdfb82ae365e583704f8ae96b3ddb58daac4446659ca",
+    "project/ux-v5-tasks.json": "d6526565365ad8bef5aa286492507668d93a67a98745be30b1975e56457b69c4",
     "project/reviews/2026-12-15-ux5/dispatch-payloads.json": "0b24b866521398760e9fe2c29ea85cce1c9efa1a3adf192156458198ef4c63d5",
     "project/reviews/2026-12-15-ux5/flow-acceptance.json": "a09c4790996f7b30dd6e97995f72cd1c8a2a13a4ab531b5d89ad8ebbb957bb4f",
     "project/reviews/2026-12-15-ux5/screen-acceptance.json": "2807917a77c9243f86018239d36364ba309f251903b3cbddfd738201a10f9896",
     "project/reviews/2026-12-15-ux5/supervisor-runbook.md": "ef761b647f6af4e2e07d2890e94038187f0b6bd3f3cda880561a8f084fae3c75",
-    "project/reviews/2026-12-15-ux5/e2e-acceptance-plan.md": "50de7750a47cdcba8b79cd3596a6f346dcfd861dbbd80bb6eabaa711ce034fd0"
+    "project/reviews/2026-12-15-ux5/e2e-acceptance-plan.md": "0fc7081ba06038c3134b200cfb22cf8be94e01e697849398d5877724e5274252"
   },
   "independent_review": {
     "business_and_source_coverage": "reviewed; E2E screen placement, denominator, role gate and task mapping corrections applied",

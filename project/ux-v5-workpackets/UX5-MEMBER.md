@@ -6,6 +6,8 @@
 
 [總評估與派工手冊](../reviews/2026-12-15-ux5/README.md) · [唯一任務清單](../ux-v5-tasks.json) · [89 流程驗收](../reviews/2026-12-15-ux5/flow-acceptance.json) · [60 畫面完整欄位與 CTA 契約](../reviews/2026-12-15-ux5/screen-acceptance.json)
 
+交付前新增候選：PR #131 / `c9153b4c1c54cb4a2eb68d290f2f39ef73019302` 只處理會員工作區待查恢復，未合併時不能當父卡完成。先讀 [交付前增量與接回](../reviews/2026-12-15-ux5/post-cutoff-update.md)，避免重做同一段。
+
 ## 1. 現況與本次要完成什麼
 
 專屬會員資料、決策、交付已有 UX4 與同一合成世界測試；不代表 v5 私人授權、實際損益與使用者流程全部完成。

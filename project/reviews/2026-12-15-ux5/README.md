@@ -21,6 +21,8 @@
 | 候選觀察 | #130 DECISION | 按各自精確head判讀，最後狀態見snapshot |
 | Runtime | NOT_OBSERVED／NOT_IMPORTED | 沒有以GitHub PR推定現場worker或任務done |
 
+交付前另出現會員恢復候選 #131，接回方式及待核語義見 [交付前增量](post-cutoff-update.md)。
+
 詳細時間、PR head／merge、CI與最後刷新：[evidence-snapshot.json](evidence-snapshot.json)。動態開發會繼續前進；接回時Supervisor按手冊讀最新head，將後續差異加到原task，不改寫這次固定證據。
 
 ## 任務清單與實作優先順序

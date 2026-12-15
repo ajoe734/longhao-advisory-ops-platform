@@ -327,7 +327,7 @@ Node既有套件在apps/admin下可直接執行`node --test tests/foundation.tes
 
 瀏覽器證據包含OS、browser版本、viewport、locale/時區、steps、assertions、trace/screenshot與SHA256；命令有原exit code、result與skip/block原因。獨立覆核要確認畫面確實對同一原件、角色與時點，receipt hash只能保護一致性，不能證明操作者身分或業務正確。只保存合成資料，移除headers/憑證/真AML/真PII。
 
-隨附JSON的`flow_acceptance_seed`含89個設計來源列、既有owner、結果與成效口徑、199段例外/恢復描述計數，以及可重用的測試檔候選；所有browser結果先標NOT_REVALIDATED_AT_BASELINE。測試檔只是候選映射，不能自動標這條流程已被覆蓋；owner需選精確nodeid、確認assertion、補缺項並提供實際證據。
+本次 `flow-acceptance.json` 的 `flows` 陣列含89個設計來源列、唯一實作owner、逐步動作、結果與成效口徑，以及199段具體例外／退回／恢復案例。`screen-acceptance.json` 的 `screens` 陣列保存60模式完整欄位與動作。尚未附上本次受驗產品SHA的結果統一標 `NOT_RUN_AT_ACCEPTANCE_SHA`；這不否認既有測試。`ci-evidence.json` 的既有測試清單僅供重用候選，不能自動標某流程已覆蓋；owner需選精確nodeid、確認assertion、補缺項並提交實際證據。
 
 ## 7. 原始證據入口
 
