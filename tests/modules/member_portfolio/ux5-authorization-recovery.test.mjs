@@ -1702,6 +1702,8 @@ async function recovery(t, decision, authorization) {
     }
     state.gets.push(url);
     const row = { contract_id: CONTRACT, version: state.version, status: state.status ?? "active", authorization_version: 1, scopes: AUTHORIZED.scopes };
+    if (url === BASE && state.mainRead) return state.mainRead();
+    if (url === ownUrl && state.ownRead) return state.ownRead();
     if (state.listFailure && [BASE, ownUrl].includes(url)) return failed("UNAVAILABLE", 503);
     if (url === BASE) return ok({ items: state.visible ? [row] : [], next_cursor: null });
     if (url === ownUrl) return ok({ items: state.rows ?? (state.own ? [row] : []), next_cursor: null,
@@ -2157,3 +2159,95 @@ for (const status of [401, 403]) {
     assert.match(document.body.textContent, /尚無有效用途授權/);
   });
 }
+
+// PR #163, Codex review of fc05749e after fec6f3ce. Exercise the mounted
+// entitlements route with only the HTTP boundary under test control.
+test("R1 replay requires a detail read after its receipt even at the same floor", async t => {
+  const s = await recovery(t, [], [lost, () => receipt(4)]);
+  await withdraw();
+  s.version = 4;
+  s.own = false;
+  s.detail = () => ok(workspace(4, WITHDRAWN, { status: "authorization_required" }));
+  await openWorkspaceDetail();
+  await click("返回契約清單");
+  s.gets.length = 0;
+  s.detail = () => ok(workspace(5, { ...AUTHORIZED, version: 3 }));
+  s.listFailure = true;
+  await click("重送原請求");
+  assert.match(document.body.textContent, /版本 4 生效.*現況待查/);
+  assert.doesNotMatch(document.body.textContent, /已撤回資料授權/);
+  assert.ok(!s.gets.includes(detailUrl));
+  s.listFailure = false;
+  await s.remount();
+  assert.match(document.body.textContent, /目前已有新的授權/);
+  assert.equal(s.gets.filter(url => url === detailUrl).length, 1);
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+});
+
+test("R1 lost list access invalidates verified status without preloading detail", async t => {
+  const s = await recovery(t, [], [() => receipt(4)]);
+  s.detail = () => ok(workspace(4, WITHDRAWN));
+  await withdraw();
+  assert.match(document.body.textContent, /已撤回資料授權/);
+  s.mainRead = s.ownRead = denied;
+  s.gets.length = 0;
+  await s.remount();
+  assert.match(document.body.textContent, /現況待查/);
+  assert.doesNotMatch(document.body.textContent, /已撤回資料授權/);
+  assert.ok(!s.gets.includes(detailUrl));
+});
+
+test("R2 report replay 401 clears the mounted summary and unsubmitted confirmation", async t => {
+  const s = await recovery(t, [lost, () => failed("AUTHENTICATION_REQUIRED", 401), () => receipt(4)], []);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.version = 4;
+  await click("返回契約清單");
+  await click("撤回這筆授權");
+  assert.ok(button("確認撤回資料授權"));
+  s.listFailure = true;
+  await click("重送原請求");
+  assert.doesNotMatch(document.body.textContent, /授權第|撤回這筆授權|確認撤回資料授權|專屬投組可使用/);
+  s.listFailure = false;
+  await click("重送原請求");
+  assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+  assert.equal(button("撤回這筆授權").disabled, false);
+  assert.equal(button("確認撤回資料授權"), undefined);
+});
+
+test("R2 workspace 403 alone preserves independent self withdrawal", async t => {
+  const s = await recovery(t, [], [() => receipt(4)]);
+  s.mainRead = denied;
+  await s.remount();
+  await withdraw();
+  checkPost(s.posts[0], authUrl, 3, withdrawalBody);
+  assert.ok(!s.gets.includes(detailUrl));
+});
+
+for (const detail of [true, false]) test("R3 lost withdrawal masks input version until newer read detail=" + detail, async t => {
+  const s = await recovery(t, [], [lost, () => receipt(4)]);
+  if (detail) {
+    s.detail = () => ok(workspace(s.version, AUTHORIZED, {
+      portfolio: portfolioRef(), decisions: [{ decision_id: "d1" }],
+      allowed_actions: ["set_member_portfolio_authorization"],
+    }));
+    await openWorkspaceDetail();
+    assert.match(document.body.textContent, /會員持倉來源/);
+    await click("撤回資料授權");
+    await click("重讀資料");
+  } else {
+    await withdraw();
+    await s.remount();
+  }
+  assert.doesNotMatch(document.body.textContent, restricted);
+  assert.match(document.body.textContent, /撤回.*待核對/);
+  s.version = 4;
+  s.own = false;
+  s.status = "authorization_required";
+  s.detail = () => ok(workspace(4, WITHDRAWN, { status: s.status }));
+  if (detail) await click("重讀資料");
+  else await s.remount();
+  assert.match(document.body.textContent, /待會員確認資料用途/);
+  await click("重送原請求");
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+});
