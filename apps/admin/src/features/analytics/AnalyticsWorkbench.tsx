@@ -276,6 +276,12 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
   if (result.kind !== "ready") return <Status result={result} onRetry={onRetry} />;
   const data = result.value;
   const state = costs === "complete" ? data.state : "missing";
+  // Each column depends on its own reported total and all five categories, including explicit zeros.
+  function contribution(total: Amount, categories: Record<string, Amount>, value: Amount) {
+    if (state !== "complete" || total == null || value == null ||
+        Object.keys(costLabels).some(key => categories[key] == null)) return labels.unavailable;
+    return amount(value);
+  }
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
     <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {labels[state]}</p>
@@ -294,8 +300,8 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
         </tr>)}
         <tr><th scope="row">總服務成本</th><td>{amount(trusted(state, data.total_cost))}</td>
           {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
-        <tr><th scope="row">服務貢獻</th><td>{amount(trusted(state, data.contribution))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.contribution))}</td>)}</tr>
+        <tr><th scope="row">服務貢獻</th><td>{contribution(data.total_cost, data.cost_totals, data.contribution)}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{contribution(chain.total_cost, chain.costs, chain.contribution)}</td>)}</tr>
       </tbody>
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>
