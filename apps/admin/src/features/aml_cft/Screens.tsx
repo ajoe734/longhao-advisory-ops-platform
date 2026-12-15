@@ -286,7 +286,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         {recovery?.kind === "unknown" ? "查原案件" : recovery?.kind === "conflict" ? "重載並檢視差異" : "重試"}
       </button>
     </div> : state.kind === "waiting" ? <div role="alert">
-      <p>尚未讀到作業後的案件版本，請稍後重試。</p>
+      <p>{recovery?.kind === "initial" ? "尚未讀到最新案件版本，請稍後重試。" : "尚未讀到作業後的案件版本，請稍後重試。"}</p>
       <button onClick={reload}>重試</button>
     </div> : state.kind === "conflict" ? <section className="m04-panel m04-stack">
       <h1>案件 {id}</h1>

@@ -1051,3 +1051,58 @@ for (const review of [false, true]) {
     });
   }
 }
+
+for (const review of [false, true]) {
+  test(`partial GET on initial load and after first success, review=${review}`, async t => {
+    let reads = 0;
+    let posts = 0;
+    const ui = await mount(t, req => {
+      if (req.method === "POST") {
+        posts++;
+        return Response.json({ version: review ? 10 : 5 }, { headers: { ETag: '"5"' } });
+      }
+      const value = baseCase("case-1", { version: [4, 3, 4, 6, 5, 6][reads++],
+        state: review ? "escalated" : "open", allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
+      return Response.json(reads === 1 || reads === 4 ? partialCase(value, details) : value);
+    }, { as: review ? "supervisor" : "officer" });
+    for (const version of [4, 6]) {
+      await until(() => ui.text().includes("明細不完整"));
+      assert.equal(ui.text().includes("作業已記錄"), version === 6);
+      assert.ok(!ui.find("input") && !ui.button("重送原請求"));
+      ui.button("重試").click();
+      await until(() => ui.text().includes("尚未讀到"));
+      assert.ok(!ui.find("input"));
+      ui.button("重試").click();
+      await until(() => ui.find("input") && !ui.find("input").disabled);
+      assert.ok(ui.text().includes(`版本 ${version}`));
+      if (version === 4) {
+        ui.fillReason("合成直接送出");
+        ui.button(review ? "退回補正" : "送出調查作業").click();
+      }
+    }
+    assert.equal(posts, 1);
+    assert.equal(ui.evidencePosts().length, 1);
+  });
+
+  test(`partial GET on unknown re-entry requires fresh authorization, review=${review}`, async t => {
+    const ui = await lostCommand(t, review, (snapshot, n) => {
+      if (n === 2) return Response.json(partialCase(snapshot(6), details));
+      if (n === 3) return Response.json({ ...snapshot(6), allowed_actions: [] });
+      return Response.json(snapshot(n === 4 ? 6 : 7));
+    }, () => Response.json({ version: 7 }));
+    ui.window.location.hash = "/aml/cases/case-2";
+    await until(() => ui.text().includes("案件 case-2"));
+    ui.window.location.hash = "/aml/cases/case-1";
+    await until(() => ui.text().includes("明細不完整"));
+    assert.ok(!ui.button("重送原請求") && !ui.find("input"));
+    ui.button("查原案件").click();
+    await until(() => ui.text().includes("版本 6") && ui.button("查原案件"));
+    assert.ok(!ui.button("重送原請求") && !ui.find("input"));
+    ui.button("查原案件").click();
+    await until(() => ui.button("重送原請求"));
+    ui.button("重送原請求").click();
+    await until(() => ui.text().includes("作業已記錄") && ui.text().includes("版本 7"));
+    assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
+    assert.equal(ui.evidencePosts().length, 1);
+  });
+}
