@@ -1023,7 +1023,7 @@ for (const review of [false, true]) {
           await until(() => ui.text().includes("案件 case-2"));
           ui.window.location.hash = "/aml/cases/case-1";
         }
-        await until(() => reads === 2 && reload() && !reload().disabled);
+        await until(() => reads === 2 && /明細不完整|讀取失敗|重讀案件失敗/.test(ui.text()) && reload() && !reload().disabled);
         assert.doesNotMatch(ui.text(), /舊預覽|restricted-ref/);
         reload().click();
         await until(() => ui.text().includes("尚未取得") || ui.button("確認差異並使用新版"));
