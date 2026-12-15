@@ -270,7 +270,7 @@ test("resending the original request reuses the same Idempotency-Key and clears 
   await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
 
   await click("重送原請求");
-  await until(() => find('[role="status"]')?.textContent === "已儲存。");
+  await until(() => find('[role="status"]')?.textContent.includes("已儲存。本次命令本身已於版本"));
   assert.equal(button("重送原請求"), undefined);
   assert.equal(authorizationKeys.length, 2);
   assert.equal(authorizationKeys[0], authorizationKeys[1], "the resend must carry the exact same Idempotency-Key -- never a second, distinct command");
@@ -402,7 +402,7 @@ test("a pending command started from WorkspaceDetail survives navigating back to
   assert.ok(find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
 
   await click("重送原請求");
-  await until(() => find('[role="status"]')?.textContent === "已儲存。");
+  await until(() => find('[role="status"]')?.textContent.includes("已儲存。本次命令本身已於版本"));
   assert.equal(authorizationKeys.length, 2);
   assert.equal(authorizationKeys[0], authorizationKeys[1], "reopening must not have minted a second, distinct command");
 });
@@ -1059,7 +1059,10 @@ test("a 412 reaching the shared registry through a DIFFERENT entry point (the or
     // so the pending withdrawal is orphaned relative to it even though the
     // withdrawable list itself still shows the row.
     list: [() => ok({ items: [], next_cursor: null }), () => ok({ items: [], next_cursor: null })],
-    withdrawable: [() => ok({ items: [row(3)], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) }), () => ok({ items: [row(4)], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) })],
+    // The shared settlement now refreshes this list too. Return a lagging
+    // v3 on that read, then a fresh v4 on explicit retry.
+    withdrawable: [3, 3, 4].map(version => () => ok({ items: [row(version)], next_cursor: null,
+      policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) })),
     authorization: [lost, () => failed("STALE_AGGREGATE_VERSION", 412)],
   });
   await until(() => button("撤回這筆授權"));
@@ -1617,7 +1620,7 @@ test("a success or conflict settling for one command must only ever RAISE the sh
     // independent write landed while the report was still in flight); (3)
     // submit()'s own unconditional refresh() once the 412 below settles,
     // still 4.
-    withdrawable: [() => ok(page(3)), () => ok(page(4)), () => ok(page(4))],
+    withdrawable: [3, 4, 4, 4].map(version => () => ok(page(version))),
     authorization: [() => failed("STALE_AGGREGATE_VERSION", 412)],
   });
   await openWorkspaceDetail();
