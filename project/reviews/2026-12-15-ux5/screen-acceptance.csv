@@ -1,0 +1,61 @@
+screen_id,title,owner_task,candidate_existing_routes_not_proof,fields,actions,specific_states,verified_route_mode,result
+S00.1,我的工作：角色工作清單,UX5-FOUNDATION,/work,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S00.2,客戶 360：同一客戶的工作上下文,UX5-PROFILE,/customers | /customers/:id | /applications,8,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S01.1,客戶 360：資料核對模式,UX5-PROFILE,/customers | /customers/:id | /applications,7,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S01.2,資料更正要求與重複身分判定抽屜,UX5-PROFILE,/customers | /customers/:id | /applications,7,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S02.1,模型目錄詳情與來源核對,UX5-CATALOG,/catalog,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S02.2,上架審查與服務影響確認,UX5-CATALOG,/catalog,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S03.1,投資屬性與模型匹配結果,UX5-MATCH,/suitability/assessments/:id,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S03.2,適合度釐清與重大變動處理抽屜,UX5-MATCH,/suitability/assessments/:id,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S04.1,申辦案件：條件與狀態總覽,UX5-SUBSCRIPTION,/applications | /applications/:id | /contracts/:id | /entitlements,8,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S04.2,公司承接／退回／不承接決定抽屜,UX5-SUBSCRIPTION,/applications | /applications/:id | /contracts/:id | /entitlements,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S04.3,契約變更、續期與終止影響抽屜,UX5-SUBSCRIPTION,/applications | /applications/:id | /contracts/:id | /entitlements,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S05.1,決策收件與事件工作頁,UX5-DECISION,/research/candidates?view=decisions | /reviews/:id,8,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S05.2,來源衝突、缺件與修復詳情,UX5-DECISION,/research/candidates?view=decisions | /reviews/:id,6,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S06.1,研究工作頁：原稿檢視與適用性確認,UX5-RESEARCH,/reviews/:id | /reports/:id/versions | /report-versions/:id/sign,7,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S06.2,外部編修、上傳新版本及差異模式,UX5-RESEARCH,/reviews/:id | /reports/:id/versions | /report-versions/:id/sign,8,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S07.1,簽署前整包預覽與本人確認,UX5-RESEARCH,/reviews/:id | /reports/:id/versions | /report-versions/:id/sign,8,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S07.2,簽署結果、發布依賴與待查恢復,UX5-RESEARCH,/reviews/:id | /reports/:id/versions | /report-versions/:id/sign,7,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S08.1,發布詳情與逐會員交付工作台,UX5-DELIVERY,/deliveries | /publications/:id,9,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S08.2,更正／撤回與研究連結查核模式,UX5-DELIVERY,/deliveries | /publications/:id,9,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S09.1,會員專屬組合工作頁,UX5-MEMBER,/entitlements,7,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S09.2,專屬服務啟用與授權變更抽屜,UX5-MEMBER,/entitlements,7,5,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S10.1,研究工作頁：會員適用性模式,UX5-MEMBER,/entitlements,7,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S10.2,專屬交付與執行結果分頁,UX5-MEMBER,/entitlements,7,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S11.1,機會來源清單與篩選說明抽屜,UX5-OPPORTUNITY,/crm/worklists | /crm/opportunities/:id,9,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S11.2,機會詳情與聯絡結果,UX5-OPPORTUNITY,/crm/worklists | /crm/opportunities/:id,9,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S11.3,來源規則與逐筆入選證據,UX5-OPPORTUNITY,/crm/worklists | /crm/opportunities/:id,8,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S12.1,分派與聯絡工作台,UX5-ATTRIBUTION,/crm/worklists | /crm/opportunities/:id | /crm/funnel | /ownership/pool | /ownership/transfers,8,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S12.2,成交歸屬、爭議與獎金連結,UX5-ATTRIBUTION,/crm/worklists | /crm/opportunities/:id | /crm/funnel | /ownership/pool | /ownership/transfers,9,4,6,,NOT_RUN_AT_ACCEPTANCE_SHA
+S12.3,來源績效、客戶貢獻與規則品質,UX5-ATTRIBUTION,/crm/worklists | /crm/opportunities/:id | /crm/funnel | /ownership/pool | /ownership/transfers,8,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S12.4,公司名單、服務涵蓋期間與認領,UX5-ATTRIBUTION,/crm/worklists | /crm/opportunities/:id | /crm/funnel | /ownership/pool | /ownership/transfers,9,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S13.1,服務方案及容量版本,UX5-PRICING,/crm/worklists | /crm/opportunities/:id,8,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S13.2,內部價值評估與固定報價工作頁,UX5-PRICING,/crm/worklists | /crm/opportunities/:id,9,3,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S13.3,報價核准、客戶決定與申辦銜接,UX5-PRICING,/crm/worklists | /crm/opportunities/:id,8,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S14.1,履約日程與待安排工作,UX5-SERVICE,/support | /support/:id,8,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S14.2,同一案件的服務／客服工作頁,UX5-SERVICE,/support | /support/:id,8,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S14.3,結案、交付證據與成本確認,UX5-SERVICE,/support | /support/:id,8,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S15.1,收款對帳差異工作頁,UX5-LEDGER,/finance/reconciliation | /finance/revenue | /finance/close,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S15.2,收入認列、憑證與月結工作頁,UX5-LEDGER,/finance/reconciliation | /finance/revenue | /finance/close,8,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S15.3,支出、應付、預算與資產工作頁,UX5-LEDGER,/finance/reconciliation | /finance/revenue | /finance/close,8,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S15.4,獎金結算與追調工作頁,UX5-BONUS,/commissions | /commissions/:id,8,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S15.5,獎金政策試算與核定模式,UX5-BONUS,/commissions | /commissions/:id,9,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S16.1,契約終止與退費試算,UX5-REFUND,/finance/refunds | /finance/refunds/:id | /contracts/:id,8,4,5,,NOT_RUN_AT_ACCEPTANCE_SHA
+S16.2,退款核准與外部結果,UX5-REFUND,/finance/refunds | /finance/refunds/:id | /contracts/:id,7,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S16.3,重複收款、拒付與退款後勾稽,UX5-REFUND,/finance/refunds | /finance/refunds/:id | /contracts/:id,7,3,3,,NOT_RUN_AT_ACCEPTANCE_SHA
+S17.1,AML例外與命中比對工作頁,UX5-AML,/aml/cases | /aml/cases/:id,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S17.2,EDD調查與關係處置,UX5-AML,/aml/cases | /aml/cases/:id,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S17.3,受限申報、留存與後續覆核,UX5-AML,/aml/cases | /aml/cases/:id,7,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S18.1,素材版本與事前審查,UX5-COMPLIANCE,/compliance,8,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S18.2,實際使用、活動證據與撤回,UX5-COMPLIANCE,/compliance,8,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S18.3,制度、契約及政策改版影響頁,UX5-COMPLIANCE,/compliance,7,3,3,,NOT_RUN_AT_ACCEPTANCE_SHA
+S19.1,人員資格與職務有效性,UX5-PEOPLE,/admin/access,7,3,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S19.2,訓練指派、完成證明與缺口,UX5-PEOPLE,/admin/access,7,3,3,,NOT_RUN_AT_ACCEPTANCE_SHA
+S19.3,利益衝突與個人交易受限審查,UX5-PEOPLE,/admin/access,7,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S20.1,年度稽核計畫與抽樣,UX5-AUDIT,/audit/evidence,7,3,3,,NOT_RUN_AT_ACCEPTANCE_SHA
+S20.2,查核底稿與證據索引,UX5-AUDIT,/audit/evidence,7,3,3,,NOT_RUN_AT_ACCEPTANCE_SHA
+S20.3,缺失改善、獨立複查與報告,UX5-AUDIT,/audit/evidence,7,4,3,,NOT_RUN_AT_ACCEPTANCE_SHA
+S21.1,存取申請、權限定期複核與離職,UX5-PEOPLE,/admin/access,8,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S21.2,系統營運：整合事故、供應商與備援,UX5-OPS,/operations/jobs,9,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S21.3,資安事件與個資權利受理,UX5-OPS,/operations/jobs,8,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
+S21.4,經營分析與可追溯成效,UX5-KPI,/crm/funnel,9,4,4,,NOT_RUN_AT_ACCEPTANCE_SHA
