@@ -126,3 +126,28 @@ Python 3.12.3、pytest 9.2.0、Node v22.23.5、npm 10.9.9、Vite 8.3.8。以 `cd
 | `python3 scripts/validate_contracts.py` | `87f9cd3` 退出 0，240 operations、406 schemas、64 event contracts |
 
 合併後由 UX5-PROFILE 按以上接回點處理 UC-01 全流程、正式來源／通知、1440×900 Windows 實機及原卡的 operational_acceptance_sha、ux_v5_acceptance_report。這次沒有啟動產品、瀏覽器測試服務或 Compose，沒有外部操作、實際通知或原卡驗收寫入。
+
+## UX5-PROFILE-DEV-2 → UX5-PROFILE 交接（UC-01-C，S01.1／S01.2）
+
+專用工作樹分支 `codex/ux5-profile-dev-2` 建立時 `origin/dev` 與 HEAD 同為 `c4bad8932faa6cf531d0c5a56049847be085f443`。已用 `git merge-base --is-ancestor 2dadb61e3369e38799bd83a56ffae95be15f2ca6 HEAD` 確認含前次交付（退出 0）。本卡僅接續上表的未結要求與通知回執缺口。
+
+### M01 契約差異提案（待 DECISION／契約負責人整合）
+
+- 沿用 `get_legendflow_registration`，即 `GET /api/v1/legendflow/registrations/{registration_id}`。提議新增選用 header `X-Include-Open-Corrections`（boolean，預設 false）。明示 true 且通過原讀取授權的 staff `cms_operator` 才附 `open_corrections`。其他收件讀者省略此欄，無收件權限 403，跨租戶 404。授權以伺服器身分及原收件的租戶、客戶和收件 ID 為準。ETag 仍為收件版本。同步入口、未選用的 GET 和 202 的回應形狀不變。
+- 在 `LegendFlowRegistration.properties` 加選用欄位如下。項目按建立時間及要求 ID 排序。空陣列表示查無未結要求，省略不代表已結。舊資料無法證明原版次或唯一工作時保留 null，禁止從最新問卷推算。
+
+```yaml
+open_corrections:
+  type: array
+  items:
+    type: object
+    additionalProperties: false
+    required: [request, job_id, original_registration_version]
+    properties:
+      request: { $ref: '#/components/schemas/RegistrationCorrectionRequest' }
+      job_id: { anyOf: [{type: string, format: uuid}, {type: 'null'}] }
+      original_registration_version: { anyOf: [{type: integer, minimum: 1}, {type: 'null'}] }
+```
+
+- `request_legendflow_correction` 仍須 staff `cms_operator`、原收件 If-Match 與 Idempotency-Key。同人同鍵同內容回原 202，異內容 409 `idempotency_conflict`。同收件尚有未結要求時移除建立動作，新鍵或另一承辦建立回 409 `correction_already_open`。沿用既有 409 problem。沒有結案命令，收到新版、工作完成、通知已送出都不結案。
+- `RegistrationCorrectionRequest` 沿用原 schema。queued 表示排隊，retry／manual_recovery 表示待查，僅 sent 且有有效 provider_reference 可顯示原通知回執，無法據此認定客戶已讀。未修改共用 OpenAPI、產生器、事件、RBAC 表或 migration。現行收件 schema 禁止額外欄位，選用的回應須待上述差異整合後才符合共用契約。
