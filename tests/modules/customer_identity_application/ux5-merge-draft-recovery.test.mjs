@@ -78,11 +78,11 @@ async function screen(t) {
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new window.Event("close")); };
   const post = Promise.withResolvers();
-  const server = { customer, receipt, merge };
+  const server = { customer, receipt, merge, post };
   window.fetch = async (url, init) => {
     if (init.method === "POST") {
       writes.push({ url, headers: init.headers, body: JSON.parse(init.body) });
-      return post.promise;
+      return server.post.promise;
     }
     reads.push(url);
     if (url === "/api/v1/customers/" + server.customer.id + "/360") return json({ customer: server.customer, sources: [] });
@@ -199,6 +199,20 @@ test("412 locks a stale read, then requires comparison and a fresh decision", as
   ui.button("送出身分判定").click();
   await ui.until(() => ui.find('[data-state="invalid"]'));
   assert.equal(ui.writes.length, 1);
+  const updated = "新版已核實為不同客戶";
+  const second = ui.server.post = Promise.withResolvers();
+  await ui.fill("reject", updated);
+  ui.button("送出身分判定").click();
+  await ui.until(() => ui.writes.length === 2);
+  assert.deepEqual(ui.writes[1].body, { decision: "reject", reason_code: updated });
+  assert.equal(ui.writes[1].headers.get("If-Match"), '"2"');
+  assert.notEqual(ui.writes[0].headers.get("Idempotency-Key"), ui.writes[1].headers.get("Idempotency-Key"));
+  ui.server.merge = { ...merge, version: 3, status: "rejected", reviewer_id: reviewer.actor_id, allowed_actions: [] };
+  ui.server.receipt = { ...receipt, duplicate_review_case_ids: [] };
+  second.resolve(json(ui.server.merge));
+  await ui.until(() => ui.reads.filter(url => url === registrationPath).length === 2 && !ui.text().includes(merge.id));
+  assert.deepEqual([...ui.drafts.values()], [reason], "only v2 was accepted");
+  assert.equal(ui.writes.length, 2);
 });
 
 test("a peer's matching decision after 412 is not a confirmation of this POST", async t => {
@@ -211,6 +225,11 @@ test("a peer's matching decision after 412 is not a confirmation of this POST", 
   await ui.until(() => ui.button("重新核對身分"));
   assert.ok([...ui.drafts.values()].includes(reason));
   assert.ok(!ui.text().includes(reason) && !ui.button("送出身分判定"));
+  await ui.close();
+  ui.button("查來源證據").click();
+  await ui.until(() => ui.reads.filter(url => url === registrationPath).length === 2);
+  await ui.open();
+  assert.ok([...ui.drafts.values()].includes(reason), "a later manual refresh must not settle a 412");
   assert.equal(ui.writes.length, 1);
 });
 
