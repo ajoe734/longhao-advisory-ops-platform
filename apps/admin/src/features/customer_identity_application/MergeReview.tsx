@@ -1,13 +1,21 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
-import { useDraft } from "../../shell/drafts";
+import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
 import type { MergeCase, ViewState } from "./types";
 import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
 
 type Decide = (decision: "approve" | "reject", reason: string) => Promise<void>;
 
-function DecisionForm({ merge, decide }: { merge: MergeCase; decide: Decide }) {
-  const [reason, setReason] = useDraft(JSON.stringify(["merge", merge.tenant_id, merge.id, merge.version]));
+function draftKey(customerId: string, merge: MergeCase) {
+  return JSON.stringify(["merge", merge.tenant_id, customerId, merge.id,
+    merge.source_customer_id, merge.target_customer_id, merge.version]);
+}
+
+function DecisionForm({ merge, decide, draft }: { merge: MergeCase; decide: Decide; draft: string }) {
+  const drafts = useContext(Drafts);
+  const [edit, setEdit] = useDraft(draft + ":edit");
+  const reason = edit || drafts?.get(draft) || "";
+  const submitting = useRef(false);
   const [choice, choose] = useState<"approve" | "reject">();
   const [attempted, setAttempted] = useState(false);
   const decisionId = useId();
@@ -15,6 +23,7 @@ function DecisionForm({ merge, decide }: { merge: MergeCase; decide: Decide }) {
   const issue = !choice ? { id: decisionId, message: "請先核對本人驗證證據及關聯影響，再選擇判定。" }
     : !reason.trim() ? { id: reasonId, message: "請填寫覆核依據。" } : null;
   const submit = () => {
+    if (submitting.current) return;
     setAttempted(true);
     if (issue || !choice || !confirmImpact({
       subject: `來源 ${merge.source_customer_id}・保留 ${merge.target_customer_id}`, version: merge.version,
@@ -22,7 +31,13 @@ function DecisionForm({ merge, decide }: { merge: MergeCase; decide: Decide }) {
       consequence: choice === "approve" ? "核准合併並保留原客戶編號關聯。歷史契約、款項與授權不重新編號。"
         : "拒絕合併，保留獨立主檔。",
     })) return;
-    setReason("");
+    submitting.current = true;
+    // Review unmounts the editor during preflight. Transfer the exact text
+    // before releasing useDraft's unsaved edit and its discard prompt.
+    if (drafts) {
+      drafts.set(draft, reason);
+      setEdit("");
+    }
     void decide(choice, reason.trim());
   };
   return <>
@@ -36,7 +51,7 @@ function DecisionForm({ merge, decide }: { merge: MergeCase; decide: Decide }) {
     </fieldset>
     <label>覆核理由<input id={reasonId} name="merge_reason" maxLength={80} value={reason}
       aria-describedby={attempted && issue?.id === reasonId ? reasonId + "-error" : undefined}
-      onChange={event => setReason(event.target.value)} /></label>
+      onChange={event => { drafts?.delete(draft); setEdit(event.target.value); }} /></label>
     {attempted && issue?.id === reasonId && <p id={reasonId + "-error"}>{issue.message}</p>}
     <ActionBar primary={{ label: "送出身分判定", run: submit }} condition="" />
   </>;
@@ -46,10 +61,13 @@ export function MergeReview({ state, onDecision, onReload }: {
   state: ViewState<MergeCase>; onDecision: Decide; onReload: () => void;
 }) {
   const { review, outcome, previous, accept } = useReview(state);
-  const receipt = useContext(ReceiptContext)?.receipt;
+  const scope = useContext(ReceiptContext);
+  const receipt = scope?.receipt;
+  const drafts = useContext(Drafts);
   const dialog = useRef<HTMLDialogElement>(null);
   const merge = state.kind === "ready" ? state.value : null;
-  const visible = receipt && merge && receipt.row.tenant_id === merge.tenant_id
+  const visible = receipt && merge && receipt.row.tenant_id === scope.tenantId
+    && receipt.row.customer_id === scope.customerId && receipt.row.tenant_id === merge.tenant_id
     && receipt.row.duplicate_review_case_ids.includes(merge.id)
     && [merge.source_customer_id, merge.target_customer_id].includes(receipt.row.customer_id)
     && outcome?.kind !== "denied";
@@ -66,6 +84,8 @@ export function MergeReview({ state, onDecision, onReload }: {
     reference="合併覆核" retry={onReload} />;
   if (!visible || !merge) return <StatePanel kind="denied" title="無法查看此合併案件" reference="資料覆核人" />;
   const allowed = merge.status === "proposed" && isAllowed(merge.allowed_actions, "decide_customer_merge");
+  const draft = draftKey(receipt.row.customer_id, merge);
+  const saved = allowed && drafts?.get(draft);
   const decide: Decide = async (choice, reason) => {
     if (!allowed || !review || previous) return;
     await review.submit(merge, () => onDecision(choice, reason));
@@ -87,10 +107,12 @@ export function MergeReview({ state, onDecision, onReload }: {
     {outcome?.kind === "unknown" && <StatePanel kind="unknown" request={outcome.request} sent={localTime(outcome.sent)}
       owner="資料覆核人" last="尚未確認" guidance="請查詢原覆核案，確認最新判定。" query={onReload} />}
     {outcome?.kind === "failed" && <StatePanel kind="failed" title="未完成覆核" reference={outcome.reference} retry={onReload} />}
+    {!previous && saved && (outcome?.kind === "failed" || outcome?.kind === "unknown") &&
+      <p>本版覆核理由草稿（僅供參考）　{saved}</p>}
     {(outcome?.kind === "checking" || outcome?.kind === "sending" || outcome?.kind === "reload") &&
       <StatePanel kind="loading" title="核對判定結果" />}
     {!previous && outcome?.kind === "idle" && (allowed
-      ? <DecisionForm key={merge.id + ":" + merge.version} merge={merge} decide={decide} />
+      ? <DecisionForm key={draft} draft={draft} merge={merge} decide={decide} />
       : <ActionBar condition="僅限有權限且與提案人不同的覆核人決定待審案件。" />)}
   </dialog>;
 }
