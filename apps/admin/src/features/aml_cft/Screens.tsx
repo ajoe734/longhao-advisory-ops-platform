@@ -81,17 +81,18 @@ function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
 type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
 type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting" }
   | { kind: "incomplete"; value: CaseVersion };
-type Recovery = Conflict<Comparison>
-  | { kind: "unknown"; command: CaseCommand; currentVersion: number }
-  | { kind: "confirmed" | "initial"; value: CaseVersion; currentVersion: number };
+type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
+type CaseMemory = { tenant?: string; floor: number; recovery?: Recovery };
 
 // App retains identity objects across routes and memoizes the authorized fetcher
 // for a cookie session. No case data goes into browser storage.
-const sessions = new WeakMap<object, Map<string, Recovery>>();
+const sessions = new WeakMap<object, Map<string, CaseMemory>>();
 
-function checkedCase(snapshot: CaseSnapshot, id: string, recovery?: Recovery): CaseView {
-  const original = recovery?.kind === "unknown" ? recovery.command.original : recovery?.value;
-  if (snapshot.id !== id || (original && snapshot.tenant_id !== original.tenant_id)) return { kind: "denied" };
+function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): CaseView {
+  const { tenant, floor, recovery } = memory;
+  if (snapshot.id !== id || !snapshot.tenant_id || (tenant && snapshot.tenant_id !== tenant)
+    || !snapshot.application_id || !snapshot.customer_id || !Number.isSafeInteger(snapshot.version)
+    || snapshot.version < 1) return { kind: "denied" };
   // A case with no restricted references needs no previews. Never substitute
   // empty history or reuse previously authorized evidence for a partial GET.
   const { actions, screenings, third_party_payments, tenant_id, version } = snapshot;
@@ -104,16 +105,13 @@ function checkedCase(snapshot: CaseSnapshot, id: string, recovery?: Recovery): C
     ...snapshot, actions, screenings, third_party_payments, evidence_previews: previews,
     policy_status: snapshot.policy_status ?? "TBD",
   };
-  if (recovery?.kind === "initial") {
-    return value.version >= recovery.currentVersion ? { kind: "ready", value } : { kind: "waiting" };
+  // An authorized lookup of the original key remains possible on a lagging read.
+  if (recovery?.kind === "unknown") return { kind: "ready", value };
+  if (!recovery) return version < floor ? { kind: "waiting" } : { kind: "ready", value };
+  if (version <= recovery.value.version || version < floor) {
+    return { ...recovery, currentVersion: floor > recovery.value.version ? floor : null,
+      message: "重讀尚未取得最新版本，請稍後再試。" };
   }
-  if (!recovery || recovery.kind === "unknown") return { kind: "ready", value };
-  if (!Number.isSafeInteger(value.version) || value.version <= recovery.value.version
-    || (recovery.currentVersion !== null && value.version < recovery.currentVersion)) {
-    if (recovery.kind !== "conflict") return { kind: "waiting" };
-    return { ...recovery, message: "重讀尚未取得最新版本，請稍後再試。" };
-  }
-  if (recovery.kind !== "conflict") return { kind: "ready", value };
   const before = recovery.value;
   const risk = { low: "低", standard: "一般", high: "高" };
   return {
@@ -128,28 +126,27 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM04Api("/api/v1", fetcher), [fetcher]);
   const session = identity ?? fetcher;
-  const [recovery, setRecovery] = useState(() => id ? sessions.get(session)?.get(id) : undefined);
+  const [memory] = useState<CaseMemory>(() => (id && sessions.get(session)?.get(id)) || { floor: 0 });
+  const [recovery, setRecovery] = useState(memory.recovery);
   const active = useRef(false);
   useLayoutEffect(() => {
     active.current = true;
-    return () => { active.current = false; };
-  }, []);
-  const remember = useCallback((next?: Recovery) => {
-    if (!id || !active.current) return;
-    if (next) {
-      const cases = sessions.get(session) ?? new Map<string, Recovery>();
-      cases.set(id, next);
+    if (id) {
+      const cases = sessions.get(session) ?? new Map<string, CaseMemory>();
+      cases.set(id, memory);
       sessions.set(session, cases);
-    } else {
-      sessions.get(session)?.delete(id);
     }
+    return () => { active.current = false; };
+  }, [id, session, memory]);
+  const remember = (next?: Recovery) => {
+    memory.recovery = next;
     setRecovery(next);
-  }, [id, session]);
+  };
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [state, reload, setState] = useViewState<CaseView>(
-    () => id ? api.getCase(id).then(({ value }) => checkedCase(value, id, recovery))
+    () => id ? api.getCase(id).then(({ value }) => checkedCase(value, id, memory))
       .catch((failure) => failedState<AmlCaseInvestigation>(failure))
       : Promise.resolve({ kind: "empty", message: "請由工作佇列選擇一筆案件。" }),
     { kind: "loading" }, [api, id],
@@ -157,32 +154,29 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   // Commit version hints only from live reads. A GET 412 can raise the
   // comparison floor, but cannot supply a snapshot for confirmation.
   const noteVersion = useCallback((version?: number | null) => {
-    if (recovery && typeof version === "number" && Number.isSafeInteger(version)
-      && version > (recovery.currentVersion ?? 0)) {
-      remember({ ...recovery, currentVersion: version });
+    if (active.current && typeof version === "number" && Number.isSafeInteger(version)) {
+      memory.floor = Math.max(memory.floor, version);
     }
-  }, [recovery, remember]);
+  }, [memory]);
   useLayoutEffect(() => {
-    if (state.kind === "incomplete") {
-      if (!recovery) return remember({ kind: "initial", value: state.value, currentVersion: state.value.version });
-      return noteVersion(state.value.version);
+    if (state.kind === "ready" || state.kind === "stale" || state.kind === "incomplete") {
+      memory.tenant = state.value.tenant_id;
+      noteVersion(state.value.version);
     }
-    if (state.kind === "ready" && (recovery?.kind === "confirmed" || recovery?.kind === "initial")) return remember();
-    if (state.kind === "ready" || state.kind === "stale") noteVersion(state.value.version);
     if (state.kind === "error" && state.problem.status === 412) noteVersion(state.problem.current_version);
     if (state.kind === "conflict") noteVersion(state.currentVersion);
-  }, [state, noteVersion, recovery, remember]);
+  }, [state, memory, noteVersion]);
   const retry = state.kind === "ready" && recovery?.kind === "unknown" ? recovery.command : null;
   const replayAllowed = state.kind === "ready" && retry && canReplay(state.value, retry);
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
     if (!id || pending) return;
-    if (!recovery || recovery.kind === "confirmed" || recovery.kind === "initial" || state.kind === "error") return reload();
+    if (!recovery || state.kind === "error") return reload();
     setPending(true);
     setError(null);
     try {
       const { value } = await api.getCase(id);
-      const next = checkedCase(value, id, recovery);
+      const next = checkedCase(value, id, memory);
       setState(next);
       if (next.kind === "ready" && recovery.kind === "unknown" && canReplay(next.value, recovery.command)) {
         setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
@@ -192,7 +186,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       if (reason.kind === "denied") return setState(reason);
       if (reason.kind === "error" && reason.problem.status === 412) noteVersion(reason.problem.current_version);
       if (reason.kind === "conflict" && recovery.kind === "conflict") {
-        const known = Math.max(reason.currentVersion ?? 0, recovery.currentVersion ?? 0);
+        const known = Math.max(reason.currentVersion ?? 0, memory.floor);
         setState({ ...recovery, currentVersion: known > recovery.value.version ? known : null });
       }
       setError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
@@ -205,8 +199,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     if (!active.current || !id || pending || state.kind !== "ready") return;
     if (retry ? command !== retry || !canReplay(state.value, command) : !isAllowed(state.value.allowed_actions, command.operation)) return;
     // A route change while POST is in flight also leaves its result unknown.
-    const currentVersion = recovery?.currentVersion ?? command.original.version;
-    remember({ kind: "unknown", command, currentVersion });
+    remember({ kind: "unknown", command });
     setPending(true);
     setError(null);
     setMessage("");
@@ -217,11 +210,9 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       // The decision body versions a clearance. Only the aggregate ETag
       // (absent on replay) and investigation body can advance the case floor.
       const etag = Number(/^"(\d+)"$/.exec(receipt.etag)?.[1]);
-      const actionVersion = command.operation === "add_aml_case_action" ? receipt.value.version : 0;
-      const { tenant_id, version } = command.original;
-      remember({ kind: "confirmed", value: { tenant_id, version },
-        currentVersion: Math.max(currentVersion, Number.isSafeInteger(etag) ? etag : 0,
-          Number.isSafeInteger(actionVersion) ? actionVersion : 0) });
+      noteVersion(etag);
+      noteVersion(command.operation === "add_aml_case_action" ? receipt.value.version : command.original.version + 1);
+      remember();
       setMessage("作業已記錄。");
       setState({ kind: "loading" });
       reload();
@@ -229,7 +220,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       if (!active.current) return;
       const reason = failedState(failure, command.original);
       if (reason.kind === "conflict") {
-        const known = Math.max(reason.currentVersion ?? 0, currentVersion);
+        const known = Math.max(reason.currentVersion ?? 0, memory.floor);
         reason.currentVersion = known > command.original.version ? known : null;
         remember(reason);
         setState(reason);
@@ -249,7 +240,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
   };
   const act = async (scope: "investigation" | "review", kind: InvestigationAction | ReviewAction, reason: string) => {
-    if (!id || pending || state.kind !== "ready" || sessions.get(session)?.has(id)) return;
+    if (!id || pending || state.kind !== "ready" || memory.recovery || state.value.version < memory.floor) return;
     const { tenant_id, application_id, customer_id, version, risk_level, actions } = state.value;
     const original = { id, tenant_id, application_id, customer_id, version, risk_level, actionCount: actions.length };
     const etag = `"${original.version}"`;
@@ -295,12 +286,12 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }}>確認差異並使用新版</button>}
     {state.kind === "incomplete" ? <div role="alert">
       <p>案件明細不完整，請重新讀取。{recovery?.kind === "unknown" && "原請求仍待查。"}</p>
-      {recovery?.kind === "conflict" && <p>原送出版本 {recovery.value.version}，目前版本：{recovery.currentVersion}</p>}
+      {recovery?.kind === "conflict" && <p>原送出版本 {recovery.value.version}，目前版本：{Math.max(state.value.version, memory.floor)}</p>}
       <button disabled={pending} onClick={() => void reread()}>
         {recovery?.kind === "unknown" ? "查原案件" : recovery?.kind === "conflict" ? "重載並檢視差異" : "重試"}
       </button>
     </div> : state.kind === "waiting" ? <div role="alert">
-      <p>{recovery?.kind === "initial" ? "尚未讀到最新案件版本，請稍後重試。" : "尚未讀到作業後的案件版本，請稍後重試。"}</p>
+      <p>尚未讀到最新案件版本，請稍後重試。</p>
       <button onClick={reload}>重試</button>
     </div> : state.kind === "conflict" ? <section className="m04-panel m04-stack">
       <h1>案件 {id}</h1>
