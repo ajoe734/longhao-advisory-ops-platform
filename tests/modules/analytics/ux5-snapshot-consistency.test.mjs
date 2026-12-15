@@ -10,7 +10,9 @@
 // record state drawn from observed/pending/excluded/diagnostic, never "complete").
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
-import test from "node:test";
+import test, { after } from "node:test";
+import { spawn } from "node:child_process";
+import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -25,14 +27,27 @@ const [bundle] = await build({
 });
 const script = bundle.output.find(item => item.type === "chunk").code;
 
-const finance = {
-  key: "finance-operator", actor_id: "finance-1", actor_type: "human", group: "合成",
-  label: "合成財務", roles: ["finance_operator"], authorization: "synthetic-finance",
-};
-const delivery = {
-  key: "delivery-operator", actor_id: "delivery-1", actor_type: "human", group: "合成",
-  label: "合成交付", roles: ["delivery_operator"], authorization: "synthetic-delivery",
-};
+// Keep one OpenAPI validator alive for the suite. Validate before handing each body to React.
+const validator = spawn("python3", ["tests/modules/analytics/test_ux5_snapshot_consistency.py"], {
+  cwd: new URL("../../../", import.meta.url), env: { ...process.env, PYTHONPATH: ".:apps/api/src" },
+  stdio: ["pipe", "pipe", "inherit"],
+});
+const closed = new Promise(resolve => validator.once("close", resolve));
+const lines = createInterface({ input: validator.stdout })[Symbol.asyncIterator]();
+const fixtures = JSON.parse((await lines.next()).value);
+const finance = fixtures["finance-operator"].identity;
+const delivery = fixtures["delivery-operator"].identity;
+const invalid = [];
+after(async () => {
+  validator.stdin.end();
+  assert.equal(await closed, 0);
+  assert.deepEqual(invalid, []);
+});
+
+async function validateBody(name, body) {
+  validator.stdin.write(JSON.stringify([name, body]) + "\n");
+  return JSON.parse((await lines.next()).value);
+}
 
 // Pin only the implicit "today" used by initialFilters and the fixture in both realms.
 // Explicit dates still go through the real Taipei timezone formatter.
@@ -159,9 +174,19 @@ async function mount(t, identityKey, respond) {
     };
     requests.push(request);
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M10", status: "loaded" }] });
-    if (url === "/internal/platform/dev-identities") return Response.json({ items: [finance, delivery] });
+    if (url === "/internal/platform/dev-identities") return Response.json({ items: Object.values(fixtures).map(item => item.identity) });
     try {
-      return await respond(request);
+      const response = await respond(request);
+      if (response?.ok && url.includes("/analytics/")) {
+        const path = url.split("?")[0];
+        const name = path.endsWith("/metrics") ? "Overview" : path.endsWith("/records") ? "RecordResult" : "Economics";
+        const errors = await validateBody(name, await response.clone().json());
+        if (errors.length) {
+          invalid.push({ url, errors });
+          throw new Error(errors.join(", "));
+        }
+      }
+      return response;
     } catch (error) {
       // The app's catch block does `error instanceof Error` inside the jsdom realm; an Error
       // constructed in this (outer) Node realm would fail that check and fall through to a

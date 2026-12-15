@@ -127,3 +127,42 @@ def test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_custom
     assert metric["state"] == "segmented", "the metric view has no gap of its own, so it still segments cleanly"
     assert metric["groups"], "every chain must still report its own (silently lower) cost group"
     assert all(group["state"] == "complete" for group in metric["groups"])
+
+
+def workbench_fixtures():
+    """Produce authorized HTTP bodies for the jsdom App with the real read service."""
+    from datetime import datetime
+    from modules.analytics.mock_facts import MockFacts
+    from modules.analytics.service import AnalyticsService
+
+    cutoff = datetime.fromisoformat("2026-12-12T10:20:00.123456Z")
+    args = QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None
+    fixtures = {}
+    for key in ("service-agent", "service-supervisor", "finance-operator", "delivery-operator"):
+        persona = PERSONAS_BY_KEY[key]
+        principal = persona.principal()
+        facts = MockFacts(str(principal.tenant_id))
+        service = AnalyticsService(facts, facts, clock=lambda: cutoff)
+        overview = service.view(principal, *args)
+        result = fixtures[key] = {"identity": persona.public_view(), "overview": overview}
+        if overview["can_view_economics"]:
+            result["economics"] = service.economics(principal, *args)
+        metric = "automatic_reconciliation_rate" if key == "finance-operator" else "service_cost_per_customer"
+        if index(overview)[metric]["can_drill"]:
+            result["records"] = service.records(principal, metric, *args, None, 0, 50)
+    return fixtures
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+    from qa.test_ux_v4_analytics import response_contract
+
+    contract = response_contract()
+    validators = {name: contract.evolve(schema={"$ref": "#/components/schemas/Analytics" + name})
+                  for name in ("Overview", "Economics", "RecordResult")}
+    print(json.dumps(workbench_fixtures()), flush=True)
+    for line in sys.stdin:
+        name, body = json.loads(line)
+        errors = [f"{error.json_path}: {error.message}" for error in validators[name].iter_errors(body)]
+        print(json.dumps(errors), flush=True)
