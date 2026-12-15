@@ -146,9 +146,22 @@ class M13EventConsumer:
             return f"maintenance_owner_projected:{changed}"
 
         if event_type == "finance.refund_confirmed":
+            # Match the case this refund actually belongs to by its own
+            # originating payment, not merely a shared contract_id (a
+            # contract can have more than one case, each over its own
+            # payment/refund). A case already linked to a *different*
+            # refund keeps that link -- the same "不可置換" rule
+            # _pending_refund_block enforces on the resolve path applies
+            # here too, so a second, unrelated confirmed refund on the same
+            # contract can never silently overwrite the first case's still
+            # relevant refund attribution.
             changed = 0
             for (tenant, _), case in state.cases.items():
-                if tenant == tenant_id and case.contract_id == payload["contract_id"]:
+                if (
+                    tenant == tenant_id and case.contract_id == payload["contract_id"]
+                    and case.payment_id and case.payment_id == payload["original_payment_id"]
+                    and case.linked_refund_id in (None, payload["refund_id"])
+                ):
                     case.linked_refund_id = payload["refund_id"]
                     case.version += 1
                     case.updated_at = utc_now()

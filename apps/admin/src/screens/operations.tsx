@@ -16,7 +16,7 @@ import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page a
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
-import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
+import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, isAllowed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
 import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
 import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
 import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
@@ -393,15 +393,32 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
         // belongs to this case's current round (UC-14/S14.3 "對客交付與回執
         // ...通路證據"), not a floating asset nobody can trace back to the
         // case -- log it as a real outbound interaction first, then resolve
-        // cites that same interaction's own evidence asset.
-        const notice = await stableResolutionNotice(signature, `resolution notice ${id}: ${resolutionSummary}`);
-        await api.addInteraction(id, etag, {
-          channel: "email", direction: "outbound", occurred_at: notice.occurredAt,
-          content_asset_id: notice.assetId, summary: `已回覆客戶，處置結果：${resolutionSummary}`,
-        }, stableIdempotencyKey("log_resolution_notice", signature));
+        // cites that same interaction's own evidence asset. Not every actor
+        // who may resolve a case may also log one (e.g. a compliance_reviewer
+        // specialist handling a complaint has only resolve_service_case in
+        // allowed_actions): attempting the interaction call for them would
+        // 403 and block a legitimate resolution, so they instead cite the
+        // case's own handoff evidence (visible to them as the assigned
+        // specialist) as the record of what was actually reviewed.
+        const canLogNotice = isAllowed(currentCase?.allowed_actions ?? [], "add_case_interaction");
+        let noticeAssetId: string;
+        if (canLogNotice) {
+          const notice = await stableResolutionNotice(signature, `resolution notice ${id}: ${resolutionSummary}`);
+          await api.addInteraction(id, etag, {
+            channel: "email", direction: "outbound", occurred_at: notice.occurredAt,
+            content_asset_id: notice.assetId, summary: `已回覆客戶，處置結果：${resolutionSummary}`,
+          }, stableIdempotencyKey("log_resolution_notice", signature));
+          noticeAssetId = notice.assetId;
+        } else {
+          const handoffEvidence = (currentCase as unknown as { handoff_context_asset_id?: string | null } | null)?.handoff_context_asset_id;
+          if (!handoffEvidence) {
+            throw new Error("此身分無法記錄客戶聯繫證據，且案件沒有可引用的交接證據，請改由客服人員記錄回覆內容後再結案。");
+          }
+          noticeAssetId = handoffEvidence;
+        }
         return api.resolveCase(id, `"${(currentCase?.version ?? 0) + 1}"`, {
           resolution_code: resolutionCode, resolution_summary: resolutionSummary,
-          customer_notice_evidence_id: notice.assetId,
+          customer_notice_evidence_id: noticeAssetId,
         }, key);
       },
     );

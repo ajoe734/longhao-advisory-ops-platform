@@ -187,7 +187,11 @@ test("重開案件 stays disabled until a real reopen reason is entered, then co
 // ---- the real SupportCaseScreen wiring (apps/admin/src/screens/operations.tsx) ----
 
 function fakeServer(overrides = {}) {
-  const state = { case: serviceCase({ version: 3, allowed_actions: ["resolve_service_case", "reopen_service_case"], ...overrides }) };
+  const state = {
+    case: serviceCase({
+      version: 3, allowed_actions: ["resolve_service_case", "reopen_service_case", "add_case_interaction"], ...overrides,
+    }),
+  };
   const requests = [];
   const fetcher = async (input, init) => {
     const url = String(input);
@@ -315,6 +319,42 @@ test("resolve logs a real outbound interaction documenting the notice before res
     resolveRequest.body.customer_notice_evidence_id, noticeRequest.body.content_asset_id,
     "resolve must cite the exact evidence it just logged as this case's own notice, not a separate disconnected asset",
   );
+});
+
+// Codex retry finding 1 (round 3): a specialist (e.g. compliance_reviewer
+// handling a complaint) can have only resolve_service_case in
+// allowed_actions -- not add_case_interaction, which is reserved for
+// service_agent/the owning customer. Blindly calling /interactions before
+// every resolve 403s for exactly this legitimate actor and blocks them from
+// ever resolving. They instead cite the case's own handoff evidence
+// (visible to them via handoff_context_asset_id, the same field the
+// assigned-specialist view already exposes) as this round's notice.
+test("resolve cites the case's own handoff evidence instead of logging a new interaction, for a specialist who cannot log one", async (t) => {
+  const { requests, fetcher } = fakeServer({
+    allowed_actions: ["resolve_service_case"], handoff_context_asset_id: "handoff-evidence-1",
+  });
+  await mountScreen(t, fetcher);
+  await fillResolutionForm("resolved", "獨立複查後確認處置並告知客戶");
+  await act(async () => button("結案").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  const noticeRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/interactions"));
+  const resolveRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/resolution"));
+  assert.equal(noticeRequest, undefined, "must not attempt to log an interaction this actor is not authorized to create");
+  assert.ok(resolveRequest, "resolve request must still have been sent");
+  assert.equal(resolveRequest.body.customer_notice_evidence_id, "handoff-evidence-1");
+});
+
+test("resolve is blocked with a clear message, not a silent 403, when a specialist has no interaction permission and no handoff evidence either", async (t) => {
+  const { requests, fetcher } = fakeServer({ allowed_actions: ["resolve_service_case"] });
+  await mountScreen(t, fetcher);
+  await fillResolutionForm("resolved", "獨立複查後確認處置並告知客戶");
+  await act(async () => button("結案").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  assert.equal(requests.filter((row) => row.url.endsWith("/service-cases/case-1/interactions")).length, 0);
+  assert.equal(requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution")).length, 0);
+  assert.match(document.querySelector("main").outerHTML, /無法記錄客戶聯繫證據/);
 });
 
 test("retrying the same resolve attempt after a transient failure reuses the same notice evidence and Idempotency-Key, not a freshly minted asset", async (t) => {

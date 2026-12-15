@@ -27,10 +27,11 @@ from uuid import uuid4
 import pytest
 
 from modules.service_cases.domain import (
-    ActorContext, ConflictError, DependencyUnavailableError, ServiceCase, ValidationError, wire_time,
+    ActorContext, ConflictError, DependencyUnavailableError, ServiceCase, ValidationError, canonical_hash, wire_time,
 )
 from modules.service_cases.ports import FakeRefundOutcomes
 from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender
+from workers.tasks.service_cases.consumer import M13EventConsumer
 
 from tests.modules.service_cases.conftest import (
     CHANNEL_BINDING,
@@ -40,6 +41,7 @@ from tests.modules.service_cases.conftest import (
     NOTICE_EVIDENCE,
     NOW,
     RECEIPT_EVIDENCE,
+    REOPEN_EVIDENCE,
     TENANT,
     create_case,
     draft_body,
@@ -277,6 +279,107 @@ def test_resolve_allowed_for_technical_case_once_a_response_is_processed(m13, ag
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
         expected_version=version, idempotency_key="technical-dispatch-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+# ---- the queue a case is handed to gates it, not only its literal category
+
+def test_resolve_blocked_for_access_case_escalated_to_technical_with_no_dispatch(m13, agent):
+    """Codex retry finding 2 (round 3): the technical-result gate must look
+    at the queue the case is actually handed to, not only a literal category
+    "technical" -- an "access" case escalated to the technical queue for a
+    login repair has exactly the same "沒有處置結果" problem."""
+    service = m13["service"]
+    case = create_case(service, agent, "access-technical-create-001", category="access").data
+    escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "technical", "reason_code": "repair_login_required", "due_at": wire_time(NOW),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=case["version"], idempotency_key="access-technical-escalate-001").data
+    assert escalated["state"] == "waiting_internal"
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=latest["version"], idempotency_key="access-technical-resolve-001",
+        )
+    assert failure.value.code == "technical_result_pending"
+
+
+def test_resolve_blocked_for_billing_case_escalated_to_finance_with_no_refund_linked(m13, agent):
+    """Codex retry finding 2 (round 3) refund half: a "billing" case
+    escalated to the finance queue for a requested refund has the same
+    "仍待退款結果" problem as a literal category "refund" case."""
+    service = m13["service"]
+    case = create_case(service, agent, "billing-finance-create-001", category="billing").data
+    escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "finance", "reason_code": "customer_requested_refund", "due_at": wire_time(NOW),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=case["version"], idempotency_key="billing-finance-escalate-001").data
+    assert escalated["state"] == "waiting_internal"
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=latest["version"], idempotency_key="billing-finance-resolve-001",
+        )
+    assert failure.value.code == "refund_outcome_pending"
+
+
+def test_resolve_blocked_when_the_only_processed_dispatch_predates_the_technical_escalation(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 2 (round 3): a dispatch sent *before* the case was
+    even identified as needing the technical queue is not that handoff's own
+    result -- escalating only after an earlier, unrelated dispatch was
+    already processed must not let that old dispatch satisfy this handoff's
+    own result gate."""
+    service = m13["service"]
+    case = create_case(service, agent, "pre-escalation-dispatch-create-001", category="access").data
+    dispatch = _send_response(m13, agent, agent_two, case, "pre-escalation-dispatch")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-pre-escalation-1",
+        "provider_status": "accepted", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="pre-escalation-dispatch-receipt-001")
+    m13["clock"].advance(60)
+    latest = service.get_service_case(agent, case["id"]).data
+    escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "technical", "reason_code": "repair_login_required", "due_at": wire_time(m13["clock"]()),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=latest["version"], idempotency_key="pre-escalation-dispatch-escalate-001").data
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=escalated["version"], idempotency_key="pre-escalation-dispatch-resolve-001",
+        )
+    assert failure.value.code == "technical_result_pending"
+
+
+def test_resolve_allowed_for_access_case_once_a_response_is_processed_after_the_escalation(m13, agent, agent_two, messaging_adapter):
+    """Mirrors the pre-escalation case above with the positive outcome: a
+    response processed *after* being handed to the technical queue is that
+    handoff's own result and must unblock resolving."""
+    service = m13["service"]
+    case = create_case(service, agent, "post-escalation-dispatch-create-001", category="access").data
+    escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "technical", "reason_code": "repair_login_required", "due_at": wire_time(NOW),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=case["version"], idempotency_key="post-escalation-dispatch-escalate-001").data
+    dispatch = _send_response(m13, agent, agent_two, escalated, "post-escalation-dispatch")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-post-escalation-1",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="post-escalation-dispatch-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" in latest["allowed_actions"]
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "post-escalation-dispatch")
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
+        expected_version=version, idempotency_key="post-escalation-dispatch-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
 
@@ -689,6 +792,248 @@ def test_resolve_retried_with_the_same_key_and_body_after_a_lost_response_writes
         if tenant == TENANT and e.aggregate_id == case["id"] and e.event_type == "support.case_resolved"
     ]
     assert len(resolved_events) == 1
+
+
+# ---- finance.refund_confirmed attributes to the right case, never overwrites
+
+def test_consumer_refund_confirmation_matches_by_originating_payment_not_just_shared_contract(m13, agent):
+    """Codex retry finding 3: workers/tasks/service_cases/consumer.py matched
+    finance.refund_confirmed to a case only by a shared contract_id, so a
+    second, unrelated confirmed refund on the same contract (a different
+    case's own originating payment) silently overwrote the first case's
+    already-linked refund."""
+    service = m13["service"]
+    consumer = M13EventConsumer(m13["repository"])
+    contract_id = str(uuid4())
+    payment_a = str(uuid4())
+    payment_b = str(uuid4())
+    case_a = create_case(
+        service, agent, "consumer-refund-a-create-001", category="refund", contract_id=contract_id, payment_id=payment_a,
+    ).data
+    case_b = create_case(
+        service, agent, "consumer-refund-b-create-001", category="refund", contract_id=contract_id, payment_id=payment_b,
+    ).data
+
+    def refund_envelope(refund_id, payment_id, sequence):
+        payload = {
+            "refund_id": refund_id, "contract_id": contract_id, "original_payment_id": payment_id,
+            "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
+        }
+        return {
+            "event_id": str(uuid4()), "event_type": "finance.refund_confirmed", "schema_version": "1.0.0", "tenant_id": TENANT,
+            "producer": "M14", "aggregate_type": "refund", "aggregate_id": refund_id, "aggregate_version": 1,
+            "sequence_no": sequence, "occurred_at": wire_time(NOW), "emitted_at": wire_time(NOW),
+            "correlation_id": str(uuid4()), "causation_id": None, "idempotency_key": f"consumer-refund-event-{sequence:03d}",
+            "classification": "customer_confidential", "payload_sha256": canonical_hash(payload), "payload": payload,
+        }
+
+    refund_a = str(uuid4())
+    result_a = consumer.consume(refund_envelope(refund_a, payment_a, 1))
+    assert result_a.result_code == "refund_link_confirmed:1"
+
+    refund_b = str(uuid4())
+    result_b = consumer.consume(refund_envelope(refund_b, payment_b, 1))
+    assert result_b.result_code == "refund_link_confirmed:1"
+
+    snapshot = m13["repository"].snapshot()
+    assert snapshot.cases[(TENANT, case_a["id"])].linked_refund_id == refund_a
+    assert snapshot.cases[(TENANT, case_b["id"])].linked_refund_id == refund_b
+
+
+# ---- a receipt only clears the unknown-result block when it actually matches
+
+def test_resolve_allowed_after_a_delayed_receipt_matches_the_dead_lettered_attempt(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 4: a worker dead-letters an attempt as
+    "provider_unknown"; once a receipt arrives that genuinely matches *that*
+    attempt's own provider_request_id, the stale error marker must clear so
+    resolve is no longer blocked by a result that has since been confirmed."""
+    service = m13["service"]
+    case = create_case(service, agent, "delayed-receipt-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "delayed-receipt")
+    provider = LocalMessagingProvider()
+    provider.failure_mode = "unknown"
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=1)
+    result = sender.run_once("worker-1")
+    assert result.dead_lettered == 1
+
+    snapshot = m13["repository"].snapshot()
+    attempt = next(a for (tenant, _), a in snapshot.response_attempts.items() if tenant == TENANT and a.response_id == dispatch["id"])
+
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="delayed-receipt-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" in latest["allowed_actions"]
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "delayed-receipt")
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(),
+        expected_version=version, idempotency_key="delayed-receipt-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+def test_resolve_stays_blocked_when_the_receipt_does_not_match_the_dead_lettered_attempt(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 4: an unrelated receipt (a provider_message_ref
+    that does not correspond to any of this dispatch's recorded attempts)
+    must not clear the unknown-result block."""
+    service = m13["service"]
+    case = create_case(service, agent, "unrelated-receipt-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "unrelated-receipt")
+    provider = LocalMessagingProvider()
+    provider.failure_mode = "unknown"
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=1)
+    result = sender.run_once("worker-1")
+    assert result.dead_lettered == 1
+
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "unrelated-ref-never-sent",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="unrelated-receipt-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=latest["version"], idempotency_key="unrelated-receipt-resolve-001",
+        )
+    assert failure.value.code == "response_outcome_unknown"
+
+
+# ---- customer_no_response/customer_rejected must match this round's own evidence
+
+def test_resolve_rejects_customer_no_response_when_the_reply_has_the_same_timestamp_as_delivery(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 5: an inbound interaction recorded with the exact
+    same occurred_at as the delivered dispatch cannot be assumed to precede
+    it -- requiring it to be *strictly* later let a same-instant reply be
+    ignored."""
+    service = m13["service"]
+    case = create_case(service, agent, "same-instant-reply-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "same-instant-reply")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-same-instant-1",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="same-instant-reply-receipt-001")
+    latest = service.get_service_case(agent, case["id"]).data
+    service.add_case_interaction(
+        agent, case["id"], {
+            "channel": "email", "direction": "inbound", "occurred_at": wire_time(NOW),
+            "content_asset_id": INTERACTION_CONTENT_ASSET, "summary": "客戶同時間回覆",
+        }, expected_version=latest["version"], idempotency_key="same-instant-reply-interaction-001",
+    )
+    current = service.get_service_case(agent, case["id"]).data
+
+    with pytest.raises(ValidationError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+            expected_version=current["version"], idempotency_key="same-instant-reply-resolve-001",
+        )
+    assert failure.value.code == "customer_no_response_unsupported"
+
+
+def test_resolve_rejects_customer_no_response_when_the_delivered_response_predates_the_reopen(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 5: a dispatch delivered in a *previous* round
+    must not satisfy customer_no_response after the case is reopened --
+    this round needs its own delivered result, the same "同問題重開...需要
+    自己的結果" principle already applied to notice evidence."""
+    service = m13["service"]
+    case = create_case(service, agent, "reopened-no-response-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "reopened-no-response")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-reopened-1",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="reopened-no-response-receipt-001")
+    latest = service.get_service_case(agent, case["id"]).data
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "reopened-no-response")
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+        expected_version=version, idempotency_key="reopened-no-response-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+    m13["clock"].advance(10)
+    reopened = service.reopen_service_case(
+        agent, case["id"], {"reason_code": "same_problem_recurred"},
+        expected_version=resolved["version"], idempotency_key="reopened-no-response-reopen-001",
+    ).data
+
+    m13["clock"].advance(60)
+    version = _log_outbound_notice(m13, agent, case["id"], reopened["version"], "reopened-no-response-round2")
+
+    with pytest.raises(ValidationError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+            expected_version=version, idempotency_key="reopened-no-response-resolve-002",
+        )
+    assert failure.value.code == "customer_no_response_unsupported"
+
+
+def test_resolve_rejects_customer_rejected_without_any_logged_customer_response(m13, agent):
+    """Codex retry finding 5: nothing from the customer was ever logged this
+    round, so claiming customer_rejected (客戶拒絕) is not a result this case
+    actually has."""
+    service = m13["service"]
+    case = create_case(service, agent, "customer-rejected-claim-create-001").data
+
+    with pytest.raises(ValidationError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="customer_rejected"),
+            expected_version=case["version"], idempotency_key="customer-rejected-claim-resolve-001",
+        )
+    assert failure.value.code == "customer_rejected_unsupported"
+
+
+def test_resolve_allowed_for_customer_rejected_once_the_customer_actually_responded(m13, agent):
+    service = m13["service"]
+    case = create_case(service, agent, "customer-rejected-real-create-001").data
+    service.add_case_interaction(
+        agent, case["id"], {
+            "channel": "email", "direction": "inbound", "occurred_at": wire_time(NOW),
+            "content_asset_id": INTERACTION_CONTENT_ASSET, "summary": "客戶明確表示不接受處置方案",
+        }, expected_version=case["version"], idempotency_key="customer-rejected-real-interaction-001",
+    )
+    current = service.get_service_case(agent, case["id"]).data
+    version = _log_outbound_notice(m13, agent, case["id"], current["version"], "customer-rejected-real")
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(resolution_code="customer_rejected"),
+        expected_version=version, idempotency_key="customer-rejected-real-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+# ---- reopen persists its own note and evidence, not only the reason_code -
+
+def test_reopen_persists_note_and_evidence_asset_ids_for_the_reopen_reason(m13, agent):
+    """Codex retry finding 5: reopen_service_case validated note and
+    evidence_asset_ids (checking the referenced assets exist) but then
+    discarded both, leaving only the free-text reason_code as any record of
+    why the case was reopened."""
+    service = m13["service"]
+    case = create_case(service, agent, "reopen-evidence-create-001").data
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(),
+        expected_version=case["version"], idempotency_key="reopen-evidence-resolve-001",
+    ).data
+
+    reopened = service.reopen_service_case(
+        agent, case["id"], {
+            "reason_code": "customer_disputes_resolution", "note": "客戶來信表示退款金額仍不正確",
+            "evidence_asset_ids": [REOPEN_EVIDENCE],
+        },
+        expected_version=resolved["version"], idempotency_key="reopen-evidence-reopen-001",
+    ).data
+    assert reopened["state"] == "reopened"
+
+    snapshot = m13["repository"].snapshot()
+    reopen_events = [
+        e for (tenant, _), e in snapshot.sla_events.items()
+        if tenant == TENANT and e.case_id == case["id"] and e.action == "reopened"
+    ]
+    assert len(reopen_events) == 1
+    assert reopen_events[0].note == "客戶來信表示退款金額仍不正確"
+    assert reopen_events[0].evidence_asset_ids == [REOPEN_EVIDENCE]
 
 
 # ---- collateral fix: DependencyUnavailableError was never imported -------

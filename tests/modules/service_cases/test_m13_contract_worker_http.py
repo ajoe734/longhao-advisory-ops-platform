@@ -65,8 +65,12 @@ def test_controller_returns_etag_problem_and_replay_headers(m13, agent, supervis
 def test_m13_producer_envelopes_validate_against_shared_json_schemas(m13, agent, agent_two):
     service = m13["service"]
     case = create_case(service, agent, "contract-create-001").data
+    # service_supervisor (not "technical"/"finance") deliberately avoids this
+    # module's own necessary-result gates (_unknown_technical_result_block /
+    # _pending_refund_block): this test only needs the support.case_escalated
+    # envelope to exist and validate, not a real technical/finance handoff.
     service.escalate_service_case(agent, case["id"], {
-        "target_queue": "technical", "reason_code": "needs_followup", "due_at": wire_time(NOW),
+        "target_queue": "service_supervisor", "reason_code": "needs_followup", "due_at": wire_time(NOW),
         "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
     }, expected_version=case["version"], idempotency_key="contract-escalate-001")
     case_latest = service.get_service_case(agent, case["id"]).data

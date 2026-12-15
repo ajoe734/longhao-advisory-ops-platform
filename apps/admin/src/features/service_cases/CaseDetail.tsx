@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
@@ -33,6 +33,17 @@ const REOPEN_REASON_CODES: { value: string; label: string }[] = [
 // generic "不可結案" -- refund and technical cases block for different
 // reasons and need different next steps.
 function resolveBlockedReason(model: CaseDetailModel): { reason: string; nextStep: string } {
+  // Report the actual observed condition before falling back to a
+  // category-based guess -- a "billing"/"technical" case can be blocked by
+  // an unconfirmed delivery result that has nothing to do with a refund,
+  // and labelling it "仍待退款結果" regardless would mislead the operator
+  // about what to actually do next.
+  const hasUnknownDeliveryResult = model.responses.items.some(
+    (entry) => "record_type" in entry && entry.response?.state === "unknown",
+  );
+  if (hasUnknownDeliveryResult) {
+    return { reason: "回覆送達結果未知：尚有一筆通路結果未確認", nextStep: "請查原筆發送紀錄，確認供應商實際結果後再結案，勿直接重送" };
+  }
   const { category, linked_refund_id: linkedRefundId } = model.case;
   if (category === "refund" || category === "billing") {
     return linkedRefundId
@@ -66,6 +77,17 @@ export function CaseDetail({
   const [resolutionSummary, setResolutionSummary] = useState("");
   const [reopenReasonCode, setReopenReasonCode] = useState("");
   const [reopenNote, setReopenNote] = useState("");
+  // Reset the operator's in-progress selections whenever the case's own
+  // version actually changes on screen -- after a successful resolve/reopen
+  // (so a stale resolution type/summary is not left sitting ready to
+  // resubmit against the case's next round) and after reloading past a 412
+  // (so a decision made against the old version is not silently carried
+  // forward once the newer one is displayed for comparison).
+  const currentVersion = state.kind === "loading" || state.kind === "denied" || state.kind === "error"
+    || state.kind === "empty" || state.kind === "processing" ? null : state.value.case.version;
+  useEffect(() => {
+    setResolutionCode(""); setResolutionSummary(""); setReopenReasonCode(""); setReopenNote("");
+  }, [currentVersion]);
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入案件詳情…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。</p></main>;
   if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></main>;
@@ -73,13 +95,17 @@ export function CaseDetail({
   if (state.kind === "processing") return <main><p role="status">背景處理中，收據：{state.receiptId}</p></main>;
   const model = state.value;
   const unverified = model.case.customer_id === null;
-  const resolveAllowed = isAllowed(model.case.allowed_actions, "resolve_service_case");
-  const reopenAllowed = isAllowed(model.case.allowed_actions, "reopen_service_case");
+  // A version conflict means what is on screen is not what the server
+  // actually holds -- resolve/reopen must stop for the operator to reload
+  // and compare, not stay enabled against a case that has since moved.
+  const isConflicted = state.kind === "conflict";
+  const resolveAllowed = !isConflicted && isAllowed(model.case.allowed_actions, "resolve_service_case");
+  const reopenAllowed = !isConflicted && isAllowed(model.case.allowed_actions, "reopen_service_case");
   const resolveReady = resolveAllowed && resolutionCode !== "" && resolutionSummary.trim() !== "";
   const reopenReady = reopenAllowed && reopenReasonCode !== "" && reopenNote.trim() !== "";
-  const resolveBlocked = resolveAllowed ? null : resolveBlockedReason(model);
+  const resolveBlocked = resolveAllowed || isConflicted ? null : resolveBlockedReason(model);
   return <main className="m13-stack">
-    {state.kind === "conflict" && <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>}
+    {isConflicted && <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>}
     {state.kind === "stale" && <aside role="status"><strong>部分資料已過期</strong><p>{state.message}</p></aside>}
     <header className="m13-panel">
       <p className="m13-eyebrow">案件詳情</p>

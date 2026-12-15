@@ -103,6 +103,7 @@ _DISPATCH_PROCESSED_STATES = {"accepted", "sent", "delivered", "failed"}
 # own evidence before storing it (UC-14/S14.3 "不同類型有不同品質分母,不能都
 # 算成功").
 _CUSTOMER_NO_RESPONSE_CODES = {"customer_no_response"}
+_CUSTOMER_REJECTED_CODES = {"customer_rejected"}
 _REFUND_REJECTED_CODES = {"refund_rejected"}
 
 
@@ -1036,6 +1037,7 @@ class ServiceCaseService:
             state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="reopened",
                 occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
+                note=note, evidence_asset_ids=evidence_ids,
             )
             return self._case_outcome(case, context, 200, state)
 
@@ -1341,6 +1343,18 @@ class ServiceCaseService:
             )
             state.response_receipts[(context.tenant_id, receipt.id)] = receipt
             self._apply_receipt(dispatch, provider_status, provider_occurred_at)
+            # A provider receipt that genuinely matches one of this dispatch's
+            # own recorded send attempts (not just any string the caller
+            # supplied) proves *that* attempt is no longer an unconfirmed
+            # "provider_unknown" dead letter -- UC-14-C "unknown 查原筆；只按
+            # 安全條件重試" means a matching receipt is exactly how the
+            # original attempt gets its unknown status resolved. An unrelated
+            # receipt (no matching attempt at all) must not clear it.
+            if any(
+                attempt.response_id == response_id and attempt.provider_request_id == provider_message_ref
+                for (tenant, _), attempt in state.response_attempts.items() if tenant == context.tenant_id
+            ):
+                dispatch.last_error_code = None
             dispatch.version += 1
             dispatch.updated_at = now
             self._emit(
@@ -1570,7 +1584,12 @@ class ServiceCaseService:
         exemption. Once a case is linked to one refund, resolving it against
         a *different* refund id is refused outright: that would silently
         discard the first refund's still-open obligation instead of
-        resolving it.
+        resolving it. A case of any category currently escalated to the
+        finance queue (UC-14-C step 03 "付款交財會") is handed off for
+        exactly this result; omitting linked_refund_id there is "not yet
+        known", not an exemption just because the case's own category isn't
+        literally "refund" (e.g. "billing" escalated to finance for a
+        requested refund).
         """
         if case.linked_refund_id and candidate_refund_id and candidate_refund_id != case.linked_refund_id:
             return ConflictError(
@@ -1579,7 +1598,7 @@ class ServiceCaseService:
             )
         refund_id = candidate_refund_id or case.linked_refund_id
         if not refund_id:
-            if case.category == "refund":
+            if case.category == "refund" or case.escalated_queue == "finance":
                 return ConflictError(
                     "a refund case requires its refund linked and confirmed before resolving",
                     code="refund_outcome_pending",
@@ -1600,8 +1619,15 @@ class ServiceCaseService:
 
         A technical case handed to its queue is not itself a result -- it must
         have actually produced a processed customer-facing response (UC-14-C:
-        "未解問題不因已轉交即結案"). Separately, once *any* of the case's
-        dispatches has an unconfirmed provider outcome -- status "unknown", or
+        "未解問題不因已轉交即結案"). The same applies to any other category
+        currently escalated to the technical queue (e.g. "access" routed there
+        for a login repair): the queue's own necessary result, not the case's
+        literal category, is what gates resolving. That required response must
+        also have happened *after* the case was actually handed to the
+        technical queue -- an older dispatch sent before the problem was even
+        identified as needing a technical fix is not evidence the fix itself
+        produced any result. Separately, once *any* of the case's dispatches
+        has an unconfirmed provider outcome -- status "unknown", or
         dead-lettered with last_error_code "provider_unknown" after the
         worker's retries ran out without ever confirming it -- the case stays
         blocked even if a newer, unrelated dispatch was queued afterwards;
@@ -1612,43 +1638,74 @@ class ServiceCaseService:
         重試".
         """
         dispatches = self._case_response_dispatches(state, case.tenant_id, case.id)
-        if case.category == "technical" and not any(row.status in _DISPATCH_PROCESSED_STATES for row in dispatches):
-            return ConflictError(
-                "a technical case requires a processed customer-facing response before resolving",
-                code="technical_result_pending",
-            )
         if any(row.status == "unknown" or row.last_error_code == "provider_unknown" for row in dispatches):
             return ConflictError(
                 "a response delivery result is unknown; confirm the technical result before resolving",
                 code="response_outcome_unknown",
             )
+        if case.category == "technical" or case.escalated_queue == "technical":
+            start = self._case_queue_escalated_at(state, case, "technical")
+            if not any(row.status in _DISPATCH_PROCESSED_STATES and row.created_at >= start for row in dispatches):
+                return ConflictError(
+                    "a technical case requires a processed customer-facing response before resolving",
+                    code="technical_result_pending",
+                )
         return None
+
+    def _case_queue_escalated_at(self, state: StoreState, case: ServiceCase, queue: str) -> datetime:
+        """The start of the window a result handed to ``queue`` must fall in.
+
+        Escalating (or re-escalating, after a reopen) to ``queue`` resets what
+        counts as "this handoff's own" result, the same way reopening resets
+        what counts as "this round's own" notice evidence -- a result that
+        predates the handoff could not possibly be the handoff's own outcome.
+        """
+        round_start = self._case_round_start(state, case)
+        escalated_ats = [
+            event.occurred_at for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated" and event.reason_code == queue
+        ]
+        return max([round_start, *escalated_ats])
 
     def _resolution_claim_block(
         self, state: StoreState, case: ServiceCase, resolution_code: str, candidate_refund_id: str | None,
     ) -> DomainError | None:
         """None unless resolution_code asserts a fact the case's own evidence does not support.
 
-        "customer_no_response" and "refund_rejected" each claim a specific,
-        checkable result; UC-14/S14.3 "不同類型有不同品質分母,不能都算成功"
-        means the service must verify the claim instead of trusting the
-        free-text resolution_code outright.
+        "customer_no_response", "customer_rejected" and "refund_rejected" each
+        claim a specific, checkable result; UC-14/S14.3 "不同類型有不同品質分母,
+        不能都算成功" means the service must verify the claim instead of
+        trusting the free-text resolution_code outright.
         """
+        round_start = self._case_round_start(state, case)
         if resolution_code in _CUSTOMER_NO_RESPONSE_CODES:
-            delivered = [row for row in self._case_response_dispatches(state, case.tenant_id, case.id) if row.status == "delivered"]
+            delivered = [
+                row for row in self._case_response_dispatches(state, case.tenant_id, case.id)
+                if row.status == "delivered" and row.created_at >= round_start
+            ]
             if not delivered:
                 return ValidationError(
                     "customer_no_response requires a delivered response with no reply", code="customer_no_response_unsupported", field_name="resolution_code",
                 )
             last_delivered_at = max(row.delivered_at or row.created_at for row in delivered)
             replied = any(
-                interaction.direction == "inbound" and interaction.occurred_at > last_delivered_at
+                interaction.direction == "inbound" and interaction.occurred_at >= last_delivered_at
                 for (tenant, _), interaction in state.interactions.items()
                 if tenant == case.tenant_id and interaction.case_id == case.id
             )
             if replied:
                 return ValidationError(
                     "the customer already replied; customer_no_response does not apply", code="customer_no_response_unsupported", field_name="resolution_code",
+                )
+        if resolution_code in _CUSTOMER_REJECTED_CODES:
+            rejected = any(
+                interaction.direction == "inbound" and interaction.occurred_at >= round_start
+                for (tenant, _), interaction in state.interactions.items()
+                if tenant == case.tenant_id and interaction.case_id == case.id
+            )
+            if not rejected:
+                return ValidationError(
+                    "customer_rejected requires the customer's own logged response this round", code="customer_rejected_unsupported", field_name="resolution_code",
                 )
         if resolution_code in _REFUND_REJECTED_CODES:
             refund_id = candidate_refund_id or case.linked_refund_id
