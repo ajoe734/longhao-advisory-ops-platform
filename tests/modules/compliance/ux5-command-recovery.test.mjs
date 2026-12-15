@@ -61,6 +61,7 @@ async function mount(t, options = {}) {
     if (auth !== actor.authorization) return failure(403);
     if (url === "/internal/platform/world/assets") {
       uploads.push(JSON.parse(init.body));
+      if (model.upload) return model.upload();
       return Response.json(evidence(uploads.length), { status: 201 });
     }
     const route = url.replace("/api/v1/compliance", "");
@@ -106,15 +107,14 @@ for (const policy of [false, true]) {
     const ui = await mount(t, { policy });
     const { submit, model, posts, uploads, click, find, text, button, reads } = ui;
     const original = model[route];
-    let committed;
-    model.post = request => {
-      committed = policy
-        ? { ...board, version: 3, allowed_actions: [], lines: [{ ...line, versions: [{ ...policyRow(), decision: receipt }] }] }
+    const approvedRow = { ...line.versions[0], state: "approved" };
+    model.post = () => {
+      model[route] = policy
+        ? { ...board, version: 3, allowed_actions: [], lines: [{ ...line, versions: [{ ...approvedRow, decision: receipt }] }] }
         : { ...material, version: 3, allowed_actions: [], effective_revision: 1,
           versions: [{ ...revision, state: "approved", decisions: [receipt] }] };
-      throw new TypeError("lost after commit " + request.key);
+      throw new TypeError("lost after commit");
     };
-    function policyRow() { return { ...line.versions[0], state: "approved" }; }
     submit(label, fields);
     await until(() => find('[data-state="unknown"], .compliance-form [role="alert"]'));
     if (button(label)) submit(label, { ...fields, reason: "另一次編輯", evidence: "更改附件" });
@@ -127,14 +127,14 @@ for (const policy of [false, true]) {
     assert.deepEqual(posts[0].body, { ...(policy ? { service_scope: scope, document: "contract" } : {}),
       decision: "approve", reason: fields.reason, revision: 1, revision_sha256: revision.revision_sha256,
       evidence_asset_id: "asset-1" });
+    const committed = model[route];
     const unknown = () => find('[data-state="unknown"]')?.textContent.includes(posts[0].key);
     assert.ok(unknown());
     for (const next of [503, original, { ...original, version: 3 }]) {
       model[route] = next;
       const count = reads.length;
-      await click("查詢原筆");
-      await until(() => reads.length > count && button("查詢原筆"));
-      assert.equal(reads.at(-1), route);
+      await click(next === original ? "重新載入" : "查詢原筆");
+      await until(() => reads.slice(count).includes(route) && button("查詢原筆"));
       assert.ok(unknown());
       assert.doesNotMatch(text(), /已保存|已查到相符/);
     }
@@ -145,7 +145,7 @@ for (const policy of [false, true]) {
     await until(unknown);
     const wrong = { ...receipt, evidence: evidence(9) };
     model[route] = policy
-      ? { ...committed, lines: [{ ...line, versions: [{ ...policyRow(), decision: wrong }] }] }
+      ? { ...committed, lines: [{ ...line, versions: [{ ...approvedRow, decision: wrong }] }] }
       : { ...committed, versions: [{ ...committed.versions[0], decisions: [wrong] }] };
     await click("查詢原筆");
     await until(() => text().includes("asset-9"));
@@ -182,24 +182,169 @@ for (const policy of [false, true]) {
     assert.equal(posts[1].body.decision, "return");
   });
 }
-
 for (const policy of [false, true]) {
-  test((policy ? "制度" : "素材") + " reload after lost POST retains the original across failed, stale and newer GETs", async t => {
-    const { submit, model, click, find, text, reads, posts, button } = await mount(t, { policy });
-    const route = policy ? "/policies" : path;
+  const route = policy ? "/policies" : path;
+  const label = policy ? "提交制度覆核" : "提交覆核決定";
+  test(label + " retry after a failed conflict read cannot restore across revisions or lost rights", async t => {
+    const { model, button, submit, click, posts, find, text } = await mount(t, { policy });
     const original = model[route];
-    submit(policy ? "提交制度覆核" : "提交覆核決定", fields);
-    await until(() => find('[data-state="unknown"], .compliance-form [role="alert"]'));
-    const pending = [];
-    for (const snapshot of [503, original, { ...original, version: 5 }]) {
-      model[route] = snapshot;
-      const before = reads.filter(r => r === route).length;
-      await click("重新載入");
-      await until(() => reads.filter(r => r === route).length > before && !/載入(制度版本|版本與證據)中/.test(text()));
-      await delay(10);
-      pending.push(Boolean(button("查詢原筆") && text().includes(posts[0].key)));
-    }
-    assert.deepEqual(pending, [true, true, true]);
+    model.post = () => failure(412);
+    model[route] = 503;
+    submit(label, fields);
+    await until(() => text().includes("ref-503"));
+    assert.equal(button("比較差異"), undefined);
+    model[route] = original;
+    await click("查詢原筆");
+    await until(() => button(label));
+    assert.equal(button("比較差異"), undefined);
+    const newer = { ...(policy ? line.versions[0] : revision), revision: 2, revision_sha256: "c".repeat(64) };
+    model[route] = policy
+      ? { ...board, version: 6, lines: [{ ...line, versions: [policyRow(), newer] }] }
+      : { ...material, version: 6, versions: [revision, newer] };
+    function policyRow() { return { ...line.versions[0], state: "returned" }; }
+    await click("查詢原筆");
+    await click("比較差異");
+    await until(() => button("捨棄原輸入，查看新版"));
+    assert.equal(button("重新套入仍有效內容"), undefined);
+    assert.equal(find('[name="reason"]').value, "");
+    model[route] = { ...original, version: 7, allowed_actions: [] };
+    await click("重新載入");
+    await click("比較差異");
+    await until(() => button("捨棄原輸入，查看新版"));
+    assert.equal(button("重新套入仍有效內容"), undefined);
+    assert.equal(button(label), undefined);
+    model[route] = 403;
+    await click("重新載入");
+    await until(() => /無權|授權角色/.test(text()));
+    assert.doesNotMatch(text(), /合成內文|合成修訂|合成依據|asset-|第一次附件/);
+    assert.equal(find(".compliance-form"), null);
+    assert.equal(posts.length, 1);
+  });
+
+  test(label + " unknown 503 stays isolated through a denied read and an identity switch", async t => {
+    const { model, button, submit, click, posts, find, text, window } = await mount(t, { policy });
+    model.post = () => failure(503);
+    submit(label, fields);
+    await until(() => button("查詢原筆"));
+    const [{ key }] = posts;
+    assert.ok(text().includes(key) && text().includes("ref-503"));
+    const original = model[route];
+    model[route] = 403;
+    await click("查詢原筆");
+    await until(() => /無權|授權角色/.test(text()));
+    assert.ok(!text().includes(key));
+    assert.doesNotMatch(text(), /合成內文|合成修訂|asset-|第一次附件/);
+    model[route] = original;
+    await click("重新載入");
+    await until(() => button("查詢原筆"));
+    assert.ok(text().includes(key));
+    const late = Promise.withResolvers();
+    model[route] = () => late.promise;
+    await click("查詢原筆");
+    await until(() => find('[data-state="loading"]'));
+    const select = find(".identity select");
+    select.value = "other";
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+    await until(() => text().includes("無權"));
+    late.resolve(Response.json(original));
+    await delay(20);
+    assert.ok(!text().includes(key));
+    assert.doesNotMatch(text(), /合成內文|合成修訂|合成依據|asset-|第一次附件/);
+    assert.equal(find(".compliance-form"), null);
     assert.equal(posts.length, 1);
   });
 }
+
+test("use receipt must match the effective revision, original amounts, placement and evidence digest", async t => {
+  const approved = { ...revision, state: "approved", decisions: [{ ...receipt, evidence: evidence(7) }] };
+  const view = { ...material, version: 3, versions: [approved], effective_revision: 1,
+    allowed_actions: ["record_compliance_material_use", "revise_compliance_material"] };
+  const { model, submit, button, posts, uploads, click, text, find } = await mount(t, {
+    [path]: view, roles: ["marketing"],
+  });
+  const label = "記錄 v1 合成使用";
+  const usage = { placement: "synthetic-event", cost: "100", opportunities: "3", conversions: "1", evidence: "合成回執" };
+  submit(label, usage);
+  submit(label, usage);
+  await until(() => button("查詢原筆"));
+  const [{ body, version }] = posts;
+  assert.equal(version, '"3"');
+  assert.equal(body.evidence_asset_id, "asset-1");
+  const record = { ...body, id: "use-1", policy_versions: [], source_ref: revision.source_ref, actor_id: "operator",
+    evidence: evidence(1), approval_evidence: evidence(7), mode: "synthetic" };
+  for (const changes of [{ cost_twd_cents: 99 }, { evidence: { ...evidence(1), sha256: "b".repeat(64) } }, {}]) {
+    model[path] = { ...view, version: 4, uses: [{ ...record, ...changes }] };
+    await click("查詢原筆");
+    await until(() => text().includes("use-1"));
+    if (Object.keys(changes).length) {
+      assert.ok(find('[data-state="unknown"]'));
+      submit(label, { ...usage, placement: "other" });
+    }
+  }
+  await until(() => text().includes("已查到相符"));
+  assert.equal(posts.length, 1);
+  assert.equal(uploads.length, 1);
+});
+
+test("withdrawal recognized by appended evidence even after its form disappears", async t => {
+  const approved = { ...revision, state: "approved", decisions: [{ ...receipt, evidence: evidence(4) }] };
+  const view = { ...material, version: 3, versions: [approved], effective_revision: 1,
+    allowed_actions: ["withdraw_compliance_material"] };
+  const { model, submit, button, posts, click, text } = await mount(t, { [path]: view });
+  submit("撤回核准版", { reason: fields.reason, evidence: "撤回證據" });
+  await until(() => button("查詢原筆"));
+  assert.equal(posts[0].body.decision, "withdraw");
+  const withdrawn = { ...approved, state: "withdrawn" };
+  model[path] = { ...material, version: 4, allowed_actions: [], versions: [withdrawn] };
+  await click("查詢原筆");
+  await until(() => text().includes("已撤回"));
+  assert.equal(button("撤回核准版"), undefined);
+  assert.ok(button("查詢原筆"));
+  withdrawn.decisions = [...approved.decisions, { ...receipt, decision: "withdraw" }];
+  await click("查詢原筆");
+  await until(() => text().includes("已查到相符"));
+  assert.equal(posts.length, 1);
+});
+
+test("policy proposal requires the same service, document, actor and all three evidence references", async t => {
+  const empty = { ...line, versions: [] };
+  const view = { ...board, lines: [empty], version: 1, allowed_actions: ["propose_compliance_policy"] };
+  const { model, submit, click, posts, uploads, text, button } = await mount(t, {
+    policy: true, roles: ["compliance_reviewer"], "/policies": view,
+  });
+  const values = { summary: "修訂", applicability: "適用", impact: "制度影響", filing_note: "送件依據",
+    document: "文件", training: "訓練", filing: "回執" };
+  submit("建立制度版本並送審", values);
+  await until(() => button("查詢原筆"));
+  assert.equal(uploads.length, 3);
+  const [{ body }] = posts;
+  assert.equal(body.filing_receipt_asset_id, "asset-3");
+  const saved = { ...policy, ...body, created_by: "operator", document_evidence: evidence(1),
+    training_evidence: evidence(2), filing_receipt: evidence(3) };
+  for (const update of [{ created_by: "maker" }, { filing_receipt: null }, { training_evidence: evidence(9) }, {}]) {
+    model["/policies"] = { ...view, version: 2, lines: [{ ...line, versions: [{ ...saved, ...update }] }] };
+    await click("查詢原筆");
+    await until(() => text().includes("制度影響"));
+    if (Object.keys(update).length) assert.ok(button("查詢原筆"));
+  }
+  await until(() => text().includes("已查到相符"));
+  assert.equal(posts.length, 1);
+});
+
+test("definite rejection and failed attachment do not create an unknown business command", async t => {
+  const { model, submit, find, posts, text, uploads } = await mount(t, { upload: () => failure(503) });
+  submit("提交覆核決定", fields);
+  await until(() => text().includes("ref-503"));
+  assert.equal(posts.length, 0);
+  delete model.upload;
+  model.post = () => failure(422);
+  submit("提交覆核決定", fields);
+  await until(() => text().includes("ref-422"));
+  assert.equal(find('[data-state="unknown"]'), null);
+  model.post = () => Response.json({ ...material, version: 3, allowed_actions: [], effective_revision: 1,
+    versions: [{ ...revision, state: "approved", decisions: [{ ...receipt, evidence: evidence(3) }] }] });
+  submit("提交覆核決定", fields);
+  await until(() => text().includes("已保存法遵決定"));
+  assert.notEqual(posts[0].key, posts[1].key);
+  assert.equal(uploads.length, 3);
+});
