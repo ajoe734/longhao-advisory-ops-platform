@@ -5,7 +5,7 @@ import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
 import { CheckStatusPanel } from "./CheckStatusPanel";
 import { FetchM04Api, M04ApiError } from "./api";
 import type { AmlCase, AmlCaseInvestigation, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
-import { failedState } from "./viewState";
+import { failedState, type Conflict } from "./viewState";
 import "./styles.css";
 
 export function AmlQueueScreen({ fetcher, identity }: ScreenProps) {
@@ -59,9 +59,8 @@ type CaseCommand = {
   readonly send: () => Promise<unknown>;
 };
 
-type Conflict = { kind: "conflict"; value: Comparison; currentVersion: number; message: string };
-type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict;
-type Recovery = Conflict | { kind: "unknown"; command: CaseCommand };
+type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison>;
+type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
 
 // App retains identity objects across routes and memoizes the authorized fetcher
 // for a cookie session. No case data goes into browser storage.
@@ -71,7 +70,8 @@ function checkedCase(value: AmlCaseInvestigation, id: string, recovery?: Recover
   const original = recovery?.kind === "unknown" ? recovery.command.original : recovery?.value;
   if (value.id !== id || (original && value.tenant_id !== original.tenant_id)) return { kind: "denied" };
   if (recovery?.kind !== "conflict") return { kind: "ready", value };
-  if (!Number.isSafeInteger(value.version) || value.version < recovery.currentVersion) {
+  if (!Number.isSafeInteger(value.version) || value.version <= recovery.value.version
+    || (recovery.currentVersion !== null && value.version < recovery.currentVersion)) {
     return { ...recovery, message: "重讀尚未取得最新版本，請稍後再試。" };
   }
   const before = recovery.value;
@@ -157,7 +157,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       if (!active.current) return;
       const reason = failedState(failure, command.original);
       if (reason.kind === "conflict") {
-        reason.currentVersion = Math.max(reason.currentVersion, state.value.version, command.original.version + 1);
+        const known = Math.max(reason.currentVersion ?? 0, state.value.version);
+        reason.currentVersion = known > command.original.version ? known : null;
         remember(reason);
         setState(reason);
       } else if (reason.kind === "denied") {
@@ -223,7 +224,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     {state.kind === "conflict" ? <section className="m04-panel m04-stack">
       <h1>案件 {id}</h1>
       <div role="alert">
-        <p>原送出版本 {state.value.version}，{state.message}（目前版本：{state.currentVersion}）</p>
+        <p>原送出版本 {state.value.version}，{state.message}（目前版本：{state.currentVersion ?? "待重讀"}）</p>
         <button disabled={pending} onClick={() => void reread()}>重載並檢視差異</button>
       </div>
     </section> : <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery} onInvestigate={(kind, reason) => act("investigation", kind, reason)}

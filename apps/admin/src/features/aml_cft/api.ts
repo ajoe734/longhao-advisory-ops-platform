@@ -87,6 +87,14 @@ export class FetchM04Api implements M04Api {
         correlation_id: problem?.correlation_id ?? "unknown", retryable: false,
       });
     }
+    // A missing problem body cannot make a failed precondition safe to replay.
+    if (response.status === 412) {
+      const problem = await response.json().catch(() => null);
+      throw new M04ApiError({
+        status: 412, code: "stale_version", detail: "請重載並檢視差異。",
+        current_version: problem?.current_version, correlation_id: problem?.correlation_id ?? "unknown", retryable: false,
+      });
+    }
     const body = await response.json();
     if (!response.ok) throw new M04ApiError({ ...body, status: response.status });
     return body as T;
