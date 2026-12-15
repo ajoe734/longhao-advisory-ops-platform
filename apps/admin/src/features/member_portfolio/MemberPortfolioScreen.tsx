@@ -210,13 +210,15 @@ class ContractSession {
 
   // A previous visit or a read started before the receipt cannot establish
   // current authorization, even at the same aggregate version.
-  invalidateChecks(ids: string[]) {
+  private invalidateChecks(ids: string[], deny = false) {
     const verification = { ...this.state.verificationByContract };
+    const denied = { ...this.state.deniedByContract };
     for (const id of ids) {
       this.generations[id] = (this.generations[id] ?? 0) + 1;
       delete verification[id];
+      if (deny) denied[id] = true;
     }
-    this.patch({ verificationByContract: verification });
+    this.patch({ verificationByContract: verification, deniedByContract: denied });
   }
 
   beginVisit() {
@@ -224,17 +226,8 @@ class ContractSession {
   }
 
   expireLogin() {
-    const denied = { ...this.state.deniedByContract };
-    for (const id of Object.keys(this.generations)) {
-      this.generations[id]++;
-      denied[id] = true;
-    }
-    this.patch({ authEpoch: this.state.authEpoch + 1, verificationByContract: {}, deniedByContract: denied });
-  }
-
-  private deny(id: string) {
-    this.invalidateChecks([id]);
-    this.patch({ deniedByContract: { ...this.state.deniedByContract, [id]: true } });
+    this.invalidateChecks(Object.keys(this.generations), true);
+    this.patch({ authEpoch: this.state.authEpoch + 1 });
   }
 
   async run(api: MemberPortfolioApi, id: string, command: Mutation) {
@@ -254,7 +247,7 @@ class ContractSession {
     if (expired) this.expireLogin();
     if ((outcome.kind === "unknown" && outcome.readDenied)
         || (outcome.kind === "conflict" && [401, 403].includes(outcome.status))) {
-      this.deny(id);
+      this.invalidateChecks([id], true);
     }
     if (outcome.kind === "ok" && isWithdrawal(command)) this.invalidateChecks([id]);
     const state = this.state;
@@ -305,7 +298,7 @@ class ContractSession {
     } catch (error) {
       if (generation === this.generations[id]) {
         if (error instanceof MemberWorkspaceError && error.status === 401) this.expireLogin();
-        else if (error instanceof MemberWorkspaceError && [403, 404].includes(error.status)) this.deny(id);
+        else if (error instanceof MemberWorkspaceError && [403, 404].includes(error.status)) this.invalidateChecks([id], true);
         else this.noteAttempt(id, autoFloor ?? requiredVersion(this.state, id));
       }
       throw error;

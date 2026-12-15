@@ -2268,3 +2268,34 @@ test("R2 late successful self list cannot revive access after a report 401", asy
   assert.ok(button("重送原請求"));
   assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
 });
+
+test("R1 a late pre-receipt read cannot repair a stale post-replay check", async t => {
+  let release;
+  const s = await recovery(t, [], [lost, () => receipt(4)]);
+  await withdraw();
+  s.detail = () => new Promise(resolve => { release = resolve; });
+  await openWorkspaceDetail();
+  await click("返回契約清單");
+  s.detail = () => ok(workspace(3));
+  await click("重送原請求");
+  assert.equal(s.gets.filter(url => url === detailUrl).length, 2);
+  await act(async () => release(ok(workspace(4, WITHDRAWN))));
+  assert.match(document.body.textContent, /現況待查/);
+  assert.doesNotMatch(document.body.textContent, /已撤回資料授權/);
+  s.detail = () => ok(workspace(5));
+  await openWorkspaceDetail();
+  await click("返回契約清單");
+  assert.match(document.body.textContent, /目前已有新的授權/);
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+});
+
+test("R2 main list 401 revokes both summaries until fresh reads", async t => {
+  const s = await recovery(t, [], []);
+  s.mainRead = () => new Response(null, { status: 401 });
+  await s.remount();
+  assert.doesNotMatch(document.body.textContent, /授權第|撤回這筆授權|專屬投組可使用/);
+  s.mainRead = undefined;
+  await s.remount();
+  assert.equal(button("撤回這筆授權").disabled, false);
+  assert.deepEqual(s.posts, []);
+});
