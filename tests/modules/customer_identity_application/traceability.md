@@ -151,3 +151,30 @@ open_corrections:
 
 - `request_legendflow_correction` 仍須 staff `cms_operator`、原收件 If-Match 與 Idempotency-Key。同人同鍵同內容回原 202，異內容 409 `idempotency_conflict`。同收件尚有未結要求時移除建立動作，新鍵或另一承辦建立回 409 `correction_already_open`。沿用既有 409 problem。沒有結案命令，收到新版、工作完成、通知已送出都不結案。
 - `RegistrationCorrectionRequest` 沿用原 schema。queued 表示排隊，retry／manual_recovery 表示待查，僅 sent 且有有效 provider_reference 可顯示原通知回執，無法據此認定客戶已讀。未修改共用 OpenAPI、產生器、事件、RBAC 表或 migration。現行收件 schema 禁止額外欄位，選用的回應須待上述差異整合後才符合共用契約。
+
+### 驗證與接回位置
+
+重現版 `0e11dba5cabcaaaed744deed58facf793e7ae4c3` 的產品碼與基準相同。該版在模組內先提交契約差異，再提交 Python 和 Node 反例。修正及測試版 `6bb1e7f18984bb7f0f186096566cccc7e4285995`。最終候選另含本表，以 PR head 及同版 handoff 的完整 SHA 為準。
+
+| 情境／驗收 | 正式路徑與修正 | 重現與回歸 | 尚未涵蓋 |
+|---|---|---|---|
+| 登出後、另一位合格承辦查原 | M01 `http.py`、`service.py:get_legendflow_registration`、`repository.py:StoreState.open_corrections/correction_job_id`。App 依 `Customer360Screen` → `FetchM01Api.getLegendFlowRegistration` → `LegendFlowRegistrationReceipt` 讀同一授權快照 | 原 POST 202，worker 已有 sent 和回執，換 TestClient 後 GET 200 遺失原要求。新 `test_new_session_reads_original_worker_receipt_on_the_mounted_route` 核對 GET 與原 worker 資料相等。Node 重建 App、另一承辦登入均取回要求 ID、工作 ID 及原回執。舊多筆要求不合併 | 合成登入、程序內 StoreState，未驗正式 IdP、跨服務程序或資料庫持久化 |
+| 排隊、失聯和等待查原 | `workers/tasks/customer_identity_application/tasks.py` 的 `LegendFlowCorrectionWorker`、`TaskRunner`、`LegendFlowCorrectionPort.lookup_correction(correction_request_id) -> str 或 None`。首次派送之外，只用原 ID 查已確認回執。缺回執、逾時或租約中斷都不重送，達上限轉人工 | 原通用 runner 可領走工作，空白回執誤標成功，未知結果未受控。新 `test_ambiguous_dispatch_only_looks_up_original_job` 與耗盡測試驗原工作及派送次數。新 UI 僅暫存原命令鍵或 202 識別與時間，重查有紀錄即由伺服器取代，不從新版推斷通知完成 | lookup 僅本地 port 及合成 adapter。外部查詢能力、重試政策、人工回復流程未驗 |
+| 角色、租戶及歸屬 | 收件與更正採不同讀取範圍。接收新版時核對已驗證客戶。`api.ts:readReview` 複核每筆要求的租戶、客戶和收件 | 舊 App 未核對內層歸屬。新測試涵蓋未登入、非承辦、同 actor 撤權重播、跨租戶、同客戶不同收件、不同客戶換綁、重查撤權及三種錯置資料。拒絕後無原回執或操作 | 未驗正式 PG/RLS |
+| 併發、同鍵及失敗回滾 | `request_legendflow_correction` 在既有 `_run_command` 授權及冪等檢查後，同一交易內查未結、寫要求、工作、稽核及回應。沒有新增事件 | 原併發 202／202 → 202／409。注入稽核故障後完整快照不變。同鍵重播保留原 202，異內容 409，失效版 412。預檢遇到另一承辦已建單零 POST，競爭 409 只讀原筆並保留自己的未送出草稿 | 使用模組 InMemoryRepository 與原工作，未新增 SQL migration |
+| 新版仍待人工核對 | `domain.py:RegistrationCorrectionRequest.original_registration_version` 凍結原收件版次，與通知版次、問卷標籤分列。`types.ts:OpenCorrection` 與 `OriginalCorrection` 顯示原要求 | Q-02 到達後仍保留 Q-01 的要求與通知，核對新版只切換比較視圖，無新建、重送或結案 | 人員完成核對、補充與結案命令留原卡 |
+| 同候選驗證 | 下表列本機命令。Claude2 唯讀獨審及 GitHub bus 的同 SHA CI、merge 各自留證 | 不以本機通過推定獨審、CI 或合併 | 合併後接回 UX5-PROFILE 的 UC-01-C 與 S01.1／S01.2。完整 UC-01、Windows 實機、正式接線、operational_acceptance_sha 和 ux_v5_acceptance_report 保留 |
+
+Python 3.12.3、pytest 9.2.0、FastAPI 0.165.0、httpx 0.28.1、Node v22.23.5、npm 10.9.9、Vite 8.3.8。先執行 `npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --package-lock=false --prefer-offline`，退出 0。以下從工作樹根目錄設定 `t=tests/modules/customer_identity_application`。Python 與 Node 各自執行，表內成功結果均無 skip。Node 經 Vite 記憶體建置與 jsdom 執行正式 App，只替換 HTTP 邊界和原生視窗功能，缺套件會直接失敗。後端走組裝的 FastAPI TestClient、M01Controller 及原 worker，使用合成身分、證據和供應商。
+
+| 命令 | 實跑證據 |
+|---|---|
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q "$t/test_ux5_correction_recovery.py" --tb=short -o faulthandler_timeout=45` | `0e11dba` 退出 1，9 failed → `170fec3` 退出 0，9 passed。補歷史資料及人工回復案例後 `6bb1e7f` 退出 0，11 passed |
+| `node --test "$t/ux5-correction-recovery.test.mjs"` | `0e11dba` 退出 1，7 failed → `76405a6` 退出 0，7 passed。補失聯即時恢復及 409 競爭後 `6bb1e7f` 退出 0，9 passed |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -vv "$t/test_contract_worker_http.py" --tb=short -o faulthandler_timeout=45 --durations=5` | `2b2ddd4` 整檔退出 0，24 passed，3.41 秒。最慢 `test_wire_responses_validate_against_openapi_1_0` 2.56 秒，路由掛載 0.39 秒，清單授權 0.01 秒。逐案通過至最後一項 `test_company_rejection_keeps_the_customer_an_applicant`，沒有逾時。先前中止的實際停點無從本輪重現，未沿用舊單案結果 |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -vv "$t" --tb=short -o faulthandler_timeout=45 --durations=6` | `76405a6` 退出 1，70 passed、1 failed，失聯後查詢原筆與自動 GET 重疊。修正為自動重讀完才提供手動查詢，`2b2ddd4` 前以 `PYTHONPATH=.:apps/api/src python3 -m pytest -q "$t/test_ui_contract.py" -k 'unknown_notification or gateway_failure or queued_request' --tb=short` 驗證 3 passed、17 deselected，退出 0。`6bb1e7f` 整套退出 0，73 passed，53.30 秒 |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q qa/test_ux_v4_profile.py --tb=short -o faulthandler_timeout=60 --durations=3` | `6bb1e7f` 退出 0，13 passed，38.30 秒，其中 seeded_profile_app 初始準備 32.80 秒。使用 TestClient 的套件各有一次 Starlette/httpx 棄用警告 |
+| `npm run build --prefix apps/admin` | `6bb1e7f` 退出 0，207 modules，保留大於 500 kB 的 chunk 警告 |
+| `python3 scripts/validate_contracts.py`、`python3 scripts/check_public_repository.py` | `6bb1e7f` 皆退出 0。共用基準 240 operations、406 schemas、64 events，不涵蓋選用提案。公開倉庫檢查 1395 檔 |
+
+未啟動產品、預覽或瀏覽器測試服務、Compose，未操作外部專案或實際通知。LegendFlow 仍為 `NOT_CONNECTED`。UX5-PROFILE 的原交付、候選及驗收紀錄未變更。
