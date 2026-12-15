@@ -3069,6 +3069,7 @@ def pause_provider(
     kind: str,
     reset_seconds: int | None = None,
     identity: dict[str, Any] | None = None,
+    model: str | None = None,
 ) -> None:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     resume_at = (
@@ -3098,6 +3099,9 @@ def pause_provider(
     fingerprint = str((identity or {}).get("fingerprint") or "")
     if kind == "quota" and pool:
         entry.update({"scope": "quota_pool", "quota_pool": pool, "identity_fingerprint": fingerprint})
+        if model is not None or (identity or {}).get("provider_family") == "codex":
+            # Explicit None distinguishes an unknown launch model from a legacy pause.
+            entry["model"] = model
         registry_key = f"pool:{pool}"
     elif fingerprint:
         entry.update({"scope": "identity", "identity_fingerprint": fingerprint})
@@ -3129,6 +3133,7 @@ def maybe_pause_provider_for_terminal_failure(
             state, agent_id, reason, kind="quota",
             reset_seconds=None if infer_rejected_rate_limit_resume_at(reason) is not None else 14400,
             identity=worker.get("identity"),
+            model=codex_quota.worker_model(worker),
         )
     elif failure.get("kind") == "auth":
         pause_provider(state, agent_id, reason, kind="auth", reset_seconds=None, identity=worker.get("identity"))
@@ -5304,6 +5309,7 @@ def handle_worker_failure_signal(
             # textual hints retain the existing four-hour minimum.
             reset_seconds=None if infer_rejected_rate_limit_resume_at(failure_reason) is not None else 14400,
             identity=worker.get("identity"),
+            model=codex_quota.worker_model(worker),
         )
     if failure.get("kind") == "auth" and authorized and agent_id:
         pause_provider(

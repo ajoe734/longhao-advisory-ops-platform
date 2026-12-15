@@ -17,6 +17,21 @@ from control_plane.domain.lane_health import quota_pool_key
 from provider_permissions import _codex_home, _codex_identity
 
 
+def worker_model(worker: dict) -> str | None:
+    """Use the dispatched model, including any per-request override."""
+    command = worker.get("command")
+    if worker.get("mode") != "codex" or not isinstance(command, list):
+        return None
+    # CodexAdapter appends the prompt last. Never interpret it as an option
+    # or a model, or fill in missing evidence from potentially newer settings.
+    args = command[:-1]
+    try:
+        model = args[args.index("--model") + 1]
+    except (ValueError, IndexError):
+        return None
+    return model if isinstance(model, str) and model.strip() else None
+
+
 def has_headroom(result: dict, now: float) -> bool:
     """Unknown, stale, ambiguous or exhausted windows are not proof."""
     if result.get("ordinaryUsageAllowed") is False:
@@ -136,13 +151,18 @@ def recovered(config: dict, pause: dict, info: dict) -> bool:
     provider = config.get("providers", {}).get(agent.get("provider"), {})
     settings = provider.get("codex") or {}
     model = settings.get("model")
+    quota_scope = settings.get("quota_scope")
     ident = info.get("identity") or {}
     fingerprint = ident.get("fingerprint")
     pool = pause.get("quota_pool")
     if (not fingerprint or not model or ident.get("state") != "auth_ready"
             or ident.get("provider_family") != "codex" or info.get("selected_model") != model
             or fingerprint != pause.get("identity_fingerprint") or ident.get("quota_pool") != pool
-            or pool != quota_pool_key("codex", fingerprint, settings.get("quota_scope") or model)):
+            or pool != quota_pool_key("codex", fingerprint, quota_scope or model)):
+        return False
+    # Only legacy per-model pools can rely on the pool key alone. A fixed
+    # scope can even have the same name as the currently selected model.
+    if ("model" in pause or quota_scope) and pause.get("model") != model:
         return False
     try:
         interval = float(config.get("supervisor", {}).get("provider_capabilities_refresh_interval_seconds", 900))
