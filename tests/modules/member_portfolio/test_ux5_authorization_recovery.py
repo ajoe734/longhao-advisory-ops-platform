@@ -372,3 +372,63 @@ def test_withdrawal_replay_checks_current_ownership_before_receipt(scenario):
     assert replay.json() == first.json()
     assert s.call(MEMBER, "GET", route).body["authorization"]["scopes"] == []
     assert member_events(runtime) == events
+
+
+@pytest.mark.parametrize("operation", ["report", "withdraw", "renew"])
+def test_access_refusal_precedes_receipt_without_duplicating_history(scenario, operation, monkeypatch):
+    s, runtime, entry = scenario
+    route = workspace(entry)
+    grant = consent(s, route, s.call(MEMBER, "GET", route).etag, scopes=(ANALYSIS, REPORTING))
+    bound = bind(s, route, grant.etag, source_for(s, entry))
+    path = f"{route}/authorization"
+    etag = bound.etag
+    body = {"scopes": [], "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256}
+    if operation == "report":
+        ref = UUID(s.call(MEMBER, "GET", route).body["member_portfolio_ref"])
+        port = s.service("M02", "member_portfolio_binding")
+        decision = decision_for(s, port.lookup_binding(UUID(s.world.tenant_id), ref))
+        path = f"{route}/decisions/{decision.id}/adoption-reports"
+        body = {"adoption": "adopted", "executed_at": None}
+    elif operation == "renew":
+        etag = consent(s, route, etag, scopes=()).etag
+        body["scopes"] = [ANALYSIS]
+
+    key = auth_header(MEMBER)
+    headers = {"Authorization": key, "If-Match": etag, "Idempotency-Key": f"recovery-{operation}-001"}
+
+    def submit():
+        return s.client.post(f"/api/v1{path}", headers=headers, json=body)
+
+    first = submit()
+    assert first.status_code == 200 and first.headers["Idempotency-Replayed"] == "false"
+    snapshot = s.call(MEMBER, "GET", route).body
+    events = member_events(runtime)
+    assert len(events) == (4 if operation == "renew" else 3)
+    assert snapshot["version"] == first.json()["version"] == len(events) + 1
+    assert len(snapshot["adoption_reports"]) == int(operation == "report")
+    assert len(snapshot["authorization_history"]) == {"report": 1, "withdraw": 2, "renew": 3}[operation]
+    if operation != "report":
+        assert snapshot["authorization"]["scopes"] == body["scopes"]
+
+    principals = runtime.base_authenticator._principals
+    with monkeypatch.context() as missing:
+        missing.delitem(principals, key)
+        assert submit().status_code == 401
+    with monkeypatch.context() as restricted:
+        if operation == "withdraw":
+            restricted.setitem(principals, key, replace(principals[key], enabled=False))
+            code = "MEMBER_ACTION_FORBIDDEN"
+        else:
+            restricted.setattr(runtime.service_capabilities._authority, "rows", {})
+            code = "COMPANY_CAPABILITY_NOT_APPROVED"
+            assert s.client.get(f"/api/v1{route}", headers={"Authorization": key}).status_code == 403
+        refused = submit()
+        assert refused.status_code == 403 and refused.json()["code"] == code
+    assert member_events(runtime) == events
+    replay = submit()
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == first.json()
+    restored = s.call(MEMBER, "GET", route).body
+    for field in ("version", "authorization_history", "source_history", "adoption_reports"):
+        assert restored[field] == snapshot[field]
+    assert member_events(runtime) == events

@@ -2119,3 +2119,34 @@ for (const detail of [false, true]) test("PR163 obsolete active status after ver
   await click("重新讀取最新版本");
   assert.equal(button("重新讀取最新版本"), undefined);
 });
+
+for (const status of [401, 403]) {
+  test("PR163 initial refusal is definitive even with an empty response " + status, async t => {
+    const s = await recovery(t, [() => new Response(null, { status })], []);
+    await openWorkspaceDetail();
+    await click("送出本人回報");
+    assert.equal(button("重送原請求"), undefined);
+    assert.ok(anyAlertIncludes("無法檢視此工作區"));
+    assert.doesNotMatch(document.body.textContent, restricted);
+    await click("重試");
+    assert.equal(button("送出本人回報").disabled, false);
+    assert.equal(s.posts.length, 1);
+  });
+
+  test("PR163 detail read refusal blocks preloading after withdrawal replay " + status, async t => {
+    const s = await recovery(t, [], [lost, () => receipt(4)]);
+    s.detail = () => ok(workspace(3));
+    await openWorkspaceDetail();
+    await click("撤回資料授權");
+    s.detail = () => new Response(null, { status });
+    await click("重讀資料");
+    assert.ok(anyAlertIncludes("無法檢視此工作區"));
+    s.gets.length = 0;
+    await click("重送原請求");
+    assert.deepEqual(s.gets, []);
+    assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+    s.detail = () => ok(workspace(4, WITHDRAWN, { status: "authorization_required" }));
+    await click("重試");
+    assert.match(document.body.textContent, /尚無有效用途授權/);
+  });
+}
