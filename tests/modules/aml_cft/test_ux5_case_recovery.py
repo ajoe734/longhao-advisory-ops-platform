@@ -1,6 +1,6 @@
 """Backend invariants the UX5-AML-DEV frontend recovery (apps/admin's AmlCaseScreen
 in Screens.tsx) depends on: resubmitting an add_aml_case_action/decide_aml_case
-command with the SAME Idempotency-Key always replays the committed outcome,
+command with the SAME Idempotency-Key after evidence validation replays the committed outcome,
 even against a stale If-Match version, while a DIFFERENT key for what looks
 like the same intent is a genuinely new command with its own action record.
 History has no command key. Only the original POST receipt confirms success.
@@ -8,6 +8,7 @@ History has no command key. Only the original POST receipt confirms success.
 from uuid import uuid4
 
 from longhao_platform.synthetic_seed import onboard_customer
+from modules.aml_cft.ports import FakeEvidenceStore
 from qa.test_ux_v4_aml import auth, post_callback, scenario  # noqa: F401 (scenario is a fixture)
 
 
@@ -27,7 +28,7 @@ def _raw_post(s, persona, path, body, *, version, key):
                           headers={**auth(persona), "If-Match": f'"{version}"', "Idempotency-Key": key})
 
 
-def test_same_idempotency_key_replays_the_committed_action_even_against_a_stale_version(scenario):
+def test_same_idempotency_key_replays_the_committed_action_even_against_a_stale_version(scenario, monkeypatch):
     s, config = scenario
     case_id = _restricted_case(s, config)
     path = f"/aml/cases/{case_id}"
@@ -38,6 +39,12 @@ def test_same_idempotency_key_replays_the_committed_action_even_against_a_stale_
 
     committed = _raw_post(s, "aml-officer", f"{path}/actions", body, version=version, key=key)
     assert committed.status_code == 200 and committed.headers["ETag"] == f'"{version + 1}"'
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeEvidenceStore, "exists", lambda *_: False)
+        blocked = _raw_post(s, "aml-officer", f"{path}/actions", body, version=version, key=key)
+        assert blocked.status_code == 422 and blocked.json()["code"] == "evidence_not_found"
+        assert blocked.json()["retryable"] is False
+
 
     # This is exactly what the UI's "重送原請求" sends: it only ever has the
     # version it originally submitted, never the one the server reached.
@@ -91,7 +98,7 @@ def test_412_on_a_fresh_key_reports_the_current_version_for_comparison(scenario)
     assert stale.body["current_version"] == version + 1
 
 
-def test_decision_actions_are_recorded_under_their_own_code_alongside_investigation_actions(scenario):
+def test_decision_actions_are_recorded_under_their_own_code_alongside_investigation_actions(scenario, monkeypatch):
     s, config = scenario
     case_id = _restricted_case(s, config)
     path = f"/aml/cases/{case_id}"
@@ -109,6 +116,12 @@ def test_decision_actions_are_recorded_under_their_own_code_alongside_investigat
     assert denied.status_code == 403
     committed = _raw_post(s, "aml-supervisor", f"{path}/decision", decision_body, version=decide_version, key=decision_key)
     assert committed.status_code == 200
+    with monkeypatch.context() as patch:
+        patch.setattr(FakeEvidenceStore, "exists", lambda *_: False)
+        blocked = _raw_post(s, "aml-supervisor", f"{path}/decision", decision_body, version=decide_version, key=decision_key)
+        assert blocked.status_code == 422 and blocked.json()["code"] == "evidence_not_found"
+        assert blocked.json()["retryable"] is False
+
     changed = _raw_post(s, "aml-supervisor", f"{path}/decision", {**decision_body, "risk_level": "high"},
                         version=decide_version, key=decision_key)
     assert changed.status_code == 409 and changed.json()["code"] == "idempotency_conflict"
