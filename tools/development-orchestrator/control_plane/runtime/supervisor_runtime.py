@@ -3074,6 +3074,25 @@ def _hydrate_reason_hint_resume_at(state: dict[str, Any], agent_id: str, entry: 
     return hinted
 
 
+def _quota_pause_key(registry: dict[str, Any], entry: dict[str, Any]) -> str:
+    """Keep the original pool key for the first hold, isolate other models.
+
+    The pool still determines admission and probe throttling. Only the stored
+    failure and its retirement need a model-specific key. Reuse that key even
+    after the original hold expires, so a repeat failure updates one record.
+    """
+    pool = entry.get("quota_pool")
+    key = f"pool:{pool}"
+    if "model" not in entry:
+        return key
+    # Encode both parts unambiguously, including an unknown launch model.
+    model_key = "pool-model:" + json.dumps([pool, entry["model"]], separators=(",", ":"))
+    previous = registry.get(key)
+    if model_key in registry or (isinstance(previous, dict) and previous.get("model") != entry["model"]):
+        return model_key
+    return key
+
+
 def pause_provider(
     state: dict[str, Any],
     agent_id: str,
@@ -3109,6 +3128,7 @@ def pause_provider(
         "schema": 3,
         "lane_id": normalized,
     }
+    registry = provider_pause_registry(state)
     pool = str((identity or {}).get("quota_pool") or "")
     fingerprint = str((identity or {}).get("fingerprint") or "")
     if kind == "quota" and pool:
@@ -3120,7 +3140,7 @@ def pause_provider(
                 entry["quota_scope"] = identity["quota_scope"]
             if worker_run_id:
                 entry["worker_run_id"] = worker_run_id
-        registry_key = f"pool:{pool}"
+        registry_key = _quota_pause_key(registry, entry)
     elif fingerprint:
         entry.update({"scope": "identity", "identity_fingerprint": fingerprint})
         registry_key = f"identity:{normalized}:{fingerprint}"
@@ -3129,7 +3149,7 @@ def pause_provider(
         registry_key = normalized
     if resume_source:
         entry["resume_at_source"] = resume_source
-    provider_pause_registry(state)[registry_key] = entry
+    registry[registry_key] = entry
     console_log(
         f"{kind} pause: agent={normalized} reset_in={reset_seconds or 0}s reason={reason}",
         quiet=SUPERVISOR_LOG_QUIET,
@@ -3147,7 +3167,8 @@ def _pause_worker_quota(config: dict, state: dict, worker: dict, agent_id: str, 
         if isinstance(previous, dict):
             actual = codex_quota.effective_pause(config, previous)
             if actual.get("quota_pool") != previous.get("quota_pool"):
-                registry.setdefault(f"pool:{actual['quota_pool']}", actual)
+                registry.setdefault(_quota_pause_key(registry, actual), actual)
+                del registry[key]
     # A native rejected event supplies an authoritative reset. Other
     # textual hints retain the existing four-hour minimum.
     pause_provider(
@@ -3517,7 +3538,8 @@ def expire_provider_pauses(
             pauses.pop(pause_key, None)
             expired.append(pause_key)
             console_log(f"provider pause expired: scope={pause_key} now available", quiet=SUPERVISOR_LOG_QUIET)
-        elif (resume_at is not None and pause_key == f"pool:{entry.get('quota_pool')}"
+        elif (resume_at is not None and kind == "quota" and entry.get("scope") == "quota_pool"
+              and pause_key == _quota_pause_key(pauses, entry)
               and codex_quota.recovered(config, entry, provider_info_for_agent(config, provider_report, agent_id),
                                         request.metadata if request is not None else None)):
             result = clear_provider_pause(
