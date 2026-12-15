@@ -51,7 +51,7 @@ function AuditSession({ api }: { api: AuditApi }) {
     }, (failure: unknown) => {
       if (abort.signal.aborted) return;
       setWorkspace(undefined);
-      setWorkspaceError(failure instanceof Error && failure.message || "稽核工作區暫時無法載入。");
+      setWorkspaceError(failure instanceof Error && failure.message ? failure.message : "稽核工作區暫時無法載入。");
     });
     return () => abort.abort();
   }, [api, cursor, tick]);
@@ -66,26 +66,33 @@ function AuditSession({ api }: { api: AuditApi }) {
     }, (failure: unknown) => {
       if (abort.signal.aborted) return;
       setPlan(undefined);
-      setDetailError(failure instanceof Error && failure.message || "計畫暫時無法載入。");
+      setDetailError(failure instanceof Error && failure.message ? failure.message : "計畫暫時無法載入。");
     });
     return () => abort.abort();
   }, [api, selected, detailTick]);
 
-  const changePage = (next: string) => { setWorkspaceError(""); setWorkspace(undefined); setCursor(next); setTick((n) => n + 1); };
-  const refresh = () => {
-    changePage(cursor);
+  const select = (id: string) => {
+    setSelected(id);
     setPlan(undefined);
     setDetailError("");
     setDetailTick((n) => n + 1);
     setNotice("");
   };
-  const select = (id: string) => {
-    if (id !== selected) { setPlan(undefined); setSelected(id); }
-    setDetailError(""); setDetailTick((n) => n + 1); setNotice("");
+  const changePage = (next: string) => {
+    if (next !== cursor) select("");
+    setWorkspaceError("");
+    setWorkspace(undefined);
+    setCursor(next);
+    setTick((n) => n + 1);
+  };
+  const refresh = () => {
+    changePage(cursor);
+    select(selected);
   };
   const savedPlan = (saved: Plan) => {
     setSelected(saved.id);
     setPlan(saved);
+    setDetailError("");
     setCreating(false);
     setNotice(`已保存 ${saved.title} · ${planStates[saved.state]}`);
     setTick((n) => n + 1);
@@ -99,9 +106,10 @@ function AuditSession({ api }: { api: AuditApi }) {
   return <div className="audit-workspace">
     <section className="panel">
       <h3>年度／專案稽核</h3>
-      <button type="button" onClick={refresh}>重新載入</button>
+      {!workspaceError && <button type="button" onClick={refresh}>重新載入</button>}
       {notice && <p role="status">{notice}</p>}
-      {workspaceError ? <p role="alert">{workspaceError}</p> : !workspace ? <p role="status">載入稽核工作區中…</p> : <>
+      {workspaceError ? <p role="alert">{workspaceError} <button type="button" onClick={() => changePage(cursor)}>重新載入工作區</button></p> :
+        !workspace ? <p role="status">載入稽核工作區中…</p> : <>
         {workspace.reviewers.length > 0 &&
           <button type="button" onClick={() => setCreating((show) => !show)}>{creating ? "關閉新增計畫" : "新增稽核計畫"}</button>}
         {creating && workspace.reviewers.length > 0 && <NewPlan api={api} reviewers={workspace.reviewers} onSave={savedPlan} />}
@@ -118,8 +126,8 @@ function AuditSession({ api }: { api: AuditApi }) {
         {workspace.next_cursor && <button type="button" onClick={() => changePage(workspace.next_cursor!)}>下一頁</button>}
       </>}
     </section>
-    {detailError ? <p role="alert">{detailError}</p> :
+    {detailError ? <p role="alert">{detailError} <button type="button" onClick={() => select(selected)}>重新載入計畫</button></p> :
       plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan} /> :
-      selected && <p role="status">載入計畫中…</p>}
+      selected && workspace && <p role="status">載入計畫中…</p>}
   </div>;
 }
