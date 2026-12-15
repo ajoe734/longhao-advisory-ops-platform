@@ -2251,3 +2251,20 @@ for (const detail of [true, false]) test("R3 lost withdrawal masks input version
   await click("重送原請求");
   assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
 });
+
+test("R2 late successful self list cannot revive access after a report 401", async t => {
+  let release;
+  const s = await recovery(t, [lost, () => failed("AUTHENTICATION_REQUIRED", 401)], []);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.ownRead = () => new Promise(resolve => { release = resolve; });
+  await click("返回契約清單");
+  await click("重送原請求");
+  await act(async () => release(ok({
+    items: [{ contract_id: CONTRACT, version: 4, authorization_version: 1, scopes: AUTHORIZED.scopes }],
+    next_cursor: null, policy_version: AUTHORIZED.policy_version, policy_sha256: "b".repeat(64),
+  })));
+  assert.doesNotMatch(document.body.textContent, /授權第|撤回這筆授權|專屬投組可使用/);
+  assert.ok(button("重送原請求"));
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+});
