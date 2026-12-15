@@ -32,9 +32,11 @@ function sourceIssue(row: Receipt) {
 
 function evidence(row: Receipt) {
   return <ul>
-    <li>問卷 {row.answers_version ?? "未提供"}・{row.answer_sha256}</li>
-    {row.attachments.map(item => <li key={item.asset_id}>
-      {item.asset_id}・版本 {item.attachment_version}・{item.state === "readable" ? "可讀" : "不可讀"}・{item.sha256}
+    <li>問卷 {row.answers_version ?? "未提供"}・雜湊 {row.answer_sha256 ?? "未提供"}</li>
+    {!row.attachments.length && <li>本次未列附件</li>}
+    {!row.consents.length && <li>本次未列授權紀錄</li>}
+    {row.attachments.map(item => <li key={item.asset_id + ":" + item.attachment_version}>
+      附件 {item.asset_id}・{item.media_type}・版本 {item.attachment_version}・{item.state === "readable" ? "可讀" : "不可讀"}・{item.sha256}
     </li>)}
     {row.consents.map((item, index) => <li key={index}>
       {item.purpose}・{item.document_version}・{item.granted ? "同意" : "未同意"}
@@ -105,16 +107,22 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
 }) {
   const { review, outcome, previous, accept } = useReview(state);
   const drafts = useContext(Drafts);
-  const select = useContext(ReceiptContext)?.select;
-  const active = state.kind === "ready" && outcome?.kind !== "denied" ? state.value : null;
+  const scope = useContext(ReceiptContext);
+  const select = scope?.select;
+  const outside = state.kind === "ready" &&
+    (state.value.customer_id !== scope?.customerId || state.value.tenant_id !== scope.tenantId);
+  const active = state.kind === "ready" && !outside && outcome?.kind !== "denied" ? state.value : null;
   useLayoutEffect(() => {
     select?.(active ? { row: active, close: () => onOpenMerge(null) } : null);
     return () => select?.(null);
   }, [active, select, onOpenMerge]);
 
   if (state.kind === "loading") return <StatePanel kind="loading" title="載入網站註冊收件" />;
-  if (state.kind === "denied" || outcome?.kind === "denied") return <StatePanel kind="denied"
-    title="無權限查看此收件" reference={state.kind === "denied" ? state.correlationId ?? "契約營運" : "契約營運"} />;
+  if (outside || state.kind === "denied" || outcome?.kind === "denied") return <>
+    <StatePanel kind="denied" title="無權限查看此收件，請洽契約營運"
+      reference={state.kind === "denied" ? state.correlationId ?? "契約營運" : "契約營運"} />
+    <button type="button" onClick={onReload}>重新核對收件權限</button>
+  </>;
   if (state.kind === "error") return <StatePanel kind="failed" title={state.problem.code === "awaiting_new_version" ? "新版尚未可讀，原版已停止送出" : "收件載入失敗"} reference={state.problem.correlation_id} retry={onReload} />;
   if (state.kind === "empty") return <StatePanel kind="empty" scope={state.message} updated="未提供" clear={onReload} />;
   if (state.kind === "processing") return <StatePanel kind="pending" request={state.receiptId} owner="契約營運"
@@ -171,12 +179,12 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
       <StatePanel kind="loading" title="正在核對更正要求" />}
     {outcome && (outcome.kind === "idle" || outcome.kind === "sent") &&
       <button type="button" onClick={onReload}>查來源證據</button>}
-    {!previous && outcome?.kind === "idle" && <>
-      {receipt.duplicate_review_case_ids.length > 0 && <aside className="m01-callout" role="status">
+    {!previous && receipt.duplicate_review_case_ids.length > 0 && <aside className="m01-callout" role="status">
         <strong>身分疑似重複・身分待釐清</strong>
         <p>聯絡資料相同不足以認定本人。釐清前請停止本次新承接，依網站身分驗證程序補回證據。</p>
         {receipt.duplicate_review_case_ids.map(id => <button key={id} onClick={() => onOpenMerge(id)}>開啟合併覆核 {id}</button>)}
       </aside>}
+    {!previous && outcome?.kind === "idle" && <>
       {editable ? <CorrectionForm key={draftKey(receipt)} receipt={receipt} send={send} /> :
         !issue && <p>目前角色或收件狀態不能建立更正要求。</p>}
     </>}

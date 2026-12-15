@@ -1,4 +1,6 @@
-import React, { FormEvent, useState } from "react";
+import { type FormEvent, useState } from "react";
+import { StatePanel } from "../../shell/states";
+import { localTime } from "./viewState";
 import type { Customer, ViewState } from "./types";
 
 export interface SearchFilters { customerNumber: string; name: string; phoneTail: string; }
@@ -9,7 +11,13 @@ export function CustomerSearch({ state, onSearch, onOpen }: {
   onOpen: (customerId: string) => void;
 }) {
   const [filters, setFilters] = useState<SearchFilters>({ customerNumber: "", name: "", phoneTail: "" });
-  const submit = (event: FormEvent) => { event.preventDefault(); onSearch(filters); };
+  const retry = () => onSearch({ ...filters });
+  const clear = () => {
+    const empty = { customerNumber: "", name: "", phoneTail: "" };
+    setFilters(empty);
+    onSearch(empty);
+  };
+  const submit = (event: FormEvent) => { event.preventDefault(); retry(); };
   return <section aria-labelledby="customer-search-title" className="m01-panel">
     <h1 id="customer-search-title">客戶搜尋</h1>
     <form onSubmit={submit} className="m01-search-grid" aria-describedby="customer-search-help">
@@ -19,17 +27,21 @@ export function CustomerSearch({ state, onSearch, onOpen }: {
       <label>電話末四碼<input inputMode="numeric" maxLength={4} value={filters.phoneTail} onChange={event => setFilters({ ...filters, phoneTail: event.target.value.replace(/\D/g, "") })} /></label>
       <button type="submit">搜尋</button>
     </form>
-    <Results state={state} onOpen={onOpen} />
+    <Results state={state} onOpen={onOpen} retry={retry} clear={clear} />
   </section>;
 }
 
-function Results({ state, onOpen }: { state: ViewState<Customer[]>; onOpen: (id: string) => void }) {
-  if (state.kind === "loading") return <p role="status">載入中…</p>;
-  if (state.kind === "empty") return <p>{state.message}</p>;
-  if (state.kind === "denied") return <p role="alert">沒有權限查看搜尋結果。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
-  if (state.kind === "error") return <p role="alert">讀取失敗：{state.problem.code}（{state.problem.correlation_id}）</p>;
-  if (state.kind === "processing") return <p role="status">處理中，收據：{state.receiptId}</p>;
+function Results({ state, onOpen, retry, clear }: {
+  state: ViewState<Customer[]>; onOpen: (id: string) => void; retry: () => void; clear: () => void;
+}) {
+  if (state.kind === "loading") return <StatePanel kind="loading" title="載入客戶清單" />;
+  if (state.kind === "empty") return <StatePanel kind="empty" scope={state.message} updated="未提供" clear={clear} />;
+  if (state.kind === "denied") return <StatePanel kind="denied" title="無權限查看搜尋結果" reference={state.correlationId ?? "契約營運"} />;
+  if (state.kind === "error") return <StatePanel kind="failed" title="客戶清單載入失敗" reference={state.problem.correlation_id} retry={retry} />;
+  if (state.kind === "processing") return <StatePanel kind="pending" request={state.receiptId}
+    owner="契約營運" sent="未提供" last="未提供" next="重查清單" query={retry} />;
+  if (state.kind !== "ready") return <StatePanel kind="failed" title={state.message} reference="客戶清單" retry={retry} />;
   const rows = state.value;
   return <div className="m01-table-scroll"><table><caption>授權範圍內的客戶</caption><thead><tr><th scope="col">客戶</th><th scope="col">狀態</th><th scope="col">聯絡</th><th scope="col">更新時間</th><th scope="col">操作</th></tr></thead>
-    <tbody>{rows.map(customer => <tr key={customer.id}><th scope="row">{customer.display_name}<small>{customer.id}</small></th><td>{customer.status}</td><td>{customer.masked_email ?? customer.masked_phone ?? "未提供"}</td><td>{new Date(customer.updated_at).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}</td><td><button onClick={() => onOpen(customer.id)}>開啟</button></td></tr>)}</tbody></table></div>;
+    <tbody>{rows.map(customer => <tr key={customer.id}><th scope="row">{customer.display_name}<small>{customer.id}</small></th><td>{customer.status}</td><td>{customer.masked_email ?? customer.masked_phone ?? "未提供"}</td><td>{localTime(customer.updated_at)}</td><td><button onClick={() => onOpen(customer.id)}>開啟</button></td></tr>)}</tbody></table></div>;
 }

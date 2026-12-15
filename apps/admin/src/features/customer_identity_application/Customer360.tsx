@@ -93,6 +93,6 @@ export function Customer360({
         <SourceDetail source={active} retry={onReload} />
       </section>}
     </section>
-    <ReceiptContext.Provider value={{ receipt, select }}>{registrationPanel}</ReceiptContext.Provider>
+    <ReceiptContext.Provider value={{ customerId: customer.id, tenantId: customer.tenant_id, receipt, select }}>{registrationPanel}</ReceiptContext.Provider>
   </div>;
 }

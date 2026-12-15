@@ -96,7 +96,7 @@ const mergePath = "/api/v1/customer-merges/" + merge.id;
 const json = value => Response.json(value, { headers: { ETag: '"' + value.version + '"' } });
 const failure = status => Response.json({ status, code: "synthetic", detail: "private-detail",
   correlation_id: id(12), retryable: false }, { status });
-let beforeRead = () => {}, readStatus = 200, post = () => failure(503);
+let searchStatus = 200, beforeRead = () => {}, readStatus = 200, post = () => failure(503);
 const queue = [];
 globalThis.fetch = async (url, init) => {
   if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M01", status: "loaded" }] });
@@ -108,7 +108,7 @@ globalThis.fetch = async (url, init) => {
     return post(writes.at(-1));
   }
   reads.push(url);
-  if (url === "/api/v1/customers?limit=50") return Response.json({ items: [customer], as_of: at });
+  if (url === "/api/v1/customers?limit=50") return searchStatus !== 200 ? failure(searchStatus) : Response.json({ items: [customer], as_of: at });
   if (url === "/api/v1/customers/" + customer.id + "/360") return json({ customer, sources });
   if (url === registrationPath) await beforeRead();
   if (url === registrationPath) return readStatus !== 200 ? failure(readStatus)
@@ -449,5 +449,46 @@ def test_correction_draft_validation_cancel_and_technical_checksum_block(admin_b
     await until(() => !find('[data-state="changed"]'));
     assert.match(text(), /文件校驗不符/);
     assert.ok(!button("提出更正要求"));
+    assert.equal(writes.length, 0);
+    """)
+
+
+def test_search_recovery_and_denied_receipt_can_reauthorize_without_cross_case_results(admin_bundle):
+    run_app(r"""
+    searchStatus = 503;
+    await until(() => text().includes("synthetic") || find('[data-state="failed"]'));
+    assert.ok(find('[data-state="failed"]') && !find('[data-state="empty"]'));
+    searchStatus = 200;
+    button("重新載入").click();
+    await openCustomer();
+    readStatus = 403;
+    await lookup();
+    assert.ok(!text().includes(receipt.event_id));
+    readStatus = 200;
+    button("重新核對收件權限").click();
+    await until(() => button("提出更正要求"));
+    assert.equal(writes.length, 0);
+    """)
+
+
+def test_merge_changed_before_decision_does_not_apply_to_new_version(admin_bundle):
+    run_app(r"""
+    receipt.duplicate_review_case_ids = [merge.id];
+    await openCustomer();
+    await lookup();
+    button("開啟合併覆核 " + merge.id).click();
+    await until(() => find('input[value="approve"]'));
+    find('input[value="approve"]').click();
+    change(find('input[name="merge_reason"]'), "合成覆核依據");
+    await delay(10);
+    merge.version = 2;
+    button("送出身分判定").click();
+    await until(() => find('[data-state="changed"]'));
+    assert.equal(writes.length, 0);
+    button("比較差異").click();
+    await until(() => button("重新核對身分"));
+    button("重新核對身分").click();
+    await until(() => find('input[value="approve"]'));
+    assert.ok(!find('input[name="decision"]:checked'));
     assert.equal(writes.length, 0);
     """)

@@ -26,6 +26,8 @@ export function localTime(value?: string | null) {
 
 export type ActiveReceipt = { row: LegendFlowRegistration; close: () => void };
 export const ReceiptContext = createContext<{
+  customerId: string;
+  tenantId: string;
   receipt: ActiveReceipt | null;
   select: (receipt: ActiveReceipt | null) => void;
 } | null>(null);
