@@ -1233,3 +1233,77 @@ for (const [name, change] of [
     assert.match(view.text(), /labor-v7/);
   });
 }
+
+function guidedDrill(view) {
+  return [...view.panel().querySelectorAll("li")].find(li => li.textContent.includes("guided_member"))?.querySelector("button");
+}
+
+for (const [name, current, stale, lateFinance] of [
+  ["different document versions are valid", "otherVersion", null, false],
+  ["same amount, stale record version", "otherVersion", "records", false],
+  ["same amount, late stale finance version", "otherVersion", "economics", true],
+  ["stale numerator only", "revised", "records", false],
+  ["late stale total only", "revised", "economics", true],
+  ["stale summary only", "revised", "overview", true],
+]) {
+  test("cost snapshot: " + name, async t => {
+    const data = structuredClone(fixtures[finance.key][current]);
+    // Isolate amount conflicts by keeping labor-v7 on both sides.
+    if (stale) data[stale] = fixtures[finance.key][current === "revised" ? "otherVersion" : "original"][stale];
+    const gate = Promise.withResolvers();
+    const view = await mount(t, finance.key, async request => {
+      const url = new URL(request.url, "https://example.invalid");
+      if (url.searchParams.get("mode") !== "mock_reconciliation") return Response.json(envelope([], false));
+      if (url.pathname.endsWith("/metrics")) return Response.json(data.overview);
+      if (url.pathname.endsWith("/records")) return Response.json(data.records);
+      if (lateFinance) await gate.promise;
+      return Response.json(data.economics);
+    });
+    await view.selectMode("mock_reconciliation");
+    view.submit();
+    await until(() => guidedDrill(view) && (lateFinance || view.find(".analytics-economics table")));
+    guidedDrill(view).click();
+    if (lateFinance) await until(() => view.find(".analytics-drill tbody"));
+    gate.resolve();
+    await until(() => view.find(".analytics-economics table") &&
+      (view.find(".analytics-drill tbody") || view.text().includes("成本來源不一致")));
+    view.find(".analytics-economics summary").click();
+    assert.equal(view.requests.filter(r => r.url.includes("mock_reconciliation")).length, 3);
+    if (stale) {
+      assert.match(view.text(), /成本來源不一致/);
+      assert.equal(view.find(".analytics-drill tbody"), null);
+      assert.equal(economicCell(view, "服務貢獻", "親帶會員"), "不可計算");
+      assert.equal(economicCell(view, "已認列收入", "全體"), "5,800");
+      assert.doesNotMatch(view.text(), /156\.665 元|161\.665 元/);
+      Object.assign(data, fixtures[finance.key].revised);
+      view.button("重新核對成本").click();
+      await until(() => view.text().includes("161.665 元"));
+      guidedDrill(view).click();
+      await until(() => view.find(".analytics-drill tbody"));
+      assert.match(view.find(".analytics-drill").textContent, /323\.33 \/ 2/);
+      assert.equal(economicCell(view, "服務貢獻", "親帶會員"), "3,076.67");
+    } else {
+      assert.match(view.find(".analytics-drill").textContent, /313\.33 \/ 2.*labor-v7/);
+      assert.equal(economicCell(view, "服務貢獻", "親帶會員"), "3,086.67");
+    }
+  });
+}
+
+test("blank dataset version blocks just the affected metric and its drill until refresh", async t => {
+  const view = await serviceView(t, finance.key, data => {
+    Object.assign(data, data.original);
+    data.overview.metrics.find(m => m.id === "service_cost_per_customer").source_version = " ";
+    data.records.source_version = " ";
+  });
+  await until(() => view.find(".analytics-economics table"));
+  assert.match(view.text(), /來源版本缺漏/);
+  assert.doesNotMatch(view.text(), /156\.665 元/);
+  assert.ok(!guidedDrill(view) && !view.button("查看每戶服務成本來源"));
+  assert.ok(view.button("查看自動對帳率來源"));
+  Object.assign(view.data, fixtures[finance.key].original);
+  view.submit();
+  await until(() => view.text().includes("156.665 元"));
+  guidedDrill(view).click();
+  await until(() => view.find(".analytics-drill tbody"));
+  assert.match(view.find(".analytics-drill").textContent, /313\.33 \/ 2/);
+});

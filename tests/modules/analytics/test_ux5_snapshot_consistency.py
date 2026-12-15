@@ -9,6 +9,7 @@ ux5-snapshot-consistency.test.mjs.
 """
 from dataclasses import replace
 from datetime import timedelta
+from decimal import Decimal
 
 from qa.test_ux_v4_analytics import PATH, QUERY, auth, frozen_mock, index, read  # noqa: F401 (frozen_mock fixture)
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
@@ -158,6 +159,8 @@ def workbench_fixtures():
 
     principal = PERSONAS_BY_KEY["finance-operator"].principal()
     for name, change in {
+        "original": lambda c: c,
+        "revised": lambda c: replace(c, amount=Decimal("190"), evidence=replace(c.evidence, version="labor-v7")),
         "blankVersion": lambda c: replace(c, evidence=replace(c.evidence, version=" ")),
         "blankId": lambda c: replace(c, evidence=replace(c.evidence, id="")),
         "multiCurrency": lambda c: replace(c, currency="USD"),
