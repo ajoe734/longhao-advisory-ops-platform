@@ -1,6 +1,7 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
+import type { Review } from "./api";
 import type { LegendFlowRegistration, MergeCase, ViewState } from "./types";
 import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
 
@@ -12,9 +13,16 @@ function draftKey(customerId: string, merge: MergeCase, version = merge.version)
     merge.source_customer_id, merge.target_customer_id, version]);
 }
 
-type Submission = {
-  draft: string; merge: MergeCase; choice: Decision; receipt: LegendFlowRegistration;
-};
+type Submission = { draft: string; merge: MergeCase; choice: Decision; receipt: LegendFlowRegistration };
+// Review survives a drawer remount, but is isolated by login and customer.
+// Only the active command needs its choice. Never restore it to the form.
+const inFlight = new WeakMap<Review, Submission>();
+
+function confirmsDecision(sent: Submission, current: MergeCase) {
+  return current.version > sent.merge.version && current.reviewer_id && current.reviewer_id !== current.proposer_id
+    && draftKey(sent.receipt.customer_id, current, sent.merge.version) === sent.draft
+    && (sent.choice === "approve" ? current.status === "applied" || current.status === "approved" : current.status === "rejected");
+}
 
 function DecisionForm({ merge, decide, draft }: { merge: MergeCase; decide: Decide; draft: string }) {
   const drafts = useContext(Drafts);
@@ -72,37 +80,40 @@ export function MergeReview({ state, onDecision, onReload }: {
   const dialog = useRef<HTMLDialogElement>(null);
   const awaitingConfirmation = useRef<Submission | null>(null);
   const merge = state.kind === "ready" ? state.value : null;
-  const inScope = receipt && merge && receipt.row.tenant_id === scope.tenantId
-    && receipt.row.customer_id === scope.customerId && receipt.row.tenant_id === merge.tenant_id
+  const active = receipt && receipt.row.tenant_id === scope.tenantId && receipt.row.customer_id === scope.customerId;
+  const inScope = active && merge && receipt.row.tenant_id === merge.tenant_id
     && [merge.source_customer_id, merge.target_customer_id].includes(receipt.row.customer_id)
     && outcome?.kind !== "denied";
   const visible = inScope && receipt.row.duplicate_review_case_ids.includes(merge.id);
   useLayoutEffect(() => {
+    if (!review) return;
+    let sending = review.snapshot().kind === "sending";
+    return review.subscribe(() => {
+      const kind = review.snapshot().kind;
+      if (sending && kind === "reload") awaitingConfirmation.current = inFlight.get(review) ?? null;
+      sending = kind === "sending";
+    });
+  }, [review]);
+  useLayoutEffect(() => {
     const sent = awaitingConfirmation.current;
-    if (!sent) return;
+    if (!sent || !active || outcome?.kind === "reload") return;
     // Customer360Screen catches errors. Both 412 and success yield "reload",
     // but only success refreshes the registration as well as the case. Consume
     // this check once so a later manual lookup cannot turn a 412 into success.
-    if (!receipt || receipt.row === sent.receipt) {
-      if (receipt && ((merge && merge !== sent.merge) || state.kind === "error" || state.kind === "denied")) {
-        awaitingConfirmation.current = null;
-      }
+    if (receipt.row === sent.receipt) {
+      if (state.kind !== "loading") awaitingConfirmation.current = null;
       return;
     }
-    if (receipt.row.id !== sent.receipt.id || receipt.row.tenant_id !== sent.receipt.tenant_id
-        || receipt.row.customer_id !== sent.receipt.customer_id || scope.customerId !== receipt.row.customer_id
-        || scope.tenantId !== receipt.row.tenant_id) return;
     // The new registration can arrive first. Once it drops this case,
     // readReview no longer permits the detail GET to expose its result.
     const removed = !receipt.row.duplicate_review_case_ids.includes(sent.merge.id);
     if (!removed && state.kind === "loading") return;
     awaitingConfirmation.current = null;
-    if (removed || (inScope && merge.version > sent.merge.version && merge.reviewer_id
-        && merge.reviewer_id !== merge.proposer_id && draftKey(receipt.row.customer_id, merge, sent.merge.version) === sent.draft
-        && (sent.choice === "approve" ? merge.status === "applied" || merge.status === "approved" : merge.status === "rejected"))) {
+    if (receipt.row.id === sent.receipt.id && receipt.row.tenant_id === sent.receipt.tenant_id
+        && receipt.row.customer_id === sent.receipt.customer_id && (removed || (inScope && confirmsDecision(sent, merge)))) {
       drafts?.delete(sent.draft);
     }
-  }, [inScope, scope, receipt, merge, state.kind, drafts]);
+  }, [active, inScope, receipt, merge, state.kind, outcome, drafts]);
   useLayoutEffect(() => {
     if (visible && dialog.current && !dialog.current.open) dialog.current.showModal();
   }, [visible]);
@@ -122,18 +133,12 @@ export function MergeReview({ state, onDecision, onReload }: {
   const decide: Decide = async (choice, reason) => {
     if (!allowed || !review || previous || review.snapshot().kind !== "idle") return;
     awaitingConfirmation.current = null;
-    let posted = false;
-    const unsubscribe = review.subscribe(() => {
-      if (review.snapshot().kind === "sending") posted = true;
-    });
+    inFlight.set(review, { draft, merge, choice, receipt: receipt.row });
     try {
       await review.submit(merge, () => onDecision(choice, reason));
-      if (review.snapshot().kind === "reload") {
-        if (posted) awaitingConfirmation.current = { draft, merge, choice, receipt: receipt.row };
-        onReload();
-      }
+      if (review.snapshot().kind === "reload") onReload();
     } finally {
-      unsubscribe();
+      inFlight.delete(review);
     }
   };
   return <dialog className="m01-panel m01-drawer" aria-labelledby="merge-title" ref={dialog} onClose={receipt.close}>
