@@ -298,20 +298,22 @@ class PeopleService:
                     eligible_delegations[key] = item
         state.delegations = eligible_delegations
         expanded = state.roles | {g.details["role"] for g in (*state.grants.values(), *state.delegations.values())}
+        if SIGNING_ROLE in expanded and self._qualification_denial(state, now):
+            expanded.discard(SIGNING_ROLE)
         return expanded if state.employment == "active" else set(), state
 
     def _signing_denial(self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now, *, check_assignment=True):
         if purpose != PURPOSE or classification != CLASSIFICATION:
             return "PEOPLE_SCOPE_DENIED"
-        roles, state = self._role_state(projection, tenant, actor, now)
+        _, state = self._role_state(projection, tenant, actor, now)
         if state.employment != "active":
             return "PEOPLE_EMPLOYMENT_INACTIVE"
         grants = (*state.grants.values(), *state.delegations.values())
-        if SIGNING_ROLE not in roles or (SIGNING_ROLE not in state.roles and not any(
+        if SIGNING_ROLE not in state.roles and not any(
             change.details.get("resource_id") in {None, resource}
             and change.details["purpose"] == purpose and change.details["classification"] == classification
             for change in grants
-        )):
+        ):
             return "PEOPLE_ROLE_OUT_OF_SCOPE"
         blocked = self._qualification_denial(state, now, credential_id)
         if blocked:
