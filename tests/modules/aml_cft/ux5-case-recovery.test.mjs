@@ -591,7 +591,7 @@ test("conflict re-entry after denial never restores a previous restricted previe
   assert.match(ui.text(), /無權限/);
   assert.doesNotMatch(ui.text(), /舊預覽/);
   await returnToCase(ui);
-  assert.equal(ui.find(".m04-evidence-preview"), null);
+  assert.equal(ui.find(".m04-evidence-preview")?.textContent, undefined);
   assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
   ui.button("重載並檢視差異").click();
   await until(() => ui.text().includes("新預覽"));
@@ -622,6 +622,7 @@ for (const replay of [false, true]) {
       }
       await until(() => posts === (replay ? 2 : 1) && (ui.button("重載並檢視差異")
         || ui.button("重送原請求") || ui.button("送出調查作業")?.disabled === false));
+      await delay(20); // Allow the POST result to replace the previous controls.
       ui.button("重送原請求")?.click();
       ui.button("送出調查作業")?.click();
       await delay(20);
