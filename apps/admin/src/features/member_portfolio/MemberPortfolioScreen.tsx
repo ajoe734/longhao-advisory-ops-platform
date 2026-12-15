@@ -188,12 +188,22 @@ function WorkspaceDetail({ api, contract, onBack }: { api: MemberPortfolioApi; c
         if (error.status === 412 || error.status === 403 || error.status === 404) refresh();
       } else {
         setRetry(command);
-        setResult({ kind: "error", text: "尚無法確認儲存結果。可沿用原請求重試，或重讀資料。" });
+        setResult({ kind: "error", text: "尚無法確認儲存結果。可重送原請求查明結果；重讀資料僅更新顯示，讀取失敗或版本未變時不會解除待查。" });
       }
     } finally {
       setBusy(false);
     }
   };
+
+  // Only a verifiable newer version proves the pending command's effect; a failed
+  // reread or one that still shows the pre-command version must not clear it (a
+  // bare click on "重讀資料" is not itself an authoritative result).
+  useEffect(() => {
+    if (retry && view.kind === "ready" && view.data.version > retry.version) {
+      setRetry(undefined);
+      setResult({ kind: "ok", text: "重讀確認已有新版本，原請求結果已反映於目前資料。" });
+    }
+  }, [retry, view]);
 
   return <div className="member-workspace">
     <button onClick={onBack} className="member-back" disabled={busy}>返回契約清單</button>
@@ -201,7 +211,7 @@ function WorkspaceDetail({ api, contract, onBack }: { api: MemberPortfolioApi; c
     {result && <p role={result.kind === "error" ? "alert" : "status"}>{result.text}</p>}
     {retry && <div className="member-actions">
       <button disabled={busy} onClick={() => void execute(retry)}>重送原請求</button>
-      <button disabled={busy} onClick={() => { setRetry(undefined); setResult(undefined); refresh(); }}>重讀資料</button>
+      <button disabled={busy} onClick={refresh}>重讀資料</button>
     </div>}
     {view.kind === "loading" && <p role="status">載入工作區…</p>}
     {view.kind === "failed" && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
