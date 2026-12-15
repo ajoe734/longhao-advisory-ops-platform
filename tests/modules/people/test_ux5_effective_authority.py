@@ -8,7 +8,7 @@ import pytest
 
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import latest_event
-from longhao_platform.types import Request
+from longhao_platform.types import PlatformError, Request
 from modules.report_signature.ports import QualifiedCredential
 from qa.test_ux_v4_people import (
     SIGNER, approved, change_work, decide, frozen_report, iso, people, propose,
@@ -186,6 +186,60 @@ def test_regrant_does_not_revive_an_old_delegation(people):
     at(runtime, seed, end + 2 * TICK)
     approved(seed, "delegate", delegation, subject=PROXY)
     assert work(seed, PROXY, version)["signing_block"] is None
+
+
+def test_one_clock_tick_preserves_decision_order_not_proposal_order(people):
+    runtime, seed = people
+    version, content, _ = frozen_report(seed)
+    grant = scope(version, seed.now + timedelta(hours=1))
+    signing_ready(seed, content["credential_id"])
+    approved(seed, "grant", grant)
+    qualified_proxy(seed)
+    delegation = {**grant, "delegator_id": seed.actor(SIGNER)}
+    token = identity_request(PROXY)
+    # A request can precede the revocation even when its approval follows it.
+    pending = propose(seed, "grant", grant)
+    at(runtime, seed, seed.now + timedelta(minutes=1))
+    approved(seed, "delegate", delegation, subject=PROXY)
+    assert ROLE in runtime.authenticator.authenticate(token).roles
+    approved(seed, "revoke", {"role": ROLE})
+    assert ROLE not in runtime.authenticator.authenticate(token).roles
+    decide(seed, pending)
+    assert ROLE in runtime.authenticator.authenticate(identity_request(SIGNER)).roles
+    assert ROLE not in runtime.authenticator.authenticate(token).roles
+    with no_business_change(runtime, seed, version):
+        change_work(seed, PROXY, version, 1, "recuse", expected=(403,))
+    approved(seed, "delegate", delegation, subject=PROXY)
+    assert work(seed, PROXY, version)["signing_block"] is None
+
+
+def test_departing_supervisor_cannot_keep_using_a_resolved_principal(people):
+    runtime, seed = people
+    version, content, _ = frozen_report(seed)
+    signing_ready(seed, content["credential_id"])
+    end = seed.now + timedelta(minutes=5)
+    approved(seed, "departure", {}, subject=SUPERVISOR, effective=end)
+    token = identity_request(SUPERVISOR)
+    at(runtime, seed, end - TICK)
+    supervisor = runtime.authenticator.authenticate(token)
+    assert runtime.people.list_work(supervisor).body["items"][0]["allowed_actions"] == ["assign"]
+    body = {"action": "assign", "assignee_id": seed.actor(SIGNER), "reason": "合成改派",
+            "evidence_id": seed.asset("synthetic assignment").asset_id}
+    key = f"assignment:{uuid4()}"
+    receipt = runtime.people.change_work(supervisor, version, body, 1, key)
+    assert receipt.revision == 2
+
+    at(runtime, seed, end)
+    with no_business_change(runtime, seed, version):
+        assert not runtime.authenticator.authenticate(token).enabled
+        seed.call(SUPERVISOR, "GET", "/people/work-items", expect=(403,))
+        with pytest.raises(PlatformError) as rejected:
+            runtime.people.change_work(supervisor, version, body, 1, key)
+        assert rejected.value.status == 403
+        with pytest.raises(PlatformError) as rejected:
+            runtime.people.list_work(supervisor)
+        assert rejected.value.status == 403
+        assert work(seed, SIGNER, version)["assignee_id"] == seed.actor(SIGNER)
 
 
 def test_departure_precedes_handover_and_successor_uses_own_credential(people):
