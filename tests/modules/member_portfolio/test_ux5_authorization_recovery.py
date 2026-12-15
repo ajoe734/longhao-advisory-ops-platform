@@ -288,3 +288,58 @@ def test_withdrawal_restricts_future_use_while_authorization_and_adoption_histor
     assert after["source_history"][0]["source_snapshot_id"] == str(source.id)
     supervisor_view = s.call(SUPERVISOR, "GET", route).body
     assert supervisor_view["portfolio"] is None and supervisor_view["status"] == "authorization_required"
+
+
+def test_report_and_withdrawal_replay_independently_preserving_research(scenario, monkeypatch):
+    s, runtime, entry = scenario
+    with monkeypatch.context() as research:
+        research.setattr(synthetic_seed, "SERVICE_CODE", "RESEARCH_ACCESS")
+        independent = onboard_customer(s, seed_configuration(s), MEMBER, "合成親帶會員甲", "+886900000201")
+    assert independent["customer_id"] == entry["customer_id"]
+    entitlements = f"/customers/{entry['customer_id']}/entitlements"
+
+    def active_versions():
+        items = s.call("contract-operator", "GET", entitlements).body["items"]
+        return {item["id"]: item["version"] for item in items if item["state"] == "active"}
+
+    route = workspace(entry)
+    granted = consent(s, route, s.call(MEMBER, "GET", route).etag, scopes=(ANALYSIS, REPORTING))
+    bound = bind(s, route, granted.etag, source_for(s, entry))
+    port = s.service("M02", "member_portfolio_binding")
+    ref = UUID(s.call(MEMBER, "GET", route).body["member_portfolio_ref"])
+    tenant = UUID(s.world.tenant_id)
+    decision = decision_for(s, port.lookup_binding(tenant, ref))
+    report_path = f"{route}/decisions/{decision.id}/adoption-reports"
+    report_body = {"adoption": "adopted", "executed_at": None}
+    withdrawal_body = {"scopes": [], "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256}
+    report = s.call(MEMBER, "POST", report_path, report_body, etag=bound.etag,
+                    headers={"Idempotency-Key": "report-lost-003"})
+    before = s.call(MEMBER, "GET", route).body
+    active = active_versions()
+    assert len(active) == 2
+    assert len(before["decisions"]) == 1 and len(member_events(runtime)) == 3
+    withdrawal = s.call(MEMBER, "POST", f"{route}/authorization", withdrawal_body, etag=report.etag,
+                        headers={"Idempotency-Key": "withdraw-lost-004"})
+    assert (report.body["version"], withdrawal.body["version"]) == (4, 5)
+    assert port.lookup_binding(tenant, ref) is None
+    assert len(member_events(runtime)) == 4
+    for path, body, key, etag, original in (
+        (f"{route}/authorization", withdrawal_body, "withdraw-lost-004", report.etag, withdrawal),
+        (report_path, report_body, "report-lost-003", bound.etag, report),
+    ):
+        replay = s.client.post(f"/api/v1{path}", json=body, headers={
+            "Authorization": auth_header(MEMBER), "If-Match": etag, "Idempotency-Key": key,
+        })
+        assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+        assert replay.json() == original.body
+        assert len(member_events(runtime)) == 4
+    after = s.call(MEMBER, "GET", route).body
+    assert after["decisions"] == [] and after["authorization"]["scopes"] == []
+    assert after["source_history"] == before["source_history"]
+    assert after["adoption_reports"] == before["adoption_reports"]
+    assert active_versions() == active
+    assert s.call(MEMBER, "GET", f"/contracts/{independent['contract_id']}").body["state"] == "effective"
+    renewed = consent(s, route, withdrawal.etag, scopes=(ANALYSIS, REPORTING))
+    rebound = bind(s, route, renewed.etag, source_for(s, entry))
+    assert s.call(MEMBER, "GET", route).body["decisions"] == []
+    s.call(MEMBER, "POST", report_path, report_body, etag=rebound.etag, expect=(404,))

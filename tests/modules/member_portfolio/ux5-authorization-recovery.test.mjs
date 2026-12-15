@@ -598,13 +598,9 @@ test("a submission in flight from the withdrawal entry locks WorkspaceDetail for
   let resolveAuthorization;
   const { calls } = await setupScreen(t, {
     showWithdrawal: true,
-    // Three reads: (1) WorkspaceDetail's initial open, (2) WithdrawalPanel's
-    // own post-success verification GET (unrelated to WorkspaceDetail's own
-    // view), (3) WorkspaceDetail's own manual reread -- confirmed FIX finding:
-    // a successful command must leave every other mounted view of the same
-    // contract's STALE version locked (not immediately editable again) until
-    // it verifiably rereads a newer one, exactly the way a 412 already does.
-    detail: [() => ok(workspace(7)), () => ok(workspace(8, WITHDRAWN)), () => ok(workspace(8, WITHDRAWN))],
+    // Detail already owns the read. Its manual refresh also verifies the
+    // authorization, so the hidden list must not issue a parallel GET.
+    detail: [() => ok(workspace(7)), () => ok(workspace(8, WITHDRAWN))],
     withdrawable: [() => ok(page)],
     authorization: [() => new Promise((resolve) => { resolveAuthorization = resolve; })],
   });
@@ -632,7 +628,7 @@ test("a submission in flight from the withdrawal entry locks WorkspaceDetail for
   await until(() => button("重新讀取最新版本"));
 
   await click("重新讀取最新版本");
-  await until(() => calls.detail === 3);
+  assert.equal(calls.detail, 2);
   // The reread shows the real effect (withdrawn -- no scopes left), so
   // "撤回資料授權" itself no longer renders; "確認授權用途" always does.
   await until(() => button("確認授權用途") && !button("確認授權用途").disabled, "a verifiably newer version (8) lifts the lock");
@@ -644,10 +640,9 @@ test("a withdrawal submitted from the list resolves consistently in WorkspaceDet
   let resolveAuthorization;
   const { authorizationKeys, calls } = await setupScreen(t, {
     showWithdrawal: true,
-    // Three reads: (1) WorkspaceDetail's initial open, (2) WithdrawalPanel's own
-    // post-success verification GET (unrelated to WorkspaceDetail's own view),
-    // (3) WorkspaceDetail's own manual reread once its lock is lifted.
-    detail: [() => ok(workspace(7)), () => ok(workspace(8, WITHDRAWN)), () => ok(workspace(8, WITHDRAWN))],
+    // Detail already owns the read. Its manual refresh also verifies the
+    // authorization, so the hidden list must not issue a parallel GET.
+    detail: [() => ok(workspace(7)), () => ok(workspace(8, WITHDRAWN))],
     withdrawable: [() => ok(page), () => ok({ ...page, items: [] })],
     authorization: [() => new Promise((resolve) => { resolveAuthorization = resolve; })],
   });
@@ -667,7 +662,7 @@ test("a withdrawal submitted from the list resolves consistently in WorkspaceDet
   );
   await until(() => button("重新讀取最新版本"));
   await click("重新讀取最新版本");
-  await until(() => calls.detail === 3);
+  assert.equal(calls.detail, 2);
   await until(() => button("確認授權用途") && !button("確認授權用途").disabled, "the lock lifts in WorkspaceDetail once it verifiably rereads the newer (withdrawn) version");
   assert.equal(authorizationKeys.length, 1, "only the original command was ever sent -- WorkspaceDetail must not have minted a second one while it was locked");
 });
