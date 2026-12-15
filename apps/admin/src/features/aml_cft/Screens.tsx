@@ -62,14 +62,14 @@ type CaseCommand = {
 
 function matchesReceipt(command: CaseCommand, receipt: AmlCase | BusinessClearance) {
   const original = command.original;
-  if (!receipt?.id || receipt.tenant_id !== original.tenant_id
+  if (typeof receipt?.id !== "string" || !receipt.id || receipt.tenant_id !== original.tenant_id
+    || receipt.application_id !== original.application_id || receipt.customer_id !== original.customer_id
     || !Number.isSafeInteger(receipt.version) || receipt.version < 1) return false;
   if (command.operation === "add_aml_case_action") {
     // The action response may omit every investigation detail.
     return receipt.id === original.id && receipt.version > original.version && "state" in receipt;
   }
-  return "decision" in receipt && receipt.application_id === original.application_id
-    && receipt.customer_id === original.customer_id;
+  return "decision" in receipt && ["pending", "approved", "denied", "expired"].includes(receipt.decision);
 }
 
 function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
@@ -79,7 +79,7 @@ function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
 }
 
 type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
-type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting" }
+type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting"; value: CaseVersion }
   | { kind: "incomplete"; value: CaseVersion };
 type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
 type CaseMemory = { tenant?: string; floor: number; recovery?: Recovery };
@@ -96,9 +96,9 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
   // A case with no restricted references needs no previews. Never substitute
   // empty history or reuse previously authorized evidence for a partial GET.
   const { actions, screenings, third_party_payments, tenant_id, version } = snapshot;
-  const previews = snapshot.evidence_previews ?? (snapshot.restricted_evidence_ids.length === 0 ? [] : undefined);
+  const previews = snapshot.evidence_previews ?? (snapshot.restricted_evidence_ids?.length === 0 ? [] : undefined);
   if (!Array.isArray(actions) || !Array.isArray(screenings) || !Array.isArray(third_party_payments)
-    || !Array.isArray(previews)) {
+    || !Array.isArray(snapshot.allowed_actions) || !Array.isArray(snapshot.restricted_evidence_ids) || !Array.isArray(previews)) {
     return { kind: "incomplete", value: { tenant_id, version } };
   }
   const value: AmlCaseInvestigation = {
@@ -107,7 +107,7 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
   };
   // An authorized lookup of the original key remains possible on a lagging read.
   if (recovery?.kind === "unknown") return { kind: "ready", value };
-  if (!recovery) return version < floor ? { kind: "waiting" } : { kind: "ready", value };
+  if (!recovery) return version < floor ? { kind: "waiting", value: { tenant_id, version } } : { kind: "ready", value };
   if (version <= recovery.value.version || version < floor) {
     return { ...recovery, currentVersion: floor > recovery.value.version ? floor : null,
       message: "重讀尚未取得最新版本，請稍後再試。" };
@@ -160,7 +160,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
   }, [memory]);
   useLayoutEffect(() => {
-    if (state.kind === "ready" || state.kind === "stale" || state.kind === "incomplete") {
+    if (state.kind === "ready" || state.kind === "stale" || state.kind === "waiting" || state.kind === "incomplete") {
       memory.tenant = state.value.tenant_id;
       noteVersion(state.value.version);
     }
@@ -182,7 +182,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       const next = checkedCase(value, id, memory);
       setState(next);
       if (next.kind === "ready" && recovery.kind === "unknown" && canReplay(next.value, recovery.command)) {
-        setMessage("原請求結果仍未確認，待查。可沿用原請求重送，或稍後再查。");
+        setMessage("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
       }
     } catch (failure) {
       const reason = recovery.kind === "conflict" ? failedState(failure, recovery.value) : failedState(failure);
@@ -234,7 +234,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       } else if (retry || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
         // Evidence validation precedes receipt lookup, so a rejected replay
         // cannot establish that the original request failed.
-        setMessage("結果尚未確認，原請求待查。可沿用原請求重送，或查原案件核對處理紀錄。");
+        setMessage("原請求待查，結果尚未確認。可沿用原請求重送，或查原案件核對處理紀錄。");
       } else {
         remember();
         setError(describe(failure));

@@ -1153,7 +1153,6 @@ for (const review of [false, true]) {
   }
 
   for (const field of ["tenant_id", "application_id", "customer_id", "id", "version"]) {
-    if (!review && ["application_id", "customer_id"].includes(field)) continue;
     test(`unverified direct receipt ${field}, review=${review}`, async t => {
       const bad = { ...receipt(), [field]: ["id", "version"].includes(field) ? undefined : "PRIVATE" };
       const ui = await open(t, readCase, n => n === 1
@@ -1170,7 +1169,8 @@ for (const review of [false, true]) {
 
   for (const mode of ["other case", "correct", "lost", "403"]) {
     test(`review matrix receipt ${mode}, review=${review}`, async t => {
-      const other = { ...receipt(), id: "case-2", application_id: "PRIVATE-B", customer_id: "customer-2" };
+      const other = review ? { ...receipt(), id: "clearance-2", application_id: "PRIVATE-B", customer_id: "customer-2" }
+        : { ...receipt(), id: "case-2", evidence_previews: [{ asset_id: "restricted-ref", text: "PRIVATE-B" }] };
       const ui = await open(t, readCase, n => {
         if (n === 1 || mode === "lost") return lost();
         if (mode === "403") return problem(403);
