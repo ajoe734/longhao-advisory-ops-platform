@@ -123,18 +123,17 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   );
   // Commit version hints only from live reads. A GET 412 can raise the
   // comparison floor, but cannot supply a snapshot for confirmation.
-  useLayoutEffect(() => {
-    if (!recovery) return;
-    let version: number | null | undefined;
-    if (state.kind === "ready" || state.kind === "stale") version = state.value.version;
-    else if (recovery.kind === "conflict") {
-      if (state.kind === "error" && state.problem.status === 412) version = state.problem.current_version;
-      if (state.kind === "conflict") version = state.currentVersion;
-    }
-    if (typeof version === "number" && Number.isSafeInteger(version) && version > (recovery.currentVersion ?? 0)) {
+  const noteVersion = useCallback((version?: number | null) => {
+    if (recovery && typeof version === "number" && Number.isSafeInteger(version)
+      && version > (recovery.currentVersion ?? 0)) {
       remember({ ...recovery, currentVersion: version });
     }
-  }, [state, recovery, remember]);
+  }, [recovery, remember]);
+  useLayoutEffect(() => {
+    if (state.kind === "ready" || state.kind === "stale") noteVersion(state.value.version);
+    if (state.kind === "error" && state.problem.status === 412) noteVersion(state.problem.current_version);
+    if (state.kind === "conflict") noteVersion(state.currentVersion);
+  }, [state, noteVersion]);
   const retry = state.kind === "ready" && recovery?.kind === "unknown" ? recovery.command : null;
   const replayAllowed = state.kind === "ready" && retry && canReplay(state.value, retry);
   // GET has no command identifier. Even matching history cannot release the key.
@@ -153,6 +152,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     } catch (failure) {
       const reason = recovery.kind === "conflict" ? failedState(failure, recovery.value) : failedState(failure);
       if (reason.kind === "denied") return setState(reason);
+      if (reason.kind === "error" && reason.problem.status === 412) noteVersion(reason.problem.current_version);
       if (reason.kind === "conflict" && recovery.kind === "conflict") {
         const known = Math.max(reason.currentVersion ?? 0, recovery.currentVersion ?? 0);
         setState({ ...recovery, currentVersion: known > recovery.value.version ? known : null });
