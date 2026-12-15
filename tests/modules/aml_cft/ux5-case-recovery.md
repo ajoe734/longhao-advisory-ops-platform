@@ -4,6 +4,28 @@
 
 ## PR #159 獨審退修與本輪驗證
 
+### 第七輪，回執歸屬、已知版本與待查提示
+
+Codex 獨審 PR #159，退回 `88e6935defea38ebc569d436d092436823301842`，generation `ed29b76488434caabc0a5cad330aba14`。原分支 `codex2/ux5-aml-dev` 的 merge base 為 `4fa14736e32f7537b57f834c35e5d3409b93de8e`，包含 `e30995121f12a34a587e9f1f2928d035939f2f3d`。實作與測試 HEAD 為 `623a47fe655a91bea9a31e31ef6ad9e194378226`。其後只提交本文件，最終候選完整 SHA 由該提交的 `git rev-parse HEAD` 及 handoff 記錄。未重寫歷史或同步無衝突的其他模組。
+
+沿用 `ux5-case-recovery.test.mjs` 以 Vite 記憶體打包 main.tsx，jsdom 實掛 App → UI-10 → AmlCaseScreen，僅替換 HTTP。兩角色以合成承辦 v3 移交、主管 v4 退回為主，驗證 DOM、實際上傳數、POST、If-Match、同鍵及 body。修前測試錨點 `229f9dc0b275abee4f4b1da07ee63c75b9989b24` 的產品碼與退回 SHA 相同。首個測試錨點的調查回執引用區域外 snapshot，修正後才採計。下表修前與修後均跑完整 Node 命令。
+
+| 觸發與原始碼 | 修前 | 修後 |
+| --- | --- | --- |
+| 失聯 → 查 A v6 → 原鍵收到 B 的 200。Screens.tsx 的 act 固定原案、租戶、申請及客戶。submit 共用 matchesReceipt 再處理 ETag、解除原鍵。依 api/openapi.yaml 的 AmlCase、BusinessClearance 與 service.py 的兩個 POST 結果 | 兩角色都能再送第三筆 POST | 錯配仍待查，沒有 B 內容、換鍵或第二次上傳。正確無 ETag 回執可恢復。調查可省明細，核決不用 clearance 版號。另測首送錯租戶、錯申請、錯客戶、缺 id 或 version 與不可信 ETag |
+| 初讀 GET 412 v6、確認衝突 v6 後往返、原鍵成功讀 v6 後往返。checkedCase、noteVersion、remember 和 act | 兩角色各三條低版路徑都能新增上傳 | CaseMemory 依 App 身分與案件保留租戶及單調版號。清除 recovery 僅結束原命令或比較。低版無新上傳、POST 或確認，完整 v6 可送 If-Match 6。授權仍有效時保留原鍵重播。重試、重掛、手動及自動 GET 共用檢查，錯案、錯租戶、撤權、身分切換、遲到 412 和缺明細均有對照 |
+| 首送及查原仍未知。Screens.tsx 的 submit、reread 及狀態列 | 四例帶「操作失敗」 | 待查以 status 呈現。讀取失敗以 alert 提示並保留待查。首送明確 422 仍交共用 ActionError。重播 422 不足以判斷原命令。未改共用元件 |
+| Foundation 工作佇列精簡 GET 無歸屬欄位 | 中間版 fca9e2e 過度阻擋，建置後 94 過、3 敗 | 無受限明細的精簡資料保留唯讀標題及停用控制項，補齊前不可送出或上傳。新增兩角色測試。Foundation 97 過 |
+
+| 命令與版本 | 實跑結果 |
+| --- | --- |
+| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 229f9dc 共 118 例，106 過、12 敗、0 跳過，exit 1。新增 review matrix 32 過、12 敗。623a47f 共 130 過，含原 74、矩陣 44、首送 10、唯讀 2，0 敗、0 跳過，exit 0 |
+| `npm run build --prefix apps/admin` 後 `node --test apps/admin/tests/foundation.test.mjs` | 623a47f 兩者 exit 0，97 過、0 敗、0 跳過。Vite 主檔 787.32 kB 警告。先前未建置就讀 dist/index.html 造成 96 個 ENOENT，已依序重跑 |
+| `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider tests/modules/aml_cft/ qa/test_ux_v4_aml.py` | 預設收集將 qa/conftest.py 當作 AML 的 conftest，三個 import error，exit 2。append 模式路徑衝突 exit 4。fca9e2e 分開執行 54 和 4 過，交換兩路徑合跑 58 過，均 exit 0、0 跳過。623a47f 先 `export PYTEST_ADDOPTS='--import-mode=importlib -o pythonpath=tests/modules/aml_cft'` 再用表列原順序合跑 58 過、0 敗、0 跳過，exit 0。Starlette TestClient 棄用警告 |
+| `git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD` 及 `git grep -nE 'matchesReceipt|作業已記錄|noteVersion|setError|memory.recovery' -- apps/admin/src/features/aml_cft/Screens.tsx` | exit 0。唯一成功訊息在回執核對之後。已移除只取 version 的回執型別、sessions 刪除及未知交 setError 的舊入口 |
+
+本輪只改 Screens.tsx、tests/modules/aml_cft 下的本文件與 Node 測試。前輪 api.ts、viewState.ts、test_ux5_case_recovery.py 隨完整候選回歸。TestClient 涵蓋同鍵調查與核決去重、雙人核決、業務摘要隔離及新鍵重複風險。沒有共享契約、事件、migration 或正式設定變更。未跑 PG、瀏覽器實機或外部申報。母卡 UX5-AML 保留完整 UC-17、政策和外部驗收。Codex 獨審及 CI 待新候選，舊 run 49560203288 不採計。
+
 ### 2026-12-15 第六組觸發條件，GET 200 省略明細
 
 Codex 獨審 PR #159 退回 `39f29a6f26d7098559117bd370f0be5785792b2a`，generation `fe7aca619b034632b6d57222a81a874b`。分支 `codex2/ux5-aml-dev`，merge base `4fa14736e32f7537b57f834c35e5d3409b93de8e` 含 e309951。修前只補測試至 `d4cfb747a1123ab0787ef4d0b9e18467f3b84acd`、`d967879391887e5d7d453aaa6e7f9185138643bc`。修正 `cd11880f5f4d2a3a281e1710f369e27f9f5741e3`，補初讀、重掛與首送對照至 `b631a44b4b398742e9c4a9089717e24e9c4a3f33`。工作佇列相容修正 `72ef67db5fb3fcec81afbc863c0318ddca467e13`，其後僅本文件，最終 SHA 與同版重跑結果見 handoff。
