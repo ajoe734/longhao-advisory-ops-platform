@@ -859,3 +859,91 @@ test("submitting a narrower period that legitimately has no automatic-reconcilia
   await until(() => text().includes("這個期間沒有可檢視的來源紀錄"));
   assert.ok(!find('[role="alert"]'), "an honestly empty reread recovers without a leftover alert");
 });
+
+function costStatement(version, variant) {
+  const data = economics({ metricVersion: version });
+  const source = id => ({ module: "MOCK", resource: "cost", id, version: "v1", link: null,
+    at: "2026-11-28T10:00:00Z" });
+  data.consolidated.recognized = "5800";
+  data.entries = [{ kind: "recognized", chain: "guided_member", amount: "5800", source: source("ledger") }];
+  data.total_cost = "800.01";
+  data.contribution = "4999.99";
+  data.chains = ["guided_member", "online_model", "standard_advisory"].map(id =>
+    chain(id, { total_cost: "266.67", contribution: "1666.66" }));
+  for (const category of COST_CATEGORIES) {
+    if (variant === "missing" && category === "labor") {
+      data.gaps.push("五類必要成本尚未完整歸集。");
+      continue;
+    }
+    const amount = category === "labor" ? "160.01" : "160";
+    data.cost_totals[category] = amount;
+    data.allocations.push({ category, source_cost: amount, shares: [], source: source(category) });
+  }
+  if (variant === "entries" || variant === "allocations") {
+    const row = variant === "entries" ? data.entries[0] : data.allocations.find(a => a.category === "labor");
+    row.source = { ...row.source, id: "future-source", at: "2026-12-13T01:00:00Z" };
+  }
+  if (variant === "snapshot") data.period.as_of = STALE_AS_OF;
+  return Response.json(data);
+}
+
+async function costView(t, responses, authorized = true) {
+  let generation = 1;
+  const calls = [];
+  const view = await mount(t, "finance-operator", request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.pathname.endsWith("/metrics")) {
+      const cost = metric({ id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD",
+        state: "segmented", value: null, groups: [{ key: "guided_member", state: "complete",
+          value: "153.33", denominator: "2", observations: 2, pending: 0, gaps: [] }] });
+      return Response.json(envelope([cost], authorized, { metricVersion: "ux4-kpi-v" + ++generation }));
+    }
+    if (!url.pathname.endsWith("/service-economics")) return problem(404);
+    calls.push(url.search);
+    const response = responses.shift();
+    return typeof response === "function" ? response("ux4-kpi-v" + generation) : response;
+  });
+  await until(() => view.text().includes("ux4-kpi-v2"));
+  return { ...view, calls };
+}
+
+test("same URL refresh drops v2 costs before v3 missing labor arrives", async t => {
+  const pending = Promise.withResolvers();
+  const { text, submit, calls, find } = await costView(t, [costStatement, pending.promise]);
+  await until(() => text().includes("4,999.99"));
+  assert.match(text(), /153\.33 元/);
+  submit();
+  await until(() => calls.length === 2 && text().includes("ux4-kpi-v3"));
+  assert.equal(calls[0], calls[1]);
+  assert.doesNotMatch(text(), /4,999.99|153\.33 元|266\.67|1,666\.66/);
+  assert.ok(find('[role="status"]'));
+  pending.resolve(costStatement("ux4-kpi-v3", "missing"));
+  await until(() => text().includes("5,800"));
+  assert.doesNotMatch(text(), /4,999.99|153\.33 元|266\.67|1,666\.66/);
+});
+
+test("complete state cannot override missing labor for totals and chains", async t => {
+  const { text } = await costView(t, [v => costStatement(v, "missing")]);
+  await until(() => text().includes("5,800"));
+  assert.doesNotMatch(text(), /800\.01|4,999\.99|153\.33 元|266\.67|1,666\.66/);
+});
+
+test("no economics authorization sends no cost request", async t => {
+  const { calls, text } = await costView(t, [], false);
+  assert.match(text(), /權限不足/);
+  assert.doesNotMatch(text(), /153\.33 元/);
+  assert.equal(calls.length, 0);
+});
+
+for (const variant of [503, 403, "snapshot", "entries", "allocations"]) {
+  test("unverified costs stay hidden and recover after " + variant, async t => {
+    const { text, find } = await costView(t, [v => typeof variant === "number" ? problem(variant) : costStatement(v, variant), costStatement]);
+    await until(() => find('[role="alert"]') || find(".analytics-economics"));
+    assert.doesNotMatch(text(), /future-source|4,999\.99|153\.33 元/);
+    assert.match(find('[role="alert"]').textContent, variant === 403 ? /無權/ : variant === 503 ? /synthetic-503/ : /快照/);
+    find('[role="alert"] button').click();
+    await until(() => text().includes("4,999.99"));
+    assert.match(text(), /153\.33 元/);
+    assert.match(find(".analytics-economics details").textContent, /ledger.*labor/);
+  });
+}
