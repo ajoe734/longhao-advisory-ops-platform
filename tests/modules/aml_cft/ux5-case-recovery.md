@@ -4,6 +4,23 @@
 
 ## PR #159 獨審退修與本輪驗證
 
+### 第九輪，撤權後查到舊版
+
+Codex 獨審 PR #159 退回 `ea862cfcb4f5702a5f8ab5c27d9ec4e6bc1e9738`，generation `3a159ee2e4674c7998f2b28af3302e55`。分支 `codex2/ux5-aml-dev` 與 origin/dev 的 merge base 為 `4fa14736e32f7537b57f834c35e5d3409b93de8e`，含 `e30995121f12a34a587e9f1f2928d035939f2f3d`。本輪程式與測試 HEAD 為 `248c645c8a7cff42bcf88246fc35f0d79db5e9fa`。其後僅補本文件，最終候選完整 SHA 記於 handoff。
+
+| 觸發與驗收 | 正式路徑與修正 | 重現及結果 |
+| --- | --- | --- |
+| 承辦移交、主管退回補正失聯，同身分新讀撤權，再手動查原或切案返回舊版。新讀含或省略 actions | `apps/admin/src/features/aml_cft/Screens.tsx` 的 checkedCase 保留 allowed_actions，AmlCaseScreen 的 layout effect 在同身分同案 CaseMemory 記錄授權及版號。缺明細只能收緊權限。按鈕和 submit 共用 replayAllowed，低版無法單獨放行。 | `tests/modules/aml_cft/ux5-case-recovery.test.mjs` 的 revoked before stale read 八例原本各多一筆 POST。修後保持一次上傳、一次 POST，待查可用，斷網亦無重送。完整同版重新授權後可重播，核對 URL、原鍵、本文與 If-Match。 |
+| v3 失聯，GET 412 提示 v6，v5 撤權，再讀 v3 | 412 只提高版本下限。明細完整或缺 actions 的 v5 都可收緊 v3 權限，不能恢復權限。 | 首修後追加 authority between 兩例仍各多一次 POST。分開比對授權版號後皆阻擋，完整 v6 重授權後原鍵成功。 |
+
+Node 22.23.5，Vite 記憶體打包 main.tsx → App → AmlCaseScreen，jsdom 操作正式畫面。HTTP 邊界模擬身分、上傳、回執及讀取順序。共用依賴缺 jsdom，首次載入 exit 1 不計重現。沿用 `export NODE_PATH=/tmp/ux5-89339593/node_modules`，foundation 執行時暫連 apps/node_modules 至同一位置。
+
+- 測試提交 `7b88b020e6fd42dd77fea1dc906712c9921e6182` 先跑八例全敗。首修 `106b6d6fed91e6a3feb99db46304a5031885fff2` 窄測 18 過。補斷網後 `69222f3ae2c6a39f0168867b648bf2a0843648fb` 原 158 例過。新增 412 序列 `d20765eecbb46a5aafd036a03310b1394160bfa8` 兩例失敗。修後 `node --test --test-name-pattern='authority between|unknown GET floor|revoked before stale read' tests/modules/aml_cft/ux5-case-recovery.test.mjs` 15 過，exit 0。
+- 用 `git archive ea862cfcb4f5702a5f8ab5c27d9ec4e6bc1e9738 apps/admin` 解至隔離目錄，連結相同依賴，放入修正版同路徑測試，執行 `node --test --test-name-pattern='revoked before stale read|authority between' tests/modules/aml_cft/ux5-case-recovery.test.mjs`，0 過、10 敗、0 跳過，均為案件 POST 次數 2 ≠ 1，exit 1。
+- 修正版下列命令均 exit 0，三套測試零失敗、零跳過。`node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` 160 過，包含未撤權低版、結案原鍵、412 比較、跨案件及身分遲到隔離。`npm run build --prefix apps/admin && node --test apps/admin/tests/foundation.test.mjs` 建置成功、97 過，Vite 主檔 788.79 kB 警告。`PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src /tmp/ux4d5-venv/bin/python -m pytest -q -p no:cacheprovider --import-mode=importlib -o pythonpath=tests/modules/aml_cft tests/modules/aml_cft/ qa/test_ux_v4_aml.py` 59 過，含回執去重、雙人核決及中性摘要隔離，OpenTelemetry 與 Starlette 各一項棄用警告。`git diff --check 4fa14736e32f7537b57f834c35e5d3409b93de8e...HEAD` 通過。
+
+本輪未改 API、事件、資料庫或視覺設計，無 migration。新 SHA 另交 Codex 獨審與 hosted CI。PG、實機、外部驗收未跑，合併後接回 UX5-AML 的 UI-10，母卡保留完整 UC、政策與外部驗收。
+
 ### 第八輪，同案回執與待查時的舊資料
 
 Codex 獨審 PR #159 退回 `2433e251b0d709932db6347ad67914de3ed19744`，generation `b980b0d8ecb34540b9983ba1fa685c32`。分支 `codex2/ux5-aml-dev` 與 origin/dev 的 merge base 為 `4fa14736e32f7537b57f834c35e5d3409b93de8e`，包含 `e30995121f12a34a587e9f1f2928d035939f2f3d`。修正版程式及測試為 `047bf9c3a15d63f33bd56ae23e14200136e97e95`。其後只更新本文件，最終 SHA 見本節提交與 handoff。
