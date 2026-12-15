@@ -34,12 +34,16 @@ const delivery = {
   label: "合成交付", roles: ["delivery_operator"], authorization: "synthetic-delivery",
 };
 
-// AnalyticsWorkbench's own default filters (`initialFilters()`) resolve to the current Asia/Taipei
-// month using the real wall clock, not a harness-injected one — jsdom's `Date`/`Intl` reflect the
-// same host clock as this Node process, so recomputing the identical algorithm here tracks the
-// default request period exactly, on whatever day the suite actually runs (including a run that
-// straddles into 2027-01). A fixture that hardcoded one calendar month instead would fail every
-// `/metrics` request's default-period assertion the moment the suite runs in a different month.
+// Pin only the implicit "today" used by initialFilters and the fixture in both realms.
+// Explicit dates still go through the real Taipei timezone formatter.
+function setCalendar(realm) {
+  if (!process.env.ANALYTICS_TODAY) return;
+  const now = Date.parse(process.env.ANALYTICS_TODAY + "T04:00:00Z");
+  const proto = realm.Intl.DateTimeFormat.prototype;
+  const original = proto.formatToParts;
+  proto.formatToParts = function (date = now) { return original.call(this, date); };
+}
+setCalendar(globalThis);
 function currentModulePeriod() {
   const parts = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Taipei", year: "numeric", month: "numeric" }).formatToParts();
   const year = Number(parts.find(({ type }) => type === "year")?.value);
@@ -50,16 +54,11 @@ function currentModulePeriod() {
   };
 }
 const DEFAULT_PERIOD = currentModulePeriod();
-const BASE_AS_OF = "2026-12-12T10:20:00Z";
+const BASE_AS_OF = DEFAULT_PERIOD.start.slice(0, 8) + "12T10:20:00Z";
+const DECEMBER_AS_OF = "2026-12-12T10:20:00Z";
 // An earlier snapshot time than BASE_AS_OF, used to model a drill-down taken out under a stale
 // snapshot that a later date change or same-filter refresh must discard.
 const STALE_AS_OF = "2026-12-02T02:30:00Z";
-// For the one test that deliberately leaves the period at its dynamic default and only changes
-// the snapshot itself: two as_of timestamps that stay inside DEFAULT_PERIOD regardless of which
-// real month the suite runs in (unlike BASE_AS_OF/STALE_AS_OF, which are fixed to 2026-12 and are
-// only valid alongside an explicitly fixed period). DrillRecords now checks that every record it
-// renders actually falls inside the queried period (domain.py's Period.contains), so a record
-// fixture's `at` must track whichever period it is claimed to belong to.
 const DEFAULT_PERIOD_STALE_AS_OF = `${DEFAULT_PERIOD.start}T02:30:00Z`;
 const DEFAULT_PERIOD_FRESH_AS_OF = `${DEFAULT_PERIOD.start}T10:20:00Z`;
 const FLOW_KINDS = ["receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid"];
@@ -170,6 +169,7 @@ async function mount(t, identityKey, respond) {
       throw new window.Error(error instanceof Error ? error.message : String(error));
     }
   };
+  setCalendar(window);
   window.eval(script);
   const panel = () => window.document.querySelector('[aria-label="經營分析與單位服務經濟"]');
   await until(panel);
@@ -488,10 +488,11 @@ test("a partial group discloses its own observed/pending counts and is marked ob
   });
   const { text } = await mount(t, "finance-operator", request => {
     const url = new URL(request.url, "https://example.invalid");
-    if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([upgradeMetric, costMetric], false));
+    if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([upgradeMetric, costMetric], true));
+    if (url.pathname.endsWith("/service-economics")) return costStatement("mv-test-1");
     return problem(404);
   });
-  await until(() => text().includes("同來源升級率"));
+  await until(() => text().includes("三條服務鏈的收入與成本"));
   const s03Index = text().indexOf("S03");
   const s04Index = text().indexOf("S04");
   const s03Segment = text().slice(s03Index, s04Index);
@@ -540,6 +541,17 @@ test("a drill-down into one group that answers with another group's records is r
   assert.deepEqual(seenGroups, ["guided_member", "guided_member"], "the drill request itself must always ask for the selected group");
 });
 
+function assertFreshDrill(find) {
+  const drill = find(".analytics-drill");
+  assert.match(drill.textContent, /共 3 筆授權紀錄/);
+  const sources = [...drill.querySelectorAll("tbody li")];
+  assert.equal(sources.length, 3);
+  sources.forEach((row, i) => {
+    assert.equal(row.querySelector("code").textContent, "automatic_reconciliation_rate-rec-" + i);
+    assert.match(row.textContent, / · v2$/);
+  });
+}
+
 test("changing the date while a drill is pending discards the stale drill, and the refreshed snapshot's own drill reflects the new source version and count", async t => {
   const pending = {};
   let metricsCalls = 0;
@@ -547,14 +559,14 @@ test("changing the date while a drill is pending discards the stale drill, and t
     const url = new URL(request.url, "https://example.invalid");
     if (url.pathname === "/api/v1/analytics/metrics") {
       metricsCalls += 1;
-      if (metricsCalls === 1) return Response.json(envelope([metricA], false, { period: { as_of: STALE_AS_OF } }));
+      if (metricsCalls === 1) return Response.json(envelope([metricA], false, { period: { as_of: DEFAULT_PERIOD_STALE_AS_OF } }));
       // A genuinely different, later period answered by a newer snapshot with its own
-      // metric_version and source_version. The new period must legitimately contain BASE_AS_OF
+      // metric_version and source_version. The new period must legitimately contain DECEMBER_AS_OF
       // (and the records below, which carry that same timestamp) under the real Period.contains
       // rule (domain.py:110-111) -- a period starting after the records' own timestamp would make
       // this fixture internally inconsistent now that DrillRecords checks exactly that.
       return Response.json(envelope([metricARefreshed], false, {
-        period: { start: "2026-12-02", end: "2027-01-02", as_of: BASE_AS_OF }, metricVersion: "mv-test-2",
+        period: { start: "2026-12-02", end: "2027-01-02", as_of: DECEMBER_AS_OF }, metricVersion: "mv-test-2",
       }));
     }
     if (url.pathname.endsWith("/records")) {
@@ -565,7 +577,7 @@ test("changing the date while a drill is pending discards the stale drill, and t
       }
       return Response.json(recordsPage("automatic_reconciliation_rate", 3, {
         sourceVersion: "v2", metricVersion: "mv-test-2",
-        period: { start: "2026-12-02", end: "2027-01-02", as_of: BASE_AS_OF },
+        period: { start: "2026-12-02", end: "2027-01-02", as_of: DECEMBER_AS_OF },
       }));
     }
     return problem(404);
@@ -582,16 +594,12 @@ test("changing the date while a drill is pending discards the stale drill, and t
   assert.match(text(), /2026-12-02 至 2027-01-02/, "the resolved summary must reflect the newly submitted period");
 
   // The stale drill-down response arrives very late, under the old as_of; it must not resurrect.
-  pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: STALE_AS_OF } })));
-  await delay(20);
-  assert.ok(!find('[aria-label="指標來源紀錄"]'));
-  assert.doesNotMatch(text(), /共 1 筆授權紀錄/);
-
-  // Drilling again under the refreshed snapshot must show the new source version and count.
   button("查看自動對帳率來源").click();
-  await until(() => text().includes("共 3 筆授權紀錄"));
-  assert.match(text(), /v2/, "the refreshed drill must carry the new source_version");
-  assert.doesNotMatch(text(), /共 1 筆授權紀錄/);
+  await until(() => find(".analytics-drill")?.textContent.includes("共 3 筆授權紀錄"));
+  assertFreshDrill(find);
+  pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: DEFAULT_PERIOD_STALE_AS_OF } })));
+  await delay(20);
+  assertFreshDrill(find);
 });
 
 test("resubmitting the exact same filters while a drill is pending (a same-filter refresh) discards the stale drill, and the refreshed snapshot's own drill reflects the new source version and count", async t => {
@@ -627,14 +635,12 @@ test("resubmitting the exact same filters while a drill is pending (a same-filte
   await until(() => pending.first.request.signal.aborted, "the stale drill request must be aborted once the snapshot refreshes");
   await until(() => text().includes("mv-test-2"));
 
+  button("查看自動對帳率來源").click();
+  await until(() => find(".analytics-drill")?.textContent.includes("共 3 筆授權紀錄"));
+  assertFreshDrill(find);
   pending.first.resolve(Response.json(recordsPage("automatic_reconciliation_rate", 1, { sourceVersion: "v1", period: { as_of: DEFAULT_PERIOD_STALE_AS_OF } })));
   await delay(20);
-  assert.ok(!find('[aria-label="指標來源紀錄"]'));
-  assert.doesNotMatch(text(), /共 1 筆授權紀錄/);
-
-  button("查看自動對帳率來源").click();
-  await until(() => text().includes("共 3 筆授權紀錄"));
-  assert.match(text(), /v2/, "the refreshed drill must carry the new source_version");
+  assertFreshDrill(find);
 });
 
 test("a cost metric whose own state is unavailable masks its groups' numbers too, even when the groups themselves still claim complete", async t => {
@@ -751,7 +757,7 @@ test("a drill-down response for the right snapshot, metric and group but with a 
       if (attempt === 1 || attempt === 3 || attempt === 5) return Response.json(base());
       if (attempt === 2) {
         // The envelope answers for the queried stale (2026-12-02) snapshot, but the records
-        // themselves are smuggled in from the later (2026-12-12/BASE_AS_OF) snapshot -- after the
+        // themselves are smuggled in from the later (2026-12-12/DECEMBER_AS_OF) snapshot -- after the
         // as_of the response itself claims.
         const page = base();
         page.records = ["2026-12-11T03:00:00Z", "2026-12-11T04:00:00Z"].map((at, index) => ({
@@ -763,7 +769,7 @@ test("a drill-down response for the right snapshot, metric and group but with a 
       // Attempt 4: a legitimately-timed record whose own cited source is swapped in from the
       // later snapshot.
       const page = base();
-      page.records[0] = { ...page.records[0], sources: [{ ...page.records[0].sources[0], id: "source-3", at: BASE_AS_OF }] };
+      page.records[0] = { ...page.records[0], sources: [{ ...page.records[0].sources[0], id: "source-3", at: DECEMBER_AS_OF }] };
       return Response.json(page);
     }
     return problem(404);
@@ -811,7 +817,7 @@ test("submitting a narrower period that legitimately has no automatic-reconcilia
   // away from -- the one case the as_of/source_version/group checks above cannot catch on their
   // own, since the envelope itself is exactly what was asked for.
   const WIDE_PERIOD = { start: "2026-12-01", end: "2027-01-01", as_of: STALE_AS_OF };
-  const NARROW_PERIOD = { start: "2026-12-03", end: "2027-01-01", as_of: BASE_AS_OF };
+  const NARROW_PERIOD = { start: "2026-12-03", end: "2027-01-01", as_of: DECEMBER_AS_OF };
   let metricsCalls = 0;
   let recordAttempt = 0;
   const { find, text, button, selectMode, setPeriod, submit } = await mount(t, "finance-operator", request => {
@@ -863,7 +869,7 @@ test("submitting a narrower period that legitimately has no automatic-reconcilia
 function costStatement(version, variant) {
   const data = economics({ metricVersion: version });
   const source = id => ({ module: "MOCK", resource: "cost", id, version: "v1", link: null,
-    at: "2026-11-28T10:00:00Z" });
+    at: "2025-11-28T10:00:00Z" });
   data.consolidated.recognized = "5800";
   data.entries = [{ kind: "recognized", chain: "guided_member", amount: "5800", source: source("ledger") }];
   data.total_cost = "800.01";
@@ -881,7 +887,7 @@ function costStatement(version, variant) {
   }
   if (variant === "entries" || variant === "allocations") {
     const row = variant === "entries" ? data.entries[0] : data.allocations.find(a => a.category === "labor");
-    row.source = { ...row.source, id: "future-source", at: "2026-12-13T01:00:00Z" };
+    row.source = { ...row.source, id: "future-source", at: BASE_AS_OF.replace("12T", "13T") };
   }
   if (variant === "snapshot") data.period.as_of = STALE_AS_OF;
   return Response.json(data);
@@ -915,11 +921,11 @@ test("same URL refresh drops v2 costs before v3 missing labor arrives", async t 
   submit();
   await until(() => calls.length === 2 && text().includes("ux4-kpi-v3"));
   assert.equal(calls[0], calls[1]);
-  assert.doesNotMatch(text(), /4,999.99|153\.33 元|266\.67|1,666\.66/);
+  assert.doesNotMatch(text(), /4,999\.99|153\.33 元|266\.67|1,666\.66/);
   assert.ok(find('[role="status"]'));
   pending.resolve(costStatement("ux4-kpi-v3", "missing"));
   await until(() => text().includes("5,800"));
-  assert.doesNotMatch(text(), /4,999.99|153\.33 元|266\.67|1,666\.66/);
+  assert.doesNotMatch(text(), /4,999\.99|153\.33 元|266\.67|1,666\.66/);
 });
 
 test("complete state cannot override missing labor for totals and chains", async t => {

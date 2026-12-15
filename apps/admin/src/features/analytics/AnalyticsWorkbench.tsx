@@ -28,7 +28,7 @@ type Economics = Envelope & {
   entries: { kind: string; chain: string | null; amount: string; source: Source }[];
   allocations: { category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
 };
-type Load<T> = { kind: "loading" } | { kind: "error"; message: string } | { kind: "ready"; value: T };
+type Load<T> = { kind: "loading" } | { kind: "error"; forbidden: boolean; message: string } | { kind: "ready"; value: T };
 
 /** A child response is only safe to render once it is pinned to the exact snapshot (period/mode/
  * metric_version, and for drill-downs the metric id/source_version) that the parent summary and the
@@ -38,7 +38,7 @@ function snapshotMismatch(
   expected: { period_start: string; period_end: string; mode: Mode; metric_version?: string; as_of?: string },
   actual: Envelope,
 ): string | null {
-  if (actual.mode !== expected.mode || actual.period.start !== expected.period_start || actual.period.end !== expected.period_end) {
+  if (actual.period.timezone !== "Asia/Taipei" || actual.mode !== expected.mode || actual.period.start !== expected.period_start || actual.period.end !== expected.period_end) {
     return "回傳資料與目前篩選不一致，請重新查詢。";
   }
   if (expected.metric_version !== undefined && actual.metric_version !== expected.metric_version) {
@@ -56,25 +56,26 @@ function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
-type Group = Summary & { key: string };
+type CostCheck = "pending" | "restricted" | "failed" | "complete" | "missing";
 
-/** A grouped metric's own groups are slices of the same underlying metric, not independent facts:
- * (a) if the parent itself is a hard failure (unavailable/restricted) a group that still claims
- * "complete" shares the same declared-incomplete data and must not render a confident number, and
- * (b) for a TWD (cost) metric specifically, `metric()`'s own per-row samples have no category-
- * completeness check of their own (unlike `economics()`), so a same-snapshot, already-authorized
- * service-economics response that never allocated a required cost category is the only signal
- * available — without touching the backend — that a "complete" cost group is actually short a
- * category. A revenue-only gap must never trigger this: it is gated on `missingCostCategories`,
- * which is derived purely from the cost `allocations` list, never from revenue/ledger fields. */
-function groupCompleteness(metric: Metric, group: Group, missingCostCategories: string[]): { state: string; gaps: string[] } {
-  if (metric.state === "unavailable" || metric.state === "restricted") {
-    return { state: "unavailable", gaps: group.gaps.length > 0 ? group.gaps : metric.gaps };
+function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
+  if (!authorized) return "restricted";
+  if (result.kind === "loading") return "pending";
+  if (result.kind === "error") return result.forbidden ? "restricted" : "failed";
+  // A revenue gap also nulls cost totals. Allocations still identify the cost categories.
+  const data = result.value;
+  return Object.keys(costLabels).every(category =>
+    data.allocations.some(row => row.category === category) &&
+    (data.state !== "complete" || data.cost_totals[category] != null)
+  ) ? "complete" : "missing";
+}
+
+function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
+  if (metric.state === "unavailable" || metric.state === "restricted") return metric.state;
+  if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
+    return costs === "pending" ? "checking" : costs;
   }
-  if (metric.unit === "TWD" && group.state === "complete" && missingCostCategories.length > 0) {
-    return { state: "unavailable", gaps: ["五類必要成本尚未完整歸集。"] };
-  }
-  return { state: group.state, gaps: group.gaps };
+  return row.state;
 }
 
 /** Mirrors `Period.contains` (domain.py) and the `sources` filter in `records()` (service.py):
@@ -105,7 +106,7 @@ function completenessNote(state: string, unit?: Metric["unit"]): string | null {
 
 const labels: Record<string, string> = {
   complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
-  pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
+  missing: "不可計算（成本缺類）", failed: "成本核對失敗", checking: "成本待核對", pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
 };
 const flowLabels: Record<string, string> = {
   receivable: "應收", collected: "實收", settled: "實際入帳", psp_fee: "金流手續費", prepaid: "預收",
@@ -138,30 +139,32 @@ function apiPath(path: string, filters: Filters, options: Record<string, string>
   return "/api/v1/analytics/" + path + "?" + new URLSearchParams({ ...filters, ...options });
 }
 
-function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number, validate?: (value: T) => string | null): Load<T> {
-  const [result, setResult] = useState<{ path: string; fetcher: typeof fetch; retry: number; state: Load<T> }>();
+function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number, validate: (value: T) => string | null, summary?: Metrics): Load<T> {
+  const [result, setResult] = useState<{ path: string; fetcher: typeof fetch; retry: number; summary?: Metrics; state: Load<T> }>();
   useEffect(() => {
     if (path === null) return;
     const requestPath = path;
     const request = new AbortController();
     async function load() {
+      let forbidden = false;
       try {
         const response = await fetcher(requestPath, { signal: request.signal, headers: { Accept: "application/json" } });
+        forbidden = response.status === 403;
+        if (forbidden) throw new Error("目前身分無權查看此資料。");
         const body = await response.json();
-        if (!response.ok) throw new Error(response.status === 403 ? "目前身分無權查看此資料。"
-          : typeof body.detail === "string" ? body.detail : "無法載入經營分析。");
-        const mismatch = validate?.(body as T);
+        if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : "無法載入經營分析。");
+        const mismatch = validate(body as T);
         if (mismatch) throw new Error(mismatch);
-        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "ready", value: body as T } });
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, summary, state: { kind: "ready", value: body as T } });
       } catch (error) {
-        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "error",
+        if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, summary, state: { kind: "error", forbidden,
           message: error instanceof Error ? error.message : "無法載入經營分析。" } });
       }
     }
     void load();
     return () => request.abort();
-  }, [fetcher, path, retry]);
-  return result?.path === path && result.fetcher === fetcher && result.retry === retry ? result.state : { kind: "loading" };
+  }, [fetcher, path, retry, summary]);
+  return result?.path === path && result.fetcher === fetcher && result.retry === retry && result.summary === summary ? result.state : { kind: "loading" };
 }
 
 function Status<T>({ result, onRetry }: { result: Load<T>; onRetry: () => void }) {
@@ -230,34 +233,35 @@ function DrillRecords({ fetcher, filters, envelope, selected, onSelect }: {
   </section>;
 }
 
-function MetricRows({ data, missingCostCategories, onSelect }: {
-  data: Metrics; missingCostCategories: string[]; onSelect: (selection: Selection) => void;
+function MetricRows({ data, costs, onSelect }: {
+  data: Metrics; costs: CostCheck; onSelect: (selection: Selection) => void;
 }) {
   return <div className="analytics-table"><table>
     <caption>指標與分母</caption>
     <thead><tr><th scope="col">指標</th><th scope="col">值與樣本</th><th scope="col">來源與完整性</th></tr></thead>
     <tbody>{data.metrics.map((metric) => {
-      const metricNote = completenessNote(metric.state, metric.unit);
+      const state = metricState(metric, metric, costs);
+      const metricNote = completenessNote(state, metric.unit);
       return <tr key={metric.id}>
       <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
       <td>
-        <strong>{trusted(metric.state, metric.value) === null ? labels[metric.state] : amount(metric.value, metric.unit)}</strong>
+        <strong>{trusted(state, metric.value) === null ? labels[state] : amount(metric.value, metric.unit)}</strong>
         {metricNote && <small>（{metricNote}）</small>}
         {metric.observations !== null && <small>分母：{metric.denominator_label} {amount(metric.denominator)} · 觀測 {metric.observations} · 待結果 {metric.pending}</small>}
         {metric.groups.length > 0 && <ul>{metric.groups.map((group) => {
-          const effective = groupCompleteness(metric, group, missingCostCategories);
-          const groupNote = completenessNote(effective.state, metric.unit);
+          const groupState = metricState(metric, group, costs);
+          const groupNote = completenessNote(groupState, metric.unit);
           return <li key={group.key}>
-            {group.key} · <strong>{trusted(effective.state, group.value) === null ? labels[effective.state] : amount(group.value, metric.unit)}</strong>
+            {group.key} · <strong>{trusted(groupState, group.value) === null ? labels[groupState] : amount(group.value, metric.unit)}</strong>
             {groupNote && <small>（{groupNote}）</small>}
             {" · "}分母 {amount(group.denominator)}
             {group.observations !== null && <small>觀測 {group.observations} · 待結果 {group.pending}</small>}
-            <Gaps gaps={effective.gaps} />
+            <Gaps gaps={group.gaps.length || groupState === group.state ? group.gaps : metric.gaps} />
             {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
           </li>;
         })}</ul>}
       </td>
-      <td><strong>{labels[metric.state]}</strong><small>{metric.source}{metric.source_version && " · " + metric.source_version}</small>
+      <td><strong>{labels[state]}</strong><small>{metric.source}{metric.source_version && " · " + metric.source_version}</small>
         <Gaps gaps={metric.gaps} />
         {metric.can_drill && <button type="button" onClick={() => onSelect({ metric, offset: 0 })}>查看{metric.title}來源</button>}
       </td>
@@ -266,12 +270,13 @@ function MetricRows({ data, missingCostCategories, onSelect }: {
   </table></div>;
 }
 
-function ServiceEconomics({ result, onRetry }: { result: Load<Economics>; onRetry: () => void }) {
+function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>; costs: CostCheck; onRetry: () => void }) {
   if (result.kind !== "ready") return <Status result={result} onRetry={onRetry} />;
   const data = result.value;
+  const state = costs === "complete" ? data.state : "missing";
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
-    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {labels[data.state]}</p>
+    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {labels[state]}</p>
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
       <thead><tr><th scope="col">項目</th><th scope="col">全體</th>
@@ -282,13 +287,13 @@ function ServiceEconomics({ result, onRetry }: { result: Load<Economics>; onRetr
           {data.chains.map((chain) => <td key={chain.id}>{amount(chain.flows[key])}</td>)}
         </tr>)}
         {Object.entries(costLabels).map(([key, label]) => <tr key={key}>
-          <th scope="row">{label}</th><td>{amount(trusted(data.state, data.cost_totals[key]))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(data.state, chain.costs[key]))}</td>)}
+          <th scope="row">{label}</th><td>{amount(trusted(state, data.cost_totals[key]))}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.costs[key]))}</td>)}
         </tr>)}
-        <tr><th scope="row">總服務成本</th><td>{amount(trusted(data.state, data.total_cost))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(data.state, chain.total_cost))}</td>)}</tr>
-        <tr><th scope="row">服務貢獻</th><td>{amount(trusted(data.state, data.contribution))}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(data.state, chain.contribution))}</td>)}</tr>
+        <tr><th scope="row">總服務成本</th><td>{amount(trusted(state, data.total_cost))}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
+        <tr><th scope="row">服務貢獻</th><td>{amount(trusted(state, data.contribution))}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.contribution))}</td>)}</tr>
       </tbody>
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>
@@ -312,22 +317,15 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
   const [selection, setSelection] = useState<Selection | null>(null);
   const result = useAnalytics<Metrics>(fetcher, apiPath("metrics", filters), retry, (value) =>
     snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode }, value));
-  // Lifted above MetricRows (rather than left inside ServiceEconomics, which only renders further
-  // down the page) so a TWD cost metric's groups can be cross-checked against this same-snapshot
-  // economics response's `allocations` before MetricRows ever renders them — see
-  // `groupCompleteness()`. `path` is null whenever there is nothing to fetch yet, which
-  // `useAnalytics` already treats as "loading" rather than issuing a request.
-  const topEnvelope = result.kind === "ready"
-    ? { period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version } : null;
-  const canViewEconomics = result.kind === "ready" && result.value.can_view_economics;
-  const economicsPath = canViewEconomics && topEnvelope ? apiPath("service-economics", filters, { as_of: topEnvelope.period.as_of }) : null;
-  const economicsResult = useAnalytics<Economics>(fetcher, economicsPath, econRetry, (value) => topEnvelope
-    ? snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode,
-        metric_version: topEnvelope.metric_version, as_of: topEnvelope.period.as_of }, value)
-    : null);
-  const missingCostCategories = economicsResult.kind === "ready"
-    ? Object.keys(costLabels).filter((category) => !economicsResult.value.allocations.some((allocation) => allocation.category === category))
-    : [];
+  // Each parsed summary is a new request scope, even if its URL, version and as_of repeat.
+  const summary = result.kind === "ready" ? result.value : undefined;
+  const economicsPath = summary?.can_view_economics
+    ? apiPath("service-economics", filters, { as_of: summary.period.as_of }) : null;
+  const economicsResult = useAnalytics<Economics>(fetcher, economicsPath, econRetry, value =>
+    snapshotMismatch({ ...filters, metric_version: summary?.metric_version, as_of: summary?.period.as_of }, value)
+    ?? ([...value.entries, ...value.allocations].some(row => !notAfterSnapshot(row.source.at, value.period.as_of))
+      ? "財務紀錄或分攤來源晚於目前快照，請重新查詢。" : null), summary);
+  const costs = checkCosts(!!summary?.can_view_economics, economicsResult);
   function submit(event: FormEvent) {
     event.preventDefault();
     setSelection(null);
@@ -353,10 +351,10 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
       {filters.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
       <p>{result.value.period.start} 至 {result.value.period.end}（不含） · {result.value.period.timezone}
         {" · "}快照 {time.format(new Date(result.value.period.as_of))} · 指標口徑 {result.value.metric_version}</p>
-      <MetricRows data={result.value} missingCostCategories={missingCostCategories} onSelect={setSelection} />
+      <MetricRows data={result.value} costs={costs} onSelect={setSelection} />
       {selection && <DrillRecords fetcher={fetcher} filters={filters} selected={selection}
         envelope={{ period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version }} onSelect={setSelection} />}
-      {result.value.can_view_economics && <ServiceEconomics result={economicsResult} onRetry={() => setEconRetry(econRetry + 1)} />}
+      {result.value.can_view_economics && <ServiceEconomics costs={costs} result={economicsResult} onRetry={() => setEconRetry(econRetry + 1)} />}
     </>}
   </section>;
 }
