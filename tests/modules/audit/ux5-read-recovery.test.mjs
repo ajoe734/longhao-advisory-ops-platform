@@ -213,6 +213,51 @@ test("workspace retry clears the error during loading and reuses the failed curs
   take();
 });
 
+test("changing page invalidates the previous selection even if its detail arrives later", async t => {
+  const { initial, take } = await mount(t);
+  await initial.succeed({ ...workspace(a), next_cursor: a.id });
+  await click(a.title);
+  const [old] = take(path(a));
+  await click("下一頁");
+  const [second] = take("/workspace?cursor=" + a.id);
+  await second.succeed(workspace(b));
+  await old.succeed(detail(a));
+  assert.ok(old.signal.aborted);
+  assert.match(page(), /乙計畫/);
+  assert.doesNotMatch(page(), /甲計畫|載入計畫/);
+  await click(b.title);
+  const [current] = take(path(b));
+  await current.fail("明細失敗");
+  assert.match(alert().textContent, /明細失敗/);
+  await click("回第一頁");
+  assert.equal(alert(), null);
+  const [first] = take("/workspace");
+  await first.succeed(workspace(a));
+  assert.doesNotMatch(page(), /乙計畫|載入計畫/);
+  take();
+});
+
+test("retrying a failed workspace refresh does not repeat a successful detail read", async t => {
+  const { initial, take } = await mount(t);
+  await initial.succeed(workspace(a));
+  await click(a.title);
+  const [first] = take(path(a));
+  await first.succeed(detail(a));
+  await click("重新載入");
+  const [list, plan] = take("/workspace", path(a));
+  await plan.succeed({ ...detail(a), objective: "重讀成功" });
+  await list.fail("清單失敗");
+  assert.match(alert().textContent, /清單失敗/);
+  assert.doesNotMatch(page(), /查核目的|載入計畫|重讀成功/);
+  await click("重新載入", alert());
+  const [retry] = take("/workspace");
+  assert.equal(alert(), null);
+  await retry.succeed(workspace(a));
+  assert.match(page(), /重讀成功/);
+  assert.equal(alert(), null);
+  take();
+});
+
 test("retry the failed detail in place without another workspace request", async t => {
   const { initial, take } = await mount(t);
   await initial.succeed(workspace(a, b));
