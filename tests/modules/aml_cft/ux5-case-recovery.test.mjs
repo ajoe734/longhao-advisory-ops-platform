@@ -1059,7 +1059,7 @@ for (const review of [false, true]) {
     const ui = await mount(t, req => {
       if (req.method === "POST") {
         posts++;
-        return Response.json(review ? clearance(10) : snapshot(5), { headers: { ETag: '"5"' } });
+        return Response.json(review ? clearance(10) : baseCase("case-1", { version: 5 }), { headers: { ETag: '"5"' } });
       }
       const value = baseCase("case-1", { version: [4, 3, 4, 6, 5, 6][reads++],
         state: review ? "escalated" : "open", allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
