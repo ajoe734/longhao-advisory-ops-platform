@@ -207,9 +207,12 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
   const [denial, setDenial] = useState<RecoveryProblem | null>(null);
   const load = useCallback(async (signal: AbortSignal) => {
     const current = await session.api.get(row.kind, row.id, signal);
-    if (current.value.related_id !== row.related_id) throw new Error("RECOVERY_TARGET_CHANGED");
+    const original = session.attempts.get(id);
+    if (current.value.related_id !== row.related_id || (original && current.value.related_id !== original.relatedId)) {
+      throw new Error("RECOVERY_TARGET_CHANGED");
+    }
     return current;
-  }, [session, row.kind, row.id, row.related_id, revision]);
+  }, [id, session, row.kind, row.id, row.related_id, revision]);
   const detail = useRecoveryData(load);
   const data = denial ? { kind: "error" as const, error: denial } : detail;
   const panel = useRef<HTMLElement>(null);
@@ -288,7 +291,8 @@ function Detail({ session, row, queueLoading, onChanged, onClose }: {
     {data.kind === "error" && <>
       <p role="alert">{errorText(data.error)}</p>
       {!accessLost(data.error) && attempt && <p role="status">
-        {attempt.kind === "changed" ? "案件已有更新，尚未取得可比較的版本。" : "原操作結果未知，待查原筆。"}
+        {attempt.kind === "changed" ? "案件已有更新，尚未取得可比較的版本。"
+          : attempt.kind === "pending" ? "原操作仍在處理中。" : "原操作結果未知，待查原筆。"}
       </p>}
       <button type="button" onClick={reload}>重新載入詳情</button>
     </>}
@@ -352,6 +356,7 @@ function Conflict({ current, attempt, reload, confirm }: {
   return <StatePanel kind="changed" viewed={`v${attempt.version}`} current={`v${value.version}`}
     differences={<>
       <p>原操作 · {intent(attempt)}</p>
+      {attempt.input.action === "query_original" && attempt.draft && <p>交接草稿 · {reasons[attempt.draft]}</p>}
       <p>原版 · {attempt.viewed}</p>
       <p>目前 · {describe(value)}</p>
       {!newer && <p>尚未取得有效新版。<button type="button" onClick={reload}>查詢原筆</button></p>}
@@ -370,13 +375,14 @@ function Actions({ session, current, attempt, reason, setReason, reload }: {
   const { value } = current;
   const request = attempt && {
     request: `${kindLabel[value.kind]} ${value.id} · v${attempt.version} · ${intent(attempt)} · ${attempt.command.key}`,
-    sent: attempt.sent, owner: "目前登入者", last: value.last_lookup ? time(value.last_lookup.at) : "尚未查詢",
+    sent: attempt.sent, owner: "目前登入者", last: `案件讀取於 ${time(current.readAt)}`,
   };
   if (attempt?.kind === "unknown" && request) return <>
     <StatePanel kind="unknown" {...request} query={reload}
-      guidance="查詢原筆只讀取案件。版本變化與供應商觀察無法確認本次操作，請核對原命令回執。" />
+      guidance="查詢原筆只讀取案件。版本變化與供應商觀察無法確認本次操作。取得可核對的新版後，才能用原鍵查回執。" />
+    {attempt.checkFailed && <p role="alert">未取得相符的原命令回執，仍待查證。</p>}
     {canCheckReceipt(attempt, current) && <div className="recovery-actions">
-      <button type="button" onClick={() => void session.send(current, attempt.input, attempt.draft, attempt)}>
+      <button type="button" onClick={() => void session.send(current, attempt)}>
         以原鍵核對操作回執
       </button>
     </div>}
@@ -386,10 +392,10 @@ function Actions({ session, current, attempt, reason, setReason, reload }: {
   const disabled = !!attempt || !current.etag;
   return <div className="recovery-actions">
     {value.allowed_actions.includes("query_original") && <button type="button" disabled={disabled}
-      onClick={() => void session.send(current, { action: "query_original" }, reason)}>查詢原始結果</button>}
+      onClick={() => void session.send(current, { input: { action: "query_original" }, draft: reason })}>查詢原始結果</button>}
     {value.allowed_actions.includes("handoff") && <form onSubmit={(event) => {
       event.preventDefault();
-      if (!disabled && reason) void session.send(current, { action: "handoff", reason }, reason);
+      if (!disabled && reason) void session.send(current, { input: { action: "handoff", reason }, draft: reason });
     }}>
       <label>交接給{roleLabel[nextRole[value.kind]]}
         <select required value={reason} disabled={disabled} onChange={(event) => setReason(event.target.value as Reason | "")}>

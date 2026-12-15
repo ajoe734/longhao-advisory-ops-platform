@@ -21,7 +21,7 @@ export type CaseDetail = Summary & { timeline: Array<{
 }> };
 
 type Page = { items: Summary[]; counts: Record<State, number>; next_after: string | null };
-export type Versioned = { value: CaseDetail; etag: string };
+export type Versioned = { value: CaseDetail; etag: string; readAt: string };
 export type Command = Readonly<{
   kind: Kind; id: string; etag: string; body: string; key: string;
 }>;
@@ -42,7 +42,7 @@ export class RecoveryApi {
     const response = await this.fetcher(`/api/v1/operations/recovery/${encodeURIComponent(id)}?kind=${kind}`, { signal });
     const value = await this.readCase(response, kind, id);
     const etag = response.headers.get("ETag");
-    return { value, etag: etag === `"${value.version}"` ? etag : "" };
+    return { value, etag: etag === `"${value.version}"` ? etag : "", readAt: new Date().toISOString() };
   }
 
   async act({ kind, id, etag, key, body }: Command) {
