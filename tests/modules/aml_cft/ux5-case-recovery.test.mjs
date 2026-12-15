@@ -670,3 +670,56 @@ test("conflict re-entry remembers the highest version before confirmation", asyn
   assert.equal(ui.posts().length, 1);
   assert.equal(ui.evidencePosts().length, 1);
 });
+
+test("decision replay with a bodyless 412 keeps the highest pending read across routes", async t => {
+  let version = 3;
+  let posts = 0;
+  const ui = await mount(t, req => {
+    if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+    if (req.method === "GET") return Response.json(baseCase("case-1", {
+      version, state: "escalated", allowed_actions: ["decide_aml_case"],
+    }));
+    if (++posts === 1) throw new TypeError("lost decision receipt");
+    return new Response(null, { status: 412 });
+  }, { as: "supervisor" });
+  await until(() => ui.button("核定解除"));
+  ui.fillReason("合成核定");
+  ui.button("核定解除").click();
+  await until(() => ui.button("查原案件"));
+  version = 6;
+  ui.button("查原案件").click();
+  await until(() => ui.text().includes("版本 6"));
+  version = 4;
+  await returnToCase(ui);
+  ui.button("重送原請求").click();
+  await until(() => ui.button("重載並檢視差異"));
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.text().includes("尚未") || ui.button("確認差異並使用新版"));
+  assert.ok(!ui.button("確認差異並使用新版") && !ui.button("重送原請求"));
+  assert.match(ui.text(), /版本 3.*目前版本：6/);
+  assert.equal(posts, 2);
+  assert.equal(ui.evidencePosts().length, 1);
+});
+
+test("a late conflict read from an unmounted route cannot advance the live comparison", async t => {
+  const late = Promise.withResolvers();
+  let reads = 0;
+  const ui = await mount(t, req => {
+    if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+    if (req.method === "POST") return Response.json({ current_version: 4 }, { status: 412 });
+    if (++reads === 2) return late.promise;
+    return Response.json(baseCase("case-1", { version: reads === 1 ? 3 : 4 }));
+  });
+  await submitInvestigation(ui);
+  await until(() => ui.button("重載並檢視差異"));
+  ui.window.location.hash = "/aml/cases/case-2";
+  await until(() => ui.text().includes("案件 case-2"));
+  ui.window.location.hash = "/aml/cases/case-1";
+  await until(() => reads === 2);
+  await returnToCase(ui);
+  late.resolve(Response.json(baseCase("case-1", { version: 9 })));
+  await delay(20);
+  await returnToCase(ui);
+  assert.match(ui.text(), /原送出版本 3，目前版本 4/);
+  assert.ok(ui.button("確認差異並使用新版"));
+});

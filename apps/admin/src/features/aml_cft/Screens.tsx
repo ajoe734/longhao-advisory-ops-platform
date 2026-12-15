@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../../shell/runtime";
 import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
@@ -60,7 +60,7 @@ type CaseCommand = {
 };
 
 type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison>;
-type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
+type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand; currentVersion: number };
 
 // App retains identity objects across routes and memoizes the authorized fetcher
 // for a cookie session. No case data goes into browser storage.
@@ -94,7 +94,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     active.current = true;
     return () => { active.current = false; };
   }, []);
-  const remember = (next?: Recovery) => {
+  const remember = useCallback((next?: Recovery) => {
     if (!id || !active.current) return;
     if (next) {
       const cases = sessions.get(session) ?? new Map<string, Recovery>();
@@ -104,7 +104,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       sessions.get(session)?.delete(id);
     }
     setRecovery(next);
-  };
+  }, [id, session]);
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -114,6 +114,15 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       : Promise.resolve({ kind: "empty", message: "請由工作佇列選擇一筆案件。" }),
     { kind: "loading" }, [api, id],
   );
+  // Only a validated read committed to this mount may raise the comparison
+  // threshold. This covers initial loads, retries and manual rereads alike.
+  useLayoutEffect(() => {
+    if (!recovery || (state.kind !== "ready" && state.kind !== "stale")) return;
+    const { version } = state.value;
+    if (Number.isSafeInteger(version) && version > (recovery.currentVersion ?? 0)) {
+      remember({ ...recovery, currentVersion: version });
+    }
+  }, [state, recovery, remember]);
   const retry = state.kind === "ready" && recovery?.kind === "unknown" ? recovery.command : null;
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
@@ -125,9 +134,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       const { value } = await api.getCase(id);
       const next = checkedCase(value, id, recovery);
       setState(next);
-      if (next.kind === "stale" && recovery.kind === "conflict") {
-        remember({ ...recovery, currentVersion: value.version });
-      } else if (next.kind === "ready") {
+      if (next.kind === "ready") {
         setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
       }
     } catch (failure) {
@@ -142,7 +149,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   const submit = async (command: CaseCommand) => {
     if (!active.current || !id || pending || state.kind !== "ready") return;
     // A route change while POST is in flight also leaves its result unknown.
-    remember({ kind: "unknown", command });
+    const currentVersion = recovery?.currentVersion ?? command.original.version;
+    remember({ kind: "unknown", command, currentVersion });
     setPending(true);
     setError(null);
     setMessage("");
@@ -157,7 +165,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       if (!active.current) return;
       const reason = failedState(failure, command.original);
       if (reason.kind === "conflict") {
-        const known = Math.max(reason.currentVersion ?? 0, state.value.version);
+        const known = Math.max(reason.currentVersion ?? 0, currentVersion);
         reason.currentVersion = known > command.original.version ? known : null;
         remember(reason);
         setState(reason);
