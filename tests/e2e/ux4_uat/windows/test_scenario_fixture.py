@@ -1,4 +1,5 @@
 """Exercise #97's Workbench entrypoint without opening any socket."""
+from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import patch
 from uuid import UUID
@@ -6,16 +7,41 @@ from uuid import UUID
 from fastapi.testclient import TestClient
 import pytest
 
-from longhao_platform.synthetic_seed import Seeder
+from longhao_platform.synthetic_seed import Seeder, iso
 from longhao_platform.synthetic_world import existing_world
 from qa.test_ux_v4_recovery import act, get, signature_list
 from inspect_receipt import check_scenarios
 from run_windows import build_fixture, environment
 
 
+def _log_outbound_notice_before_resolution(original_call):
+    """`apps/admin/tests/serve-workbench.py` (shared, not this task's write
+    scope) cites a single pre-made asset as every case's
+    ``customer_notice_evidence_id`` without ever logging a real outbound
+    contact for that case -- exactly the fabricated-evidence pattern
+    ``_notice_evidence_block`` (service.py) now rejects with
+    ``customer_notice_mismatch``. Logging the real interaction first, from
+    this test's own Seeder.call wrapper, keeps the fixture's seeded
+    resolutions honest without editing the shared script."""
+    def call(self, persona, method, path, body=None, **kwargs):
+        if method == "POST" and path.endswith("/resolution") and isinstance(body, dict) and "customer_notice_evidence_id" in body:
+            case_path = path[: -len("/resolution")]
+            current = original_call(self, persona, "GET", case_path)
+            original_call(self, persona, "POST", f"{case_path}/interactions", {
+                "channel": "email", "direction": "outbound",
+                "occurred_at": iso(datetime.now(timezone.utc)),
+                "content_asset_id": body["customer_notice_evidence_id"],
+                "summary": body.get("resolution_summary") or "已回覆客戶",
+            }, etag=current.etag)
+            kwargs["etag"] = original_call(self, persona, "GET", case_path).etag
+        return original_call(self, persona, method, path, body, **kwargs)
+    return call
+
+
 @pytest.fixture(scope="module")
 def desktop():
-    with patch.dict("os.environ", environment(), clear=True):
+    with patch.dict("os.environ", environment(), clear=True), \
+         patch.object(Seeder, "call", _log_outbound_notice_before_resolution(Seeder.call)):
         app, plan, records = build_fixture("replay")
         assert records is None
         check_scenarios(plan)
@@ -30,6 +56,26 @@ def test_workbench_survives_extra_seeds(desktop):
     item, = s.call("delivery-operator", "GET", "/work-items").body["items"]
     assert item["status"] == "unknown_external_result" and item["safe_recovery"] == "查詢原交付"
     s.call("member-a", "GET", "/work-items", expect=(403,))
+
+
+def test_workbench_seeds_resolve_by_citing_a_real_outbound_contact(desktop):
+    """Pins the correlation ``_log_outbound_notice_before_resolution``
+    restores: every seeded case resolves only after a genuine outbound
+    interaction for that case cites the same evidence asset. Without it,
+    serve-workbench.py's shared ``notice`` asset -- cited directly with no
+    case history behind it -- is exactly the fabricated-evidence shape
+    service.py's ``_notice_evidence_block`` rejects as
+    ``customer_notice_mismatch`` (UX5-SERVICE-DEV Codex 五審 #1)."""
+    s, _ = desktop
+    work = s.call("service-agent", "GET", "/work-items").body["items"]
+    seeded = [row for row in work if "合成瀏覽器驗收案件 " in str(row)]
+    assert len(seeded) == 12
+    case_id = seeded[0]["work_item_id"].split(":", 1)[1]
+    case = s.call("service-agent", "GET", f"/service-cases/{case_id}").body
+    assert case["state"] == "resolved"
+    interactions = s.call("service-agent", "GET", f"/service-cases/{case_id}/interactions").body["items"]
+    outbound = [row for row in interactions if row["direction"] == "outbound"]
+    assert len(outbound) == 1
 
 
 def test_revocation_after_lookup(desktop):

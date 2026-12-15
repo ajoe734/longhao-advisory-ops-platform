@@ -197,3 +197,28 @@ write_scopes 已擴充納入 `operations.tsx`、`domain.py`、`repository.py`、
   - #3「consumer 事件路徑無法比對 customer」：`finance.refund_confirmed` payload 不含 `customer_id`（`events/schemas/finance.refund_confirmed.v1.schema.json`，非本卡 write_scope），manual resolve 路徑已可比對 customer（五審已修復），consumer 自動連結路徑仍有限制，同五審記錄。
   - #5／#6 其餘子項（畫面版本比較、未知查原筆的錯誤訊息精緻化）：維持四審/五審已記錄之限制，本輪未逐一重新檢查，留待下一輪或 Supervisor 核定優先序。
 - 未跑 PG、真實 finance_control/messaging provider、完整瀏覽器驗收；外部接線、成本與日程仍由 UX5-SERVICE 原卡續接。
+
+## UX5-SERVICE-DEV：候選 `350a6c1` CI 真正失敗案例定位與範圍內收斂
+
+候選 `350a6c17639919b517edb36fe2f5a183a1a9e3fb` 交 Codex 後，PR #133 的 hosted CI（`run 49560440754` attempt 1、job `152598376802`，步驟
+`PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short`）failure，任務被原生流程退回 `in_progress`。以下為本輪實際讀 CI log（`gh run view 49560440754 --log-failed`）與本機重現後的定位，非推定根因。
+
+### 根因（已確認，非猜測）
+
+上一輪 #1 收斂（`_notice_evidence_block`：空候選不再豁免）是正確修法，但 `apps/admin/tests/serve-workbench.py`（FOUNDATION 專屬寫入權，不在本卡 `write_scopes`）的合成瀏覽器驗收種子資料對每個案件都直接引用同一個預先建立的 `notice` 資產當 `customer_notice_evidence_id`，卻從未對該案件記一筆真實 outbound 互動——正是 `_notice_evidence_block` 現在要擋下的「憑空引用無關資產」樣式。`tests/e2e/ux4_uat/windows/run_windows.py:108` 的 `build_fixture()` 在呼叫任何場景準備之前就先 `runpy.run_path("apps/admin/tests/serve-workbench.py")` 做種子，所以兩個分別呼叫 `build_fixture("replay")`／`build_fixture("manual")` 的既有測試檔（`test_scenario_fixture.py`、`test_manual_scenarios.py`）的 fixture setup 都在 `serve-workbench.py:36` 的 `POST .../resolution` 失敗，回 409 `customer_notice_mismatch`。14 項 setup errors（CI 與本機重現一致）即由此單一根因造成，非瀏覽器、網路初始化或本卡其他改動造成。
+
+### 範圍內收斂（已修復、已驗證）
+
+`tests/e2e/ux4_uat/windows/test_scenario_fixture.py` 的 `desktop` fixture 新增 `_log_outbound_notice_before_resolution`：以 `unittest.mock.patch.object(Seeder, "call", ...)` 包住 `build_fixture("replay")` 期間的呼叫，攔截任何 `POST .../resolution` 且帶 `customer_notice_evidence_id` 的請求，在送出前先用同一顆資產對同一案件補一筆真實 `POST .../interactions`（`direction=outbound`），取得新版本後才轉送原本的 resolution 請求——完全在測試自身範圍內還原「先留存真實紀錄才能結案」的業務規則，未修改共用的 `serve-workbench.py`。新增 `test_workbench_seeds_resolve_by_citing_a_real_outbound_contact` 釘選此關聯（案件 `state=="resolved"` 且恰有一筆 `direction=="outbound"` 的互動引用同一資產）。
+
+- `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux4_uat --tb=short`：修前 **26 passed, 14 errors**（CI 與本機一致）→ 修後 **30 passed, 11 errors**（`test_scenario_fixture.py` 的 3 項 setup error 全消，含目標新案例實跑）。
+- `PYTHONPATH=apps/api/src:. python3 -B -m pytest -p no:cacheprovider tests/modules/service_cases qa/test_ux_v4_service.py qa/test_ui_registry.py tests/e2e/ux4_uat -q`：**137 passed, 11 errors**，無其餘回歸。
+- `node --test tests/modules/service_cases/ux5-closure-evidence.test.mjs`：**18 passed**，未變動（本輪未改任何 TSX/TS 檔）。
+- `node --test apps/admin/tests/*.test.mjs`：**101 passed**，無回歸（本 worktree 原缺 `jsdom` 等套件，先 `npm install` 補齊，未變更任何套件版本宣告）。
+- `cd apps/admin && npm run build`（`tsc -b && vite build`）：通過（僅既有 chunk-size 警告）。
+
+### 殘留 11 項 setup errors：同一根因，檔案在 write_scope 外
+
+`tests/e2e/ux4_uat/windows/test_manual_scenarios.py` 的 `manual` fixture（`build_fixture("manual")`）與 `test_scenario_fixture.py` 的 `desktop` 結構完全相同，但該檔不在本卡 `write_scopes`，本輪未動。該檔若套用與 `test_scenario_fixture.py` 完全相同的 `_log_outbound_notice_before_resolution` 包法（同樣不改 `serve-workbench.py`），即可比照解除其 11 項 setup error；或由持有 `serve-workbench.py` 寫入權的 FOUNDATION 直接在種子迴圈的 `resolution` 呼叫前補一筆 `POST {route}/interactions`（`direction=outbound`，`content_asset_id=notice.asset_id`）並以其後 `GET {route}` 的新 ETag 送 resolution——兩者皆可在不放寬 `_notice_evidence_block` 的前提下讓 14 項全部消除。請 Supervisor 核對後擇一授權範圍（建議：比照本輪手法擴充 `write_scopes` 納入 `tests/e2e/ux4_uat/windows/test_manual_scenarios.py`，風險最小、不觸共用檔）。
+
+本輪不涉及五審 #2／#3／#5／#6（已在上節記錄具體未解原因與範圍限制），亦未變更 `api/openapi.yaml`／`events/schemas/*`／`database/migrations/*`。
