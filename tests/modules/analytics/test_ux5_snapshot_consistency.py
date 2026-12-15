@@ -165,7 +165,11 @@ def workbench_fixtures():
     }.items():
         facts = Replay(str(principal.tenant_id))
         service = AnalyticsService(facts, facts, clock=lambda: cutoff)
-        fixtures["finance-operator"][name] = service.economics(principal, *args)
+        fixtures["finance-operator"][name] = {
+            "overview": service.view(principal, *args),
+            "economics": service.economics(principal, *args),
+            "records": service.records(principal, "service_cost_per_customer", *args, "guided_member", 0, 20),
+        }
     return fixtures
 
 

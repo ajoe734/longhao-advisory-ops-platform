@@ -1199,7 +1199,7 @@ for (const [name, change] of [
   test((currency ? "currency comparison: " : "allocation basis: ") + name, async t => {
     const view = await serviceView(t, finance.key, data => {
       if (change) change(data.economics, data.economics.allocations.find(a => a.category === "labor"));
-      else data.economics = data[name];
+      else Object.assign(data, data[name]);
     });
     await until(() => view.find(".analytics-economics table"));
     view.find(".analytics-economics summary").click();
@@ -1209,11 +1209,21 @@ for (const [name, change] of [
       assert.equal(economicCell(view, "人工", column), "—");
     }
     if (!currency || name === "labor currency") assert.equal(economicCell(view, "已認列收入", "全體"), "5,800");
-    assert.match(view.find(".analytics-economics p").textContent, currency ? /不可計算.*幣別/ : /不可計算.*分攤/);
     const guided = [...view.panel().querySelectorAll("li")].find(li => li.textContent.includes("guided_member"));
-    assert.match(guided.textContent, currency ? /不可計算.*幣別/ : /不可計算.*分攤/);
+    if (!change) {
+      guided.querySelector("button").click();
+      await until(() => view.find(".analytics-drill tbody"));
+      assert.match(view.find(".analytics-drill").textContent, /guided_member/);
+      const request = view.requests.find(r => r.url.includes("/records"));
+      const params = new URL(request.url, "https://example.invalid").searchParams;
+      assert.equal(params.get("group"), "guided_member");
+      assert.equal(params.get("as_of"), view.data.overview.period.as_of);
+    }
+    const gap = currency ? /不可計算.*幣別/ : /不可計算.*分攤/;
+    assert.match(guided.textContent, gap);
+    assert.match(view.find(".analytics-economics p").textContent, gap);
     assert.doesNotMatch(view.text(), /156\.665 元|3,086\.67|4,999\.99/);
-    view.data.economics = view.data.otherVersion;
+    Object.assign(view.data, view.data.otherVersion);
     view.submit();
     await until(() => view.text().includes("4,999.99") && view.text().includes("156.665 元"));
     assert.equal(economicCell(view, "人工", "線上訂閱"), "0");
