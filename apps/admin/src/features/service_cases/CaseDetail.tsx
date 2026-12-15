@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
+import type { CaseInteraction, CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 export interface CaseDetailModel {
@@ -56,16 +56,33 @@ function resolveBlockedReason(model: CaseDetailModel): { reason: string; nextSte
   return { reason: "仍待退款／技術結果確認", nextStep: "請先確認相關必要子任務已有明確結果" };
 }
 
+// UC-14/S14.3 "對客交付與回執...通路證據": resolve must cite a notice that
+// is a real, already-recorded outbound contact with the customer this
+// round -- never one resolve itself conjures from the resolution summary.
+// The only source for that evidence client-side is this case's own
+// currently-loaded outbound interactions (the existing, independent
+// add_case_interaction entry point); the most recent one is this round's
+// own result, matching the server's own "_case_notice_candidates".
+function latestNoticeCandidate(model: CaseDetailModel): { assetId: string; occurredAt: string } | null {
+  const outbound = model.interactions.items.filter(
+    (item): item is CaseInteraction => "direction" in item && item.direction === "outbound",
+  );
+  if (outbound.length === 0) return null;
+  const latest = [...outbound].sort((a, b) => a.occurred_at.localeCompare(b.occurred_at)).pop();
+  return latest ? { assetId: latest.content_asset_id, occurredAt: latest.occurred_at } : null;
+}
+
 export function CaseDetail({
-  state, onReload, onEscalate, onResolve, onReopen, onDraftResponse,
+  state, onReload, onEscalate, onResolve, onReopen, onDraftResponse, onLogContact,
   interactionPageNumber, responsePageNumber, onNextInteractionPage, onPreviousInteractionPage, onNextResponsePage, onPreviousResponsePage,
 }: {
   state: ViewState<CaseDetailModel>;
   onReload: () => void;
   onEscalate: () => void;
-  onResolve: (resolutionCode: string, resolutionSummary: string) => void;
+  onResolve: (resolutionCode: string, resolutionSummary: string, noticeAssetId: string) => void;
   onReopen: (reasonCode: string, note: string) => void;
   onDraftResponse: () => void;
+  onLogContact: (summary: string) => void;
   interactionPageNumber: number;
   responsePageNumber: number;
   onNextInteractionPage: (cursor: string, asOf: string) => void;
@@ -77,6 +94,7 @@ export function CaseDetail({
   const [resolutionSummary, setResolutionSummary] = useState("");
   const [reopenReasonCode, setReopenReasonCode] = useState("");
   const [reopenNote, setReopenNote] = useState("");
+  const [contactSummary, setContactSummary] = useState("");
   // Reset the operator's in-progress selections whenever the case's own
   // version actually changes on screen -- after a successful resolve/reopen
   // (so a stale resolution type/summary is not left sitting ready to
@@ -86,7 +104,7 @@ export function CaseDetail({
   const currentVersion = state.kind === "loading" || state.kind === "denied" || state.kind === "error"
     || state.kind === "empty" || state.kind === "processing" ? null : state.value.case.version;
   useEffect(() => {
-    setResolutionCode(""); setResolutionSummary(""); setReopenReasonCode(""); setReopenNote("");
+    setResolutionCode(""); setResolutionSummary(""); setReopenReasonCode(""); setReopenNote(""); setContactSummary("");
   }, [currentVersion]);
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入案件詳情…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。</p></main>;
@@ -101,9 +119,13 @@ export function CaseDetail({
   const isConflicted = state.kind === "conflict";
   const resolveAllowed = !isConflicted && isAllowed(model.case.allowed_actions, "resolve_service_case");
   const reopenAllowed = !isConflicted && isAllowed(model.case.allowed_actions, "reopen_service_case");
-  const resolveReady = resolveAllowed && resolutionCode !== "" && resolutionSummary.trim() !== "";
+  const canLogContact = !isConflicted && isAllowed(model.case.allowed_actions, "add_case_interaction");
+  const noticeCandidate = latestNoticeCandidate(model);
+  const contactReady = canLogContact && contactSummary.trim() !== "";
+  const resolveReady = resolveAllowed && resolutionCode !== "" && resolutionSummary.trim() !== "" && noticeCandidate !== null;
   const reopenReady = reopenAllowed && reopenReasonCode !== "" && reopenNote.trim() !== "";
   const resolveBlocked = resolveAllowed || isConflicted ? null : resolveBlockedReason(model);
+  const noticeMissingTitle = "結案需引用本案本輪已記錄的客戶聯繫；請先使用「記錄客戶聯繫」送出聯繫摘要，再回來結案";
   return <main className="m13-stack">
     {isConflicted && <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>}
     {state.kind === "stale" && <aside role="status"><strong>部分資料已過期</strong><p>{state.message}</p></aside>}
@@ -115,9 +137,24 @@ export function CaseDetail({
       <div className="m13-actions">
         <button disabled={!isAllowed(model.case.allowed_actions, "escalate_service_case")} title={!isAllowed(model.case.allowed_actions, "escalate_service_case") ? "目前角色或狀態不允許升級" : undefined} onClick={onEscalate}>升級案件</button>
         <button disabled={!isAllowed(model.case.allowed_actions, "draft_service_response")} title={!isAllowed(model.case.allowed_actions, "draft_service_response") ? "目前角色或狀態不允許起草回覆" : undefined} onClick={onDraftResponse}>起草回覆</button>
-        <button disabled={!resolveReady} title={resolveBlocked ? `${resolveBlocked.reason}；下一步：${resolveBlocked.nextStep}` : (resolveReady ? "依選定結案類型送出；伺服器會依案件實際證據核對" : "請先選擇結案類型並填寫處置摘要")} onClick={() => onResolve(resolutionCode, resolutionSummary.trim())}>結案</button>
+        <button disabled={!resolveReady} title={resolveBlocked ? `${resolveBlocked.reason}；下一步：${resolveBlocked.nextStep}` : (!noticeCandidate && resolveAllowed ? noticeMissingTitle : (resolveReady ? "依選定結案類型送出；伺服器會依案件實際證據核對" : "請先選擇結案類型並填寫處置摘要"))} onClick={() => noticeCandidate && onResolve(resolutionCode, resolutionSummary.trim(), noticeCandidate.assetId)}>結案</button>
         <button disabled={!reopenReady} title={!reopenAllowed ? "目前角色或狀態不允許重開案件" : (reopenReady ? "同問題重開沿用原案，不另建新案" : "請先選擇重開原因並說明原處置不足之處")} onClick={() => onReopen(reopenReasonCode, reopenNote.trim())}>重開案件</button>
       </div>
+      <fieldset className="m13-contact" disabled={!canLogContact}>
+        <legend>記錄客戶聯繫</legend>
+        <p>結案前須先在此記錄一筆本輪實際對客聯繫，結案時會引用這筆紀錄作為通知證據，不由結案自行推定。</p>
+        {noticeCandidate && <p role="status">本輪最新聯繫紀錄：{noticeCandidate.occurredAt}</p>}
+        <label>聯繫摘要
+          <textarea aria-label="聯繫摘要" value={contactSummary} placeholder="說明實際聯繫內容，例如已以email告知處置結果"
+            onChange={(event) => setContactSummary(event.target.value)} />
+        </label>
+        {/* Mirrors 結案/重開案件: the typed summary is only cleared once the
+            case's own version actually changes (the useEffect above), i.e.
+            once add_case_interaction has really succeeded -- not
+            optimistically on click, which would silently drop a retry of
+            the identical attempt after a transient failure. */}
+        <button disabled={!contactReady} onClick={() => onLogContact(contactSummary.trim())}>送出聯繫紀錄</button>
+      </fieldset>
       <fieldset className="m13-resolution" disabled={!resolveAllowed}>
         <legend>結案類型與處置摘要</legend>
         <label>結案類型

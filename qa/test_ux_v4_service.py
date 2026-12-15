@@ -209,11 +209,20 @@ def test_complaint_opener_cannot_assign_self_or_close_before_independent_review(
     }, etag=pending.etag)
     assert assigned.body["assignee_id"] == s.actor(REVIEWER)
     assert assigned.body["resolution_due_at"] == case.body["resolution_due_at"]
+    # The assigned independent reviewer -- the one who actually completed the
+    # review -- logs the real outbound contact themselves via the existing,
+    # independent add_case_interaction entry point; resolve must cite *that*
+    # evidence rather than being trusted to manufacture its own notice.
+    s.call(REVIEWER, "POST", f"/service-cases/{case_id}/interactions", {
+        "channel": "email", "direction": "outbound", "occurred_at": iso(datetime.now(timezone.utc)),
+        "content_asset_id": evidence, "summary": "合成獨立複查結果已以email告知客戶",
+    }, etag=assigned.etag)
+    current = detail(s, case_id, REVIEWER)
     resolution = {"resolution_code": "independent_review_done", "resolution_summary": "合成申訴已獨立複查並告知",
                   "customer_notice_evidence_id": evidence}
     for actor in (AGENT, SUPERVISOR):
-        s.call(actor, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=assigned.etag, expect=(403,))
-    resolved = s.call(REVIEWER, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=assigned.etag)
+        s.call(actor, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=current.etag, expect=(403,))
+    resolved = s.call(REVIEWER, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=current.etag)
     assert resolved.body["state"] == "resolved"
     assert resolved.body["id"] == case_id
     s.call(SUPERVISOR, "POST", f"/service-cases/{case_id}/assignment", {

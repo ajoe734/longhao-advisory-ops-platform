@@ -700,7 +700,13 @@ class ServiceCaseService:
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, context.tenant_id, case_id)
-            self._authorize_case_actor(context, case, _SERVICE_AGENT)
+            # The case's own assigned specialist (e.g. the compliance_reviewer
+            # who actually completed an independent review) must be able to
+            # log a real contact with the customer themselves, not only the
+            # generic service_agent role -- resolve must never be the one
+            # action that is also allowed to fabricate that evidence.
+            if not self._is_assigned_specialist(context, case):
+                self._authorize_case_actor(context, case, _SERVICE_AGENT)
             if message_key and (previous := state.inbound_messages.get(message_key)):
                 interaction_id, previous_fingerprint = previous
                 if fingerprint != previous_fingerprint:
@@ -1353,33 +1359,34 @@ class ServiceCaseService:
                 payload_sha256=payload_sha256,
             )
             state.response_receipts[(context.tenant_id, receipt.id)] = receipt
-            # A provider receipt that genuinely matches one of this dispatch's
-            # own recorded send attempts (not just any string the caller
-            # supplied) proves *that* attempt is no longer an unconfirmed
-            # "provider_unknown" dead letter -- UC-14-C "unknown 查原筆；只按
-            # 安全條件重試" means a matching receipt is exactly how the
-            # original attempt gets its unknown status resolved. An unrelated
-            # receipt (no matching attempt at all) must not clear it -- and,
-            # once this dispatch has gone through the worker's own attempts at
-            # all, must not move dispatch.status either: applying an
-            # unrelated receipt's status (e.g. a stray "delivered") let a
-            # later *correctly* matched receipt (e.g. the attempt's real
-            # "failed" outcome) get silently discarded by _apply_receipt's
-            # own "never downgrade from delivered" rule, leaving the case
-            # showing a delivery that never actually happened. A dispatch
-            # that has never gone through any worker attempt at all (e.g. a
-            # simpler direct webhook flow with no response_attempts tracked)
-            # has nothing to match against, so any receipt for it is accepted
-            # as before.
+            # A provider receipt only proves this dispatch's own delivery
+            # outcome -- and only clears a "provider_unknown" dead letter --
+            # when it genuinely matches one of this dispatch's own recorded
+            # worker send attempts (not just any string the caller supplied).
+            # Every dispatch starts "queued" and only ResponseDispatchSender
+            # ever records a response_attempts row for it (see
+            # send_service_response / workers/tasks/service_cases/tasks.py);
+            # a dispatch with zero attempts has never actually been sent by
+            # this platform, so there is nothing legitimate for an external
+            # receipt to confirm yet. Accepting an unmatched or attempt-less
+            # receipt let a stray/forged "delivered" projection stand in for
+            # a real worker-confirmed send, and let a later *correctly*
+            # matched receipt (e.g. the attempt's real "failed" outcome) get
+            # silently discarded by _apply_receipt's own "never downgrade
+            # from delivered" rule. An unmatched receipt is therefore
+            # quarantined: persisted for audit/idempotency, but it must not
+            # move dispatch.status, bump dispatch.version, clear
+            # last_error_code, or emit a state-change event.
             case_attempts = [
                 attempt for (tenant, _), attempt in state.response_attempts.items()
                 if tenant == context.tenant_id and attempt.response_id == response_id
             ]
             ref_matches_attempt = any(attempt.provider_request_id == provider_message_ref for attempt in case_attempts)
-            if not case_attempts or ref_matches_attempt:
-                self._apply_receipt(dispatch, provider_status, provider_occurred_at)
-            if ref_matches_attempt:
-                dispatch.last_error_code = None
+            if not ref_matches_attempt:
+                self._audit(state, context, "receive_service_response_receipt", "service_response_receipt", receipt.id, None, correlation_id, "quarantined")
+                return self._callback_receipt(receipt.id, event_id, "quarantined", now, correlation_id), 202
+            self._apply_receipt(dispatch, provider_status, provider_occurred_at)
+            dispatch.last_error_code = None
             dispatch.version += 1
             dispatch.updated_at = now
             self._emit(
@@ -1783,19 +1790,21 @@ class ServiceCaseService:
     ) -> DomainError | None:
         """None unless customer_notice_evidence_id fails to cite this round's own evidence.
 
-        Once a case already has an actual customer-facing record this round
-        -- a response dispatch that reached its channel (not merely queued),
-        or a staff-logged outbound interaction -- resolve must cite *that*
-        evidence, not a different tenant asset swapped in instead; the same
-        "不可置換" principle _pending_refund_block already applies to a linked
-        refund (UC-14/S14.3 "對客交付與回執...通路證據", "後端不能只看 tenant 內
-        資產存在"). A case with no such record yet has nothing to swap away
-        from -- whether a case category requires one before resolving at all
-        is _unknown_technical_result_block's/_pending_refund_block's concern,
-        not this check's. Separately, reusing the exact evidence a *previous*
-        resolution on this case already cited is citing a prior round's
-        notice for this round's own result (UC-14 "同問題重開沿用原案" still
-        needs its own result, not the last one's).
+        resolve must cite an actual customer-facing record this round -- a
+        response dispatch that reached its channel (not merely queued), or a
+        staff-logged outbound interaction -- the same "不可置換" principle
+        _pending_refund_block already applies to a linked refund (UC-14/
+        S14.3 "對客交付與回執...通路證據", "後端不能只看 tenant 內資產存在"). A
+        case with *no* such record yet has nothing to cite at all: resolve
+        itself must never manufacture that evidence (no synthesizing an
+        interaction from the resolution summary, and no reusing unrelated
+        handoff/context evidence as if it were a notice), so an empty
+        candidate set blocks resolve rather than silently accepting any
+        tenant asset that happens to exist -- "空證據須禁用並由命令拒絕".
+        Separately, reusing the exact evidence a *previous* resolution on
+        this case already cited is citing a prior round's notice for this
+        round's own result (UC-14 "同問題重開沿用原案" still needs its own
+        result, not the last one's).
         """
         prior_notice_ids = {
             resolution.customer_notice_evidence_id
@@ -1808,7 +1817,7 @@ class ServiceCaseService:
                 code="customer_notice_stale",
             )
         candidates = self._case_notice_candidates(state, case)
-        if candidates and notice_evidence_id not in candidates:
+        if notice_evidence_id not in candidates:
             return ConflictError(
                 "customer_notice_evidence_id does not match this case's own delivered response or logged outbound contact this round",
                 code="customer_notice_mismatch",
@@ -1985,6 +1994,8 @@ class ServiceCaseService:
         if self._authorized(context, _SERVICE_AGENT):
             if case.status not in {"resolved", "closed"}:
                 actions.extend(["add_case_interaction", "escalate_service_case", "draft_service_response"])
+        elif case.status not in {"resolved", "closed"} and self._is_assigned_specialist(context, case):
+            actions.append("add_case_interaction")
         if (
             case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case)
             and self._pending_refund_block(state, case) is None

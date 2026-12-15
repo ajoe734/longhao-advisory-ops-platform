@@ -79,8 +79,17 @@ function serviceCase(overrides = {}) {
   };
 }
 
-function model(caseOverrides = {}) {
-  return { case: serviceCase(caseOverrides), interactions: page(), responses: page() };
+function outboundInteraction(overrides = {}) {
+  return {
+    id: "interaction-1", tenant_id: "tenant-1", version: 1, created_at: "2026-12-15T00:05:00Z", updated_at: "2026-12-15T00:05:00Z",
+    allowed_actions: [], case_id: "case-1", channel: "email", direction: "outbound", occurred_at: "2026-12-15T00:05:00Z",
+    recorded_by: "agent-1", content_asset_id: "notice-asset-1", summary: "已以email告知客戶處置結果", publication_reference_ids: [],
+    ...overrides,
+  };
+}
+
+function model(caseOverrides = {}, interactionItems = []) {
+  return { case: serviceCase(caseOverrides), interactions: page(interactionItems), responses: page() };
 }
 
 async function mount(t, state) {
@@ -89,14 +98,15 @@ async function mount(t, state) {
   Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
   const app = createRoot(document.querySelector("main"));
   t.after(() => { act(() => app.unmount()); window.close(); });
-  const calls = { reload: 0, escalate: 0, resolve: [], reopen: [], draft: 0 };
+  const calls = { reload: 0, escalate: 0, resolve: [], reopen: [], draft: 0, logContact: [] };
   await act(() => app.render(createElement(CaseDetail, {
     state,
     onReload: () => calls.reload++,
     onEscalate: () => calls.escalate++,
-    onResolve: (code, summary) => calls.resolve.push({ code, summary }),
+    onResolve: (code, summary, noticeAssetId) => calls.resolve.push({ code, summary, noticeAssetId }),
     onReopen: (code, note) => calls.reopen.push({ code, note }),
     onDraftResponse: () => calls.draft++,
+    onLogContact: (summary) => calls.logContact.push(summary),
     interactionPageNumber: 1,
     responsePageNumber: 1,
     onNextInteractionPage: () => {},
@@ -133,6 +143,12 @@ async function fillReopenForm(reasonCode, note) {
   });
 }
 
+async function fillContactForm(summary) {
+  await act(async () => {
+    setValue(document.querySelector('textarea[aria-label="聯繫摘要"]'), summary);
+  });
+}
+
 test("結案 is disabled once the server stops advertising resolve_service_case, and shows the actual pending item and next step", async (t) => {
   await mount(t, { kind: "ready", value: model({ category: "billing", linked_refund_id: null, allowed_actions: ["escalate_service_case"] }) });
   const resolveButton = button("結案");
@@ -155,14 +171,50 @@ test("結案 blocked title distinguishes a pending technical result from a pendi
   assert.doesNotMatch(resolveButton.title, /退款/);
 });
 
-test("結案 stays disabled until a real closure type and summary are entered, then wires through what was typed", async (t) => {
-  const calls = await mount(t, { kind: "ready", value: model({ allowed_actions: ["resolve_service_case"] }) });
+test("結案 stays disabled until a real closure type and summary are entered, then wires through what was typed, citing this round's own logged contact", async (t) => {
+  const calls = await mount(t, {
+    kind: "ready",
+    value: model({ allowed_actions: ["resolve_service_case", "add_case_interaction"] }, [outboundInteraction()]),
+  });
   const resolveButton = button("結案");
   assert.equal(resolveButton.disabled, true, "resolve_service_case is allowed, but no closure type/summary was entered yet");
   await fillResolutionForm("customer_no_response", "已送達，客戶後續未回覆");
   assert.equal(resolveButton.disabled, false);
   await act(async () => resolveButton.click());
-  assert.deepEqual(calls.resolve, [{ code: "customer_no_response", summary: "已送達，客戶後續未回覆" }]);
+  assert.deepEqual(calls.resolve, [{ code: "customer_no_response", summary: "已送達，客戶後續未回覆", noticeAssetId: "notice-asset-1" }]);
+});
+
+// Codex retry finding 1 (five consecutive rounds): resolve itself must never
+// manufacture the customer_notice_evidence_id it then cites -- it may only
+// cite a notice that already exists as this case's own, independently
+// recorded outbound contact this round. With none recorded yet, 結案 must
+// stay disabled (and say why) no matter what closure type/summary is typed.
+test("結案 stays disabled with a clear message when this round has no logged customer contact yet, even with a real closure type and summary", async (t) => {
+  const calls = await mount(t, {
+    kind: "ready",
+    value: model({ allowed_actions: ["resolve_service_case", "add_case_interaction"] }),
+  });
+  const resolveButton = button("結案");
+  await fillResolutionForm("resolved", "已確認問題排除");
+  assert.equal(resolveButton.disabled, true, "resolve_service_case is allowed and the form is filled, but nothing was logged as this round's own contact");
+  assert.match(resolveButton.title, /結案需引用本案本輪已記錄的客戶聯繫/);
+  assert.match(resolveButton.title, /記錄客戶聯繫/);
+  await act(async () => resolveButton.click());
+  assert.deepEqual(calls.resolve, []);
+});
+
+test("記錄客戶聯繫 stays disabled without add_case_interaction permission, and until a real summary is entered, then wires through what was typed", async (t) => {
+  const denied = await mount(t, { kind: "ready", value: model({ allowed_actions: ["resolve_service_case"] }) });
+  assert.equal(button("送出聯繫紀錄").disabled, true, "no add_case_interaction permission at all");
+
+  const calls = await mount(t, { kind: "ready", value: model({ allowed_actions: ["resolve_service_case", "add_case_interaction"] }) });
+  const logButton = button("送出聯繫紀錄");
+  assert.equal(logButton.disabled, true, "add_case_interaction is allowed, but no contact summary was entered yet");
+  await fillContactForm("已致電客戶說明處置結果");
+  assert.equal(logButton.disabled, false);
+  await act(async () => logButton.click());
+  assert.deepEqual(calls.logContact, ["已致電客戶說明處置結果"]);
+  assert.deepEqual(denied.logContact, []);
 });
 
 test("重開案件 stays disabled while the server has not offered reopen_service_case", async (t) => {
@@ -191,6 +243,7 @@ function fakeServer(overrides = {}) {
     case: serviceCase({
       version: 3, allowed_actions: ["resolve_service_case", "reopen_service_case", "add_case_interaction"], ...overrides,
     }),
+    interactions: [],
   };
   const requests = [];
   const fetcher = async (input, init) => {
@@ -204,7 +257,11 @@ function fakeServer(overrides = {}) {
       return new Response(JSON.stringify(state.case), { status: 200, headers: { ETag: `"${state.case.version}"` } });
     }
     if (method === "GET" && url.includes("/service-cases/case-1/interactions")) {
-      return new Response(JSON.stringify(page()), { status: 200 });
+      // Real server behaviour: whatever has actually been logged this round
+      // is exactly what resolve's own candidate search (and this screen's)
+      // must see -- a static empty page here would hide a just-logged
+      // contact and defeat the very evidence check being tested.
+      return new Response(JSON.stringify(page(state.interactions)), { status: 200 });
     }
     if (method === "GET" && url.includes("/service-cases/case-1/responses")) {
       return new Response(JSON.stringify(page()), { status: 200 });
@@ -239,7 +296,9 @@ function conflictOrSuccess(record, state, nextStatus) {
 
 // Mirrors the real add_case_interaction response shape: its own ETag is
 // always the interaction's own version ("1"), not the case's new version --
-// the case's version only advances by one as a side effect.
+// the case's version only advances by one as a side effect. The logged
+// interaction is kept on state.interactions so it reappears on reload, the
+// same way the real case_interactions projection would.
 function interactionLogged(record, state) {
   if (record.headers["if-match"] !== `"${state.case.version}"`) {
     return new Response(JSON.stringify({
@@ -248,9 +307,16 @@ function interactionLogged(record, state) {
     }), { status: 412 });
   }
   state.case = { ...state.case, version: state.case.version + 1 };
-  return new Response(JSON.stringify({ id: "interaction-1", version: 1, case_id: "case-1", ...record.body }), {
-    status: 201, headers: { ETag: '"1"' },
-  });
+  const interaction = { id: `interaction-${state.interactions.length + 1}`, version: 1, case_id: "case-1", ...record.body };
+  state.interactions.push(interaction);
+  return new Response(JSON.stringify(interaction), { status: 201, headers: { ETag: '"1"' } });
+}
+
+async function logContactViaUi(summary = "已以email通知客戶處置結果") {
+  await fillContactForm(summary);
+  await act(async () => button("送出聯繫紀錄").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
 async function mountScreen(t, fetcher) {
@@ -266,30 +332,44 @@ async function mountScreen(t, fetcher) {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 }
 
-test("resolve sends the If-Match of the version actually displayed, not a version silently re-fetched first, and logs nothing once it hits a conflict", async (t) => {
-  const { state, requests, fetcher } = fakeServer();
+// Codex retry finding 1 (five consecutive rounds): resolve itself must never
+// manufacture its own customer_notice_evidence_id -- 記錄客戶聯繫 is the
+// explicit, independent existing operation (add_case_interaction) that
+// records a real outbound contact *before* resolve is even attempted, and
+// resolve only ever cites that already-recorded evidence.
+test("結案 stays disabled until 記錄客戶聯繫 has actually logged this round's own contact; resolve then cites that exact evidence", async (t) => {
+  const { requests, fetcher } = fakeServer();
   await mountScreen(t, fetcher);
-  assert.equal(state.case.version, 3);
+  assert.equal(button("結案").disabled, true, "no contact has been logged yet this round");
+  assert.equal(requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution")).length, 0);
 
-  // Someone else changes the case in the background; the open screen is not
-  // reloaded and still displays version 3.
-  state.case = { ...state.case, version: 4 };
+  // Logging the contact bumps the case's own version (a real side effect of
+  // add_case_interaction), which this screen correctly treats as "the case
+  // moved" and resets the in-progress resolution form -- so the resolution
+  // type/summary are filled only after the contact is already logged.
+  await logContactViaUi("已以email告知客戶處置結果");
+  const contactRequests = requests.filter((row) => row.method === "POST" && row.url.endsWith("/service-cases/case-1/interactions"));
+  assert.equal(contactRequests.length, 1, "記錄客戶聯繫 must call the real, independent add_case_interaction entry point");
+  assert.equal(contactRequests[0].body.direction, "outbound");
+  assert.equal(contactRequests[0].body.summary, "已以email告知客戶處置結果");
 
   await fillResolutionForm("resolved", "已確認問題排除");
+  assert.equal(button("結案").disabled, false, "resolve becomes available once this round's own contact exists");
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
   const resolveRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution"));
-  const noticeRequests = requests.filter((row) => row.method === "POST" && row.url.endsWith("/service-cases/case-1/interactions"));
-  assert.equal(resolveRequests.length, 1, "resolve must still be attempted with what is displayed on screen");
-  assert.equal(resolveRequests[0].headers["if-match"], '"3"', "must use the version displayed on screen, not a freshly re-fetched one");
-  assert.equal(noticeRequests.length, 0, "a resolve rejected on a version conflict must not leave a fabricated notice interaction behind");
-  assert.match(document.querySelector("main").outerHTML, /版本衝突/);
+  assert.equal(resolveRequests.length, 1, "resolve must have been attempted once the notice was already logged");
+  assert.equal(
+    resolveRequests[0].body.customer_notice_evidence_id, contactRequests[0].body.content_asset_id,
+    "resolve must cite the exact contact already logged, not a separate disconnected asset",
+  );
 });
 
 test("resolve submits the operator's actual chosen closure type and summary, not a fixed canned claim", async (t) => {
   const { requests, fetcher } = fakeServer();
   await mountScreen(t, fetcher);
+  await logContactViaUi();
   await fillResolutionForm("customer_no_response", "已送達客戶，截至目前尚未收到任何回覆");
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
@@ -302,85 +382,75 @@ test("resolve submits the operator's actual chosen closure type and summary, not
   assert.notEqual(resolveRequest.body.resolution_summary, "已回覆客戶並確認處理完畢。");
 });
 
-// Codex retry finding 1 (round 4, adjacent reproduction): logging the notice
-// interaction *before* resolve let a resolve attempt rejected by a business
-// rule (e.g. an unsupported closure claim) still leave a fabricated
-// "customer was emailed" interaction behind even though the case never
-// closed (UC-14 拒絕不寫歷程) -- the notice must only be recorded once
-// resolve has actually accepted it as this round's own evidence, and a
-// resolve that is rejected must write nothing to the case's own history.
-test("resolve logs a real outbound interaction documenting the notice only after resolve succeeds, citing that same evidence -- not a self-fabricated asset disconnected from the case", async (t) => {
-  const { requests, fetcher } = fakeServer();
+test("resolve sends the If-Match of the version actually displayed, not a version silently re-fetched first, and logs no further interaction once it hits a conflict", async (t) => {
+  const { state, requests, fetcher } = fakeServer();
   await mountScreen(t, fetcher);
+  await logContactViaUi();
+  const displayedVersion = state.case.version;
+  const contactCountBeforeConflict = state.interactions.length;
+
+  // Someone else changes the case in the background; the open screen is not
+  // reloaded again and still displays the version from right after logging
+  // the contact above.
+  state.case = { ...state.case, version: displayedVersion + 1 };
+
   await fillResolutionForm("resolved", "已確認問題排除");
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-  const resolveIndex = requests.findIndex((row) => row.url.endsWith("/service-cases/case-1/resolution"));
-  const noticeIndex = requests.findIndex((row) => row.url.endsWith("/service-cases/case-1/interactions"));
-  assert.ok(resolveIndex >= 0, "resolve request must have been sent");
-  assert.ok(noticeIndex >= 0, "an outbound interaction documenting the notice must be logged");
-  assert.ok(noticeIndex > resolveIndex, "the notice must only be logged after resolve has actually succeeded, not before");
-  const resolveRequest = requests[resolveIndex];
-  const noticeRequest = requests[noticeIndex];
-  assert.equal(noticeRequest.body.direction, "outbound");
-  assert.ok(noticeRequest.body.content_asset_id);
-  assert.equal(
-    resolveRequest.body.customer_notice_evidence_id, noticeRequest.body.content_asset_id,
-    "resolve must cite the exact evidence it then logs as this case's own notice, not a separate disconnected asset",
-  );
+  const resolveRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution"));
+  assert.equal(resolveRequests.length, 1, "resolve must still be attempted with what is displayed on screen");
+  assert.equal(resolveRequests[0].headers["if-match"], `"${displayedVersion}"`, "must use the version displayed on screen, not a freshly re-fetched one");
+  assert.equal(state.interactions.length, contactCountBeforeConflict, "a resolve rejected on a version conflict must not add a new interaction");
+  assert.match(document.querySelector("main").outerHTML, /版本衝突/);
 });
 
-test("resolve rejected by a business rule (not a version conflict) leaves no notice interaction behind", async (t) => {
+// Codex retry finding 1 (round 4, adjacent reproduction): a resolve rejected
+// by a business rule (e.g. an unsupported closure claim) must leave no
+// fabricated history behind either -- UC-14 拒絕不寫歷程 -- even though a
+// real contact was already, legitimately logged beforehand.
+test("resolve rejected by a business rule (not a version conflict) does not add any further interaction", async (t) => {
   const { state, requests, fetcher } = fakeServer();
   state.onResolve = () => new Response(JSON.stringify({
     status: 422, code: "customer_no_response_unsupported", detail: "customer_no_response requires a delivered response with no reply",
     correlation_id: "corr-5", retryable: false,
   }), { status: 422 });
   await mountScreen(t, fetcher);
+  await logContactViaUi();
+  const contactCountBeforeReject = state.interactions.length;
+
   await fillResolutionForm("customer_no_response", "已送達，客戶無回覆");
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
   assert.equal(requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution")).length, 1);
   assert.equal(
-    requests.filter((row) => row.url.endsWith("/service-cases/case-1/interactions")).length, 0,
-    "a rejected resolve must not have logged a notice interaction the customer could see even though the case never closed",
+    state.interactions.length, contactCountBeforeReject,
+    "a rejected resolve must not add any further interaction even though the case never closed",
   );
 });
 
-// Codex retry finding 1 (round 3/4): a specialist (e.g. compliance_reviewer
-// handling a complaint) can have only resolve_service_case in
-// allowed_actions -- not add_case_interaction, which is reserved for
-// service_agent/the owning customer. Blindly calling /interactions before
-// every resolve 403s for exactly this legitimate actor and blocks them from
-// ever resolving. They instead cite the case's own handoff evidence
-// (visible to them via handoff_context_asset_id, the same field the
-// assigned-specialist view already exposes) as this round's notice.
-test("resolve cites the case's own handoff evidence instead of logging a new interaction, for a specialist who cannot log one, using the version actually displayed", async (t) => {
-  const { state, requests, fetcher } = fakeServer({
-    allowed_actions: ["resolve_service_case"], handoff_context_asset_id: "handoff-evidence-1",
-  });
+// With add_case_interaction now granted to the case's own assigned
+// specialist (not only service_agent), a specialist handling e.g. a
+// complaint logs the real contact themselves via the same independent
+// action -- there is no longer a "cite unrelated handoff evidence instead"
+// fallback inside resolve.
+test("a specialist who is granted add_case_interaction for this case logs contact themselves, then resolves citing it", async (t) => {
+  const { requests, fetcher } = fakeServer({ allowed_actions: ["resolve_service_case", "add_case_interaction"] });
   await mountScreen(t, fetcher);
+  await logContactViaUi("獨立複查結果已以email告知客戶");
   await fillResolutionForm("resolved", "獨立複查後確認處置並告知客戶");
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-  const noticeRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/interactions"));
+  const contactRequest = requests.find((row) => row.method === "POST" && row.url.endsWith("/service-cases/case-1/interactions"));
   const resolveRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/resolution"));
-  assert.equal(noticeRequest, undefined, "must not attempt to log an interaction this actor is not authorized to create");
-  assert.ok(resolveRequest, "resolve request must still have been sent");
-  // No interaction is logged in this branch, so the case's version is never
-  // bumped before resolve -- the If-Match must be the version actually
-  // displayed (3), not that version incremented as if a notice had been
-  // logged first.
-  assert.equal(resolveRequest.headers["if-match"], '"3"');
-  assert.equal(resolveRequest.body.customer_notice_evidence_id, "handoff-evidence-1");
-  assert.equal(state.case.version, 4, "resolve must actually have succeeded, not merely have been sent and then rejected");
-  assert.equal(state.case.state, "resolved");
+  assert.ok(contactRequest, "the specialist must be able to log their own contact via the real add_case_interaction entry point");
+  assert.ok(resolveRequest, "resolve request must have been sent");
+  assert.equal(resolveRequest.body.customer_notice_evidence_id, contactRequest.body.content_asset_id);
 });
 
-test("resolve is blocked with a clear message, not a silent 403, when a specialist has no interaction permission and no handoff evidence either", async (t) => {
+test("結案 stays disabled with a clear message, never a silent 403, for an actor with neither add_case_interaction permission nor any logged contact", async (t) => {
   const { requests, fetcher } = fakeServer({ allowed_actions: ["resolve_service_case"] });
   await mountScreen(t, fetcher);
   await fillResolutionForm("resolved", "獨立複查後確認處置並告知客戶");
@@ -389,10 +459,44 @@ test("resolve is blocked with a clear message, not a silent 403, when a speciali
 
   assert.equal(requests.filter((row) => row.url.endsWith("/service-cases/case-1/interactions")).length, 0);
   assert.equal(requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution")).length, 0);
-  assert.match(document.querySelector("main").outerHTML, /無法記錄客戶聯繫證據/);
+  assert.match(document.querySelector("main").outerHTML, /結案需引用本案本輪已記錄的客戶聯繫/);
 });
 
-test("retrying the same resolve attempt after a transient failure reuses the same notice evidence and Idempotency-Key, not a freshly minted asset", async (t) => {
+test("retrying the same 記錄客戶聯繫 attempt after a transient failure reuses the same evidence asset and Idempotency-Key, not a freshly minted one", async (t) => {
+  let attempt = 0;
+  const { requests, fetcher } = fakeServer();
+  const wrapped = async (input, init) => {
+    const url = String(input);
+    if (String(init?.method) === "POST" && url.endsWith("/service-cases/case-1/interactions")) {
+      attempt += 1;
+      if (attempt === 1) {
+        requests.push({ url, method: "POST", headers: Object.fromEntries(new Headers(init.headers)), body: JSON.parse(String(init.body)) });
+        return new Response(JSON.stringify({
+          status: 503, code: "dependency_unavailable", detail: "temporarily unavailable", correlation_id: "corr-4", retryable: true,
+        }), { status: 503 });
+      }
+    }
+    return fetcher(input, init);
+  };
+  await mountScreen(t, wrapped);
+  await fillContactForm("已以email告知客戶處置結果");
+  await act(async () => button("送出聯繫紀錄").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  await act(async () => button("送出聯繫紀錄").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  const assetRequests = requests.filter((row) => row.url.includes("/internal/platform/world/assets"));
+  assert.equal(assetRequests.length, 1, "a retried 記錄客戶聯繫 attempt must cite the same evidence, not mint a fresh asset every click");
+
+  const contactRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/interactions"));
+  assert.equal(contactRequests.length, 2, "the first attempt failed transiently and the operator retried the identical attempt");
+  assert.equal(contactRequests[0].headers["idempotency-key"], contactRequests[1].headers["idempotency-key"],
+    "an unchanged retry of the same attempt must reuse the same Idempotency-Key, not mint a fresh one");
+  assert.equal(contactRequests[0].body.content_asset_id, contactRequests[1].body.content_asset_id,
+    "the retried attempt must cite the same evidence asset created on the first attempt");
+});
+
+test("retrying the same resolve attempt after a transient failure replays the same Idempotency-Key and notice evidence", async (t) => {
   let resolveAttempt = 0;
   const { requests, fetcher } = fakeServer();
   const wrapped = async (input, init) => {
@@ -409,6 +513,7 @@ test("retrying the same resolve attempt after a transient failure reuses the sam
     return fetcher(input, init);
   };
   await mountScreen(t, wrapped);
+  await logContactViaUi();
   await fillResolutionForm("resolved", "已確認問題排除並回覆客戶");
 
   await act(async () => button("結案").click());
@@ -416,19 +521,12 @@ test("retrying the same resolve attempt after a transient failure reuses the sam
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
-  const assetRequests = requests.filter((row) => row.url.includes("/internal/platform/world/assets"));
-  assert.equal(assetRequests.length, 1, "a retried resolve attempt must cite the same notice evidence, not mint a fresh asset every click");
-
   const resolveRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution"));
   assert.equal(resolveRequests.length, 2, "the first attempt failed transiently and the operator retried the identical attempt");
   assert.equal(resolveRequests[0].headers["idempotency-key"], resolveRequests[1].headers["idempotency-key"],
     "an unchanged retry of the same attempt must reuse the same Idempotency-Key, not mint a fresh one");
   assert.equal(resolveRequests[0].body.customer_notice_evidence_id, resolveRequests[1].body.customer_notice_evidence_id,
-    "the retried attempt must cite the same evidence asset created on the first attempt");
-
-  const noticeRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/interactions"));
-  assert.ok(noticeRequest, "the notice must be logged once the retried resolve actually succeeds");
-  assert.equal(noticeRequest.body.content_asset_id, resolveRequests[1].body.customer_notice_evidence_id);
+    "the retried attempt must cite the same already-logged notice evidence");
 });
 
 test("reopen submits the operator's actual chosen reason and note, not a fixed reason_code", async (t) => {

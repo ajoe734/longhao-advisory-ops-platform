@@ -32,6 +32,7 @@ from tests.modules.service_cases.conftest import (
     case_body,
     create_case,
     draft_body,
+    log_outbound_notice,
     receive_receipt,
 )
 
@@ -74,10 +75,11 @@ def test_m13_producer_envelopes_validate_against_shared_json_schemas(m13, agent,
         "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
     }, expected_version=case["version"], idempotency_key="contract-escalate-001")
     case_latest = service.get_service_case(agent, case["id"]).data
+    version = log_outbound_notice(m13, agent, case["id"], case_latest["version"], "contract")
     service.resolve_service_case(agent, case["id"], {
         "resolution_code": "contract_resolved", "resolution_summary": "完成契約測試案件",
         "customer_notice_evidence_id": NOTICE_EVIDENCE,
-    }, expected_version=case_latest["version"], idempotency_key="contract-resolve-001")
+    }, expected_version=version, idempotency_key="contract-resolve-001")
 
     second_case = create_case(service, agent, "contract-create-002").data
     draft = service.draft_service_response(agent, second_case["id"], draft_body(), expected_version=second_case["version"], idempotency_key="contract-draft-001").data

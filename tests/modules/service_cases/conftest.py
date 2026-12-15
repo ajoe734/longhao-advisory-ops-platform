@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "apps" / "api" / "src"))
 sys.path.insert(0, str(ROOT))
 
 from modules.service_cases.automation import LocalDraftingAssistant
-from modules.service_cases.domain import ActorContext
+from modules.service_cases.domain import ActorContext, wire_time
 from modules.service_cases.ports import (
     FakeChannelBindings,
     FakeIntegrationKeys,
@@ -149,6 +149,25 @@ def receive_receipt(
         context, body, provider=provider, idempotency_key=idempotency_key,
         webhook_timestamp=ts, webhook_nonce=nc, signature=sig, raw_body=raw_body,
     )
+
+
+def log_outbound_notice(
+    m13, agent, case_id: str, version: int, key_prefix: str,
+    summary: str = "已回覆客戶，告知處置結果", asset: str = NOTICE_EVIDENCE,
+) -> int:
+    """Logs a real, case-owned outbound interaction and returns the case's
+    new version (add_case_interaction's own response ETag is the
+    interaction's own version, always 1, not the case's). resolve_service_case
+    requires customer_notice_evidence_id to cite an actual delivered response
+    or logged outbound contact this round -- it never accepts an unrelated
+    tenant asset just because one exists (UC-14/S14.3)."""
+    m13["service"].add_case_interaction(
+        agent, case_id, {
+            "channel": "email", "direction": "outbound", "occurred_at": wire_time(m13["clock"]()),
+            "content_asset_id": asset, "summary": summary,
+        }, expected_version=version, idempotency_key=f"{key_prefix}-notice-001",
+    )
+    return version + 1
 
 
 def customer_context(customer_id: str = CUSTOMER_ID, actor_id: str = CUSTOMER_ID) -> ActorContext:

@@ -11,11 +11,13 @@ from modules.service_cases.domain import ActorContext, ConflictError, ForbiddenE
 from tests.modules.service_cases.conftest import (
     CHANNEL_BINDING,
     CONTEXT_EVIDENCE,
+    NOTICE_EVIDENCE,
     SUPERVISOR,
     TENANT,
     case_body,
     create_case,
     draft_body,
+    log_outbound_notice,
 )
 
 
@@ -158,10 +160,11 @@ def test_case_allowed_actions_offer_send_and_never_offer_resolve_twice(m13, agen
     assert "send_service_response" in case["allowed_actions"]
     assert "resolve_service_case" in case["allowed_actions"]
 
+    version = log_outbound_notice(m13, agent, case["id"], case["version"], "allowed-actions")
     resolved = service.resolve_service_case(agent, case["id"], {
         "resolution_code": "fixed", "resolution_summary": "問題已處理完成",
-        "customer_notice_evidence_id": CONTEXT_EVIDENCE,
-    }, expected_version=case["version"], idempotency_key="allowed-actions-resolve-001").data
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }, expected_version=version, idempotency_key="allowed-actions-resolve-001").data
     assert "resolve_service_case" not in resolved["allowed_actions"]
     assert "send_service_response" not in resolved["allowed_actions"]
 

@@ -46,6 +46,7 @@ from tests.modules.service_cases.conftest import (
     TENANT,
     create_case,
     draft_body,
+    log_outbound_notice as _log_outbound_notice,
     receive_receipt,
 )
 
@@ -67,23 +68,6 @@ def _draft_content_sha(m13, draft) -> str:
     return sha256(got["text"].encode("utf-8")).hexdigest() if got["text"] else "0" * 64
 
 
-def _log_outbound_notice(
-    m13, agent, case_id: str, version: int, key_prefix: str,
-    summary: str = "已回覆客戶，告知處置結果", asset: str = NOTICE_EVIDENCE,
-) -> int:
-    """Logs a real, case-owned outbound interaction and returns the case's
-    new version (add_case_interaction's own response ETag is the
-    interaction's own version, always 1, not the case's -- see
-    service.py's add_case_interaction mutate)."""
-    m13["service"].add_case_interaction(
-        agent, case_id, {
-            "channel": "email", "direction": "outbound", "occurred_at": wire_time(m13["clock"]()),
-            "content_asset_id": asset, "summary": summary,
-        }, expected_version=version, idempotency_key=f"{key_prefix}-notice-001",
-    )
-    return version + 1
-
-
 def _send_response(m13, agent, agent_two, case, key_prefix: str) -> dict:
     """Drives the real draft -> approve -> send chain to produce one dispatch."""
     service = m13["service"]
@@ -103,6 +87,27 @@ def _send_response(m13, agent, agent_two, case, key_prefix: str) -> dict:
         "approval_id": approval["id"], "template_version": "manual", "publication_reference_ids": [],
         "valid_until": "2027-01-01T00:00:00Z",
     }, expected_version=latest["version"], idempotency_key=f"{key_prefix}-send-001").data
+
+
+def _worker_send(m13, dispatch_id: str, *, failure_mode: str | None = None, max_attempts: int = 1, worker_id: str = "worker-1"):
+    """Drives the real ResponseDispatchSender so the dispatch carries an
+    actual response_attempts row and dispatch.provider_message_ref -- the
+    only things a later receipt may legitimately match against (a receipt
+    for an attempt-less dispatch, or one with the wrong ref, is quarantined
+    and must not move dispatch.status; see
+    receive_service_response_receipt). Returns the worker result and the
+    attempt actually recorded for this dispatch, if any."""
+    provider = LocalMessagingProvider()
+    if failure_mode:
+        provider.failure_mode = failure_mode
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=max_attempts)
+    result = sender.run_once(worker_id)
+    attempt = next(
+        (a for (tenant, _), a in m13["repository"].snapshot().response_attempts.items()
+         if tenant == TENANT and a.response_id == dispatch_id),
+        None,
+    )
+    return result, attempt
 
 
 # ---- refund outcome gate --------------------------------------------------
@@ -142,10 +147,11 @@ def test_resolve_allowed_once_linked_refund_is_confirmed(m13, agent):
     case = create_case(service, agent, "refund-confirmed-create-001", category="refund").data
     refund_id = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-confirmed")
 
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(linked_refund_id=refund_id),
-        expected_version=case["version"], idempotency_key="refund-confirmed-resolve-001",
+        expected_version=version, idempotency_key="refund-confirmed-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
     assert resolved["linked_refund_id"] == refund_id
@@ -161,10 +167,11 @@ def test_resolve_allowed_once_linked_refund_is_rejected(m13, agent):
     case = create_case(service, agent, "refund-rejected-create-001", category="refund").data
     refund_id = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_id, "rejected")
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-rejected")
 
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(linked_refund_id=refund_id, resolution_code="refund_rejected"),
-        expected_version=case["version"], idempotency_key="refund-rejected-resolve-001",
+        expected_version=version, idempotency_key="refund-rejected-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
 
@@ -195,9 +202,10 @@ def test_resolve_action_hidden_and_blocked_once_a_reopened_case_refund_goes_pend
     case = create_case(service, agent, "refund-relink-create-001", category="refund").data
     refund_id = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-relink")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(linked_refund_id=refund_id),
-        expected_version=case["version"], idempotency_key="refund-relink-resolve-001",
+        expected_version=version, idempotency_key="refund-relink-resolve-001",
     ).data
     assert resolved["linked_refund_id"] == refund_id
 
@@ -269,8 +277,9 @@ def test_resolve_allowed_for_technical_case_once_a_response_is_processed(m13, ag
     service = m13["service"]
     case = create_case(service, agent, "technical-dispatch-create-001", category="technical").data
     dispatch = _send_response(m13, agent, agent_two, case, "technical-dispatch")
+    _, attempt = _worker_send(m13, dispatch["id"])
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-technical-1",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="technical-dispatch-receipt-001")
 
@@ -293,10 +302,10 @@ def test_resolve_blocked_for_technical_case_whose_only_dispatch_was_merely_accep
     service = m13["service"]
     case = create_case(service, agent, "technical-accepted-only-create-001", category="technical").data
     dispatch = _send_response(m13, agent, agent_two, case, "technical-accepted-only")
-    receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-technical-accepted-1",
-        "provider_status": "accepted", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
-    }, idempotency_key="technical-accepted-only-receipt-001")
+    # A successful worker send alone lands the dispatch in "accepted" -- the
+    # provider confirmed it only entered the send queue, nothing more.
+    result, _ = _worker_send(m13, dispatch["id"])
+    assert result.processed == 1
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
@@ -316,10 +325,9 @@ def test_resolve_blocked_for_technical_case_whose_only_dispatch_confirmed_failed
     service = m13["service"]
     case = create_case(service, agent, "technical-failed-only-create-001", category="technical").data
     dispatch = _send_response(m13, agent, agent_two, case, "technical-failed-only")
-    receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-technical-failed-1",
-        "provider_status": "failed", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
-    }, idempotency_key="technical-failed-only-receipt-001")
+    # A provider-rejected worker send is a genuine, terminal "failed" result.
+    result, _ = _worker_send(m13, dispatch["id"], failure_mode="rejected")
+    assert result.dead_lettered == 1
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
@@ -387,10 +395,7 @@ def test_resolve_blocked_when_the_only_processed_dispatch_predates_the_technical
     service = m13["service"]
     case = create_case(service, agent, "pre-escalation-dispatch-create-001", category="access").data
     dispatch = _send_response(m13, agent, agent_two, case, "pre-escalation-dispatch")
-    receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-pre-escalation-1",
-        "provider_status": "accepted", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
-    }, idempotency_key="pre-escalation-dispatch-receipt-001")
+    _worker_send(m13, dispatch["id"])
     m13["clock"].advance(60)
     latest = service.get_service_case(agent, case["id"]).data
     escalated = service.escalate_service_case(agent, case["id"], {
@@ -417,8 +422,9 @@ def test_resolve_allowed_for_access_case_once_a_response_is_processed_after_the_
         "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
     }, expected_version=case["version"], idempotency_key="post-escalation-dispatch-escalate-001").data
     dispatch = _send_response(m13, agent, agent_two, escalated, "post-escalation-dispatch")
+    _, attempt = _worker_send(m13, dispatch["id"])
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-post-escalation-1",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="post-escalation-dispatch-receipt-001")
 
@@ -474,9 +480,10 @@ def test_resolve_blocked_when_resolve_tries_to_substitute_a_different_refund(m13
     case = create_case(service, agent, "refund-swap-create-001", category="refund").data
     refund_a = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_a, "confirmed")
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-swap")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(linked_refund_id=refund_a),
-        expected_version=case["version"], idempotency_key="refund-swap-resolve-001",
+        expected_version=version, idempotency_key="refund-swap-resolve-001",
     ).data
     reopened = service.reopen_service_case(
         agent, case["id"], {"reason_code": "customer_disputes_refund_amount"},
@@ -542,10 +549,11 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_case(m13, 
     refund_a = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_a, "confirmed")
     refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_a, payment_a)
+    version_a = _log_outbound_notice(m13, agent, case_a["id"], case_a["version"], "refund-owner-a")
 
     resolved_a = service.resolve_service_case(
         agent, case_a["id"], _resolve_body(linked_refund_id=refund_a),
-        expected_version=case_a["version"], idempotency_key="refund-owner-a-resolve-001",
+        expected_version=version_a, idempotency_key="refund-owner-a-resolve-001",
     ).data
     assert resolved_a["linked_refund_id"] == refund_a
 
@@ -592,9 +600,10 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_customer_d
         )
     assert failure.value.code == "refund_ownership_mismatch"
 
+    version_a = _log_outbound_notice(m13, agent, case_a["id"], case_a["version"], "refund-owner-customer-a")
     resolved_a = service.resolve_service_case(
         agent, case_a["id"], _resolve_body(linked_refund_id=refund_a),
-        expected_version=case_a["version"], idempotency_key="refund-owner-customer-a-resolve-001",
+        expected_version=version_a, idempotency_key="refund-owner-customer-a-resolve-001",
     ).data
     assert resolved_a["linked_refund_id"] == refund_a
 
@@ -660,10 +669,11 @@ def test_resolve_keeps_the_case_s_own_linked_refund_when_the_request_omits_it(m1
 
     latest = service.get_service_case(agent, case["id"]).data
     assert latest["linked_refund_id"] == refund_id
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "refund-omitted")
 
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(),
-        expected_version=latest["version"], idempotency_key="refund-omitted-resolve-001",
+        expected_version=version, idempotency_key="refund-omitted-resolve-001",
     ).data
     assert resolved["linked_refund_id"] == refund_id
 
@@ -766,8 +776,9 @@ def test_resolve_rejects_customer_no_response_once_the_customer_actually_replied
     service = m13["service"]
     case = create_case(service, agent, "no-response-replied-create-001").data
     dispatch = _send_response(m13, agent, agent_two, case, "no-response-replied")
+    _, attempt = _worker_send(m13, dispatch["id"])
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-replied-1",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="no-response-replied-receipt-001")
     latest = service.get_service_case(agent, case["id"]).data
@@ -848,8 +859,9 @@ def test_resolve_allowed_once_response_was_delivered_with_no_customer_reply(m13,
     service = m13["service"]
     case = create_case(service, agent, "dispatch-delivered-create-001").data
     dispatch = _send_response(m13, agent, agent_two, case, "dispatch-delivered")
+    _, attempt = _worker_send(m13, dispatch["id"])
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-delivered-1",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="dispatch-delivered-receipt-001")
 
@@ -869,8 +881,9 @@ def test_resolve_allowed_after_an_explicit_delivery_failure(m13, agent, agent_tw
     service = m13["service"]
     case = create_case(service, agent, "dispatch-failed-create-001").data
     dispatch = _send_response(m13, agent, agent_two, case, "dispatch-failed")
+    _, attempt = _worker_send(m13, dispatch["id"])
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-failed-1",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "failed", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="dispatch-failed-receipt-001")
 
@@ -892,9 +905,10 @@ def test_reopen_continues_the_same_case_row_and_replays_on_retry(m13, agent):
     "reopened" event."""
     service = m13["service"]
     case = create_case(service, agent, "reopen-lineage-create-001").data
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "reopen-lineage")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(),
-        expected_version=case["version"], idempotency_key="reopen-lineage-resolve-001",
+        expected_version=version, idempotency_key="reopen-lineage-resolve-001",
     ).data
 
     reopened = service.reopen_service_case(
@@ -966,9 +980,10 @@ def test_resolve_blocked_when_resolve_reuses_a_previous_round_s_notice_evidence(
     into a round that needs its own result (UC-14 "同問題重開沿用原案")."""
     service = m13["service"]
     case = create_case(service, agent, "notice-stale-create-001").data
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "notice-stale")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(),
-        expected_version=case["version"], idempotency_key="notice-stale-resolve-001",
+        expected_version=version, idempotency_key="notice-stale-resolve-001",
     ).data
 
     reopened = service.reopen_service_case(
@@ -1000,15 +1015,16 @@ def test_resolve_retried_with_the_same_key_and_body_after_a_lost_response_writes
     turning an identical retry into a different request body."""
     service = m13["service"]
     case = create_case(service, agent, "resolve-replay-create-001").data
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "resolve-replay")
     body = _resolve_body()
     first = service.resolve_service_case(
-        agent, case["id"], body, expected_version=case["version"], idempotency_key="resolve-replay-resolve-001",
+        agent, case["id"], body, expected_version=version, idempotency_key="resolve-replay-resolve-001",
     )
     assert first.idempotency_replayed is False
     assert first.data["state"] == "resolved"
 
     retry = service.resolve_service_case(
-        agent, case["id"], body, expected_version=case["version"], idempotency_key="resolve-replay-resolve-001",
+        agent, case["id"], body, expected_version=version, idempotency_key="resolve-replay-resolve-001",
     )
     assert retry.idempotency_replayed is True
     assert retry.data == first.data
@@ -1195,8 +1211,9 @@ def test_resolve_rejects_customer_no_response_when_the_reply_has_the_same_timest
     service = m13["service"]
     case = create_case(service, agent, "same-instant-reply-create-001").data
     dispatch = _send_response(m13, agent, agent_two, case, "same-instant-reply")
+    _, attempt = _worker_send(m13, dispatch["id"])
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-same-instant-1",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="same-instant-reply-receipt-001")
     latest = service.get_service_case(agent, case["id"]).data
@@ -1224,8 +1241,9 @@ def test_resolve_rejects_customer_no_response_when_the_delivered_response_predat
     service = m13["service"]
     case = create_case(service, agent, "reopened-no-response-create-001").data
     dispatch = _send_response(m13, agent, agent_two, case, "reopened-no-response")
+    _, attempt = _worker_send(m13, dispatch["id"])
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-reopened-1",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="reopened-no-response-receipt-001")
     latest = service.get_service_case(agent, case["id"]).data
@@ -1295,9 +1313,10 @@ def test_reopen_persists_note_and_evidence_asset_ids_for_the_reopen_reason(m13, 
     why the case was reopened."""
     service = m13["service"]
     case = create_case(service, agent, "reopen-evidence-create-001").data
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "reopen-evidence")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(),
-        expected_version=case["version"], idempotency_key="reopen-evidence-resolve-001",
+        expected_version=version, idempotency_key="reopen-evidence-resolve-001",
     ).data
 
     reopened = service.reopen_service_case(

@@ -16,7 +16,7 @@ import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page a
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
-import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, isAllowed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
+import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
 import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
 import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
 import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
@@ -329,18 +329,19 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
     idempotencyKeyCache.current.set(cacheKey, fresh);
     return fresh;
   };
-  // Keyed the same way as stableIdempotencyKey, so a retried resolve attempt
-  // (e.g. after a 503) cites the exact same notice it logged the first time
-  // instead of minting a fresh, unlinked asset on every click -- that asset
-  // churn is what turned a lost-response retry into an idempotency_conflict
-  // (same key, different body) rather than a clean replay.
-  const resolutionNoticeCache = useRef(new Map<string, { assetId: string; occurredAt: string }>());
-  const stableResolutionNotice = async (signature: string, label: string): Promise<{ assetId: string; occurredAt: string }> => {
-    const existing = resolutionNoticeCache.current.get(signature);
+  // Keyed the same way as stableIdempotencyKey, so a retried "記錄客戶聯繫"
+  // attempt (e.g. after a 503) cites the exact same evidence it attached the
+  // first time instead of minting a fresh, unlinked asset on every click --
+  // that asset churn is what turned a lost-response retry into an
+  // idempotency_conflict (same key, different body) rather than a clean
+  // replay.
+  const contactEvidenceCache = useRef(new Map<string, { assetId: string; occurredAt: string }>());
+  const stableContactEvidence = async (signature: string, label: string): Promise<{ assetId: string; occurredAt: string }> => {
+    const existing = contactEvidenceCache.current.get(signature);
     if (existing) return existing;
     const assetId = await attachSyntheticEvidence(fetcher, label);
     const notice = { assetId, occurredAt: new Date().toISOString() };
-    resolutionNoticeCache.current.set(signature, notice);
+    contactEvidenceCache.current.set(signature, notice);
     return notice;
   };
   const [state, reload, setState] = useViewState<M13View<CaseDetailModel>>(
@@ -393,53 +394,36 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
     "escalate_service_case", `escalate:${currentCase?.version ?? ""}`,
     async (etag, key) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, key),
   );
-  const resolve = (resolutionCode: string, resolutionSummary: string) => {
-    const signature = `resolve:${currentCase?.version ?? ""}:${resolutionCode}:${resolutionSummary}`;
+  // customer_notice_evidence_id must cite a notice that is already a real,
+  // independently recorded outbound contact with the customer this round
+  // (UC-14/S14.3 "對客交付與回執...通路證據") -- resolve itself must never
+  // be the action that also manufactures that evidence. CaseDetail only
+  // enables the 結案 button once it has found such a record among this
+  // case's own loaded interactions and supplies its asset id here.
+  const resolve = (resolutionCode: string, resolutionSummary: string, noticeAssetId: string) => act(
+    "resolve_service_case", `resolve:${currentCase?.version ?? ""}:${resolutionCode}:${resolutionSummary}:${noticeAssetId}`,
+    (etag, key) => api.resolveCase(id, etag, {
+      resolution_code: resolutionCode, resolution_summary: resolutionSummary,
+      customer_notice_evidence_id: noticeAssetId,
+    }, key),
+  );
+  // The explicit, independent "記錄客戶聯繫" action: logs a real outbound
+  // interaction via the existing add_case_interaction entry point, on its
+  // own -- not implicitly inside resolve, and not derived from the
+  // resolution summary. Any staff actor the case itself grants
+  // add_case_interaction to (service_agent, or the case's own assigned
+  // specialist) may use it, including a specialist who only otherwise has
+  // resolve_service_case in allowed_actions.
+  const logContact = (summary: string) => {
+    const signature = `log_contact:${currentCase?.version ?? ""}:${summary}`;
     return act(
-      "resolve_service_case", signature,
+      "add_case_interaction", signature,
       async (etag, key) => {
-        // customer_notice_evidence_id must cite a notice that actually
-        // belongs to this case's current round (UC-14/S14.3 "對客交付與回執
-        // ...通路證據"), not a floating asset nobody can trace back to the
-        // case. Not every actor who may resolve a case may also log one
-        // (e.g. a compliance_reviewer specialist handling a complaint has
-        // only resolve_service_case in allowed_actions): attempting the
-        // interaction call for them would 403 and block a legitimate
-        // resolution, so they instead cite the case's own handoff evidence
-        // (visible to them as the assigned specialist) as the record of
-        // what was actually reviewed.
-        const canLogNotice = isAllowed(currentCase?.allowed_actions ?? [], "add_case_interaction");
-        let noticeAssetId: string;
-        let notice: { assetId: string; occurredAt: string } | null = null;
-        if (canLogNotice) {
-          notice = await stableResolutionNotice(signature, `resolution notice ${id}: ${resolutionSummary}`);
-          noticeAssetId = notice.assetId;
-        } else {
-          const handoffEvidence = (currentCase as unknown as { handoff_context_asset_id?: string | null } | null)?.handoff_context_asset_id;
-          if (!handoffEvidence) {
-            throw new Error("此身分無法記錄客戶聯繫證據，且案件沒有可引用的交接證據，請改由客服人員記錄回覆內容後再結案。");
-          }
-          noticeAssetId = handoffEvidence;
-        }
-        const resolved = await api.resolveCase(id, etag, {
-          resolution_code: resolutionCode, resolution_summary: resolutionSummary,
-          customer_notice_evidence_id: noticeAssetId,
+        const notice = await stableContactEvidence(signature, `customer contact ${id}: ${summary}`);
+        return api.addInteraction(id, etag, {
+          channel: "email", direction: "outbound", occurred_at: notice.occurredAt,
+          content_asset_id: notice.assetId, summary,
         }, key);
-        if (notice) {
-          // Only record this round's notice in the customer-visible timeline
-          // once resolve has actually accepted it as this round's own result
-          // -- logging the interaction *before* resolve let a rejected
-          // attempt (e.g. an unsupported closure claim) leave a fabricated
-          // "customer was emailed" record behind even though the case never
-          // actually closed (UC-14 拒絕不寫歷程). A failure here is
-          // best-effort only: the case is already resolved by this point,
-          // so it must not be reported as if the resolve itself failed.
-          await api.addInteraction(id, resolved.etag, {
-            channel: "email", direction: "outbound", occurred_at: notice.occurredAt,
-            content_asset_id: notice.assetId, summary: `已回覆客戶，處置結果：${resolutionSummary}`,
-          }, stableIdempotencyKey("log_resolution_notice", signature)).catch(() => {});
-        }
-        return resolved;
       },
     );
   };
@@ -465,6 +449,7 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
     onResolve={resolve}
     onReopen={reopen}
     onDraftResponse={draft}
+    onLogContact={logContact}
     interactionPageNumber={interactionPagination.pageNumber}
     responsePageNumber={responsePagination.pageNumber}
     onNextInteractionPage={interactionPagination.next}
