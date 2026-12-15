@@ -13,16 +13,19 @@ from modules.finance_control.domain import ActorContext as FinanceActor, DomainE
 from modules.legendflow_delivery.domain import (
     CHANNEL_PROVIDER_NAME, ActorContext as DeliveryActor, DomainError as DeliveryError,
 )
+from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
 
+# Internal command capability, never a directory or login role.
+ORIGINAL_SIGNER = "signature_recovery_owner"
 READ_ROLES = {
-    "signature": frozenset({"analyst_signer", "analyst_reviewer", "compliance_reviewer"}),
+    "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
     "delivery": frozenset({"delivery_operator"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
-    "signature": ("analyst_signer", "compliance_reviewer"),
+    "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_operator",),
     "refund": ("finance_operator", "finance_checker"),
 }
@@ -98,17 +101,31 @@ class RecoverySources:
             raise PlatformError(503, "RECOVERY_SOURCE_UNAVAILABLE", "原業務模組暫時無法查詢。", retryable=True)
         return service
 
-    def read(self, principal: Principal, kind: str, now: datetime, original_id: str | None = None) -> list[Original]:
+    def read(
+        self, principal: Principal, kind: str, now: datetime, original_id: str | None = None,
+        *, access: RecoveryAccess | None = None,
+    ) -> list[Original]:
         tenant = str(principal.tenant_id)
-        if principal.roles.isdisjoint(READ_ROLES[kind]) or tenant != self.world.tenant_id:
+        # Analytics calls read with its existing principal. Only the recovery
+        # workbench resolves additional, purpose-specific original duties.
+        if access is None:
+            access = RecoveryAccess.from_roles(principal.roles)
+        if (not principal.enabled or principal.actor_type != "human"
+                or access.roles.isdisjoint(READ_ROLES[kind]) or tenant != self.world.tenant_id):
             return []
         if kind == "signature":
-            actor = SignatureActor(tenant, str(principal.actor_id), principal.roles, purpose="signature_recovery")
+            actor = SignatureActor(tenant, str(principal.actor_id), access.roles, purpose="signature_recovery")
             try:
                 sessions = self._service(kind).authorize_signature_recovery(actor, original_id)
             except SignatureError as exc:
                 raise PlatformError(exc.status, exc.code, "原業務模組未接受查詢。") from exc
-            return [self._signature(row, now) for row in sessions]
+            # M07 uses the signing grant only for the original signer. A live
+            # grant on another report cannot preserve this original's scope.
+            return [
+                self._signature(row, now) for row in sessions
+                if SIGNING_ROLE not in actor.roles or row.signer_id != actor.actor_id
+                or access.covers_signature(row.report_version_id)
+            ]
 
         def project(state: Any) -> list[Original]:
             rows = getattr(state, STATE_TABLE[kind])
@@ -221,8 +238,13 @@ class RecoverySources:
                 )
 
             if original.kind == "signature":
+                roles = principal.roles
+                if ORIGINAL_SIGNER in roles and original.owner_actor_id == actor:
+                    # Only this M07 recovery operation accepts the original
+                    # signer appointment without a fresh signing review.
+                    roles = frozenset({SIGNING_ROLE})
                 sessions = service.authorize_signature_recovery(
-                    SignatureActor(tenant, actor, principal.roles, purpose="signature_recovery"), original.id,
+                    SignatureActor(tenant, actor, roles, purpose="signature_recovery"), original.id,
                     report_version_id=original.related_id, for_action=True, correlation_id=correlation_id,
                 )
                 if not sessions:

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 import { stateBundle } from "./state-bundle.mjs";
@@ -13,11 +13,115 @@ async function until(check) {
   assert.fail(String(check));
 }
 
+// jsdom's getComputedStyle does not resolve the `outline` shorthand, so the shared focus
+// ring's cross-domain cascade win has to be proven by walking the built CSS bundle's own
+// rules: match each rule's selector against the focused element, keep the highest-
+// specificity (then latest-in-source-order) `outline` declaration, same as a browser would.
+function selectorSpecificity(selector) {
+  const idCount = (selector.match(/#[-\w]+/g) || []).length;
+  const classCount = (selector.match(/\.[-\w]+/g) || []).length;
+  const pseudoClassCount = (selector.match(/:(?!:)[-\w]+(\([^)]*\))?/g) || []).length;
+  const stripped = selector
+    .replace(/#[-\w]+/g, "")
+    .replace(/\.[-\w]+/g, "")
+    .replace(/:(?!:)[-\w]+(\([^)]*\))?/g, "")
+    .replace(/::[-\w]+/g, " ");
+  const typeCount = (stripped.match(/[a-zA-Z][-\w]*/g) || []).length;
+  return [idCount, classCount + pseudoClassCount, typeCount];
+}
+function higherSpecificity(a, b) {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+}
+// A plain `selectorText.split(",")` breaks selectors with an internal comma, e.g.
+// `:is(button, input, select)` (used by the shared control-sizing rule) — it must only
+// split on commas outside any parentheses.
+function splitSelectorList(selectorText) {
+  const parts = [];
+  let depth = 0, start = 0;
+  for (let i = 0; i < selectorText.length; i++) {
+    const char = selectorText[i];
+    if (char === "(") depth++;
+    else if (char === ")") depth--;
+    else if (char === "," && depth === 0) { parts.push(selectorText.slice(start, i)); start = i + 1; }
+  }
+  parts.push(selectorText.slice(start));
+  return parts.map(part => part.trim());
+}
+function winningDeclaration(sheet, element, property) {
+  let winner = null, winnerSpec = [-1, -1, -1], order = 0, winnerOrder = -1;
+  for (const rule of sheet.cssRules) {
+    order++;
+    const value = rule.style?.getPropertyValue(property);
+    if (!rule.selectorText || !value) continue;
+    for (const part of splitSelectorList(rule.selectorText)) {
+      if (!element.matches(part)) continue;
+      const spec = selectorSpecificity(part);
+      if (higherSpecificity(spec, winnerSpec) > 0 || (higherSpecificity(spec, winnerSpec) === 0 && order > winnerOrder)) {
+        winner = value; winnerSpec = spec; winnerOrder = order;
+      }
+    }
+  }
+  return winner;
+}
+function winningOutline(sheet, element) {
+  return winningDeclaration(sheet, element, "outline");
+}
+// V/W: shared sizing and spacing tokens are declared once on `:root` and referenced via
+// `var(--token)` everywhere else; jsdom's `getComputedStyle` keeps that reference literal
+// (e.g. "var(--control-height)") instead of resolving it, and reports an *empty* string
+// when no matching rule applies at all. Resolving against the bundle's own `:root` block
+// lets a regression assert the real design-token pixel value (36px/6px/4px) rather than a
+// hardcoded guess, and still fails loudly (empty string) when a selector stops matching.
+function rootTokens(css) {
+  const block = css.match(/:root\s*{([^}]*)}/)?.[1] ?? "";
+  const tokens = new Map();
+  for (const decl of block.split(";")) {
+    const [name, value] = decl.split(":").map(part => part?.trim());
+    if (name?.startsWith("--") && value) tokens.set(name, value);
+  }
+  return tokens;
+}
+function resolveToken(tokens, raw) {
+  const ref = raw?.match(/^var\((--[-\w]+)\)$/)?.[1];
+  return ref ? tokens.get(ref) ?? raw : raw;
+}
+// `mount()` loads the real built stylesheet via `dist/index.html`, so `getComputedStyle` here
+// already reflects production selector matching (unlike the standalone `winningOutline` CSS
+// walk used for `:focus-visible`). An unmatched control reports an *empty* min-height/
+// border-radius; a matched one reports the literal `var(--token)` text, resolved below
+// against the same stylesheet's `:root` block.
+function assertSharedControlSized(el, label, css = builtCss(), win = window) {
+  const tokens = rootTokens(css);
+  const style = win.getComputedStyle(el);
+  assert.equal(resolveToken(tokens, style.minHeight), tokens.get("--control-height"), `${label} lost shared control height`);
+  assert.equal(resolveToken(tokens, style.borderRadius), tokens.get("--radius-md"), `${label} lost shared control radius`);
+}
+// `mount()` only parses `dist/index.html`; jsdom does not fetch the `<link>`-ed stylesheet
+// itself, so any assertion that depends on real selector matching (getComputedStyle, the
+// `winningDeclaration` CSS walk) needs the built CSS injected into `document.head` first.
+function injectBuiltCss(css = builtCss()) {
+  const style = document.createElement("style");
+  style.textContent = css;
+  document.head.appendChild(style);
+  return css;
+}
+function builtCss() {
+  const assets = new URL("../dist/assets/", import.meta.url);
+  const file = readdirSync(assets).find(name => name.endsWith(".css"));
+  return readFileSync(new URL(file, assets), "utf8")
+    .replace(/var\(--focus-width\)/g, "2px").replace(/var\(--focus-color\)/g, "#145DAB");
+}
+
 test("shared recovery actions, focus, safe defaults and impact confirmation", async t => {
   const dom = new JSDOM('<div id="root"></div>', { runScripts: "outside-only" });
   t.after(() => dom.window.close());
   const { document } = dom.window;
-  dom.window.eval((await stateBundle()).script);
+  const fixture = await stateBundle();
+  const style = document.createElement("style");
+  style.textContent = fixture.css;
+  document.head.appendChild(style);
+  dom.window.eval(fixture.script);
   await until(() => document.querySelectorAll("[data-state]").length === 11);
   const state = kind => document.querySelector('[data-state="' + kind + '"]');
   assert.equal(state("loading").getAttribute("aria-busy"), "true");
@@ -26,6 +130,10 @@ test("shared recovery actions, focus, safe defaults and impact confirmation", as
   state("invalid").querySelector("button").click();
   assert.equal(document.activeElement.id, "reason");
   assert.equal(state("changed").querySelectorAll("button").length, 1);
+  // T: the comparison panel must share the shared `worklist-state` sizing/style rule and
+  // mark the compare action as primary (lh-btn-primary), matching every other state panel.
+  assert.ok(state("changed").classList.contains("worklist-state"), "changed panel lost shared worklist-state sizing");
+  assert.ok(state("changed").querySelector("button").classList.contains("primary"), "compare action is not the primary CTA");
   state("changed").querySelector("button").click();
   await until(() => state("changed").textContent.includes("期限已變更"));
   state("changed").querySelectorAll("button")[1].click();
@@ -43,6 +151,11 @@ test("shared recovery actions, focus, safe defaults and impact confirmation", as
   assert.match(state("recovered").textContent, /項目甲.*項目乙.*09:00.*11:00/);
   assert.match(state("terminal").textContent, /已撤回.*10:30.*合成對象/);
   assert.equal(document.querySelectorAll("footer button").length, 1);
+  // W: `ActionBar`'s primary action renders in a `<footer class="work-actions">` outside
+  // `.workbench`/`.worklist-state`; `.work-actions button` alone only carries primary colors
+  // (styles.css `.work-actions button`), not the shared height/radius, unless it also matches
+  // the shared sizing selector.
+  assertSharedControlSized(document.querySelector("footer button"), "ActionBar primary action", fixture.css, dom.window);
   let impact;
   dom.window.confirm = text => { impact = text; return false; };
   document.querySelector("footer button").click();
@@ -357,12 +470,20 @@ async function catalogConflict(t, action, allowed) {
     commands.push({ etag: init.headers.get("If-Match"), ...JSON.parse(init.body) });
     return commands.length === 1 ? Response.json({ status: 412, detail: "stale" }, { status: 412 }) : Response.json(now);
   });
+  injectBuiltCss();
   window.prompt = (_, value) => { defaults.push(value); return defaults.length === 1 ? "check_source" : value; };
   await until(() => find(".catalog-actions button"));
   find(".catalog-actions button").click();
   await until(() => button("比較差異"));
   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
+  // T: catalog/research screens render this panel outside `.workbench`, so the shared sizing
+  // rule must match via `worklist-state` alone; the compare action is the primary CTA.
+  assert.ok(find('[data-state="changed"]').classList.contains("worklist-state"));
+  assert.ok(button("比較差異").classList.contains("primary"));
   assert.equal(button("重新套入仍有效內容"), undefined);
+  // W: "重新載入並核對新版" sits outside `.workbench`/`.worklist-state` as a sibling of the
+  // comparison panel, so it only keeps the shared control height/radius via `.worklist-reload`.
+  assertSharedControlSized(button("重新載入並核對新版"), "catalog reload button");
   button("比較差異").click();
   await until(() => find('[data-state="changed"] dl'));
   return { commands, defaults, uploads: () => uploads };
@@ -674,6 +795,61 @@ for (const outcome of ["legacy", "missing", "denied", "repeat", "drift"]) {
   });
 }
 
+// U: the shared focus ring (2px solid #145DAB, 2px offset) must win over domain `:focus-visible`
+// overrides at both the skip link (a previous sibling of `.app-shell`, so the shared shell
+// selector does not match it directly) and inside already-loaded feature CSS that adds its own
+// class, e.g. CRM's `.m10-stack button:focus-visible` (specificity 0,2,1).
+test("shared focus ring outranks domain overrides at the skip link", async t => {
+  await mount(t, ["service-agent"], "/work", () => Response.json({ items: [] }));
+  const style = document.createElement("style");
+  style.textContent = builtCss();
+  document.head.appendChild(style);
+  const skipLink = find(".skip-link");
+  skipLink.focus();
+  assert.ok(skipLink.matches(":focus-visible"));
+  assert.equal(winningOutline(document.styleSheets[document.styleSheets.length - 1], skipLink), "2px solid #145DAB");
+});
+
+test("shared focus ring outranks domain overrides at the CRM source tabs", async t => {
+  await mount(t, ["sales"], "/crm/worklists", url => {
+    if (url.startsWith("/crm/sources/")) return Response.json({ rules: [], decisions: [], allowed_actions: [], as_of: "2026-12-12T00:00:00Z" });
+    return Response.json({ items: [], as_of: "now", next_cursor: null });
+  });
+  const style = document.createElement("style");
+  style.textContent = builtCss();
+  document.head.appendChild(style);
+  await until(() => find(".m10-panel"));
+  const sourceTab = find(".m10-source-tabs button");
+  sourceTab.focus();
+  assert.ok(sourceTab.matches(":focus-visible"));
+  assert.equal(winningOutline(document.styleSheets[document.styleSheets.length - 1], sourceTab), "2px solid #145DAB");
+});
+
+// V: a control flush against `.screen`'s edge still reports the correct `getComputedStyle`
+// outline (2px solid, 2px offset), but `overflow-x: auto` clips anything drawn outside the
+// scrollport, i.e. outside `.screen`'s own padding box. The ring needs `outline-width +
+// outline-offset` (4px) of padding on every side to stay visible; `getComputedStyle` alone
+// cannot catch this because it never resolves to an actual painted/clipped rectangle.
+test("shared .screen frame reserves room for the focus ring", async t => {
+  const css = builtCss();
+  await mount(t, ["sales"], "/crm/worklists", url => {
+    if (url.startsWith("/crm/sources/")) return Response.json({ rules: [], decisions: [], allowed_actions: [], as_of: "2026-12-12T00:00:00Z" });
+    return Response.json({ items: [], as_of: "now", next_cursor: null });
+  });
+  injectBuiltCss(css);
+  // Wait for SourceBoard's own config fetch to settle (like the sibling CRM focus-ring test
+  // does), not just the `.screen` wrapper that mounts before it — otherwise the pending
+  // fetch's state update lands after this test's window closes and corrupts the next test.
+  await until(() => find(".m10-panel"));
+  const tokens = rootTokens(css);
+  const reserve = parseFloat(tokens.get("--focus-width")) + 2; // outline-offset is a literal 2px, not a token
+  const sheet = document.styleSheets[document.styleSheets.length - 1];
+  const declared = winningDeclaration(sheet, find(".screen"), "padding");
+  const resolved = resolveToken(tokens, declared);
+  assert.ok(resolved && parseFloat(resolved) >= reserve,
+    `.screen padding (${resolved}) must reserve at least ${reserve}px or a flush child's focus ring gets clipped by overflow-x: auto`);
+});
+
 for (const scenario of ["available", "supervisor", "suppressed", "claimed"]) {
   test("pool claim submission " + scenario, async t => {
     const role = scenario === "supervisor" ? "sales_supervisor" : "sales";
@@ -846,6 +1022,7 @@ for (const race of [true, false]) {
       if (url === "/review-cases/r1" || url === "/review-cases/r1/assignment") return Response.json(row, { headers: { ETag: '"' + row.version + '"' } });
       return Response.json({}, { status: 404 });
     }, ["analyst", "research_supervisor"]);
+    injectBuiltCss();
     await until(() => find(".work-item"));
     find(".work-item > button").click();
     await until(() => button("指派給我"));
@@ -857,6 +1034,9 @@ for (const race of [true, false]) {
       await until(() => button("比較差異"));
       assert.match(document.body.textContent, /v1.*v2/s);
       assert.match(document.body.textContent, /analyst-2/);
+      // W: "重新載入案件" sits outside `.workbench`/`.worklist-state` as a sibling of the
+      // review-case comparison panel rendered by ReviewWorkspaceScreen.
+      assertSharedControlSized(button("重新載入案件"), "review case reload button");
       button("比較差異").click();
       await until(() => find('[data-state="changed"]').textContent.includes("analyst-2"));
     }
@@ -941,12 +1121,16 @@ for (const queue of [true, false]) {
       if (writes && fail) return Response.json({ status: 503, code: "unavailable" }, { status: 503 });
       return Response.json(row);
     });
+    injectBuiltCss();
     await until(() => button("拒絕"));
     window.confirm = () => true;
     button("拒絕").click();
     const retry = queue ? "重新載入" : "重新載入候選";
     await until(() => button(retry));
     assert.equal(button("拒絕"), undefined);
+    // W: the detail route's "重新載入候選" sits outside `.workbench`/`.worklist-state`; the
+    // queue route's "重新載入" is StatePanel's own `failed` retry, already inside it.
+    if (!queue) assertSharedControlSized(button(retry), "candidate detail reload button");
     fail = false;
     button(retry).click();
     await until(() => button("比較差異"));
@@ -955,6 +1139,54 @@ for (const queue of [true, false]) {
     assert.equal(button("拒絕"), undefined);
     assert.equal(writes, 1);
   });
+}
+
+// W①: `CandidateConflict`'s own "重新載入候選" (research.tsx:59) is a sibling of the
+// `[data-state="changed"]` comparison panel it renders, reached via a 412 that resolves
+// cleanly (never through a 503). This is deliberately a *different* trigger path from "M
+// conflict recovery respects withdrawn permission" above, whose "重新載入候選"/"重新載入"
+// buttons belong to the top-level `error`/`failed` states after an upstream 503 — same text,
+// different element, different fix. Covers both entry points (queue and evidence/detail) and
+// both an authorized and a withdrawn-permission outcome, so the shared sizing/secondary-style
+// assertion and the GET-only, single-command guarantee cannot be satisfied by accident via the
+// unrelated 503 button.
+for (const queue of [true, false]) {
+  for (const allowed of [true, false]) {
+    test(`CandidateConflict changed-panel reload stays secondary, sized and GET-only, queue=${queue} allowed=${allowed}`, async t => {
+      let writes = 0, gets = 0;
+      const changed = { ...received, version: 2, allowed_actions: allowed ? ["reject_research_candidate"] : [] };
+      await mount(t, ["analyst_reviewer"], queue ? "/research/candidates" : "/research/candidates/c1", (url, init) => {
+        if (init?.method === "POST") { writes++; return stale(); }
+        gets++;
+        const row = writes ? changed : received;
+        if (url.includes("?")) return Response.json({ items: [row] });
+        return Response.json(row);
+      });
+      injectBuiltCss();
+      await until(() => button("拒絕"));
+      window.confirm = () => true;
+      button("拒絕").click();
+      await until(() => find('[data-state="changed"]'));
+      assert.match(document.body.textContent, /v1.*v2/s);
+      const panel = find('[data-state="changed"]');
+      const reload = panel.nextElementSibling;
+      assert.equal(reload?.tagName, "BUTTON");
+      assert.equal(reload.textContent, "重新載入候選");
+      assert.ok(!reload.classList.contains("primary"),
+        "CandidateConflict reload must stay the secondary action; 比較差異 stays primary");
+      assertSharedControlSized(reload, `CandidateConflict reload (queue=${queue}, allowed=${allowed})`);
+      const writesBefore = writes, getsBefore = gets;
+      reload.click();
+      await until(() => gets > getsBefore);
+      await delay(20);
+      assert.equal(writes, writesBefore, "reloading after a conflict must only re-GET, never resend the rejection command");
+      assert.equal(writes, 1, "the rejection command itself must only be sent once across the whole flow");
+      button("比較差異")?.click();
+      await until(() => document.body.textContent.includes(allowed ? "可拒絕 → 可拒絕" : "可拒絕 → 不可拒絕"));
+      assert.equal(!!button("拒絕"), allowed, "the actionable 拒絕 button must follow the reloaded candidate's live allowed_actions");
+      assert.equal(writes, 1);
+    });
+  }
 }
 
 test("M queue locks only the pending candidate across a same-filter refresh", async t => {
