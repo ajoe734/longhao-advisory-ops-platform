@@ -60,7 +60,7 @@ async function mount(t, fetch) {
   const app = createRoot(document.querySelector("main"));
   t.after(() => { act(() => app.unmount()); window.close(); });
   const posts = [], reads = [];
-  const fetcher = async (url, options) => {
+  const fetcher = async (url, options = {}) => {
     if (options.method === "POST") posts.push({ url, headers: options.headers, body: options.body });
     else reads.push(url);
     return fetch(url, options, posts.length, reads.length);
@@ -234,3 +234,48 @@ for (const review of [true, false]) {
     assert.match(page(), /版次已更新/);
   });
 }
+
+test("a downloaded historical revision cannot silently become the current upload base", async t => {
+  const { posts, reads } = await mount(t, url => {
+    if (url.endsWith("/research-artifacts/file1")) return new Response("完整稿1");
+    if (url.includes("version_id=v1")) return read(2, { selected_version_id: "v1", preview: "完整稿1" });
+    return read(2);
+  });
+  // jsdom cannot save a native download. The real download request still runs.
+  window.HTMLAnchorElement.prototype.click = () => {};
+  await change(document.querySelector("select"), "v1");
+  assert.match(page(), /完整稿1/);
+  await click("下載目前預覽");
+  assert.equal(reads.at(-1), path + "/research-artifacts/file1");
+  await change(document.querySelector("select"), "v2");
+  assert.match(page(), /完整稿2/);
+  assert.match(page(), /基底 v1.*目前 v2/);
+  assert.ok(field("file").matches(":disabled"));
+  await submit();
+  assert.equal(posts.length, 0);
+  await click("比較差異");
+  await click("重新套入");
+  assert.ok(!field("file").matches(":disabled"));
+  assert.equal(posts.length, 0);
+});
+
+test("a failed comparison read keeps inputs but never confirms a different base", async t => {
+  const { posts } = await mount(t, (url, options, count, gets) => {
+    if (options.method === "POST") return error(412, "RESEARCH_VERSION_STALE");
+    if (gets === 1) return read(1);
+    if (gets === 2) return error(503, "UNAVAILABLE");
+    return read(3, url.includes("compare_from_asset_id=file1") ? { comparison_base_asset_id: "file1" } : {});
+  });
+  await fill();
+  await submit();
+  await click("重新載入");
+  retained();
+  assert.equal(button("重新套入"), undefined);
+  assert.ok(field("file").matches(":disabled"));
+  await click("比較上傳基底");
+  await click("比較差異");
+  assert.match(page(), /基底 v1.*目前 v3/);
+  await click("重新套入");
+  retained();
+  assert.equal(posts.length, 1);
+});

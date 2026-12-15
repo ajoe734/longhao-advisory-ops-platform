@@ -5,6 +5,8 @@ import { PublicationScopeForm, ReviewForm, UploadForm } from "./ResearchForms";
 import { dispositionLabels, errorText, reviewLabels, stateLabels, time, useWorkspace } from "./view";
 import "./styles.css";
 
+type UploadBase = Snapshot & { downloadedVersion?: string | null; editing?: boolean };
+
 export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; caseId: string }) {
   const api = useMemo(() => new ResearchApi(fetcher, caseId), [fetcher, caseId]);
   const [version, setVersion] = useState("");
@@ -16,13 +18,14 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
   const result = useWorkspace(load);
   // The screen keys this workbench by case and actor. Keep the native file input
   // mounted within that boundary across reads, including a failed refresh.
-  const [uploadBase, setUploadBase] = useState<Snapshot | null>(null);
+  const [uploadBase, setUploadBase] = useState<UploadBase | null>(null);
   const snapshot = result.state === "ready" ? result.snapshot : null;
+  const workspace = snapshot?.value;
+  const selected = workspace?.versions.find((row) => row.id === workspace.selected_version_id);
   const denied = result.state === "error" && result.error instanceof ResearchProblem
     && [401, 403, 404].includes(result.error.status);
   const canKeepDraft = !denied && (!snapshot || snapshot.value.allowed_upload);
-  const current = snapshot && (!snapshot.value.report ||
-    snapshot.value.selected_version_id === snapshot.value.report.current_version_id) ? snapshot : null;
+  const current = workspace?.report && selected?.id !== workspace.report.current_version_id ? null : snapshot;
   useEffect(() => {
     if (!canKeepDraft) setUploadBase(null);
     else if (current) setUploadBase((previous) => previous ?? current);
@@ -35,7 +38,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
     setTick((value) => value + 1);
   }
 
-  async function download(file: Artifact) {
+  async function download(file: Artifact, versionId: string | null = null) {
     setDownloadError("");
     try {
       const objectUrl = URL.createObjectURL(await api.download(file));
@@ -46,6 +49,11 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      if (snapshot?.value.allowed_upload) {
+        // A later reference download cannot change the base of an existing edit.
+        setUploadBase((previous) => !previous || previous.editing || previous.downloadedVersion !== undefined
+          ? previous : { ...snapshot, downloadedVersion: versionId });
+      }
     } catch (error) {
       setDownloadError(errorText(error));
     }
@@ -60,9 +68,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
       <p role="alert">{errorText(result.error)}</p>
       <button type="button" onClick={() => reload("")}>重新載入</button>
     </section>}
-    {result.state === "ready" && (() => {
-      const { value: workspace, etag } = result.snapshot;
-      const selected = workspace.versions.find((row) => row.id === workspace.selected_version_id);
+    {workspace && (() => {
       const displayedFile = selected ? selected.artifact : workspace.source_artifact;
       const sources = [workspace.source_artifact, ...workspace.versions.map((row) => row.artifact)]
         .filter((file): file is Artifact => !!file && file.id !== displayedFile?.id);
@@ -88,7 +94,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
             {selected?.change_summary && <p>修改摘要：{selected.change_summary}</p>}
             {workspace.preview === null ? <p>原模組目前未提供此文件的合成內容。</p>
               : <pre className="research-preview" tabIndex={0}>{workspace.preview}</pre>}
-            {displayedFile && <button type="button" onClick={() => void download(displayedFile)}>下載目前預覽</button>}
+            {displayedFile && <button type="button" onClick={() => void download(displayedFile, selected?.id)}>下載目前預覽</button>}
             {selected && <VersionEvidence version={selected} />}
           </section>
         </div>
@@ -104,22 +110,19 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
         </section>}
       </>;
     })()}
-    {canKeepDraft && uploadBase && <div hidden={!current}>
-      <UploadForm api={api} workspace={uploadBase.value} etag={uploadBase.etag}
-        comparison={{ current, reload: (assetId) => reload("", assetId), accept: setUploadBase }}
+    {canKeepDraft && uploadBase && <div hidden={!current}
+      onChangeCapture={() => { if (!uploadBase.editing) setUploadBase({ ...uploadBase, editing: true }); }}>
+      <UploadForm api={api} workspace={uploadBase.value} etag={uploadBase.etag} baseId={uploadBase.downloadedVersion}
+        comparison={{ current, reload: (assetId) => reload("", assetId),
+          accept: (next) => setUploadBase({ ...next, editing: true }) }}
         onChanged={(message) => { setUploadBase(null); reload(message); }} />
     </div>}
-    {snapshot && (() => {
-      const { value: workspace, etag } = snapshot;
-      const selected = workspace.versions.find((row) => row.id === workspace.selected_version_id);
-      return <>
-        {selected && workspace.allowed_reviews.length > 0 &&
-          <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
-            types={workspace.allowed_reviews} onChanged={reload} />}
-        {selected && workspace.allowed_publication_scope &&
-          <PublicationScopeForm key={`scope:${selected.id}:${etag}`} api={api} version={selected} etag={etag} onChanged={reload} />}
-      </>;
-    })()}
+    {selected && workspace && workspace.allowed_reviews.length > 0 &&
+      <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
+        types={workspace.allowed_reviews} onChanged={reload} />}
+    {selected && snapshot && workspace?.allowed_publication_scope &&
+      <PublicationScopeForm key={`scope:${selected.id}:${snapshot.etag}`} api={api} version={selected}
+        etag={snapshot.etag} onChanged={reload} />}
   </section>;
 }
 

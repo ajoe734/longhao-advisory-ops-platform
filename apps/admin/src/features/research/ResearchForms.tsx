@@ -56,16 +56,17 @@ function signalOf(version?: Revision) {
   return version?.channel_texts.find((row) => row.channel === "legendflow")?.body ?? "";
 }
 
-export function UploadForm({ api, workspace, etag, onChanged, comparison }: {
+export function UploadForm({ api, workspace, etag, onChanged, comparison, baseId = workspace.report?.current_version_id }: {
   api: ResearchApi; workspace: Workspace; etag: string; onChanged: (text: string) => void;
+  baseId?: string | null;
   comparison?: { current: Snapshot | null; reload: (assetId: string) => void; accept: (snapshot: Snapshot) => void };
 }) {
   // The workspace at the start of editing stays pinned until explicit reconfirmation.
-  const base = workspace.versions.find((row) => row.id === (workspace.selected_version_id ?? workspace.report?.current_version_id));
-  const file = base ? base.artifact : workspace.source_artifact;
+  const base = workspace.versions.find((row) => row.id === baseId);
+  const baseFile = base ? base.artifact : workspace.source_artifact;
   const current = comparison ? comparison.current : { value: workspace, etag };
   const latest = current?.value.versions.find((row) => row.id === current.value.report?.current_version_id);
-  const compare = () => comparison?.reload(file?.id ?? "");
+  const compare = () => comparison?.reload(baseFile?.id ?? "");
   const upload = useCommand((body: Upload, key: string) => api.upload(body, etag, key), onChanged, (problem) => {
     if (problem.status === 412 || problem.code === "RESEARCH_BASE_MISMATCH") compare();
     else if ([401, 403, 404].includes(problem.status)) onChanged(errorText(problem));
@@ -122,7 +123,7 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison }: {
     {current && stale && !upload.retry && !upload.busy && <section>
       <h4>基底版本過舊</h4>
       <p>請核對最新稿與對客訊號，合併後再確認上傳。原版本會保留。</p>
-      {file && current.value.comparison_base_asset_id === file.id && current.value.comparison
+      {baseFile && current.value.comparison_base_asset_id === baseFile.id && current.value.comparison
         ? <StatePanel kind="changed" viewed={`${base ? "v" + base.version_number : "原稿"}（案件 ${etag}）`}
           current={`${latest ? "v" + latest.version_number : "原稿"}（案件 ${current.etag}）`}
           differences={<>
@@ -136,7 +137,7 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison }: {
             comparison.accept(current);
           } : undefined} />
         : <><p role="alert">尚未取得上傳基底與最新稿的差異，暫停送出。</p>
-          {file && <button type="button" onClick={compare}>比較上傳基底與最新稿</button>}</>}
+          {baseFile && <button type="button" onClick={compare}>比較上傳基底與最新稿</button>}</>}
       <button type="button" onClick={() => onChanged("已捨棄這次編修，請重新檢視目前版本。")}>捨棄草稿並返回原稿</button>
     </section>}
     <form onSubmit={(event) => void onSubmit(event)} onChange={() => { if (!stale) upload.clear(); }}>
