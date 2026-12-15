@@ -899,11 +899,11 @@ function costStatement(version, variant) {
   const source = id => ({ module: "MOCK", resource: "cost", id, version: "v1", link: null,
     at: new Date(Date.parse(DEFAULT_PERIOD.start) - 86400000).toISOString() });
   data.consolidated.recognized = "5800";
-  data.entries = [{ kind: "recognized", chain: "guided_member", amount: "5800", source: source("ledger") }];
+  data.entries = [{ kind: "recognized", chain: "guided_member", amount: "5800", currency: "TWD", source: source("ledger") }];
   data.total_cost = "800.01";
   data.contribution = "4999.99";
   data.chains = ["guided_member", "online_model", "standard_advisory"].map(id =>
-    chain(id, { total_cost: "266.67", contribution: "1666.66" }));
+    chain(id, { costs: Object.fromEntries(COST_CATEGORIES.map(key => [key, key === "labor" ? "66.67" : "50"])), total_cost: "266.67", contribution: "1666.66" }));
   for (const category of COST_CATEGORIES) {
     if (variant === "missing" && category === "labor") {
       data.gaps.push("五類必要成本尚未完整歸集。");
@@ -911,7 +911,7 @@ function costStatement(version, variant) {
     }
     const amount = category === "labor" ? "160.01" : "160";
     data.cost_totals[category] = amount;
-    data.allocations.push({ category, source_cost: amount, shares: [], source: source(category) });
+    data.allocations.push({ category, source_cost: amount, currency: "TWD", shares: [], source: source(category) });
   }
   if (variant === "entries" || variant === "allocations") {
     const row = variant === "entries" ? data.entries[0] : data.allocations.find(a => a.category === "labor");
@@ -929,7 +929,7 @@ async function costView(t, responses, authorized = true) {
     if (url.pathname.endsWith("/metrics")) {
       const cost = metric({ id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD",
         state: "segmented", value: null, groups: [{ key: "guided_member", state: "complete",
-          value: "153.33", denominator: "2", observations: 2, pending: 0, gaps: [] }] });
+          value: "153.33", numerator: "306.66", denominator: "2", observations: 2, pending: 0, gaps: [] }] });
       return Response.json(envelope([cost], authorized, { metricVersion: "ux4-kpi-v" + ++generation }));
     }
     if (!url.pathname.endsWith("/service-economics")) return problem(404);
@@ -963,12 +963,6 @@ test("complete state cannot override missing labor for totals and chains", async
   assert.doesNotMatch(text(), /800\.01|4,999\.99|153\.33 元|266\.67|1,666\.66/);
 });
 
-test("no economics authorization sends no cost request", async t => {
-  const { calls, text } = await costView(t, [], false);
-  assert.match(text(), /權限不足/);
-  assert.doesNotMatch(text(), /153\.33 元/);
-  assert.equal(calls.length, 0);
-});
 
 for (const variant of [503, 403, "snapshot", "entries", "allocations"]) {
   test("unverified costs stay hidden and recover after " + variant, async t => {
@@ -981,5 +975,58 @@ for (const variant of [503, 403, "snapshot", "entries", "allocations"]) {
     await until(() => text().includes("4,999.99"));
     assert.match(text(), /153\.33 元/);
     assert.match(find(".analytics-economics details").textContent, /ledger.*labor/);
+  });
+}
+
+test("OpenAPI rejects missing group numerator and missing financial currencies independently", async () => {
+  const { overview, economics } = fixtures["finance-operator"];
+  for (const [name, original, field] of [
+    ["Overview", overview, "numerator"], ["Economics", economics, "entries"], ["Economics", economics, "allocations"],
+  ]) {
+    assert.deepEqual(await validateBody(name, original), []);
+    const body = structuredClone(original);
+    if (field === "numerator") delete body.metrics.find(m => m.id === "service_cost_per_customer").groups[0].numerator;
+    else delete body[field][0].currency;
+    const errors = await validateBody(name, body);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], field === "numerator" ? /numerator/ : /currency/);
+  }
+});
+
+async function serviceView(t, key, mutate = () => {}) {
+  const data = structuredClone(fixtures[key]);
+  mutate(data);
+  const view = await mount(t, key, request => {
+    const url = new URL(request.url, "https://example.invalid");
+    if (url.searchParams.get("mode") !== "mock_reconciliation") return Response.json(envelope([], false));
+    if (url.pathname.endsWith("/metrics")) return Response.json(data.overview);
+    if (url.pathname.endsWith("/records")) return Response.json(data.records);
+    if (url.pathname.endsWith("/service-economics") && data.economics) return Response.json(data.economics);
+    return problem(403);
+  });
+  await view.selectMode("mock_reconciliation");
+  view.submit();
+  await until(() => view.text().includes("固定測試資料"));
+  return { ...view, data };
+}
+
+for (const key of ["service-agent", "service-supervisor", "delivery-operator"]) {
+  test("service summary permissions for " + key, async t => {
+    const view = await serviceView(t, key);
+    const row = [...view.panel().querySelectorAll("tr")].find(r => r.textContent.includes("每戶服務成本"));
+    const drill = view.button("查看每戶服務成本來源");
+    assert.equal(!!drill, key === "service-supervisor");
+    if (key === "delivery-operator") {
+      assert.match(row.textContent, /權限不足/);
+      assert.doesNotMatch(row.textContent, /156\.665/);
+    } else {
+      assert.match(row.textContent, /156\.665 元.*124\.175 元.*238\.33 元/);
+      assert.match(row.textContent, /暫估/);
+    }
+    if (drill) {
+      drill.click();
+      await until(() => view.text().includes("筆授權紀錄"));
+    }
+    assert.equal(view.requests.filter(r => r.url.includes("/service-economics")).length, 0);
   });
 }
