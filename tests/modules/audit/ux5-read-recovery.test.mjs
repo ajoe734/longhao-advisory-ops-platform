@@ -89,8 +89,10 @@ async function mount(t) {
   return { initial, take: first.take, render, remove };
 }
 
-for (const outcome of ["succeed", "fail"]) {
-  test("A still pending when selecting B, then late A " + outcome, async t => {
+for (const outcome of ["success", "failure"]) {
+  const settle = (read, data) => outcome === "success" ? read.succeed(data) : read.fail("舊讀取失敗");
+
+  test("select B while A is pending, then ignore late A " + outcome, async t => {
     const { initial, take } = await mount(t);
     await initial.succeed(workspace(a, b));
     await click(a.title);
@@ -101,7 +103,7 @@ for (const outcome of ["succeed", "fail"]) {
     await current.succeed(detail(b));
     assert.match(page(), /乙計畫查核目的/);
     const before = page();
-    await old[outcome](outcome === "succeed" ? detail(a) : "甲讀取失敗");
+    await settle(old, detail(a));
     assert.equal(page(), before);
     assert.match(document.querySelector('[aria-pressed="true"]').textContent, /乙計畫/);
     assert.equal(alert(), null);
@@ -117,8 +119,28 @@ for (const outcome of ["succeed", "fail"]) {
     await current.succeed(workspace(b));
     assert.match(page(), /乙計畫/);
     const before = page();
-    await initial[outcome](outcome === "succeed" ? workspace(a) : "舊工作區失敗");
+    await settle(initial, workspace(a));
     assert.equal(page(), before);
+    assert.equal(alert(), null);
+    next.take();
+  });
+
+  test("same plan ID on a new API ignores old detail " + outcome, async t => {
+    const { initial, take, render } = await mount(t);
+    await initial.succeed(workspace(a));
+    await click(a.title);
+    const [old] = take(path(a));
+    const next = source();
+    await render(next.api);
+    assert.equal(old.signal.aborted, true);
+    const [list] = next.take("/workspace");
+    await list.succeed(workspace(a));
+    await click(a.title);
+    const [current] = next.take(path(a));
+    await current.succeed({ ...detail(a), objective: "新身分的查核目的" });
+    await settle(old, detail(a));
+    assert.match(page(), /新身分的查核目的/);
+    assert.doesNotMatch(page(), /甲計畫查核目的/);
     assert.equal(alert(), null);
     next.take();
   });
@@ -143,8 +165,8 @@ for (const outcome of ["succeed", "fail"]) {
     assert.ok(writes > 0);
     assert.ok(list.signal.aborted && plan.signal.aborted);
     const before = writes;
-    await list[outcome](outcome === "succeed" ? workspace(a) : "工作區失敗");
-    await plan[outcome](outcome === "succeed" ? detail(a) : "計畫失敗");
+    await settle(list, workspace(a));
+    await settle(plan, detail(a));
     await old.fail("更早的讀取失敗");
     assert.equal(writes, before);
     assert.equal(page(), "");
