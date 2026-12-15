@@ -22,7 +22,7 @@ type CorrectionResult = Versioned<RegistrationCorrectionRequest> | { kind: "look
 type Outcome =
   | { kind: "idle" | "checking" | "reload" | "denied" }
   | { kind: "failed"; reference: string }
-  | ({ kind: "sending" | "unknown" | "acknowledged" } & Request);
+  | ({ kind: "sending" | "reconciling" | "unknown" | "acknowledged" } & Request);
 
 function belongsToReceipt(row: LegendFlowRegistration, request: RegistrationCorrectionRequest) {
   return request.registration_id === row.id && request.tenant_id === row.tenant_id
@@ -98,6 +98,8 @@ export class Review {
         this.update({ kind: "reload" });
         throw new Error("資料已更新，請檢視差異。");
       }
+    } else if (this.outcome.kind === "reconciling" && !hasOpen) {
+      this.update({ ...this.outcome, kind: "unknown" });
     } else if (this.outcome.kind === "reload" || this.outcome.kind === "denied" || this.outcome.kind === "failed"
         || (this.outcome.kind !== "sending" && hasOpen)
         || (this.outcome.kind === "unknown" && "status" in row
@@ -145,7 +147,7 @@ export class Review {
     } catch (error) {
       const problem = error instanceof M01ApiError ? error.problem : null;
       if (!problem || problem.status >= 500 || problem.status === 408) {
-        this.update({ kind: "unknown", ...request });
+        this.update({ kind: "customer_id" in row ? "reconciling" : "unknown", ...request });
         throw new Error("未取得可確認的回覆，請查原筆，勿重送。");
       }
       if (problem.status === 412) this.staleVersion = row.version;
@@ -250,7 +252,7 @@ export class FetchM01Api implements M01Api {
     } catch (error) {
       // Customer360Screen reloads on a resolved callback. Let the original GET
       // reconcile a lost reply instead of leaving a permanent "failed" alert.
-      if (review.snapshot().kind === "unknown") return { kind: "lookup_required" };
+      if (review.snapshot().kind === "reconciling") return { kind: "lookup_required" };
       throw error;
     }
   }

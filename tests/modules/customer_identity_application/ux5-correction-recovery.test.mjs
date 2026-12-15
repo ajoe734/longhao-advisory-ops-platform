@@ -74,7 +74,7 @@ async function login(t, server, actor = "first") {
     }
     if (url === path + "/correction-requests" && init.method === "POST") {
       server.writes.push(init);
-      server.open = [entry("queued")];
+      server.open = server.lagging ? [] : [entry("queued")];
       if (server.lost) throw new TypeError("response lost");
       return Response.json(server.open[0].request, { status: 202 });
     }
@@ -133,16 +133,20 @@ test("202, leave App, fresh login and another operator see the same work and con
 test("lost POST, GET only recovery, newer answers never resolve the open request", async t => {
   const server = source(t);
   server.lost = true;
+  server.lagging = true;
   const ui = await login(t, server);
   await ui.send();
   await ui.until(() => ui.find('[data-state="unknown"]'));
   assert.ok(!ui.button("提出更正要求"));
   const key = server.writes[0].headers.get("Idempotency-Key");
   assert.ok(ui.text().includes(key));
+  assert.ok(!ui.find(".action-error"));
+  const reads = server.reads.length;
   server.open = [entry("manual_recovery")];
   server.version = { version: 2, event_version: 2, answers_version: "Q-02" };
   ui.button("查詢原筆").click();
   await ui.until(() => ui.find('[data-state="changed"]'));
+  assert.equal(server.reads.length, reads + 1);
   assert.ok(ui.find('[data-state="unknown"]') && ui.text().includes(id(5)) && !ui.text().includes(key));
   ui.button("比較差異").click();
   await ui.until(() => ui.button("核對新版"));
@@ -154,6 +158,16 @@ test("lost POST, GET only recovery, newer answers never resolve the open request
   ui.button("查詢原筆").click();
   await ui.until(() => ui.text().includes(reference));
   assert.ok(!ui.button("提出更正要求"));
+  assert.equal(server.writes.length, 1);
+});
+
+test("lost POST with a readable request reconciles without a second command or failure alert", async t => {
+  const server = source(t);
+  server.lost = true;
+  const ui = await login(t, server);
+  await ui.send();
+  await ui.until(() => ui.find('[data-state="pending"]') && ui.text().includes(id(6)));
+  assert.ok(ui.text().includes(id(5)) && !ui.find(".action-error") && !ui.button("提出更正要求"));
   assert.equal(server.writes.length, 1);
 });
 

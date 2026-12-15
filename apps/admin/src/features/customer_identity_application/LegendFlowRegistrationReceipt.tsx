@@ -206,7 +206,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
       owner="資訊維運" method="先查網站原件與本地同步，核對版本及雜湊。請勿要求客戶重送。"
       release="驗證來源可讀且一致後再核對。確認源檔損壞才轉內容更正。" reviewPoint="本筆收件" />}
     {outcome?.kind === "failed" && <StatePanel kind="failed" title="更正要求未送出" reference={outcome.reference} retry={onReload} />}
-    {(outcome?.kind === "checking" || outcome?.kind === "sending" || outcome?.kind === "reload") &&
+    {(outcome?.kind === "checking" || outcome?.kind === "sending" || outcome?.kind === "reconciling" || outcome?.kind === "reload") &&
       <StatePanel kind="loading" title="正在核對更正要求" />}
     {!open.length && outcome?.kind === "idle" &&
       <button type="button" onClick={onReload}>查來源證據</button>}
