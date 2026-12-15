@@ -13,14 +13,11 @@ from longhao_platform.types import Command, HandlerResult, PendingEvent, Platfor
 from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import wire_time
 
-from .sources import HANDOFF_ROLES, READ_ROLES, WRITE_ROLES, Observation, Original, RecoverySources
+from .sources import HANDOFF_ROLES, ORIGINAL_SIGNER, READ_ROLES, WRITE_ROLES, Observation, Original, RecoverySources
 
 
 RECOVERY_AGGREGATE = "provider_recovery"
 RECOVERY_COMMAND = "m14.act_on_provider_recovery_case"
-# Private to the recovery command. Never issue a signing role to a bearer
-# whose only authority is to investigate their own existing session.
-ORIGINAL_SIGNER = "signature_recovery_owner"
 RECOVERY_WRITERS = frozenset().union(*WRITE_ROLES.values(), {ORIGINAL_SIGNER})
 
 
@@ -43,12 +40,16 @@ class RecoveryWorkbench:
             RECOVERY_COMMAND, RECOVERY_AGGREGATE, "M14", RECOVERY_WRITERS, self._handle_command,
         ))
 
-    def _authorize(self, principal: Principal, kind: str | None = None) -> RecoveryAccess:
+    def _authorize(
+        self, principal: Principal, kind: str | None, *, previous: RecoveryAccess | None = None,
+    ) -> RecoveryAccess:
         people = self.runtime.people
         access = people.recovery_access(principal) if people is not None else RecoveryAccess.from_roles(principal.roles)
         roles = READ_ROLES[kind] if kind else frozenset().union(*READ_ROLES.values())
         if not principal.enabled or principal.actor_type != "human" or access.roles.isdisjoint(roles):
             raise PlatformError(403, "RECOVERY_ACCESS_DENIED", "請使用有該業務範圍的工作身分。")
+        if previous is not None and access != previous:
+            raise PlatformError(403, "RECOVERY_ACCESS_DENIED", "查詢期間職權已變更，請重新載入。")
         return access
 
     def _original(
@@ -56,6 +57,8 @@ class RecoveryWorkbench:
     ) -> tuple[Original, str | None]:
         access = self._authorize(principal, kind)
         rows = self.sources.read(principal, kind, now, original_id, access=access)
+        # The domain read itself can span revocation. A replay skips the handler.
+        self._authorize(principal, kind, previous=access)
         if not rows:
             raise PlatformError(404, "RECOVERY_ORIGINAL_NOT_FOUND", "找不到可查詢的原業務物件。")
         return rows[0], self._action_role(rows[0], principal, access)
@@ -98,6 +101,7 @@ class RecoveryWorkbench:
                 ):
                     continue
                 rows.append(summary)
+        self._authorize(principal, kind, previous=access)
         rows.sort(key=lambda item: (item["started_at"], item["kind"], item["id"]), reverse=True)
         counts = {state: sum(row["state"] == state for row in rows)
                   for state in ("waiting", "unknown", "failed", "succeeded", "closed")}
@@ -163,7 +167,7 @@ class RecoveryWorkbench:
         correlation_id = str(command.correlation_id)
         if action == "query_original":
             digest = sha256(f"{principal.tenant_id}:{kind}:{principal.actor_id}:{command.idempotency_key}".encode()).hexdigest()
-            result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id, role=role)
+            result = self.sources.lookup(principal, original, f"ux4-recovery:{digest}", correlation_id)
             # Re-read HR and the owning domain after provider I/O. A remaining
             # read role cannot substitute for the role that started the lookup.
             current, current_role = self._action_target(principal, kind, str(command.aggregate_id), self._clock())

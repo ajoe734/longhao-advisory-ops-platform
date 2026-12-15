@@ -17,13 +17,15 @@ from modules.people.policy import RecoveryAccess, SIGNING_ROLE
 from modules.report_signature.domain import ActorContext as SignatureActor, DomainError as SignatureError, wire_time
 from modules.report_signature.service import RecoverySession
 
+# Internal command capability, never a directory or login role.
+ORIGINAL_SIGNER = "signature_recovery_owner"
 READ_ROLES = {
-    "signature": frozenset({"analyst_signer", "analyst_reviewer", "compliance_reviewer"}),
+    "signature": frozenset({SIGNING_ROLE, "analyst_reviewer", "compliance_reviewer"}),
     "delivery": frozenset({"delivery_operator"}),
     "refund": frozenset({"finance_operator", "finance_checker"}),
 }
 WRITE_ROLES = {
-    "signature": ("analyst_signer", "compliance_reviewer"),
+    "signature": (SIGNING_ROLE, "compliance_reviewer"),
     "delivery": ("delivery_operator",),
     "refund": ("finance_operator", "finance_checker"),
 }
@@ -213,7 +215,7 @@ class RecoverySources:
             row.status, status, origin.occurred_at if executions else row.updated_at, row.confirmed_at or row.updated_at, receipt,
         )
 
-    def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str, *, role: str) -> Observation:
+    def lookup(self, principal: Principal, original: Original, key: str, correlation_id: str) -> Observation:
         tenant, actor = str(principal.tenant_id), str(principal.actor_id)
         service = self._service(original.kind)
         try:
@@ -236,8 +238,13 @@ class RecoverySources:
                 )
 
             if original.kind == "signature":
+                roles = principal.roles
+                if ORIGINAL_SIGNER in roles and original.owner_actor_id == actor:
+                    # Only this M07 recovery operation accepts the original
+                    # signer appointment without a fresh signing review.
+                    roles = frozenset({SIGNING_ROLE})
                 sessions = service.authorize_signature_recovery(
-                    SignatureActor(tenant, actor, frozenset({role}), purpose="signature_recovery"), original.id,
+                    SignatureActor(tenant, actor, roles, purpose="signature_recovery"), original.id,
                     report_version_id=original.related_id, for_action=True, correlation_id=correlation_id,
                 )
                 if not sessions:
