@@ -16,7 +16,9 @@ const LABEL: Record<string, string> = {
   pause: "暫停上架",
 };
 
-type ReviewStatus = "pending" | "unconfirmed";
+type ReviewStatus =
+  | { kind: "pending" }
+  | { kind: "unconfirmed"; version: number; action: ReviewAction };
 
 export function CatalogWorkbench({ state, onReview, onReload }: {
   state: ViewState<PortfolioCatalogRecord[]>;
@@ -34,22 +36,22 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
   function reviewActions(record: PortfolioCatalogRecord) {
     const key = `${record.tenant_id}:${record.id}`;
     const status = statuses.get(key);
-    const pending = status === "pending";
+    const pending = status?.kind === "pending";
 
     async function submit(action: ReviewAction) {
       const active = reviews.current;
-      if (active.get(key) === "pending" || !record.allowed_actions.includes(action)) return;
-      active.set(key, "pending");
+      if (active.get(key)?.kind === "pending" || !record.allowed_actions.includes(action)) return;
+      active.set(key, { kind: "pending" });
       setStatuses(new Map(active));
-      let unconfirmed = false;
+      let failure: ReviewStatus | undefined;
       try {
         await onReview(record, action);
       } catch {
         // The screen handles API errors. An unexpected rejection cannot confirm a decision.
-        unconfirmed = true;
+        failure = { kind: "unconfirmed", version: record.version, action };
       } finally {
         if (active.delete(key)) {
-          if (unconfirmed) active.set(key, "unconfirmed");
+          if (failure) active.set(key, failure);
           setStatuses(new Map(active));
         }
       }
@@ -59,7 +61,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
       {record.allowed_actions.map(action => <button key={action} type="button" disabled={pending}
         onClick={() => submit(action)}>{LABEL[action]}</button>)}
       {pending && record.allowed_actions.length > 0 && <span role="status">審查處理中…</span>}
-      {status === "unconfirmed" && record.allowed_actions.length > 0 &&
+      {status?.kind === "unconfirmed" && status.version === record.version && record.allowed_actions.includes(status.action) &&
         <span role="alert">無法確認審查結果，請重新載入核對。</span>}
     </div>;
   }
