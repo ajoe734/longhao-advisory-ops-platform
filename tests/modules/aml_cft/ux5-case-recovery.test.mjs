@@ -807,3 +807,101 @@ for (const route of ["manual", "mount"]) {
     assert.equal(ui.evidencePosts().length, 1);
   });
 }
+
+async function lostCommand(t, review, read, replay) {
+  const commands = [];
+  const snapshot = version => baseCase("case-1", { version, state: review ? "escalated" : "open",
+    allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"] });
+  let reads = 0;
+  const ui = await mount(t, req => {
+    if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+    if (req.method === "GET") return reads++ ? read(snapshot, reads) : Response.json(snapshot(3));
+    commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+    if (commands.length === 1) throw new TypeError("lost receipt");
+    return replay(snapshot);
+  }, { as: review ? "supervisor" : "officer" });
+  await until(() => ui.find("input"));
+  ui.fillReason("合成復原");
+  ui.button(review ? "退回補正" : "送出調查作業").click();
+  await until(() => ui.button("查原案件"));
+  return { ...ui, commands };
+}
+
+const versionConflict = current_version => Response.json({ current_version }, { status: 412 });
+
+for (const review of [false, true]) {
+  for (const route of ["manual", "mount"]) {
+    test(`unknown GET floor before replay conflict: ${route}, review=${review}`, async t => {
+      let version = 4;
+      const ui = await lostCommand(t, review, (snapshot, n) =>
+        n === 2 ? versionConflict(6) : Response.json(snapshot(version)), () => versionConflict(review ? null : undefined));
+      if (route === "mount") {
+        ui.window.location.hash = "/aml/cases/case-2";
+        await until(() => ui.text().includes("案件 case-2"));
+        ui.window.location.hash = "/aml/cases/case-1";
+        await until(() => ui.button("重試"));
+        ui.button("重試").click();
+      } else {
+        ui.button("查原案件").click();
+        await until(() => ui.text().includes("重讀案件失敗"));
+      }
+      await until(() => ui.button("重送原請求"));
+      ui.button("重送原請求").click();
+      await until(() => ui.button("重載並檢視差異"));
+      ui.button("重載並檢視差異").click();
+      await until(() => ui.text().includes("尚未取得") || ui.button("確認差異並使用新版"));
+      assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
+      assert.match(ui.text(), /目前版本：6/);
+      version = 6;
+      ui.button("重載並檢視差異").click();
+      await until(() => ui.button("確認差異並使用新版"));
+      assert.match(ui.text(), /原送出版本 3，目前版本 6/);
+      assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
+      assert.equal(ui.evidencePosts().length, 1);
+    });
+  }
+
+  for (const hint of ["before", "after", "412"]) {
+    test(`receipt waits for fresh case: ${hint}, review=${review}`, async t => {
+      const minimum = hint === "before" ? 4 : 6;
+      const ui = await lostCommand(t, review, (snapshot, n) => {
+        if (n === 2) return hint === "412" ? versionConflict(6) : Response.json(snapshot(hint === "after" ? 6 : 3));
+        if (n === 4) return problem(503);
+        if (n === 5) return problem(403);
+        return Response.json(snapshot(n === 3 ? minimum - 1 : minimum));
+      }, snapshot => Response.json(review ? { version: 9 } : snapshot(4), { headers: { "Idempotency-Replayed": "true" } }));
+      ui.button("查原案件").click();
+      await until(() => /重讀案件失敗|原請求結果仍未確認/.test(ui.text()));
+      ui.button("重送原請求").click();
+      await until(() => ui.text().includes("作業已記錄") && (ui.button("重試") || ui.find("input")));
+      assert.ok(!ui.find("input") && !ui.button("重送原請求"));
+      ui.button("重試").click();
+      await until(() => ui.text().includes("ref-503"));
+      ui.button("重試").click();
+      await until(() => ui.text().includes("無權限"));
+      assert.ok(!ui.find("input") && !ui.button("重送原請求"));
+      await returnToCase(ui);
+      await until(() => ui.find("input") && !ui.find("input").disabled);
+      assert.match(ui.text(), new RegExp("版本 " + minimum));
+      assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
+      assert.equal(ui.evidencePosts().length, 1);
+    });
+  }
+}
+
+test("unknown GET floor ignores late 412 after unmount", async t => {
+  const late = Promise.withResolvers();
+  const ui = await lostCommand(t, false, (snapshot, n) =>
+    n === 2 ? late.promise : Response.json(snapshot(4)), () => problem(412));
+  ui.button("查原案件").click();
+  await until(() => ui.gets().length === 2);
+  await returnToCase(ui);
+  late.resolve(versionConflict(9));
+  await delay(20);
+  await returnToCase(ui);
+  ui.button("重送原請求").click();
+  await until(() => ui.button("重載並檢視差異"));
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.button("確認差異並使用新版"));
+  assert.match(ui.text(), /原送出版本 3，目前版本 4/);
+});
