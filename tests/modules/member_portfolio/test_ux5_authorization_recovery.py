@@ -4,10 +4,13 @@ The admin screen fix in ``apps/admin/src/features/member_portfolio/MemberPortfol
 (UX5-MEMBER-DEV) only resolves an "unknown result" banner -- after a lost
 response for ``WorkspaceDetail``'s generic mutation, or for the self-service
 withdrawal entry (``WithdrawalPanel``, same ``/authorization`` command with
-empty scopes) -- once a verifiable authoritative result exists: a replayed
-idempotent receipt, or a reread that shows a version strictly newer than the
-one the pending command targeted. It never resolves on a bare click, a
-failed reread, or a reread that still shows the pre-command version.
+empty scopes) -- by resending the exact same command (same Idempotency-Key,
+same If-Match, same body) and reading its receipt: a replayed idempotent
+success, or a definitive conflict. There is no GET-based inference anywhere
+in that screen; a plain reread (or a bare click) never resolves it, because
+the workspace's shared aggregate version -- and even a sub-resource's own
+version/count/value -- can be advanced by a completely unrelated, concurrent
+command with no relation to the pending one at all.
 
 This file exercises the real HTTP contract that guarantee depends on
 (``apps/api/src/modules/member_portfolio/{service,http}.py`` through
