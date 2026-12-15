@@ -357,7 +357,10 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
                 <td><button data-contract={row.contract_id} onClick={() => {
                   focusedContract.current = row.contract_id; setContract(row.contract_id);
                 }}>{row.contract_id}</button></td>
-                <td>{state.deniedByContract[row.contract_id] ? "讀取權限待確認" : STATE[row.status]}</td>
+                <td>{state.deniedByContract[row.contract_id] ? "讀取權限待確認"
+                  : row.version < requiredVersion(state, row.contract_id)
+                    ? <>狀態已過時。<button onClick={refreshPage}>重新讀取最新版本</button></>
+                    : STATE[row.status]}</td>
               </tr>)}</tbody>
             </table>
           </div>}
@@ -560,6 +563,7 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
     {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}
+      stale={locked}
       disabled={pending || locked}
       submit={(path, body) => void execute({
         path, body, version: view.data.version, key: idempotencyKey("member_workspace"),
@@ -568,8 +572,8 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
   </div>;
 }
 
-function WorkspaceContent({ data, disabled, submit }: {
-  data: Workspace; disabled: boolean; submit: (path: string, body: object) => void;
+function WorkspaceContent({ data, stale, disabled, submit }: {
+  data: Workspace; stale: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
   const [source, setSource] = useState("");
@@ -579,7 +583,7 @@ function WorkspaceContent({ data, disabled, submit }: {
   });
 
   return <>
-    <p role="status">{STATE[data.status]}・工作區版本 {data.version}</p>
+    <p role="status">{stale ? "資料已過時，僅供比對" : STATE[data.status]}・工作區版本 {data.version}</p>
     {data.entitlement_valid_until && <p>親帶權益效期 <time>{data.entitlement_valid_until}</time></p>}
     <section className="panel member-workspace">
       <h3>資料授權</h3>
@@ -611,7 +615,7 @@ function WorkspaceContent({ data, disabled, submit }: {
     </section>
     <section className="panel member-workspace">
       <h3>Agent 與資料來源</h3>
-      {data.portfolio ? <dl className="member-fields">
+      {stale ? <p>請重新讀取以核對目前來源。</p> : data.portfolio ? <dl className="member-fields">
         <div><dt>Member Portfolio reference</dt><dd>{data.portfolio.member_portfolio_ref}</dd></div>
         <div><dt>Pantheon Agent reference</dt><dd>{data.portfolio.agent_ref}</dd></div>
         <div><dt>會員持倉來源</dt><dd>{data.portfolio.source_kind === "member_self_report" ? "會員自行提供" : "會員授權來源"}・{data.portfolio.source_ref}</dd></div>
@@ -638,8 +642,9 @@ function WorkspaceContent({ data, disabled, submit }: {
     </section>
     <section className="panel member-workspace">
       <h3>專屬決策與採納回報</h3>
-      {!data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
-      {data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
+      {stale && <p>請重新讀取以核對目前決策。</p>}
+      {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
+      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
         disabled={disabled}
         submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
