@@ -475,3 +475,21 @@ test("a competing lookup confirms failure: compare first, then start a fresh aut
   assert.equal(JSON.parse(ui.posts()[1].body).expected_event_id, job.event_id);
   assert.notEqual(ui.posts()[1].headers.get("Idempotency-Key"), ui.posts()[0].headers.get("Idempotency-Key"));
 });
+
+test("a competing lookup cannot unlock a newly failed delivery after permission is withdrawn", async t => {
+  const ui = await mount(t, (_, data) => {
+    data.items = [delivered, { ...unknown, version: 5, state: "failed",
+      allowed_actions: [], last_error_code: "provider_rejected" }, failed];
+    return problem(412, "delivery_changed", 5);
+  });
+  await ui.select(unknown);
+  await ui.reason();
+  ui.button(query).click();
+  await until(() => ui.button("比較差異") && !ui.text().includes("更新回執中"));
+  ui.button("比較差異").click();
+  await until(() => ui.detail().textContent.includes("→ 明確失敗"));
+  assert.ok(!ui.button("使用新版交付") && !ui.button("重新套入仍有效內容"));
+  assert.ok(!ui.button(redrive) && !enabled(ui.button(query)));
+  assert.equal(ui.posts().length, 1);
+  assert.equal(ui.confirmations.length, 0);
+});

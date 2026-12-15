@@ -11,10 +11,11 @@ function failureReason(issue: string) {
   return "請核對原交付與操作權限。";
 }
 
-function VersionConflict({ delivery, attempt, reapply, onReload }: {
+function VersionConflict({ delivery, attempt, reapply, onUseCurrent, onReload }: {
   delivery: Delivery;
   attempt: Recovery;
   reapply?: () => void;
+  onUseCurrent?: () => void;
   onReload: () => void;
 }) {
   const { original, operation } = attempt;
@@ -31,7 +32,9 @@ function VersionConflict({ delivery, attempt, reapply, onReload }: {
     <StatePanel kind="changed" viewed={`v${viewed}`} current={`v${commandVersion(delivery, operation)}`}
       differences={<p>{operation === "redrive_delivery_event" ? "死信工作" : "交付"}版本已變更。
         {STATE_LABELS[original.state]} → {STATE_LABELS[delivery.state]}。
-        {reapply ? "只可套回原因，請重新確認操作。" : "目前無法重新操作。"}</p>}
+        {onUseCurrent ? <>原查詢原因不適用，請改用新版交付並重新填寫重試原因。
+          <button type="button" onClick={onUseCurrent}>使用新版交付</button></>
+          : reapply ? "只可套回原因，請重新確認操作。" : "目前無法重新操作。"}</p>}
       reapplyValid={reapply} />
     <button onClick={onReload}>重讀原交付</button>
   </>;
@@ -48,6 +51,7 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
   const job = delivery.dead_letter;
   const [reason, setReason] = useDraft(`m09:${recoveryKey(delivery)}:${delivery.version}:${job?.event_id ?? ""}`);
   const action = stale ? null : recoveryAction(delivery, api.actor, attempt);
+  const nextAction = !stale && attempt?.phase === "conflict" ? recoveryAction(delivery, api.actor) : null;
   const waiting = attempt && awaitingOriginal(delivery, attempt);
   const replay = waiting && attempt.phase === "unknown" && action === "reconcile_delivery";
   const reasonCode = (replay ? attempt.reason : reason).trim();
@@ -103,9 +107,13 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
           ・{attempt.issue} {attempt.phase === "blocked" && failureReason(attempt.issue)}</p>}
         {hasConflict(delivery, attempt) ?
           <VersionConflict delivery={delivery} attempt={attempt} onReload={onReload}
-            reapply={!stale && recoveryAction(delivery, api.actor) === attempt.operation ? () => {
+            reapply={nextAction === attempt.operation ? () => {
                 api.releaseConflict(delivery, attempt);
                 setReason(attempt.reason);
+              } : undefined}
+            onUseCurrent={attempt.operation === "reconcile_delivery" && nextAction === "redrive_delivery_event" ? () => {
+                api.releaseConflict(delivery, attempt);
+                setReason("");
               } : undefined} />
           : waiting && attempt.phase !== "blocked" ?
           <StatePanel request={attempt.key} owner="交付營運" sent={formatTime(attempt.sent)}
