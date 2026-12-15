@@ -122,6 +122,15 @@ def test_rewritten_inventory_cannot_authorize_changed_bytes(archive):
     assert not list(target.iterdir())
 
 
+@pytest.mark.parametrize("version", [True, 1.0, "1", None])
+def test_manifest_version_must_be_a_supported_json_integer(archive, version):
+    backup, target, trusted, *_ = archive
+    (backup / "manifest.json").write_text(json.dumps({**trusted, "format_version": version}))
+    with pytest.raises(drill.DrillError, match="incompatible_version"):
+        drill._restore(backup, target, trusted)
+    assert not list(target.iterdir())
+
+
 def test_restored_evidence_and_original_owner_are_required(archive):
     backup, target, trusted, bus, baseline, opportunity_id = archive
     service, asset = drill._restore(backup, target, trusted)
