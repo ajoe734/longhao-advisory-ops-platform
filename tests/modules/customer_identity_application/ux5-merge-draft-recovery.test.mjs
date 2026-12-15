@@ -210,9 +210,26 @@ test("412 locks a stale read, then requires comparison and a fresh decision", as
   ui.server.merge = { ...merge, version: 3, status: "rejected", reviewer_id: reviewer.actor_id, allowed_actions: [] };
   ui.server.receipt = { ...receipt, duplicate_review_case_ids: [] };
   second.resolve(json(ui.server.merge));
-  await ui.until(() => ui.reads.filter(url => url === registrationPath).length === 2 && !ui.text().includes(merge.id));
+  await ui.until(() => ui.reads.filter(url => url === registrationPath).length === 2
+    && ui.text().includes(receipt.answer_sha256) && !ui.text().includes(merge.id));
   assert.deepEqual([...ui.drafts.values()], [reason], "only v2 was accepted");
   assert.equal(ui.writes.length, 2);
+});
+
+test("the refreshed registration may remove a successful case before the detail read returns", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  const detail = Promise.withResolvers();
+  ui.server.readMerge = () => detail.promise;
+  ui.server.receipt = { ...receipt, duplicate_review_case_ids: [] };
+  const applied = { ...merge, version: 2, reviewer_id: reviewer.actor_id, status: "applied", allowed_actions: [] };
+  ui.post.resolve(json(applied));
+  await ui.until(() => ui.reads.filter(url => url === registrationPath).length === 2
+    && ui.text().includes(receipt.answer_sha256) && !ui.text().includes(merge.id));
+  detail.resolve(json(applied));
+  await ui.until(() => ui.drafts.size === 0);
+  assert.ok(!ui.text().includes(reason) && !ui.button("送出身分判定"));
+  assert.equal(ui.writes.length, 1);
 });
 
 test("a peer's matching decision after 412 is not a confirmation of this POST", async t => {
