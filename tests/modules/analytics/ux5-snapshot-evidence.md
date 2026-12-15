@@ -437,3 +437,63 @@ CSS 或共用設計，無 migration、匯兌或外部操作。
 
 待 Codex 同 SHA 獨審、hosted CI 與合併。VM 禁止開站，未跑實機 1440×900、外部或完整端對端驗收。
 母卡 UX5-KPI 仍由原流程接回 S21.4，制度核定等未決事項沿用前文。
+
+## PR #165 第八輪退修與再交審
+
+沿用上節 F、Y、正式入口、角色、台北期間、截止時間及 UC-21-H／S21.4 對照。
+Codex 獨審相鄰候選為第七輪 `ab2717b044e1575a1d610484b52c9848c9397856` 與
+第八輪 `6b55e5093959d4ad69bfaa5795c3018eacdad4b8`。共同基準
+`dd11fe58e77778240cc093e7c769a619aa285a19`，fetch 時 origin/dev 為
+`6915181a8ae40968bd425805fc155994533567ae`。本輪修正及測試
+`d0a8ff12d84f1b37db58cdb98ebc8241730f4e73`，後續只補本節，交審 SHA 以 handoff 為準。
+
+### 定位與重現
+
+第七輪的分攤完整性已通過，這次每份回應分別合法。原 AnalyticsWorkbench 的 snapshotMismatch
+比對外層，DrillRecords 只比對清冊版本是否相等，checkCosts 只查財務內部。依
+apps/api/src/modules/analytics 下 service.py 的 period_costs、view、records、economics，
+mock_facts.py 和 module_facts.py 的每鏈一筆成本樣本，分子是該鏈成本。單據識別由
+module、resource、id 組成。清冊版本與單據版本各自獨立。OpenAPI AnalyticsOverview
+允許指標 source_version 為 null，AnalyticsRecordResult 的字串也容許空白。
+
+先在 `git archive 6b55e50` 隔離副本覆入測試提交
+`bf5fdf55bb470fbc6170fd1a7acf414414d507e8` 的 F、Y。共用連結缺 jsdom，副本執行
+`npm install --offline --prefix apps/admin`，exit 0。Node v22.23.5 執行
+`node --test --test-name-pattern='cost snapshot|blank dataset' "$F"`，舊版 1 過 6 敗，exit 1。
+五項沒有成本衝突提示，一項沒有版本缺漏提示。只修跨回應時 6 過 1 敗，空白版本仍失敗。
+62637a9 兩月份各 73 過 1 敗，新增對照誤用手寫標題「自動對帳率」，28e343b 依
+domain.py 改用正式「對帳自動匹配率」並補跨模組同 ID，兩月份各 75 過。最後讓 React
+清單與比對共用 sourceKey，避免同 ID 不同模組的來源互相覆蓋。
+
+| 觸發與驗收 | 正式行為和修正範圍 | 舊版與修正後驗證 |
+| --- | --- | --- |
+| UC-21-H 02–03 同金額、同單據不同版本 | Y 的 original、otherVersion 沿用 AnalyticsService。F 的 cost snapshot 只換 records 或延遲舊 economics，點親帶分層與財務依據 | 原並列兩版仍完整。useDrill 將已授權頁交給 costConflict，任一方晚到都提示待核對，隱藏錯配下鑽與成本貢獻，保留收入 5,800。查詢恰三次 |
+| 同版本不同金額、僅摘要舊 | Y 的 revised 將人工 170 改 190，與 otherVersion 同為 labor-v7。分別換一份舊回應 | 原混列 313.33 與 323.33。完整分層按鏈以分核對摘要分子、已觀測下鑽分子與可用總成本。按重新核對成本並重開下鑽得 323.33 / 2、貢獻 3,076.67。未推算貢獻 |
+| 清冊與下鑽版本空白 | F 的 blank dataset 分別讓兩者同空白及只讓下鑽空白。metricState、MetricRows、useDrill 分開處理 | 原相等即放行。缺版本指標隱藏值和入口，保留對帳按鈕。套用恢復 313.33 / 2。單獨下鑽缺版本拒顯，可局部重試。restricted 的 null 仍為權限不足 |
+| S21.4 狀態、隔離與恢復 | useAnalytics 按選取、摘要與 fetcher 隔離，衝突綁定該次摘要。只核對可取得資料 | F 全套含跨身分、期間、同網址刷新、不同單據版本、無權、503、空頁、部分樣本、缺收入保留每戶成本及前輪分攤反例 |
+
+### M14 補充重播
+
+在副本以 Python 呼叫 qa/test_ux_v4_analytics.py 的
+test_module_three_chain_postings_reconcile_to_one_cost_statement(15,59,59)，包裝 existing_world
+保留 M14 services，於 read 首次回傳 metrics 後固定 as_of，仍以原 read 和 TestClient
+取三端點，結束前還原清冊。台北 [2026-12-14, 2026-12-18)，module_data，
+`2026-12-15T18:46:00.681782Z`。A 原清冊、B 只換 labor 300 → 330 和 v1 → labor-v7、
+第三組只換 A 的 CostStatement.version 為單一空格。九份 API 回應通過原 schema 核對。
+臨時 probe.mjs 以 F 的 mount、setPeriod、guidedDrill 延遲財務到下鑽先呈現，空白組直接查摘要。
+A、B 整組分別為 300 / 1、310 / 1，空白組無成本下鑽。只換 B 的摘要或下鑽為 A、
+只換 A 的財務為 B，三案均拒顯且重讀 B 恢復 310 / 1。臨時合成資料與探針未納入版本庫。
+
+### 最終檢查與接回
+
+隔離副本的 F、Y、AnalyticsWorkbench.tsx、analytics.css、App.tsx 均以 cmp 比對相同。
+
+- `node --test "$F"` 和 `ANALYTICS_TODAY=2027-01-15 node --test "$F"` 各 75 過、0 敗、0 跳過，exit 0，無非預期 OpenAPI 錯誤。
+- `node --test --test-name-pattern='M14 replay|blank dataset|matching IDs|cost snapshot' tests/modules/analytics/probe.mjs` 15 過、0 敗、0 跳過，exit 0。
+- `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py tests/modules/analytics/` 27 過、0 敗、0 跳過，exit 0，Starlette TestClient 棄用警告一則。於新增 Replay 後執行，其後 Python 無變更。
+- `npm run build --prefix apps/admin` exit 0，主 JS 787.67 kB，Vite 提醒超過 500 kB。
+- `git diff --check origin/dev...HEAD` 和 `git diff --check 6b55e50...HEAD` 均 exit 0。
+
+本輪只動原 feature、F、Y 和本文件。無 schema、授權、migration、後端、設計樣式或正式設定變更。
+未核定制度沿用前文。待 Codex 同 SHA 獨審、hosted CI、合併。VM 禁開站，未做實機
+1440×900 或外部驗收，由母卡 UX5-KPI 原流程接回 S21.4。
