@@ -363,6 +363,59 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual([self.key], self.tick())
         quota._executor.submit.assert_called_once()
 
+    def fail_concurrent_models(self, first, second, *, live, scope="shared"):
+        self.state = {}
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
+        self.select_model(second, scope)
+        # Both launches predate the first failure. Exercise finalization and
+        # its dispatch records even on the live signal path.
+        workers = [self.start_codex(model_preference=model) for model in (first, second)]
+        with (patch.object(runtime, "terminate_worker_pid"),
+              patch.object(runtime, "record_worker_evidence", return_value="test"),
+              patch.object(runtime, "write_activity_log"),
+              patch.object(runtime, "maybe_reassign_task_after_worker_failure", return_value=None)):
+            for worker, hours in zip(workers, (96, 48)):
+                reason = f"You've hit your usage limit. Resets in {hours}h."
+                if live:
+                    signal = runtime.WorkerFailureSignal(reason, "worker", True)
+                    runtime.handle_worker_failure_signal(
+                        self.config, self.state, self.report, worker, signal, current_mode="execution", live=True)
+                else:
+                    runtime.finalize_terminal_worker_outcome(
+                        self.config, self.state, worker, reason, allow_provider_pause=True)
+                self.assertEqual("failed", worker["status"])
+        return workers
+
+    def test_shared_pool_second_probe_cannot_readmit_first_model(self):
+        for live in (False, True):
+            for first, second in (("model-a", "model-b"), ("model-b", "model-a")):
+                with self.subTest(live=live, first=first):
+                    quota._checks.clear()
+                    quota._executor.submit.reset_mock()
+                    job = quota._executor.submit.return_value = Future()
+                    earlier, later = self.fail_concurrent_models(first, second, live=live)
+                    holds = deepcopy(self.state["provider_pauses"])
+                    self.assertEqual([], self.tick())
+                    probe = quota._checks[self.info["identity"]["quota_pool"]][0]
+                    self.assertEqual((second, later["run_id"]), (probe.model, probe.worker_run_id))
+                    with self.fake_cli(second) as cli:
+                        job.set_result(quota._read_limits(cli, probe.model))
+                    retired, = self.tick()
+                    self.assertEqual(second, holds.pop(retired)["model"])
+                    with self.fake_launcher() as spawn:
+                        request = runtime.request_for_worker(self.config, earlier)
+                        ok, reason, _ = runtime.start_worker_for_request(
+                            self.config, self.state, self.report, request, queue_event_id="retry",
+                            attempt_count=1, event_id_for_log="retry")
+                        self.assertFalse(ok, f"{first} admitted on {second} evidence")
+                        self.assertEqual("resource_admission:provider_paused", reason)
+                        spawn.assert_not_called()
+                    self.assertTrue(self.blocked("peer"))
+                    self.assertEqual([first], [p["model"] for p in holds.values()])
+                    self.assertEqual(holds, self.state["provider_pauses"])
+                    self.assertEqual([earlier["run_id"]], [p["worker_run_id"] for p in self.state["dispatch_pauses"]])
+                    quota._executor.submit.assert_called_once()
+
     def test_live_failure_uses_launch_override_and_rechecks_model_after_probe(self):
         key = self.select_model("model-b", "shared")
         self.state = {}
