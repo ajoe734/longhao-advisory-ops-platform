@@ -186,6 +186,7 @@ async function mount(t, identityKey, respond) {
           throw new Error(errors.join(", "));
         }
       }
+      request.settled = true;
       return response;
     } catch (error) {
       // The app's catch block does `error instanceof Error` inside the jsdom realm; an Error
@@ -1068,7 +1069,7 @@ for (const [kind, pick] of Object.entries(timedRows)) {
     await until(() => view.find('[role="alert"]') || view.text().includes(content));
     assert.equal(view.text().includes(content), false);
     assert.match(view.find('[role="alert"]').textContent, /快照/);
-    pick(view.data).at = "2026-12-12T18:20:00.123456+08:00";
+    pick(view.data).at = view.data.overview.period.as_of;
     view.find('[role="alert"] button').click();
     await until(() => view.text().includes(content));
     assert.equal(view.find('[role="alert"]'), null);
@@ -1087,4 +1088,40 @@ test("Taipei half-open interval includes midnight and earlier evidence but exclu
   timedRows.record(view.data).at = "2026-11-30T16:00:00Z";
   view.find('[role="alert"] button').click();
   await until(() => view.text().includes("automatic_reconciliation_rate-source-1"));
+});
+
+test("OpenAPI requires UTC wire timestamps even at an equivalent Taipei instant", async () => {
+  const records = structuredClone(fixtures[finance.key].records);
+  records.records[0].at = "2026-12-12T18:20:00.123456+08:00";
+  const errors = await validateBody("RecordResult", records);
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /records\[0\].at.*does not match/);
+});
+
+test("same version refresh and identity switch discard a late financial response", async t => {
+  const pending = Promise.withResolvers();
+  let calls = 0;
+  const view = await mount(t, finance.key, request => {
+    if (request.url.includes("/service-economics")) {
+      return ++calls === 1 ? costStatement("mv-test-1") : pending.promise;
+    }
+    if (request.url.includes("/metrics?")) {
+      return Response.json(request.headers.get("Authorization") === finance.authorization
+        ? envelope([metricA], true) : envelope([deliveryMetric], false));
+    }
+    return problem(404);
+  });
+  await until(() => view.text().includes("4,999.99"));
+  view.submit();
+  await until(() => calls === 2);
+  assert.doesNotMatch(view.text(), /4,999\.99/);
+  const last = view.requests.filter(r => r.url.includes("/service-economics")).at(-1);
+  view.switchIdentity(delivery.key);
+  await until(() => view.text().includes("有效送達率"));
+  assert.ok(last.signal.aborted);
+  pending.resolve(costStatement("mv-test-1"));
+  await until(() => last.settled);
+  await delay(0);
+  assert.doesNotMatch(view.text(), /4,999\.99|三條服務鏈|自動對帳率/);
+  assert.equal(calls, 2);
 });

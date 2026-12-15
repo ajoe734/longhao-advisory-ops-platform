@@ -153,6 +153,17 @@ def workbench_fixtures():
     return fixtures
 
 
+def test_taipei_cutoff_normalizes_to_utc_without_losing_microseconds():
+    from datetime import datetime
+    from modules.analytics.domain import Period, wire
+
+    cutoff = datetime.fromisoformat("2026-12-12T18:20:00.123456+08:00")
+    period = Period.parse(QUERY["period_start"], QUERY["period_end"], cutoff.isoformat(), cutoff)
+    assert wire(period.as_of) == "2026-12-12T10:20:00.123456Z"
+    assert period.contains(cutoff)
+    assert not period.contains(cutoff + timedelta(microseconds=1))
+
+
 if __name__ == "__main__":
     import json
     import sys
