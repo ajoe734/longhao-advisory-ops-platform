@@ -1495,3 +1495,33 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
     });
   }
 }
+
+for (const partial of [false, true]) {
+  test(`authority between original and GET 412 floor, partial=${partial}`, async t => {
+    const ui = await lostCommand(t, false, (snapshot, n) => {
+      if (n === 2) return versionConflict(6);
+      if (n === 3) {
+        const revoked = { ...snapshot(5), allowed_actions: [] };
+        if (partial) delete revoked.actions;
+        return Response.json(revoked);
+      }
+      return Response.json(snapshot(n === 4 ? 3 : 6));
+    }, () => Response.json(recordReceipt(4)));
+    ui.button("查原案件").click();
+    await until(() => ui.text().includes("已知版本 6"));
+    ui.button("查原案件").click();
+    await until(() => ui.text().includes(partial ? "明細不完整" : "舊版（版本 5）"));
+    assert.ok(!ui.button("重送原請求"));
+    ui.button("查原案件").click();
+    await until(() => ui.text().includes("舊版（版本 3）"));
+    ui.button("重送原請求")?.click();
+    await delay(20);
+    assert.equal(ui.commands.length, 1);
+    ui.button("查原案件").click();
+    await until(() => ui.button("重送原請求"));
+    ui.button("重送原請求").click();
+    await until(() => ui.text().includes("作業已記錄"));
+    assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
+    assert.equal(ui.evidencePosts().length, 1);
+  });
+}
