@@ -2360,7 +2360,7 @@ test("R5 lost reporting revocation keeps analysis and independent withdrawal", a
   const both = { ...AUTHORIZED, scopes: [...AUTHORIZED.scopes, "member_execution_reporting"] };
   s.rows = [{ contract_id: CONTRACT, version: 3, authorization_version: 1, scopes: both.scopes }];
   s.detail = () => ok(workspace(3, both, {
-    portfolio: portfolioRef(), decisions: [{ decision_id: "d1" }],
+    portfolio: portfolioRef(), decisions: [{ decision_id: "d1", publication_id: "p1" }],
     allowed_actions: ["set_member_portfolio_authorization", "report_member_portfolio_adoption"],
   }));
   await openWorkspaceDetail();

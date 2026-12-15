@@ -176,6 +176,15 @@ function withdrawalUnverified(state: SessionState, id: string, version: number) 
   return !!command && version <= command.version;
 }
 
+// Non-empty changes keep the analysis scope. A lost change to reporting
+// must not make the previous consent look current on an input-version read.
+function reportingUnverified(state: SessionState, id: string, version: number, scopes: Purpose[]) {
+  const command = state.pendingBySlot[slotKey(id, "action")];
+  if (command?.path !== "/authorization" || version > command.version) return false;
+  const requested = (command.body as { scopes: Purpose[] }).scopes;
+  return requested.includes(REPORTING) !== scopes.includes(REPORTING);
+}
+
 // Only a successful command gated on workspace access can justify an
 // automatic detail read after denial. Withdrawal only checks ownership.
 function canAutoRead(state: SessionState, id: string, command?: Mutation) {
@@ -471,6 +480,8 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
           return <li key={row.contract_id}>
             {withdrawalUnverified(state, row.contract_id, row.version) || locked
               ? <p>契約 {row.contract_id} · 授權現況待核對</p>
+              : reportingUnverified(state, row.contract_id, row.version, row.scopes)
+              ? <p>契約 {row.contract_id} · 專屬投組分析、會員執行回報待核對</p>
               : <p>契約 {row.contract_id} · 授權第 {row.authorization_version} 版 · {
               row.scopes.map((scope) => scope === ANALYSIS ? "專屬投組分析" : "會員執行回報").join("、")
             }</p>}
@@ -619,6 +630,7 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
       key={view.data.version}
       data={view.data}
       stale={locked || uncertain}
+      reportingPending={reportingUnverified(state, contract, view.data.version, view.data.authorization?.scopes ?? [])}
       disabled={pending || locked}
       submit={(path, body) => void execute({
         path, body, version: view.data.version, key: idempotencyKey("member_workspace"),
@@ -627,8 +639,8 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
   </div>;
 }
 
-function WorkspaceContent({ data, stale, disabled, submit }: {
-  data: Workspace; stale: boolean; disabled: boolean; submit: (path: string, body: object) => void;
+function WorkspaceContent({ data, stale, reportingPending, disabled, submit }: {
+  data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
   const [source, setSource] = useState("");
@@ -645,7 +657,7 @@ function WorkspaceContent({ data, stale, disabled, submit }: {
       <p>{data.policy_text} 正式政策待核定（{data.policy_status}）。</p>
       <dl className="member-fields">
         <div><dt>{stale ? "歷史授權用途" : "授權用途"}</dt><dd>{data.authorization?.scopes.includes(ANALYSIS) ? "專屬投組分析" : "尚無有效用途授權"}
-          {data.authorization?.scopes.includes(REPORTING) ? "、會員執行回報" : ""}</dd></div>
+          {reportingPending ? "、會員執行回報待核對" : data.authorization?.scopes.includes(REPORTING) ? "、會員執行回報" : ""}</dd></div>
         <div><dt>政策版次</dt><dd>{data.policy_version}</dd></div>
         {data.authorization && <>
           <div><dt>授權版本</dt><dd>{data.authorization.version}</dd></div>
@@ -654,7 +666,7 @@ function WorkspaceContent({ data, stale, disabled, submit }: {
         </>}
       </dl>
       {data.allowed_actions.includes("set_member_portfolio_authorization") && <div className="member-workspace">
-        <label><input type="checkbox" disabled={disabled} checked={reporting} onChange={(event) => setReporting(event.target.checked)} />
+        <label><input type="checkbox" disabled={disabled} checked={!reportingPending && reporting} onChange={(event) => setReporting(event.target.checked)} />
           同時允許本人回報採納與執行狀態</label>
         <div className="member-actions">
           {data.entitlement_id && <button disabled={disabled} onClick={() => updateAuthorization(reporting ? [ANALYSIS, REPORTING] : [ANALYSIS])}>確認授權用途</button>}
