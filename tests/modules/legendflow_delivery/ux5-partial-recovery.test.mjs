@@ -419,3 +419,24 @@ test("late success refreshes only matching evidence and keeps another member's d
   assert.equal(ui.find("#m09-reason").value, "query original");
   assert.equal(ui.posts().length, 1);
 });
+
+test("a concurrent redrive changes the delivery to unknown: only a new original lookup is allowed", async t => {
+  const current = { ...failed, version: 5, state: "unknown", dead_letter: undefined,
+    allowed_actions: ["reconcile_delivery"], last_error_code: "provider_result_unknown" };
+  const ui = await mount(t, ({ url }, data) => {
+    data.items = [delivered, unknown, current];
+    return url === retry ? problem(412, "job_changed", 10) : problem(503, "lookup_unavailable");
+  });
+  await ui.select(failed);
+  await ui.reason();
+  ui.button(redrive).click();
+  await until(() => ui.detail()?.textContent.includes("provider_result_unknown") && !ui.text().includes("更新回執中"));
+  assert.ok(!ui.button(redrive));
+  assert.ok(ui.find("#m09-reason"), "new delivery is queryable after the old job leaves the queue");
+  assert.equal(ui.find("#m09-reason").value, "");
+  await ui.reason();
+  ui.button(query).click();
+  await until(() => ui.posts().length === 2);
+  assert.deepEqual(ui.posts().map(r => r.url), [retry, "/api/v1/deliveries/" + failed.id + "/reconciliation"]);
+  assert.equal(ui.posts()[1].headers.get("If-Match"), '"5"');
+});

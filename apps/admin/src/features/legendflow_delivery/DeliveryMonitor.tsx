@@ -1,5 +1,5 @@
 import { StatePanel } from "../../shell/states";
-import { awaitingOriginal, recoveryKey, type Recovery } from "./api";
+import { awaitingOriginal, hasConflict, recoveryKey, type Recovery } from "./api";
 import type { Delivery, Page, ViewState } from "./types";
 
 export const STATE_LABELS: Record<Delivery["state"], string> = {
@@ -93,7 +93,7 @@ export function DeliveryMonitor({
                         <span className={`m09-state m09-state-${delivery.state}`} role="status">
                           {STATE_LABELS[delivery.state]}
                         </span>
-                        {attempt && (attempt.phase === "conflict" || awaitingOriginal(delivery, attempt)) &&
+                        {attempt && (hasConflict(delivery, attempt) || awaitingOriginal(delivery, attempt)) &&
                           <p>{RECOVERY_LABELS[attempt.phase]}</p>}
                       </td>
                       <td>{formatTime(delivery.accepted_at)}</td>

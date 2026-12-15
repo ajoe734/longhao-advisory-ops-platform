@@ -30,6 +30,13 @@ export function recoveryKey(row: Delivery) {
   return JSON.stringify([row.tenant_id, row.id]);
 }
 
+// A competing worker can consume the dead letter and advance the original
+// delivery. There is no longer a job to compare or an approval to reapply.
+export function hasConflict(row: Delivery, attempt: Recovery) {
+  return attempt.phase === "conflict" && !(attempt.operation === "redrive_delivery_event" &&
+    !row.dead_letter && row.version > attempt.original.version && row.state !== "failed");
+}
+
 // Enqueue only advances the job version. The delivery may still say "failed"
 // until the worker runs. That old failure cannot authorize another send.
 export function awaitingOriginal(row: Delivery, attempt: Recovery) {
@@ -48,7 +55,7 @@ export function recoveryAction(row: Delivery, actor: string | undefined, attempt
   const canQuery = row.allowed_actions.includes("reconcile_delivery") &&
     ["queued", "unknown", "accepted", "failed"].includes(row.state);
   if (attempt) {
-    if (!sameDelivery(attempt.original, row) || attempt.phase === "conflict") return null;
+    if (!sameDelivery(attempt.original, row) || hasConflict(row, attempt)) return null;
     if (awaitingOriginal(row, attempt)) {
       // Replay only a lookup with the exact original envelope. Never replay a redrive.
       return attempt.phase === "unknown" && attempt.operation === "reconcile_delivery" &&

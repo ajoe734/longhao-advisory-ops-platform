@@ -1,6 +1,6 @@
 import { useDraft } from "../../shell/drafts";
 import { confirmImpact, StatePanel } from "../../shell/states";
-import { awaitingOriginal, canCompareNewVersion, commandVersion, recoveryAction, recoveryKey,
+import { awaitingOriginal, canCompareNewVersion, commandVersion, hasConflict, recoveryAction, recoveryKey,
   type FetchM09Api, type Recovery } from "./api";
 import { formatTime, STATE_LABELS } from "./DeliveryMonitor";
 import type { Delivery } from "./types";
@@ -101,7 +101,7 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
         {attempt.issue && <p role={attempt.phase === "queried" ? "status" : "alert"}>
           {attempt.operation === "reconcile_delivery" ? "先前查詢失敗" : "重試未確認"}
           ・{attempt.issue} {attempt.phase === "blocked" && failureReason(attempt.issue)}</p>}
-        {attempt.phase === "conflict" ?
+        {hasConflict(delivery, attempt) ?
           <VersionConflict delivery={delivery} attempt={attempt} onReload={onReload}
             reapply={!stale && recoveryAction(delivery, api.actor) === attempt.operation ? () => {
                 api.releaseConflict(delivery, attempt);
