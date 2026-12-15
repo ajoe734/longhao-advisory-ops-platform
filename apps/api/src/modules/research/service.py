@@ -441,9 +441,17 @@ class ResearchWorkbench:
             if "analyst" not in principal.roles or case.assignee_id != str(principal.actor_id):
                 raise PlatformError(403, "RESEARCH_AUTHOR_REQUIRED", "請由案件指派的分析師上傳。")
             replay_key, fingerprint, prior = self._replay(principal, "upload", key, {"case_id": case_id, **body})
-            if prior:
-                return deepcopy(prior[1]), prior[2], True
             report, versions, _reviews = self._report(scope)
+            if prior:
+                # A receipt contains full text and comparison lines. Recheck its
+                # original files against today's case scope before returning it.
+                receipt = prior[1]
+                available = self._available(scope, versions)
+                files = [receipt["source_artifact"], *(row["artifact"] for row in receipt["versions"])]
+                if (not report or report.id != receipt["report"]["id"] or case.candidate_id != receipt["candidate_id"]
+                        or any(file and file["id"] not in available for file in files)):
+                    raise self._not_found()
+                return deepcopy(receipt), prior[2], True
             if expected != self._etag(scope, report):
                 raise PlatformError(412, "RESEARCH_VERSION_STALE", "研究案件已有更新，請重新載入。")
             if not self._editable(scope):

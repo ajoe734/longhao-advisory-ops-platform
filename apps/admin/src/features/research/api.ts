@@ -53,7 +53,8 @@ export type PublicationScope = {
 export type Snapshot = { value: Workspace; etag: string };
 
 export class ResearchProblem extends Error {
-  constructor(public readonly status: number, detail: string, public readonly correlationId?: string) { super(detail); }
+  constructor(public readonly status: number, detail: string, public readonly correlationId?: string,
+    public readonly code?: string) { super(detail); }
 }
 
 export class ResearchApi {
@@ -101,7 +102,10 @@ export class ResearchApi {
 
   private async check(response: Response): Promise<void> {
     if (response.ok) return;
-    const problem = await response.json().catch(() => ({})) as { detail?: string; correlation_id?: string };
-    throw new ResearchProblem(response.status, problem.detail ?? "暫時無法取得研究資料。", problem.correlation_id);
+    const problem = await response.json().catch(() => null) as {
+      detail?: string; correlation_id?: string; code?: string;
+    } | null;
+    throw new ResearchProblem(response.status, problem?.detail ?? "暫時無法取得研究資料。",
+      problem?.correlation_id, problem?.code);
   }
 }
