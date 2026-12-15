@@ -343,3 +343,35 @@ test("returning through UI-08 keeps an unresolved attempt for the same sign-in",
   assert.ok(button("重新評估").disabled);
   assert.equal(posts().length, 1);
 });
+
+test("a reviewable candidate supports clarification and a definite rejection stays separate from unknown", async t => {
+  const current = { ...view, state: "eligible", reason: "eligible_listings", candidates: [
+    { portfolio_ref: "model-a", listing_version: 2, name: "合成模型甲", market: "TW", risk_level: "low",
+      risk_as_of: view.evaluated_at, description_version: "desc-1", description: "合成說明",
+      state: "eligible", reason: "meets_versioned_rules", offer: { offer_version: "fixed-v1", service_name: "合成服務",
+        term_months: 12, amount: "1500.00", currency: "TWD", billing_interval: "year" } },
+    { portfolio_ref: "model-b", listing_version: 1, name: "合成模型乙", market: "TW", risk_level: "low",
+      risk_as_of: view.evaluated_at, description_version: "desc-1", description: "合成說明",
+      state: "needs_review", reason: "fixed_offer_unavailable", offer: null },
+  ] };
+  let reject = true;
+  const { button, text, posts } = await mount(t, ({ method }) => {
+    if (method === "GET") return Response.json(current);
+    if (reject) return Response.json({ code: "matching_clarification_unavailable",
+      detail: "重新整理匹配結果後再送出釐清。" }, { status: 409 });
+    return Response.json({ ...current, version: 5, clarification_requested: true });
+  });
+  await until(() => text().includes("合成模型乙"));
+  assert.match(text(), /符合資格.*合成模型甲.*合成模型乙.*需釐清/);
+  button("請求釐清").click();
+  await until(() => text().includes("重新整理匹配結果後再送出釐清"));
+  assert.ok(!button("查詢原筆"));
+  reject = false;
+  button("重新整理").click();
+  await until(() => !text().includes("matching_clarification_unavailable") && button("請求釐清"));
+  button("請求釐清").click();
+  await until(() => text().includes("已登記釐清"));
+  assert.ok(button("請求釐清").disabled);
+  assert.equal(posts().length, 2);
+  assert.ok(posts().every(r => r.headers.get("If-Match") === '"4"' && JSON.parse(r.body).action === "request_clarification"));
+});

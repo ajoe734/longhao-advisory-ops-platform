@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { ActionError, type ScreenProps } from "../../screens/common";
+import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { idempotencyKey } from "../../shell/runtime";
 
@@ -98,7 +98,7 @@ type Attempt = {
   evaluation: number | null;
   reference?: string;
 };
-type Page = { endpoint: string; run: number | null } & (
+type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "loading" | "sending" | "check" }
   | { kind: "denied"; reference: string }
   | { kind: "failed"; reference: string; previous?: { at: string; content: string } }
@@ -138,6 +138,10 @@ function reference(response: Response) {
   return response.headers.get("X-Correlation-Id") ?? `HTTP ${response.status}`;
 }
 
+function denied(response: Response) {
+  return [401, 403, 404].includes(response.status);
+}
+
 async function readView(response: Response): Promise<MatchingView> {
   const data: MatchingView = await response.json();
   if (response.status !== 200 || !Number.isSafeInteger(data?.version) || data.version < 1
@@ -164,10 +168,9 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
     return active.current.signal;
   }
 
-  const attempts = attemptsFor(fetcher);
   const view = page?.kind === "ready" ? page.view : null;
   const requestedRun = page?.run ?? null;
-  const attempt = page && requestedRun === null ? attempts.get(page.endpoint) : undefined;
+  const attempt = page?.attempt;
   const status = attempt && recovery(attempt, view);
   const editable = view && requestedRun === null && (!attempt || status === "observed");
   const allowed = {
@@ -177,16 +180,16 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
 
   async function load(endpoint: string, run: number | null = null) {
     const signal = begin();
-    const target = { endpoint, run };
+    const target = { endpoint, run, attempt: run === null ? sessions.get(fetcher)?.get(endpoint) : undefined };
     const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
       : page.kind === "ready" ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` }
       : page.kind === "failed" ? page.previous : undefined;
-    setPage({ ...target, kind: "loading" });
+    setPage({ endpoint, run, kind: "loading" });
     try {
       const response = await fetcher(endpoint + (run === null ? "" : `?evaluation_version=${run}`), { signal });
       if (signal.aborted) return;
-      if (response.status === 401 || response.status === 403 || response.status === 404) {
-        setPage({ ...target, kind: "denied", reference: reference(response) });
+      if (denied(response)) {
+        setPage({ endpoint, run, kind: "denied", reference: reference(response) });
       } else if (!response.ok) {
         setPage({ ...target, kind: "failed", reference: reference(response), previous });
       } else {
@@ -207,6 +210,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
   }
 
   async function command(action: Action) {
+    const attempts = attemptsFor(fetcher);
     if (page?.kind !== "ready" || !allowed[action] || attempts.get(page.endpoint) !== attempt) return;
     const { endpoint, view } = page;
     const signal = begin();
@@ -227,27 +231,29 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
       if (signal.aborted) return;
       if (response.status === 412) {
         attempts.set(endpoint, { ...request, kind: "changed", reference: reference(response) });
-      } else if (response.status === 401 || response.status === 403 || response.status === 404) {
+      } else if (denied(response)) {
         attempts.delete(endpoint);
         setPage({ endpoint, run: null, kind: "denied", reference: reference(response) });
         return;
       } else if ([400, 409, 422, 428, 429].includes(response.status)) {
+        const problem = await response.json().catch(() => null);
+        if (signal.aborted) return;
         if (attempt) attempts.set(endpoint, attempt);
         else attempts.delete(endpoint);
-        setPage({ ...page, error: `請核對資料後再操作（${reference(response)}）` });
+        setPage({ ...page, error: problem?.code ? describe({ problem }) : `請核對資料後再操作（${reference(response)}）` });
         return;
       } else if (response.ok) {
         const data = await readView(response);
         if (signal.aborted) return;
         attempts.delete(endpoint);
-        setPage({ ...page, view: data, at: new Date().toISOString(), error: undefined });
+        setPage({ endpoint, run: null, kind: "ready", view: data, at: new Date().toISOString() });
         return;
       }
     } catch {
       if (signal.aborted) return;
       // A dropped response, including an unreadable 200, cannot prove the write failed.
     }
-    setPage({ endpoint, run: null, kind: "check" });
+    setPage({ endpoint, run: null, kind: "check", attempt: attempts.get(endpoint) });
   }
 
   const refresh = () => { if (page) void load(page.endpoint, page.run); };
@@ -264,12 +270,13 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
     {page?.kind === "denied" && <StatePanel kind="denied" title="無權限或找不到評估" reference={page.reference} />}
     {page?.kind === "failed" && <StatePanel kind="failed" title="暫時無法評估" reference={page.reference}
       previous={page.previous} retry={refresh} />}
-    {(checking || page?.kind === "failed") && attempt && (status === "changed" || status === "unknown") && (status === "unknown"
-      ? <StatePanel kind="unknown" request={attempt.key} sent={timestamp(attempt.sent)} owner="適合度授權人員"
-          last={page.kind === "ready" ? timestamp(page.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
-          query={checking ? refresh : undefined}
-          guidance={`${attempt.action === "evaluate" ? "重新評估" : "請求釐清"}送出時為版本 ${attempt.version}，請查詢目前評估。`} />
-      : <p role="alert">匹配版本衝突（412），送出版本 {attempt.version}。請重新整理並核對新版。參考代碼 {attempt.reference}</p>)}
+    {attempt && status === "unknown" && <StatePanel kind="unknown" request={attempt.key}
+      sent={timestamp(attempt.sent)} owner="適合度授權人員" query={checking ? refresh : undefined}
+      last={page.kind === "ready" ? timestamp(page.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
+      guidance={`${attempt.action === "evaluate" ? "重新評估" : "請求釐清"}送出時為版本 ${attempt.version}，請查詢目前評估。`} />}
+    {attempt && status === "changed" && <p role="alert">
+      匹配版本衝突（412），送出版本 {attempt.version}。請重新載入並核對新版。參考代碼 {attempt.reference}
+    </p>}
     {checking && status !== "unknown" && <button onClick={refresh}>重新整理</button>}
     {page?.kind === "ready" && view && <>
       <ActionError error={page.error ?? null} />
@@ -279,8 +286,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
           <p>{attempt.kind === "changed" ? `版本衝突（412）· ${attempt.reference}` : "原請求結果未知，資料版本已變更。"}
             原評估 {attempt.evaluation ?? "尚未建立"} → {summary(view)} · {view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
           <button onClick={() => {
-            attempts.delete(page.endpoint);
-            setPage({ ...page });
+            sessions.get(fetcher)?.delete(page.endpoint);
+            setPage({ ...page, attempt: undefined });
           }}>已核對最新版本</button>
         </>} />}
       <h4>{requestedRun !== null ? "歷史評估 · 唯讀" : view.stale ? "結果已過期"
@@ -296,7 +303,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
       </div>}
       {view.clarification_requested && <p>已登記釐清，補齊來源後可重新評估。</p>}
       {view.candidates.length > 0 && <table>
-        <caption>模型組合比較</caption>
+        <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
         <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態／原因</th><th>固定方案</th></tr></thead>
         <tbody>{view.candidates.map((row) => <tr key={row.portfolio_ref}>
           <td><strong>{row.name}</strong><div>{row.description}</div>
@@ -318,7 +325,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
           </button>
         </li>)}</ul>
       </div>}
-      {view.cohort && <MatchingMetrics fetcher={fetcher} cohort={view.cohort} />}
+      {view.cohort && <MatchingMetrics key={`${page.endpoint}:${requestedRun}:${view.version}:${view.cohort}`}
+        fetcher={fetcher} cohort={view.cohort} />}
     </>}
   </section>;
 }
