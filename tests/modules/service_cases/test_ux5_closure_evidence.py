@@ -1,0 +1,343 @@
+"""UX5-SERVICE-DEV｜同案服務結案證據與未完事項檢核
+
+Covers the UC-14/S14.3 (docs/ux-v5/text/UC_14.txt, docs/ux-v5/text/S14_3.txt)
+resolve/reopen entry points this candidate adds to the existing UX4-SERVICE
+module:
+
+- resolve_service_case must not fake a closure while a linked refund's
+  finance_control outcome is still pending, or while the latest customer
+  response delivery result is unknown (S14.3 "仍待退款／技術結果").
+- An explicit refund rejection/failure or a delivered-but-unanswered
+  response is a *known* result and must remain resolvable, so rejection and
+  customer-no-response keep their own distinct outcomes instead of being
+  blocked alongside genuinely unknown results (S14.3 "客戶無回覆").
+- reopen_service_case continues the same case row/lineage and stays
+  idempotent on Idempotency-Key replay.
+
+The refund-outcome check uses a new read-only FakeRefundOutcomes port
+(apps/api/src/modules/service_cases/ports.py); this module never reads or
+writes finance_control state directly, and still has no refund
+approve/execute method (see test_m13_security_automation.py).
+"""
+from __future__ import annotations
+
+from hashlib import sha256
+from uuid import uuid4
+
+import pytest
+
+from modules.service_cases.domain import (
+    ActorContext, ConflictError, DependencyUnavailableError, ServiceCase, wire_time,
+)
+from modules.service_cases.ports import FakeRefundOutcomes
+
+from tests.modules.service_cases.conftest import (
+    CHANNEL_BINDING,
+    CUSTOMER_ID,
+    NOTICE_EVIDENCE,
+    NOW,
+    RECEIPT_EVIDENCE,
+    TENANT,
+    create_case,
+    draft_body,
+    receive_receipt,
+)
+
+
+def _resolve_body(**overrides) -> dict:
+    body = {
+        "resolution_code": "fixed", "resolution_summary": "問題已處理完成",
+        "customer_notice_evidence_id": NOTICE_EVIDENCE,
+    }
+    body.update(overrides)
+    return body
+
+
+def _draft_content_sha(m13, draft) -> str:
+    got = m13["service"].get_service_response_draft(
+        ActorContext(TENANT, "20000000-0000-0000-0000-000000000001", frozenset({"service_agent"}), principal_type="staff"),
+        draft["id"],
+    ).data
+    return sha256(got["text"].encode("utf-8")).hexdigest() if got["text"] else "0" * 64
+
+
+def _send_response(m13, agent, agent_two, case, key_prefix: str) -> dict:
+    """Drives the real draft -> approve -> send chain to produce one dispatch."""
+    service = m13["service"]
+    draft = service.draft_service_response(
+        agent, case["id"], draft_body(), expected_version=case["version"], idempotency_key=f"{key_prefix}-draft-001",
+    ).data
+    sha = _draft_content_sha(m13, draft)
+    approval = service.approve_service_response_draft(agent_two, draft["id"], {
+        "draft_content_sha256": sha, "decision": "approve", "approval_mode": "human_reviewed",
+        "template_version": "manual", "policy_version": "policy-v1", "reason_code": "ok_to_send",
+        "publication_reference_ids": [], "valid_until": "2027-01-01T00:00:00Z",
+    }, expected_version=1, idempotency_key=f"{key_prefix}-approve-001").data
+    latest = service.get_service_case(agent, case["id"]).data
+    return service.send_service_response(agent, case["id"], {
+        "draft_id": draft["id"], "draft_content_sha256": approval["draft_content_sha256"],
+        "channel_binding_id": CHANNEL_BINDING, "channel": "email", "approval_mode": "human_reviewed",
+        "approval_id": approval["id"], "template_version": "manual", "publication_reference_ids": [],
+        "valid_until": "2027-01-01T00:00:00Z",
+    }, expected_version=latest["version"], idempotency_key=f"{key_prefix}-send-001").data
+
+
+# ---- refund outcome gate --------------------------------------------------
+
+def test_resolve_blocked_while_linked_refund_outcome_is_still_pending(m13, agent):
+    """Before this fix resolve_service_case accepted linked_refund_id and
+    marked the case "resolved" unconditionally; a refund only "approval_pending"
+    in finance_control could already be reported as a completed case."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-pending-create-001", category="refund").data
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "approval_pending")
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(linked_refund_id=refund_id),
+            expected_version=case["version"], idempotency_key="refund-pending-resolve-001",
+        )
+    assert failure.value.code == "refund_outcome_pending"
+
+    snapshot = m13["repository"].snapshot()
+    stored = snapshot.cases[(TENANT, case["id"])]
+    assert stored.status != "resolved"
+    assert not [r for (tenant, _), r in snapshot.case_resolutions.items() if tenant == TENANT and r.case_id == case["id"]]
+    assert not [
+        e for (tenant, _), e in snapshot.outbox.items()
+        if tenant == TENANT and e.aggregate_id == case["id"] and e.event_type == "support.case_resolved"
+    ]
+
+
+def test_resolve_allowed_once_linked_refund_is_confirmed(m13, agent):
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-confirmed-create-001", category="refund").data
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(linked_refund_id=refund_id),
+        expected_version=case["version"], idempotency_key="refund-confirmed-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+    assert resolved["linked_refund_id"] == refund_id
+
+
+def test_resolve_allowed_once_linked_refund_is_rejected(m13, agent):
+    """An explicit rejection is a known outcome, not a pending one: UC-14-D
+    distinguishes an undetermined refund result (blocks) from a determined
+    rejection/failure, which stays resolvable with that outcome preserved."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-rejected-create-001", category="refund").data
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "rejected")
+
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(linked_refund_id=refund_id, resolution_code="refund_rejected"),
+        expected_version=case["version"], idempotency_key="refund-rejected-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+def test_resolve_requires_a_configured_refund_port_when_a_refund_is_linked(m13, agent):
+    """Without a wired refund-outcome adapter the service must refuse to
+    guess, not silently resolve as if the refund were already settled."""
+    service = m13["service"]
+    assert service.refund_outcomes is None
+    case = create_case(service, agent, "refund-no-port-create-001", category="refund").data
+
+    with pytest.raises(DependencyUnavailableError):
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(linked_refund_id=str(uuid4())),
+            expected_version=case["version"], idempotency_key="refund-no-port-resolve-001",
+        )
+
+
+def test_resolve_action_hidden_and_blocked_once_a_reopened_case_refund_goes_pending_again(m13, agent):
+    """Backend allowed_actions must agree with the backend gate (AGENTS.md:
+    前端不能只隱藏按鈕) -- once a case is reopened and its already-linked
+    refund is sent back into finance_control reconciliation, the server's own
+    advertised actions must stop offering resolve_service_case, and the
+    endpoint itself must still refuse it."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-relink-create-001", category="refund").data
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(linked_refund_id=refund_id),
+        expected_version=case["version"], idempotency_key="refund-relink-resolve-001",
+    ).data
+    assert resolved["linked_refund_id"] == refund_id
+
+    reopened = service.reopen_service_case(
+        agent, case["id"], {"reason_code": "customer_disputes_refund_amount"},
+        expected_version=resolved["version"], idempotency_key="refund-relink-reopen-001",
+    ).data
+    refund_outcomes.set_status(TENANT, refund_id, "reconciliation_required")
+
+    current = service.get_service_case(agent, reopened["id"]).data
+    assert "resolve_service_case" not in current["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="refund_reconciled"),
+            expected_version=current["version"], idempotency_key="refund-relink-resolve-002",
+        )
+    assert failure.value.code == "refund_outcome_pending"
+
+
+# ---- unknown technical delivery result -----------------------------------
+
+def test_resolve_blocked_while_latest_response_delivery_result_is_unknown(m13, agent, agent_two):
+    """UC-14-C: "unknown 查原筆；只按安全條件重試" -- when the provider never
+    confirms what happened to the last customer-facing response, the case
+    must not be resolved as if it were answered. The "unknown" dispatch
+    status is the exact value workers/tasks/service_cases/tasks.py's
+    response-dispatch worker records once its lease retries are exhausted
+    without a provider result; driving that worker is out of this module's
+    write scope, so the real send_service_response chain is used to create
+    the dispatch and only that one worker-owned field is set directly here."""
+    service = m13["service"]
+    case = create_case(service, agent, "dispatch-unknown-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "dispatch-unknown")
+
+    def mark_unknown(state):
+        state.response_dispatches[(TENANT, dispatch["id"])].status = "unknown"
+
+    m13["repository"].atomic(mark_unknown)
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=latest["version"], idempotency_key="dispatch-unknown-resolve-001",
+        )
+    assert failure.value.code == "response_outcome_unknown"
+
+    snapshot = m13["repository"].snapshot()
+    assert not [r for (tenant, _), r in snapshot.case_resolutions.items() if tenant == TENANT and r.case_id == case["id"]]
+
+
+def test_resolve_allowed_once_response_was_delivered_with_no_customer_reply(m13, agent, agent_two, messaging_adapter):
+    """UC-14/S14.3 "客戶無回覆": delivered-but-unanswered is a *known* result,
+    distinct from "unknown", so the case can still be resolved -- with its
+    own resolution_code -- instead of being stuck open waiting for a reply
+    that may never come."""
+    service = m13["service"]
+    case = create_case(service, agent, "dispatch-delivered-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "dispatch-delivered")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-delivered-1",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="dispatch-delivered-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" in latest["allowed_actions"]
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+        expected_version=latest["version"], idempotency_key="dispatch-delivered-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+def test_resolve_allowed_after_an_explicit_delivery_failure(m13, agent, agent_two, messaging_adapter):
+    """An explicit provider failure is also a known result; UC-14-C treats
+    "失敗" as determinable (safe retry or closure), unlike truly "unknown"."""
+    service = m13["service"]
+    case = create_case(service, agent, "dispatch-failed-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "dispatch-failed")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-failed-1",
+        "provider_status": "failed", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="dispatch-failed-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(resolution_code="delivery_failed_handled"),
+        expected_version=latest["version"], idempotency_key="dispatch-failed-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+# ---- reopen keeps the same case lineage and stays idempotent -------------
+
+def test_reopen_continues_the_same_case_row_and_replays_on_retry(m13, agent):
+    """UC-14 "同一問題保持 case lineage": reopening must mutate the same case
+    row rather than create a parallel case, and a retried reopen call with
+    the same Idempotency-Key must replay instead of double-recording the SLA
+    "reopened" event."""
+    service = m13["service"]
+    case = create_case(service, agent, "reopen-lineage-create-001").data
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(),
+        expected_version=case["version"], idempotency_key="reopen-lineage-resolve-001",
+    ).data
+
+    reopened = service.reopen_service_case(
+        agent, case["id"], {"reason_code": "same_problem_recurred"},
+        expected_version=resolved["version"], idempotency_key="reopen-lineage-reopen-001",
+    ).data
+    assert reopened["id"] == case["id"]
+
+    snapshot = m13["repository"].snapshot()
+    case_ids = {cid for (tenant, cid) in snapshot.cases if tenant == TENANT}
+    assert case_ids == {case["id"]}
+
+    replay = service.reopen_service_case(
+        agent, case["id"], {"reason_code": "same_problem_recurred"},
+        expected_version=resolved["version"], idempotency_key="reopen-lineage-reopen-001",
+    )
+    assert replay.idempotency_replayed is True
+    assert replay.data == reopened
+
+    snapshot = m13["repository"].snapshot()
+    reopen_events = [
+        e for (tenant, _), e in snapshot.sla_events.items()
+        if tenant == TENANT and e.case_id == case["id"] and e.action == "reopened"
+    ]
+    assert len(reopen_events) == 1
+
+
+# ---- collateral fix: DependencyUnavailableError was never imported -------
+
+def test_fulfillment_recording_reports_a_named_dependency_error_when_evidence_is_unavailable(m13, agent):
+    """Regression: service.py raised DependencyUnavailableError at this call
+    site without importing it from .domain, so an advisory case created
+    without a wired ServiceEvidencePort failed with a bare NameError instead
+    of the intended 503 dependency-unavailable response. The case is crafted
+    directly in the repository (as test_m13_security_automation.py's
+    "hard_block" test does) because creating one through create_service_case
+    itself requires a *working* ServiceEvidencePort, which is exactly the
+    dependency this test needs absent."""
+    service = m13["service"]
+    assert service.service_evidence is None
+
+    def inject(state):
+        contract_id = str(uuid4())
+        case = ServiceCase(
+            id=str(uuid4()), tenant_id=TENANT, case_number="SC-TESTFIX01", version=1,
+            created_at=NOW, updated_at=NOW, status="assigned", customer_id=CUSTOMER_ID,
+            intake_channel="web", category="contract", subject="advisory fulfillment regression",
+            description="contract fulfillment regression probe", priority="normal",
+            sla_policy_version="m13-sla-v1", first_response_due_at=NOW, resolution_due_at=NOW,
+            contract_id=contract_id, service_origin="contract_service", assignee_id=agent.actor_id,
+        )
+        state.cases[(TENANT, case.id)] = case
+        return case
+
+    case = m13["repository"].atomic(inject)
+    with pytest.raises(DependencyUnavailableError):
+        service.record_service_fulfillment(
+            agent, case.id,
+            {"occurred_at": wire_time(NOW), "minutes_spent": 30, "outcome": "review_completed", "outcome_summary": "regression probe"},
+            expected_version=1, idempotency_key="fulfillment-no-evidence-001",
+        )

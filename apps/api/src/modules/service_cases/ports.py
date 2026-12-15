@@ -116,6 +116,41 @@ class FakeSuppressionRequests:
         return suppression_id
 
 
+class RefundOutcomePort(Protocol):
+    """Read-only query of a finance_control refund's settlement outcome.
+
+    service_cases never submits, approves or executes a refund (that stays
+    with finance_control / UC-16); this port only answers whether a refund
+    already linked to a case has reached a final, known result so that
+    resolve_service_case can tell "still pending" apart from "known" without
+    reading or writing finance_control state directly.
+    """
+
+    is_fake: bool
+
+    def status(self, tenant_id: str, refund_id: str) -> str | None: ...
+
+
+class FakeRefundOutcomes:
+    """Synthetic read-only refund status feed; never connects to finance_control.
+
+    Tests register the outcome a given refund_id should report; production
+    wiring of a real finance_control-backed adapter is out of this module's
+    scope.
+    """
+
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._statuses: dict[tuple[str, str], str] = {}
+
+    def set_status(self, tenant_id: str, refund_id: str, status: str) -> None:
+        self._statuses[(tenant_id, refund_id)] = status
+
+    def status(self, tenant_id: str, refund_id: str) -> str | None:
+        return self._statuses.get((tenant_id, refund_id))
+
+
 class FakeIntegrationKeys:
     is_fake = True
 

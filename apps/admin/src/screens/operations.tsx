@@ -339,6 +339,7 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   };
   const escalate = () => act(async (etag) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, idempotencyKey("escalate_service_case")));
   const resolve = () => act(async (etag) => api.resolveCase(id, etag, { resolution_code: "answered", resolution_summary: "已回覆客戶並確認處理完畢。", customer_notice_evidence_id: await attachSyntheticEvidence(fetcher, `resolution notice ${id}`) }, idempotencyKey("resolve_service_case")));
+  const reopen = () => act((etag) => api.reopenCase(id, etag, { reason_code: "same_problem_reported_again" }, idempotencyKey("reopen_service_case")));
   const draft = () => act((etag) => api.draftResponse(id, etag, { knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional", model_policy_version: "local-drafting-v1" }, idempotencyKey("draft_service_response")));
   const panel: M13View<AppealRefundModel> = state.kind === "ready" ? {
     kind: "ready", value: {
@@ -352,6 +353,7 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
     onReload={reload}
     onEscalate={escalate}
     onResolve={resolve}
+    onReopen={reopen}
     onDraftResponse={draft}
     interactionPageNumber={interactionPagination.pageNumber}
     responsePageNumber={responsePagination.pageNumber}

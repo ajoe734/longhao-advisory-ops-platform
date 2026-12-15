@@ -17,6 +17,7 @@ from .domain import (
     CaseInteraction,
     CaseResolution,
     ConflictError,
+    DependencyUnavailableError,
     DISPATCH_CHANNELS,
     DomainError,
     ESCALATION_QUEUES,
@@ -49,7 +50,9 @@ from .fulfillment import (
     ServiceEvidencePort, ServiceQualificationPort,
 )
 from .automation import DraftingAssistantPort
-from .ports import ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, SuppressionRequestPort
+from .ports import (
+    ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
+)
 from .repository import InMemoryRepository, StoreState
 
 
@@ -83,6 +86,13 @@ _LOW_RISK_TEMPLATE_APPROVERS = {"service_response_service"}
 # the compliance (AML) queue.
 _LOW_RISK_TEMPLATE_BLOCKED_CATEGORIES = {"complaint", "refund", "research_question"}
 _CUSTOMER_VISIBLE_DISPATCH_STATES = {"sent", "delivered"}
+# finance_control's _REFUND_STATES minus its terminal/known outcomes
+# (confirmed/failed/rejected/accounting_adjusted/closed); a case may only be
+# resolved once its linked refund has left this set, per UC-14/S14.3 "仍待退款
+# ／技術結果" (docs/ux-v5/text/S14_3.txt).
+_REFUND_OUTCOME_PENDING_STATES = {
+    "requested", "calculated", "approval_pending", "approved", "submitted", "reconciliation_required",
+}
 
 
 @dataclass(frozen=True)
@@ -128,6 +138,7 @@ class ServiceCaseService:
         *,
         qualifications: ServiceQualificationPort | None = None,
         service_evidence: ServiceEvidencePort | None = None,
+        refund_outcomes: RefundOutcomePort | None = None,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
@@ -135,7 +146,7 @@ class ServiceCaseService:
             getattr(adapter, "is_fake", False)
             for adapter in (
                 repository, object_assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys,
-                qualifications, service_evidence,
+                qualifications, service_evidence, refund_outcomes,
             )
         ):
             raise RuntimeError("fake M13 adapters are forbidden in production")
@@ -148,6 +159,7 @@ class ServiceCaseService:
         self.integration_keys = integration_keys
         self.qualifications = qualifications
         self.service_evidence = service_evidence
+        self.refund_outcomes = refund_outcomes
         self._clock = clock
 
     # ---- case commands ---------------------------------------------------
@@ -267,7 +279,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "customer_id": customer_id, "category": category, "priority": priority},
                 now=now,
             )
-            return self._case_outcome(case, context, 201)
+            return self._case_outcome(case, context, 201, state)
 
         return self._run_command(context, "create_service_case", idempotency_key, body, correlation_id, mutate)
 
@@ -310,7 +322,7 @@ class ServiceCaseService:
             page = matches[offset:offset + limit]
             next_cursor = str(offset + limit) if offset + limit < len(matches) else None
             value = {
-                "items": [case.to_api(self._case_actions(case, context)) for case in page],
+                "items": [case.to_api(self._case_actions(case, context, state)) for case in page],
                 "next_cursor": next_cursor,
                 "as_of": wire_time(as_of),
                 "total_estimate": len(matches),
@@ -331,7 +343,7 @@ class ServiceCaseService:
             if not self._can_read_case_as_staff(context, case):
                 raise NotFoundError("resource was not found")
             self._audit(state, context, "get_service_case", "service_case", case.id, case.version, correlation_id, "succeeded")
-            outcome = self._case_outcome(case, context, 200)
+            outcome = self._case_outcome(case, context, 200, state)
             capability = self._required_qualification(case)
             if self._is_assigned_specialist(context, case):
                 outcome.value["handoff_context_asset_id"] = case.escalation_evidence_asset_id
@@ -734,7 +746,7 @@ class ServiceCaseService:
                 case.status = "assigned"
             case.version += 1
             case.updated_at = now
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "assign_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -806,7 +818,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "target_queue": target_queue, "due_at": wire_time(due_at)},
                 now=now,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "escalate_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -928,6 +940,12 @@ class ServiceCaseService:
                 raise ConflictError("closed cases must be reopened before resolving again", code="case_closed")
             if case.status == "resolved":
                 raise ConflictError("case is already resolved", code="case_already_resolved")
+            refund_block = self._pending_refund_block(case, linked_refund_id)
+            if refund_block is not None:
+                raise refund_block
+            technical_block = self._unknown_technical_result_block(state, case)
+            if technical_block is not None:
+                raise technical_block
             resolution = CaseResolution(
                 id=new_id(), tenant_id=context.tenant_id, case_id=case_id, resolution_code=resolution_code,
                 resolution_summary=resolution_summary, customer_notice_evidence_id=notice_evidence_id,
@@ -956,7 +974,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "customer_id": case.customer_id, "resolution_record_id": resolution.id},
                 now=now,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -1002,7 +1020,7 @@ class ServiceCaseService:
                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="reopened",
                 occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -1522,6 +1540,51 @@ class ServiceCaseService:
             return self._is_assigned_specialist(context, case)
         return self._authorized(context, _SERVICE_AGENT)
 
+    def _pending_refund_block(self, case: ServiceCase, candidate_refund_id: str | None = None) -> DomainError | None:
+        """None once the case's linked refund (if any) has a known outcome.
+
+        A refund still in a finance_control working state (not yet confirmed,
+        rejected, failed or closed) means the case must stay open; per UC-14/
+        S14.3 "仍待退款／技術結果" only a confirmed result may be resolved as
+        done, and explicit rejection/failure still counts as known so it does
+        not block resolution forever.
+        """
+        refund_id = candidate_refund_id or case.linked_refund_id
+        if not refund_id:
+            return None
+        if self.refund_outcomes is None:
+            return DependencyUnavailableError("refund outcome confirmation is unavailable")
+        status = self.refund_outcomes.status(case.tenant_id, refund_id)
+        if status is None or status in _REFUND_OUTCOME_PENDING_STATES:
+            return ConflictError(
+                "linked refund outcome is not yet confirmed; resolve once the refund result is known",
+                code="refund_outcome_pending",
+            )
+        return None
+
+    def _unknown_technical_result_block(self, state: StoreState, case: ServiceCase) -> DomainError | None:
+        """None unless the latest customer response delivery result is unknown.
+
+        An explicit delivery failure or a delivered-but-unanswered response is
+        a known outcome that may still be resolved (with that outcome
+        recorded); only "unknown" (the provider never confirmed a result)
+        blocks resolution, per UC-14-C "unknown 查原筆；只按安全條件重試".
+        """
+        latest = self._latest_response_dispatch(state, case.tenant_id, case.id)
+        if latest is not None and latest.status == "unknown":
+            return ConflictError(
+                "latest response delivery result is unknown; confirm the technical result before resolving",
+                code="response_outcome_unknown",
+            )
+        return None
+
+    @staticmethod
+    def _latest_response_dispatch(state: StoreState, tenant_id: str, case_id: str) -> ResponseDispatch | None:
+        dispatches = [
+            row for (tenant, _), row in state.response_dispatches.items()
+            if tenant == tenant_id and row.case_id == case_id
+        ]
+        return max(dispatches, key=lambda row: (row.created_at, row.id), default=None)
 
     @staticmethod
     def _page_offset(cursor: str | None, limit: int) -> int:
@@ -1657,7 +1720,7 @@ class ServiceCaseService:
             "correlation_id": correlation_id,
         }
 
-    def _case_actions(self, case: ServiceCase, context: ActorContext) -> list[str]:
+    def _case_actions(self, case: ServiceCase, context: ActorContext, state: StoreState) -> list[str]:
         actions: list[str] = []
         is_owner_customer = context.principal_type == "customer" and context.customer_id == case.customer_id and case.customer_id is not None
         if is_owner_customer:
@@ -1665,7 +1728,11 @@ class ServiceCaseService:
         if self._authorized(context, _SERVICE_AGENT):
             if case.status not in {"resolved", "closed"}:
                 actions.extend(["add_case_interaction", "escalate_service_case", "draft_service_response"])
-        if case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case):
+        if (
+            case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case)
+            and self._pending_refund_block(case) is None
+            and self._unknown_technical_result_block(state, case) is None
+        ):
             actions.append("resolve_service_case")
         if self._can_record_fulfillment(context, case):
             actions.append("record_service_fulfillment")
@@ -1693,8 +1760,8 @@ class ServiceCaseService:
     def _dispatch_actions(self, dispatch: ResponseDispatch, context: ActorContext) -> list[str]:
         return []
 
-    def _case_outcome(self, case: ServiceCase, context: ActorContext, status: int) -> _Outcome:
-        return _Outcome(case.to_api(self._case_actions(case, context)), status, "service_case", case.id, case.version)
+    def _case_outcome(self, case: ServiceCase, context: ActorContext, status: int, state: StoreState) -> _Outcome:
+        return _Outcome(case.to_api(self._case_actions(case, context, state)), status, "service_case", case.id, case.version)
 
     def _audit(
         self,

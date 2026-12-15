@@ -9,13 +9,14 @@ export interface CaseDetailModel {
 }
 
 export function CaseDetail({
-  state, onReload, onEscalate, onResolve, onDraftResponse,
+  state, onReload, onEscalate, onResolve, onReopen, onDraftResponse,
   interactionPageNumber, responsePageNumber, onNextInteractionPage, onPreviousInteractionPage, onNextResponsePage, onPreviousResponsePage,
 }: {
   state: ViewState<CaseDetailModel>;
   onReload: () => void;
   onEscalate: () => void;
   onResolve: () => void;
+  onReopen: () => void;
   onDraftResponse: () => void;
   interactionPageNumber: number;
   responsePageNumber: number;
@@ -42,7 +43,8 @@ export function CaseDetail({
       <div className="m13-actions">
         <button disabled={!isAllowed(model.case.allowed_actions, "escalate_service_case")} title={!isAllowed(model.case.allowed_actions, "escalate_service_case") ? "目前角色或狀態不允許升級" : undefined} onClick={onEscalate}>升級案件</button>
         <button disabled={!isAllowed(model.case.allowed_actions, "draft_service_response")} title={!isAllowed(model.case.allowed_actions, "draft_service_response") ? "目前角色或狀態不允許起草回覆" : undefined} onClick={onDraftResponse}>起草回覆</button>
-        <button disabled={!isAllowed(model.case.allowed_actions, "resolve_service_case")} title={!isAllowed(model.case.allowed_actions, "resolve_service_case") ? "目前角色或狀態不允許結案" : undefined} onClick={onResolve}>結案</button>
+        <button disabled={!isAllowed(model.case.allowed_actions, "resolve_service_case")} title={!isAllowed(model.case.allowed_actions, "resolve_service_case") ? "目前角色或狀態不允許結案；仍待退款／技術結果確認時不可結案" : undefined} onClick={onResolve}>結案</button>
+        <button disabled={!isAllowed(model.case.allowed_actions, "reopen_service_case")} title={!isAllowed(model.case.allowed_actions, "reopen_service_case") ? "目前角色或狀態不允許重開案件" : "同問題重開沿用原案，不另建新案"} onClick={onReopen}>重開案件</button>
       </div>
     </header>
     <section aria-labelledby="contract-refs" className="m13-panel">
