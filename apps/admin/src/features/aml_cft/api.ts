@@ -12,11 +12,14 @@ export interface Versioned<T> {
   replayed: boolean;
 }
 
+// The GET schema permits a summary even on the detail route.
+export type CaseSnapshot = AmlCase & Partial<AmlCaseInvestigation>;
+
 export interface M04Api {
   submitDeclaration(applicationId: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<AmlDeclarationReceipt>>;
   startScreening(body: Record<string, unknown>, key: string): Promise<Versioned<AmlScreening>>;
   listCases(params?: { state?: string; reference?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
-  getCase(caseId: string): Promise<Versioned<AmlCaseInvestigation>>;
+  getCase(caseId: string): Promise<Versioned<CaseSnapshot>>;
   listCheckStatuses(params?: { application_id?: string; cursor?: string; limit?: number }): Promise<CheckStatusList>;
   referThirdPartyPayment(originalPaymentId: string, key: string): Promise<Versioned<{ status: "received" }>>;
   addCaseAction(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<AmlCase>>;
@@ -37,7 +40,7 @@ export class FetchM04Api implements M04Api {
     return this.query<Page<AmlCase>>("/aml/cases", params);
   }
   getCase(caseId: string) {
-    return this.versioned<AmlCaseInvestigation>(`/aml/cases/${encodeURIComponent(caseId)}`);
+    return this.versioned<CaseSnapshot>(`/aml/cases/${encodeURIComponent(caseId)}`);
   }
   listCheckStatuses(params: { application_id?: string; cursor?: string; limit?: number } = {}) {
     return this.query<CheckStatusList>("/aml/check-statuses", params);

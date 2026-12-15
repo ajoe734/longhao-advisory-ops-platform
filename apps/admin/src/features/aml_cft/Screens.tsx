@@ -3,7 +3,7 @@ import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../../shell/runtime";
 import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
 import { CheckStatusPanel } from "./CheckStatusPanel";
-import { FetchM04Api, M04ApiError, type Versioned } from "./api";
+import { FetchM04Api, M04ApiError, type CaseSnapshot, type Versioned } from "./api";
 import type { AmlCase, AmlCaseInvestigation, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
 import { failedState, isAllowed, type Conflict } from "./viewState";
 import "./styles.css";
@@ -66,25 +66,41 @@ function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
     || isAllowed(item.allowed_actions, command.operation);
 }
 
-type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting" };
+type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
+type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting" }
+  | { kind: "incomplete"; value: CaseVersion };
 type Recovery = Conflict<Comparison>
   | { kind: "unknown"; command: CaseCommand; currentVersion: number }
-  | { kind: "confirmed"; value: Pick<Comparison, "tenant_id" | "version">; currentVersion: number };
+  | { kind: "confirmed" | "initial"; value: CaseVersion; currentVersion: number };
 
 // App retains identity objects across routes and memoizes the authorized fetcher
 // for a cookie session. No case data goes into browser storage.
 const sessions = new WeakMap<object, Map<string, Recovery>>();
 
-function checkedCase(value: AmlCaseInvestigation, id: string, recovery?: Recovery): CaseView {
+function hasDetails(value: CaseSnapshot): value is AmlCaseInvestigation {
+  return Array.isArray(value.actions) && Array.isArray(value.screenings)
+    && Array.isArray(value.third_party_payments) && Array.isArray(value.evidence_previews)
+    && value.policy_status === "TBD";
+}
+
+function checkedCase(value: CaseSnapshot, id: string, recovery?: Recovery): CaseView {
   const original = recovery?.kind === "unknown" ? recovery.command.original : recovery?.value;
   if (value.id !== id || (original && value.tenant_id !== original.tenant_id)) return { kind: "denied" };
+  // Keep only the trusted version. Missing history cannot establish an empty
+  // timeline, and a previous preview may no longer be authorized.
+  if (!hasDetails(value)) {
+    return { kind: "incomplete", value: { tenant_id: value.tenant_id, version: value.version } };
+  }
+  if (recovery?.kind === "initial") {
+    return value.version >= recovery.currentVersion ? { kind: "ready", value } : { kind: "waiting" };
+  }
   if (!recovery || recovery.kind === "unknown") return { kind: "ready", value };
   if (!Number.isSafeInteger(value.version) || value.version <= recovery.value.version
     || (recovery.currentVersion !== null && value.version < recovery.currentVersion)) {
-    if (recovery.kind === "confirmed") return { kind: "waiting" };
+    if (recovery.kind !== "conflict") return { kind: "waiting" };
     return { ...recovery, message: "重讀尚未取得最新版本，請稍後再試。" };
   }
-  if (recovery.kind === "confirmed") return { kind: "ready", value };
+  if (recovery.kind !== "conflict") return { kind: "ready", value };
   const before = recovery.value;
   const risk = { low: "低", standard: "一般", high: "高" };
   return {
@@ -134,7 +150,11 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
   }, [recovery, remember]);
   useLayoutEffect(() => {
-    if (state.kind === "ready" && recovery?.kind === "confirmed") return remember();
+    if (state.kind === "incomplete") {
+      if (!recovery) return remember({ kind: "initial", value: state.value, currentVersion: state.value.version });
+      return noteVersion(state.value.version);
+    }
+    if (state.kind === "ready" && (recovery?.kind === "confirmed" || recovery?.kind === "initial")) return remember();
     if (state.kind === "ready" || state.kind === "stale") noteVersion(state.value.version);
     if (state.kind === "error" && state.problem.status === 412) noteVersion(state.problem.current_version);
     if (state.kind === "conflict") noteVersion(state.currentVersion);
@@ -144,7 +164,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
     if (!id || pending) return;
-    if (!recovery || recovery.kind === "confirmed" || state.kind === "error") return reload();
+    if (!recovery || recovery.kind === "confirmed" || recovery.kind === "initial" || state.kind === "error") return reload();
     setPending(true);
     setError(null);
     try {
@@ -259,7 +279,13 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       remember();
       setState({ kind: "ready", value: state.value });
     }}>確認差異並使用新版</button>}
-    {state.kind === "waiting" ? <div role="alert">
+    {state.kind === "incomplete" ? <div role="alert">
+      <p>案件明細不完整，請重新讀取。{recovery?.kind === "unknown" && "原請求仍待查。"}</p>
+      {recovery?.kind === "conflict" && <p>原送出版本 {recovery.value.version}，目前版本：{recovery.currentVersion}</p>}
+      <button disabled={pending} onClick={() => void reread()}>
+        {recovery?.kind === "unknown" ? "查原案件" : recovery?.kind === "conflict" ? "重載並檢視差異" : "重試"}
+      </button>
+    </div> : state.kind === "waiting" ? <div role="alert">
       <p>尚未讀到作業後的案件版本，請稍後重試。</p>
       <button onClick={reload}>重試</button>
     </div> : state.kind === "conflict" ? <section className="m04-panel m04-stack">
