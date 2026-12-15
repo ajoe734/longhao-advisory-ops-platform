@@ -162,6 +162,7 @@ type SessionState = {
   deniedByContract: Record<string, boolean>;
   authEpoch: number;
   listRevision: number;
+  ownershipEpoch: number;
 };
 
 function requiredVersion(state: SessionState, id: string) {
@@ -187,7 +188,7 @@ class ContractSession {
   private state: SessionState = {
     pendingBySlot: {}, busyBySlot: {}, settlementBySlot: {}, staleByContract: {},
     observedByContract: {}, verificationByContract: {}, deniedByContract: {},
-    authEpoch: 0, listRevision: 0,
+    authEpoch: 0, listRevision: 0, ownershipEpoch: 0,
   };
   private listeners = new Set<() => void>();
   private generations: Record<string, number> = {};
@@ -254,7 +255,15 @@ class ContractSession {
     const busyBySlot = { ...state.busyBySlot };
     delete busyBySlot[key];
     if (outcome.kind === "unknown") {
-      this.patch({ busyBySlot, listRevision: state.listRevision + (!expired && outcome.readDenied && isWithdrawal(command) ? 1 : 0) });
+      // A refused replay can mean ownership changed or only company
+      // approval lapsed. Drop pre-refusal reads and confirmations, then
+      // let the independent self list establish withdrawal access again.
+      const refused = !expired && outcome.readDenied;
+      this.patch({
+        busyBySlot,
+        listRevision: state.listRevision + Number(refused),
+        ownershipEpoch: state.ownershipEpoch + Number(refused),
+      });
       return outcome;
     }
     const pendingBySlot = { ...state.pendingBySlot };
@@ -384,7 +393,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
           onBack={() => { setContract(null); refreshPage(); }} />
       : <>
         <CommandResults api={api} session={session} state={state} visibleRows={currentPage?.items} />
-        {showWithdrawal && <WithdrawalPanel api={api} session={session} state={state} />}
+        {showWithdrawal && <WithdrawalPanel key={state.ownershipEpoch} api={api} session={session} state={state} />}
         {page.kind === "loading" && <p role="status">載入親帶契約…</p>}
         {page.kind === "failed" && <p role="alert">{loadError(page.error)} <button onClick={refreshPage}>重試</button></p>}
         {page.kind === "ready" && <>
