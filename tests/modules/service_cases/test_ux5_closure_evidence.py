@@ -37,6 +37,7 @@ from tests.modules.service_cases.conftest import (
     CHANNEL_BINDING,
     CONTEXT_EVIDENCE,
     CUSTOMER_ID,
+    CUSTOMER_ID_TWO,
     INTERACTION_CONTENT_ASSET,
     NOTICE_EVIDENCE,
     NOW,
@@ -283,6 +284,53 @@ def test_resolve_allowed_for_technical_case_once_a_response_is_processed(m13, ag
     assert resolved["state"] == "resolved"
 
 
+def test_resolve_blocked_for_technical_case_whose_only_dispatch_was_merely_accepted(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 2 (round 5): a provider "accepted" receipt only
+    confirms the message entered the provider's own send queue, not that it
+    actually reached the customer -- citing it as the technical queue's
+    "必要結果" previously let a case resolve as repaired with nothing ever
+    delivered."""
+    service = m13["service"]
+    case = create_case(service, agent, "technical-accepted-only-create-001", category="technical").data
+    dispatch = _send_response(m13, agent, agent_two, case, "technical-accepted-only")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-technical-accepted-1",
+        "provider_status": "accepted", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="technical-accepted-only-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
+            expected_version=latest["version"], idempotency_key="technical-accepted-only-resolve-001",
+        )
+    assert failure.value.code == "technical_result_pending"
+
+
+def test_resolve_blocked_for_technical_case_whose_only_dispatch_confirmed_failed(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 2 (round 5): a confirmed delivery *failure* is a
+    known result, not a produced customer-facing response -- it must not
+    satisfy the technical queue's own necessary-result gate either, even
+    though it correctly does not count as "unknown" (UC-14-C)."""
+    service = m13["service"]
+    case = create_case(service, agent, "technical-failed-only-create-001", category="technical").data
+    dispatch = _send_response(m13, agent, agent_two, case, "technical-failed-only")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-technical-failed-1",
+        "provider_status": "failed", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="technical-failed-only-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
+            expected_version=latest["version"], idempotency_key="technical-failed-only-resolve-001",
+        )
+    assert failure.value.code == "technical_result_pending"
+
+
 # ---- the queue a case is handed to gates it, not only its literal category
 
 def test_resolve_blocked_for_access_case_escalated_to_technical_with_no_dispatch(m13, agent):
@@ -493,7 +541,7 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_case(m13, 
     ).data
     refund_a = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_a, "confirmed")
-    refund_outcomes.link(TENANT, refund_a, contract_a, payment_a)
+    refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_a, payment_a)
 
     resolved_a = service.resolve_service_case(
         agent, case_a["id"], _resolve_body(linked_refund_id=refund_a),
@@ -512,6 +560,71 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_case(m13, 
     stored_b = snapshot.cases[(TENANT, case_b["id"])]
     assert stored_b.status != "resolved"
     assert stored_b.linked_refund_id is None
+
+
+def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_customer_despite_shared_contract_and_payment(m13, agent):
+    """Codex retry finding 3 (round 5): the ownership test above only
+    compared contract_id/payment_id -- a refund actually belonging to a
+    *different* customer who happens to share the same contract_id and
+    original_payment_id string (e.g. two cases independently created with
+    the same synthetic identifiers) must still be refused, not accepted
+    just because contract/payment happened to match."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    contract_id, payment_id = str(uuid4()), str(uuid4())
+    case_a = create_case(
+        service, agent, "refund-owner-customer-a-create-001", category="refund",
+        contract_id=contract_id, payment_id=payment_id,
+    ).data
+    case_b = create_case(
+        service, agent, "refund-owner-customer-b-create-001", category="refund",
+        contract_id=contract_id, payment_id=payment_id, customer_id=CUSTOMER_ID_TWO,
+    ).data
+    refund_a = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_a, "confirmed")
+    refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_id, payment_id)
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case_b["id"], _resolve_body(linked_refund_id=refund_a),
+            expected_version=case_b["version"], idempotency_key="refund-owner-customer-b-resolve-001",
+        )
+    assert failure.value.code == "refund_ownership_mismatch"
+
+    resolved_a = service.resolve_service_case(
+        agent, case_a["id"], _resolve_body(linked_refund_id=refund_a),
+        expected_version=case_a["version"], idempotency_key="refund-owner-customer-a-resolve-001",
+    ).data
+    assert resolved_a["linked_refund_id"] == refund_a
+
+
+def test_resolve_blocked_when_the_case_has_no_contract_or_payment_to_compare_against_a_known_owned_refund(m13, agent):
+    """Codex retry finding 3 (round 5): a case missing its own contract_id/
+    payment_id entirely is not an exemption from the ownership check -- the
+    old gate only compared ownership when the case already had *both*
+    fields set, so a case with neither linked straight through to any
+    refund the port reports owned by someone else."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-owner-no-contract-create-001", category="refund").data
+    assert case["linked_contract_id"] is None
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, str(uuid4()), str(uuid4()))
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(linked_refund_id=refund_id),
+            expected_version=case["version"], idempotency_key="refund-owner-no-contract-resolve-001",
+        )
+    assert failure.value.code == "refund_ownership_mismatch"
+
+    snapshot = m13["repository"].snapshot()
+    stored = snapshot.cases[(TENANT, case["id"])]
+    assert stored.status != "resolved"
+    assert stored.linked_refund_id is None
 
 
 def test_resolve_keeps_the_case_s_own_linked_refund_when_the_request_omits_it(m13, agent):

@@ -93,11 +93,16 @@ _CUSTOMER_VISIBLE_DISPATCH_STATES = {"sent", "delivered"}
 # ones, so an unexpected or garbled port response can never be mistaken for
 # a known result.
 _REFUND_OUTCOME_KNOWN_STATES = {"confirmed", "failed", "rejected", "accounting_adjusted", "closed"}
-# A dispatch that has actually left the send queue with some provider
-# acknowledgement; required as the "必要結果" for a technical case before it
-# may resolve (UC-14-C: transferring the problem to the technical queue is
-# not itself a result).
-_DISPATCH_PROCESSED_STATES = {"accepted", "sent", "delivered", "failed"}
+# A dispatch that actually reached its channel (the provider itself
+# confirmed it left for -- or landed at -- the customer); required as the
+# "必要結果" for a technical case before it may resolve (UC-14-C: transferring
+# the problem to the technical queue is not itself a result). "accepted"
+# (the provider merely queued it, with no confirmation it was sent) and
+# "failed" (a confirmed non-delivery) are each still "沒有處置結果", not a
+# produced customer-facing response -- citing either as this round's own
+# evidence previously let a technical case resolve as "repaired"/"fixed"
+# with nothing actually delivered to the customer.
+_DISPATCH_PROCESSED_STATES = {"sent", "delivered"}
 # resolution_code values that assert a specific, checkable fact rather than
 # a free-text label; resolve_service_case verifies each against the case's
 # own evidence before storing it (UC-14/S14.3 "不同類型有不同品質分母,不能都
@@ -1616,10 +1621,15 @@ class ServiceCaseService:
         obligation, since checking only the *current* escalated_queue let a
         second handoff silently clear the first one's unmet requirement.
         Linking a refund for the first time must also belong to this case's
-        own contract and originating payment, not merely share a status with
-        some other case's refund in the same tenant -- the same ownership
-        test workers/tasks/service_cases/consumer.py's finance.refund_confirmed
-        handler already applies before linking automatically.
+        own customer, contract and originating payment, not merely share a
+        status with some other case's refund in the same tenant -- the same
+        ownership test workers/tasks/service_cases/consumer.py's
+        finance.refund_confirmed handler already applies (by contract/
+        payment) before linking automatically. A case missing its own
+        contract_id or payment_id is not an exemption from this check: if
+        the port reports a known owner for the candidate refund at all, a
+        case that cannot show it is that same owner must still be refused,
+        not passed through for lack of something to compare.
         """
         if case.linked_refund_id and candidate_refund_id and candidate_refund_id != case.linked_refund_id:
             return ConflictError(
@@ -1636,11 +1646,11 @@ class ServiceCaseService:
             return None
         if self.refund_outcomes is None:
             return DependencyUnavailableError("refund outcome confirmation is unavailable")
-        if case.linked_refund_id is None and case.contract_id and case.payment_id:
+        if case.linked_refund_id is None:
             owner = self.refund_outcomes.owner(case.tenant_id, refund_id)
-            if owner is not None and owner != (case.contract_id, case.payment_id):
+            if owner is not None and owner != (case.customer_id, case.contract_id, case.payment_id):
                 return ConflictError(
-                    "linked refund does not belong to this case's own contract and originating payment",
+                    "linked refund does not belong to this case's own customer, contract and originating payment",
                     code="refund_ownership_mismatch",
                 )
         status = self.refund_outcomes.status(case.tenant_id, refund_id)
