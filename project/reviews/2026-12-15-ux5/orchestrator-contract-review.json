@@ -1,0 +1,294 @@
+{
+  "schema_version": "orchestrator-contract-audit.v1",
+  "observed_date": "2026-12-15",
+  "timezone": "Asia/Taipei",
+  "source_sha": "3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a",
+  "later_observed_dev_sha": "54f75f01921f966ee456ba7eeed309c7aabb5312",
+  "runtime_observation": "NOT_OBSERVED",
+  "runtime_mutations": false,
+  "dispatch_status": "NOT_IMPORTED",
+  "stock_seed": {
+    "path": "tools/development-orchestrator/config/seed_tasks.py",
+    "reads": "tools/development-orchestrator/config/project-tasks.json",
+    "does_not_read": "project/ux-v5-tasks.json",
+    "metadata_keys": [
+      "task_spec_ref",
+      "write_scopes"
+    ],
+    "preserves_existing_live_ids": true,
+    "checks_archived_ids": false
+  },
+  "manifest": {
+    "existing_task_count": 23,
+    "planned_task_count": 24,
+    "new_id": "UX5-UAT-PREP",
+    "new_task_depends_on": [],
+    "new_task_owns_business_subflows": false,
+    "final_uat_dependency_policy": "terminal_all_original_22_functional_tasks_plus_PREP",
+    "existing_task_ids": [
+      "UX5-FOUNDATION",
+      "UX5-PROFILE",
+      "UX5-CATALOG",
+      "UX5-MATCH",
+      "UX5-SUBSCRIPTION",
+      "UX5-DECISION",
+      "UX5-RESEARCH",
+      "UX5-DELIVERY",
+      "UX5-MEMBER",
+      "UX5-OPPORTUNITY",
+      "UX5-ATTRIBUTION",
+      "UX5-PRICING",
+      "UX5-SERVICE",
+      "UX5-LEDGER",
+      "UX5-BONUS",
+      "UX5-REFUND",
+      "UX5-AML",
+      "UX5-COMPLIANCE",
+      "UX5-PEOPLE",
+      "UX5-AUDIT",
+      "UX5-OPS",
+      "UX5-KPI",
+      "UX5-UAT"
+    ],
+    "all_existing_tasks_missing_explicit_task_class": true
+  },
+  "native_dispatch": {
+    "cli_path": "tools/development-orchestrator/bin/ai_status.py",
+    "assign_argv": [
+      "assign",
+      "<id>",
+      "<owner>",
+      "<reviewer>",
+      "<title>"
+    ],
+    "show_argv": [
+      "show",
+      "<id>"
+    ],
+    "list_argv": [
+      "list",
+      "--phase",
+      "UX v5"
+    ],
+    "mutation_interface": "TaskBoardCommandExecutor transaction only",
+    "assign_is_upsert": true,
+    "assign_has_create_only": false,
+    "assign_has_expected_version": false,
+    "do_not_call_supervisor_once_for_dry_run": true,
+    "brief_visible_metadata": [
+      "task_spec_ref",
+      "planning_ref",
+      "write_scopes",
+      "required_acceptance",
+      "summary_zh",
+      "acceptance"
+    ]
+  },
+  "environment": {
+    "AI_NAME": "Supervisor",
+    "TASK_PHASE": "UX v5",
+    "TASK_CLASS": "implementation",
+    "TASK_MUTATES_CANONICAL": "true",
+    "TASK_REQUIRED_ACCEPTANCE": "operational_acceptance_sha,ux_v5_acceptance_report",
+    "TASK_METADATA_JSON": "JSON-serialized object; all environment values are strings"
+  },
+  "readonly_metadata_keys": [
+    "task_spec_ref",
+    "planning_ref",
+    "write_scopes",
+    "acceptance"
+  ],
+  "forbidden_import_fields": [
+    "status",
+    "candidate_sha",
+    "candidate_generation",
+    "candidate_branch",
+    "reviewed_sha",
+    "ci_sha",
+    "ci_status",
+    "merge_sha",
+    "acceptance_evidence",
+    "worker_outcomes",
+    "dependency_tracks"
+  ],
+  "development_dependency": {
+    "command": [
+      "dependency-track",
+      "<task>",
+      "<existing-upstream>",
+      "development",
+      "<verified-merge-sha>",
+      "<reason>"
+    ],
+    "required_downstream": [
+      "status backlog or todo",
+      "task_class implementation",
+      "required_acceptance nonempty",
+      "no candidate",
+      "edge already in depends_on",
+      "no hold, external_gate, waiting_for or nondispatchable state"
+    ],
+    "required_upstream": [
+      "status acceptance",
+      "task_class implementation",
+      "independent owner and reviewer",
+      "candidate/review/CI SHA equality",
+      "candidate_generation and exact handoff binding",
+      "same-generation reviewer worker approval receipt",
+      "green CI",
+      "same-repository PR and CI URLs",
+      "merge reachable from integration branch",
+      "acceptance_evidence.operational_acceptance_sha equals merge_sha"
+    ],
+    "final_acceptance": "still waits for upstream done",
+    "forbidden_on": [
+      "UX5-UAT",
+      "release",
+      "final E2E closure"
+    ],
+    "planned_prep_has_no_edges": true,
+    "cannot_set_in_TASK_METADATA_JSON": true,
+    "native_development_depends_on_field": false,
+    "known_foundation_only_original_task_count": 13,
+    "known_foundation_only_original_task_ids": [
+      "UX5-PROFILE",
+      "UX5-CATALOG",
+      "UX5-MATCH",
+      "UX5-SUBSCRIPTION",
+      "UX5-DECISION",
+      "UX5-OPPORTUNITY",
+      "UX5-SERVICE",
+      "UX5-LEDGER",
+      "UX5-AML",
+      "UX5-COMPLIANCE",
+      "UX5-PEOPLE",
+      "UX5-AUDIT",
+      "UX5-OPS"
+    ]
+  },
+  "shared_scope_audit": {
+    "domain_count": 21,
+    "common_scope_count": 20,
+    "common_scopes": [
+      "apps/api/src/longhao_platform/synthetic_projections.py",
+      "apps/admin/src/screens/",
+      "apps/admin/tests/",
+      "api/build_contracts.py",
+      "api/openapi.yaml",
+      "api/operation-catalog.json",
+      "api/schema-index.json",
+      "events/registry.json",
+      "events/schemas/",
+      "events/examples/",
+      "mocks/fixtures.json",
+      "api/adapter-ports.yaml",
+      "api/database-projection-map.yaml",
+      "config/rbac-matrix.csv",
+      "apps/api/src/longhao_platform/app.py",
+      "apps/api/src/longhao_platform/http.py",
+      "apps/api/src/longhao_platform/synthetic_identities.py",
+      "apps/admin/src/registry.json",
+      "project/module-manifest.json",
+      "qa/test-catalog.json"
+    ],
+    "action": "Separate exact owned paths from steward-coordinated shared change requests in each packet; preserve existing active work"
+  },
+  "partial_deliveries": [
+    {
+      "pr": 127,
+      "parent_task": "UX5-PROFILE",
+      "observed_state": "closed",
+      "observed_merged": true,
+      "head_sha": "eb4062f9aeca304e01199a277afc9aab3661203e",
+      "merge_sha": "2dadb61e3369e38799bd83a56ffae95be15f2ca6",
+      "updated_at": "2026-12-15T01:39:35Z",
+      "does_not_complete_parent": true
+    },
+    {
+      "pr": 128,
+      "parent_task": "UX5-RESEARCH",
+      "observed_state": "closed",
+      "observed_merged": true,
+      "head_sha": "17236ffc8126ff26856f4ab79222c157e2872c85",
+      "merge_sha": "54f75f01921f966ee456ba7eeed309c7aabb5312",
+      "updated_at": "2026-12-15T01:40:16Z",
+      "does_not_complete_parent": true
+    },
+    {
+      "pr": 129,
+      "parent_task": "UX5-MATCH",
+      "observed_state": "open",
+      "observed_merged": false,
+      "head_sha": "633a4124598f08dd6327406b481632c3a145fdd6",
+      "merge_sha": null,
+      "updated_at": "2026-12-15T01:31:32Z",
+      "does_not_complete_parent": true
+    }
+  ],
+  "acceptance_limits": {
+    "native_checks": [
+      "nonempty required evidence keys",
+      "operational_acceptance_sha exactly equals task merge_sha",
+      "tracked development dependencies terminal at final acceptance"
+    ],
+    "native_checks_do_not_parse_report_content": true,
+    "report_must_be_reviewed_against_flow_screen_e2e_ledger": true
+  },
+  "source_files": [
+    {
+      "path": "tools/development-orchestrator/config/seed_tasks.py",
+      "blob_sha": "0d0362ef15c6fcc45e7b7057e985b99226db3b4f",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/config/seed_tasks.py"
+    },
+    {
+      "path": "tools/development-orchestrator/bin/ai_status.py",
+      "blob_sha": "a4ca3372d3752a5e3d7770d1c2ac798e5b37b105",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/bin/ai_status.py"
+    },
+    {
+      "path": "tools/development-orchestrator/control_plane/domain/dispatch_policy.py",
+      "blob_sha": "19cd2ff9a05a7a550cced7efa8e3bdc446643e34",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/control_plane/domain/dispatch_policy.py"
+    },
+    {
+      "path": "tools/development-orchestrator/control_plane/usecases/task_board_commands.py",
+      "blob_sha": "9a4ec0db1a52c02b9d53658605feecf06d7ac296",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/control_plane/usecases/task_board_commands.py"
+    },
+    {
+      "path": "tools/development-orchestrator/common.py",
+      "blob_sha": "5307e2bb247c4d079041dfe1fc8b3744284dc20e",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/common.py"
+    },
+    {
+      "path": "tools/development-orchestrator/test_development_dependencies.py",
+      "blob_sha": "70e2d8f5cf3d96d52363c9e914dd86cdd5893f86",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/test_development_dependencies.py"
+    },
+    {
+      "path": "tools/development-orchestrator/skills/candidate-lifecycle.md",
+      "blob_sha": "1cebad05a50a7039778e9ccb49bd88204fef9e52",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/skills/candidate-lifecycle.md"
+    },
+    {
+      "path": "tools/development-orchestrator/README.md",
+      "blob_sha": "d6a2412d16b15a28644a8c8c8c093ccfe0d378df",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/tools/development-orchestrator/README.md"
+    },
+    {
+      "path": "project/ux-v5-tasks.json",
+      "blob_sha": "78a475b70e1d262cd089bb973aaa3a786b9781fd",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/project/ux-v5-tasks.json"
+    },
+    {
+      "path": ".gitignore",
+      "blob_sha": "dd031bca2b056248bf75a92a3c129bf6b733fb93",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a/.gitignore"
+    }
+  ],
+  "validation": {
+    "method": "source inspection; actual parser offline check separately",
+    "runtime_import_executed": false,
+    "orchestrator_suite_executed": false
+  }
+}
