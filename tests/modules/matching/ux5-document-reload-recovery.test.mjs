@@ -381,3 +381,21 @@ test("R2 unknown command remembers both lookup and preflight versions across rel
   await until(() => last.button("以原鍵重播"));
   assert.ok(last.button("以原鍵重播").disabled);
 });
+
+test("R1 stale roster on first lookup cannot file B's pending command under A", async t => {
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+  const b = await reload("b", "a", "a");
+  b.lookup();
+  await until(() => b.button("重新評估") || b.text().includes("MATCHING_IDENTITY"));
+  assert.equal(b.requests.at(-1).headers.authorization, "synthetic-b");
+  if (b.button("重新評估") && !b.button("重新評估").disabled) {
+    b.button("重新評估").click();
+    await until(() => b.button("查詢原筆") || b.text().includes("MATCHING_IDENTITY"));
+  }
+  const a = await reload();
+  a.lookup();
+  await until(() => a.button("重新評估"));
+  assert.equal(a.requests.at(-1).headers.authorization, "synthetic-a");
+  assert.deepEqual({ posts: a.posts().length, replay: !!a.button("以原鍵重播") },
+    { posts: 0, replay: false });
+});
