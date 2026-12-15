@@ -68,6 +68,7 @@ async function login(t, server, actor = "first") {
     if (url === "/api/v1/customers/" + customer.id + "/360") return json({ customer, sources: [] });
     if (url === path && (!init.method || init.method === "GET")) {
       server.reads.push(init.headers.get("X-Include-Open-Corrections"));
+      if (server.restricted) return json(receipt);
       const current = { ...receipt, ...server.version, allowed_actions: server.open.length ? [] : ["request_legendflow_correction"] };
       if (server.reads.at(-1) === "true") current.open_corrections = server.open;
       return json(current);
@@ -75,6 +76,10 @@ async function login(t, server, actor = "first") {
     if (url === path + "/correction-requests" && init.method === "POST") {
       server.writes.push(init);
       server.open = server.lagging ? [] : [entry("queued")];
+      if (server.conflict) {
+        server.open[0].request.reason_code = "另一筆已受理的更正說明";
+        return Response.json({ code: "correction_already_open" }, { status: 409 });
+      }
       if (server.lost) throw new TypeError("response lost");
       return Response.json(server.open[0].request, { status: 202 });
     }
@@ -126,6 +131,10 @@ test("202, leave App, fresh login and another operator see the same work and con
   const other = await login(t, server, "second");
   assert.ok(other.text().includes(reference) && other.text().includes(id(5)));
   assert.ok(!other.button("提出更正要求"));
+  server.restricted = true;
+  other.button("查詢原筆").click();
+  await other.until(() => other.text().includes(receipt.answer_sha256) && !other.text().includes(reference));
+  assert.ok(!other.text().includes(reason) && !other.text().includes(id(5)) && !other.button("提出更正要求"));
   assert.ok(server.reads.every(include => include === "true"));
   assert.equal(server.writes.length, 1);
 });
@@ -179,6 +188,17 @@ test("a peer's request between editing and preflight stops creation and shows th
   await ui.until(() => ui.find('[data-state="unknown"]') || ui.find('[data-state="denied"]'));
   assert.ok(ui.text().includes(id(5)) && !ui.button("提出更正要求"));
   assert.equal(server.writes.length, 0);
+});
+
+test("409 after preflight restores the peer's original and keeps the rejected draft separate", async t => {
+  const server = source(t);
+  server.conflict = true;
+  const ui = await login(t, server);
+  await ui.send();
+  await ui.until(() => ui.find('[data-state="pending"]'));
+  assert.match(ui.text(), /另一筆已受理的更正說明.*未送出草稿.*請回網站確認合成問卷日期/s);
+  assert.ok(!ui.button("提出更正要求"));
+  assert.equal(server.writes.length, 1);
 });
 
 test("sent without a receipt cannot establish notification success", async t => {

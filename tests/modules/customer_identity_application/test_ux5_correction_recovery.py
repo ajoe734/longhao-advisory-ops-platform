@@ -230,3 +230,49 @@ def test_ambiguous_dispatch_only_looks_up_original_job(m01, operator, receipt, f
     assert confirmed["job_id"] == pending["job_id"]
     assert calls == ([] if failure == "expired_lease" else [correction_id])
     assert lookups and set(lookups) == {correction_id}
+
+
+def test_unconfirmed_lookup_exhaustion_is_not_another_send(m01, operator, receipt):
+    _, _, read, post = receipt
+    request_id = post(operator).body["id"]
+    adapter = LocalLegendFlowCorrectionAdapter()
+    adapter.failure_mode = "timeout"
+    repo = m01["repository"]
+    worker = LegendFlowCorrectionWorker(repo, adapter)
+    assert worker.run_once("first").retried == 1
+    adapter.failure_mode = None
+    [job] = repo.snapshot().jobs.values()
+    for attempt in range(2, job.max_attempts + 1):
+        repo.atomic(lambda s: setattr(s.jobs[TENANT, job.id], "next_attempt_at", None))
+        result = worker.run_once("lookup")
+        assert result.processed == 0
+        assert result.dead_lettered == int(attempt == job.max_attempts)
+    assert worker.run_once("after-limit").processed == 0
+    [item] = read(operator).body["open_corrections"]
+    assert item["job_id"] == job.id and item["request"]["id"] == request_id
+    assert item["request"]["state"] == "manual_recovery" and item["request"]["provider_reference"] is None
+    assert post(operator, key="new-key-after-limit").status == 409
+    assert adapter.requests == {}
+
+
+def test_preexisting_duplicate_requests_are_not_collapsed_or_assigned_to_latest_version(m01, operator, receipt):
+    controller, rid, read, post = receipt
+    first_id = post(operator).body["id"]
+    repo = m01["repository"]
+    assert LegendFlowCorrectionWorker(repo, LocalLegendFlowCorrectionAdapter()).run_once("first").processed == 1
+    before = repo.snapshot()
+    first = before.correction_requests[TENANT, first_id]
+    # Historical records could predate the source-version field and uniqueness guard.
+    old_id = str(uuid4())
+    before.correction_requests[TENANT, old_id] = replace(
+        first, id=old_id, created_at=first.created_at - timedelta(seconds=1),
+        original_registration_version=None, provider_reference="synthetic-older-reference",
+    )
+    repo.replace_for_test(before)
+    assert register(controller, rid, 2).status == 202
+    older, newer = read(operator).body["open_corrections"]
+    assert older["request"]["id"] == old_id and older["request"]["provider_reference"] == "synthetic-older-reference"
+    assert older["job_id"] is None and older["original_registration_version"] is None
+    assert newer["request"]["id"] == first_id and newer["request"]["provider_reference"] == first.provider_reference
+    assert newer["original_registration_version"] == 1
+    assert len(repo.snapshot().jobs) == 1
