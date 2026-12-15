@@ -242,6 +242,26 @@ def test_departing_supervisor_cannot_keep_using_a_resolved_principal(people):
         assert work(seed, SIGNER, version)["assignee_id"] == seed.actor(SIGNER)
 
 
+def test_departure_during_research_read_prevents_assignment(people, monkeypatch):
+    runtime, seed = people
+    version, content, _ = frozen_report(seed)
+    signing_ready(seed, content["credential_id"])
+    end = seed.now + timedelta(minutes=5)
+    approved(seed, "departure", {}, subject=SUPERVISOR, effective=end)
+    at(runtime, seed, end - TICK)
+    read = runtime.people.research.list_for_tenant
+
+    def cross_boundary(tenant):
+        rows = read(tenant)
+        at(runtime, seed, end)
+        return rows
+
+    monkeypatch.setattr(runtime.people.research, "list_for_tenant", cross_boundary)
+    with no_business_change(runtime, seed, version):
+        change_work(seed, SUPERVISOR, version, 1, "assign", SIGNER, expected=(403,))
+        assert runtime.people.clock() == end
+
+
 def test_departure_precedes_handover_and_successor_uses_own_credential(people):
     runtime, seed = people
     version, content, etag = frozen_report(seed)
