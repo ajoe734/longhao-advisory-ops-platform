@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { JSDOM } from "jsdom";
 import { stateBundle } from "./state-bundle.mjs";
@@ -13,11 +13,58 @@ async function until(check) {
   assert.fail(String(check));
 }
 
+// jsdom's getComputedStyle does not resolve the `outline` shorthand, so the shared focus
+// ring's cross-domain cascade win has to be proven by walking the built CSS bundle's own
+// rules: match each rule's selector against the focused element, keep the highest-
+// specificity (then latest-in-source-order) `outline` declaration, same as a browser would.
+function selectorSpecificity(selector) {
+  const idCount = (selector.match(/#[-\w]+/g) || []).length;
+  const classCount = (selector.match(/\.[-\w]+/g) || []).length;
+  const pseudoClassCount = (selector.match(/:(?!:)[-\w]+(\([^)]*\))?/g) || []).length;
+  const stripped = selector
+    .replace(/#[-\w]+/g, "")
+    .replace(/\.[-\w]+/g, "")
+    .replace(/:(?!:)[-\w]+(\([^)]*\))?/g, "")
+    .replace(/::[-\w]+/g, " ");
+  const typeCount = (stripped.match(/[a-zA-Z][-\w]*/g) || []).length;
+  return [idCount, classCount + pseudoClassCount, typeCount];
+}
+function higherSpecificity(a, b) {
+  for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return 0;
+}
+function winningOutline(sheet, element) {
+  let winner = null, winnerSpec = [-1, -1, -1], order = 0, winnerOrder = -1;
+  for (const rule of sheet.cssRules) {
+    order++;
+    const outline = rule.style?.getPropertyValue("outline");
+    if (!rule.selectorText || !outline) continue;
+    for (const part of rule.selectorText.split(",").map(selector => selector.trim())) {
+      if (!element.matches(part)) continue;
+      const spec = selectorSpecificity(part);
+      if (higherSpecificity(spec, winnerSpec) > 0 || (higherSpecificity(spec, winnerSpec) === 0 && order > winnerOrder)) {
+        winner = outline; winnerSpec = spec; winnerOrder = order;
+      }
+    }
+  }
+  return winner;
+}
+function builtCss() {
+  const assets = new URL("../dist/assets/", import.meta.url);
+  const file = readdirSync(assets).find(name => name.endsWith(".css"));
+  return readFileSync(new URL(file, assets), "utf8")
+    .replace(/var\(--focus-width\)/g, "2px").replace(/var\(--focus-color\)/g, "#145DAB");
+}
+
 test("shared recovery actions, focus, safe defaults and impact confirmation", async t => {
   const dom = new JSDOM('<div id="root"></div>', { runScripts: "outside-only" });
   t.after(() => dom.window.close());
   const { document } = dom.window;
-  dom.window.eval((await stateBundle()).script);
+  const fixture = await stateBundle();
+  const style = document.createElement("style");
+  style.textContent = fixture.css;
+  document.head.appendChild(style);
+  dom.window.eval(fixture.script);
   await until(() => document.querySelectorAll("[data-state]").length === 11);
   const state = kind => document.querySelector('[data-state="' + kind + '"]');
   assert.equal(state("loading").getAttribute("aria-busy"), "true");
@@ -26,6 +73,10 @@ test("shared recovery actions, focus, safe defaults and impact confirmation", as
   state("invalid").querySelector("button").click();
   assert.equal(document.activeElement.id, "reason");
   assert.equal(state("changed").querySelectorAll("button").length, 1);
+  // T: the comparison panel must share the shared `worklist-state` sizing/style rule and
+  // mark the compare action as primary (lh-btn-primary), matching every other state panel.
+  assert.ok(state("changed").classList.contains("worklist-state"), "changed panel lost shared worklist-state sizing");
+  assert.ok(state("changed").querySelector("button").classList.contains("primary"), "compare action is not the primary CTA");
   state("changed").querySelector("button").click();
   await until(() => state("changed").textContent.includes("期限已變更"));
   state("changed").querySelectorAll("button")[1].click();
@@ -362,6 +413,10 @@ async function catalogConflict(t, action, allowed) {
   find(".catalog-actions button").click();
   await until(() => button("比較差異"));
   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
+  // T: catalog/research screens render this panel outside `.workbench`, so the shared sizing
+  // rule must match via `worklist-state` alone; the compare action is the primary CTA.
+  assert.ok(find('[data-state="changed"]').classList.contains("worklist-state"));
+  assert.ok(button("比較差異").classList.contains("primary"));
   assert.equal(button("重新套入仍有效內容"), undefined);
   button("比較差異").click();
   await until(() => find('[data-state="changed"] dl'));
@@ -673,6 +728,36 @@ for (const outcome of ["legacy", "missing", "denied", "repeat", "drift"]) {
     assert.equal(Boolean(find(crmTable)), outcome === "legacy");
   });
 }
+
+// U: the shared focus ring (2px solid #145DAB, 2px offset) must win over domain `:focus-visible`
+// overrides at both the skip link (a previous sibling of `.app-shell`, so the shared shell
+// selector does not match it directly) and inside already-loaded feature CSS that adds its own
+// class, e.g. CRM's `.m10-stack button:focus-visible` (specificity 0,2,1).
+test("shared focus ring outranks domain overrides at the skip link", async t => {
+  await mount(t, ["service-agent"], "/work", () => Response.json({ items: [] }));
+  const style = document.createElement("style");
+  style.textContent = builtCss();
+  document.head.appendChild(style);
+  const skipLink = find(".skip-link");
+  skipLink.focus();
+  assert.ok(skipLink.matches(":focus-visible"));
+  assert.equal(winningOutline(document.styleSheets[document.styleSheets.length - 1], skipLink), "2px solid #145DAB");
+});
+
+test("shared focus ring outranks domain overrides at the CRM source tabs", async t => {
+  await mount(t, ["sales"], "/crm/worklists", url => {
+    if (url.startsWith("/crm/sources/")) return Response.json({ rules: [], decisions: [], allowed_actions: [], as_of: "2026-12-12T00:00:00Z" });
+    return Response.json({ items: [], as_of: "now", next_cursor: null });
+  });
+  const style = document.createElement("style");
+  style.textContent = builtCss();
+  document.head.appendChild(style);
+  await until(() => find(".m10-panel"));
+  const sourceTab = find(".m10-source-tabs button");
+  sourceTab.focus();
+  assert.ok(sourceTab.matches(":focus-visible"));
+  assert.equal(winningOutline(document.styleSheets[document.styleSheets.length - 1], sourceTab), "2px solid #145DAB");
+});
 
 for (const scenario of ["available", "supervisor", "suppressed", "claimed"]) {
   test("pool claim submission " + scenario, async t => {

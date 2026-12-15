@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { RecoveryProblem } from "./api";
-import type { Kind, Reason, State, Summary } from "./api";
+import { idempotencyKey } from "../../shell/runtime";
+import { RecoveryApi, RecoveryProblem } from "./api";
+import type { CaseDetail, Command, Input, Kind, Reason, State, Summary, Versioned } from "./api";
 
 export const kindLabel: Record<Kind, string> = { signature: "分析師簽章", delivery: "訊號投遞", refund: "退款" };
 export const stateLabel: Record<State, string> = {
@@ -52,9 +53,135 @@ export function useRecoveryData<T>(load: (signal: AbortSignal) => Promise<T>): D
 
 export function errorText(error: unknown): string {
   if (error instanceof RecoveryProblem) {
+    if (error.status === 401) return "登入已失效，請重新登入。";
     if (error.status === 403) return "此身分沒有原業務的恢復權限。";
     if (error.status === 404) return "找不到原業務物件，或合成恢復工作區尚未啟用。";
     return [error.message, error.correlation].filter(Boolean).join(" · ");
   }
   return "服務暫時無法連線。";
+}
+
+export function accessLost(error: unknown): error is RecoveryProblem {
+  return error instanceof RecoveryProblem && [401, 403, 404].includes(error.status);
+}
+
+export function rowId(row: Pick<Summary, "kind" | "id">) {
+  return `recovery-${row.kind}-${row.id}`;
+}
+
+export function describe(row: Summary) {
+  const lookup = row.last_lookup;
+  const actions = row.allowed_actions.map(action => action === "handoff" ? "人工核對" : "查詢原始結果");
+  return [
+    stateLabel[row.state], row.domain_state,
+    `原回執 ${row.last_receipt ? row.last_receipt.state + " · " + row.last_receipt.ref : "未取得"}`,
+    `查詢觀察 ${!lookup ? "尚未查詢" : lookup.unavailable ? "無法查詢" : stateLabel[lookup.state]}`,
+    ...(lookup ? [time(lookup.at), lookup.correlation_id] : []),
+    `交接 ${row.responsible_role ? roleLabel[row.responsible_role] : "未交接"}`,
+    `可操作 ${actions.join("、") || "無"}`,
+  ].join(" · ");
+}
+
+type Draft = { input: Input; draft: Reason | "" };
+export type Attempt = Draft & {
+  kind: "pending" | "unknown" | "changed";
+  command: Command; sent: string; checkFailed?: boolean;
+  version: number; viewed: string; relatedId: string;
+};
+type Outcome = { kind: "saved"; message: string } | { kind: "denied"; error: RecoveryProblem }
+  | { kind: "failed"; message: string } | Attempt;
+
+// App memoizes authorizedFetch per identity. Keep the command in that session,
+// independently of the selected row, route, detail load or rendered version.
+const sessions = new WeakMap<typeof fetch, RecoverySession>();
+let nextSession = 0;
+export function sessionFor(fetcher: typeof fetch) {
+  let session = sessions.get(fetcher);
+  if (!session) {
+    session = new RecoverySession(new RecoveryApi(fetcher));
+    sessions.set(fetcher, session);
+  }
+  return session;
+}
+
+export function canCheckReceipt(original: Attempt, current: Versioned) {
+  // The store checks the scoped receipt before CAS. Only a strictly newer
+  // version guarantees this exact old request cannot execute a fresh action.
+  return original.kind === "unknown" && !!current.etag && current.value.version > original.version
+    && original.relatedId === current.value.related_id && rowId(original.command) === rowId(current.value)
+    && current.value.allowed_actions.includes("query_original");
+}
+
+function matchesReceipt(input: Input, result: CaseDetail, current: CaseDetail) {
+  const event = result.timeline.at(-1);
+  return !!event?.id && !!event.correlation_id && !!event.actor_id && event.action === input.action
+    && event.reason === (input.action === "handoff" ? input.reason : null)
+    && (input.action === "handoff" ? event.assigned_role === result.responsible_role
+      : event.correlation_id === result.last_lookup?.correlation_id)
+    && current.timeline.some(item => item.id === event.id && item.correlation_id === event.correlation_id
+      && item.actor_id === event.actor_id && item.action === event.action && item.reason === event.reason);
+}
+
+export class RecoverySession {
+  readonly id = ++nextSession;
+  readonly attempts = new Map<string, Attempt>();
+  detail?: { id: string; receive: (outcome: Outcome) => void };
+  refresh?: () => void;
+
+  constructor(readonly api: RecoveryApi) {}
+
+  async send(current: Versioned, request: Draft | Attempt) {
+    const { value, etag } = current;
+    const { input, draft } = request;
+    const original = "command" in request ? request : undefined;
+    const id = rowId(value);
+    if (!etag || this.detail?.id !== id || this.attempts.get(id) !== original) return;
+    if (original ? !canCheckReceipt(original, current) : !value.allowed_actions.includes(input.action)) return;
+    const pending: Attempt = original ? { ...original, kind: "pending" } : {
+      kind: "pending", input, draft, sent: time(new Date().toISOString()),
+      version: value.version, viewed: describe(value), relatedId: value.related_id,
+      command: {
+        kind: value.kind, id: value.id, etag, body: JSON.stringify(input),
+        key: idempotencyKey(input.action === "handoff" ? "recovery-handoff" : "lookup-original"),
+      },
+    };
+    // Acquire before focus changes, React updates, or the first await.
+    this.attempts.set(id, pending);
+    this.detail.receive(pending);
+    let outcome: Outcome;
+    try {
+      const { value: result, replayed } = await this.api.act(pending.command);
+      if (result.related_id !== pending.relatedId
+        || (original && (!replayed || !matchesReceipt(input, result, value)))) {
+        throw new Error("RECOVERY_RECEIPT_UNCONFIRMED");
+      }
+      if (input.action === "handoff") {
+        if (!result.responsible_role || result.responsible_role !== nextRole[value.kind]) {
+          throw new Error("RECOVERY_HANDOFF_UNCONFIRMED");
+        }
+        outcome = { kind: "saved", message: `已記錄交接給${roleLabel[result.responsible_role]}。` };
+      } else {
+        if (!result.last_lookup?.correlation_id
+          || (!original && result.last_lookup.correlation_id === value.last_lookup?.correlation_id)) {
+          throw new Error("RECOVERY_LOOKUP_UNCONFIRMED");
+        }
+        outcome = { kind: "saved", message: "已查詢原筆，請核對供應商觀察與原業務狀態。" };
+      }
+    } catch (failure) {
+      if (accessLost(failure)) outcome = { kind: "denied", error: failure };
+      else if (failure instanceof RecoveryProblem && failure.status === 412) outcome = { ...pending, kind: "changed" };
+      else if (!original && failure instanceof RecoveryProblem && [400, 409, 422, 428, 429].includes(failure.status)) {
+        outcome = { kind: "failed", message: errorText(failure) };
+      } else outcome = { ...pending, kind: "unknown", checkFailed: !!original };
+    }
+    // A denial during a reload invalidates even an outstanding POST.
+    if (this.attempts.get(id) !== pending) return;
+    if (outcome.kind === "unknown" || outcome.kind === "changed") this.attempts.set(id, outcome);
+    else this.attempts.delete(id);
+    if (this.detail?.id === id) this.detail.receive(outcome);
+    const sameView = !this.detail || this.detail.id === id;
+    if (outcome.kind === "denied" || (sameView && (outcome.kind === "saved" || outcome.kind === "changed"))) {
+      this.refresh?.();
+    }
+  }
 }
