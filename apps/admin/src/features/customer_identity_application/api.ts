@@ -18,10 +18,16 @@ export interface Versioned<T> {
 // authorized fetcher on identity change, including when returning to an account.
 type Reviewed = LegendFlowRegistration | MergeCase;
 type Request = { request: string; sent: string; version: number };
+type CorrectionResult = Versioned<RegistrationCorrectionRequest> | { kind: "lookup_required" };
 type Outcome =
   | { kind: "idle" | "checking" | "reload" | "denied" }
   | { kind: "failed"; reference: string }
-  | ({ kind: "sending" | "unknown" | "queued" | "sent" } & Request);
+  | ({ kind: "sending" | "unknown" | "acknowledged" } & Request);
+
+function belongsToReceipt(row: LegendFlowRegistration, request: RegistrationCorrectionRequest) {
+  return request.registration_id === row.id && request.tenant_id === row.tenant_id
+    && request.customer_id === row.customer_id;
+}
 
 function sameSubject(a: Reviewed, b: Reviewed) {
   if (a.id !== b.id || a.tenant_id !== b.tenant_id) return false;
@@ -77,7 +83,12 @@ export class Review {
         correlation_id: "awaiting_new_version", retryable: true });
     }
     this.staleVersion = undefined;
+    const hasOpen = "customer_id" in row && !!row.open_corrections?.length;
     if (this.pinned && this.outcome.kind === "checking") {
+      if (hasOpen && sameSubject(this.pinned, row)) {
+        this.update({ kind: "reload" });
+        throw new Error("已有未結要求，請核對原筆。");
+      }
       if (!sameSubject(this.pinned, row) || !row.allowed_actions.includes(operation)) {
         this.update({ kind: "denied" });
         throw new Error("權限或資料歸屬已變更。");
@@ -88,8 +99,9 @@ export class Review {
         throw new Error("資料已更新，請檢視差異。");
       }
     } else if (this.outcome.kind === "reload" || this.outcome.kind === "denied" || this.outcome.kind === "failed"
-        || ("version" in this.outcome && this.outcome.kind !== "sending" && row.version > this.outcome.version
-          && ("status" in row && row.status !== "proposed" || this.outcome.kind === "sent"))) {
+        || (this.outcome.kind !== "sending" && hasOpen)
+        || (this.outcome.kind === "unknown" && "status" in row
+          && row.version > this.outcome.version && row.status !== "proposed")) {
       this.update({ kind: "idle" });
     }
   }
@@ -118,12 +130,13 @@ export class Review {
       const result = await command();
       const value = result.value;
       if ("registration_id" in value) {
-        if (!("customer_id" in row) || value.registration_id !== row.id || value.tenant_id !== row.tenant_id
-            || value.customer_id !== row.customer_id || value.original_answers_version !== row.answers_version) {
+        if (!("customer_id" in row) || !belongsToReceipt(row, value)
+            || value.original_answers_version !== row.answers_version || !value.id || !value.created_at) {
           throw new Error("無法確認更正收據。");
         }
-        this.update({ kind: value.state === "queued" ? "queued" : value.state === "sent" ? "sent" : "unknown",
-          request: value.id, sent: value.created_at, version: row.version });
+        // A 202 (including an idempotent replay) is only an acknowledgement.
+        // The registration GET owns the current notification and receipt.
+        this.update({ kind: "acknowledged", request: value.id, sent: value.created_at, version: row.version });
       } else {
         if (!sameSubject(row, value)) throw new Error("無法確認覆核結果。");
         this.update({ kind: "reload" });
@@ -136,7 +149,8 @@ export class Review {
         throw new Error("未取得可確認的回覆，請查原筆，勿重送。");
       }
       if (problem.status === 412) this.staleVersion = row.version;
-      this.update(denied(problem.status) ? { kind: "denied" } : problem.status === 412 ? { kind: "reload" }
+      const reload = problem.status === 412 || problem.code === "correction_already_open";
+      this.update(denied(problem.status) ? { kind: "denied" } : reload ? { kind: "reload" }
         : { kind: "failed", reference: problem.correlation_id });
       throw new Error("請重新核對原件及權限。");
     }
@@ -154,7 +168,7 @@ export interface M01Api {
   getCustomer(customerId: string): Promise<Versioned<Customer>>;
   getCustomer360(customerId: string): Promise<Versioned<Customer360>>;
   getLegendFlowRegistration(registrationId: string): Promise<Versioned<LegendFlowRegistration>>;
-  requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<RegistrationCorrectionRequest>>;
+  requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<CorrectionResult>;
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Customer>>;
   linkIdentity(customerId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<Record<string, unknown>>>;
   createApplication(body: Record<string, unknown>, key: string): Promise<Versioned<Application>>;
@@ -186,11 +200,13 @@ export class FetchM01Api implements M01Api {
   private async readReview<T extends Reviewed>(path: string, id: string, operation: string) {
     const review = this.review(path);
     try {
-      const result = await this.versioned<T>(path);
+      const result = await this.versioned<T>(path, operation === "request_legendflow_correction"
+        ? { "X-Include-Open-Corrections": "true" } : undefined);
       const row = result.value;
       const customer = this.customer;
       if (!customer || row.tenant_id !== customer.tenant_id || row.id !== id.toLowerCase()
           || ("customer_id" in row ? row.customer_id !== customer.id
+            || row.open_corrections?.some(item => !belongsToReceipt(row, item.request))
             : !this.receipt?.duplicate_review_case_ids.includes(row.id)
               || ![row.source_customer_id, row.target_customer_id].includes(customer.id))) {
         throw new M01ApiError({ status: 403, code: "scope_changed", detail: "無法讀取此資料。",
@@ -225,10 +241,18 @@ export class FetchM01Api implements M01Api {
     this.receipt = result.value;
     return result;
   }
-  requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string) {
+  async requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string): Promise<CorrectionResult> {
     const path = `/legendflow/registrations/${encodeURIComponent(registrationId.toLowerCase())}`;
-    return this.review(path).write(etag, key, () =>
-      this.command<RegistrationCorrectionRequest>("POST", path + "/correction-requests", body, key, etag));
+    const review = this.review(path);
+    try {
+      return await review.write(etag, key, () =>
+        this.command<RegistrationCorrectionRequest>("POST", path + "/correction-requests", body, key, etag));
+    } catch (error) {
+      // Customer360Screen reloads on a resolved callback. Let the original GET
+      // reconcile a lost reply instead of leaving a permanent "failed" alert.
+      if (review.snapshot().kind === "unknown") return { kind: "lookup_required" };
+      throw error;
+    }
   }
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Customer>("PATCH", `/customers/${encodeURIComponent(customerId)}`, body, key, etag);
@@ -270,8 +294,8 @@ export class FetchM01Api implements M01Api {
     return this.read<T>(response);
   }
 
-  private async versioned<T>(path: string): Promise<Versioned<T>> {
-    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin" });
+  private async versioned<T>(path: string, headers?: HeadersInit): Promise<Versioned<T>> {
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin", headers });
     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 
