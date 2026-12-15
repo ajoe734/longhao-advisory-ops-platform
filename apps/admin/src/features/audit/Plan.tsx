@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   type AuditApi, type DirectoryActor, type Finding, type Plan, type Sample, type Snapshot, type SourcePage,
   findingStates, kinds, planStates, severities, sources, units,
@@ -52,19 +52,25 @@ export function FindingHistory({ finding }: { finding: Finding }) {
 }
 
 function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sample: Sample }) {
-  const [snapshot, setSnapshot] = useState<Snapshot>();
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
+  const [{ snapshot, loading, error }, setRead] = useState<{ snapshot?: Snapshot; loading?: boolean; error?: string }>({});
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
   const id = `audit-sample-${sample.id}`;
   const load = async () => {
-    setLoading(true);
-    setError("");
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    // Rechecking access replaces the whole result, including the previous snapshot.
+    setRead({ loading: true });
     try {
-      setSnapshot(await api.get<Snapshot>(`${base}/samples/${sample.id}/evidence`));
+      const data = await api.get<Snapshot>(`${base}/samples/${sample.id}/evidence`, controller.signal);
+      if (!controller.signal.aborted) setRead({ snapshot: data });
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "證據暫時無法載入。");
+      if (!controller.signal.aborted) {
+        setRead({ error: failure instanceof Error && failure.message ? failure.message : "證據暫時無法載入。" });
+      }
     } finally {
-      setLoading(false);
+      if (request.current === controller) request.current = null;
     }
   };
   return <details id={id} tabIndex={-1}>
@@ -151,7 +157,8 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
     {can("sample_audit_evidence") && <SourceSelection api={api} base={base} plan={plan} onSave={onSave} />}
     <h4>證據索引與工時</h4>
     {!plan.samples.length && <p>尚未選樣。</p>}
-    {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row} key={row.id} />)}
+    {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row}
+      key={`${row.id}:${row.source.id}:${row.source_sha256}`} />)}
     {plan.evidence_pack && <dl>
       <dt>取證工時／範圍提出至證據可查耗時</dt>
       <dd>{plan.evidence_pack.collection_minutes} 分鐘／{plan.evidence_pack.elapsed_seconds} 秒</dd>
