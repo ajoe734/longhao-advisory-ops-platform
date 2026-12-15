@@ -76,3 +76,8 @@
 - Q（J、O）候選重新驗證進入隔離，清單並列「候選已隔離」與可讀的覆核階段。沿用同租戶、雙向 ID 和 M06 當次授權決定承辦、接手提示及入口。首次隔離只有預留的覆核 ID，不能據此推定已有覆核。查無可見案件時仍可依 M05 權限查看候選或決定是否拒絕。
 - R（M、N、P）拒絕請求失去回應、逾時或收到伺服器錯誤時，同一 App 登入身分按候選保留原鍵、版本與送出時間。清單可查詢原件，佇列與原件顯示「結果未知」。未取得可見新版時只查詢，不重送。重讀失敗、無權或列離開篩選都不能證明結果。取得新版已拒絕即解除未確認提示，無法推定執行人。取得仍開放的新版，舊版本不再能通過版本檢查，依新版權限先比較再確認。真正的 412 維持比較流程，明確拒絕請求的錯誤另行顯示。
 - S（P）首次讀取顯示載入狀態。同身分刷新保留篩選欄位、文字選取及仍存在的列，更新期間提示並停用清單內操作。返回焦點只還原一次，重新讀取不移動使用者已選取的焦點。讀取失敗仍提供重試，撤權清除舊資料。
+
+### PR #122 第十一輪 退修 T/U：他人已修改按鈕尺寸與焦點框層疊
+
+- T（States §2.1/2.2，lh.css `.lh-btn`／`.lh-btn-primary`、`--control-height: 36px`、`--radius-md: 6px`）。`shell/states.tsx` 的 `Comparison` 先前只掛 `className="panel"`，未如其餘狀態經 `panel()` 一併掛上 `worklist-state`，使 `src/styles.css` 的 `.worklist-state button` 尺寸規則（高度、圓角、邊框、間距）不命中，兩顆按鈕退化為瀏覽器預設高度（約 23px），State 示範頁與正式 catalog／research 畫面的「他人已修改」皆受影響。已補上 `worklist-state` class，並依設計將「比較差異」標記為主要動作（新增共用 `.worklist-state button.primary` 規則，沿用 `--primary`／`--on-primary` tokens），「重新套入仍有效內容」維持次要（邊框）樣式；不改既有 props、API、授權或自動套回規則，仍需比較後才可選擇套回。
+- U（component-contracts.md／lh.css `focus` token：2px 實線 `#145DAB`、外距 2px）。`features/legendflow_delivery/styles.css` 與 `features/publication/styles.css` 各自宣告 `input/button(/select/textarea):focus-visible`（specificity 0,1,1），蓋過 `src/styles.css` 原本不限範圍的通用 `:focus-visible`（0,1,0）。已在共用樣式新增 `.app-shell :focus-visible`（specificity 0,2,0）與原規則並列，覆蓋 `.app-shell` 內已載入的任何領域焦點樣式，維持 2px／`--focus-color`／外距 2px，不修改任一領域 CSS 檔案。未套 `.app-shell` 的獨立 States 示範頁（無領域 CSS 競爭）沿用原通用規則，行為不變。

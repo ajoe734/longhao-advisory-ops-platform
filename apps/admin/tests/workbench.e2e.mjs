@@ -57,8 +57,22 @@ try {
     assert.equal(await page.locator("[data-state]").count(), 11);
     await page.locator('[data-state="invalid"] button').click();
     assert.ok(await page.locator("#reason:focus").count());
+    // T: both "changed" actions must honor the shared control sizing (36px, 6px radius) and the
+    // compare action must render as the primary CTA (lh-btn-primary), the reapply action secondary.
+    const controlBox = box => box.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { minHeight: style.minHeight, borderRadius: style.borderRadius, background: style.backgroundColor };
+    });
+    const compareBox = await controlBox(page.locator('[data-state="changed"] button'));
+    assert.equal(compareBox.minHeight, "36px");
+    assert.equal(compareBox.borderRadius, "6px");
+    assert.equal(compareBox.background, "rgb(11, 107, 101)");
     await page.locator('[data-state="changed"] button').click();
     await page.getByText("重新套入仍有效內容").waitFor();
+    const reapplyBox = await controlBox(page.getByRole("button", { name: "重新套入仍有效內容" }));
+    assert.equal(reapplyBox.minHeight, "36px");
+    assert.equal(reapplyBox.borderRadius, "6px");
+    assert.equal(reapplyBox.background, "rgb(255, 255, 255)");
     for (const [kind, action] of Object.entries({ empty: "clear", failed: "retry", denied: "transfer",
       pending: "query", unknown: "query", terminal: "new" })) {
       const buttons = page.locator(`[data-state="${kind}"] button`);
@@ -96,10 +110,21 @@ try {
       await page.keyboard.press("Tab");
       assert.ok(await locator.evaluate(element => document.activeElement === element));
     };
+    // U: the shared focus ring (2px solid #145DAB, 2px offset) must win inside the full App over
+    // the M08/M09 feature CSS loaded by screens/research.tsx, which redeclares `:focus-visible`
+    // with a different color/width for input, button and select.
+    const assertFocusRing = async locator => assert.deepEqual(await locator.evaluate(element => {
+      const style = getComputedStyle(element);
+      return { width: style.outlineWidth, color: style.outlineColor, style: style.outlineStyle, offset: style.outlineOffset };
+    }), { width: "2px", color: "rgb(20, 93, 171)", style: "solid", offset: "2px" });
     await tabTo(search);
+    await assertFocusRing(search);
     await tabTo(filter);
+    await assertFocusRing(filter);
     await tabTo(sort);
+    await assertFocusRing(sort);
     await tabTo(page.locator(".worklist-controls button"));
+    await assertFocusRing(page.locator(".worklist-controls button"));
     await tabTo(cards.first().locator("h3 button"));
     await opener.focus();
     await tabTo(page.locator(".work-detail > section"));

@@ -17,7 +17,11 @@ test("shared recovery actions, focus, safe defaults and impact confirmation", as
   const dom = new JSDOM('<div id="root"></div>', { runScripts: "outside-only" });
   t.after(() => dom.window.close());
   const { document } = dom.window;
-  dom.window.eval((await stateBundle()).script);
+  const fixture = await stateBundle();
+  const style = document.createElement("style");
+  style.textContent = fixture.css;
+  document.head.appendChild(style);
+  dom.window.eval(fixture.script);
   await until(() => document.querySelectorAll("[data-state]").length === 11);
   const state = kind => document.querySelector('[data-state="' + kind + '"]');
   assert.equal(state("loading").getAttribute("aria-busy"), "true");
@@ -26,6 +30,10 @@ test("shared recovery actions, focus, safe defaults and impact confirmation", as
   state("invalid").querySelector("button").click();
   assert.equal(document.activeElement.id, "reason");
   assert.equal(state("changed").querySelectorAll("button").length, 1);
+  // T: the comparison panel must share the shared `worklist-state` sizing/style rule and
+  // mark the compare action as primary (lh-btn-primary), matching every other state panel.
+  assert.ok(state("changed").classList.contains("worklist-state"), "changed panel lost shared worklist-state sizing");
+  assert.ok(state("changed").querySelector("button").classList.contains("primary"), "compare action is not the primary CTA");
   state("changed").querySelector("button").click();
   await until(() => state("changed").textContent.includes("期限已變更"));
   state("changed").querySelectorAll("button")[1].click();
@@ -362,6 +370,10 @@ async function catalogConflict(t, action, allowed) {
   find(".catalog-actions button").click();
   await until(() => button("比較差異"));
   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
+  // T: catalog/research screens render this panel outside `.workbench`, so the shared sizing
+  // rule must match via `worklist-state` alone; the compare action is the primary CTA.
+  assert.ok(find('[data-state="changed"]').classList.contains("worklist-state"));
+  assert.ok(button("比較差異").classList.contains("primary"));
   assert.equal(button("重新套入仍有效內容"), undefined);
   button("比較差異").click();
   await until(() => find('[data-state="changed"] dl'));
