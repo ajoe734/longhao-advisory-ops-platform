@@ -1,6 +1,6 @@
-import { useCallback, useMemo, useState } from "react";
-import { ResearchApi } from "./api";
-import type { Artifact, Revision, Workspace } from "./api";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { ResearchApi, ResearchProblem } from "./api";
+import type { Artifact, Revision, Snapshot, Workspace } from "./api";
 import { PublicationScopeForm, ReviewForm, UploadForm } from "./ResearchForms";
 import { dispositionLabels, errorText, reviewLabels, stateLabels, time, useWorkspace } from "./view";
 import "./styles.css";
@@ -14,10 +14,24 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
   const [downloadError, setDownloadError] = useState("");
   const load = useCallback((signal: AbortSignal) => api.get(version, base, signal), [api, version, base, tick]);
   const result = useWorkspace(load);
-  function reload(message: string) {
+  // The screen keys this workbench by case and actor. Keep the native file input
+  // mounted within that boundary across reads, including a failed refresh.
+  const [uploadBase, setUploadBase] = useState<Snapshot | null>(null);
+  const snapshot = result.state === "ready" ? result.snapshot : null;
+  const denied = result.state === "error" && result.error instanceof ResearchProblem
+    && [401, 403, 404].includes(result.error.status);
+  const canKeepDraft = !denied && (!snapshot || snapshot.value.allowed_upload);
+  const current = snapshot && (!snapshot.value.report ||
+    snapshot.value.selected_version_id === snapshot.value.report.current_version_id) ? snapshot : null;
+  useEffect(() => {
+    if (!canKeepDraft) setUploadBase(null);
+    else if (current) setUploadBase((previous) => previous ?? current);
+  }, [canKeepDraft, current]);
+
+  function reload(message: string, compareFrom = "") {
     setNotice(message);
     setVersion("");
-    setBase("");
+    setBase(compareFrom);
     setTick((value) => value + 1);
   }
 
@@ -88,7 +102,17 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
           </label>}
           <Difference comparison={workspace.comparison} />
         </section>}
-        {workspace.allowed_upload && (!workspace.report || selected?.id === workspace.report.current_version_id) && <UploadForm key={etag} api={api} workspace={workspace} etag={etag} onChanged={reload} />}
+      </>;
+    })()}
+    {canKeepDraft && uploadBase && <div hidden={!current}>
+      <UploadForm api={api} workspace={uploadBase.value} etag={uploadBase.etag}
+        comparison={{ current, reload: (assetId) => reload("", assetId), accept: setUploadBase }}
+        onChanged={(message) => { setUploadBase(null); reload(message); }} />
+    </div>}
+    {snapshot && (() => {
+      const { value: workspace, etag } = snapshot;
+      const selected = workspace.versions.find((row) => row.id === workspace.selected_version_id);
+      return <>
         {selected && workspace.allowed_reviews.length > 0 &&
           <ReviewForm key={`${selected.id}:${selected.version}`} api={api} version={selected}
             types={workspace.allowed_reviews} onChanged={reload} />}
