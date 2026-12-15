@@ -75,6 +75,8 @@ class Change:
     checker_id: str | None = None
     decided_at: datetime | None = None
     decision_reason: str | None = None
+    # Tenant projection only. Older snapshots have no ordering within a tick.
+    approval_order: int = 0
 
     def project(self) -> dict[str, Any]:
         return {
@@ -91,7 +93,7 @@ class Change:
 class StaffState:
     employment: str = "active"
     roles: set[str] = field(default_factory=set)
-    appointed_at: datetime | None = None
+    appointment: Change | None = None
     credentials: dict[str, datetime] = field(default_factory=dict)
     training: dict[str, datetime] = field(default_factory=dict)
     reviewed_until: datetime | None = None

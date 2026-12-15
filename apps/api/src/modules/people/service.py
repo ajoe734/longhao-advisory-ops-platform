@@ -131,6 +131,9 @@ class PeopleService:
             now = self.clock()
             if decision == "approve":
                 self._validate_approval(projection, change, now)
+                # The repository serializes decisions for this tenant. Proposal
+                # order and random UUIDs cannot break ties between approvals.
+                change.approval_order = 1 + max(item.approval_order for item in projection.changes.values())
             change.state = "approved" if decision == "approve" else "returned"
             change.checker_id = actor
             change.decided_at = now
@@ -257,13 +260,20 @@ class PeopleService:
         origin = self._role_state(projection, change.tenant, details["delegator_id"], now, delegate=False)
         if SIGNING_ROLE not in origin.effective_roles:
             return False
+        def existed_at_approval(source: Change) -> bool:
+            if change.decided_at is None:
+                return True  # Currently deciding, only live sources are considered.
+            effective = self._effective_at(source)
+            if effective == change.decided_at:
+                return source.approval_order < change.approval_order
+            return effective < change.decided_at
+
         # Rehire, transfer or a new grant cannot revive an earlier delegation.
-        approved_at = change.decided_at or now
         if SIGNING_ROLE in origin.roles:
-            return origin.appointed_at is None or origin.appointed_at <= approved_at
+            return origin.appointment is None or existed_at_approval(origin.appointment)
         end = timestamp(details["valid_until"], "valid_until")
         return any(
-            self._covers(grant, details.get("resource_id")) and self._effective_at(grant) <= approved_at
+            self._covers(grant, details.get("resource_id")) and existed_at_approval(grant)
             and timestamp(grant.details["valid_until"], "valid_until") >= end
             for grant in origin.grants.values()
         )
@@ -281,7 +291,9 @@ class PeopleService:
         state = StaffState(roles=set(roles if base_roles is None else roles & base_roles))
         relevant = (change for change in self._staff_changes(projection, actor) if change.state == "approved"
                     and self._effective_at(change) <= now)
-        current = sorted(relevant, key=lambda item: (self._effective_at(item), item.decided_at, item.id))
+        current = sorted(relevant, key=lambda item: (
+            self._effective_at(item), item.decided_at, item.approval_order, item.id,
+        ))
         for change in current:
             payload = change.details
             if change.kind in {"hire", "transfer", "departure"}:
@@ -289,7 +301,7 @@ class PeopleService:
                     continue
                 state.employment = "departed" if change.kind == "departure" else "active"
                 state.roles = set(payload.get("roles", []))
-                state.appointed_at = self._effective_at(change)
+                state.appointment = change
                 state.grants.clear()
                 state.delegations.clear()
                 state.reviewed_until = None
