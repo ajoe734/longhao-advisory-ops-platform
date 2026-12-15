@@ -1085,6 +1085,92 @@ def test_consumer_refund_confirmation_matches_by_originating_payment_not_just_sh
     assert snapshot.cases[(TENANT, case_b["id"])].linked_refund_id == refund_b
 
 
+def test_consumer_holds_back_a_refund_link_when_a_wired_port_reports_a_different_owner(m13, agent):
+    """Codex five-review finding 3 (remaining): finance.refund_confirmed's
+    own payload has no customer_id, so matching by a shared contract_id/
+    payment_id string alone could link the same refund to two different
+    customers' cases that happen to share that contract/payment data entry.
+    Omitting customer_id from the event must not be read as "cannot
+    conflict, link it" -- once a RefundOutcomePort is wired, the consumer
+    must use its owner() query the same way the manual resolve path's
+    _pending_refund_block already does, and hold back (not link) any
+    candidate whose own customer does not match the refund's actual
+    owner."""
+    service = m13["service"]
+    consumer = M13EventConsumer(m13["repository"])
+    refund_outcomes = FakeRefundOutcomes()
+    consumer.refund_outcomes = refund_outcomes
+    contract_id = str(uuid4())
+    payment_id = str(uuid4())
+    case_a = create_case(
+        service, agent, "consumer-owner-a-create-001",
+        category="refund", customer_id=CUSTOMER_ID, contract_id=contract_id, payment_id=payment_id,
+    ).data
+    case_b = create_case(
+        service, agent, "consumer-owner-b-create-001",
+        category="refund", customer_id=CUSTOMER_ID_TWO, contract_id=contract_id, payment_id=payment_id,
+    ).data
+
+    refund_id = str(uuid4())
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract_id, payment_id)
+    payload = {
+        "refund_id": refund_id, "contract_id": contract_id, "original_payment_id": payment_id,
+        "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
+    }
+    envelope = {
+        "event_id": str(uuid4()), "event_type": "finance.refund_confirmed", "schema_version": "1.0.0", "tenant_id": TENANT,
+        "producer": "M14", "aggregate_type": "refund", "aggregate_id": refund_id, "aggregate_version": 1,
+        "sequence_no": 1, "occurred_at": wire_time(NOW), "emitted_at": wire_time(NOW),
+        "correlation_id": str(uuid4()), "causation_id": None, "idempotency_key": "consumer-owner-event-001",
+        "classification": "customer_confidential", "payload_sha256": canonical_hash(payload), "payload": payload,
+    }
+    result = consumer.consume(envelope)
+    assert result.result_code == "refund_link_confirmed:1"
+
+    snapshot = m13["repository"].snapshot()
+    assert snapshot.cases[(TENANT, case_a["id"])].linked_refund_id == refund_id
+    assert snapshot.cases[(TENANT, case_b["id"])].linked_refund_id is None
+
+
+def test_consumer_links_both_candidates_when_no_ownership_port_is_wired(m13, agent):
+    """No RefundOutcomePort wired (e.g. the production module registration
+    this card's write_scope excludes) keeps the prior contract/payment-only
+    match unchanged -- this is an explicit, documented limitation of running
+    without the port, not a silent new restriction."""
+    service = m13["service"]
+    consumer = M13EventConsumer(m13["repository"])
+    assert consumer.refund_outcomes is None
+    contract_id = str(uuid4())
+    payment_id = str(uuid4())
+    case_a = create_case(
+        service, agent, "consumer-noport-a-create-001",
+        category="refund", customer_id=CUSTOMER_ID, contract_id=contract_id, payment_id=payment_id,
+    ).data
+    case_b = create_case(
+        service, agent, "consumer-noport-b-create-001",
+        category="refund", customer_id=CUSTOMER_ID_TWO, contract_id=contract_id, payment_id=payment_id,
+    ).data
+
+    refund_id = str(uuid4())
+    payload = {
+        "refund_id": refund_id, "contract_id": contract_id, "original_payment_id": payment_id,
+        "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
+    }
+    envelope = {
+        "event_id": str(uuid4()), "event_type": "finance.refund_confirmed", "schema_version": "1.0.0", "tenant_id": TENANT,
+        "producer": "M14", "aggregate_type": "refund", "aggregate_id": refund_id, "aggregate_version": 1,
+        "sequence_no": 1, "occurred_at": wire_time(NOW), "emitted_at": wire_time(NOW),
+        "correlation_id": str(uuid4()), "causation_id": None, "idempotency_key": "consumer-noport-event-001",
+        "classification": "customer_confidential", "payload_sha256": canonical_hash(payload), "payload": payload,
+    }
+    result = consumer.consume(envelope)
+    assert result.result_code == "refund_link_confirmed:2"
+
+    snapshot = m13["repository"].snapshot()
+    assert snapshot.cases[(TENANT, case_a["id"])].linked_refund_id == refund_id
+    assert snapshot.cases[(TENANT, case_b["id"])].linked_refund_id == refund_id
+
+
 # ---- a receipt only clears the unknown-result block when it actually matches
 
 def test_resolve_allowed_after_a_delayed_receipt_matches_the_dead_lettered_attempt(m13, agent, agent_two, messaging_adapter):

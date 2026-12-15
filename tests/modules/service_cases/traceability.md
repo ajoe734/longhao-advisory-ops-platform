@@ -222,3 +222,33 @@ write_scopes 已擴充納入 `operations.tsx`、`domain.py`、`repository.py`、
 `tests/e2e/ux4_uat/windows/test_manual_scenarios.py` 的 `manual` fixture（`build_fixture("manual")`）與 `test_scenario_fixture.py` 的 `desktop` 結構完全相同，但該檔不在本卡 `write_scopes`，本輪未動。該檔若套用與 `test_scenario_fixture.py` 完全相同的 `_log_outbound_notice_before_resolution` 包法（同樣不改 `serve-workbench.py`），即可比照解除其 11 項 setup error；或由持有 `serve-workbench.py` 寫入權的 FOUNDATION 直接在種子迴圈的 `resolution` 呼叫前補一筆 `POST {route}/interactions`（`direction=outbound`，`content_asset_id=notice.asset_id`）並以其後 `GET {route}` 的新 ETag 送 resolution——兩者皆可在不放寬 `_notice_evidence_block` 的前提下讓 14 項全部消除。請 Supervisor 核對後擇一授權範圍（建議：比照本輪手法擴充 `write_scopes` 納入 `tests/e2e/ux4_uat/windows/test_manual_scenarios.py`，風險最小、不觸共用檔）。
 
 本輪不涉及五審 #2／#3／#5／#6（已在上節記錄具體未解原因與範圍限制），亦未變更 `api/openapi.yaml`／`events/schemas/*`／`database/migrations/*`。
+
+## UX5-SERVICE-DEV：CI 真正失敗案例確認（候選 `2e4f053` 遠端 run）與五審 #3 consumer 子項續修
+
+`2e4f053` push 後觸發的 hosted CI（`run 49584882362`／job `152686014182`，Specification and
+database verification）於 2026-12-15T16:48:48Z 完成，結果 `30 passed, 11 errors`，與本機重現
+完全一致：殘留 11 項 setup error 全數在 `tests/e2e/ux4_uat/windows/test_manual_scenarios.py`
+（`serve-workbench.py` 同一根因，檔案在本卡 write_scope 外），非新的程式碼缺陷；確認上一輪
+記錄的定位正確。待 Supervisor 核定 write_scope 擴充或 FOUNDATION 補種子前，本輪不重複同一
+手法（避免與 FOUNDATION 之後的 `operations.tsx` 交付重疊修改共用 fixture 以外的檔案）。
+
+等待期間，續修五審 #3「consumer 自動連結路徑無法比對 customer」一項（上一輪記錄之未解限制，
+非 write_scope 外阻擋，可獨立驗證）：`finance.refund_confirmed` 的事件 payload 本身缺
+`customer_id`，但不代表 consumer 端無法核對——`ports.py` 既有 `RefundOutcomePort.owner()`
+已回傳 `(customer_id, contract_id, payment_id)`，manual resolve 路徑（`_pending_refund_block`）
+已使用它核對歸屬；consumer 端此前完全未呼叫此唯讀 port。
+
+| Finding（五審 #3 殘留子項） | 已修復 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- | --- |
+| consumer 的 `finance.refund_confirmed` 分支只核對事件 payload 自帶的 `contract_id`/`original_payment_id`，不比對客戶；兩案件共用相同 `contract_id`/`payment_id`（不同客戶）時，同一退款事件會把兩案件都連到同一筆退款，`refund_link_confirmed:2` | 是 | `workers/tasks/service_cases/consumer.py`：`M13EventConsumer.__init__` 新增可選 `refund_outcomes: RefundOutcomePort \| None = None`（未傳入時維持舊行為不變，呼應 `service.py` 的 `refund_outcomes` 既有可選設計、production `plugin.py` 不在 write_scope 維持 `None`）；`_apply` 的 `finance.refund_confirmed` 分支在比對 `contract_id`/`payment_id`/`linked_refund_id` 之後，若 port 已回報該退款的 owner 且與候選案件自己的 `(customer_id, contract_id, payment_id)` 不符，該候選案件被跳過（保留待查，不連結），呼應 `_pending_refund_block` 同一條「缺漏或矛盾即保留待查」規則 | 舊：兩案件（`CUSTOMER_ID`／`CUSTOMER_ID_TWO`）共用同一 `contract_id`/`payment_id` 時，一筆退款事件使 `refund_link_confirmed:2`，兩案件皆被連結（即使其中一案件明顯不是該退款真正的客戶）。新：僅真正歸屬的案件被連結（`refund_link_confirmed:1`），另一案件 `linked_refund_id` 維持 `None`；未指定 port 時（如現行 production module registration）維持舊行為不變，非新限制 | `tests/modules/service_cases/test_ux5_closure_evidence.py` 新增 `test_consumer_holds_back_a_refund_link_when_a_wired_port_reports_a_different_owner`、`test_consumer_links_both_candidates_when_no_ownership_port_is_wired`；`source /tmp/claude2-ux5-service-dev-venv/bin/activate && PYTHONPATH=apps/api/src:. python3 -B -m pytest -p no:cacheprovider tests/modules/service_cases qa/test_ux_v4_service.py qa/test_ui_registry.py -q` → exit 0，**109 passed**（107 既有 + 2 新增）；同參數加 `tests/e2e/ux4_uat` → **139 passed, 2 warnings, 11 errors**（137 既有 + 2 新增，11 errors 為上述 write_scope 外同根因，無新增）；`node --test tests/modules/service_cases/ux5-closure-evidence.test.mjs` → **18 passed**（未變動，本輪未改任何 TSX/TS/mjs 檔）；`node --test apps/admin/tests/*.test.mjs` → **101 passed**，無回歸；`cd apps/admin && npm run build`（`tsc -b && vite build`）：通過（僅既有 chunk-size 警告） | production `plugin.py` 的 `M13EventConsumer(repository)` 呼叫未傳入 `refund_outcomes`（該檔不在 write_scope），故此檢核目前只在測試／未來串接真實 finance_control adapter 時生效，production consumer 路徑的保護仍待 UX5-SERVICE 原卡接線；若同契約/原款的兩案件恰好也共用同一客戶（罕見但非不可能的資料輸入重複），仍可能同時被連結，此為既有「以歸屬核對」設計的已知邊界，非本輪新增限制 |
+
+### 本輪整體回歸
+
+- `source /tmp/claude2-ux5-service-dev-venv/bin/activate && PYTHONPATH=apps/api/src:. python3 -B -m pytest -p no:cacheprovider tests/modules/service_cases qa/test_ux_v4_service.py qa/test_ui_registry.py tests/e2e/ux4_uat -q`：exit 0，**139 passed, 2 warnings, 11 errors**（11 errors 同根因、write_scope 外，未新增亦未消除）。
+- `node --test tests/modules/service_cases/ux5-closure-evidence.test.mjs`：**18 passed**，未變動。
+- `node --test apps/admin/tests/*.test.mjs`：**101 passed**，無回歸（本 worktree 先前 `node_modules` 缺 `jsdom` 等套件、`dist/` 未建置，先 `npm install` 補齊、`npm run build` 建置後才能執行，未啟動 dev server／browser，未違反 VM 限制）。
+- `cd apps/admin && npm run build`：通過（僅既有 chunk-size 警告）。
+- `git diff --check`：無空白字元錯誤。
+- 未變更 `api/openapi.yaml`／`events/schemas/*`／`database/migrations/*`；`consumer.py` 新增建構子參數為向下相容的可選參數（預設 `None`），`plugin.py`（write_scope 外）現有呼叫不受影響。
+- 五審 #1（已於 `350a6c1`／`2e4f053` 收斂）、#2（`billing→finance/invoice_copy_only` 子項）、#4（write_scope 外阻擋）、#5、#6 維持前述已記錄之未解原因，本輪未動；殘留 11 項 `test_manual_scenarios.py` setup error 的 write_scope 擴充或 FOUNDATION 種子修復待 Supervisor 核定，本輪未重複處理。
+- 未跑 PG、真實 finance_control／messaging provider、完整瀏覽器驗收；外部接線、成本與日程仍由 UX5-SERVICE 原卡續接。

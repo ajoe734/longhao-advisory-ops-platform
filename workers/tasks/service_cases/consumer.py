@@ -16,6 +16,7 @@ from modules.service_cases.domain import (
     new_id,
     utc_now,
 )
+from modules.service_cases.ports import RefundOutcomePort
 from modules.service_cases.repository import InMemoryRepository, StoreState
 
 
@@ -43,8 +44,21 @@ class ConsumeResult:
 
 
 class M13EventConsumer:
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: InMemoryRepository, refund_outcomes: RefundOutcomePort | None = None) -> None:
         self.repository = repository
+        # Optional: the same read-only finance_control ownership query
+        # service.py's _pending_refund_block uses on the manual resolve
+        # path. finance.refund_confirmed's own payload has no customer_id
+        # (events/schemas/finance.refund_confirmed.v1.schema.json is not in
+        # this card's write_scope), so that absence must not be read as
+        # "cannot conflict, link it" -- when a port is wired, a candidate
+        # case whose own (customer_id, contract_id, payment_id) does not
+        # match the refund's actual owner is held back rather than linked,
+        # the same "缺漏或矛盾即保留待查" rule the manual path enforces. No
+        # port wired (e.g. the production module registration this card's
+        # write_scope excludes) keeps the prior contract/payment-only match,
+        # unchanged.
+        self.refund_outcomes = refund_outcomes
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
@@ -155,17 +169,21 @@ class M13EventConsumer:
             # here too, so a second, unrelated confirmed refund on the same
             # contract can never silently overwrite the first case's still
             # relevant refund attribution.
+            owner = self.refund_outcomes.owner(tenant_id, payload["refund_id"]) if self.refund_outcomes else None
             changed = 0
             for (tenant, _), case in state.cases.items():
-                if (
+                if not (
                     tenant == tenant_id and case.contract_id == payload["contract_id"]
                     and case.payment_id and case.payment_id == payload["original_payment_id"]
                     and case.linked_refund_id in (None, payload["refund_id"])
                 ):
-                    case.linked_refund_id = payload["refund_id"]
-                    case.version += 1
-                    case.updated_at = utc_now()
-                    changed += 1
+                    continue
+                if owner is not None and owner != (case.customer_id, case.contract_id, case.payment_id):
+                    continue
+                case.linked_refund_id = payload["refund_id"]
+                case.version += 1
+                case.updated_at = utc_now()
+                changed += 1
             return f"refund_link_confirmed:{changed}"
 
         raise ValidationError("event type is not consumed by M13", code="unsupported_event_type")
