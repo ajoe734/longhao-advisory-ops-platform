@@ -121,12 +121,17 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       : Promise.resolve({ kind: "empty", message: "請由工作佇列選擇一筆案件。" }),
     { kind: "loading" }, [api, id],
   );
-  // Only a validated read committed to this mount may raise the comparison
-  // threshold. This covers initial loads, retries and manual rereads alike.
+  // Commit version hints only from live reads. A GET 412 can raise the
+  // comparison floor, but cannot supply a snapshot for confirmation.
   useLayoutEffect(() => {
-    if (!recovery || (state.kind !== "ready" && state.kind !== "stale")) return;
-    const { version } = state.value;
-    if (Number.isSafeInteger(version) && version > (recovery.currentVersion ?? 0)) {
+    if (!recovery) return;
+    let version: number | null | undefined;
+    if (state.kind === "ready" || state.kind === "stale") version = state.value.version;
+    else if (recovery.kind === "conflict") {
+      if (state.kind === "error" && state.problem.status === 412) version = state.problem.current_version;
+      if (state.kind === "conflict") version = state.currentVersion;
+    }
+    if (typeof version === "number" && Number.isSafeInteger(version) && version > (recovery.currentVersion ?? 0)) {
       remember({ ...recovery, currentVersion: version });
     }
   }, [state, recovery, remember]);
@@ -146,9 +151,13 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
       }
     } catch (failure) {
-      const reason = failedState<AmlCaseInvestigation>(failure);
-      if (reason.kind === "denied") setState(reason);
-      else setError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
+      const reason = recovery.kind === "conflict" ? failedState(failure, recovery.value) : failedState(failure);
+      if (reason.kind === "denied") return setState(reason);
+      if (reason.kind === "conflict" && recovery.kind === "conflict") {
+        const known = Math.max(reason.currentVersion ?? 0, recovery.currentVersion ?? 0);
+        setState({ ...recovery, currentVersion: known > recovery.value.version ? known : null });
+      }
+      setError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
         : "重讀案件失敗，原請求仍待查。請稍後再查。");
     } finally {
       setPending(false);

@@ -701,28 +701,31 @@ test("decision replay with a bodyless 412 keeps the highest pending read across 
   assert.equal(ui.evidencePosts().length, 1);
 });
 
-test("a late conflict read from an unmounted route cannot advance the live comparison", async t => {
-  const late = Promise.withResolvers();
-  let reads = 0;
-  const ui = await mount(t, req => {
-    if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
-    if (req.method === "POST") return Response.json({ current_version: 4 }, { status: 412 });
-    if (++reads === 2) return late.promise;
-    return Response.json(baseCase("case-1", { version: reads === 1 ? 3 : 4 }));
+for (const status of [200, 412]) {
+  test(`a late conflict read (${status}) from an unmounted route cannot advance the live comparison`, async t => {
+    const late = Promise.withResolvers();
+    let reads = 0;
+    const ui = await mount(t, req => {
+      if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+      if (req.method === "POST") return Response.json({ current_version: 4 }, { status: 412 });
+      if (++reads === 2) return late.promise;
+      return Response.json(baseCase("case-1", { version: reads === 1 ? 3 : 4 }));
+    });
+    await submitInvestigation(ui);
+    await until(() => ui.button("重載並檢視差異"));
+    ui.window.location.hash = "/aml/cases/case-2";
+    await until(() => ui.text().includes("案件 case-2"));
+    ui.window.location.hash = "/aml/cases/case-1";
+    await until(() => reads === 2);
+    await returnToCase(ui);
+    late.resolve(status === 412 ? Response.json({ current_version: 9 }, { status })
+      : Response.json(baseCase("case-1", { version: 9 })));
+    await delay(20);
+    await returnToCase(ui);
+    assert.match(ui.text(), /原送出版本 3，目前版本 4/);
+    assert.ok(ui.button("確認差異並使用新版"));
   });
-  await submitInvestigation(ui);
-  await until(() => ui.button("重載並檢視差異"));
-  ui.window.location.hash = "/aml/cases/case-2";
-  await until(() => ui.text().includes("案件 case-2"));
-  ui.window.location.hash = "/aml/cases/case-1";
-  await until(() => reads === 2);
-  await returnToCase(ui);
-  late.resolve(Response.json(baseCase("case-1", { version: 9 })));
-  await delay(20);
-  await returnToCase(ui);
-  assert.match(ui.text(), /原送出版本 3，目前版本 4/);
-  assert.ok(ui.button("確認差異並使用新版"));
-});
+}
 
 for (const mode of ["investigation", "decision", "denied re-entry", "resolved"]) {
   test(`receipt authority after reread: ${mode}`, async t => {
