@@ -25,8 +25,8 @@ type Economics = Envelope & {
   currency: string | null; policy_state: string; close_state: string | null; state: string; gaps: string[];
   consolidated: Record<string, Amount>; chains: Chain[];
   cost_totals: Record<string, Amount>; total_cost: Amount; contribution: Amount;
-  entries: { kind: string; chain: string | null; amount: string; source: Source }[];
-  allocations: { category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
+  entries: { currency: string; kind: string; chain: string | null; amount: string; source: Source }[];
+  allocations: { currency: string; category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
 };
 type Load<T> = { kind: "loading" } | { kind: "error"; forbidden: boolean; message: string } | { kind: "ready"; value: T };
 
@@ -57,7 +57,23 @@ function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
-type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals";
+type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals" | "allocationGap" | "currencyGap";
+
+function traceable(source: Source) {
+  return Boolean(source.id.trim() && source.version.trim());
+}
+
+// Verify the supplied evidence only. Never derive a replacement cost or contribution.
+function validAllocation(row: Economics["allocations"][number]) {
+  if (!traceable(row.source) || !isAmount(row.source_cost) || Number(row.source_cost) < 0 ||
+      !row.shares.length || new Set(row.shares.map(s => s.chain)).size !== row.shares.length) return false;
+  return row.shares.every(s => Object.hasOwn(chainLabels, s.chain) && Number.isSafeInteger(s.weight) &&
+    s.weight > 0 && isAmount(s.amount) && Number(s.amount) >= 0);
+}
+
+function ledgerCurrencyMatches(data: Economics) {
+  return data.currency === "TWD" && data.entries.every(row => row.currency === data.currency);
+}
 
 function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
   if (!authorized) return "unchecked";
@@ -65,9 +81,17 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
   if (result.kind === "error") return result.forbidden ? "restricted" : "failed";
   // A revenue gap also nulls cost totals. Allocations still identify the cost categories.
   const data = result.value;
-  if (Object.keys(costLabels).some(category => !data.allocations.some(row => row.category === category)) ||
-      data.allocations.some(row => !isAmount(row.source_cost) || row.shares.some(share => !isAmount(share.amount)))) {
-    return "missing";
+  if (!ledgerCurrencyMatches(data) || data.allocations.some(row => row.currency !== data.currency)) return "currencyGap";
+  if (!data.allocations.every(validAllocation)) return "allocationGap";
+  for (const category of Object.keys(costLabels)) {
+    const rows = data.allocations.filter(row => row.category === category);
+    if (!rows.length) return "missing";
+    // A chain may legitimately have no share of a category (e.g. zero online labor).
+    for (const chain of data.chains) {
+      const cost = chain.costs[category];
+      if (isAmount(cost) && Number(cost) !== 0 &&
+          !rows.some(row => row.shares.some(s => s.chain === chain.id && Number(s.amount) > 0))) return "allocationGap";
+    }
   }
   // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
   return data.state === "complete" && Object.keys(costLabels).some(key => !isAmount(data.cost_totals[key]))
@@ -122,6 +146,7 @@ function completenessNote(state: string, unit?: Metric["unit"]): string | null {
 
 const labels: Record<string, string> = {
   complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
+  allocationGap: "不可計算（分攤來源或分鏈依據不完整）", currencyGap: "不可計算（幣別缺漏或與新臺幣口徑不符）",
   missing: "不可計算（成本缺類）", failed: "成本核對失敗", checking: "成本待核對", pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
 };
 const flowLabels: Record<string, string> = {
@@ -294,11 +319,12 @@ function MetricRows({ data, costs, onSelect }: {
 function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>; costs: CostCheck; onRetry: () => void }) {
   if (result.kind !== "ready") return <Status result={result} onRetry={onRetry} />;
   const data = result.value;
-  const state = costs === "complete" || costs === "incompleteTotals" ? data.state : "missing";
+  const state = costs === "complete" || costs === "incompleteTotals" ? data.state : costs;
+  const ledgerVerified = ledgerCurrencyMatches(data);
   // Zero revenue still requires a ledger entry for that chain. Never infer or recompute amounts.
   function hasRecognition(id: string) {
     const entries = data.entries.filter(row => row.kind === "recognized" && row.chain === id);
-    return entries.length > 0 && entries.every(row => isAmount(row.amount) && row.source.id.trim() && row.source.version.trim());
+    return entries.length > 0 && entries.every(row => isAmount(row.amount) && traceable(row.source));
   }
   function contribution(total: Amount, categories: Record<string, Amount>, income: Amount | undefined, sourced: boolean, value: Amount) {
     if (state !== "complete" || !isAmount(total) || !isAmount(value) || !isAmount(income) || !sourced ||
@@ -321,8 +347,8 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
         {data.chains.map((chain) => <th scope="col" key={chain.id}>{chainLabels[chain.id]}</th>)}</tr></thead>
       <tbody>
         {Object.entries(flowLabels).map(([key, label]) => <tr key={key}>
-          <th scope="row">{label}</th><td>{amount(data.consolidated[key])}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{amount(chain.flows[key])}</td>)}
+          <th scope="row">{label}</th><td>{amount(ledgerVerified ? data.consolidated[key] : null)}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(ledgerVerified ? chain.flows[key] : null)}</td>)}
         </tr>)}
         {Object.entries(costLabels).map(([key, label]) => <tr key={key}>
           <th scope="row">{label}</th><td>{amount(trusted(state, data.cost_totals[key]))}</td>
@@ -336,12 +362,12 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>
       {data.entries.length === 0 ? <p>沒有可用財務紀錄。</p> : <ul>{data.entries.map((entry) => <li key={entry.kind + entry.source.id}>
-        {flowLabels[entry.kind]} {entry.chain ? chainLabels[entry.chain] : "待歸屬"} {amount(entry.amount)} · <SourceRef source={entry.source} />
+        {flowLabels[entry.kind]} {entry.chain ? chainLabels[entry.chain] : "待歸屬"} {amount(entry.amount)} {entry.currency.trim() || "幣別待確認"} · <SourceRef source={entry.source} />
       </li>)}</ul>}
       {data.allocations.map((allocation) => <section key={allocation.source.id}>
-        <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)}</h4>
+        <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)} {allocation.currency.trim() || "幣別待確認"}</h4>
         <SourceRef source={allocation.source} />
-        <ul>{allocation.shares.map((share) => <li key={share.chain}>{chainLabels[share.chain]}：{amount(share.amount)}，權重 {share.weight}</li>)}</ul>
+        <ul>{allocation.shares.map((share, index) => <li key={index}>{chainLabels[share.chain]}：{amount(share.amount)}，權重 {share.weight}</li>)}</ul>
       </section>)}
     </details>
   </section>;
