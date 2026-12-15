@@ -82,11 +82,13 @@ export function MergeReview({ state, onDecision, onReload }: {
   useLayoutEffect(() => {
     if (!inScope || !review || outcome?.kind !== "idle") return;
     const sent = awaitingConfirmation.get(review);
-    if (!sent || receipt.row === sent.receipt || receipt.row.id !== sent.receipt.id) return;
+    if (!sent) return;
     // Customer360Screen catches errors. Both 412 and success yield "reload",
-    // but only success refreshes the registration as well as the case.
+    // but only success refreshes the registration as well as the case. Consume
+    // this check once so a later manual lookup cannot turn a 412 into success.
     awaitingConfirmation.delete(review);
-    if (merge.version <= sent.version || draftKey(receipt.row.customer_id, merge, sent.version) !== sent.draft
+    if (receipt.row === sent.receipt || receipt.row.id !== sent.receipt.id
+        || merge.version <= sent.version || draftKey(receipt.row.customer_id, merge, sent.version) !== sent.draft
         || !merge.reviewer_id || merge.reviewer_id === merge.proposer_id) return;
     if (sent.choice === "approve" ? merge.status === "applied" || merge.status === "approved" : merge.status === "rejected") {
       drafts?.delete(sent.draft);
