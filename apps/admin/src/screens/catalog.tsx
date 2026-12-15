@@ -62,7 +62,7 @@ export function PortfolioCatalogScreen({ fetcher }: ScreenProps) {
         <dt>來源摘要</dt><dd>{conflict.before.source_snapshot_sha256} → {conflict.now.source_snapshot_sha256}</dd>
         <dt>風險等級</dt><dd>{conflict.before.risk_level} → {conflict.now.risk_level}</dd>
       </dl>} />
-    <button type="button" onClick={() => { setConflict(undefined); reload(); }}>重新載入並核對新版</button>
+    <button type="button" className="worklist-reload" onClick={() => { setConflict(undefined); reload(); }}>重新載入並核對新版</button>
   </>;
   return <><ActionError error={error} /><CatalogWorkbench state={state} onReview={review} onReload={reload} /></>;
 }
