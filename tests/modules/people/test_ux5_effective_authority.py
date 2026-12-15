@@ -141,7 +141,7 @@ def test_existing_assignment_does_not_extend_authority(people, cause):
     approved(seed, "grant", grant)
     credential = qualified_proxy(seed, credential_until=end if cause == "proxy_qualification" else later)
     approved(seed, "delegate", {**grant, "delegator_id": seed.actor(SIGNER),
-                               "valid_until": iso(end if cause == "delegate" else later)}, subject=PROXY)
+                               "valid_until": iso(end if cause in {"grant", "delegate"} else later)}, subject=PROXY)
     if cause in {"departure", "revoke"}:
         approved(seed, cause, {} if cause == "departure" else {"role": ROLE}, effective=end)
 
@@ -162,12 +162,30 @@ def test_existing_assignment_does_not_extend_authority(people, cause):
         request_signature(seed, version, {**content, "credential_id": credential}, etag, actor=PROXY, expected=(403,))
         assert work(seed, SUPERVISOR, version)["assignee_id"] == seed.actor(PROXY)
 
-    if cause == "revoke":
-        # A fresh direct grant to the origin does not approve the old proxy again.
-        at(runtime, seed, end + TICK)
-        approved(seed, "grant", grant)
-        assert ROLE in runtime.authenticator.authenticate(origin).roles
-        assert ROLE not in runtime.authenticator.authenticate(token).roles
+
+def test_regrant_does_not_revive_an_old_delegation(people):
+    runtime, seed = people
+    version, content, _ = frozen_report(seed)
+    end = seed.now + timedelta(minutes=5)
+    grant = scope(version, end + timedelta(hours=1))
+    signing_ready(seed, content["credential_id"])
+    approved(seed, "grant", grant)
+    qualified_proxy(seed)
+    delegation = {**grant, "delegator_id": seed.actor(SIGNER)}
+    approved(seed, "delegate", delegation, subject=PROXY)
+    approved(seed, "revoke", {"role": ROLE}, effective=end)
+    token = identity_request(PROXY)
+    at(runtime, seed, end - TICK)
+    assert ROLE in runtime.authenticator.authenticate(token).roles
+    at(runtime, seed, end)
+    assert ROLE not in runtime.authenticator.authenticate(token).roles
+    at(runtime, seed, end + TICK)
+    approved(seed, "grant", grant)
+    assert ROLE in runtime.authenticator.authenticate(identity_request(SIGNER)).roles
+    assert ROLE not in runtime.authenticator.authenticate(token).roles
+    at(runtime, seed, end + 2 * TICK)
+    approved(seed, "delegate", delegation, subject=PROXY)
+    assert work(seed, PROXY, version)["signing_block"] is None
 
 
 def test_departure_precedes_handover_and_successor_uses_own_credential(people):
