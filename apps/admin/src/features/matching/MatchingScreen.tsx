@@ -122,6 +122,18 @@ function canClarify(view: MatchingView) {
     && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
 }
 
+function recovery(attempt: Attempt, view: MatchingView | null) {
+  if (!view || view.version <= attempt.version) return attempt.kind;
+  if (attempt.kind === "changed") return "compare";
+  // Member choices advance the CAS version too. Only reconcile against the
+  // requested effect, without attributing a newer run to the original caller.
+  if ((view.evaluation_version ?? 0) > (attempt.evaluation ?? 0)) {
+    return attempt.action === "evaluate" ? "observed" : "compare";
+  }
+  return attempt.action === "request_clarification" && view.evaluation_version === attempt.evaluation
+    && view.clarification_requested ? "observed" : "unknown";
+}
+
 function reference(response: Response) {
   return response.headers.get("X-Correlation-Id") ?? `HTTP ${response.status}`;
 }
@@ -129,7 +141,9 @@ function reference(response: Response) {
 async function readView(response: Response): Promise<MatchingView> {
   const data: MatchingView = await response.json();
   if (response.status !== 200 || !Number.isSafeInteger(data?.version) || data.version < 1
-    || !(data.state in labels) || typeof data.stale !== "boolean"
+    || !Object.hasOwn(labels, data.state) || typeof data.stale !== "boolean"
+    || typeof data.clarification_requested !== "boolean"
+    || !(data.evaluation_version === null || Number.isSafeInteger(data.evaluation_version) && data.evaluation_version > 0)
     || !Array.isArray(data.candidates) || !Array.isArray(data.history)) throw new Error("INVALID_MATCHING_VIEW");
   return data;
 }
@@ -154,18 +168,19 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
   const view = page?.kind === "ready" ? page.view : null;
   const requestedRun = page?.run ?? null;
   const attempt = page && requestedRun === null ? attempts.get(page.endpoint) : undefined;
-  const newer = attempt && view && view.version > attempt.version;
-  // A member choice also advances version. It does not prove staff evaluation or clarification.
-  const observed = newer && attempt.kind === "unknown" && (attempt.action === "evaluate"
-    ? (view.evaluation_version ?? 0) > (attempt.evaluation ?? 0)
-    : view.evaluation_version === attempt.evaluation && view.clarification_requested);
-  const locked = !!attempt && !observed;
+  const status = attempt && recovery(attempt, view);
+  const editable = view && requestedRun === null && (!attempt || status === "observed");
+  const allowed = {
+    evaluate: editable && (status !== "observed" || view.stale),
+    request_clarification: editable && canClarify(view),
+  };
 
   async function load(endpoint: string, run: number | null = null) {
     const signal = begin();
     const target = { endpoint, run };
-    const previous = page?.kind === "ready" && page.endpoint === endpoint && page.run === run
-      ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` } : undefined;
+    const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
+      : page.kind === "ready" ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` }
+      : page.kind === "failed" ? page.previous : undefined;
     setPage({ ...target, kind: "loading" });
     try {
       const response = await fetcher(endpoint + (run === null ? "" : `?evaluation_version=${run}`), { signal });
@@ -192,9 +207,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
   }
 
   async function command(action: Action) {
-    if (page?.kind !== "ready" || page.run !== null || locked || active.current?.signal.aborted) return;
+    if (page?.kind !== "ready" || !allowed[action] || attempts.get(page.endpoint) !== attempt) return;
     const { endpoint, view } = page;
-    if (action === "request_clarification" ? !canClarify(view) : observed && !view.stale) return;
     const signal = begin();
     const request: Attempt = {
       kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
@@ -218,7 +232,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         setPage({ endpoint, run: null, kind: "denied", reference: reference(response) });
         return;
       } else if ([400, 409, 422, 428, 429].includes(response.status)) {
-        attempts.delete(endpoint);
+        if (attempt) attempts.set(endpoint, attempt);
+        else attempts.delete(endpoint);
         setPage({ ...page, error: `請核對資料後再操作（${reference(response)}）` });
         return;
       } else if (response.ok) {
@@ -249,16 +264,17 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
     {page?.kind === "denied" && <StatePanel kind="denied" title="無權限或找不到評估" reference={page.reference} />}
     {page?.kind === "failed" && <StatePanel kind="failed" title="暫時無法評估" reference={page.reference}
       previous={page.previous} retry={refresh} />}
-    {checking && attempt && !newer && (attempt.kind === "unknown"
+    {(checking || page?.kind === "failed") && attempt && (status === "changed" || status === "unknown") && (status === "unknown"
       ? <StatePanel kind="unknown" request={attempt.key} sent={timestamp(attempt.sent)} owner="適合度授權人員"
-          last={page.kind === "ready" ? timestamp(page.at) : "尚未查詢"} query={refresh}
+          last={page.kind === "ready" ? timestamp(page.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
+          query={checking ? refresh : undefined}
           guidance={`${attempt.action === "evaluate" ? "重新評估" : "請求釐清"}送出時為版本 ${attempt.version}，請查詢目前評估。`} />
       : <p role="alert">匹配版本衝突（412），送出版本 {attempt.version}。請重新整理並核對新版。參考代碼 {attempt.reference}</p>)}
-    {checking && (!attempt || newer || attempt.kind === "changed") && <button onClick={refresh}>重新整理</button>}
+    {checking && status !== "unknown" && <button onClick={refresh}>重新整理</button>}
     {page?.kind === "ready" && view && <>
       <ActionError error={page.error ?? null} />
-      {observed && <p role="status">{attempt.action === "evaluate" ? "已查到較新的評估" : "本次評估已登記釐清"}，無需重送。</p>}
-      {newer && !observed && <StatePanel kind="changed" viewed={String(attempt.version)} current={String(view.version)}
+      {attempt && status === "observed" && <p role="status">{attempt.action === "evaluate" ? "已查到較新的評估" : "本次評估已登記釐清"}，無需重送。</p>}
+      {attempt && status === "compare" && <StatePanel kind="changed" viewed={String(attempt.version)} current={String(view.version)}
         differences={<>
           <p>{attempt.kind === "changed" ? `版本衝突（412）· ${attempt.reference}` : "原請求結果未知，資料版本已變更。"}
             原評估 {attempt.evaluation ?? "尚未建立"} → {summary(view)} · {view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
@@ -275,8 +291,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
       {view.evaluated_at && <p>評估 {view.evaluation_version} · {timestamp(view.evaluated_at)} · {view.rule_version}</p>}
       {view.assessment_ref && <p>適合度評估 {view.assessment_ref} · Profile 版本 {view.profile_version}</p>}
       {requestedRun === null && <div className="actions">
-        <button disabled={locked || !!observed && !view.stale} onClick={() => void command("evaluate")}>重新評估</button>
-        <button disabled={locked || !canClarify(view)} onClick={() => void command("request_clarification")}>請求釐清</button>
+        <button disabled={!allowed.evaluate} onClick={() => void command("evaluate")}>重新評估</button>
+        <button disabled={!allowed.request_clarification} onClick={() => void command("request_clarification")}>請求釐清</button>
       </div>}
       {view.clarification_requested && <p>已登記釐清，補齊來源後可重新評估。</p>}
       {view.candidates.length > 0 && <table>

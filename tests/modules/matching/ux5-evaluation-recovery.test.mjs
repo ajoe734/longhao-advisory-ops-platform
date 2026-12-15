@@ -16,6 +16,7 @@ const [bundle] = await build({
 });
 const script = bundle.output.find(item => item.type === "chunk").code;
 const customer = "00000000-0000-0000-0000-00000000000a";
+const other = "00000000-0000-0000-0000-00000000000b";
 const path = id => `/api/v1/customers/${id}/portfolio-matching`;
 const view = {
   version: 4, evaluation_version: 2, evaluated_at: "2026-12-12T02:20:00Z",
@@ -23,6 +24,8 @@ const view = {
   rule_version: "rule-1", profile_version: "profile-1", assessment_ref: customer,
   cohort: null, declined: false, handoff_id: null, candidates: [], history: [],
 };
+const run = { evaluated_at: view.evaluated_at, evaluation_version: 1, rule_version: "history-1", state: "no_match" };
+const problem = status => new Response(null, { status, headers: { "X-Correlation-Id": "request-" + status } });
 
 async function until(check) {
   for (let i = 0; i < 200; i++) {
@@ -43,7 +46,9 @@ async function mount(t, respond) {
   const requests = [];
   window.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
-    if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor] });
+    if (url === "/internal/platform/dev-identities") return Response.json({ items: [
+      actor, { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
+    ] });
     const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body, signal: init.signal };
     requests.push(request);
     return respond(request);
@@ -52,7 +57,8 @@ async function mount(t, respond) {
   const panel = () => window.document.querySelector('[aria-labelledby="matching-title"]');
   await until(panel);
   const find = selector => panel().querySelector(selector);
-  const button = label => [...panel().querySelectorAll("button")].find(node => node.textContent === label);
+  const button = label => [...panel().querySelectorAll("button")].find(node =>
+    typeof label === "string" ? node.textContent === label : label.test(node.textContent));
   const lookup = (id = customer) => {
     const field = find("input");
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, id);
@@ -60,13 +66,14 @@ async function mount(t, respond) {
     button("查詢").click();
   };
   lookup();
-  return { panel, button, find, lookup, requests };
+  return { window, panel, button, find, lookup, requests, text: () => panel().textContent,
+    posts: () => requests.filter(r => r.method === "POST") };
 }
 
 test("lost evaluation response after commit: repeated lookup and retry cannot create a second command", async t => {
   let current = { ...view, stale: true, reason: "evaluation_stale" };
   const committed = new Set();
-  const { button, find, lookup, requests } = await mount(t, request => {
+  const { button, find, lookup, requests, text } = await mount(t, request => {
     if (request.method === "GET") return Response.json(current);
     committed.add(request.headers.get("Idempotency-Key"));
     current = { ...view, version: 5, evaluation_version: 3, profile_version: "profile-2" };
@@ -76,14 +83,142 @@ test("lost evaluation response after commit: repeated lookup and retry cannot cr
   button("重新評估").click();
   await until(() => find('[data-state="unknown"]') || find(".action-error"));
   lookup();
-  await until(() => find("p") && !button("重新整理")?.disabled && requests.length >= 3);
-  button("重新評估")?.click();
+  await until(() => text().includes("profile-2"));
+  button("重新評估").click();
   await delay(20);
   assert.equal(committed.size, 1, "a new key would record another evaluation command");
   assert.deepEqual(requests.map(r => [r.method, r.url]), [
     ["GET", path(customer)], ["POST", path(customer) + "/evaluations"], ["GET", path(customer)],
   ]);
   assert.equal(requests[1].headers.get("If-Match"), '"4"');
+  assert.match(requests[1].headers.get("Idempotency-Key"), /^portfolio-matching:[a-f0-9-]+$/);
   assert.equal(requests[1].headers.get("Authorization"), "synthetic-reviewer");
   assert.deepEqual(JSON.parse(requests[1].body), { action: "evaluate" });
+  assert.match(text(), /已查到較新的評估/);
+  assert.ok(button("重新評估").disabled);
+});
+
+test("unknown clarification survives failed reads, denied access, customer and history changes", async t => {
+  let current = { ...view, history: [run] };
+  const { button, find, text, lookup, posts, requests } = await mount(t, ({ method, url }) => {
+    if (method === "POST") return problem(503);
+    if (url === path(other)) return Response.json({ ...view, profile_version: "other-profile" });
+    if (url.endsWith("?evaluation_version=1")) return Response.json({
+      ...view, ...run, history: [run], version: 5, clarification_requested: true,
+    });
+    return typeof current === "number" ? problem(current) : Response.json(current);
+  });
+  await until(() => button("請求釐清"));
+  button("請求釐清").click();
+  await until(() => button("查詢原筆"));
+  const key = posts()[0].headers.get("Idempotency-Key");
+  assert.deepEqual(JSON.parse(posts()[0].body), { action: "request_clarification" });
+  assert.ok(text().includes(key));
+  current = 503;
+  button("查詢原筆").click();
+  await until(() => find('[data-state="failed"]'));
+  assert.equal(requests.at(-1).url, path(customer));
+  assert.ok(!button("重新評估"));
+  current = 403;
+  button("重新載入").click();
+  await until(() => find('[data-state="denied"]'));
+  assert.ok(!text().includes(key) && !text().includes("profile-1"));
+  lookup(other);
+  await until(() => text().includes("other-profile"));
+  assert.ok(!button("請求釐清").disabled && !text().includes(key));
+  current = { ...view, history: [run] };
+  lookup(customer.toUpperCase());
+  await until(() => button("查詢原筆"));
+  assert.ok(text().includes(key));
+  assert.ok(button("重新評估").disabled && button("請求釐清").disabled);
+  button(/^第 1 次/).click();
+  await until(() => text().includes("歷史評估"));
+  assert.ok(!button("重新評估") && !button("請求釐清") && !button("查詢原筆"));
+  button("回目前版本").click();
+  await until(() => button("查詢原筆"));
+  assert.ok(text().includes(key));
+  current = { ...view, version: 5, clarification_requested: true };
+  button("查詢原筆").click();
+  await until(() => text().includes("已登記釐清"));
+  assert.equal(requests.at(-1).url, path(customer));
+  assert.ok(!button("查詢原筆") && button("請求釐清").disabled);
+  assert.equal(posts().length, 1);
+});
+
+test("unreadable success and unrelated version increments cannot prove a new evaluation", async t => {
+  let current = view;
+  const { button, posts, text } = await mount(t, ({ method }) =>
+    method === "POST" ? new Response("{") : Response.json(current));
+  await until(() => button("重新評估"));
+  button("重新評估").click();
+  await until(() => button("查詢原筆"));
+  button("查詢原筆").click();
+  await until(() => text().includes("profile-1"));
+  assert.ok(button("重新評估").disabled);
+  current = { ...view, version: 5, clarification_requested: true, profile_version: "same-evaluation" };
+  button("查詢原筆").click();
+  await until(() => text().includes("same-evaluation"));
+  assert.doesNotMatch(text(), /已查到較新的評估/);
+  assert.ok(button("查詢原筆") && button("重新評估").disabled);
+  assert.equal(posts().length, 1);
+});
+
+test("412 retains the rejected version through read failures and requires comparison and a fresh intent", async t => {
+  let current = view;
+  const { button, find, posts, text, requests } = await mount(t, request => {
+    if (request.method === "GET") return current ? Response.json(current) : problem(502);
+    if (request.headers.get("If-Match") === '"4"') return problem(412);
+    return Response.json({ ...current, version: 9, evaluation_version: 4, stale: false, profile_version: "after-review" });
+  });
+  await until(() => button("重新評估"));
+  button("重新評估").click();
+  await until(() => text().includes("request-412"));
+  assert.match(text(), /版本衝突.*版本 4/);
+  assert.ok(!button("重新評估") && !button("請求釐清"));
+  current = null;
+  button("重新整理").click();
+  await until(() => find('[data-state="failed"]'));
+  assert.match(text(), /request-412/);
+  current = view;
+  button("重新載入").click();
+  await until(() => button("重新評估"));
+  assert.ok(button("重新評估").disabled && !button("比較差異"));
+  current = { ...view, version: 8, evaluation_version: 3, stale: true, reason: "evaluation_stale" };
+  button("重新整理").click();
+  await until(() => button("比較差異"));
+  assert.match(text(), /您看的版本 4.*目前版本 8/);
+  assert.ok(button("重新評估").disabled && !button("已核對最新版本"));
+  button("比較差異").click();
+  await until(() => button("已核對最新版本"));
+  assert.match(text(), /request-412.*原評估 2.*評估 3/);
+  assert.ok(button("重新評估").disabled);
+  button("已核對最新版本").click();
+  await until(() => !button("重新評估").disabled);
+  assert.equal(posts().length, 1);
+  assert.ok(button("請求釐清").disabled);
+  button("重新評估").click();
+  await until(() => text().includes("after-review"));
+  assert.deepEqual(posts().map(r => r.headers.get("If-Match")), ['"4"', '"8"']);
+  assert.notEqual(posts()[0].headers.get("Idempotency-Key"), posts()[1].headers.get("Idempotency-Key"));
+  assert.ok(requests.filter(r => r.method === "GET").every(r => r.url === path(customer)));
+});
+
+test("a 412 on clarification cannot override the latest decision", async t => {
+  let current = view;
+  const { button, posts, text } = await mount(t, ({ method }) => {
+    if (method === "GET") return Response.json(current);
+    current = { ...view, version: 5, clarification_requested: true };
+    return problem(412);
+  });
+  await until(() => button("請求釐清"));
+  button("請求釐清").click();
+  await until(() => text().includes("request-412"));
+  button("重新整理").click();
+  await until(() => button("比較差異"));
+  button("比較差異").click();
+  await until(() => button("已核對最新版本"));
+  button("已核對最新版本").click();
+  await until(() => !button("比較差異"));
+  assert.ok(button("請求釐清").disabled);
+  assert.equal(posts().length, 1);
 });
