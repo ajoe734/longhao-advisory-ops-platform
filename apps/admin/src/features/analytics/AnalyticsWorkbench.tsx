@@ -4,7 +4,8 @@ import "./analytics.css";
 type Mode = "module_data" | "mock_reconciliation";
 type Amount = string | null;
 type Filters = { period_start: string; period_end: string; mode: Mode };
-type Envelope = { period: { start: string; end: string; timezone: string; as_of: string }; metric_version: string };
+type Period = { start: string; end: string; timezone: string; as_of: string };
+type Envelope = { period: Period; mode: Mode; metric_version: string };
 type Summary = { state: string; value: Amount; numerator: Amount; denominator: Amount; observations: number | null; pending: number | null; gaps: string[] };
 type Metric = Summary & {
   id: string; title: string; source: string; formula: string; denominator_label: string;
@@ -14,7 +15,8 @@ type Metric = Summary & {
 type Metrics = Envelope & { metrics: Metric[]; can_view_economics: boolean };
 type Source = { module: string; resource: string; id: string; at: string; version: string; link: string | null };
 type Selection = { metric: Metric; group?: string; offset: number };
-type RecordPage = {
+type RecordPage = Envelope & {
+  metric: string; source_version: string;
   records: { id: string; at: string; numerator: Amount; denominator: Amount; group: string | null; state: string; sources: Source[] }[];
   gaps: string[]; total: number; next_offset: number | null;
 };
@@ -27,6 +29,32 @@ type Economics = Envelope & {
   allocations: { category: string; source_cost: string; shares: { chain: string; amount: string; weight: number }[]; source: Source }[];
 };
 type Load<T> = { kind: "loading" } | { kind: "error"; message: string } | { kind: "ready"; value: T };
+
+/** A child response is only safe to render once it is pinned to the exact snapshot (period/mode/
+ * metric_version, and for drill-downs the metric id/source_version) that the parent summary and the
+ * request itself named — a backend that silently answers for a different snapshot must be rejected
+ * rather than mixed into the current view. */
+function snapshotMismatch(
+  expected: { period_start: string; period_end: string; mode: Mode; metric_version?: string; as_of?: string },
+  actual: Envelope,
+): string | null {
+  if (actual.mode !== expected.mode || actual.period.start !== expected.period_start || actual.period.end !== expected.period_end) {
+    return "回傳資料與目前篩選不一致，請重新查詢。";
+  }
+  if (expected.metric_version !== undefined && actual.metric_version !== expected.metric_version) {
+    return "回傳資料的指標口徑版本已變更，請重新查詢。";
+  }
+  if (expected.as_of !== undefined && actual.period.as_of !== expected.as_of) {
+    return "回傳資料的快照時間與目前查詢不一致，請重新查詢。";
+  }
+  return null;
+}
+
+/** `state` is the authoritative completeness signal; a value field must never be trusted once the
+ * state says the number is unavailable, restricted or still segmented by group. */
+function trusted<T>(state: string, value: T | null): T | null {
+  return state === "complete" || state === "partial" ? value : null;
+}
 
 const labels: Record<string, string> = {
   complete: "完整", partial: "含未完成樣本", unavailable: "不可計算", restricted: "權限不足", segmented: "依分層呈現",
@@ -63,7 +91,7 @@ function apiPath(path: string, filters: Filters, options: Record<string, string>
   return "/api/v1/analytics/" + path + "?" + new URLSearchParams({ ...filters, ...options });
 }
 
-function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number): Load<T> {
+function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: number, validate?: (value: T) => string | null): Load<T> {
   const [result, setResult] = useState<{ path: string; fetcher: typeof fetch; retry: number; state: Load<T> }>();
   useEffect(() => {
     if (path === null) return;
@@ -75,6 +103,8 @@ function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: numb
         const body = await response.json();
         if (!response.ok) throw new Error(response.status === 403 ? "目前身分無權查看此資料。"
           : typeof body.detail === "string" ? body.detail : "無法載入經營分析。");
+        const mismatch = validate?.(body as T);
+        if (mismatch) throw new Error(mismatch);
         if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "ready", value: body as T } });
       } catch (error) {
         if (!request.signal.aborted) setResult({ path: requestPath, fetcher, retry, state: { kind: "error",
@@ -103,14 +133,18 @@ function SourceRef({ source }: { source: Source }) {
     {" · "}{time.format(new Date(source.at))}{" · "}{source.version}</>;
 }
 
-function DrillRecords({ fetcher, filters, at, selected, onSelect }: {
-  fetcher: typeof fetch; filters: Filters; at: string; selected: Selection; onSelect: (selection: Selection | null) => void;
+function DrillRecords({ fetcher, filters, envelope, selected, onSelect }: {
+  fetcher: typeof fetch; filters: Filters; envelope: Envelope; selected: Selection; onSelect: (selection: Selection | null) => void;
 }) {
   const [retry, setRetry] = useState(0);
-  const options: Record<string, string> = { as_of: at, offset: String(selected.offset) };
+  const options: Record<string, string> = { as_of: envelope.period.as_of, offset: String(selected.offset) };
   if (selected.group) options.group = selected.group;
   const query = apiPath("metrics/" + encodeURIComponent(selected.metric.id) + "/records", filters, options);
-  const result = useAnalytics<RecordPage>(fetcher, query, retry);
+  const result = useAnalytics<RecordPage>(fetcher, query, retry, (value) =>
+    snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode,
+      metric_version: envelope.metric_version, as_of: envelope.period.as_of }, value)
+    ?? (value.metric !== selected.metric.id || value.source_version !== selected.metric.source_version
+      ? "回傳資料的來源版本與目前指標不一致，請重新查詢。" : null));
   return <section className="analytics-drill" aria-label="指標來源紀錄">
     <h4>{selected.metric.title}來源紀錄{selected.group && " · " + selected.group}</h4>
     <button type="button" onClick={() => onSelect(null)}>收合來源紀錄</button>
@@ -144,10 +178,10 @@ function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: S
     <tbody>{data.metrics.map((metric) => <tr key={metric.id}>
       <th scope="row"><strong>{metric.title}</strong><small>{metric.formula}</small></th>
       <td>
-        <strong>{metric.value === null ? labels[metric.state] : amount(metric.value, metric.unit)}</strong>
+        <strong>{trusted(metric.state, metric.value) === null ? labels[metric.state] : amount(metric.value, metric.unit)}</strong>
         {metric.observations !== null && <small>分母：{metric.denominator_label} {amount(metric.denominator)} · 觀測 {metric.observations} · 待結果 {metric.pending}</small>}
         {metric.groups.length > 0 && <ul>{metric.groups.map((group) => <li key={group.key}>
-          {group.key} · {group.value === null ? labels[group.state] : amount(group.value, metric.unit)}
+          {group.key} · {trusted(group.state, group.value) === null ? labels[group.state] : amount(group.value, metric.unit)}
           {" · "}分母 {amount(group.denominator)}
           <Gaps gaps={group.gaps} />
           {metric.can_drill && <> <button type="button" onClick={() => onSelect({ metric, group: group.key, offset: 0 })}>查看分層來源</button></>}
@@ -161,9 +195,11 @@ function MetricRows({ data, onSelect }: { data: Metrics; onSelect: (selection: S
   </table></div>;
 }
 
-function ServiceEconomics({ fetcher, filters, at }: { fetcher: typeof fetch; filters: Filters; at: string }) {
+function ServiceEconomics({ fetcher, filters, envelope }: { fetcher: typeof fetch; filters: Filters; envelope: Envelope }) {
   const [retry, setRetry] = useState(0);
-  const result = useAnalytics<Economics>(fetcher, apiPath("service-economics", filters, { as_of: at }), retry);
+  const result = useAnalytics<Economics>(fetcher, apiPath("service-economics", filters, { as_of: envelope.period.as_of }), retry, (value) =>
+    snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode,
+      metric_version: envelope.metric_version, as_of: envelope.period.as_of }, value));
   if (result.kind !== "ready") return <Status result={result} onRetry={() => setRetry(retry + 1)} />;
   const data = result.value;
   return <section className="analytics-economics">
@@ -179,10 +215,13 @@ function ServiceEconomics({ fetcher, filters, at }: { fetcher: typeof fetch; fil
           {data.chains.map((chain) => <td key={chain.id}>{amount(chain.flows[key])}</td>)}
         </tr>)}
         {Object.entries(costLabels).map(([key, label]) => <tr key={key}>
-          <th scope="row">{label}</th><td>{amount(data.cost_totals[key])}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.costs[key])}</td>)}
+          <th scope="row">{label}</th><td>{amount(trusted(data.state, data.cost_totals[key]))}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(data.state, chain.costs[key]))}</td>)}
         </tr>)}
-        <tr><th scope="row">總服務成本</th><td>{amount(data.total_cost)}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.total_cost)}</td>)}</tr>
-        <tr><th scope="row">服務貢獻</th><td>{amount(data.contribution)}</td>{data.chains.map((chain) => <td key={chain.id}>{amount(chain.contribution)}</td>)}</tr>
+        <tr><th scope="row">總服務成本</th><td>{amount(trusted(data.state, data.total_cost))}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(data.state, chain.total_cost))}</td>)}</tr>
+        <tr><th scope="row">服務貢獻</th><td>{amount(trusted(data.state, data.contribution))}</td>
+          {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(data.state, chain.contribution))}</td>)}</tr>
       </tbody>
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>
@@ -203,7 +242,8 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
   const [filters, setFilters] = useState(draft);
   const [retry, setRetry] = useState(0);
   const [selection, setSelection] = useState<Selection | null>(null);
-  const result = useAnalytics<Metrics>(fetcher, apiPath("metrics", filters), retry);
+  const result = useAnalytics<Metrics>(fetcher, apiPath("metrics", filters), retry, (value) =>
+    snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode }, value));
   function submit(event: FormEvent) {
     event.preventDefault();
     setSelection(null);
@@ -230,8 +270,10 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
       <p>{result.value.period.start} 至 {result.value.period.end}（不含） · {result.value.period.timezone}
         {" · "}快照 {time.format(new Date(result.value.period.as_of))} · 指標口徑 {result.value.metric_version}</p>
       <MetricRows data={result.value} onSelect={setSelection} />
-      {selection && <DrillRecords fetcher={fetcher} filters={filters} selected={selection} at={result.value.period.as_of} onSelect={setSelection} />}
-      {result.value.can_view_economics && <ServiceEconomics fetcher={fetcher} filters={filters} at={result.value.period.as_of} />}
+      {selection && <DrillRecords fetcher={fetcher} filters={filters} selected={selection}
+        envelope={{ period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version }} onSelect={setSelection} />}
+      {result.value.can_view_economics && <ServiceEconomics fetcher={fetcher} filters={filters}
+        envelope={{ period: result.value.period, mode: result.value.mode, metric_version: result.value.metric_version }} />}
     </>}
   </section>;
 }
