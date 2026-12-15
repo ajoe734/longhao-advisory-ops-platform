@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
 import type { AdoptionStatus, DecisionReference, Purpose, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
@@ -63,9 +63,10 @@ type Outcome =
   | { kind: "unknown" };
 
 // A command's own definitive rejection (never applied) can be told apart from a
-// lost/ambiguous outcome; 429 is a transport-level throttle that may have been
-// applied before or after the throttle decision, so -- like a network failure --
-// it must never be treated as proof the command did not take effect.
+// lost/ambiguous outcome; 429 (throttled) and 408 (transport timeout) may each
+// have been applied before or after the ambiguous signal reached the client,
+// so -- like a network failure -- neither may ever be treated as proof the
+// command did not take effect.
 //
 // There is deliberately no GET-based inference of "did this command's effect
 // land" anywhere in this module. The workspace's aggregate version, and even
@@ -86,7 +87,7 @@ async function send(api: MemberPortfolioApi, contract: string, command: Mutation
     const receipt = await api.mutate(contract, command.path, command.version, command.key, command.body);
     return { kind: "ok", version: receipt.version };
   } catch (error) {
-    if (error instanceof MemberWorkspaceError && error.status < 500 && error.status !== 429) {
+    if (error instanceof MemberWorkspaceError && error.status < 500 && error.status !== 429 && error.status !== 408) {
       return {
         kind: "conflict", status: error.status,
         message: error.status === 412 ? "工作區已更新。請確認最新版本後再送出。" : ERROR_TEXT[error.code] ?? "無法儲存，請核對輸入與使用身分。",
@@ -124,6 +125,13 @@ async function runCommand(
   setBusy(false);
   if (outcome.kind === "ok") {
     setPending(undefined);
+    // A success proves the version this command's If-Match targeted is no
+    // longer current -- any OTHER already-mounted view of this same contract
+    // (a sibling entry point, or this one before it rereads) that still shows
+    // that version must be locked until it verifiably reads a newer one. The
+    // receipt here only speaks for this command's own target version; it is
+    // not a claim about what the aggregate is now, which only a reread proves.
+    setStale(Math.max(currentStale ?? 0, command.version));
   } else if (outcome.kind === "conflict") {
     setPending(undefined);
     if (outcome.status === 412) setStale(Math.max(currentStale ?? 0, command.version));
@@ -150,24 +158,77 @@ type SessionState = {
   busyByContract: Record<string, boolean>;
 };
 
+const EMPTY_SESSION: SessionState = { pendingByContract: {}, staleByContract: {}, busyByContract: {} };
+
 // This module's own entry (`#/entitlements`) is unmounted on every in-app
 // navigation -- the shared App shell remounts the whole screen by React key on
-// any route change, even back to the identical route -- which would otherwise
-// discard pendingByContract/staleByContract/busyByContract (plain useState)
-// the moment the member or advisor clicks away and back. Keying this store by
-// the `fetcher` function identity (stable for one login session, a fresh
-// function for any new identity -- see authorizedFetch) persists registry
-// state across that remount for the same session, while a different identity
-// always starts from a fresh, empty entry: nothing to explicitly clear.
-const sessionByFetcher = new WeakMap<typeof fetch, SessionState>();
+// any route change, even back to the identical route. A command already in
+// flight when that happens keeps running regardless (it belongs to the fetch
+// promise, not to any React component instance), and must still be able to
+// settle pending/stale/busy for whichever instance is live WHEN it settles --
+// including a brand-new instance that only mounted after the command started.
+// A plain useState snapshot copied once at mount time cannot do that: a
+// mutation performed later by a since-unmounted instance's own `set*` closure
+// updates this shared object, but a useState copy taken once has no way to
+// learn about it. Exposing this as a proper external store (subscribe +
+// snapshot, for useSyncExternalStore) instead means every mutation -- no
+// matter which instance's closure performed it -- notifies every currently
+// *subscribed* (i.e. currently mounted) instance, not just whichever instance
+// happened to originate it.
+class ContractSession {
+  private state: SessionState = EMPTY_SESSION;
+  private listeners = new Set<() => void>();
 
-function sessionFor(fetcher: typeof fetch): SessionState {
-  let state = sessionByFetcher.get(fetcher);
-  if (!state) {
-    state = { pendingByContract: {}, staleByContract: {}, busyByContract: {} };
-    sessionByFetcher.set(fetcher, state);
+  snapshot = (): SessionState => this.state;
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private patch(updater: (state: SessionState) => SessionState) {
+    this.state = updater(this.state);
+    this.listeners.forEach((listener) => listener());
   }
-  return state;
+
+  setPending(contractId: string, command: Mutation | undefined) {
+    this.patch((prev) => {
+      const next = { ...prev.pendingByContract };
+      if (command) next[contractId] = command; else delete next[contractId];
+      return { ...prev, pendingByContract: next };
+    });
+  }
+
+  setStale(contractId: string, version: number | undefined) {
+    this.patch((prev) => {
+      const next = { ...prev.staleByContract };
+      if (version !== undefined) next[contractId] = version; else delete next[contractId];
+      return { ...prev, staleByContract: next };
+    });
+  }
+
+  setBusy(contractId: string, busy: boolean) {
+    this.patch((prev) => {
+      const next = { ...prev.busyByContract };
+      if (busy) next[contractId] = true; else delete next[contractId];
+      return { ...prev, busyByContract: next };
+    });
+  }
+}
+
+// Keyed by the `fetcher` function identity (stable for one login session, a
+// fresh function for any new identity -- see authorizedFetch): persists
+// registry state across a full-screen remount for the same session, while a
+// different identity always starts from a fresh, empty entry: nothing to
+// explicitly clear.
+const sessionByFetcher = new WeakMap<typeof fetch, ContractSession>();
+
+function sessionFor(fetcher: typeof fetch): ContractSession {
+  let session = sessionByFetcher.get(fetcher);
+  if (!session) {
+    session = new ContractSession();
+    sessionByFetcher.set(fetcher, session);
+  }
+  return session;
 }
 
 export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: typeof fetch; showWithdrawal: boolean }) {
@@ -185,35 +246,23 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   // unmounts on in-app navigation -- and is shared by both entry points, since
   // they can both mutate the very same authorization for the same contract.
   const session = useMemo(() => sessionFor(fetcher), [fetcher]);
-  const [pendingByContract, setPendingByContractState] = useState(() => session.pendingByContract);
-  const [staleByContract, setStaleByContractState] = useState(() => session.staleByContract);
-  const [busyByContract, setBusyByContractState] = useState(() => session.busyByContract);
-  useEffect(() => {
-    setPendingByContractState(session.pendingByContract);
-    setStaleByContractState(session.staleByContract);
-    setBusyByContractState(session.busyByContract);
-  }, [session]);
-  const setPending = (contractId: string, command: Mutation | undefined) =>
-    setPendingByContractState((prev) => {
-      const next = { ...prev };
-      if (command) next[contractId] = command; else delete next[contractId];
-      session.pendingByContract = next;
-      return next;
-    });
-  const setStale = (contractId: string, version: number | undefined) =>
-    setStaleByContractState((prev) => {
-      const next = { ...prev };
-      if (version !== undefined) next[contractId] = version; else delete next[contractId];
-      session.staleByContract = next;
-      return next;
-    });
-  const setBusy = (contractId: string, busy: boolean) =>
-    setBusyByContractState((prev) => {
-      const next = { ...prev };
-      if (busy) next[contractId] = true; else delete next[contractId];
-      session.busyByContract = next;
-      return next;
-    });
+  const { pendingByContract, staleByContract, busyByContract } = useSyncExternalStore(session.subscribe, session.snapshot);
+  const setPending = (contractId: string, command: Mutation | undefined) => session.setPending(contractId, command);
+  const setStale = (contractId: string, version: number | undefined) => session.setStale(contractId, version);
+  const setBusy = (contractId: string, busy: boolean) => session.setBusy(contractId, busy);
+
+  // A pending command's contract need not still appear in either list -- an
+  // entitlement can be suspended (or the authorization withdrawn) after the
+  // command was submitted but before its result was known, removing the row
+  // from both the main contract list and WithdrawalPanel's own withdrawable
+  // list. Without its own entry point here, that command's resendable key
+  // would have nowhere left to be queried from at all. This never preloads
+  // the (possibly now-inaccessible) workspace detail; it only ever offers to
+  // resend the exact same stored command.
+  const visibleContractIds = page.kind === "ready" ? new Set(page.data.items.map((item) => item.contract_id)) : null;
+  const orphanedPending = visibleContractIds
+    ? Object.entries(pendingByContract).filter(([contractId]) => !visibleContractIds.has(contractId))
+    : [];
 
   useEffect(() => {
     if (!contract && page.kind === "ready" && focusedContract.current) {
@@ -231,6 +280,21 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
           setPending={(command) => setPending(contract, command)} setStale={(version) => setStale(contract, version)}
           setBusy={(busy) => setBusy(contract, busy)} />
       : <>
+        {orphanedPending.length > 0 && <section aria-labelledby="member-unresolved-heading">
+          <h2 id="member-unresolved-heading">尚待查明的命令結果</h2>
+          <ul>{orphanedPending.map(([contractId, command]) => <li key={contractId}>
+            {busyByContract[contractId]
+              ? <p role="status">契約 {contractId} 送出中，請稍候…</p>
+              : <>
+                <p role="alert">契約 {contractId}{isWithdrawal(command) ? "的撤回" : "的操作"}命令結果尚無法確認；此契約目前已不在清單中，可直接重送原請求查明。</p>
+                <button onClick={() => void runCommand(
+                  api, contractId, command,
+                  (next) => setPending(contractId, next), (version) => setStale(contractId, version),
+                  (busy) => setBusy(contractId, busy), staleByContract[contractId],
+                )}>重送原請求</button>
+              </>}
+          </li>)}</ul>
+        </section>}
         {showWithdrawal && <WithdrawalPanel api={api} onWithdrawn={refreshPage}
           pendingByContract={pendingByContract} staleByContract={staleByContract} busyByContract={busyByContract}
           setPending={setPending} setStale={setStale} setBusy={setBusy}
@@ -290,19 +354,32 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
     if (outcome.kind === "ok") {
       setSelected(undefined);
       // This receipt only proves what the command itself did, possibly in the
-      // past (an idempotent replay of an already-applied withdrawal) -- never,
-      // by itself, proof of the CURRENT authorization. A later, independent
-      // re-grant can have landed since; only the latest authorization, read
-      // fresh, may be described as the data authorization being withdrawn now.
+      // past (an idempotent replay of an already-applied withdrawal) at the
+      // version it settled at -- never, by itself, proof of the CURRENT
+      // authorization. A later, independent re-grant can have landed since;
+      // only a FRESH read, verifiably at or after this command's own settled
+      // version, may be described as the data authorization right now. A
+      // failed read, or one that comes back older than this command's own
+      // settled version (a lagging/stale snapshot, not a real rollback --
+      // versions never actually go backwards), proves nothing about the
+      // current authorization either way: it must report only this command's
+      // own historical outcome, never a guess dressed up as "撤回/未撤回".
       const current = await api.get(contractId).catch(() => undefined);
-      const stillWithdrawn = !current?.authorization || current.authorization.scopes.length === 0;
-      setMessage(stillWithdrawn
-        ? { error: false, text: `已撤回資料授權（本次命令已於版本 ${outcome.version} 生效）。` }
-        : {
+      if (!current || current.version < outcome.version) {
+        setMessage({
           error: true,
-          text: `本次撤回命令本身確實已於版本 ${outcome.version} 生效，但契約目前已有新的授權（版本 ${current?.authorization?.version ?? "未知"}）`
-            + "，資料授權目前仍為有效，並非目前已撤回。請至工作區詳情頁確認現行授權。",
+          text: `本次撤回命令本身確實已於版本 ${outcome.version} 生效，但目前無法核對現行授權是否仍維持此結果，現況待查，請重新整理後再確認。`,
         });
+      } else {
+        const stillWithdrawn = !current.authorization || current.authorization.scopes.length === 0;
+        setMessage(stillWithdrawn
+          ? { error: false, text: `已撤回資料授權（本次命令已於版本 ${outcome.version} 生效）。` }
+          : {
+            error: true,
+            text: `本次撤回命令本身確實已於版本 ${outcome.version} 生效，但契約目前已有新的授權（版本 ${current.authorization?.version ?? "未知"}）`
+              + "，資料授權目前仍為有效，並非目前已撤回。請至工作區詳情頁確認現行授權。",
+          });
+      }
       refresh();
       onWithdrawn();
     } else if (outcome.kind === "conflict") {

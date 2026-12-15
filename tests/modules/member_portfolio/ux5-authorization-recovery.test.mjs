@@ -108,7 +108,7 @@ const ok = (body) => Response.json(body);
 const failed = (code, status) => Response.json({ code }, { status });
 const lost = () => { throw new TypeError("synthetic network failure"); };
 
-async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision } = {}) {
+async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision, list } = {}) {
   const dom = new JSDOM("<main></main>");
   const { window } = dom;
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -120,10 +120,18 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
   const withdrawableQueue = queue(...(withdrawable ?? []));
   const portfolioQueue = queue(...(portfolio ?? []));
   const decisionQueue = queue(...(decision ?? []));
-  const calls = { detail: 0, authorization: 0, withdrawable: 0, portfolio: 0, decision: 0 };
+  // Most tests never need the main contract list to change: default to an
+  // always-available fixed response (not a one-shot queue item) so a "返回
+  // 契約清單"/remount-triggered reload never exhausts it. Only a test that
+  // explicitly cares what the main list contains (e.g. a contract vanishing
+  // from it) needs to pass its own queue.
+  const listQueue = list
+    ? queue(...list)
+    : () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 5, status: "active" }], next_cursor: null });
+  const calls = { detail: 0, authorization: 0, withdrawable: 0, portfolio: 0, decision: 0, list: 0 };
   const authorizationKeys = [];
   const fetcher = async (url, options = {}) => {
-    if (url === BASE) return ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 5, status: "active" }], next_cursor: null });
+    if (url === BASE) { calls.list++; return listQueue(); }
     if (url === `${BASE}/withdrawable-authorizations`) { calls.withdrawable++; return withdrawableQueue(); }
     if (url === `${BASE}/${CONTRACT}`) { calls.detail++; return detailQueue(); }
     if (url === `${BASE}/${CONTRACT}/authorization`) {
@@ -535,13 +543,19 @@ test("source-bind contention: a rebind landing with values identical to the exis
   assert.equal(button("重送原請求"), undefined, "the resend's real 412 is the definitive, authoritative result");
 });
 
-test("a submission in flight from the withdrawal entry locks WorkspaceDetail for the same contract before any result is known, not only after", async (t) => {
+test("a submission in flight from the withdrawal entry locks WorkspaceDetail for the same contract before any result is known, not only after -- and a success elsewhere must not leave WorkspaceDetail's own stale version editable", async (t) => {
   const row = { contract_id: CONTRACT, version: 7, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
   const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
   let resolveAuthorization;
-  await setupScreen(t, {
+  const { calls } = await setupScreen(t, {
     showWithdrawal: true,
-    detail: [() => ok(workspace(7))],
+    // Three reads: (1) WorkspaceDetail's initial open, (2) WithdrawalPanel's
+    // own post-success verification GET (unrelated to WorkspaceDetail's own
+    // view), (3) WorkspaceDetail's own manual reread -- confirmed FIX finding:
+    // a successful command must leave every other mounted view of the same
+    // contract's STALE version locked (not immediately editable again) until
+    // it verifiably rereads a newer one, exactly the way a 412 already does.
+    detail: [() => ok(workspace(7)), () => ok(workspace(8, WITHDRAWN)), () => ok(workspace(8, WITHDRAWN))],
     withdrawable: [() => ok(page)],
     authorization: [() => new Promise((resolve) => { resolveAuthorization = resolve; })],
   });
@@ -561,16 +575,30 @@ test("a submission in flight from the withdrawal entry locks WorkspaceDetail for
   );
 
   await act(async () => { resolveAuthorization(ok({ contract_id: CONTRACT, version: 8 })); });
-  await until(() => button("撤回資料授權") && !button("撤回資料授權").disabled, "the lock lifts once the in-flight command resolves");
+  await until(() => !find('[role="status"]')?.textContent?.includes("送出中"), "the busy lock lifts once the in-flight command resolves");
+  assert.equal(
+    button("撤回資料授權").disabled, true,
+    "the command's own target version (7) is now known-stale -- WorkspaceDetail must stay locked on its still-unrefreshed v7 view rather than allow a second submission against it",
+  );
+  await until(() => button("重新讀取最新版本"));
+
+  await click("重新讀取最新版本");
+  await until(() => calls.detail === 3);
+  // The reread shows the real effect (withdrawn -- no scopes left), so
+  // "撤回資料授權" itself no longer renders; "確認授權用途" always does.
+  await until(() => button("確認授權用途") && !button("確認授權用途").disabled, "a verifiably newer version (8) lifts the lock");
 });
 
 test("a withdrawal submitted from the list resolves consistently in WorkspaceDetail even though detail was opened for the same contract before the response arrived", async (t) => {
   const row = { contract_id: CONTRACT, version: 7, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
   const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
   let resolveAuthorization;
-  const { authorizationKeys } = await setupScreen(t, {
+  const { authorizationKeys, calls } = await setupScreen(t, {
     showWithdrawal: true,
-    detail: [() => ok(workspace(7)), () => ok(workspace(8, WITHDRAWN))],
+    // Three reads: (1) WorkspaceDetail's initial open, (2) WithdrawalPanel's own
+    // post-success verification GET (unrelated to WorkspaceDetail's own view),
+    // (3) WorkspaceDetail's own manual reread once its lock is lifted.
+    detail: [() => ok(workspace(7)), () => ok(workspace(8, WITHDRAWN)), () => ok(workspace(8, WITHDRAWN))],
     withdrawable: [() => ok(page), () => ok({ ...page, items: [] })],
     authorization: [() => new Promise((resolve) => { resolveAuthorization = resolve; })],
   });
@@ -583,7 +611,15 @@ test("a withdrawal submitted from the list resolves consistently in WorkspaceDet
   assert.ok(find('[role="status"]')?.textContent.includes("送出中"), "WorkspaceDetail, opened after the fact, must see the same in-flight lock the list entry set");
 
   await act(async () => { resolveAuthorization(ok({ contract_id: CONTRACT, version: 8 })); });
-  await until(() => button("撤回資料授權") && !button("撤回資料授權").disabled, "the lock lifts in WorkspaceDetail once the list's own in-flight command resolves");
+  await until(() => !find('[role="status"]')?.textContent?.includes("送出中"));
+  assert.equal(
+    button("撤回資料授權").disabled, true,
+    "the withdrawal succeeding from the OTHER entry point must still lock WorkspaceDetail's own stale (v7) view -- it must not silently keep showing v7's two-purpose data as current and editable",
+  );
+  await until(() => button("重新讀取最新版本"));
+  await click("重新讀取最新版本");
+  await until(() => calls.detail === 3);
+  await until(() => button("確認授權用途") && !button("確認授權用途").disabled, "the lock lifts in WorkspaceDetail once it verifiably rereads the newer (withdrawn) version");
   assert.equal(authorizationKeys.length, 1, "only the original command was ever sent -- WorkspaceDetail must not have minted a second one while it was locked");
 });
 
@@ -724,4 +760,153 @@ test("a different identity (a fresh fetcher) does not inherit a previous identit
     button("撤回資料授權").disabled, false,
     "a different identity's fetcher must not inherit the previous identity's 412 floor for the same contract id",
   );
+});
+
+// --- Fourth-round findings: a success elsewhere must lock a sibling entry's
+// stale view (not just a 412); the shared registry must notify a currently
+// mounted instance even when the command that settles it was started by one
+// that has since unmounted; a follow-up check of the CURRENT authorization
+// must stay honestly unresolved (never a bare guess) when it fails or comes
+// back stale; an unresolved command must stay queryable even once its
+// contract disappears from every list; and a transport timeout (408) must
+// never be treated as a definitive rejection, distinctly from a real 412. ---
+
+test("a command that settles only AFTER a full-screen remount (not before, not after it was explicitly awaited) still reaches the newly mounted instance -- the registry must notify whoever is currently subscribed, not just whoever started the command", async (t) => {
+  let resolveAuthorization;
+  const { calls, remount } = await setupScreen(t, {
+    detail: [() => ok(workspace(5)), () => ok(workspace(5)), () => ok(workspace(6, WITHDRAWN))],
+    authorization: [() => new Promise((resolve) => { resolveAuthorization = resolve; })],
+  });
+  await openWorkspaceDetail();
+  await click("撤回資料授權"); // fires the POST; stays unresolved across the remount below
+
+  // Full navigation away and back while the command is STILL in flight -- the
+  // old MemberPortfolioScreen/WorkspaceDetail instances are unmounted, their
+  // `set*` closures are the only ones bound to this specific command, and the
+  // promise they are awaiting belongs to the fetch call, not to them.
+  await remount();
+  await openWorkspaceDetail();
+  await until(() => calls.detail === 2);
+  assert.ok(
+    find('[role="status"]')?.textContent.includes("送出中"),
+    "the still in-flight command must still read as busy in the newly mounted instance",
+  );
+
+  // The response finally arrives now, settled by the ORIGINAL (already
+  // unmounted) instance's closures. A registry that only copies a snapshot
+  // once at mount time has no way to tell the CURRENTLY mounted instance;
+  // only a live subscription does.
+  await act(async () => { resolveAuthorization(ok({ contract_id: CONTRACT, version: 6 })); });
+  await until(
+    () => !find('[role="status"]')?.textContent?.includes("送出中"),
+    "a command settling after the remount must still reach the currently mounted instance -- it must not stay stuck showing 送出中 forever",
+  );
+  assert.ok(
+    button("重新讀取最新版本"),
+    "the success is known (and its target version is now a stale floor) even though it settled in a since-unmounted instance -- not silently dropped",
+  );
+
+  await click("重新讀取最新版本");
+  await until(() => calls.detail === 3);
+  await until(() => button("確認授權用途") && !button("確認授權用途").disabled);
+});
+
+test("a withdrawal's resend receipt is reported even when the follow-up check of the CURRENT authorization itself fails -- never asserted as currently withdrawn without a successful, fresh-enough check", async (t) => {
+  const row = { contract_id: CONTRACT, version: 2, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
+  const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
+  const { calls } = await setupScreen(t, {
+    showWithdrawal: true,
+    detail: [lost], // the resend's own follow-up verification GET fails
+    withdrawable: [() => ok(page), () => ok(page)],
+    authorization: [lost, () => ok({ contract_id: CONTRACT, version: 3 })],
+  });
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認撤回結果"));
+
+  await click("確認撤回資料授權");
+  await until(() => calls.detail === 1, "the resend's own receipt must still trigger a fresh check against the latest authorization");
+  assert.match(find('[role="alert"]').textContent, /版本 3/, "the command's own settled version is still reported");
+  assert.doesNotMatch(
+    find('[role="status"]')?.textContent ?? "", /已撤回資料授權/,
+    "a failed verification read must never be reported as a status message confirming the data authorization is currently withdrawn",
+  );
+  assert.equal(button("確認撤回資料授權"), undefined, "the resend's receipt was itself definitive -- it must not be left resendable as if still pending");
+});
+
+test("a withdrawal's resend receipt is reported even when the follow-up check returns a stale (older) snapshot than this command's own settled version -- never asserted as currently withdrawn without a fresh enough read", async (t) => {
+  const row = { contract_id: CONTRACT, version: 2, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
+  const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
+  const { calls } = await setupScreen(t, {
+    showWithdrawal: true,
+    // A workspace read lagging behind this command's own settled version (3)
+    // -- e.g. a read replica that has not caught up yet. Scopes empty here
+    // would otherwise look exactly like "still withdrawn", but this snapshot
+    // predates the resend's own receipt and proves nothing either way.
+    detail: [() => ok(workspace(2, { ...AUTHORIZED, version: 1 }))],
+    withdrawable: [() => ok(page), () => ok(page)],
+    authorization: [lost, () => ok({ contract_id: CONTRACT, version: 3 })],
+  });
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認撤回結果"));
+
+  await click("確認撤回資料授權");
+  await until(() => calls.detail === 1);
+  assert.match(find('[role="alert"]').textContent, /版本 3/, "the command's own settled version is still reported");
+  assert.doesNotMatch(
+    find('[role="status"]')?.textContent ?? "", /已撤回資料授權/,
+    "a read that lags behind this command's own settled version must never be trusted to assert the current authorization is withdrawn",
+  );
+});
+
+test("a withdrawal's unresolved result stays queryable through its own dedicated entry even after its contract disappears from every list (e.g. the entitlement is suspended)", async (t) => {
+  const row = { contract_id: CONTRACT, version: 7, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
+  const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
+  const { authorizationKeys, remount } = await setupScreen(t, {
+    showWithdrawal: true,
+    list: [
+      () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 7, status: "active" }], next_cursor: null }),
+      () => ok({ items: [], next_cursor: null }), // the contract is gone after suspension
+    ],
+    withdrawable: [() => ok(page), () => ok({ ...page, items: [] })],
+    authorization: [lost, () => ok({ contract_id: CONTRACT, version: 8 })],
+  });
+  await until(() => button("撤回這筆授權"));
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認撤回結果"));
+
+  // A full navigation (same identity) that happens to land on a now-empty main
+  // list and a now-empty withdrawable list must not make the unresolved
+  // command unreachable.
+  await remount();
+  await until(() => find("#member-unresolved-heading"), "a full navigation to an empty list must not hide the still-unresolved withdrawal");
+  assert.equal(button("撤回這筆授權"), undefined, "the contract is gone from every list -- there is nothing left to open");
+  assert.ok(find('[role="alert"]')?.textContent.includes(CONTRACT), "the dedicated entry must name the contract directly, not rely on a row that no longer exists");
+
+  await click("重送原請求");
+  await until(() => authorizationKeys.length === 2);
+  assert.equal(authorizationKeys[0], authorizationKeys[1], "the dedicated entry's resend must reuse the exact same Idempotency-Key, never mint a second command");
+  await until(() => !find("#member-unresolved-heading"), "a resolved command must stop being listed as unresolved");
+});
+
+test("a 408 (transport timeout) on the original submission is not a definitive rejection either -- distinct from a real 412", async (t) => {
+  await setupScreen(t, {
+    detail: [() => ok(workspace(5)), () => ok(workspace(5))],
+    authorization: [() => failed("REQUEST_TIMEOUT", 408), () => failed("STALE_AGGREGATE_VERSION", 412)],
+  });
+  await openWorkspaceDetail();
+  await click("撤回資料授權");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
+  assert.ok(
+    button("重送原請求") && button("重讀資料"),
+    "a 408 may or may not have reached the handler before timing out -- it must be treated like a lost response, not a clean rejection",
+  );
+
+  await click("重送原請求");
+  await until(() => find('[role="alert"]')?.textContent.includes("工作區已更新"));
+  assert.equal(button("重送原請求"), undefined, "the real 412 on resend is the definitive, authoritative result -- this command itself never applied");
 });
