@@ -266,3 +266,55 @@ test("access revoked during a reread is shown as denied, not as a resolved or re
   assert.ok(!button("查原案件") && !button("重送原請求"));
   assert.doesNotMatch(text(), /合成調查理由|under_review/);
 });
+
+test("another officer's distinct command with the same action and evidence cannot confirm our request", async t => {
+  let current = baseCase("case-1");
+  const ui = await mount(t, request => {
+    if (request.method === "GET") return Response.json(current);
+    const body = JSON.parse(request.body);
+    current = baseCase("case-1", { version: 4, actions: [{
+      id: "other-command-action", actor_id: "other-officer", action: body.action,
+      reason_code: body.reason_code, note_asset_id: body.restricted_note_asset_id,
+      occurred_at: "2026-12-15T06:00:00Z",
+    }] });
+    throw new TypeError("unknown outcome");
+  });
+  await until(() => ui.find("input"));
+  ui.fillReason("合成調查");
+  ui.button("送出調查作業").click();
+  await until(() => ui.button("查原案件"));
+  ui.button("查原案件").click();
+  await until(() => ui.text().includes("版本 4"));
+  assert.ok(ui.button("重送原請求"), "unrelated history released the original key");
+  assert.ok(ui.button("送出調查作業").disabled);
+  assert.equal(ui.posts().length, 1);
+});
+
+test("review replay preserves the full request after a risk change", async t => {
+  let current = baseCase("case-1", { state: "escalated", allowed_actions: ["decide_aml_case"] });
+  const commands = [];
+  const ui = await mount(t, request => {
+    if (request.method === "GET") return Response.json(current);
+    commands.push({ url: request.url, method: request.method, body: request.body,
+      key: request.headers.get("Idempotency-Key"), match: request.headers.get("If-Match") });
+    if (commands.length === 1) {
+      current = { ...current, version: 4, risk_level: "high" };
+      throw new TypeError("lost decision receipt");
+    }
+    return Response.json({ status: "cleared" }, { headers: { "Idempotency-Replayed": "true" } });
+  }, { as: "supervisor" });
+  await until(() => ui.button("核定解除"));
+  ui.fillReason("合成核定");
+  ui.button("核定解除").click();
+  await until(() => ui.button("查原案件"));
+  ui.button("查原案件").click();
+  await until(() => ui.text().includes("版本 4"));
+  ui.button("重送原請求").click();
+  await until(() => ui.text().includes("作業已記錄"));
+  assert.equal(commands[0].url, path("case-1") + "/decision");
+  assert.ok(commands[0].key);
+  assert.equal(commands[0].match, '"3"');
+  assert.equal(JSON.parse(commands[0].body).risk_level, "standard");
+  assert.deepEqual(commands, [commands[0], commands[0]]);
+  assert.equal(ui.evidencePosts().length, 1);
+});
