@@ -77,20 +77,21 @@ type Recovery = Conflict<Comparison>
 // for a cookie session. No case data goes into browser storage.
 const sessions = new WeakMap<object, Map<string, Recovery>>();
 
-function hasDetails(value: CaseSnapshot): value is AmlCaseInvestigation {
-  return Array.isArray(value.actions) && Array.isArray(value.screenings)
-    && Array.isArray(value.third_party_payments) && Array.isArray(value.evidence_previews)
-    && value.policy_status === "TBD";
-}
-
-function checkedCase(value: CaseSnapshot, id: string, recovery?: Recovery): CaseView {
+function checkedCase(snapshot: CaseSnapshot, id: string, recovery?: Recovery): CaseView {
   const original = recovery?.kind === "unknown" ? recovery.command.original : recovery?.value;
-  if (value.id !== id || (original && value.tenant_id !== original.tenant_id)) return { kind: "denied" };
-  // Keep only the trusted version. Missing history cannot establish an empty
-  // timeline, and a previous preview may no longer be authorized.
-  if (!hasDetails(value)) {
-    return { kind: "incomplete", value: { tenant_id: value.tenant_id, version: value.version } };
+  if (snapshot.id !== id || (original && snapshot.tenant_id !== original.tenant_id)) return { kind: "denied" };
+  // A case with no restricted references needs no previews. Never substitute
+  // empty history or reuse previously authorized evidence for a partial GET.
+  const { actions, screenings, third_party_payments, tenant_id, version } = snapshot;
+  const previews = snapshot.evidence_previews ?? (snapshot.restricted_evidence_ids.length === 0 ? [] : undefined);
+  if (!Array.isArray(actions) || !Array.isArray(screenings) || !Array.isArray(third_party_payments)
+    || !Array.isArray(previews)) {
+    return { kind: "incomplete", value: { tenant_id, version } };
   }
+  const value: AmlCaseInvestigation = {
+    ...snapshot, actions, screenings, third_party_payments, evidence_previews: previews,
+    policy_status: snapshot.policy_status ?? "TBD",
+  };
   if (recovery?.kind === "initial") {
     return value.version >= recovery.currentVersion ? { kind: "ready", value } : { kind: "waiting" };
   }
