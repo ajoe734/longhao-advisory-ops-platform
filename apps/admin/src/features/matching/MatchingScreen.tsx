@@ -115,7 +115,7 @@ async function requestScope(identity: ScreenProps["identity"], endpoint: string,
   const matches = (await fetchDevIdentities(signal))?.filter(row => row.key === identity.key);
   if (matches?.length !== 1) return null;
   const [actor] = matches;
-  if (actor.actor_id !== identity.actor_id || actor.actor_type !== identity.actor_type
+  if (!actor || actor.actor_id !== identity.actor_id || actor.actor_type !== identity.actor_type
     || !actor.roles.includes(reviewer)) return null;
   return JSON.stringify(["portfolio-matching:v1", identity.actor_id, endpoint]);
 }
