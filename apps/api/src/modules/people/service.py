@@ -14,7 +14,7 @@ from longhao_platform.types import PlatformError, Principal
 from .inputs import FIELDS, cas, invalid, object_fields, parse_details, text, timestamp, uuid
 from .policy import (
     CHECKERS, CLASSIFICATION, COMPLIANCE, HR_MAKERS, POLICY, PURPOSE, REQUIRED_COURSES, SIGNING_ROLE, STAFF_READERS,
-    Change, ResearchQueue, ResearchWork, StaffIdentity, StaffState, WorkAssignment, utc_now, wire,
+    Change, RecoveryAccess, ResearchQueue, ResearchWork, StaffIdentity, StaffState, WorkAssignment, utc_now, wire,
 )
 
 from .repository import Projection, Result, SQLitePeopleRepository
@@ -53,6 +53,27 @@ class PeopleService:
             if denial:
                 raise PlatformError(403, denial, "目前職權或資格不允許處理此報告的簽署。")
         return replace(principal, enabled=state.employment == "active", roles=frozenset(state.effective_roles))
+
+    def recovery_access(self, principal: Principal) -> RecoveryAccess:
+        """An active signer may investigate their own original without signing again."""
+        if not principal.enabled or principal.actor_type != "human":
+            return RecoveryAccess.from_roles(frozenset())
+        tenant, actor = self._principal_key(principal)
+        if (tenant, actor) not in self.identities:
+            return RecoveryAccess.from_roles(principal.roles)
+        # The authenticated roles already exclude unqualified signers. Resolve
+        # their appointment from HR, never from a prior session or receipt.
+        state = self._role_state(self.repository.read(tenant), tenant, actor, self.clock())
+        if state.employment != "active":
+            return RecoveryAccess.from_roles(frozenset())
+        roles = principal.roles & state.roles
+        if SIGNING_ROLE in state.roles:
+            return RecoveryAccess.from_roles(roles | {SIGNING_ROLE})
+        resources = frozenset(
+            grant.details.get("resource_id") for grant in (*state.grants.values(), *state.delegations.values())
+            if self._covers(grant, grant.details.get("resource_id"))
+        )
+        return RecoveryAccess(roles | {SIGNING_ROLE} if resources else roles, resources)
 
     def list_staff(self, principal: Principal) -> Result:
         tenant, actor = self._staff_actor(principal)

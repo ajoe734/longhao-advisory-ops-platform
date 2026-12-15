@@ -46,6 +46,20 @@ class StaffIdentity:
 
 
 @dataclass(frozen=True)
+class RecoveryAccess:
+    """Current duties for investigating originals only. Never a login principal."""
+    roles: frozenset[str]
+    signer_resources: frozenset[str | None]  # None covers all reports owned by this signer.
+
+    @classmethod
+    def from_roles(cls, roles: frozenset[str]) -> RecoveryAccess:
+        return cls(roles, frozenset({None}) if SIGNING_ROLE in roles else frozenset())
+
+    def covers_signature(self, version_id: str) -> bool:
+        return None in self.signer_resources or version_id in self.signer_resources
+
+
+@dataclass(frozen=True)
 class ResearchWork:
     version_id: str
     title: str
