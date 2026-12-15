@@ -1418,7 +1418,10 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
         let current = snapshot(version);
         const ui = await mount(t, req => {
           if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
-          if (req.method === "GET") return Response.json(current);
+          if (req.method === "GET") {
+            if (!current) throw new TypeError("offline");
+            return Response.json(current);
+          }
           commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
           if (commands.length === 1) throw new TypeError("lost");
           if (current.version === version) return problem(403);
@@ -1440,6 +1443,10 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
         assert.equal(commands.length, 1);
         assert.ok(!ui.button("重送原請求") && !ui.find("input"));
         assert.equal(ui.evidencePosts().length, 1);
+        current = null;
+        ui.button("查原案件").click();
+        await until(() => ui.text().includes("重讀案件失敗") && ui.button("查原案件"));
+        assert.ok(!ui.button("重送原請求"));
         current = snapshot(version + 1);
         ui.button("查原案件").click();
         await until(() => ui.button("重送原請求"));

@@ -87,7 +87,7 @@ function canReplay(item: CaseAuthority, command: CaseCommand) {
 type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
 type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting"; value: CaseVersion }
   | { kind: "incomplete"; value: CaseVersion & { allowed_actions?: string[] } }
-  | { kind: "unavailable"; older?: CaseAuthority };
+  | { kind: "unavailable"; olderVersion?: number; constraint?: CaseAuthority };
 type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
 type CaseMemory = { tenant?: string; floor: number; authority?: CaseAuthority; recovery?: Recovery };
 
@@ -122,7 +122,7 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
     || previews.length || value.restricted_evidence_ids.length)) return { kind: "denied" };
   // An authorized lookup of the original key remains possible on a lagging read.
   if (recovery?.kind === "unknown") {
-    if (version < floor) return { kind: "unavailable", older: { version, state: value.state, allowed_actions: value.allowed_actions } };
+    if (version < floor) return { kind: "unavailable", olderVersion: version, constraint: { version, state: value.state, allowed_actions: value.allowed_actions } };
     return { kind: "ready", value };
   }
   if (!recovery) return version < floor ? { kind: "waiting", value: { tenant_id, version } } : { kind: "ready", value };
@@ -189,7 +189,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
           memory.authority = { version, state: state.value.state, allowed_actions: state.value.allowed_actions };
         } else if (state.kind === "incomplete" && state.value.allowed_actions) {
           const allowed = state.value.allowed_actions;
-          memory.authority = { version, state: undefined,
+          memory.authority = { version,
             allowed_actions: previous?.allowed_actions.filter(action => allowed.includes(action)) ?? [] };
         }
       }
@@ -202,7 +202,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   const retry = (state.kind === "ready" || state.kind === "unavailable") && recovery?.kind === "unknown" ? recovery.command : null;
   const replayAllowed = !!retry && (state.kind === "ready" ? canReplay(state.value, retry)
     : state.kind === "unavailable" && !!memory.authority && canReplay(memory.authority, retry)
-      && (!state.older || canReplay(state.older, retry)));
+      && (!state.constraint || canReplay(state.constraint, retry)));
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
     if (!id || pending) return;
@@ -227,7 +227,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         setState({ ...recovery, currentVersion: known > recovery.value.version ? known : null });
       }
       // Drop the snapshot, including previews. Keep only access to the original request.
-      if (retry) return setState({ kind: "unavailable", older: state.kind === "unavailable" ? state.older : undefined });
+      if (retry) return setState({ kind: "unavailable", constraint: state.kind === "unavailable" ? state.constraint : undefined });
       setReadError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
         : "重讀案件失敗，原請求仍待查。請稍後再查。");
     } finally {
@@ -336,7 +336,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     {state.kind === "unavailable" ? <section className="m04-panel m04-stack">
       <h1>案件 {id}</h1>
       <p role="alert">
-        {state.older ? `查原僅取得舊版（版本 ${state.older.version}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
+        {state.olderVersion ? `查原僅取得舊版（版本 ${state.olderVersion}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
         原請求仍待查，請稍後再查。
       </p>
     </section> : state.kind === "incomplete" ? <div role="alert">
