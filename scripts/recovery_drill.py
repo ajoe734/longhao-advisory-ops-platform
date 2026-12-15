@@ -186,8 +186,9 @@ def _restore(backup: Path, target: Path, trusted: dict):
         manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError) as error:
         raise DrillError("missing_or_invalid_manifest") from error
-    _require(isinstance(manifest, dict) and manifest.get("format_version") == FORMAT_VERSION,
-             "incompatible_version")
+    # JSON true and 1.0 compare equal to 1 in Python but are not format IDs.
+    version = manifest.get("format_version") if isinstance(manifest, dict) else None
+    _require(type(version) is int and version == FORMAT_VERSION, "incompatible_version")
     _require(manifest == trusted, "manifest_mismatch")
     # M10 decodes pickle. Only open a fresh copy pinned to THIS run, even if
     # a damaged backup supplies a new, internally consistent manifest.
