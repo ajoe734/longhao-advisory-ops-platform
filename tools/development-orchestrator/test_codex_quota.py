@@ -128,6 +128,15 @@ class QuotaTest(unittest.TestCase):
         result = dict(limits(), ordinaryUsageAllowed=False)
         self.assertFalse(quota.has_headroom(result, time.time()))
 
+    def test_allowed_or_unknown_usage_still_requires_available_windows(self):
+        now = time.time()
+        for allowed in (True, None):
+            with self.subTest(allowed=allowed):
+                result = dict(limits(), ordinaryUsageAllowed=allowed)
+                self.assertTrue(quota.has_headroom(result, now))
+                result["rateLimits"]["primary"]["usedPercent"] = 100
+                self.assertFalse(quota.has_headroom(result, now))
+
     def test_checks_all_windows_and_rejects_unknowns(self):
         window = limits()["rateLimits"]["primary"]
         now = time.time()
