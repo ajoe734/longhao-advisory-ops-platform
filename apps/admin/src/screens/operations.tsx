@@ -329,6 +329,20 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
     idempotencyKeyCache.current.set(cacheKey, fresh);
     return fresh;
   };
+  // Keyed the same way as stableIdempotencyKey, so a retried resolve attempt
+  // (e.g. after a 503) cites the exact same notice it logged the first time
+  // instead of minting a fresh, unlinked asset on every click -- that asset
+  // churn is what turned a lost-response retry into an idempotency_conflict
+  // (same key, different body) rather than a clean replay.
+  const resolutionNoticeCache = useRef(new Map<string, { assetId: string; occurredAt: string }>());
+  const stableResolutionNotice = async (signature: string, label: string): Promise<{ assetId: string; occurredAt: string }> => {
+    const existing = resolutionNoticeCache.current.get(signature);
+    if (existing) return existing;
+    const assetId = await attachSyntheticEvidence(fetcher, label);
+    const notice = { assetId, occurredAt: new Date().toISOString() };
+    resolutionNoticeCache.current.set(signature, notice);
+    return notice;
+  };
   const [state, reload, setState] = useViewState<M13View<CaseDetailModel>>(
     () => id ? Promise.all([
       api.getCase(id),
@@ -370,13 +384,28 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
     "escalate_service_case", `escalate:${currentCase?.version ?? ""}`,
     async (etag, key) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, key),
   );
-  const resolve = (resolutionCode: string, resolutionSummary: string) => act(
-    "resolve_service_case", `resolve:${currentCase?.version ?? ""}:${resolutionCode}:${resolutionSummary}`,
-    async (etag, key) => api.resolveCase(id, etag, {
-      resolution_code: resolutionCode, resolution_summary: resolutionSummary,
-      customer_notice_evidence_id: await attachSyntheticEvidence(fetcher, `resolution notice ${id}: ${resolutionSummary}`),
-    }, key),
-  );
+  const resolve = (resolutionCode: string, resolutionSummary: string) => {
+    const signature = `resolve:${currentCase?.version ?? ""}:${resolutionCode}:${resolutionSummary}`;
+    return act(
+      "resolve_service_case", signature,
+      async (etag, key) => {
+        // customer_notice_evidence_id must cite a notice that actually
+        // belongs to this case's current round (UC-14/S14.3 "對客交付與回執
+        // ...通路證據"), not a floating asset nobody can trace back to the
+        // case -- log it as a real outbound interaction first, then resolve
+        // cites that same interaction's own evidence asset.
+        const notice = await stableResolutionNotice(signature, `resolution notice ${id}: ${resolutionSummary}`);
+        await api.addInteraction(id, etag, {
+          channel: "email", direction: "outbound", occurred_at: notice.occurredAt,
+          content_asset_id: notice.assetId, summary: `已回覆客戶，處置結果：${resolutionSummary}`,
+        }, stableIdempotencyKey("log_resolution_notice", signature));
+        return api.resolveCase(id, `"${(currentCase?.version ?? 0) + 1}"`, {
+          resolution_code: resolutionCode, resolution_summary: resolutionSummary,
+          customer_notice_evidence_id: notice.assetId,
+        }, key);
+      },
+    );
+  };
   const reopen = (reasonCode: string, note: string) => act(
     "reopen_service_case", `reopen:${currentCase?.version ?? ""}:${reasonCode}:${note}`,
     (etag, key) => api.reopenCase(id, etag, { reason_code: reasonCode, note }, key),

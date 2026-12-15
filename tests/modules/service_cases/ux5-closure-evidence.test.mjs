@@ -133,11 +133,26 @@ async function fillReopenForm(reasonCode, note) {
   });
 }
 
-test("結案 is disabled once the server stops advertising resolve_service_case", async (t) => {
-  await mount(t, { kind: "ready", value: model({ allowed_actions: ["escalate_service_case"] }) });
+test("結案 is disabled once the server stops advertising resolve_service_case, and shows the actual pending item and next step", async (t) => {
+  await mount(t, { kind: "ready", value: model({ category: "billing", linked_refund_id: null, allowed_actions: ["escalate_service_case"] }) });
   const resolveButton = button("結案");
   assert.ok(resolveButton.disabled);
-  assert.match(resolveButton.title, /仍待退款／技術結果/);
+  assert.match(resolveButton.title, /仍待退款結果/);
+  assert.match(resolveButton.title, /尚未連結對應的退款紀錄/);
+  assert.match(resolveButton.title, /下一步/);
+});
+
+test("結案 blocked title distinguishes a linked-but-unconfirmed refund from one never linked", async (t) => {
+  await mount(t, { kind: "ready", value: model({ category: "refund", linked_refund_id: "refund-1", allowed_actions: [] }) });
+  const resolveButton = button("結案");
+  assert.match(resolveButton.title, /已連結的退款尚未確認終態/);
+});
+
+test("結案 blocked title distinguishes a pending technical result from a pending refund result", async (t) => {
+  await mount(t, { kind: "ready", value: model({ category: "technical", allowed_actions: [] }) });
+  const resolveButton = button("結案");
+  assert.match(resolveButton.title, /仍待技術結果/);
+  assert.doesNotMatch(resolveButton.title, /退款/);
 });
 
 test("結案 stays disabled until a real closure type and summary are entered, then wires through what was typed", async (t) => {
@@ -193,6 +208,9 @@ function fakeServer(overrides = {}) {
     if (method === "POST" && url.includes("/internal/platform/world/assets")) {
       return new Response(JSON.stringify({ asset_id: `asset-${requests.length}` }), { status: 201 });
     }
+    if (method === "POST" && url.endsWith("/service-cases/case-1/interactions")) {
+      return state.onAddInteraction ? state.onAddInteraction(record, state) : interactionLogged(record, state);
+    }
     if (method === "POST" && url.endsWith("/service-cases/case-1/resolution")) {
       return state.onResolve ? state.onResolve(record, state) : conflictOrSuccess(record, state, "resolved");
     }
@@ -213,6 +231,22 @@ function conflictOrSuccess(record, state, nextStatus) {
   }
   state.case = { ...state.case, version: state.case.version + 1, state: nextStatus };
   return new Response(JSON.stringify(state.case), { status: 200, headers: { ETag: `"${state.case.version}"` } });
+}
+
+// Mirrors the real add_case_interaction response shape: its own ETag is
+// always the interaction's own version ("1"), not the case's new version --
+// the case's version only advances by one as a side effect.
+function interactionLogged(record, state) {
+  if (record.headers["if-match"] !== `"${state.case.version}"`) {
+    return new Response(JSON.stringify({
+      status: 412, code: "stale_version", detail: "resource version has changed",
+      correlation_id: "corr-1", retryable: false, current_version: state.case.version,
+    }), { status: 412 });
+  }
+  state.case = { ...state.case, version: state.case.version + 1 };
+  return new Response(JSON.stringify({ id: "interaction-1", version: 1, case_id: "case-1", ...record.body }), {
+    status: 201, headers: { ETag: '"1"' },
+  });
 }
 
 async function mountScreen(t, fetcher) {
@@ -241,9 +275,11 @@ test("resolve sends the If-Match of the version actually displayed, not a versio
   await act(async () => button("結案").click());
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
 
+  const noticeRequests = requests.filter((row) => row.method === "POST" && row.url.endsWith("/service-cases/case-1/interactions"));
   const resolveRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/resolution"));
-  assert.equal(resolveRequests.length, 1, "a 412 must stop for comparison, not be silently retried with the newer version");
-  assert.equal(resolveRequests[0].headers["if-match"], '"3"', "must use the version displayed on screen, not a freshly re-fetched one");
+  assert.equal(noticeRequests.length, 1, "a 412 must stop for comparison, not be silently retried with the newer version");
+  assert.equal(noticeRequests[0].headers["if-match"], '"3"', "must use the version displayed on screen, not a freshly re-fetched one");
+  assert.equal(resolveRequests.length, 0, "resolve must not be sent once logging this round's own notice already hit a conflict");
   assert.match(document.querySelector("main").outerHTML, /版本衝突/);
 });
 
@@ -260,6 +296,64 @@ test("resolve submits the operator's actual chosen closure type and summary, not
   assert.equal(resolveRequest.body.resolution_summary, "已送達客戶，截至目前尚未收到任何回覆");
   assert.notEqual(resolveRequest.body.resolution_code, "answered");
   assert.notEqual(resolveRequest.body.resolution_summary, "已回覆客戶並確認處理完畢。");
+});
+
+test("resolve logs a real outbound interaction documenting the notice before resolving, and cites that same evidence -- not a self-fabricated asset disconnected from the case", async (t) => {
+  const { requests, fetcher } = fakeServer();
+  await mountScreen(t, fetcher);
+  await fillResolutionForm("resolved", "已確認問題排除");
+  await act(async () => button("結案").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  const noticeRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/interactions"));
+  const resolveRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/resolution"));
+  assert.ok(noticeRequest, "an outbound interaction documenting the notice must be logged before resolving");
+  assert.equal(noticeRequest.body.direction, "outbound");
+  assert.ok(noticeRequest.body.content_asset_id);
+  assert.ok(resolveRequest, "resolve request must have been sent");
+  assert.equal(
+    resolveRequest.body.customer_notice_evidence_id, noticeRequest.body.content_asset_id,
+    "resolve must cite the exact evidence it just logged as this case's own notice, not a separate disconnected asset",
+  );
+});
+
+test("retrying the same resolve attempt after a transient failure reuses the same notice evidence and Idempotency-Key, not a freshly minted asset", async (t) => {
+  let interactionAttempt = 0;
+  const { requests, fetcher } = fakeServer();
+  const wrapped = async (input, init) => {
+    const url = String(input);
+    if (String(init?.method) === "POST" && url.endsWith("/service-cases/case-1/interactions")) {
+      interactionAttempt += 1;
+      if (interactionAttempt === 1) {
+        requests.push({ url, method: "POST", headers: Object.fromEntries(new Headers(init.headers)), body: JSON.parse(String(init.body)) });
+        return new Response(JSON.stringify({
+          status: 503, code: "dependency_unavailable", detail: "temporarily unavailable", correlation_id: "corr-4", retryable: true,
+        }), { status: 503 });
+      }
+    }
+    return fetcher(input, init);
+  };
+  await mountScreen(t, wrapped);
+  await fillResolutionForm("resolved", "已確認問題排除並回覆客戶");
+
+  await act(async () => button("結案").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  await act(async () => button("結案").click());
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+
+  const assetRequests = requests.filter((row) => row.url.includes("/internal/platform/world/assets"));
+  assert.equal(assetRequests.length, 1, "a retried resolve attempt must cite the same notice evidence, not mint a fresh asset every click");
+
+  const noticeRequests = requests.filter((row) => row.url.endsWith("/service-cases/case-1/interactions"));
+  assert.equal(noticeRequests.length, 2, "the first attempt failed transiently and the operator retried the identical attempt");
+  assert.equal(noticeRequests[0].headers["idempotency-key"], noticeRequests[1].headers["idempotency-key"],
+    "an unchanged retry of the same attempt must reuse the same Idempotency-Key, not mint a fresh one");
+  assert.equal(noticeRequests[0].body.content_asset_id, noticeRequests[1].body.content_asset_id,
+    "the retried attempt must cite the same evidence asset created on the first attempt");
+
+  const resolveRequest = requests.find((row) => row.url.endsWith("/service-cases/case-1/resolution"));
+  assert.ok(resolveRequest, "resolve must succeed once the retried notice goes through");
+  assert.equal(resolveRequest.body.customer_notice_evidence_id, noticeRequests[1].body.content_asset_id);
 });
 
 test("reopen submits the operator's actual chosen reason and note, not a fixed reason_code", async (t) => {

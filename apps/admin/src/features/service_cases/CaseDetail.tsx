@@ -28,6 +28,23 @@ const REOPEN_REASON_CODES: { value: string; label: string }[] = [
   { value: "customer_disputes_resolution", label: "客戶不認同處置結果" },
 ];
 
+// S14.3 "仍待退款／技術結果": the operator must be able to tell *which*
+// necessary result is still missing and what to do next, not just a single
+// generic "不可結案" -- refund and technical cases block for different
+// reasons and need different next steps.
+function resolveBlockedReason(model: CaseDetailModel): { reason: string; nextStep: string } {
+  const { category, linked_refund_id: linkedRefundId } = model.case;
+  if (category === "refund" || category === "billing") {
+    return linkedRefundId
+      ? { reason: "仍待退款結果：已連結的退款尚未確認終態", nextStep: "請等候財會確認退款結果（成功、拒絕或失敗）後再結案" }
+      : { reason: "仍待退款結果：尚未連結對應的退款紀錄", nextStep: "請先將本案連結至對應退款，待財會確認結果後再結案" };
+  }
+  if (category === "technical" || category === "access") {
+    return { reason: "仍待技術結果：尚未產生已處理的客服回覆", nextStep: "請先完成技術處置並送出回覆，確認送達結果後再結案" };
+  }
+  return { reason: "仍待退款／技術結果確認", nextStep: "請先確認相關必要子任務已有明確結果" };
+}
+
 export function CaseDetail({
   state, onReload, onEscalate, onResolve, onReopen, onDraftResponse,
   interactionPageNumber, responsePageNumber, onNextInteractionPage, onPreviousInteractionPage, onNextResponsePage, onPreviousResponsePage,
@@ -60,6 +77,7 @@ export function CaseDetail({
   const reopenAllowed = isAllowed(model.case.allowed_actions, "reopen_service_case");
   const resolveReady = resolveAllowed && resolutionCode !== "" && resolutionSummary.trim() !== "";
   const reopenReady = reopenAllowed && reopenReasonCode !== "" && reopenNote.trim() !== "";
+  const resolveBlocked = resolveAllowed ? null : resolveBlockedReason(model);
   return <main className="m13-stack">
     {state.kind === "conflict" && <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>}
     {state.kind === "stale" && <aside role="status"><strong>部分資料已過期</strong><p>{state.message}</p></aside>}
@@ -71,7 +89,7 @@ export function CaseDetail({
       <div className="m13-actions">
         <button disabled={!isAllowed(model.case.allowed_actions, "escalate_service_case")} title={!isAllowed(model.case.allowed_actions, "escalate_service_case") ? "目前角色或狀態不允許升級" : undefined} onClick={onEscalate}>升級案件</button>
         <button disabled={!isAllowed(model.case.allowed_actions, "draft_service_response")} title={!isAllowed(model.case.allowed_actions, "draft_service_response") ? "目前角色或狀態不允許起草回覆" : undefined} onClick={onDraftResponse}>起草回覆</button>
-        <button disabled={!resolveReady} title={!resolveAllowed ? "目前角色或狀態不允許結案；仍待退款／技術結果確認時不可結案" : (resolveReady ? "依選定結案類型送出；伺服器會依案件實際證據核對" : "請先選擇結案類型並填寫處置摘要")} onClick={() => onResolve(resolutionCode, resolutionSummary.trim())}>結案</button>
+        <button disabled={!resolveReady} title={resolveBlocked ? `${resolveBlocked.reason}；下一步：${resolveBlocked.nextStep}` : (resolveReady ? "依選定結案類型送出；伺服器會依案件實際證據核對" : "請先選擇結案類型並填寫處置摘要")} onClick={() => onResolve(resolutionCode, resolutionSummary.trim())}>結案</button>
         <button disabled={!reopenReady} title={!reopenAllowed ? "目前角色或狀態不允許重開案件" : (reopenReady ? "同問題重開沿用原案，不另建新案" : "請先選擇重開原因並說明原處置不足之處")} onClick={() => onReopen(reopenReasonCode, reopenNote.trim())}>重開案件</button>
       </div>
       <fieldset className="m13-resolution" disabled={!resolveAllowed}>

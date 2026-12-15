@@ -64,6 +64,23 @@ def _draft_content_sha(m13, draft) -> str:
     return sha256(got["text"].encode("utf-8")).hexdigest() if got["text"] else "0" * 64
 
 
+def _log_outbound_notice(
+    m13, agent, case_id: str, version: int, key_prefix: str,
+    summary: str = "已回覆客戶，告知處置結果", asset: str = NOTICE_EVIDENCE,
+) -> int:
+    """Logs a real, case-owned outbound interaction and returns the case's
+    new version (add_case_interaction's own response ETag is the
+    interaction's own version, always 1, not the case's -- see
+    service.py's add_case_interaction mutate)."""
+    m13["service"].add_case_interaction(
+        agent, case_id, {
+            "channel": "email", "direction": "outbound", "occurred_at": wire_time(m13["clock"]()),
+            "content_asset_id": asset, "summary": summary,
+        }, expected_version=version, idempotency_key=f"{key_prefix}-notice-001",
+    )
+    return version + 1
+
+
 def _send_response(m13, agent, agent_two, case, key_prefix: str) -> dict:
     """Drives the real draft -> approve -> send chain to produce one dispatch."""
     service = m13["service"]
@@ -256,9 +273,10 @@ def test_resolve_allowed_for_technical_case_once_a_response_is_processed(m13, ag
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" in latest["allowed_actions"]
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "technical-dispatch")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
-        expected_version=latest["version"], idempotency_key="technical-dispatch-resolve-001",
+        expected_version=version, idempotency_key="technical-dispatch-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
 
@@ -505,9 +523,10 @@ def test_resolve_allowed_once_response_was_delivered_with_no_customer_reply(m13,
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" in latest["allowed_actions"]
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "dispatch-delivered")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
-        expected_version=latest["version"], idempotency_key="dispatch-delivered-resolve-001",
+        expected_version=version, idempotency_key="dispatch-delivered-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
 
@@ -524,9 +543,10 @@ def test_resolve_allowed_after_an_explicit_delivery_failure(m13, agent, agent_tw
     }, idempotency_key="dispatch-failed-receipt-001")
 
     latest = service.get_service_case(agent, case["id"]).data
+    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "dispatch-failed")
     resolved = service.resolve_service_case(
         agent, case["id"], _resolve_body(resolution_code="delivery_failed_handled"),
-        expected_version=latest["version"], idempotency_key="dispatch-failed-resolve-001",
+        expected_version=version, idempotency_key="dispatch-failed-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
 
@@ -568,6 +588,107 @@ def test_reopen_continues_the_same_case_row_and_replays_on_retry(m13, agent):
         if tenant == TENANT and e.case_id == case["id"] and e.action == "reopened"
     ]
     assert len(reopen_events) == 1
+
+
+# ---- customer_notice_evidence_id must cite this round's own evidence ----
+
+def test_resolve_blocked_when_the_cited_notice_does_not_match_this_round_s_own_logged_contact(m13, agent):
+    """Codex retry finding 1: a tenant asset existing at all is not proof of
+    anything sent to this customer -- once the case has an actual outbound
+    contact logged this round, resolve must cite *that* evidence, not an
+    unrelated asset swapped in instead (the same "不可置換" principle already
+    applied to a linked refund)."""
+    service = m13["service"]
+    case = create_case(service, agent, "notice-mismatch-create-001").data
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "notice-mismatch")
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(customer_notice_evidence_id=CONTEXT_EVIDENCE),
+            expected_version=version, idempotency_key="notice-mismatch-resolve-001",
+        )
+    assert failure.value.code == "customer_notice_mismatch"
+
+    snapshot = m13["repository"].snapshot()
+    stored = snapshot.cases[(TENANT, case["id"])]
+    assert stored.status != "resolved"
+    assert not [r for (tenant, _), r in snapshot.case_resolutions.items() if tenant == TENANT and r.case_id == case["id"]]
+
+
+def test_resolve_allowed_when_the_cited_notice_matches_this_round_s_own_logged_contact(m13, agent):
+    service = m13["service"]
+    case = create_case(service, agent, "notice-match-create-001").data
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "notice-match")
+
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(customer_notice_evidence_id=NOTICE_EVIDENCE),
+        expected_version=version, idempotency_key="notice-match-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+def test_resolve_blocked_when_resolve_reuses_a_previous_round_s_notice_evidence(m13, agent):
+    """Codex retry finding 1: reopening a case does not reset what counts as
+    "this round's own" evidence -- citing the exact asset a previous
+    resolution on this case already used would carry stale "本輪之前" proof
+    into a round that needs its own result (UC-14 "同問題重開沿用原案")."""
+    service = m13["service"]
+    case = create_case(service, agent, "notice-stale-create-001").data
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(),
+        expected_version=case["version"], idempotency_key="notice-stale-resolve-001",
+    ).data
+
+    reopened = service.reopen_service_case(
+        agent, case["id"], {"reason_code": "same_problem_recurred"},
+        expected_version=resolved["version"], idempotency_key="notice-stale-reopen-001",
+    ).data
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=reopened["version"], idempotency_key="notice-stale-resolve-002",
+        )
+    assert failure.value.code == "customer_notice_stale"
+
+    snapshot = m13["repository"].snapshot()
+    resolutions = [r for (tenant, _), r in snapshot.case_resolutions.items() if tenant == TENANT and r.case_id == case["id"]]
+    assert len(resolutions) == 1
+
+
+# ---- a retried resolve after a lost response replays, writing only once --
+
+def test_resolve_retried_with_the_same_key_and_body_after_a_lost_response_writes_only_once(m13, agent):
+    """Codex retry finding 1: a client that sent resolve_service_case, never
+    saw the (successful) response and retries with the identical
+    Idempotency-Key and the identical body must get a clean replay of the
+    original result, not a second CaseResolution/SLA/audit/outbox entry --
+    the failure mode this guards against is the *previous* bug where the
+    admin UI minted a brand new customer_notice_evidence_id on every retry,
+    turning an identical retry into a different request body."""
+    service = m13["service"]
+    case = create_case(service, agent, "resolve-replay-create-001").data
+    body = _resolve_body()
+    first = service.resolve_service_case(
+        agent, case["id"], body, expected_version=case["version"], idempotency_key="resolve-replay-resolve-001",
+    )
+    assert first.idempotency_replayed is False
+    assert first.data["state"] == "resolved"
+
+    retry = service.resolve_service_case(
+        agent, case["id"], body, expected_version=case["version"], idempotency_key="resolve-replay-resolve-001",
+    )
+    assert retry.idempotency_replayed is True
+    assert retry.data == first.data
+
+    snapshot = m13["repository"].snapshot()
+    resolutions = [r for (tenant, _), r in snapshot.case_resolutions.items() if tenant == TENANT and r.case_id == case["id"]]
+    assert len(resolutions) == 1
+    resolved_events = [
+        e for (tenant, _), e in snapshot.outbox.items()
+        if tenant == TENANT and e.aggregate_id == case["id"] and e.event_type == "support.case_resolved"
+    ]
+    assert len(resolved_events) == 1
 
 
 # ---- collateral fix: DependencyUnavailableError was never imported -------

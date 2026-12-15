@@ -960,6 +960,9 @@ class ServiceCaseService:
             claim_block = self._resolution_claim_block(state, case, resolution_code, linked_refund_id)
             if claim_block is not None:
                 raise claim_block
+            notice_block = self._notice_evidence_block(state, case, notice_evidence_id)
+            if notice_block is not None:
+                raise notice_block
             resolution = CaseResolution(
                 id=new_id(), tenant_id=context.tenant_id, case_id=case_id, resolution_code=resolution_code,
                 resolution_summary=resolution_summary, customer_notice_evidence_id=notice_evidence_id,
@@ -1655,6 +1658,67 @@ class ServiceCaseService:
                     "refund_rejected requires the linked refund's confirmed rejection", code="refund_rejected_unsupported", field_name="resolution_code",
                 )
         return None
+
+    def _notice_evidence_block(
+        self, state: StoreState, case: ServiceCase, notice_evidence_id: str,
+    ) -> DomainError | None:
+        """None unless customer_notice_evidence_id fails to cite this round's own evidence.
+
+        Once a case already has an actual customer-facing record this round
+        -- a response dispatch that reached its channel (not merely queued),
+        or a staff-logged outbound interaction -- resolve must cite *that*
+        evidence, not a different tenant asset swapped in instead; the same
+        "不可置換" principle _pending_refund_block already applies to a linked
+        refund (UC-14/S14.3 "對客交付與回執...通路證據", "後端不能只看 tenant 內
+        資產存在"). A case with no such record yet has nothing to swap away
+        from -- whether a case category requires one before resolving at all
+        is _unknown_technical_result_block's/_pending_refund_block's concern,
+        not this check's. Separately, reusing the exact evidence a *previous*
+        resolution on this case already cited is citing a prior round's
+        notice for this round's own result (UC-14 "同問題重開沿用原案" still
+        needs its own result, not the last one's).
+        """
+        prior_notice_ids = {
+            resolution.customer_notice_evidence_id
+            for (tenant, _), resolution in state.case_resolutions.items()
+            if tenant == case.tenant_id and resolution.case_id == case.id
+        }
+        if notice_evidence_id in prior_notice_ids:
+            return ConflictError(
+                "customer_notice_evidence_id reuses a previous round's notice; this round needs its own",
+                code="customer_notice_stale",
+            )
+        candidates = self._case_notice_candidates(state, case)
+        if candidates and notice_evidence_id not in candidates:
+            return ConflictError(
+                "customer_notice_evidence_id does not match this case's own delivered response or logged outbound contact this round",
+                code="customer_notice_mismatch",
+            )
+        return None
+
+    def _case_notice_candidates(self, state: StoreState, case: ServiceCase) -> set[str]:
+        round_start = self._case_round_start(state, case)
+        candidates: set[str] = set()
+        for dispatch in self._case_response_dispatches(state, case.tenant_id, case.id):
+            if dispatch.status in _DISPATCH_PROCESSED_STATES and dispatch.created_at >= round_start:
+                draft = state.response_drafts.get((case.tenant_id, dispatch.draft_id))
+                if draft and draft.content_asset_id:
+                    candidates.add(draft.content_asset_id)
+        for (tenant, _), interaction in state.interactions.items():
+            if (
+                tenant == case.tenant_id and interaction.case_id == case.id
+                and interaction.direction == "outbound" and interaction.occurred_at >= round_start
+            ):
+                candidates.add(interaction.content_asset_id)
+        return candidates
+
+    @staticmethod
+    def _case_round_start(state: StoreState, case: ServiceCase) -> datetime:
+        reopened_ats = [
+            event.occurred_at for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "reopened"
+        ]
+        return max(reopened_ats) if reopened_ats else case.created_at
 
     @staticmethod
     def _case_response_dispatches(state: StoreState, tenant_id: str, case_id: str) -> list[ResponseDispatch]:
