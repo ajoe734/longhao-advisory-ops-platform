@@ -1377,6 +1377,36 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
     });
   }
 
+  if (kind === "request_edd" || kind === "approve") {
+    test(`contradictory receipt before actual 412 for ${kind}`, async t => {
+      const commands = [];
+      const ui = await mount(t, req => {
+        if (req.method === "GET") return Response.json(snapshot(commands.length ? version + 1 : version));
+        commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+        if (commands.length === 1) throw new TypeError("lost 412");
+        if (commands.length === 2) return Response.json(receipt(false), { headers: { "Idempotency-Replayed": "true" } });
+        return versionConflict(version + 1);
+      }, { as: label ? "supervisor" : "officer" });
+      await until(() => ui.find("input"));
+      send(ui);
+      await until(() => ui.button("查原案件"));
+      ui.button("查原案件").click();
+      await until(() => ui.text().includes(`版本 ${version + 1}`) && ui.button("重送原請求"));
+      ui.button("重送原請求").click();
+      await until(() => commands.length === 2 && /作業已記錄|結果尚未確認/.test(ui.text()));
+      assert.doesNotMatch(ui.text(), /作業已記錄/);
+      assert.ok(ui.find("input").disabled);
+      ui.button("重送原請求").click();
+      await until(() => ui.button("重載並檢視差異"));
+      ui.button("重載並檢視差異").click();
+      await until(() => ui.button("確認差異並使用新版"));
+      assert.ok(ui.text().includes(`原送出版本 ${version}，目前版本 ${version + 1}`));
+      assert.ok(!ui.find("input") && !ui.button("重送原請求"));
+      assert.deepEqual(commands, Array(3).fill(commands[0]));
+      assert.equal(ui.evidencePosts().length, 1);
+    });
+  }
+
   if (!["escalate", "request_information"].includes(kind)) continue;
   for (const mode of ["503", "network", "older"]) {
     test(`unknown reread ${mode} ${kind}`, async t => {
