@@ -142,6 +142,20 @@ function replaceAttempt(scope: string, before?: Attempt, after?: Attempt) {
   else sessionStorage.removeItem(scope);
 }
 
+function minimumVersion(attempt: Attempt) {
+  return attempt.minimumVersion ?? attempt.version;
+}
+
+// Only authorized current reads advance the floor. Historical views and
+// replay receipts can legitimately be older than the latest workspace.
+function observeCurrent(scope: string, version: number) {
+  const attempt = readAttempt(scope);
+  if (!attempt || version <= minimumVersion(attempt)) return attempt;
+  const updated = { ...attempt, minimumVersion: version };
+  replaceAttempt(scope, attempt, updated);
+  return updated;
+}
+
 function canClarify(view: MatchingView) {
   return !view.stale && view.evaluation_version !== null && !view.clarification_requested
     && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
@@ -186,7 +200,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
   const requestedRun = page?.run ?? null;
   const attempt = page?.attempt;
   const status = attempt?.kind === "changed" && view && view.version > attempt.version
-    && view.version >= (attempt.minimumVersion ?? attempt.version) ? "compare" : attempt?.kind;
+    && view.version >= minimumVersion(attempt) ? "compare" : attempt?.kind;
   const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
     && view.evaluation_version === attempt.evaluation && view.clarification_requested;
   const editable = view && requestedRun === null && !attempt;
@@ -220,7 +234,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
           setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
           return;
         }
-        setPage({ endpoint, run, scope, attempt: run === null ? readAttempt(scope) : undefined,
+        setPage({ endpoint, run, scope, attempt: run === null ? observeCurrent(scope, data.version) : undefined,
           kind: "ready", view: data, at: new Date().toISOString() });
       }
     } catch {
@@ -241,12 +255,11 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
     if (replay ? replay !== attempt || replay.kind !== "unknown" : !allowed[action]) return;
     const { endpoint, view, scope } = page;
     const signal = begin();
-    const request: Attempt = replay ?? {
+    let request: Attempt = replay ?? {
       scope, kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
       version: view.version, evaluation: view.evaluation_version,
     };
     const target = { endpoint, run: null };
-    let minimumVersion = view.version;
     setPage({ ...target, kind: "sending" });
     try {
       if (replay) {
@@ -259,14 +272,14 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
           return;
         }
         const latest = await readView(current);
-        minimumVersion = latest.version;
-        if (latest.version < request.version || latest.version < view.version) throw new Error("MATCHING_STALE");
+        if (latest.version < minimumVersion(replay)) throw new Error("MATCHING_STALE");
         const verified = await requestScope(identityKey, endpoint, signal);
         if (signal.aborted) return;
         if (verified !== scope) {
           setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
           return;
         }
+        request = { ...replay, minimumVersion: latest.version };
       }
       replaceAttempt(scope, replay, request);
     } catch {
@@ -282,7 +295,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
       });
       if (signal.aborted) return;
       if (response.status === 412) {
-        const changed: Attempt = { ...request, kind: "changed", minimumVersion, reference: reference(response) };
+        const changed: Attempt = { ...request, kind: "changed", reference: reference(response) };
         replaceAttempt(scope, request, changed);
         setPage({ ...target, kind: "check", attempt: changed });
         return;
@@ -347,7 +360,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         <p role="status">原客戶 {decodeURIComponent(page.endpoint.split("/")[4] ?? "")}。
           {(view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
           目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。</p>
-        <button disabled={view.version < attempt.version}
+        <button disabled={view.version < minimumVersion(attempt)}
           onClick={() => void command(attempt.action, attempt)}>以原鍵重播</button>
       </>}
       {attempt && status === "compare" && <StatePanel kind="changed" viewed={String(attempt.version)} current={String(view.version)}
