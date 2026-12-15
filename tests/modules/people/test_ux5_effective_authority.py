@@ -126,3 +126,88 @@ def test_delegation_cannot_authorize_a_different_report_or_longer_period(people)
         change_work(seed, SUPERVISOR, other, 1, "assign", PROXY, expected=(409,))
         change_work(seed, PROXY, other, 1, "recuse", expected=(403,))
     change_work(seed, PROXY, version, 1, "recuse")
+
+
+@pytest.mark.parametrize("cause", [
+    "grant", "delegate", "departure", "revoke", "origin_training", "proxy_qualification",
+])
+def test_existing_assignment_does_not_extend_authority(people, cause):
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    end = seed.now + timedelta(minutes=5)
+    later = end + timedelta(hours=1)
+    signing_ready(seed, content["credential_id"], training_until=end if cause == "origin_training" else later)
+    grant = scope(version, end if cause == "grant" else later)
+    approved(seed, "grant", grant)
+    credential = qualified_proxy(seed, credential_until=end if cause == "proxy_qualification" else later)
+    approved(seed, "delegate", {**grant, "delegator_id": seed.actor(SIGNER),
+                               "valid_until": iso(end if cause == "delegate" else later)}, subject=PROXY)
+    if cause in {"departure", "revoke"}:
+        approved(seed, cause, {} if cause == "departure" else {"role": ROLE}, effective=end)
+
+    token = identity_request(PROXY)
+    origin = identity_request(SIGNER)
+    at(runtime, seed, end - TICK)
+    assert ROLE in runtime.authenticator.authenticate(token).roles
+    assert ROLE in runtime.authenticator.authenticate(origin).roles
+    change_work(seed, SUPERVISOR, version, 1, "assign", PROXY)
+    assert work(seed, PROXY, version)["allowed_actions"] == ["recuse"]
+
+    at(runtime, seed, end)
+    with no_business_change(runtime, seed, version):
+        assert runtime.authenticator.authenticate(token).roles == {"analyst"}
+        assert (ROLE in runtime.authenticator.authenticate(origin).roles) == (cause in {"delegate", "proxy_qualification"})
+        assert seed.call(PROXY, "GET", "/people/work-items").body["items"] == []
+        change_work(seed, PROXY, version, 2, "recuse", expected=(403,))
+        request_signature(seed, version, {**content, "credential_id": credential}, etag, actor=PROXY, expected=(403,))
+        assert work(seed, SUPERVISOR, version)["assignee_id"] == seed.actor(PROXY)
+
+    if cause == "revoke":
+        # A fresh direct grant to the origin does not approve the old proxy again.
+        at(runtime, seed, end + TICK)
+        approved(seed, "grant", grant)
+        assert ROLE in runtime.authenticator.authenticate(origin).roles
+        assert ROLE not in runtime.authenticator.authenticate(token).roles
+
+
+def test_departure_precedes_handover_and_successor_uses_own_credential(people):
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    end = seed.now + timedelta(minutes=5)
+    signing_ready(seed, content["credential_id"])
+    credential = qualified_proxy(seed)
+    approved(seed, "grant", scope(version, end + timedelta(hours=1)), subject=PROXY, effective=end)
+    approved(seed, "departure", {}, effective=end)
+    token = identity_request(SIGNER)
+    successor = identity_request(PROXY)
+
+    at(runtime, seed, end - TICK)
+    assert ROLE in runtime.authenticator.authenticate(token).roles
+    assert ROLE not in runtime.authenticator.authenticate(successor).roles
+    prior = change_work(seed, SUPERVISOR, version, 1, "assign", SIGNER)
+    assert work(seed, SIGNER, version)["signing_block"] is None
+
+    at(runtime, seed, end)
+    with no_business_change(runtime, seed, version):
+        departed = runtime.authenticator.authenticate(token)
+        assert not departed.enabled and not departed.roles
+        for path in ("/people/staff", "/people/work-items"):
+            seed.call(SIGNER, "GET", path, expect=(403,))
+        change_work(seed, SIGNER, version, 2, "recuse", expected=(403,))
+        request_signature(seed, version, content, etag, expected=(403,))
+        assert work(seed, SUPERVISOR, version)["history"] == prior.body["history"]
+
+    assert ROLE in runtime.authenticator.authenticate(successor).roles
+    handover = change_work(seed, SUPERVISOR, version, 2, "assign", PROXY)
+    first, second = handover.body["history"]
+    assert [first] == prior.body["history"]
+    assert second["previous_assignee_id"] == seed.actor(SIGNER)
+    assert second["assignee_id"] == seed.actor(PROXY)
+    with no_business_change(runtime, seed, version):
+        request_signature(seed, version, content, etag, actor=PROXY, expected=(403,))
+        request_signature(seed, version, content, etag, expected=(403,))
+    result = request_signature(seed, version, {**content, "credential_id": credential}, etag, actor=PROXY)
+    pending = seed.world.modules["M07"].repository.snapshot().signature_requests[seed.world.tenant_id, result.body["id"]]
+    assert pending.signer_id == seed.actor(PROXY) and pending.credential_id == credential
+    assert pending.status == "pending"
+    assert latest_event(seed.world, "publication.created", report_version_id=version) is None
