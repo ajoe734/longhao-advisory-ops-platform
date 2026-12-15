@@ -63,12 +63,25 @@ function traceable(source: Source) {
   return Boolean(source.id.trim() && source.version.trim());
 }
 
-// Verify the supplied evidence only. Never derive a replacement cost or contribution.
+// Check conservation in exact cents, without deriving weights, costs or contributions.
+function costCents(value: string) {
+  if (!isAmount(value) || !/^\d+(?:\.\d{1,2}0*)?$/.test(value)) return null;
+  const [whole = "", fraction = ""] = value.split(".");
+  return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
+}
+
 function validAllocation(row: Economics["allocations"][number]) {
-  if (!traceable(row.source) || !isAmount(row.source_cost) || Number(row.source_cost) < 0 ||
-      !row.shares.length || new Set(row.shares.map(s => s.chain)).size !== row.shares.length) return false;
-  return row.shares.every(s => Object.hasOwn(chainLabels, s.chain) && Number.isSafeInteger(s.weight) &&
-    s.weight > 0 && isAmount(s.amount) && Number(s.amount) >= 0);
+  let remaining = costCents(row.source_cost);
+  if (remaining === null || !traceable(row.source) || !row.shares.length) return false;
+  const seen = new Set<string>();
+  for (const share of row.shares) {
+    const cents = costCents(share.amount);
+    if (cents === null || !Object.hasOwn(chainLabels, share.chain) || seen.has(share.chain) ||
+        !Number.isSafeInteger(share.weight) || share.weight <= 0) return false;
+    seen.add(share.chain);
+    remaining -= cents;
+  }
+  return remaining === 0n;
 }
 
 function ledgerCurrencyMatches(data: Economics) {
@@ -340,7 +353,7 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
   const status = state === "complete" && contributions.some(item => item.value === null) ? "部分貢獻不可計算" : labels[state];
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
-    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {status}</p>
+    <p>幣別 {data.currency?.trim() || "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {status}</p>
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
       <thead><tr><th scope="col">項目</th><th scope="col">全體</th>
@@ -366,6 +379,9 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
       </li>)}</ul>}
       {data.allocations.map((allocation) => <section key={allocation.source.id}>
         <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)} {allocation.currency.trim() || "幣別待確認"}</h4>
+        {!allocation.source.id.trim() && <p>缺少分攤來源識別碼。</p>}
+        {!allocation.source.version.trim() && <p>缺少分攤來源版本。</p>}
+        {traceable(allocation.source) && !validAllocation(allocation) && <p>分攤金額、分鏈或權重無法核對。</p>}
         <SourceRef source={allocation.source} />
         <ul>{allocation.shares.map((share, index) => <li key={index}>{chainLabels[share.chain]}：{amount(share.amount)}，權重 {share.weight}</li>)}</ul>
       </section>)}
