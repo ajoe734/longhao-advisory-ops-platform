@@ -239,3 +239,140 @@ test("lost POST has no acknowledged ID even if a matching open request appears",
   assert.ok(!ui.button("提出更正要求"));
   assert.equal(ui.writes.length, 1);
 });
+
+test("412 keeps v1 for comparison and a new v2 confirmation clears v2 only", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.server.post.resolve(failure(412));
+  await ui.until(() => ui.text().includes("新版尚未可讀"));
+  assert.ok(!ui.input() && !ui.button("提出更正要求"));
+  ui.server.receipt = newer;
+  ui.button("重新載入").click();
+  await ui.until(() => ui.find('[data-state="changed"]'));
+  ui.button("比較差異").click();
+  await ui.until(() => ui.button("核對新版"));
+  assert.ok(ui.text().includes(reason) && !ui.input());
+  ui.button("核對新版").click();
+  await ui.until(() => ui.button("提出更正要求"));
+  assert.equal(ui.input().value, "");
+  assert.ok(fields.every(field => !ui.checkbox(field).checked));
+  assert.equal(ui.writes.length, 1);
+
+  const secondReason = "請檢視第二版合成資料";
+  const second = { ...request, id: id(10), original_answers_version: newer.answers_version, reason_code: secondReason };
+  ui.server.post = Promise.withResolvers();
+  await ui.fill(secondReason);
+  ui.button("送出更正要求").click();
+  await ui.until(() => ui.writes.length === 2);
+  assert.equal(ui.drafts.size, 2);
+  assert.equal(ui.writes[1].headers.get("If-Match"), '"2"');
+  assert.notEqual(ui.writes[0].headers.get("Idempotency-Key"), ui.writes[1].headers.get("Idempotency-Key"));
+  assert.deepEqual(ui.writes[1].body, { requested_fields: fields, reason_code: secondReason });
+  ui.server.receipt = withOpen(newer, { ...second, version: 3, state: "sent", provider_reference: "synthetic-v2" }, 2);
+  ui.server.post.resolve(Response.json(second, { status: 202 }));
+  await ui.until(() => ui.text().includes("synthetic-v2"));
+  assert.deepEqual([...ui.drafts.values()].map(JSON.parse), [{ fields, reason }]);
+  assert.ok(!ui.text().includes(reason) && !ui.text().includes("草稿"));
+  assert.equal(ui.writes.length, 2);
+});
+
+test("close, reopen and a peer's request during delayed preflight keep the exact unsent edit", async t => {
+  const ui = await screen(t);
+  await ui.fill();
+  ui.button("關閉並保留草稿").click();
+  await ui.open();
+  assert.equal(ui.input().value, reason);
+  assert.ok(fields.every(field => ui.checkbox(field).checked));
+  const preflight = Promise.withResolvers();
+  ui.server.read = () => preflight.promise;
+  ui.button("送出更正要求").click();
+  await ui.until(() => ui.reads.length === 2 && !ui.input());
+  assert.deepEqual([...ui.drafts.values()].map(JSON.parse), [{ fields, reason }]);
+  ui.server.read = undefined;
+  ui.server.receipt = withOpen(receipt, { reason_code: "另一人的更正要求" });
+  preflight.resolve(json(ui.server.receipt));
+  await ui.until(() => ui.text().includes("另一人的更正要求"));
+  assert.ok(ui.text().includes(reason) && !ui.input());
+  assert.equal(ui.confirmations.length, 1);
+  assert.equal(ui.writes.length, 0);
+});
+
+test("revoked POST and a read-only reopening hide the reason, fields and command", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.server.post.resolve(failure(403));
+  await ui.until(() => ui.find('[data-state="denied"]'));
+  assert.ok(!ui.text().includes(reason.trim()) && !ui.input());
+  ui.server.receipt = { ...receipt, allowed_actions: [], open_corrections: undefined };
+  ui.button("重新核對收件權限").click();
+  await ui.until(() => ui.text().includes(receipt.answer_sha256));
+  assert.ok(!ui.text().includes(reason.trim()) && !ui.input() && !ui.button("提出更正要求"));
+  assert.equal(ui.writes.length, 1);
+});
+
+test("an unknown request stays private on a read-only refresh and after the account changes", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.server.post.resolve(failure(503));
+  await ui.until(() => ui.find('[data-state="unknown"]'));
+  const key = ui.writes[0].headers.get("Idempotency-Key");
+  ui.server.receipt = { ...newer, allowed_actions: [], open_corrections: undefined };
+  ui.button("查詢原筆").click();
+  await ui.until(() => ui.find('[data-state="changed"]'));
+  ui.button("比較差異").click();
+  await ui.until(() => ui.button("核對新版"));
+  assert.ok(!ui.text().includes(reason.trim()) && !ui.text().includes(key) && !ui.input());
+  ui.server.receipt = receipt;
+  const other = ui.window.login({ ...operator, key: "other", actor_id: id(11), authorization: "synthetic-other" });
+  await ui.mount();
+  await ui.open();
+  assert.equal(other.size, 0);
+  assert.equal(ui.input().value, "");
+  assert.ok(!ui.text().includes(reason.trim()) && fields.every(field => !ui.checkbox(field).checked));
+  assert.equal(ui.writes.length, 1);
+});
+
+test("customer switch and return during POST keep the original lock until the late 202 and GET", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.server.customer = { ...customer, id: id(12) };
+  ui.server.receipt = { ...receipt, customer_id: ui.server.customer.id };
+  await ui.mount();
+  await ui.fill("另一客戶的草稿");
+  assert.ok(!ui.text().includes(reason.trim()));
+  ui.button("關閉並保留草稿").click();
+  ui.server.customer = customer;
+  ui.server.receipt = receipt;
+  await ui.mount();
+  assert.ok(ui.text().includes(reason) && !ui.button("提出更正要求") && !ui.input());
+  assert.equal(ui.drafts.size, 2);
+  ui.server.receipt = withOpen(receipt);
+  ui.server.post.resolve(acknowledged());
+  await ui.until(() => ui.button("查詢原筆"));
+  ui.button("查詢原筆").click();
+  await ui.until(() => ui.text().includes(id(8)));
+  assert.deepEqual([...ui.drafts.values()].map(JSON.parse), [{ fields, reason: "另一客戶的草稿" }]);
+  assert.ok(!ui.text().includes("草稿"));
+  assert.equal(ui.writes.length, 1);
+});
+
+test("a late acknowledgment cannot affect another login editing the same customer and version", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  const other = ui.window.login({ ...operator, key: "other", actor_id: id(11), authorization: "synthetic-other" });
+  await ui.mount();
+  assert.equal(ui.input().value, "");
+  const edit = "第二人仍在編輯";
+  await ui.fill(edit);
+  ui.server.post.resolve(acknowledged());
+  await delay(0);
+  assert.equal(ui.input().value, edit);
+  assert.ok(!ui.text().includes(reason.trim()) && !ui.text().includes(request.id));
+  ui.button("關閉並保留草稿").click();
+  ui.server.receipt = withOpen(receipt, { id: id(13), reason_code: "另一個未結要求" });
+  ui.button("查來源證據").click();
+  await ui.until(() => ui.text().includes(id(13)));
+  assert.deepEqual([...other.values()].map(JSON.parse), [{ fields, reason: edit }]);
+  assert.ok(!ui.text().includes(reason.trim()) && ui.text().includes(edit));
+  assert.equal(ui.writes.length, 1);
+});
