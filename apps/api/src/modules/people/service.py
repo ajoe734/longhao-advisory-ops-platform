@@ -140,7 +140,7 @@ class PeopleService:
             projection.revisions[staff_id] = summary["revision"] + 1
             return Result(resource.project(), resource.revision)
 
-        return self._command(tenant, actor, "request_change", key, {"staff": staff_id, **body}, apply)
+        return self._command(tenant, actor, "request_change", key, {"staff": staff_id, **body}, apply, authorize)
 
     def decide_change(self, principal: Principal, change_id: str, body: dict, expected: int | None, key: str) -> Result:
         tenant, actor = self._staff_actor(principal)
@@ -185,7 +185,7 @@ class PeopleService:
             projection.revisions[change.staff_id] += 1
             return Result(change.project(), change.revision)
 
-        return self._command(tenant, actor, "decide_change", key, {"change": change_id, **body}, apply)
+        return self._command(tenant, actor, "decide_change", key, {"change": change_id, **body}, apply, authorize)
 
     def signing_denial(
         self, tenant: str, actor: str, resource: str, instruments: tuple[str, ...],
@@ -290,7 +290,7 @@ class PeopleService:
                                            CLASSIFICATION, now, authority=authority)
             return Result(self._work_view(projection, tenant, row, assignment, actor, supervisor, blocked, now), assignment.revision)
 
-        return self._command(tenant, actor, "change_work", key, {"resource": resource, **body}, apply)
+        return self._command(tenant, actor, "change_work", key, {"resource": resource, **body}, apply, authorize)
 
     def _validate_approval(self, projection: Projection, change: Change, now: datetime):
         details = change.details
@@ -496,11 +496,15 @@ class PeopleService:
     def _staff_changes(self, projection: Projection, actor: str) -> list[Change]:
         return [change for change in projection.changes.values() if change.staff_id == actor]
 
-    def _command(self, tenant, actor, operation, key, body, apply):
+    def _command(self, tenant, actor, operation, key, body, apply, authorize):
         if not IDEMPOTENCY_KEY.fullmatch(key):
             raise invalid("Idempotency-Key 格式不符")
         digest = sha256(json.dumps(body, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
-        return self.repository.command(tenant, actor, operation, key, digest, self.clock(), apply)
+        result = self.repository.command(tenant, actor, operation, key, digest, self.clock(), apply)
+        if result.replayed:
+            # A matching receipt skips apply after waiting for the SQLite writer.
+            authorize(self.repository.read(tenant), self.clock())
+        return result
 
     @staticmethod
     def _principal_key(principal: Principal) -> tuple[str, str]:

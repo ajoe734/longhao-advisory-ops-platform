@@ -140,9 +140,15 @@ class RecoveryWorkbench:
             # The store can return a receipt or version conflict before invoking
             # the handler. Recheck the actor's current scope even on those paths.
             _, role = self._action_target(principal, kind, original_id, self._clock())
+            command_actor = principal
             if role == SIGNING_ROLE and role not in principal.roles:
-                principal = replace(principal, roles=frozenset({ORIGINAL_SIGNER}))
-            result = self.runtime.commands.execute(command, principal)
+                command_actor = replace(principal, roles=frozenset({ORIGINAL_SIGNER}))
+            result = self.runtime.commands.execute(command, command_actor)
+            if result.replayed:
+                # The store may have waited for a writer before reading the receipt.
+                _, current_role = self._action_target(principal, kind, original_id, self._clock())
+                if current_role != role:
+                    raise PlatformError(403, "RECOVERY_ACTION_DENIED", "目前職務已無權執行此操作。")
         except PlatformError as exc:
             # CommandBus already audits its own broad-role denials. The detailed
             # original-object boundary below is ours, so record only that denial.
