@@ -229,6 +229,7 @@ from github_bus import (
     sync_github_bus,
 )
 from provider_permissions import provider_capabilities as build_provider_capabilities, write_provider_capabilities
+from control_plane.runtime import codex_quota
 from watch_events import queue_delivery_event, run_scan, trim_seen_events
 
 
@@ -3287,6 +3288,7 @@ def maybe_rotate_antigravity_lane(
 def clear_provider_pause(
     state: dict[str, Any], agent_id: str, *,
     pause_keys: list[str] | None = None, affected_lanes: set[str] | None = None,
+    quota_paused_at: str | None = None,
 ) -> dict[str, Any]:
     """Retire a provider pause and the failure records that could resurrect it."""
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
@@ -3299,7 +3301,11 @@ def clear_provider_pause(
     lanes = affected_lanes or {normalized}
     retired = [entry for entry in state.get("dispatch_pauses", [])
                if cleared and normalize_agent_id(str(entry.get("provider") or "")) in lanes
-               and entry.get("failure_kind") in {"quota/terminal", "quota_terminal", "auth"}]
+               and entry.get("failure_kind") in {"quota/terminal", "quota_terminal", "auth"}
+               and (quota_paused_at is None or (
+                   entry.get("failure_kind") != "auth" and not entry.get("blocked_until")
+                   and entry.get("paused_at") == quota_paused_at
+               ))]
     state["dispatch_pauses"] = [entry for entry in state.get("dispatch_pauses", [])
                                 if entry not in retired]
     return {"cleared_provider_pauses": cleared, "retired_dispatch_pauses": retired}
@@ -3444,6 +3450,14 @@ def expire_provider_pauses(
             pauses.pop(pause_key, None)
             expired.append(pause_key)
             console_log(f"provider pause expired: scope={pause_key} now available", quiet=SUPERVISOR_LOG_QUIET)
+        elif (resume_at is not None and pause_key == f"pool:{entry.get('quota_pool')}"
+              and codex_quota.recovered(config, entry, provider_info_for_agent(config, provider_report, agent_id))):
+            result = clear_provider_pause(
+                state, agent_id, pause_keys=[pause_key], quota_paused_at=entry["paused_at"],
+            )
+            expired.append(pause_key)
+            retired = len(result["retired_dispatch_pauses"])
+            console_log(f"live quota verified: lane={agent_id} retired={retired}", quiet=SUPERVISOR_LOG_QUIET)
     return expired
 
 

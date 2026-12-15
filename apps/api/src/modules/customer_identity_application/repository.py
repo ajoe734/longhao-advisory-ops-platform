@@ -3,8 +3,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import RLock
-from typing import Callable, TypeVar
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from .domain import (
     Application,
@@ -15,8 +14,10 @@ from .domain import (
     IdempotencyReceipt,
     InboxReceipt,
     Job,
+    LegendFlowRegistration,
     MergeCase,
     OutboxEvent,
+    RegistrationCorrectionRequest,
 )
 
 
@@ -28,10 +29,10 @@ class StoreState:
     contact_index: dict[tuple[str, str], set[str]] = field(default_factory=dict)
     applications: dict[tuple[str, str], Application] = field(default_factory=dict)
     consents: dict[tuple[str, str], Consent] = field(default_factory=dict)
-    registrations: dict[tuple[str, str, int], Any] = field(default_factory=dict)
+    registrations: dict[tuple[str, str, int], LegendFlowRegistration] = field(default_factory=dict)
     registration_events: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     registration_latest_versions: dict[tuple[str, str], int] = field(default_factory=dict)
-    correction_requests: dict[tuple[str, str], Any] = field(default_factory=dict)
+    correction_requests: dict[tuple[str, str], RegistrationCorrectionRequest] = field(default_factory=dict)
     merge_cases: dict[tuple[str, str], MergeCase] = field(default_factory=dict)
     aliases: dict[tuple[str, str], str] = field(default_factory=dict)
     audit_events: list[AuditEvent] = field(default_factory=list)
@@ -41,6 +42,26 @@ class StoreState:
     jobs: dict[tuple[str, str], Job] = field(default_factory=dict)
     automation_runs: dict[tuple[str, str], Any] = field(default_factory=dict)
     automation_reviews: dict[tuple[str, str], Any] = field(default_factory=dict)
+
+    def open_corrections(self, registration: LegendFlowRegistration) -> list[RegistrationCorrectionRequest]:
+        # No resolution command exists yet. Every notification state, including
+        # sent, still represents an open request. Preserve historical duplicates.
+        return sorted(
+            (row for (tenant, _), row in self.correction_requests.items()
+             if tenant == row.tenant_id == registration.tenant_id
+             and row.registration_id == registration.id and row.customer_id == registration.customer_id),
+            key=lambda row: (row.created_at, row.id),
+        )
+
+    def correction_job_id(self, request: RegistrationCorrectionRequest) -> str | None:
+        matches = [
+            job.id for (tenant, _), job in self.jobs.items()
+            if tenant == job.tenant_id == request.tenant_id and job.kind == "legendflow_correction_request"
+            and job.payload.get("correction_request_id") == request.id
+            and job.payload.get("registration_id") == request.registration_id
+            and job.payload.get("customer_id") == request.customer_id
+        ]
+        return matches[0] if len(matches) == 1 else None
 
 
 T = TypeVar("T")

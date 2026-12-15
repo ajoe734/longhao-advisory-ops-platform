@@ -1,0 +1,190 @@
+"""Quota checks never require an online account in the test suite."""
+from concurrent.futures import Future
+from copy import deepcopy
+import json
+import sys
+import time
+import unittest
+from unittest.mock import patch
+
+from control_plane.domain.lane_health import quota_pool_key
+from control_plane.runtime import supervisor_runtime as runtime
+from control_plane.runtime import codex_quota as quota
+
+
+def limits():
+    return {"rateLimits": {"primary": {"usedPercent": 18, "resetsAt": time.time() + 3000}}}
+
+
+class QuotaTest(unittest.TestCase):
+    def setUp(self):
+        self.model = "available-model"
+        self.pool = quota_pool_key("codex", "account", self.model)
+        self.key = "pool:" + self.pool
+        self.config = {
+            "paths": {"status_file": "/work/board.json"},
+            "agents": {"lane": {"provider": "engine"}, "peer": {"provider": "engine"}},
+            "providers": {"engine": {"delivery_mode": "codex", "codex": {
+                "cli": sys.executable, "config_home": "/worker", "model": self.model}}},
+            "supervisor": {"provider_capabilities_refresh_interval_seconds": 600},
+        }
+        self.info = {
+            "verified": "verified", "installed": True, "auth_ready": True,
+            "selected_model": self.model, "delivery_mode": "codex",
+            "paths": {"binary": sys.executable, "resolved_codex_home": "/worker"},
+            "identity": {"fingerprint": "account", "state": "auth_ready",
+                         "provider_family": "codex", "quota_pool": self.pool},
+        }
+        self.report = {"providers": {"engine": self.info}}
+        self.pause = {
+            "kind": "quota", "scope": "quota_pool", "lane_id": "lane",
+            "identity_fingerprint": "account", "quota_pool": self.pool,
+            "paused_at": "2026-01-01T00:00:00Z", "resume_at": time.time() + 86400,
+            "resume_at_source": "reason_hint",
+        }
+        self.failure = {"provider": "lane", "failure_kind": "quota/terminal",
+                        "paused_at": self.pause["paused_at"]}
+        self.state = {"provider_pauses": {self.key: self.pause},
+                      "dispatch_pauses": [self.failure]}
+        self.job = Future()
+        for mock in (patch.object(quota, "_checks", {}),
+                     patch.object(quota._executor, "submit", return_value=self.job)):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def tick(self):
+        return runtime.expire_provider_pauses(self.config, self.state, self.report)
+
+    def test_same_generation_clears_only_its_own_terminal_record(self):
+        untouched = [dict(self.failure, **change) for change in [
+            {"provider": "peer"}, {"paused_at": "later"}, {"blocked_until": "tomorrow"},
+            {"failure_kind": "auth"}, {"failure_kind": "manual"}]]
+        self.state["dispatch_pauses"].extend(untouched)
+        self.state["provider_pauses"]["other"] = dict(self.pause, kind="auth", scope="lane", lane_id="other")
+        original = deepcopy(self.state)
+        self.assertEqual([], self.tick())
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        for state in (self.state, original):  # watch mode reloads the state once
+            self.state = state
+            self.assertEqual([self.key], self.tick())
+            self.assertEqual(untouched, state["dispatch_pauses"])
+            self.assertEqual(["other"], list(state["provider_pauses"]))
+            self.assertFalse(runtime.is_agent_dispatch_paused(
+                self.config, state, "peer", provider_report=self.report))
+        quota._executor.submit.assert_called_once()
+
+    def test_same_account_auth_still_blocks_all_shared_lanes(self):
+        self.state["provider_pauses"]["login"] = dict(self.pause, kind="auth", scope="identity")
+        self.tick()
+        self.job.set_result(True)
+        self.assertEqual([self.key], self.tick())
+        for lane in self.config["agents"]:
+            self.assertTrue(runtime.is_agent_dispatch_paused(
+                self.config, self.state, lane, provider_report=self.report))
+
+    def test_changes_during_probe_never_reuse_evidence(self):
+        self.tick()
+        self.job.set_result(True)
+        for obj, change in [
+            (self.pause, {"paused_at": "new"}), (self.pause, {"kind": "auth"}),
+            (self.pause, {"identity_fingerprint": "other"}), (self.info, {"auth_ready": False}),
+            (self.info["paths"], {"binary": "/other"}), (self.info, {"selected_model": "other"}),
+            (self.info["identity"], {"fingerprint": "different"}),
+            (self.info["identity"], {"quota_pool": "different"}),
+            (self.info["paths"], {"resolved_codex_home": "/new"}),
+        ]:
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertEqual([], self.tick())
+                self.assertIn(self.key, self.state["provider_pauses"])
+        quota._executor.submit.assert_called_once()
+
+    def test_untargeted_pauses_and_unknown_reports_do_not_launch(self):
+        for obj, change in [
+            (self.pause, {"kind": "auth"}), (self.pause, {"scope": "lane"}),
+            (self.pause, {"kind": "capacity"}), (self.pause, {"resume_at_source": "reset_seconds"}),
+            (self.pause, {"resume_at_source": "operator"}), (self.pause, {"paused_at": None}),
+            (self.info, {"verified": "unknown"}), (self.info, {"delivery_mode": "other"}),
+            (self.config["supervisor"], {"provider_capabilities_refresh_interval_seconds": 0}),
+        ]:
+            with self.subTest(change=change), patch.dict(obj, change):
+                self.assertEqual([], self.tick())
+        quota._executor.submit.assert_not_called()
+        self.pause["resume_at"] = time.time() - 1
+        self.assertEqual([self.key], self.tick())
+
+    def test_timeout_backoff_and_next_check(self):
+        with patch.object(quota.time, "monotonic", return_value=1000) as clock:
+            self.tick()
+            self.job.set_exception(TimeoutError())
+            clock.return_value += 599
+            self.assertEqual([], self.tick())
+            quota._executor.submit.assert_called_once()
+            clock.return_value += 2
+            self.assertEqual([], self.tick())
+            self.assertEqual(2, quota._executor.submit.call_count)
+
+    def test_ordinary_usage_denial_overrides_available_windows(self):
+        result = dict(limits(), ordinaryUsageAllowed=False)
+        self.assertFalse(quota.has_headroom(result, time.time()))
+
+    def test_allowed_or_unknown_usage_still_requires_available_windows(self):
+        now = time.time()
+        for allowed in (True, None):
+            with self.subTest(allowed=allowed):
+                result = dict(limits(), ordinaryUsageAllowed=allowed)
+                self.assertTrue(quota.has_headroom(result, now))
+                result["rateLimits"]["primary"]["usedPercent"] = 100
+                self.assertFalse(quota.has_headroom(result, now))
+
+    def test_checks_all_windows_and_rejects_unknowns(self):
+        window = limits()["rateLimits"]["primary"]
+        now = time.time()
+        self.assertTrue(quota.has_headroom(limits(), now))
+        for group in [
+            {}, {"secondary": window}, {"primary": dict(window, usedPercent=True)},
+            {"primary": dict(window, usedPercent=100)}, {"primary": dict(window, resetsAt=now)},
+            {"primary": window, "secondary": dict(window, usedPercent=100)},
+            {"primary": window, "rateLimitReachedType": "usage"},
+            {"primary": window, "spendControlReached": True}, {"primary": window, "individualLimit": {}},
+        ]:
+            with self.subTest(group=group):
+                self.assertFalse(quota.has_headroom(dict(limits(), rateLimitsByLimitId={"other": group}), now))
+
+    def test_protocol_reads_matching_model_and_rejects_rpc_errors(self):
+        import subprocess
+        code = """
+import json, sys
+responses = json.loads(sys.argv[1])
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method = request["method"]
+    if method == "account/read":
+        assert request["params"]["refreshToken"] is False
+    print(json.dumps({"method": "notice"}), flush=True)
+    print(json.dumps(dict(responses[method], id=request["id"])), flush=True)
+"""
+        responses = {
+            "initialize": {"result": {}},
+            "account/read": {"result": {"account": {"type": "chatgpt"}}},
+            "account/rateLimits/read": {"result": limits()},
+            "model/list": {"result": {"data": [{"model": self.model}]}},
+        }
+        with subprocess.Popen([sys.executable, "-c", code, json.dumps(responses)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            self.assertTrue(quota._read_limits(proc, self.model))
+            self.assertFalse(quota._read_limits(proc, "not-available"))
+        responses["account/rateLimits/read"] = {"error": {"code": 401}}
+        with subprocess.Popen([sys.executable, "-c", code, json.dumps(responses)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            with self.assertRaises(ValueError):
+                quota._read_limits(proc, self.model)
+
+    def test_changed_login_rejected_before_launch(self):
+        probe = quota.Probe(sys.executable, "/worker", self.model, "account", "lane", "stamp")
+        with patch.object(quota, "_codex_identity", return_value={"fingerprint": "new"}), \
+                patch.object(quota.subprocess, "Popen") as child:
+            self.assertFalse(probe.run())
+            child.assert_not_called()

@@ -162,7 +162,10 @@ class M01Controller:
         if operation_id == "receive_legendflow_registration":
             return self.service.receive_legendflow_registration(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_legendflow_registration":
-            return self.service.get_legendflow_registration(context, path["registration_id"], correlation_id=correlation_id)
+            return self.service.get_legendflow_registration(
+                context, path["registration_id"], correlation_id=correlation_id,
+                include_open_corrections=headers.get("x-include-open-corrections", "").lower() == "true",
+            )
         if operation_id == "request_legendflow_correction":
             return self.service.request_legendflow_correction(
                 context, path["registration_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
