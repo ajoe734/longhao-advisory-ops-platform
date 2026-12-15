@@ -553,3 +553,119 @@ test("a late evidence upload cannot start a command after leaving the case", asy
   assert.equal(ui.posts().length, 0);
   assert.equal(ui.find("input").value, "");
 });
+
+async function returnToCase(ui) {
+  ui.window.location.hash = "/aml/cases/case-2";
+  await until(() => ui.text().includes("案件 case-2"));
+  assert.doesNotMatch(ui.text(), /舊預覽/);
+  ui.window.location.hash = "/aml/cases/case-1";
+  await until(() => /案件 case-1|無權限/.test(ui.text()));
+}
+
+async function submitInvestigation(ui) {
+  await until(() => ui.find("input"));
+  ui.fillReason("合成比較");
+  ui.button("送出調查作業").click();
+}
+
+test("conflict re-entry after denial never restores a previous restricted preview", async t => {
+  let reads = 0;
+  const ui = await mount(t, req => {
+    if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+    if (req.method === "POST") return Response.json({ current_version: 5 }, { status: 412 });
+    reads++;
+    if (reads === 2 || reads === 3) return problem(403);
+    const version = reads === 1 ? 3 : reads === 4 ? 4 : 5;
+    return Response.json(baseCase("case-1", { version, restricted_evidence_ids: ["ref"],
+      allowed_actions: version === 3 ? ["add_aml_case_action"] : [],
+      evidence_previews: version === 4 ? [] : [{ asset_id: "ref", text: version === 3 ? "舊預覽" : "新預覽" }] }));
+  });
+  await until(() => ui.find(".m04-evidence-preview"));
+  assert.match(ui.text(), /舊預覽/);
+  await submitInvestigation(ui);
+  await until(() => ui.button("重載並檢視差異"));
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.text().includes("無權限"));
+  assert.doesNotMatch(ui.text(), /舊預覽/);
+  await returnToCase(ui);
+  assert.match(ui.text(), /無權限/);
+  assert.doesNotMatch(ui.text(), /舊預覽/);
+  await returnToCase(ui);
+  assert.equal(ui.find(".m04-evidence-preview"), null);
+  assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.text().includes("新預覽"));
+  assert.doesNotMatch(ui.text(), /舊預覽/);
+  ui.button("確認差異並使用新版").click();
+  await until(() => !ui.button("確認差異並使用新版"));
+  assert.ok(!ui.find("input"));
+  assert.equal(ui.posts().length, 1);
+});
+
+for (const replay of [false, true]) {
+  for (const current_version of [undefined, null, 4]) {
+    test(`412 version ${current_version} on ${replay ? "replay" : "first send"} requires a newer read and confirmation`, async t => {
+      let posts = 0;
+      let version = 3;
+      const ui = await mount(t, req => {
+        if (req.method === "GET") return Response.json(baseCase("case-1", { version }));
+        posts++;
+        if (replay && posts === 1) throw new TypeError("response lost");
+        if (version === 4) return Response.json({});
+        return Response.json({ type: "about:blank", title: "Conflict", status: 412, code: "stale_version",
+          correlation_id: "3570184e-e1c3-41ae-a07b-31c9ab17b77e", retryable: false, current_version }, { status: 412 });
+      });
+      await submitInvestigation(ui);
+      if (replay) {
+        await until(() => ui.button("重送原請求"));
+        ui.button("重送原請求").click();
+      }
+      await until(() => posts === (replay ? 2 : 1) && (ui.button("重載並檢視差異")
+        || ui.button("重送原請求") || ui.button("送出調查作業")?.disabled === false));
+      ui.button("重送原請求")?.click();
+      ui.button("送出調查作業")?.click();
+      await delay(20);
+      assert.equal(ui.posts().length, replay ? 2 : 1);
+      assert.equal(ui.evidencePosts().length, 1);
+      assert.equal(new Set(ui.posts().map(p => p.headers.get("Idempotency-Key"))).size, 1);
+      assert.match(ui.text(), /版本 3/);
+      if (current_version == null) assert.doesNotMatch(ui.text(), /目前版本：\d/);
+      ui.button("重載並檢視差異").click();
+      await until(() => ui.text().includes("尚未"));
+      assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
+      version = 4;
+      ui.button("重載並檢視差異").click();
+      await until(() => ui.button("確認差異並使用新版"));
+      assert.match(ui.text(), /原送出版本 3，目前版本 4/);
+      assert.ok(!ui.find("input"));
+      ui.button("確認差異並使用新版").click();
+      await submitInvestigation(ui);
+      await until(() => ui.text().includes("作業已記錄"));
+      assert.equal(ui.posts().at(-1).headers.get("If-Match"), '"4"');
+      assert.equal(ui.evidencePosts().length, 2);
+    });
+  }
+}
+
+test("conflict re-entry remembers the highest version before confirmation", async t => {
+  let version = 3;
+  const ui = await mount(t, req => {
+    if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+    if (req.method === "POST") return Response.json({ current_version: 4 }, { status: 412 });
+    return Response.json(baseCase("case-1", { version, risk_level: version === 6 ? "high" : "standard" }));
+  });
+  await submitInvestigation(ui);
+  await until(() => ui.button("重載並檢視差異"));
+  version = 6;
+  await returnToCase(ui);
+  assert.match(ui.text(), /原送出版本 3，目前版本 6.*一般 → 高/);
+  version = 4;
+  await returnToCase(ui);
+  assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
+  assert.match(ui.text(), /版本 3.*目前版本：6/);
+  version = 6;
+  ui.button("重載並檢視差異").click();
+  await until(() => ui.button("確認差異並使用新版"));
+  assert.equal(ui.posts().length, 1);
+  assert.equal(ui.evidencePosts().length, 1);
+});
