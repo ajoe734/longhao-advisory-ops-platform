@@ -17,7 +17,7 @@ const [bundle] = await build({
 });
 const script = bundle.output.find(item => item.type === "chunk").code;
 const now = "2026-12-12T02:00:00Z";
-const actor = { key: "operator", actor_id: crypto.randomUUID(), actor_type: "human", label: "合成交付主管",
+const actor = { key: "operator", actor_id: crypto.randomUUID(), actor_type: "human", group: "合成", label: "合成交付主管",
   roles: ["delivery_operator", "delivery_supervisor", "service_agent"], authorization: "synthetic-operator" };
 const publication = { id: crypto.randomUUID(), tenant_id: crypto.randomUUID(), report_version_id: crypto.randomUUID() };
 const letter = { id: crypto.randomUUID(), event_id: crypto.randomUUID(), version: 9 };
@@ -98,9 +98,12 @@ async function mount(t, post, items = [delivered, unknown, failed]) {
     await delay(10);
   };
   const posts = () => requests.filter(r => r.method === "POST");
-  const reads = () => requests.filter(r => r.url.startsWith("/api/v1/deliveries?"));
+  const change = (select, value) => {
+    select.value = value;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  };
   await until(() => find("tbody tr"));
-  return { window, data, confirmations, find, text, button, detail, select, reason, posts, reads, input };
+  return { window, data, confirmations, find, text, button, detail, select, reason, posts, change };
 }
 
 const query = "查詢供應商並對帳";
@@ -156,11 +159,8 @@ test("lost response after enqueue blocks further sends even on a stale read or f
   const ui = await mount(t, () => { throw new TypeError("lost after commit"); });
   await ui.select(failed);
   await ui.reason();
-  if (ui.find("#m09-approved-by") && !ui.find("#m09-approved-by").readOnly) {
-    ui.input(ui.find("#m09-approved-by"), actor.actor_id);
-    await delay(10);
-  }
-  const send = ui.button(redrive) ?? ui.button("送出重驅申請");
+  assert.equal(ui.find("#m09-approved-by"), null);
+  const send = ui.button(redrive);
   assert.ok(enabled(send));
   send.click();
   await until(() => ui.posts().length);
@@ -211,4 +211,158 @@ test("412 requires version comparison, never repeats a stale reconciliation", as
   await until(() => ui.posts().length === 2);
   assert.equal(ui.posts()[1].headers.get("If-Match"), '"5"');
   assert.notEqual(ui.posts()[1].headers.get("Idempotency-Key"), ui.posts()[0].headers.get("Idempotency-Key"));
+});
+
+test("one publication: query only the unknown, enqueue only the confirmed failure and follow its own receipt", async t => {
+  const found = { ...unknown, version: 5, state: "accepted", accepted_at: now, provider_message_ref: "found-ref" };
+  const queued = { ...failed, allowed_actions: ["reconcile_delivery"], dead_letter: undefined };
+  const ui = await mount(t, ({ url }, data) => {
+    if (url === lookup) {
+      data.items = [delivered, found, failed];
+      return answer(found);
+    }
+    data.items = [delivered, found, queued];
+    return answer(receipt);
+  });
+  await ui.select(delivered);
+  assert.match(ui.text(), /已送達 1.*已讀回執 0/);
+  assert.ok(!enabled(ui.button(query)) && !ui.button(redrive));
+  const filter = ui.find("select");
+  ui.change(filter, "unknown");
+  await until(() => ui.find("tbody")?.rows.length === 1);
+  await ui.select(unknown);
+  assert.ok(!ui.button(redrive));
+  await ui.reason();
+  ui.button(query).click();
+  await until(() => ui.detail()?.textContent.includes("found-ref"));
+  assert.equal(filter.value, "unknown");
+  assert.ok(!ui.find("tbody tr"));
+  assert.match(ui.detail().textContent, /供應商已受理/);
+  assert.doesNotMatch(ui.detail().textContent, /receipt-of-success|已送達/);
+  ui.change(filter, "failed");
+  await until(() => ui.find("tbody tr"));
+  await ui.select(failed);
+  await until(() => ui.detail().textContent.includes(publication.report_version_id));
+  await ui.reason();
+  ui.data.confirm = false;
+  ui.button(redrive).click();
+  assert.equal(ui.posts().length, 1);
+  ui.data.confirm = true;
+  ui.button(redrive).click();
+  await until(() => ui.detail()?.textContent.includes(receipt.receipt_id) && ui.button("查詢原筆"));
+  for (const id of [failed.id, failed.customer_id, publication.report_version_id, "v4", "v9"]) {
+    assert.ok(ui.confirmations.at(-1).includes(id));
+  }
+  assert.equal(filter.value, "failed");
+  assert.ok(!ui.button(redrive));
+  assert.doesNotMatch(ui.detail().textContent, /receipt-of-success|已送達/);
+  ui.data.items = [delivered, found, { ...queued, version: 5, state: "delivered", delivered_at: now,
+    allowed_actions: [], receipts: [{ ...delivered.receipts[0], id: "restored-receipt", asset_id: "restored-asset" }] }];
+  ui.button("查詢原筆").click();
+  await until(() => ui.detail()?.textContent.includes("restored-receipt"));
+  assert.equal(filter.value, "failed");
+  assert.match(ui.detail().textContent, /provider_rejected/);
+  assert.ok(ui.detail().textContent.includes(receipt.receipt_id));
+  assert.deepEqual(ui.posts().map(r => r.url), [lookup, retry]);
+});
+
+for (const [code, message] of [
+  ["content_expired_cannot_redrive", /內容已過期/],
+  ["entitlement_not_active_cannot_redrive", /權益不符/],
+]) {
+  test("server refusal stops this member and retains the reason: " + code, async t => {
+    const ui = await mount(t, () => problem(409, code));
+    await ui.select(failed);
+    await ui.reason();
+    ui.button(redrive).click();
+    await until(() => ui.detail()?.textContent.includes(code));
+    assert.match(ui.detail().textContent, message);
+    await ui.select(unknown);
+    assert.doesNotMatch(ui.detail().textContent, message);
+    await ui.select(failed);
+    assert.ok(!ui.button(redrive));
+    assert.match(ui.detail().textContent, message);
+    assert.equal(ui.posts().length, 1);
+  });
+}
+
+test("a stale allowed action or a job alone cannot authorize recovery", async t => {
+  const ui = await mount(t, () => answer(receipt), [
+    { ...delivered, dead_letter: letter, allowed_actions: failed.allowed_actions },
+    { ...unknown, dead_letter: letter, allowed_actions: failed.allowed_actions },
+    { ...failed, allowed_actions: [] },
+  ]);
+  for (const row of [delivered, unknown, failed]) {
+    await ui.select(row);
+    assert.ok(!ui.button(redrive));
+    if (row !== unknown) assert.ok(!enabled(ui.button(query)));
+  }
+  assert.equal(ui.posts().length, 0);
+});
+
+test("a response for another member or job never becomes evidence for this delivery", async t => {
+  const ui = await mount(t, ({ url }) => url === lookup
+    ? answer({ ...unknown, customer_id: delivered.customer_id, version: 5, provider_message_ref: "wrong-member" })
+    : answer({ ...receipt, event_id: crypto.randomUUID(), receipt_id: "wrong-receipt" }));
+  for (const [row, label] of [[unknown, query], [failed, redrive]]) {
+    await ui.select(row);
+    await ui.reason();
+    ui.button(label).click();
+    await until(() => ui.find('[data-state="unknown"]'));
+    assert.doesNotMatch(ui.text(), /wrong-member|wrong-receipt/);
+    assert.ok(!ui.button(redrive));
+  }
+  assert.deepEqual(ui.posts().map(r => r.url), [lookup, retry]);
+});
+
+test("redrive 412 compares the job versions, rechecks the new action and never copies approval", async t => {
+  const next = { ...failed, version: 5, dead_letter: { ...letter, version: 10, event_id: crypto.randomUUID() } };
+  const ui = await mount(t, (_, data) => {
+    data.items = [delivered, unknown, next];
+    return problem(412, "changed_job", 10);
+  });
+  await ui.select(failed);
+  await ui.reason();
+  ui.button(redrive).click();
+  await until(() => ui.detail()?.textContent.match(/v9.*v10/));
+  assert.ok(!ui.button(redrive));
+  ui.button("比較差異").click();
+  await until(() => ui.button("重新套入仍有效內容"));
+  ui.button("重新套入仍有效內容").click();
+  await until(() => enabled(ui.button(redrive)));
+  assert.equal(ui.posts().length, 1);
+  ui.button(redrive).click();
+  await until(() => ui.posts().length === 2);
+  assert.equal(ui.confirmations.length, 2);
+  assert.equal(ui.posts()[1].headers.get("If-Match"), '"10"');
+  assert.equal(JSON.parse(ui.posts()[1].body).expected_event_id, next.dead_letter.event_id);
+});
+
+test("late completion cannot override a different selection, a route remount, or a new identity", async t => {
+  const pending = Promise.withResolvers();
+  const ui = await mount(t, () => pending.promise);
+  await ui.select(failed);
+  await ui.reason();
+  ui.button(redrive).click();
+  await until(() => ui.posts().length);
+  const key = ui.posts()[0].headers.get("Idempotency-Key");
+  ui.window.location.hash = "#/deliveries?delivery=" + failed.id;
+  await until(() => ui.find("tbody")?.rows.length === 1 && ui.detail()?.textContent.includes(key));
+  assert.ok(!ui.button(redrive));
+  ui.data.items = [{ ...failed, allowed_actions: [], dead_letter: undefined }];
+  const identity = ui.window.document.querySelector(".identity select");
+  ui.change(identity, "viewer");
+  await until(() => ui.detail()?.textContent.includes(failed.id) && !ui.text().includes(key));
+  pending.resolve(answer(receipt));
+  await delay(30);
+  assert.ok(!ui.text().includes(key) && !ui.text().includes(receipt.receipt_id));
+  assert.ok(!ui.button(redrive));
+  ui.change(identity, "operator");
+  await until(() => ui.detail()?.textContent.includes(receipt.receipt_id));
+  assert.ok(ui.detail().textContent.includes(key));
+  ui.data.read = () => problem(403, "access_revoked");
+  ui.button("查詢原筆").click();
+  await until(() => ui.find('[data-state="denied"]'));
+  assert.ok(!ui.text().includes(key) && !ui.text().includes(failed.customer_id));
+  assert.equal(ui.posts().length, 1);
 });

@@ -186,3 +186,16 @@ def test_approval_field_cannot_grant_authority_or_change_actor(m09, partial, ope
     assert worker.run_once("ux5", TENANT).leased == 0
     assert rows(client) == page
     assert_calls(m09)
+
+
+@pytest.mark.parametrize(("member", "code"), [(SUCCESS, "job_not_dead_letter"), (UNKNOWN, "delivery_not_failed")])
+def test_server_rejects_redrive_even_if_a_hidden_job_is_submitted(m09, partial, member, code):
+    client, page, worker = partial
+    row = page[member]
+    job = m09["repository"].read(lambda state: state.jobs[TENANT, state.job_by_message[TENANT, row["id"]]])
+    letter = {"id": job.id, "version": job.version, "event_id": job.dead_letter_event_id or str(uuid4())}
+    response = call(client, {**row, "dead_letter": letter}, "redrive-ux5-wrong-state")
+    assert response.status_code == 409 and response.json()["code"] == code
+    assert worker.run_once("ux5", TENANT).leased == 0
+    assert rows(client) == page
+    assert_calls(m09)
