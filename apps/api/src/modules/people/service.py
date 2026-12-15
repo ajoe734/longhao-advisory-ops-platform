@@ -157,8 +157,11 @@ class PeopleService:
         rows = self.research.list_for_tenant(tenant)
         projection = self.repository.read(tenant)
         now = self.clock()
+        authority = self._role_state(projection, tenant, actor, now, base_roles=principal.roles)
         items = []
         for row in rows:
+            if not supervisor and self._authority_denial(authority, row.version_id):
+                continue
             assignment = projection.work.get(row.version_id, WorkAssignment())
             if row.status in SIGNABLE and row.expires_at <= now:
                 row = replace(row, status="expired")
@@ -166,7 +169,8 @@ class PeopleService:
                 if assignment.history and (supervisor or self._participated(assignment, actor)):
                     items.append(self._work_view(projection, tenant, row, assignment, actor, supervisor, None, now))
                 continue
-            blocked = self._signing_denial(projection, tenant, actor, row.version_id, row.instruments, None, PURPOSE, CLASSIFICATION, now)
+            blocked = self._signing_denial(projection, tenant, actor, row.version_id, row.instruments, None, PURPOSE,
+                                           CLASSIFICATION, now, authority=authority)
             if supervisor or blocked is None or assignment.assignee == actor or actor in assignment.recusals:
                 items.append(self._work_view(projection, tenant, row, assignment, actor, supervisor, blocked, now))
         return Result({"items": items, "policy": POLICY})
@@ -180,12 +184,18 @@ class PeopleService:
         evidence = uuid(body["evidence_id"], "evidence_id")
         supervisor = REVIEWER in principal.roles
         if action not in {"recuse", "assign"} or (action == "assign" and not supervisor) or (
-            action == "recuse" and principal.roles.isdisjoint({"analyst", SIGNING_ROLE})
+            action == "recuse" and SIGNING_ROLE not in principal.roles
         ):
             raise PlatformError(403, "PEOPLE_WORK_DENIED", "目前身分無權操作此待辦。")
         if (action == "assign") != ("assignee_id" in body):
             raise invalid("只有改派須提供承辦人")
         assignee = uuid(body["assignee_id"], "assignee_id") if action == "assign" else None
+        if action == "recuse":
+            # The repository can replay a receipt before calling apply. Check
+            # access to this report even if another report still grants the role.
+            authority = self._role_state(self.repository.read(tenant), tenant, actor, self.clock(), base_roles=principal.roles)
+            if self._authority_denial(authority, resource):
+                raise PlatformError(403, "PEOPLE_WORK_DENIED", "僅可迴避本人有權處理的待辦。")
         # Read the owning module before taking the People lock. M07 takes its
         # repository lock before revalidating People on a verified callback.
         row = next((item for item in self.research.list_for_tenant(tenant) if item.version_id == resource), None)
@@ -201,7 +211,8 @@ class PeopleService:
                 raise PlatformError(409, "PEOPLE_WORK_CLOSED", "待辦目前不可改派或迴避。")
             previous = assignment.assignee
             if action == "recuse":
-                if previous not in {None, actor} or (previous is None and SIGNING_ROLE not in principal.roles):
+                blocked = self._signing_denial(projection, tenant, actor, resource, row.instruments, None, PURPOSE, CLASSIFICATION, now)
+                if not self._can_recuse(assignment, actor, blocked):
                     raise PlatformError(403, "PEOPLE_WORK_DENIED", "僅可迴避本人有權處理的待辦。")
                 assignment.recusals.add(actor)
                 if previous == actor:
@@ -312,17 +323,24 @@ class PeopleService:
             state.qualification_block = self._qualification_denial(state, now, credential_id)
         return state
 
-    def _signing_denial(self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now, *, check_assignment=True):
-        if purpose != PURPOSE or classification != CLASSIFICATION:
-            return "PEOPLE_SCOPE_DENIED"
-        state = self._role_state(projection, tenant, actor, now, credential_id=credential_id)
+    def _authority_denial(self, state: StaffState, resource: str) -> str | None:
         if state.employment != "active":
             return "PEOPLE_EMPLOYMENT_INACTIVE"
         grants = (*state.grants.values(), *state.delegations.values())
         if SIGNING_ROLE not in state.roles and not any(self._covers(change, resource) for change in grants):
             return "PEOPLE_ROLE_OUT_OF_SCOPE"
-        if state.qualification_block:
-            return state.qualification_block
+        return state.qualification_block
+
+    def _signing_denial(
+        self, projection: Projection, tenant, actor, resource, instruments, credential_id, purpose, classification, now,
+        *, check_assignment=True, authority: StaffState | None = None,
+    ):
+        if purpose != PURPOSE or classification != CLASSIFICATION:
+            return "PEOPLE_SCOPE_DENIED"
+        state = authority or self._role_state(projection, tenant, actor, now, credential_id=credential_id)
+        blocked = self._authority_denial(state, resource)
+        if blocked:
+            return blocked
         events = self._staff_changes(projection, actor)
         cleared = {change.details["disclosure_id"] for change in events if change.kind == "clear_conflict"
                    and change.state == "approved" and self._effective_at(change) <= now}
@@ -354,6 +372,12 @@ class PeopleService:
     def _effective_at(change: Change) -> datetime:
         return max(change.effective_at, change.decided_at or change.proposed_at)
 
+    @staticmethod
+    def _can_recuse(work: WorkAssignment, actor: str, blocked: str | None) -> bool:
+        if actor in work.recusals or work.assignee not in {None, actor}:
+            return False
+        return blocked is None or (work.assignee == actor and blocked == "PEOPLE_INSTRUMENT_CONFLICT")
+
     def _work_view(
         self, projection: Projection, tenant: str, row: ResearchWork, work: WorkAssignment, actor: str,
         supervisor: bool, blocked: str | None, now: datetime,
@@ -361,9 +385,7 @@ class PeopleService:
         actions = []
         if supervisor and row.status == "ready_to_sign":
             actions.append("assign")
-        if row.status in SIGNABLE and actor not in work.recusals and (
-            work.assignee == actor or (work.assignee is None and blocked is None)
-        ):
+        if row.status in SIGNABLE and self._can_recuse(work, actor, blocked):
             actions.append("recuse")
         eligible = []
         if "assign" in actions:
