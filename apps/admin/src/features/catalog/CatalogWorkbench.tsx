@@ -1,4 +1,4 @@
-import { Fragment } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
 
 const LABEL: Record<string, string> = {
@@ -16,11 +16,54 @@ const LABEL: Record<string, string> = {
   pause: "暫停上架",
 };
 
+type ReviewStatus = "pending" | "unconfirmed";
+
 export function CatalogWorkbench({ state, onReview, onReload }: {
   state: ViewState<PortfolioCatalogRecord[]>;
-  onReview: (record: PortfolioCatalogRecord, action: ReviewAction) => void;
+  onReview: (record: PortfolioCatalogRecord, action: ReviewAction) => void | Promise<void>;
   onReload: () => void;
 }) {
+  // Claim the row before onReview can open a prompt or React can commit disabled.
+  const reviews = useRef(new Map<string, ReviewStatus>());
+  const [statuses, setStatuses] = useState<ReadonlyMap<string, ReviewStatus>>(() => new Map());
+  useEffect(() => {
+    const active = reviews.current;
+    return () => active.clear();
+  }, []);
+
+  function reviewActions(record: PortfolioCatalogRecord) {
+    const key = `${record.tenant_id}:${record.id}`;
+    const status = statuses.get(key);
+    const pending = status === "pending";
+
+    async function submit(action: ReviewAction) {
+      const active = reviews.current;
+      if (active.get(key) === "pending" || !record.allowed_actions.includes(action)) return;
+      active.set(key, "pending");
+      setStatuses(new Map(active));
+      let unconfirmed = false;
+      try {
+        await onReview(record, action);
+      } catch {
+        // The screen handles API errors. An unexpected rejection cannot confirm a decision.
+        unconfirmed = true;
+      } finally {
+        if (active.delete(key)) {
+          if (unconfirmed) active.set(key, "unconfirmed");
+          setStatuses(new Map(active));
+        }
+      }
+    }
+
+    return <div className="catalog-actions">
+      {record.allowed_actions.map(action => <button key={action} type="button" disabled={pending}
+        onClick={() => submit(action)}>{LABEL[action]}</button>)}
+      {pending && record.allowed_actions.length > 0 && <span role="status">審查處理中…</span>}
+      {status === "unconfirmed" && record.allowed_actions.length > 0 &&
+        <span role="alert">無法確認審查結果，請重新載入核對。</span>}
+    </div>;
+  }
+
   if (state.kind === "loading") return <p role="status">載入模型 Portfolio 型錄中…</p>;
   if (state.kind === "empty") return <section className="panel"><h3>尚無可檢視型錄</h3><p>{state.message}</p><button onClick={onReload}>重新載入</button></section>;
   if (state.kind === "denied") return <p role="alert">沒有此型錄工作區權限。{state.correlationId && ` 追蹤碼：${state.correlationId}`}</p>;
@@ -42,7 +85,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
         <td><strong>{record.listing_state === "approved" && record.published_listing_version !== record.snapshot_version
           ? "已核准・非現行上架" : LABEL[record.listing_state]}</strong>{record.integrity_codes.length > 0 && <small className="catalog-danger">{record.integrity_codes.join("、")}</small>}</td>
         <td>{record.published_listing_version ? `v${record.published_listing_version}` : "尚未上架"}</td>
-        <td><div className="catalog-actions">{record.allowed_actions.map((action) => <button key={action} onClick={() => onReview(record, action)}>{LABEL[action]}</button>)}</div></td>
+        <td>{reviewActions(record)}</td>
       </tr>
       <tr><td colSpan={6}><CatalogReviewEvidence record={record} /></td></tr></Fragment>)}</tbody>
     </table></div>
