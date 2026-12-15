@@ -165,3 +165,130 @@ test("both revision and full SHA-256 must match, even with the same source", asy
   assert.match(text(), /previous-mail/);
   assert.match(text(), /wrong-hash/);
 });
+
+test("a failed or incomplete read cannot appear as zero uses of the target", async t => {
+  const { model, text, click, form, posts, uploads } = await mount(t, 503);
+  await until(() => text().includes("ref-503"));
+  assert.equal(form(), undefined);
+  assert.doesNotMatch(text(), /尚無相符|結果未知|尚無使用/);
+  const view = material("m1", [previous]);
+  model.m1 = { ...view, uses: null };
+  await click("重新載入");
+  await until(() => text().includes("無法取得原筆"));
+  assert.equal(form(), undefined);
+  assert.doesNotMatch(text(), /尚無相符|結果未知|尚無使用/);
+  model.m1 = view;
+  await click("重新載入");
+  await until(form);
+  assert.match(form().textContent, /此版次與摘要尚無相符的使用紀錄/);
+  assert.match(form().textContent, /外部通路撤下狀態未知/);
+  assert.doesNotMatch(form().textContent, /previous-mail|91\.00/);
+  assert.match(text(), /previous-mail/);
+  assert.equal(posts.length + uploads.length, 0);
+});
+
+test("unknown withdrawal stays locked until the original decision and internal state agree", async t => {
+  const { model, form, click, submit, posts, uploads, button, text, find } = await mount(t);
+  await until(form);
+  const initial = model.m1;
+  model.decide = () => failure(503);
+  submit();
+  await until(() => button("查詢原筆"));
+  const key = posts[0].key;
+  assert.ok(find('[data-state="unknown"]').textContent.includes(key));
+  assert.ok(button("撤回核准版").matches(":disabled"));
+  assert.match(form().textContent, /home-banner/);
+  submit();
+  model.m1 = 503;
+  await click("查詢原筆");
+  await until(() => find('[role="alert"]')?.textContent.includes("ref-503") && button("查詢原筆"));
+  assert.equal(form(), undefined);
+  assert.ok(text().includes(key));
+  assert.doesNotMatch(text(), /尚無相符|已查到相符|內部核准已撤回/);
+  // Even an appended decision is inconsistent if the same approval is still effective.
+  model.m1 = { ...withdrawn(initial), effective_revision: 2,
+    versions: [old, { ...approved, decisions: [approval, withdrawal] }, draft] };
+  await click("查詢原筆");
+  await until(() => text().includes(withdrawal.evidence.asset_id));
+  assert.ok(text().includes(key));
+  assert.doesNotMatch(text(), /已查到相符|內部核准已撤回/);
+  model.m1 = withdrawn(initial);
+  await click("查詢原筆");
+  await until(() => text().includes("已查到相符"));
+  assert.equal(find('[data-state="unknown"]'), null);
+  assert.equal(form(), undefined);
+  assert.match(text(), /內部核准已撤回/);
+  assert.match(text(), /外部通路撤下狀態未知/);
+  assert.equal(posts.length, 1);
+  assert.equal(uploads.length, 1);
+});
+
+test("412 compares the effective uses before and after a concurrent placement, without resubmission", async t => {
+  const { model, form, submit, click, posts, uploads, button, find } = await mount(t);
+  await until(form);
+  model.decide = () => failure(412);
+  model.m1 = material("m1", [...model.m1.uses, use(approved, "new-placement", 100, "9")]);
+  submit();
+  await click("比較差異");
+  await until(() => button("重新套入仍有效內容"));
+  const comparison = find('[data-state="changed"]').textContent;
+  assert.match(comparison, /原版：核准版 v2.*歷史使用 2 筆.*NT\$ 18\.01/);
+  assert.match(comparison, /新版：核准版 v2.*歷史使用 3 筆.*NT\$ 19\.01/);
+  assert.doesNotMatch(comparison, /修訂中|previous-mail|全版本使用/);
+  assert.match(form().textContent, /new-placement/);
+  assert.ok(button("撤回核准版").matches(":disabled"));
+  await click("重新套入仍有效內容");
+  await until(() => !find('[data-state="changed"]'));
+  assert.equal(form().elements.namedItem("reason").value, withdrawal.reason);
+  assert.equal(form().elements.namedItem("evidence").value, "");
+  assert.equal(posts.length, 1);
+  assert.equal(uploads.length, 1);
+  model.decide = () => Response.json(withdrawn(model.m1));
+  submit();
+  await until(() => !form());
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].version, '"11"');
+  assert.notEqual(posts[0].key, posts[1].key);
+  assert.equal(uploads.length, 2);
+});
+
+test("412 cannot restore a withdrawal across lost action rights, and 403 clears all evidence", async t => {
+  const { model, form, submit, click, button, posts, text } = await mount(t);
+  await until(form);
+  model.decide = () => failure(412);
+  model.m1 = { ...model.m1, version: 11, allowed_actions: [] };
+  submit();
+  await click("比較差異");
+  await until(() => button("捨棄原輸入，查看新版"));
+  assert.equal(button("重新套入仍有效內容"), undefined);
+  assert.equal(form(), undefined);
+  assert.match(text(), /home-banner/);
+  model.m1 = 403;
+  await click("重新載入");
+  await until(() => text().includes("目前無權讀取素材"));
+  assert.doesNotMatch(text(), /素材 m1|home-banner|approval-2|撤回影響|合成撤回原因/);
+  assert.equal(posts.length, 1);
+});
+
+test("a late withdrawal lookup cannot publish the prior identity's evidence to a new reader", async t => {
+  const { window, model, submit, form, text, find, posts, click, button } = await mount(t);
+  await until(form);
+  const lookup = Promise.withResolvers();
+  const original = model.m1;
+  model.decide = () => { throw new TypeError("lost response"); };
+  submit();
+  await until(() => button("查詢原筆"));
+  model.m1 = () => lookup.promise;
+  await click("查詢原筆");
+  await until(() => find('[data-state="loading"]'));
+  const select = find(".identity select");
+  select.value = "audit";
+  select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await until(() => text().includes("尚無素材"));
+  lookup.resolve(Response.json(withdrawn(original)));
+  await delay(30);
+  assert.ok(!text().includes(posts[0].key));
+  assert.doesNotMatch(text(), /home-banner|approval-2|撤回影響|withdrawal-proof|查詢原筆|已查到相符/);
+  assert.equal(form(), undefined);
+  assert.equal(posts.length, 1);
+});
