@@ -238,11 +238,13 @@ for (const review of [true, false]) {
 test("a downloaded historical revision cannot silently become the current upload base", async t => {
   const { posts, reads } = await mount(t, url => {
     if (url.endsWith("/research-artifacts/file1")) return new Response("完整稿1");
+    if (url.endsWith("/research-artifacts/file2")) return new Response("完整稿2");
     if (url.includes("version_id=v1")) return read(2, { selected_version_id: "v1", preview: "完整稿1" });
     return read(2);
   });
   // jsdom cannot save a native download. The real download request still runs.
   window.HTMLAnchorElement.prototype.click = () => {};
+  await click("下載目前預覽");
   await change(document.querySelector("select"), "v1");
   assert.match(page(), /完整稿1/);
   await click("下載目前預覽");
@@ -278,4 +280,27 @@ test("a failed comparison read keeps inputs but never confirms a different base"
   await click("重新套入");
   retained();
   assert.equal(posts.length, 1);
+});
+
+test("a recovery that meets a version race must compare before starting another operation", async t => {
+  const { posts } = await mount(t, (url, options, count, gets) => {
+    if (url.endsWith("/research-artifacts/original")) return new Response("原稿");
+    if (options.method !== "POST") return read(gets === 1 ? 1 : 2);
+    return count === 1 ? error(408, "TIMEOUT") : error(412, "RESEARCH_VERSION_STALE");
+  });
+  window.HTMLAnchorElement.prototype.click = () => {};
+  await fill();
+  await submit();
+  await click("下載原研究文件");
+  await click("恢復原筆上傳");
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1], posts[0]);
+  retained();
+  assert.doesNotMatch(page(), /結果未知/);
+  assert.match(page(), /基底 v1.*目前 v2/);
+  assert.ok(field("file").matches(":disabled"));
+  await click("比較差異");
+  await click("重新套入");
+  assert.equal(posts.length, 2);
+  retained();
 });

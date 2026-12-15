@@ -51,7 +51,7 @@ export function ResearchWorkbench({ fetcher, caseId }: { fetcher: typeof fetch; 
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
       if (snapshot?.value.allowed_upload) {
         // A later reference download cannot change the base of an existing edit.
-        setUploadBase((previous) => !previous || previous.editing || previous.downloadedVersion !== undefined
+        setUploadBase((previous) => !previous || previous.editing
           ? previous : { ...snapshot, downloadedVersion: versionId });
       }
     } catch (error) {

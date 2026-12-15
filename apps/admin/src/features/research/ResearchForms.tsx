@@ -30,11 +30,11 @@ function useCommand<T>(submit: (body: T, key: string) => Promise<unknown>, onCha
       setPending(null);
       onChanged(attempt.success);
     } catch (failure) {
+      setProblem(failure instanceof ResearchProblem ? failure : null);
       if (!(failure instanceof ResearchProblem) || failure.status === 408 || failure.status >= 500) {
         setPending(attempt);
       } else {
         setPending(null);
-        setProblem(failure);
         if (onRejected) onRejected(failure);
         else if (failure.status === 412) onChanged("版次已更新，請重新核對後送出。");
       }
@@ -47,8 +47,9 @@ function useCommand<T>(submit: (body: T, key: string) => Promise<unknown>, onCha
     // Capture this render's API, target and If-Match along with the exact payload and key.
     if (!pending) return execute({ run: () => submit(body, key), success });
   }
-  return { busy, problem, clear: () => setProblem(null), send,
-    error: pending ? "結果未知，請以原操作確認結果。" : problem ? errorText(problem) : "",
+  const error = pending ? ["結果未知，請以原操作確認結果。", problem?.correlationId].filter(Boolean).join(" · ")
+    : problem ? errorText(problem) : "";
+  return { busy, problem, clear: () => setProblem(null), send, error,
     retry: pending ? () => void execute(pending) : null };
 }
 
@@ -170,7 +171,10 @@ export function UploadForm({ api, workspace, etag, onChanged, comparison, baseId
     </>}
     {upload.error && !unchanged && (!stale || upload.retry) && <p role="alert">{upload.error}</p>}
     {(reading || upload.busy) && <p role="status">正在建立報告版次…</p>}
-    {upload.retry && <button type="button" disabled={upload.busy || !current} onClick={upload.retry}>恢復原筆上傳</button>}
+    {upload.retry && <>
+      <p>恢復時沿用原版本、文件與摘要。若已建立草稿，會取回原回執。若尚未建立，會依原條件送出。</p>
+      <button type="button" disabled={upload.busy || !current} onClick={upload.retry}>恢復原筆上傳</button>
+    </>}
   </section>;
 }
 

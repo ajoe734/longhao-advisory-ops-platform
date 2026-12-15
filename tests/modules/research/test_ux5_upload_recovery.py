@@ -1,6 +1,7 @@
 """UC-06-B through the workbench HTTP routes and synthetic M06/M07 storage."""
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import replace
 from hashlib import sha256
@@ -33,7 +34,9 @@ def revision(platform):
 def test_invalid_unchanged_and_stale_do_not_create_versions(revision):
     client, world, path, first, body, headers = revision
     url = path + "/research-versions"
-    invalid = client.post(url, headers=headers, content=b'{"content":"\xff"}')
+    # The same valid payload is used below. Only the UTF-8 encoding is corrupted here.
+    raw = json.dumps(body, ensure_ascii=False).encode().replace("修訂稿".encode(), b"\xff")
+    invalid = client.post(url, headers={**headers, "Content-Type": "application/json"}, content=raw)
     assert invalid.status_code == 422 and invalid.json()["code"] == "RESEARCH_INPUT_INVALID"
     same = client.post(url, headers=headers, json={**body, "content": first["preview"]})
     assert same.status_code == 409 and same.json()["code"] == "RESEARCH_UNCHANGED"
@@ -86,6 +89,14 @@ def test_lost_response_recovers_original_receipt_and_complete_comparison(revisio
         downloaded = client.get(path + "/research-artifacts/" + version["artifact"]["id"], headers=auth("analyst"))
         assert downloaded.content == text.encode()
 
+    # Recovering v2 after a later edit returns its receipt without rolling back v3.
+    latest = upload(client, path, original, "更新後的完整稿", base=new["id"])
+    assert latest.status_code == 201
+    later = client.post(url, json=body, headers=headers)
+    assert later.headers["idempotency-replayed"] == "true" and later.json() == original.json()
+    assert workspace(client, path).json() == latest.json()
+    assert len(world.modules["M07"].repository.snapshot().versions) == 3
+
 
 def test_recovery_reauthorizes_actor_and_all_compared_files(revision, monkeypatch):
     client, world, path, first, body, headers = revision
@@ -106,6 +117,7 @@ def test_recovery_reauthorizes_actor_and_all_compared_files(revision, monkeypatc
             private = replace(world.assets[asset_id], customer_id=str(uuid4()), classification="customer_confidential")
             patch.setitem(world.assets, asset_id, private)
             assert workspace(client, path, compare_from_asset_id=asset_id).status_code == 404
+            assert client.get(path + "/research-artifacts/" + asset_id, headers=auth("analyst")).status_code == 404
             denied = client.post(url, json=body, headers=headers)
             assert denied.status_code == 404
             assert first["preview"] not in denied.text and body["change_summary"] not in denied.text
