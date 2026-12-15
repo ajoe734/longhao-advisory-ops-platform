@@ -103,6 +103,8 @@ export interface LegendFlowRegistration {
 }
 
 export interface RegistrationCorrectionRequest {
+  tenant_id: string;
+  created_at: string;
   id: string;
   registration_id: string;
   customer_id: string;

@@ -12,6 +12,122 @@ export interface Versioned<T> {
   replayed: boolean;
 }
 
+
+// Customer360Screen re-reads just before writing and handles errors itself.
+// Bind its existing callback to the actual row the reviewer saw. A newer GET
+// cannot silently become the basis for a decision. The shell creates a new
+// authorized fetcher on identity change, including when returning to an account.
+type Reviewed = LegendFlowRegistration | MergeCase;
+type Request = { request: string; sent: string; version: number };
+type Outcome =
+  | { kind: "idle" | "checking" | "reload" | "denied" }
+  | { kind: "failed"; reference: string }
+  | ({ kind: "sending" | "unknown" | "queued" | "sent" } & Request);
+
+function sameSubject(a: Reviewed, b: Reviewed) {
+  if (a.id !== b.id || a.tenant_id !== b.tenant_id) return false;
+  if ("customer_id" in a) return "customer_id" in b && a.customer_id === b.customer_id;
+  return "source_customer_id" in b && a.source_customer_id === b.source_customer_id
+    && a.target_customer_id === b.target_customer_id;
+}
+
+function denied(status?: number) {
+  return status === 401 || status === 403 || status === 404;
+}
+
+class Review {
+  private listeners = new Set<() => void>();
+  private outcome: Outcome = { kind: "idle" };
+  private pinned?: Reviewed;
+  snapshot = () => this.outcome;
+  subscribe = (notify: () => void) => {
+    this.listeners.add(notify);
+    return () => { this.listeners.delete(notify); };
+  };
+  private update(next: Outcome) {
+    this.outcome = next;
+    this.listeners.forEach(notify => notify());
+  }
+
+  async submit(row: Reviewed, action: () => Promise<void>) {
+    if (this.outcome.kind !== "idle") return;
+    this.pinned = row;
+    this.update({ kind: "checking" });
+    try {
+      await action();
+    } finally {
+      this.pinned = undefined;
+      if (this.snapshot().kind === "checking") this.update({ kind: "reload" });
+    }
+  }
+
+  observe(row: Reviewed, etag: string, operation: string) {
+    if (this.pinned && this.outcome.kind === "checking") {
+      if (!sameSubject(this.pinned, row) || !row.allowed_actions.includes(operation)) {
+        this.update({ kind: "denied" });
+        throw new Error("權限或資料歸屬已變更。");
+      }
+      if (this.pinned.version !== row.version || etag !== '"' + this.pinned.version + '"') {
+        this.update({ kind: "reload" });
+        throw new Error("資料已更新，請檢視差異。");
+      }
+    } else if (this.outcome.kind === "reload" || this.outcome.kind === "denied" || this.outcome.kind === "failed"
+        || ("version" in this.outcome && this.outcome.kind !== "sending" && row.version > this.outcome.version
+          && ("status" in row && row.status !== "proposed" || this.outcome.kind === "sent"))) {
+      this.update({ kind: "idle" });
+    }
+  }
+
+  readFailed(error: unknown) {
+    if (this.outcome.kind !== "checking") return;
+    const problem = error instanceof M01ApiError ? error.problem : null;
+    this.update(denied(problem?.status) ? { kind: "denied" }
+      : { kind: "failed", reference: problem?.correlation_id ?? "讀取原件失敗" });
+  }
+
+  async write<T extends RegistrationCorrectionRequest | MergeCase>(
+    etag: string, key: string, command: () => Promise<Versioned<T>>,
+  ) {
+    const row = this.pinned;
+    if (!row || this.outcome.kind !== "checking" || etag !== '"' + row.version + '"') {
+      throw new Error("請重新核對原件。");
+    }
+    const request = { request: key, version: row.version, sent: new Date().toISOString() };
+    this.update({ kind: "sending", ...request });
+    try {
+      const result = await command();
+      const value = result.value;
+      if ("registration_id" in value) {
+        if (!("customer_id" in row) || value.registration_id !== row.id || value.tenant_id !== row.tenant_id
+            || value.customer_id !== row.customer_id || value.original_answers_version !== row.answers_version) {
+          throw new Error("無法確認更正收據。");
+        }
+        this.update({ kind: value.state === "queued" ? "queued" : value.state === "sent" ? "sent" : "unknown",
+          request: value.id, sent: value.created_at, version: row.version });
+      } else {
+        if (!sameSubject(row, value)) throw new Error("無法確認覆核結果。");
+        this.update({ kind: "reload" });
+      }
+      return result;
+    } catch (error) {
+      const problem = error instanceof M01ApiError ? error.problem : null;
+      if (!problem || problem.status >= 500 || problem.status === 408) {
+        this.update({ kind: "unknown", ...request });
+        throw new Error("未取得可確認的回覆，請查原筆，勿重送。");
+      }
+      this.update(denied(problem.status) ? { kind: "denied" } : problem.status === 412 ? { kind: "reload" }
+        : { kind: "failed", reference: problem.correlation_id });
+      throw new Error("請重新核對原件及權限。");
+    }
+  }
+}
+
+const byRow = new WeakMap<Reviewed, Review>();
+const sessions = new WeakMap<typeof fetch, Map<string, Review>>();
+export function reviewFor(row: Reviewed) {
+  return byRow.get(row);
+}
+
 export interface M01Api {
   listCustomers(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<Customer>>;
   getCustomer(customerId: string): Promise<Versioned<Customer>>;
@@ -34,14 +150,59 @@ export interface M01Api {
 export class FetchM01Api implements M01Api {
   constructor(private readonly baseUrl = "/api/v1", private readonly fetcher: typeof fetch = fetch) {}
 
+  private customer?: Customer;
+  private receipt?: LegendFlowRegistration;
+
+  private review(path: string) {
+    let session = sessions.get(this.fetcher);
+    if (!session) sessions.set(this.fetcher, session = new Map());
+    const key = JSON.stringify([this.baseUrl, this.customer?.tenant_id, this.customer?.id, path]);
+    let review = session.get(key);
+    if (!review) session.set(key, review = new Review());
+    return review;
+  }
+
+  private async readReview<T extends Reviewed>(path: string, id: string, operation: string) {
+    const review = this.review(path);
+    try {
+      const result = await this.versioned<T>(path);
+      const row = result.value;
+      const customer = this.customer;
+      if (!customer || row.tenant_id !== customer.tenant_id || row.id !== id.toLowerCase()
+          || ("customer_id" in row ? row.customer_id !== customer.id
+            : !this.receipt?.duplicate_review_case_ids.includes(row.id)
+              || ![row.source_customer_id, row.target_customer_id].includes(customer.id))) {
+        throw new M01ApiError({ status: 403, code: "scope_changed", detail: "無法讀取此資料。",
+          correlation_id: "M01", retryable: false });
+      }
+      review.observe(row, result.etag, operation);
+      byRow.set(row, review);
+      return result;
+    } catch (error) {
+      review.readFailed(error);
+      throw error;
+    }
+  }
+
   listCustomers(params: { state?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<Customer>>("/customers", params);
   }
   getCustomer(customerId: string) { return this.versioned<Customer>(`/customers/${encodeURIComponent(customerId)}`); }
-  getCustomer360(customerId: string) { return this.versioned<Customer360>(`/customers/${encodeURIComponent(customerId)}/360`); }
-  getLegendFlowRegistration(registrationId: string) { return this.versioned<LegendFlowRegistration>(`/legendflow/registrations/${encodeURIComponent(registrationId)}`); }
+  async getCustomer360(customerId: string) {
+    const result = await this.versioned<Customer360>(`/customers/${encodeURIComponent(customerId)}/360`);
+    this.customer = result.value.customer;
+    return result;
+  }
+  async getLegendFlowRegistration(registrationId: string) {
+    const path = `/legendflow/registrations/${encodeURIComponent(registrationId.toLowerCase())}`;
+    const result = await this.readReview<LegendFlowRegistration>(path, registrationId, "request_legendflow_correction");
+    this.receipt = result.value;
+    return result;
+  }
   requestLegendFlowCorrection(registrationId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<RegistrationCorrectionRequest>("POST", `/legendflow/registrations/${encodeURIComponent(registrationId)}/correction-requests`, body, key, etag);
+    const path = `/legendflow/registrations/${encodeURIComponent(registrationId.toLowerCase())}`;
+    return this.review(path).write(etag, key, () =>
+      this.command<RegistrationCorrectionRequest>("POST", path + "/correction-requests", body, key, etag));
   }
   updateCustomer(customerId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<Customer>("PATCH", `/customers/${encodeURIComponent(customerId)}`, body, key, etag);
@@ -64,9 +225,13 @@ export class FetchM01Api implements M01Api {
   listMerges(params: { state?: string; cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<MergeCase>>("/customer-merges", params);
   }
-  getMerge(mergeCaseId: string) { return this.versioned<MergeCase>(`/customer-merges/${encodeURIComponent(mergeCaseId)}`); }
+  getMerge(mergeCaseId: string) {
+    return this.readReview<MergeCase>(`/customer-merges/${encodeURIComponent(mergeCaseId)}`, mergeCaseId, "decide_customer_merge");
+  }
   decideMerge(mergeCaseId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<MergeCase>("POST", `/customer-merges/${encodeURIComponent(mergeCaseId)}/decision`, body, key, etag);
+    const path = `/customer-merges/${encodeURIComponent(mergeCaseId)}`;
+    return this.review(path).write(etag, key, () =>
+      this.command<MergeCase>("POST", path + "/decision", body, key, etag));
   }
 
   private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
