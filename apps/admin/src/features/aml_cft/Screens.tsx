@@ -84,7 +84,8 @@ function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
 
 type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
 type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting"; value: CaseVersion }
-  | { kind: "incomplete"; value: CaseVersion };
+  | { kind: "incomplete"; value: CaseVersion }
+  | { kind: "unavailable"; replayAllowed: boolean; olderVersion?: number };
 type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
 type CaseMemory = { tenant?: string; floor: number; recovery?: Recovery };
 
@@ -117,7 +118,10 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
   if (!hasSubject(value) && (recovery || actions.length || screenings.length || third_party_payments.length
     || previews.length || value.restricted_evidence_ids.length)) return { kind: "denied" };
   // An authorized lookup of the original key remains possible on a lagging read.
-  if (recovery?.kind === "unknown") return { kind: "ready", value };
+  if (recovery?.kind === "unknown") {
+    if (version < floor) return { kind: "unavailable", olderVersion: version, replayAllowed: canReplay(value, recovery.command) };
+    return { kind: "ready", value };
+  }
   if (!recovery) return version < floor ? { kind: "waiting", value: { tenant_id, version } } : { kind: "ready", value };
   if (version <= recovery.value.version || version < floor) {
     return { ...recovery, currentVersion: floor > recovery.value.version ? floor : null,
@@ -180,8 +184,9 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     if (state.kind === "conflict") noteVersion(state.currentVersion);
   }, [state, memory, noteVersion]);
   const missingSubject = state.kind === "ready" && !hasSubject(state.value);
-  const retry = state.kind === "ready" && recovery?.kind === "unknown" ? recovery.command : null;
-  const replayAllowed = state.kind === "ready" && retry && canReplay(state.value, retry);
+  const retry = (state.kind === "ready" || state.kind === "unavailable") && recovery?.kind === "unknown" ? recovery.command : null;
+  const replayAllowed = state.kind === "unavailable" ? state.replayAllowed
+    : state.kind === "ready" && !!retry && canReplay(state.value, retry);
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
     if (!id || pending) return;
@@ -205,6 +210,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         const known = Math.max(reason.currentVersion ?? 0, memory.floor);
         setState({ ...recovery, currentVersion: known > recovery.value.version ? known : null });
       }
+      // Drop the snapshot, including previews. Keep only access to the original request.
+      if (retry) return setState({ kind: "unavailable", replayAllowed });
       setReadError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
         : "重讀案件失敗，原請求仍待查。請稍後再查。");
     } finally {
@@ -212,8 +219,9 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
   };
   const submit = async (command: CaseCommand) => {
-    if (!active.current || !id || pending || state.kind !== "ready") return;
-    if (retry ? command !== retry || !canReplay(state.value, command) : !isAllowed(state.value.allowed_actions, command.operation)) return;
+    if (!active.current || !id || pending) return;
+    if (retry ? command !== retry || !replayAllowed
+      : state.kind !== "ready" || !isAllowed(state.value.allowed_actions, command.operation)) return;
     // A route change while POST is in flight also leaves its result unknown.
     remember({ kind: "unknown", command });
     setReadError("");
@@ -299,7 +307,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     <ActionError error={error} />
     {missingSubject && <div role="alert">案件歸屬資料不完整，請重新讀取。<button onClick={reload}>重試</button></div>}
     {readError && <p role="alert">{readError}</p>}
-    {recovery?.kind === "unknown" && (retry || state.kind === "error") && !pending && !message && !readError
+    {recovery?.kind === "unknown" && (state.kind === "ready" || state.kind === "error") && !pending && !message && !readError
       && <p role="status">原請求結果仍未確認，請查原案件。</p>}
     {retry && !pending && <div className="m04-buttons">
       {replayAllowed && <button onClick={() => void submit(retry)}>重送原請求</button>}
@@ -309,7 +317,10 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       remember();
       setState({ kind: "ready", value: state.value });
     }}>確認差異並使用新版</button>}
-    {state.kind === "incomplete" ? <div role="alert">
+    {state.kind === "unavailable" ? <p role="alert">
+      {state.olderVersion ? `查原僅取得舊版（版本 ${state.olderVersion}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
+      原請求仍待查，請稍後再查。
+    </p> : state.kind === "incomplete" ? <div role="alert">
       <p>案件明細不完整，請重新讀取。{recovery?.kind === "unknown" && "原請求仍待查。"}</p>
       {recovery?.kind === "conflict" && <p>原送出版本 {recovery.value.version}，目前版本：{Math.max(state.value.version, memory.floor)}</p>}
       <button disabled={pending} onClick={() => void reread()}>
