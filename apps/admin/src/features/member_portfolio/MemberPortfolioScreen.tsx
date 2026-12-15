@@ -66,13 +66,7 @@ type Mutation = { path: string; body: object; version: number; key: string };
 type Outcome =
   | { kind: "ok"; version: number }
   | { kind: "conflict"; status: number; message: string }
-  // `readDenied` is true only for the ambiguous-404 case below (a
-  // non-withdrawal MEMBER_WORKSPACE_NOT_FOUND): whether THIS command itself
-  // ever applied stays unknown, but the read-permission gate having just
-  // rejected a read IS definitive, and callers that hold stale "ready" data
-  // for this contract may act on that much immediately. Every other
-  // "unknown" cause (timeout, 429, 408, a dropped response) carries no such
-  // information and must always carry `readDenied: false`.
+  // A failed access check invalidates the view without settling the command.
   | { kind: "unknown"; readDenied: boolean };
 
 // A command's own definitive rejection (never applied) can be told apart from a
@@ -100,18 +94,10 @@ async function send(api: MemberPortfolioApi, contract: string, command: Mutation
     const receipt = await api.mutate(contract, command.path, command.version, command.key, command.body);
     return { kind: "ok", version: receipt.version };
   } catch (error) {
-    // For every command EXCEPT a withdrawal, the backend checks read/visibility
-    // (entitlement effective, profile linked, etc.) BEFORE ever consulting the
-    // command bus for a possible idempotent replay -- so MEMBER_WORKSPACE_NOT_FOUND
-    // here says only "this read-permission gate rejected the request", never
-    // "the command bus rejected (or even saw) this command". If entitlement was
-    // suspended AFTER this exact command already succeeded, resending it hits
-    // this same gate and 404s without the bus ever being asked whether it has a
-    // receipt to replay -- which cannot be told apart from a command that never
-    // took effect at all. (A withdrawal bypasses this gate -- member ownership,
-    // not entitlement, is all it depends on -- so its own 404 remains definitive.)
+    // Ownership (withdrawal) or workspace access (all other commands)
+    // is checked before the command bus can look up the original receipt.
     const ambiguousNotFound = error instanceof MemberWorkspaceError
-      && error.status === 404 && error.code === "MEMBER_WORKSPACE_NOT_FOUND" && !isWithdrawal(command);
+      && error.status === 404 && error.code === "MEMBER_WORKSPACE_NOT_FOUND";
     if (
       error instanceof MemberWorkspaceError && error.status < 500 && error.status !== 429 && error.status !== 408
       && !ambiguousNotFound
@@ -133,19 +119,8 @@ function isWithdrawal(command: Mutation): boolean {
   return command.path === "/authorization" && Array.isArray(scopes) && scopes.length === 0;
 }
 
-// A withdrawal and every OTHER command kind (grant, source bind, adoption
-// report) for the SAME contract are independent actions: the backend command
-// bus already treats them as unrelated commands (a withdrawal's own CAS only
-// ever competes with another command's version, never with "being the same
-// kind"), and the self-service withdrawal entry must be able to act on a
-// contract's authorization regardless of whatever unrelated, unresolved
-// command WorkspaceDetail happens to be sitting on for that same contract --
-// see `isWithdrawal`'s own doc comment on why a withdrawal bypasses the
-// read-permission gate non-withdrawal commands depend on. Pending/busy/
-// settlement are therefore tracked per (contract, slot) pair, never per
-// contract alone, so the two commands can never overwrite, misdirect, or
-// block each other, and each stays independently resendable by its own key
-// even while both are simultaneously unresolved for the same contract.
+// A member may still withdraw while an unrelated report is unresolved.
+// Keep separate keys and receipts even when both responses were lost.
 type Slot = "withdrawal" | "action";
 const SLOT_SEPARATOR = "::";
 
@@ -178,6 +153,12 @@ type SessionState = {
 
 function requiredVersion(state: SessionState, id: string) {
   return Math.max((state.staleByContract[id] ?? -1) + 1, state.observedByContract[id] ?? 0);
+}
+
+// Only a successful command gated on workspace access can justify an
+// automatic detail read after denial. Withdrawal only checks ownership.
+function canAutoRead(state: SessionState, id: string, command?: Mutation) {
+  return !state.deniedByContract[id] || (command !== undefined && !isWithdrawal(command));
 }
 
 // A fetcher belongs to one login. Publish each transition as a single snapshot
@@ -236,7 +217,7 @@ class ContractSession {
     delete busyBySlot[key];
     if (outcome.kind === "unknown") {
       if (outcome.readDenied) this.deny(id, true);
-      this.patch({ busyBySlot });
+      this.patch({ busyBySlot, listRevision: state.listRevision + (outcome.readDenied && isWithdrawal(command) ? 1 : 0) });
       return outcome;
     }
     const pendingBySlot = { ...state.pendingBySlot };
@@ -261,15 +242,20 @@ class ContractSession {
     this.generations[id] = generation;
     try {
       const data = await api.get(id);
-      if (generation === this.generations[id]) {
+      // Discard superseded responses at the boundary used by the view too.
+      // An ordinary stale read can support a locked comparison, but cannot
+      // establish access again after a denial.
+      if (generation !== this.generations[id]) throw new Error("Superseded workspace read");
+      if (data.version < requiredVersion(this.state, id)) {
+        if (this.state.deniedByContract[id]) throw new Error("Workspace access unverified");
+        if (autoFloor !== undefined) this.noteAttempt(id, autoFloor);
+      } else {
         this.recordVersion(id, data.version);
-        if (data.version >= requiredVersion(this.state, id)) {
-          const current = { version: data.version, authorization: data.authorization };
-          this.patch({
-            deniedByContract: { ...this.state.deniedByContract, [id]: false },
-            verificationByContract: { ...this.state.verificationByContract, [id]: { attemptedFloor: data.version, current } },
-          });
-        } else if (autoFloor !== undefined) this.noteAttempt(id, autoFloor);
+        const current = { version: data.version, authorization: data.authorization };
+        this.patch({
+          deniedByContract: { ...this.state.deniedByContract, [id]: false },
+          verificationByContract: { ...this.state.verificationByContract, [id]: { attemptedFloor: data.version, current } },
+        });
       }
       return data;
     } catch (error) {
@@ -330,7 +316,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
     for (const row of page.data.items) {
       const id = row.contract_id;
       const settlement = settlementBySlot[slotKey(id, "withdrawal")];
-      if (settlement?.outcome.kind !== "ok" || state.deniedByContract[id]) continue;
+      if (settlement?.outcome.kind !== "ok" || !canAutoRead(state, id)) continue;
       const floor = requiredVersion(state, id);
       if ((state.verificationByContract[id]?.attemptedFloor ?? -1) >= floor) continue;
       if (startedChecks.current[id] === floor) continue;
@@ -366,7 +352,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
                 <td><button data-contract={row.contract_id} onClick={() => {
                   focusedContract.current = row.contract_id; setContract(row.contract_id);
                 }}>{row.contract_id}</button></td>
-                <td>{STATE[row.status]}</td>
+                <td>{state.deniedByContract[row.contract_id] ? "讀取權限待確認" : STATE[row.status]}</td>
               </tr>)}</tbody>
             </table>
           </div>}
@@ -389,6 +375,11 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
   const load = useMemo(() => () => api.listWithdrawable(cursor), [api, cursor, listRevision]);
   const [view, refresh] = useMemberResource(load, (data) => {
     data.items.forEach((row) => session.recordVersion(row.contract_id, row.version));
+    // Only the confirmation belongs to this page. Pending commands survive
+    // a removed row and remain independently accessible in CommandResults.
+    setSelected(selection => selection && data.items.some(row =>
+      row.contract_id === selection.row.contract_id && row.version === selection.row.version
+    ) ? selection : undefined);
   });
 
   // A definitive outcome from any entry also retires the original confirmation.
@@ -474,7 +465,11 @@ function withdrawalMessage(state: SessionState, contractId: string, settlement: 
   const settledVersion = settlement.outcome.version;
   const requiredFloor = requiredVersion(state, contractId);
   const current = state.verificationByContract[contractId]?.current;
-  if (!current || current.version < requiredFloor) {
+  const pending = state.pendingBySlot[slotKey(contractId, "action")];
+  // A grant may already have committed. A snapshot at its input version
+  // still describes the previous authorization, even after a failed reread.
+  const pendingGrant = pending?.path === "/authorization" && pending.version >= (current?.version ?? 0);
+  if (!current || current.version < requiredFloor || pendingGrant) {
     return {
       error: true,
       text: `本次撤回命令本身確實已於版本 ${settledVersion} 生效，但目前無法核對現行授權是否仍維持此結果，現況待查，請重新整理後再確認。`,
@@ -541,7 +536,9 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
   const locked = view.kind === "ready" && view.data.version < requiredVersion(state, contract);
   const execute = async (command: Mutation) => {
     const outcome = await session.run(api, contract, command);
-    if (outcome?.kind === "ok" || (outcome?.kind === "conflict" && [412, 403, 404].includes(outcome.status))) refresh();
+    if (!outcome || outcome.kind === "unknown") return;
+    if (outcome.kind === "conflict" && ![412, 403, 404].includes(outcome.status)) return;
+    if (canAutoRead(session.snapshot(), contract, outcome.kind === "ok" ? command : undefined)) refresh();
   };
 
   return <div className="member-workspace">
@@ -552,7 +549,7 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
     {locked && <p role="alert">工作區已更新。請重新讀取最新版本後再送出。 <button onClick={refresh}>重新讀取最新版本</button></p>}
     {view.kind === "loading" && <p role="status">載入工作區…</p>}
     {view.kind === "failed" && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
-    {view.kind === "ready" && <WorkspaceContent
+    {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}
       disabled={pending || locked}

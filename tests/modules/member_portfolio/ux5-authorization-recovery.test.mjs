@@ -2001,3 +2001,27 @@ test("PR131 R5 removed local confirmation does not lock the remaining contract a
   checkPost(s.posts[2], url, 3, withdrawalBody);
   assert.notEqual(s.posts[2].key, s.posts[0].key);
 });
+
+test("PR131 R1 a pre-denial GET arriving after the new denial cannot restore detail", async t => {
+  let release;
+  const s = await recovery(t, [lost, denied], []);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  const authorized = s.detail;
+  s.detail = () => new Promise(resolve => { release = resolve; });
+  s.gets.length = 0;
+  await click("重讀資料");
+  s.detail = denied;
+  await click("重送原請求");
+  assert.deepEqual(s.gets, [detailUrl, detailUrl]);
+  assert.ok(anyAlertIncludes("無法檢視此工作區"));
+  s.version = 4;
+  await act(async () => release(authorized()));
+  assert.doesNotMatch(document.body.textContent, restricted);
+  assert.ok(anyAlertIncludes("無法檢視此工作區"));
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+  s.detail = authorized;
+  await click("重讀資料");
+  assert.match(document.body.textContent, /會員持倉來源.*決策 d1/s);
+  assert.ok(button("重送原請求"));
+});
