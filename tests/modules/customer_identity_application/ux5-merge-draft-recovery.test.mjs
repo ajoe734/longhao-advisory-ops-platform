@@ -157,3 +157,56 @@ for (const [status, outcome] of [[422, "failed"], [503, "unknown"]]) {
     assert.equal(ui.writes.length, 1);
   });
 }
+
+for (const [decision, status] of [["approve", "applied"], ["reject", "rejected"]]) {
+  test("confirmed " + status + " clears only the submitted version's draft", async t => {
+    const ui = await screen(t);
+    ui.drafts.set("other", "其他草稿");
+    await ui.submit(decision);
+    assert.ok([...ui.drafts.values()].includes(reason));
+    ui.server.merge = { ...merge, version: 2, reviewer_id: reviewer.actor_id, status, allowed_actions: [] };
+    ui.server.receipt = { ...receipt, duplicate_review_case_ids: [] };
+    ui.post.resolve(json(ui.server.merge));
+    await ui.until(() => ui.reads.filter(url => url === registrationPath).length === 2
+      && ui.text().includes(receipt.answer_sha256) && !ui.text().includes(merge.id));
+    assert.deepEqual([...ui.drafts], [["other", "其他草稿"]]);
+    assert.ok(!ui.text().includes(reason) && !ui.button("送出身分判定"));
+    assert.equal(ui.writes.length, 1);
+  });
+}
+
+test("412 locks a stale read, then requires comparison and a fresh decision", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.post.resolve(failure(412));
+  await ui.until(() => ui.find('[data-state="failed"]'));
+  assert.ok(!ui.button("送出身分判定"));
+  assert.ok([...ui.drafts.values()].includes(reason));
+  ui.server.merge = { ...merge, version: 2 };
+  ui.button("重新載入").click();
+  await ui.until(() => ui.find('[data-state="changed"]'));
+  assert.ok(!ui.input() && !ui.button("送出身分判定"));
+  ui.button("比較差異").click();
+  await ui.until(() => ui.button("重新核對身分"));
+  assert.ok(ui.text().includes(reason) && !ui.button("送出身分判定"));
+  ui.button("重新核對身分").click();
+  await ui.until(ui.input);
+  assert.equal(ui.input().value, "");
+  assert.ok(!ui.find('input[name="decision"]:checked'));
+  ui.button("送出身分判定").click();
+  await ui.until(() => ui.find('[data-state="invalid"]'));
+  assert.equal(ui.writes.length, 1);
+});
+
+test("a peer's matching decision after 412 is not a confirmation of this POST", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.server.merge = { ...merge, version: 2, status: "applied", reviewer_id: id(10), allowed_actions: [] };
+  ui.post.resolve(failure(412));
+  await ui.until(() => ui.find('[data-state="changed"]'));
+  ui.button("比較差異").click();
+  await ui.until(() => ui.button("重新核對身分"));
+  assert.ok([...ui.drafts.values()].includes(reason));
+  assert.ok(!ui.text().includes(reason) && !ui.button("送出身分判定"));
+  assert.equal(ui.writes.length, 1);
+});
