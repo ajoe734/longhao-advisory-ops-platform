@@ -1052,3 +1052,39 @@ for (const field of ["total_cost", "chain total_cost", "chain labor", "cost_tota
     assert.match(table(), /351\.65/);
   });
 }
+
+const timedRows = {
+  record: data => data.records.records[0],
+  source: data => data.records.records[0].sources[0],
+  entry: data => data.economics.entries.find(row => row.kind === "recognized").source,
+  allocation: data => data.economics.allocations.find(row => row.category === "labor").source,
+};
+for (const [kind, pick] of Object.entries(timedRows)) {
+  test("one microsecond after snapshot rejects and retries " + kind, async t => {
+    const view = await serviceView(t, finance.key, data => { pick(data).at = "2026-12-12T10:20:00.123457Z"; });
+    const drill = kind === "record" || kind === "source";
+    if (drill) view.button("查看對帳自動匹配率來源").click();
+    const content = drill ? "automatic_reconciliation_rate-source-1" : "4,999.99";
+    await until(() => view.find('[role="alert"]') || view.text().includes(content));
+    assert.equal(view.text().includes(content), false);
+    assert.match(view.find('[role="alert"]').textContent, /快照/);
+    pick(view.data).at = "2026-12-12T18:20:00.123456+08:00";
+    view.find('[role="alert"] button').click();
+    await until(() => view.text().includes(content));
+    assert.equal(view.find('[role="alert"]'), null);
+  });
+}
+
+test("Taipei half-open interval includes midnight and earlier evidence but excludes next midnight", async t => {
+  const view = await serviceView(t, finance.key, data => {
+    for (const response of [data.overview, data.records, data.economics]) response.period.as_of = "2027-01-02T00:00:00Z";
+    timedRows.record(data).at = "2026-12-31T16:00:00Z";
+    timedRows.source(data).at = "2026-11-30T15:59:59.999999Z";
+  });
+  view.button("查看對帳自動匹配率來源").click();
+  await until(() => view.find('[role="alert"]'));
+  assert.doesNotMatch(view.text(), /automatic_reconciliation_rate-source-1/);
+  timedRows.record(view.data).at = "2026-11-30T16:00:00Z";
+  view.find('[role="alert"] button').click();
+  await until(() => view.text().includes("automatic_reconciliation_rate-source-1"));
+});
