@@ -6,8 +6,10 @@ import subprocess
 import sys
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from adapters.base import DeliveryRequest
+from adapters.codex import CodexAdapter
 from control_plane.domain.lane_health import quota_pool_key
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.runtime import codex_quota as quota
@@ -81,6 +83,45 @@ class QuotaTest(unittest.TestCase):
         self.job.set_result(True)
         self.assertEqual([self.key], self.tick())
         quota._executor.submit.assert_called_once()
+
+    def test_live_failure_uses_launch_override_and_rechecks_model_after_probe(self):
+        key = self.select_model("model-b", "shared")
+        request = DeliveryRequest("lane", "engine", "codex", "task", metadata={"model_preference": "model-a"})
+        with (patch("adapters.codex.command_exists", return_value=sys.executable),
+              patch("adapters.codex.worker_result_path", return_value="/work/result.json"),
+              patch("adapters.codex.spawn_background_process", return_value=(Mock(pid=42), None))):
+            result = CodexAdapter(config=self.config, provider_capabilities=self.report).deliver(request)
+        self.assertTrue(result.ok)
+        worker = {"agent_id": "lane", "mode": result.mode, "identity": deepcopy(self.info["identity"]),
+                  "command": result.command, "pid": result.pid}
+        self.state = {}
+        signal = runtime.WorkerFailureSignal("You've hit your usage limit. Resets in 96h.", "worker", True)
+        with (patch.object(runtime, "terminate_worker_pid"),
+              patch.object(runtime, "maybe_reassign_task_after_worker_failure", return_value=None),
+              patch.object(runtime, "finalize_terminal_worker_outcome")):
+            runtime.handle_worker_failure_signal(
+                self.config, self.state, self.report, worker, signal, current_mode="execution", live=True)
+        self.assertEqual("model-a", self.state["provider_pauses"][key]["model"])
+        self.assertEqual([], self.tick())
+        quota._executor.submit.assert_not_called()
+        self.select_model("model-a", "shared")
+        self.assertEqual([], self.tick())
+        self.select_model("model-b", "shared")
+        self.job.set_result(True)
+        self.assertEqual([], self.tick())
+        self.assertIn(key, self.state["provider_pauses"])
+        quota._executor.submit.assert_called_once()
+
+    def test_missing_launch_model_cannot_be_inferred_from_current_settings(self):
+        for command in (None, ["codex", "exec", "task"], ["codex", "exec", "--model", "task"]):
+            with self.subTest(command=command):
+                worker = {"agent_id": "lane", "mode": "codex", "identity": self.info["identity"],
+                          "command": command}
+                runtime.maybe_pause_provider_for_terminal_failure(
+                    self.config, self.state, worker, "You've hit your usage limit. Resets in 96h.")
+                self.assertIsNone(self.state["provider_pauses"][self.key]["model"])
+                self.assertEqual([], self.tick())
+                quota._executor.submit.assert_not_called()
 
     def test_shared_pool_rejects_switch_before_probe_even_if_only_new_model_listed(self):
         self.pause_worker("shared")
@@ -164,6 +205,7 @@ class QuotaTest(unittest.TestCase):
         self.job.set_result(True)
         for obj, change in [
             (self.pause, {"paused_at": "new"}), (self.pause, {"kind": "auth"}),
+            (self.pause, {"model": "other"}), (self.pause, {"model": None}),
             (self.pause, {"identity_fingerprint": "other"}), (self.info, {"auth_ready": False}),
             (self.info["paths"], {"binary": "/other"}), (self.info, {"selected_model": "other"}),
             (self.info["identity"], {"fingerprint": "different"}),
