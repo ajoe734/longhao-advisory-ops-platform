@@ -289,12 +289,17 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
   // Each column depends on its own reported total and all five categories, including explicit zeros.
   function contribution(total: Amount, categories: Record<string, Amount>, value: Amount) {
     if (state !== "complete" || total == null || value == null ||
-        Object.keys(costLabels).some(key => categories[key] == null)) return labels.unavailable;
+        Object.keys(costLabels).some(key => categories[key] == null)) return null;
     return amount(value);
   }
+  const contributions = [
+    { id: "all", value: contribution(data.total_cost, data.cost_totals, data.contribution) },
+    ...data.chains.map(chain => ({ id: chain.id, value: contribution(chain.total_cost, chain.costs, chain.contribution) })),
+  ];
+  const status = state === "complete" && contributions.some(item => item.value === null) ? "部分貢獻不可計算" : labels[state];
   return <section className="analytics-economics">
     <h3>三條服務鏈的收入與成本</h3>
-    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {labels[state]}</p>
+    <p>幣別 {data.currency ?? "待確認"} · 關帳 {data.close_state === "mock_closed" ? "合成已關帳" : data.close_state === "synthetic_cost_statement" ? "合成成本清冊，尚未關帳" : data.close_state === "closed" ? "已關帳" : "待來源確認"} · 制度 {data.policy_state} · {status}</p>
     <Gaps gaps={data.gaps} />
     <div className="analytics-table"><table>
       <thead><tr><th scope="col">項目</th><th scope="col">全體</th>
@@ -310,8 +315,8 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
         </tr>)}
         <tr><th scope="row">總服務成本</th><td>{amount(trusted(state, data.total_cost))}</td>
           {data.chains.map((chain) => <td key={chain.id}>{amount(trusted(state, chain.total_cost))}</td>)}</tr>
-        <tr><th scope="row">服務貢獻</th><td>{contribution(data.total_cost, data.cost_totals, data.contribution)}</td>
-          {data.chains.map((chain) => <td key={chain.id}>{contribution(chain.total_cost, chain.costs, chain.contribution)}</td>)}</tr>
+        <tr><th scope="row">服務貢獻</th>
+          {contributions.map(({ id, value }) => <td key={id}>{value ?? labels.unavailable}</td>)}</tr>
       </tbody>
     </table></div>
     <details><summary>財務紀錄與分攤依據</summary>

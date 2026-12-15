@@ -896,24 +896,13 @@ test("submitting a narrower period that legitimately has no automatic-reconcilia
 });
 
 function costStatement(version, variant) {
-  const data = economics({ metricVersion: version });
-  const source = id => ({ module: "MOCK", resource: "cost", id, version: "v1", link: null,
-    at: new Date(Date.parse(DEFAULT_PERIOD.start) - 86400000).toISOString() });
-  data.consolidated.recognized = "5800";
-  data.entries = [{ kind: "recognized", chain: "guided_member", amount: "5800", currency: "TWD", source: source("ledger") }];
-  data.total_cost = "800.01";
-  data.contribution = "4999.99";
-  data.chains = ["guided_member", "online_model", "standard_advisory"].map(id =>
-    chain(id, { costs: Object.fromEntries(COST_CATEGORIES.map(key => [key, key === "labor" ? "66.67" : "50"])), total_cost: "266.67", contribution: "1666.66" }));
-  for (const category of COST_CATEGORIES) {
-    if (variant === "missing" && category === "labor") {
-      data.gaps.push("五類必要成本尚未完整歸集。");
-      continue;
-    }
-    const amount = category === "labor" ? "160.01" : "160";
-    data.cost_totals[category] = amount;
-    data.allocations.push({ category, source_cost: amount, currency: "TWD", shares: [], source: source(category) });
+  const data = structuredClone(fixtures[finance.key].economics);
+  Object.assign(data, { mode: "module_data", period: period(), metric_version: version });
+  // Preserve real category shares, currencies and ledger IDs while replaying earlier evidence.
+  for (const row of [...data.entries, ...data.allocations]) {
+    row.source.at = new Date(Date.parse(DEFAULT_PERIOD.start) - 86400000).toISOString();
   }
+  if (variant === "missing") data.allocations = data.allocations.filter(a => a.category !== "labor");
   if (variant === "entries" || variant === "allocations") {
     const row = variant === "entries" ? data.entries[0] : data.allocations.find(a => a.category === "labor");
     row.source = { ...row.source, id: "future-source", at: BASE_AS_OF.replace("12T", "13T") };
@@ -922,16 +911,14 @@ function costStatement(version, variant) {
   return Response.json(data);
 }
 
-async function costView(t, responses, authorized = true) {
+async function costView(t, responses) {
   let generation = 1;
   const calls = [];
   const view = await mount(t, "finance-operator", request => {
     const url = new URL(request.url, "https://example.invalid");
     if (url.pathname.endsWith("/metrics")) {
-      const cost = metric({ id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD",
-        state: "segmented", value: null, groups: [{ key: "guided_member", state: "complete",
-          value: "153.33", numerator: "306.66", denominator: "2", observations: 2, pending: 0, gaps: [] }] });
-      return Response.json(envelope([cost], authorized, { metricVersion: "ux4-kpi-v" + ++generation }));
+      const cost = fixtures[finance.key].overview.metrics.find(m => m.id === "service_cost_per_customer");
+      return Response.json(envelope([cost], true, { metricVersion: "ux4-kpi-v" + ++generation }));
     }
     if (!url.pathname.endsWith("/service-economics")) return problem(404);
     calls.push(url.search);
@@ -946,22 +933,22 @@ test("same URL refresh drops v2 costs before v3 missing labor arrives", async t 
   const pending = Promise.withResolvers();
   const { text, submit, calls, find } = await costView(t, [costStatement, pending.promise]);
   await until(() => text().includes("4,999.99"));
-  assert.match(text(), /153\.33 元/);
+  assert.match(text(), /156\.665 元/);
   submit();
   await until(() => calls.length === 2 && text().includes("ux4-kpi-v3"));
   assert.equal(calls[0], calls[1]);
-  assert.doesNotMatch(text(), /4,999\.99|153\.33 元|266\.67|1,666\.66/);
+  assert.doesNotMatch(text(), /4,999\.99|156\.665 元|313\.33|3,086\.67/);
   assert.ok(find('[role="status"]'));
   assert.match(text(), /成本待核對/);
   pending.resolve(costStatement("ux4-kpi-v3", "missing"));
   await until(() => text().includes("5,800"));
-  assert.doesNotMatch(text(), /4,999\.99|153\.33 元|266\.67|1,666\.66/);
+  assert.doesNotMatch(text(), /4,999\.99|156\.665 元|313\.33|3,086\.67/);
 });
 
 test("complete state cannot override missing labor for totals and chains", async t => {
   const { text } = await costView(t, [v => costStatement(v, "missing")]);
   await until(() => text().includes("5,800"));
-  assert.doesNotMatch(text(), /800\.01|4,999\.99|153\.33 元|266\.67|1,666\.66/);
+  assert.doesNotMatch(text(), /800\.01|4,999\.99|156\.665 元|313\.33|3,086\.67/);
 });
 
 
@@ -969,13 +956,13 @@ for (const variant of [503, 403, "snapshot", "entries", "allocations"]) {
   test("unverified costs stay hidden and recover after " + variant, async t => {
     const { text, find } = await costView(t, [v => typeof variant === "number" ? problem(variant) : costStatement(v, variant), costStatement]);
     await until(() => find('[role="alert"]') || find(".analytics-economics"));
-    assert.doesNotMatch(text(), /future-source|4,999\.99|153\.33 元/);
+    assert.doesNotMatch(text(), /future-source|4,999\.99|156\.665 元/);
     assert.match(text(), variant === 403 ? /權限不足/ : /成本核對失敗/);
     assert.match(find('[role="alert"]').textContent, variant === 403 ? /無權/ : variant === 503 ? /synthetic-503/ : /快照/);
     find('[role="alert"] button').click();
     await until(() => text().includes("4,999.99"));
-    assert.match(text(), /153\.33 元/);
-    assert.match(find(".analytics-economics details").textContent, /ledger.*labor/);
+    assert.match(text(), /156\.665 元/);
+    assert.match(find(".analytics-economics details").textContent, /guided_member-recognized.*labor-log-1/);
   });
 }
 
@@ -1046,6 +1033,7 @@ for (const field of ["total_cost", "chain total_cost", "chain labor", "cost_tota
     assert.match(table(), /已認列收入5,800/);
     assert.doesNotMatch(table(), field.startsWith("chain") ? /3,086\.67/ : /4,999\.99/);
     assert.match(table(), /服務貢獻.*不可計算/);
+    assert.match(view.find(".analytics-economics p").textContent, /不可計算/);
     if (field.startsWith("chain")) assert.match(table(), /351\.65/); // online_model labor is legitimately zero
     view.data.economics = fixtures[finance.key].economics;
     view.submit();
