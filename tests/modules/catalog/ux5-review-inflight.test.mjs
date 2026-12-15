@@ -36,6 +36,7 @@ async function bundle(entry) {
 }
 
 const component = await bundle(fixture);
+const app = await bundle("src/main.tsx");
 const at = "2026-12-12T02:20:00Z";
 const model = {
   id: "00000000-0000-0000-0000-000000000001", tenant_id: "00000000-0000-0000-0000-000000000010",
@@ -49,6 +50,14 @@ const model = {
   integrity_codes: [], listing_state: "pending_compliance",
   allowed_actions: ["compliance_approved", "request_changes", "pause"],
 };
+
+async function until(check) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.fail(String(check));
+}
 
 function page(t) {
   const { window } = new JSDOM('<div id="root"></div>', {
@@ -83,4 +92,69 @@ test("same-turn double click calls the real workbench onReview once until settle
   assert.deepEqual(calls[0], [model.id, "compliance_approved"]);
   pending.resolve();
   await pending.promise;
+});
+
+const listPath = "/api/v1/catalog/portfolios";
+const reviewPath = `${listPath}/${model.id}/reviews`;
+const assetPath = "/internal/platform/world/assets";
+
+async function mountApp(t, respond) {
+  const ui = page(t);
+  const { window } = ui;
+  const actor = { key: "reviewer", roles: ["compliance_reviewer"], actor_id: "reviewer",
+    group: "合成", label: "合成法遵", authorization: "synthetic-reviewer" };
+  const requests = [];
+  window.prompt = () => "  check_source  ";
+  window.fetch = async (url, init) => {
+    if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M05", status: "loaded" }] });
+    if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor] });
+    const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body };
+    requests.push(request);
+    return respond(request);
+  };
+  window.eval(app);
+  await until(() => ui.actions()?.querySelector("button"));
+  return { ...ui, requests, screen: () => window.document.querySelector(".screen") };
+}
+
+test("App holds the row across evidence upload and HTTP review, then shows the rejection", async t => {
+  const upload = Promise.withResolvers();
+  const review = Promise.withResolvers();
+  const { button, actions, requests, screen } = await mountApp(t, ({ url }) => {
+    if (url === listPath) return Response.json({ items: [model], as_of: at, next_cursor: null });
+    if (url === assetPath) return upload.promise.then(() => Response.json({ asset_id: "proof-a" }));
+    if (url === reviewPath) return review.promise;
+    assert.fail(url);
+  });
+  const approve = button("法遵核准上架");
+  approve.click();
+  await until(() => requests.some(r => r.url === assetPath));
+  await delay(0);
+  const busyDuringUpload = approve.disabled;
+  upload.resolve();
+  await until(() => requests.some(r => r.url === reviewPath));
+  approve.click();
+  await delay(0);
+  assert.equal(requests.filter(r => r.url === reviewPath).length, 1);
+  assert.ok(busyDuringUpload && approve.disabled);
+  assert.match(actions().textContent, /處理中/);
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [
+    ["GET", listPath], ["POST", assetPath], ["POST", reviewPath],
+  ]);
+  const [, evidence, command] = requests;
+  assert.deepEqual(JSON.parse(evidence.body), {
+    label: "catalog compliance_approved model-a", classification: "research_confidential",
+  });
+  assert.equal(command.headers.get("Authorization"), "synthetic-reviewer");
+  assert.equal(command.headers.get("If-Match"), '"4"');
+  assert.match(command.headers.get("Idempotency-Key"), /^review_portfolio_catalog:[a-f0-9-]+$/);
+  assert.deepEqual(JSON.parse(command.body), {
+    action: "compliance_approved", reason_code: "check_source", evidence_ref: "proof-a",
+  });
+  review.resolve(Response.json({ status: 409, code: "catalog_source_version_stale", detail: "來源已變更",
+    correlation_id: "request-409", retryable: false }, { status: 409 }));
+  await until(() => screen().querySelector(".action-error") && !approve.disabled);
+  assert.match(screen().textContent, /來源已變更.*request-409/);
+  assert.match(screen().textContent, /待法遵核准/);
+  assert.doesNotMatch(screen().textContent, /已核准|處理中/);
 });
