@@ -8,9 +8,9 @@
 
 ## 契約與資料邊界
 
-`shell/drafts.ts` 的 Drafts 是 App 記憶體內未送出表單，換身分或銷毀文件即失效。移除 WeakMap，僅以 sessionStorage 作為同分頁恢復來源。首次 POST 前寫入操作者與客戶路徑範圍、原鍵、時間、動作、CAS 與評估版、狀態，412 另記參考碼及最低比較版本。沒有保存授權字串、評估回應、Profile、組合、報價或歷史。寫入失敗不送出。關閉分頁或清除儲存後不提供跨裝置恢復。
+`shell/drafts.ts` 的 Drafts 是 App 記憶體內未送出表單，換身分或銷毀文件即失效。移除 WeakMap，僅以 sessionStorage 作為同分頁恢復來源。首次 POST 前寫入操作者與客戶路徑範圍、原鍵、時間、動作、CAS 與評估版、狀態，未決期間保存已見最高目前版，412 另記參考碼。沒有保存授權字串、評估回應、Profile、組合、報價或歷史。寫入失敗不送出。關閉分頁或清除儲存後不提供跨裝置恢復。
 
-`App.tsx` 依 identity.key 重掛畫面。共享入口只傳 fetcher，故 `requestScope` 以當次 storedIdentityKey、已掛載的身分選單及 fetchDevIdentities 的 actor_id 和角色交叉核對。這個接法限現有固定租戶合成環境，依賴 shell 的選單結構。正式多租戶接線需由 shell 提供登入主體與租戶範圍。原客戶重新查詢成功才讀取記錄。重播前再經同目標授權 GET，身分或目標不符、讀取失敗或版本倒退均不重播。伺服器 `matching/http.py` 的 _staff、resolve_context 與 `service.py` 的 _command 掌握最終授權與去重。
+首輪候選的做法（下方退修紀錄更新此段）為 `App.tsx` 依 identity.key 重掛畫面。共享入口只傳 fetcher，故 `requestScope` 以當次 storedIdentityKey、已掛載的身分選單及 fetchDevIdentities 的 actor_id 和角色交叉核對。這個接法限現有固定租戶合成環境，依賴 shell 的選單結構。正式多租戶接線需由 shell 提供登入主體與租戶範圍。原客戶重新查詢成功才讀取記錄。重播前再經同目標授權 GET，身分或目標不符、讀取失敗或版本倒退均不重播。伺服器 `matching/http.py` 的 _staff、resolve_context 與 `service.py` 的 _command 掌握最終授權與去重。
 
 `evaluate_portfolio_matching` 固定 POST 到原客戶 portfolio-matching/evaluations，原 If-Match、Idempotency-Key 和唯一欄位 action（evaluate 或 request_clarification）由同一序列化程式重建。查詢只讀取目前狀態。明確重播可能首次執行未送達命令。200 須有可讀回應及重播標頭 true 或 false 才解除重播待查，再取目前結果。412 走比較與明確確認。其他不確定重播結果保留原鍵。
 
@@ -34,3 +34,28 @@ Node 22.23.5。VM 的共用 node_modules 缺 jsdom，最初載入失敗不計為
 - `python3 -m pytest -q tests/modules/matching qa/test_ux_v4_matching.py` 退出 0，11 通過，Starlette TestClient 的 httpx 棄用警告一次。Python 路徑全程與基線一致。
 - `npm --prefix apps/admin run build` 退出 0，tsc 與 Vite 8.3.8 成功，207 模組，主 JS 超過 500 kB 警告。
 - 本 VM 未啟動服務或真實瀏覽器。Claude 同 SHA 獨審、hosted CI、merge 與原卡外部驗收另循候選流程。
+
+## PR #160 第二輪開發紀錄（尚未交審）
+
+Codex 獨審退回的 SHA 為 `0c1ddc19a42340960fca92f7773fbf55ad6c84e7`，base 仍為 `dd11fe58e77778240cc093e7c769a619aa285a19`。在舊產品碼先提交四個反例 `46283b07b0c43d5cce55ec226a9639f916896a23`。R2 修正為 `5276e350823d96898c572840fb4f34d8865e0cfd`，R1 分頁偏好修正為 `fd0ef6a6172221314328cf0c674d03e739f5163c`，再於 `a8176ead75a1fa4b1f3884f3507b6d5d26e8c370` 增測重播前讀取倒退。以下均沿用正式 App、tab、lose，HTTP 為合成資料。
+
+| 退修與驗收 | 原始碼與觸發 | 舊版 → 目前結果 | 檢查與限制 |
+|---|---|---|---|
+| R1 同鍵換人且名冊矛盾 | App.useDevIdentity 首次取 B，authorizedFetch 使用 B，requestScope 後取 A，兩人選單鍵都是 a | 舊版與目前均暴露 A 原鍵，合成 POST 共 2 筆，預期 1 筆 | R1 stale roster 仍失敗，未證實後端重複落帳 |
+| R1 跨分頁偏好、合法恢復 | UI-08 離開再返回，其他分頁改偏好為 sales。MatchingScreen 改在掛載後記下選單鍵，移除 storedIdentityKey | 原本 MATCHING_IDENTITY，現在 A 可以原鍵、原版本與相同本文重播 | R1 another tab、same selector、sales 通過。僅解決偏好變動 |
+| R2 衝突比較 | load 的 observeCurrent 更新未決命令 minimumVersion，status 以此限制比較 | v4 重播 412，見 v8 後重載 v7 原可確認，現在維持兩次 v4 POST。取回 v8 並比較確認後才送新鍵 v8 | R2 conflict 通過 |
+| R2 未明重播 | load、command 和重播按鈕共同檢查版本，重播前以 replaceAttempt 保存授權讀取版 | v4 未明見 v8 後重載 v6 原送第二筆，現在只有一筆。回到 v8 但重播前讀到 v6 仍阻擋。重播前見 v9 而 POST 503，再重載 v8 仍鎖定 | R2 unknown 通過，原釐清本文、鍵與 If-Match 4 不變。未保存 Profile 或 GET 回應 |
+
+R1 未解邊界在 `App.tsx` 的 identity 與 fetcher 同源，但 `screens/suitabilityMatching.tsx` 只傳 fetcher。選單不含 actor_id，`shell/runtime.ts` 的 authorizedFetch 沒有公開主體，客戶 GET 成功也無法區分兩位 reviewer。`matching/service.py` 的 _command 收據依 actor_id、mode、key 分開。已依 §0.7 提請 Supervisor 核對擴充 write_scopes，讓入口傳遞既有 props.identity，再於讀取及重播前比對名冊與掛載身分，矛盾時停止恢復。尚未修改共享入口、原卡、API、資料庫或設計。
+
+### 本輪命令與結果
+
+Node 22.23.5、jsdom 26.1.0，Node 測試先設 `export NODE_PATH=/tmp/match-dev2.ufHfjy/node_modules`。
+
+- 46283b0 執行 `node --test --test-name-pattern='^R[12]' tests/modules/matching/ux5-document-reload-recovery.test.mjs` 退出 1，四例全數重現。
+- 5276e35 執行 `node --test --test-name-pattern='^R2|412|unchanged' tests/modules/matching/ux5-document-reload-recovery.test.mjs` 退出 0，4 過。
+- fd0ef6a 執行 `node --test --test-name-pattern='R1 another|same selector|sales' tests/modules/matching/*.test.mjs` 退出 0，3 過。
+- fd0ef6a 和 a8176ea 執行 `node --test tests/modules/matching/*.test.mjs` 均退出 1，20 過、1 失敗、0 跳過，僅 R1 stale roster 失敗。
+- fd0ef6a 在 apps/admin 執行 `node_modules/.bin/tsc --noEmit -p tsconfig.app.json && node_modules/.bin/tsc --noEmit -p tsconfig.node.json && node --input-type=module -e 'import {build} from "vite"; await build({build:{write:false}})'` 退出 0，Vite 8.3.8 建置 207 模組。a8176ea 執行 `git diff --check origin/dev HEAD` 退出 0。
+- fd0ef6a 啟動 `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q tests/modules/matching qa/test_ux_v4_matching.py`，Python 3.12.3 退出 0，11 過，Starlette TestClient 的 httpx 棄用警告 1 次。執行期間僅增補前端測試與本檔。
+- VM 未啟動產品服務、真瀏覽器或外部驗收。本輪仍待 R1 修正、完整回歸、Codex 重新獨審與同 SHA hosted CI，尚未合併。
