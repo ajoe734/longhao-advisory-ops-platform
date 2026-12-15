@@ -389,3 +389,51 @@ Node v22.23.5，共用依賴缺 jsdom，沿用上輪方式在暫存目錄離線�
 
 候選待 Codex 同 SHA 獨審、CI 與合併。VM 禁止開站，未跑實機 1440×900 或外部驗收。
 母卡 UX5-KPI 仍由原流程接回 S21.4，政策核定與完整端對端驗收沿用前文未完成項目。
+
+## PR #165 第七輪退修與再交審
+
+Codex 獨審的相鄰候選為第六輪 `e7df728d4680936ba6ed2c32923110fc7377cc2a`、
+第七輪 `ab2717b044e1575a1d610484b52c9848c9397856`。本輪共同基準
+`dd11fe58e77778240cc093e7c769a619aa285a19`，fetch 後 origin/dev
+`6915181a8ae40968bd425805fc155994533567ae`。沿用已發布分支，未改寫歷史。
+產品及測試提交 `7e2064a4845109d7d9c28a920fd6bf9dee9cf60f`，其後只補本文件，交審 SHA 以 handoff 為準。
+
+### 正式入口與最小反例
+
+沿用本文開頭 UC-21-H／S21.4 對照。App → /crm/funnel → FunnelScreen → AnalyticsWorkbench，
+finance-operator 選 mock_reconciliation，台北 [2026-12-01, 2027-01-01)，截止
+`2026-12-12T10:20:00.123456Z`。另查 screens/finance.tsx 共用入口，未改路由或授權。
+F 為 `tests/modules/analytics/ux5-snapshot-consistency.test.mjs`，Y 為
+`tests/modules/analytics/test_ux5_snapshot_consistency.py`。Y 的 workbench_fixtures
+以 Replay(MockFacts) 僅改人工 CostInput 一個欄位，原樣交付 AnalyticsService.view、
+economics 與 records(group=guided_member)。F 的 serviceView 在 jsdom 掛載正式 bundle，
+攔截 HTTP 並核對 OpenAPI，開啟財務依據，Replay 案另點親帶分層核對 group、as_of。
+其餘反例僅改正常 HTTP 回應一處。每案還原為人工單據獨立版本 labor-v7 後按套用。
+
+Node v22.23.5、Python 3.12.3。共用連結缺 jsdom，以 admin/package.json 在暫存目錄
+`npm install --offline --no-audit --no-fund`，兩版本使用同一份依賴。舊版以
+`git archive ab2717b` 解出，僅覆入新版 F、Y，兩檔 cmp 相同。
+`node --test --test-name-pattern='allocation basis|currency comparison|revenue-only gap' "$F"`
+舊版 1 過、13 敗，exit 1。初稿 eaa9704 把重播資料誤當登入身分導致 12 例初始化失敗，
+26d45e1 修正後重現 11 敗、1 過，3a7ab9c 聚焦 12 過。最終增加親帶下鑽與兩個金額對照後重新驗證。
+
+| 觸發／驗收 | 原始碼依據與修正邊界 | 舊版 → 新版預期及核對位置 |
+| --- | --- | --- |
+| 分攤來源 ID 空、版本空白 | AnalyticsWorkbench.tsx 的 traceable、validAllocation、ServiceEconomics 共用來源核對，明細指出缺失欄位 | 原全體 4,999.99 → 全體及親帶拒算，保留獨立收入 5,800。F 的 allocation basis |
+| 空分攤、漏親帶、重複鏈、零份額、少一分、170 全列標準會員 | service.py allocate 及 AnalyticsAllocation。checkCosts 檢查正整數權重、非空且不重複的鏈、來源與份額分幣守恆、非零成本有同類同鏈正份額。不推導權重或產生替代金額 | 原全體 4,999.99 → 人工和總成本留空，貢獻、每戶明示分攤缺口。合法重讀保留線上零人工、親帶 3,086.67、每戶 156.665 |
+| 人工 USD、認列 USD 或空字串、頂層 null、正式多幣別拒算 | Economics 讀既有 currency，ledgerCurrencyMatches 和 checkCosts 核對 TWD、各分錄及分攤。metricState 與財務表共用結果，明細列原幣別 | 正式多幣別原仍列親帶 156.665 元，其餘四案原列全體 4,999.99 → 提示幣別缺口並拒算。F 的 currency comparison |
+| 僅缺收入、僅缺人工、樣本不足與前輪認列證據 | F 改用真實分攤，僅缺收入仍可核對每戶成本。保留 partial、分母、空白金額、明記零收入負貢獻測試 | 既有 cost、partial、contribution evidence 組及合法重讀 |
+| 期間、快照、來源、角色切換、延遲、拒絕、失敗及空資料 | 沿用 snapshotMismatch、DrillRecords、useAnalytics 與正式入口測試 | F 全套含微秒、重試、刷新和分層。未增加請求或放寬權限 |
+
+分攤無法核對時，沿用整份成本清冊拒算的做法，收入獨立核對。未改 API、後端、資料庫、
+CSS 或共用設計，無 migration、匯兌或外部操作。
+
+### 本輪驗證結果
+
+- `node --test "$F"` 與 `ANALYTICS_TODAY=2027-01-15 node --test "$F"` 各 66 過、0 敗、0 跳過，exit 0，含上表全部 13 個反例與恢復，OpenAPI 無非預期錯誤。
+- `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py tests/modules/analytics/` 27 過，exit 0，247.65 秒，Starlette TestClient 棄用警告 1 則。此輪在初版重現時啟動，後續 Python 修改只涉及腳本用 workbench_fixtures，最終版本由兩次 Node 全套實際呼叫。
+- `npm run build --prefix apps/admin` exit 0，主 JS 786.39 kB，Vite 提示超過 500 kB。已還原原有 node_modules 連結。
+- `git diff --check origin/dev...HEAD` 與 `git diff --check ab2717b...HEAD` 均 exit 0。
+
+待 Codex 同 SHA 獨審、hosted CI 與合併。VM 禁止開站，未跑實機 1440×900、外部或完整端對端驗收。
+母卡 UX5-KPI 仍由原流程接回 S21.4，制度核定等未決事項沿用前文。
