@@ -222,3 +222,124 @@ test("a 412 on clarification cannot override the latest decision", async t => {
   assert.ok(button("請求釐清").disabled);
   assert.equal(posts().length, 1);
 });
+
+test("only a current, successful no_match is an empty result; stale, failure and source loss stay distinct", async t => {
+  let current = { ...view, state: "no_match", reason: "no_eligible_listing" };
+  const { find, button, text, posts } = await mount(t, () => current ? Response.json(current) : problem(503));
+  await until(() => text().includes("目前無可提供的合適組合"));
+  assert.ok(button("請求釐清").disabled);
+  current = null;
+  button("重新整理").click();
+  await until(() => find('[data-state="failed"]'));
+  assert.match(text(), /暫時無法評估.*舊結果已過期/);
+  assert.doesNotMatch(text(), /無可提供|無匹配/);
+  assert.ok(!button("重新評估"));
+  current = { ...view, reason: "source_unavailable" };
+  button("重新載入").click();
+  await until(() => text().includes("型錄或固定方案來源暫不可用"));
+  assert.match(text(), /暫時無法評估/);
+  assert.doesNotMatch(text(), /無可提供|無匹配/);
+  current = { ...view, stale: true, reason: "evaluation_stale" };
+  button("重新整理").click();
+  await until(() => text().includes("結果已過期"));
+  assert.match(text(), /不可供新申辦/);
+  assert.ok(button("請求釐清").disabled && !button("重新評估").disabled);
+  assert.equal(posts().length, 0);
+});
+
+test("403 clears the matching view and late metrics, and sales cannot access the entry", async t => {
+  const metrics = Promise.withResolvers();
+  const { window, panel, button, find, text, requests, posts } = await mount(t, ({ method, url }) => {
+    if (url.includes("/metrics?")) return metrics.promise;
+    if (method === "POST") return problem(403);
+    return Response.json({ ...view, cohort: "2026-12/rule-1", history: [run] });
+  });
+  await until(() => requests.length === 2);
+  button("請求釐清").click();
+  await until(() => find('[data-state="denied"]'));
+  metrics.resolve(Response.json({ match_rate: 1, acceptance_rate: 1 }));
+  await delay(20);
+  assert.doesNotMatch(text(), /profile-1|歷次評估|結果未知|匹配與訂閱/);
+  assert.ok(!button("重新評估") && !button("查詢原筆"));
+  const select = window.document.querySelector(".identity select");
+  select.value = "sales";
+  select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await until(() => !panel());
+  assert.equal(posts().length, 1);
+  assert.equal(requests.length, 3);
+});
+
+test("a late POST cannot replace another customer or an open historical evaluation", async t => {
+  const late = Promise.withResolvers();
+  const { button, lookup, posts, text, requests } = await mount(t, ({ url, method }) => {
+    if (method === "POST") return late.promise;
+    if (url === path(other)) return Response.json({ ...view, history: [run], profile_version: "other-profile" });
+    if (url.includes("?evaluation_version=1")) return Response.json({
+      ...view, ...run, profile_version: "other-history", history: [run],
+    });
+    return Response.json(view);
+  });
+  await until(() => button("重新評估"));
+  const evaluate = button("重新評估");
+  evaluate.click();
+  evaluate.click();
+  await until(() => text().includes("送出中"));
+  lookup(other);
+  await until(() => text().includes("other-profile"));
+  assert.equal(posts().length, 1);
+  assert.ok(!button("重新評估").disabled);
+  button(/^第 1 次/).click();
+  await until(() => text().includes("other-history"));
+  assert.equal(requests.at(-1).url, path(other) + "?evaluation_version=1");
+  late.resolve(Response.json({ ...view, version: 7, profile_version: "late-profile" }));
+  await delay(20);
+  assert.match(text(), /歷史評估.*other-history/);
+  assert.doesNotMatch(text(), /late-profile|結果未知/);
+  assert.ok(!button("重新評估"));
+  button("回目前版本").click();
+  await until(() => text().includes("other-profile"));
+  lookup();
+  await until(() => button("查詢原筆"));
+  assert.ok(text().includes(posts()[0].headers.get("Idempotency-Key")));
+  assert.equal(posts().length, 1);
+});
+
+test("late historical and current GETs cannot replace a later lookup even when transport ignores abort", async t => {
+  const history = Promise.withResolvers();
+  const pending = Promise.withResolvers();
+  const { button, requests, text, lookup } = await mount(t, ({ url }) => {
+    if (url.includes("?evaluation_version=")) return history.promise;
+    if (url === path(other)) return pending.promise;
+    return Response.json({ ...view, history: [run] });
+  });
+  await until(() => button(/^第 1 次/));
+  button(/^第 1 次/).click();
+  await until(() => requests.length === 2);
+  lookup(other);
+  await until(() => requests.length === 3);
+  lookup();
+  await until(() => text().includes("profile-1"));
+  history.resolve(Response.json({ ...view, ...run, profile_version: "late-history" }));
+  pending.resolve(problem(403));
+  await delay(20);
+  assert.match(text(), /profile-1/);
+  assert.doesNotMatch(text(), /歷史評估|late-history|無權限/);
+  assert.ok(button("重新評估") && !button("重新評估").disabled);
+});
+
+test("returning through UI-08 keeps an unresolved attempt for the same sign-in", async t => {
+  const { window, panel, button, posts, text, lookup } = await mount(t, ({ method }) =>
+    method === "POST" ? problem(500) : Response.json(view));
+  await until(() => button("重新評估"));
+  button("重新評估").click();
+  await until(() => button("查詢原筆"));
+  window.location.hash = "/applications";
+  await until(() => !panel());
+  window.location.hash = "/suitability/assessments/synthetic-id";
+  await until(panel);
+  lookup();
+  await until(() => button("查詢原筆"));
+  assert.ok(text().includes(posts()[0].headers.get("Idempotency-Key")));
+  assert.ok(button("重新評估").disabled);
+  assert.equal(posts().length, 1);
+});
