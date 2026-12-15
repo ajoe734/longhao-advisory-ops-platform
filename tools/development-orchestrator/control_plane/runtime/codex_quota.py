@@ -12,9 +12,39 @@ import subprocess
 import tempfile
 import time
 
-from common import command_exists, config_path
+from common import agent_config_for, command_exists, config_path
 from control_plane.domain.lane_health import quota_pool_key
+from control_plane.infra.agent_directory import resolve_agent_model_preference
 from provider_permissions import _codex_home, _codex_identity
+
+
+def _settings(config: dict, lane: str) -> dict:
+    agent = agent_config_for(config, lane)
+    provider = config.get("providers", {}).get(agent.get("provider") or agent["id"], {})
+    return provider.get("codex") or {}
+
+
+def dispatch_model(config: dict, lane: str, metadata: dict | None = None) -> str:
+    """Mirror build_request for scheduling and CodexAdapter for a built request.
+
+    A retry snapshot already contains the preference resolved at enqueue time.
+    An absent/empty preference there falls back to the provider's CLI default.
+    """
+    preference = (resolve_agent_model_preference(config, agent_config_for(config, lane))
+                  if metadata is None else metadata.get("model_preference"))
+    return str(preference or _settings(config, lane).get("model") or "").strip()
+
+
+def dispatch_pool(config: dict, lane: str, info: dict, metadata: dict | None = None) -> str | None:
+    """Project the provider-wide report onto one launch without mutating it."""
+    identity = info.get("identity")
+    if not isinstance(identity, dict):
+        return None
+    if (info.get("delivery_mode") != "codex" or identity.get("provider_family") != "codex"
+            or not identity.get("fingerprint")):
+        return identity.get("quota_pool")
+    scope = _settings(config, lane).get("quota_scope") or dispatch_model(config, lane, metadata)
+    return quota_pool_key("codex", identity["fingerprint"], scope)
 
 
 def worker_model(worker: dict) -> str | None:
@@ -30,6 +60,38 @@ def worker_model(worker: dict) -> str | None:
     except (ValueError, IndexError):
         return None
     return model if isinstance(model, str) and model.strip() else None
+
+
+def worker_identity(config: dict, worker: dict) -> dict | None:
+    """Pin the launch scope. Older workers only have a provider-level pool."""
+    identity = worker.get("identity")
+    model = worker_model(worker)
+    if not (model and isinstance(identity, dict) and identity.get("fingerprint")
+            and identity.get("provider_family") == "codex"):
+        return identity
+    lane = worker.get("agent_id") or worker.get("provider")
+    scope = identity.get("quota_scope", _settings(config, lane).get("quota_scope"))
+    return dict(identity, quota_scope=scope,
+                quota_pool=quota_pool_key("codex", identity["fingerprint"], scope or model))
+
+
+def effective_pause(config: dict, pause: dict) -> dict:
+    """Older workers filed a known failure under the provider default.
+
+    Use its actual model for comparison and probing, leaving the persisted
+    registry key intact for targeted retirement. Never infer a missing model
+    or reinterpret a fixed pool as a model.
+    """
+    fingerprint = pause.get("identity_fingerprint")
+    model = pause.get("model")
+    if (pause.get("scope") != "quota_pool" or pause.get("kind") != "quota"
+            or "quota_scope" in pause or not fingerprint or not model
+            or not str(pause.get("quota_pool")).startswith(f"codex:{fingerprint}:")):
+        return pause
+    settings = _settings(config, pause.get("lane_id"))
+    if not settings or settings.get("quota_scope"):
+        return pause
+    return dict(pause, quota_pool=quota_pool_key("codex", fingerprint, model))
 
 
 def has_headroom(result: dict, now: float) -> bool:
@@ -148,32 +210,33 @@ def held_for_other_model(pause: dict, info: dict) -> bool:
     """Switching models can leave a pool unused until the lane switches back."""
     ident = info.get("identity")
     deadline = pause.get("resume_at")
-    return (_inferred_pool_pause(pause)
+    return (pause.get("kind") == "quota" and pause.get("scope") == "quota_pool"
             and isinstance(deadline, (int, float)) and time.time() < deadline < math.inf
-            and info.get("delivery_mode") == "codex" and bool(info.get("selected_model"))
-            and info["selected_model"] != pause.get("model")
+            and info.get("delivery_mode") == "codex"
             and isinstance(ident, dict) and ident.get("provider_family") == "codex"
             and bool(ident.get("fingerprint")) and ident["fingerprint"] == pause.get("identity_fingerprint"))
 
 
-def recovered(config: dict, pause: dict, info: dict) -> bool:
+def recovered(config: dict, pause: dict, info: dict, metadata: dict | None = None) -> bool:
     """Only a fresh probe for this exact inferred pause can retire it."""
     if (not _inferred_pool_pause(pause)
             or info.get("delivery_mode") != "codex" or info.get("verified") != "verified"
             or info.get("auth_ready") is not True or info.get("installed") is not True):
         return False
     lane = pause.get("lane_id")
-    agent = config.get("agents", {}).get(lane, {})
-    provider = config.get("providers", {}).get(agent.get("provider"), {})
-    settings = provider.get("codex") or {}
-    model = settings.get("model")
+    settings = _settings(config, lane)
+    default = str(settings.get("model") or "").strip() or None
+    model = dispatch_model(config, lane, metadata)
     quota_scope = settings.get("quota_scope")
     ident = info.get("identity") or {}
     fingerprint = ident.get("fingerprint")
-    pool = pause.get("quota_pool")
+    pool = effective_pause(config, pause).get("quota_pool")
+    # The provider report describes its default, even when the lane has
+    # an override. Validate that raw report separately from the target pool.
     if (not fingerprint or not model or ident.get("state") != "auth_ready"
-            or ident.get("provider_family") != "codex" or info.get("selected_model") != model
-            or fingerprint != pause.get("identity_fingerprint") or ident.get("quota_pool") != pool
+            or ident.get("provider_family") != "codex" or info.get("selected_model") != default
+            or fingerprint != pause.get("identity_fingerprint")
+            or ident.get("quota_pool") != quota_pool_key("codex", fingerprint, quota_scope or default)
             or pool != quota_pool_key("codex", fingerprint, quota_scope or model)):
         return False
     # Only legacy per-model pools can rely on the pool key alone. A fixed

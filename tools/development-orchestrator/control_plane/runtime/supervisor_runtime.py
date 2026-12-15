@@ -2551,6 +2551,8 @@ def start_worker_for_request(
         "gate_layer": "feat" if routing else None,
         "routing_matched_rule": routing.matched_rule_index if routing else None,
     }
+    worker = state["workers"][worker_run_id]
+    worker["identity"] = codex_quota.worker_identity(config, worker)
     clear_dispatch_pause(state, task_id=request.task_id, worker_run_id=worker_run_id)
     write_activity_log(
         config,
@@ -3102,6 +3104,8 @@ def pause_provider(
         if model is not None or (identity or {}).get("provider_family") == "codex":
             # Explicit None distinguishes an unknown launch model from a legacy pause.
             entry["model"] = model
+            if "quota_scope" in identity:
+                entry["quota_scope"] = identity["quota_scope"]
         registry_key = f"pool:{pool}"
     elif fingerprint:
         entry.update({"scope": "identity", "identity_fingerprint": fingerprint})
@@ -3118,6 +3122,17 @@ def pause_provider(
     )
 
 
+def _pause_worker_quota(config: dict, state: dict, worker: dict, agent_id: str, reason: str) -> None:
+    # A native rejected event supplies an authoritative reset. Other
+    # textual hints retain the existing four-hour minimum.
+    pause_provider(
+        state, agent_id, reason, kind="quota",
+        reset_seconds=None if infer_rejected_rate_limit_resume_at(reason) is not None else 14400,
+        identity=codex_quota.worker_identity(config, worker),
+        model=codex_quota.worker_model(worker),
+    )
+
+
 def maybe_pause_provider_for_terminal_failure(
     config: dict[str, Any],
     state: dict[str, Any],
@@ -3129,12 +3144,7 @@ def maybe_pause_provider_for_terminal_failure(
     if not agent_id:
         return
     if failure.get("kind") == "quota_terminal":
-        pause_provider(
-            state, agent_id, reason, kind="quota",
-            reset_seconds=None if infer_rejected_rate_limit_resume_at(reason) is not None else 14400,
-            identity=worker.get("identity"),
-            model=codex_quota.worker_model(worker),
-        )
+        _pause_worker_quota(config, state, worker, agent_id, reason)
     elif failure.get("kind") == "auth":
         pause_provider(state, agent_id, reason, kind="auth", reset_seconds=None, identity=worker.get("identity"))
 
@@ -3336,6 +3346,8 @@ def pause_covers_lane(
     provider_report: dict[str, Any],
     pause: dict[str, Any],
     agent_id: str,
+    *,
+    request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     """Whether one pause entry applies to one lane.
 
@@ -3351,8 +3363,8 @@ def pause_covers_lane(
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     provider_info = provider_info_for_agent(config, provider_report, normalized)
     identity = provider_info.get("identity") if isinstance(provider_info.get("identity"), dict) else None
-    pool = str((identity or {}).get("quota_pool") or "") or None
-    if not pause_matches_lane(pause, identity, pool, normalized):
+    pool = codex_quota.dispatch_pool(config, normalized, provider_info, request_metadata)
+    if not pause_matches_lane(codex_quota.effective_pause(config, pause), identity, pool, normalized):
         return False
     if str(pause.get("scope") or "lane") == "lane" and pause.get("lane_id") not in {None, normalized}:
         return False
@@ -3378,6 +3390,7 @@ def is_agent_dispatch_paused(
     agent_id: str,
     *,
     provider_report: dict[str, Any] | None = None,
+    request_metadata: dict[str, Any] | None = None,
 ) -> bool:
     normalized = normalize_agent_id(agent_id) or str(agent_id).strip()
     report = provider_report or load_provider_report(config)
@@ -3385,7 +3398,8 @@ def is_agent_dispatch_paused(
     if provider_info.get("auth_ready") is False:
         return True
     for entry in provider_pause_registry(state).values():
-        if not isinstance(entry, dict) or not pause_covers_lane(config, report, entry, normalized):
+        if not isinstance(entry, dict) or not pause_covers_lane(
+                config, report, entry, normalized, request_metadata=request_metadata):
             continue
         if str(entry.get("kind") or "") == "auth":
             return True
@@ -4097,10 +4111,8 @@ def prune_unmatched_provider_pauses(
             continue
         # A different model on the same account can use its own pool without
         # losing the original model's hold before its stated reset.
-        lane = str(entry.get("lane_id") or "")
-        if lane in agent_ids and codex_quota.held_for_other_model(
-            entry, provider_info_for_agent(config, provider_report, lane)
-        ):
+        if any(codex_quota.held_for_other_model(
+                entry, provider_info_for_agent(config, provider_report, lane)) for lane in agent_ids):
             kept[key] = entry
             continue
         retired.append(key)
@@ -5308,17 +5320,7 @@ def handle_worker_failure_signal(
     authorized = failure_signal.provider_pause_authorized
     agent_id = str(worker.get("agent_id") or worker.get("provider") or "")
     if failure.get("kind") == "quota_terminal" and authorized and agent_id:
-        pause_provider(
-            state,
-            agent_id,
-            failure_reason,
-            kind="quota",
-            # A native rejected event supplies an authoritative reset. Other
-            # textual hints retain the existing four-hour minimum.
-            reset_seconds=None if infer_rejected_rate_limit_resume_at(failure_reason) is not None else 14400,
-            identity=worker.get("identity"),
-            model=codex_quota.worker_model(worker),
-        )
+        _pause_worker_quota(config, state, worker, agent_id, failure_reason)
     if failure.get("kind") == "auth" and authorized and agent_id:
         pause_provider(
             state,
