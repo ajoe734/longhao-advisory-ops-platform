@@ -13,6 +13,7 @@ export interface Recovery {
   operation: Operation;
   key: string;
   sent: string;
+  lastQuery?: string;
   reason: string;
   phase: "submitting" | "unknown" | "conflict" | "blocked" | "accepted" | "queried";
   issue?: string;
@@ -33,9 +34,12 @@ export function recoveryKey(row: Delivery) {
 // until the worker runs. That old failure cannot authorize another send.
 export function awaitingOriginal(row: Delivery, attempt: Recovery) {
   if (attempt.phase === "submitting") return true;
+  if (attempt.phase === "queried" && row.version < (attempt.currentVersion ?? 0)) return true;
   if (row.version <= attempt.original.version) return true;
   if (attempt.operation === "redrive_delivery_event" && row.state === "failed") {
-    return !row.dead_letter || row.dead_letter.event_id === attempt.original.dead_letter?.event_id;
+    const previous = attempt.original.dead_letter;
+    return !row.dead_letter || !previous || row.dead_letter.id !== previous.id ||
+      row.dead_letter.version <= previous.version || row.dead_letter.event_id === previous.event_id;
   }
   return false;
 }
@@ -97,17 +101,22 @@ export class FetchM09Api {
     const query = new URLSearchParams({ limit: "50" });
     const items: Delivery[] = [];
     let asOf: string | undefined;
+    const cursors = new Set<string>();
     do {
       const response = await this.fetcher(`${this.baseUrl}/deliveries?${query}`, { credentials: "same-origin" });
       const page = await this.read<Page<Delivery>>(response);
       asOf ??= page.as_of;
+      if (asOf !== page.as_of) throw new Error("delivery_snapshot_changed");
       for (const row of page.items) {
         if ((publication && row.publication_id !== publication) || (original && row.id !== original)) continue;
         const prior = this.state.attempts.get(recoveryKey(row));
-        if (prior && !sameDelivery(prior.original, row)) throw new Error("delivery_mismatch");
+        if (prior && (!sameDelivery(prior.original, row) || prior.original.entitlement_id !== row.entitlement_id ||
+            prior.original.replaces_delivery_id !== row.replaces_delivery_id)) throw new Error("delivery_mismatch");
         items.push(row);
       }
       if (!page.next_cursor || (original && items.length)) break;
+      if (cursors.has(page.next_cursor)) throw new Error("delivery_cursor_repeated");
+      cursors.add(page.next_cursor);
       query.set("cursor", page.next_cursor);
       query.set("as_of", asOf);
     } while (true);
@@ -125,10 +134,11 @@ export class FetchM09Api {
     const prior = this.state.attempts.get(id);
     const operation = recoveryAction(row, this.actor, prior);
     if (!operation || !reason.trim() || reason.trim().length > 80) return;
+    const now = new Date().toISOString();
     const request: Recovery = prior?.phase === "unknown" && awaitingOriginal(row, prior)
-      ? { ...prior, phase: "submitting" }
+      ? { ...prior, phase: "submitting", lastQuery: now }
       : { original: row, operation, key: idempotencyKey(operation), reason: reason.trim(),
-          sent: new Date().toISOString(), phase: "submitting" };
+          sent: now, lastQuery: operation === "reconcile_delivery" ? now : undefined, phase: "submitting" };
     this.update(id, request);
     const { original, key } = request;
     const body = { reason_code: request.reason };
@@ -137,7 +147,7 @@ export class FetchM09Api {
         const result = await this.command<Delivery>(`/deliveries/${encodeURIComponent(original.id)}/reconciliation`,
           original.version, body, key);
         if (!sameDelivery(original, result) || !(result.version > original.version)) throw new Error("delivery_mismatch");
-        this.update(id, { ...request, phase: "queried", issue: undefined, currentVersion: result.version }, true);
+        this.update(id, { ...request, phase: "queried", currentVersion: result.version }, true);
       } else {
         const job = original.dead_letter!;
         const receipt = await this.command<CallbackReceipt>(`/dead-letters/${encodeURIComponent(job.id)}/redrive`,

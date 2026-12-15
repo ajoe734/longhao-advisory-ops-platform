@@ -11,6 +11,27 @@ function failureReason(issue: string) {
   return "請核對原交付與操作權限。";
 }
 
+function VersionConflict({ delivery, attempt, reapply, onReload }: {
+  delivery: Delivery;
+  attempt: Recovery;
+  reapply?: () => void;
+  onReload: () => void;
+}) {
+  const { original, operation } = attempt;
+  const comparable = canCompareNewVersion(delivery, attempt);
+  const current = comparable ? commandVersion(delivery, operation) : attempt.currentVersion;
+  return <>
+    <StatePanel kind="changed" viewed={`v${commandVersion(original, operation)}`}
+      current={current ? `v${current}` : "待重讀"}
+      differences={comparable ? <p>{operation === "redrive_delivery_event" ? "死信工作" : "交付"}版本已變更。
+        {STATE_LABELS[original.state]} → {STATE_LABELS[delivery.state]}。
+        {reapply ? "只可套回原因，請重新確認操作。" : "目前無法重新操作。"}</p> :
+        <p>清單尚未取得可比較的新版，請重讀原交付。</p>}
+      reapplyValid={comparable ? reapply : undefined} />
+    <button onClick={onReload}>重讀原交付</button>
+  </>;
+}
+
 export function RedriveReconciliation({ delivery, reportVersion, api, attempt, onReload, stale }: {
   delivery: Delivery;
   reportVersion?: string;
@@ -69,25 +90,21 @@ export function RedriveReconciliation({ delivery, reportVersion, api, attempt, o
         <h3>{attempt.operation === "redrive_delivery_event" ? "重試原交付" : "查原交付"}紀錄</h3>
         <p>原請求 {attempt.key} · {formatTime(attempt.sent)} · 原交付 v{attempt.original.version}
           ・{STATE_LABELS[attempt.original.state]}（{attempt.original.last_error_code ?? "未提供"}）</p>
+        <p>原紀錄更新 {formatTime(attempt.original.updated_at)} · 最後查原交付 {formatTime(attempt.lastQuery)}</p>
         {attempt.receipt && <p>工作受理回執 {attempt.receipt.receipt_id} · 原事件 {attempt.receipt.event_id}
           ・{formatTime(attempt.receipt.received_at)}。受理後仍需核對交付結果。</p>}
-        {attempt.issue && <p role="alert">{attempt.operation === "reconcile_delivery" ? "查詢失敗" : "重試未確認"}
+        {attempt.issue && <p role={attempt.phase === "queried" ? "status" : "alert"}>
+          {attempt.operation === "reconcile_delivery" ? "先前查詢失敗" : "重試未確認"}
           ・{attempt.issue} {attempt.phase === "blocked" && failureReason(attempt.issue)}</p>}
-        {attempt.phase === "conflict" ? <>
-          <StatePanel kind="changed" viewed={`v${commandVersion(attempt.original, attempt.operation)}`}
-            current={`v${commandVersion(delivery, attempt.operation) ?? attempt.currentVersion ?? "未提供"}`}
-            differences={<p>{attempt.operation === "redrive_delivery_event" ? "死信工作" : "交付"}版本已變更。
-              {STATE_LABELS[attempt.original.state]} → {STATE_LABELS[delivery.state]}。
-              只可套回原因，請重新確認操作。</p>}
-            reapplyValid={!stale && canCompareNewVersion(delivery, attempt) &&
-              recoveryAction(delivery, api.actor) === attempt.operation ? () => {
+        {attempt.phase === "conflict" ?
+          <VersionConflict delivery={delivery} attempt={attempt} onReload={onReload}
+            reapply={!stale && recoveryAction(delivery, api.actor) === attempt.operation ? () => {
                 api.releaseConflict(delivery, attempt);
                 setReason(attempt.reason);
               } : undefined} />
-          <button onClick={onReload}>重讀原交付</button>
-        </> : waiting && attempt.phase !== "blocked" ?
+          : waiting && attempt.phase !== "blocked" ?
           <StatePanel request={attempt.key} owner="交付營運" sent={formatTime(attempt.sent)}
-            last={attempt.operation === "reconcile_delivery" ? formatTime(attempt.sent) : "未提供"}
+            last={formatTime(attempt.lastQuery)}
             query={stale || attempt.phase === "submitting" || replay ? undefined : onReload}
             {...(attempt.phase === "unknown" ? { kind: "unknown", guidance: "請查原交付。" } :
               { kind: "pending", next: "等待原請求完成或更新回執" })} />

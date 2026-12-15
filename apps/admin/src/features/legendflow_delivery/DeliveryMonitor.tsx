@@ -13,7 +13,16 @@ export const STATE_LABELS: Record<Delivery["state"], string> = {
   unknown: "結果未知（待對帳）",
 };
 
-export function formatTime(value: string | null): string {
+const RECOVERY_LABELS: Record<Recovery["phase"], string> = {
+  submitting: "處理中",
+  unknown: "原請求待查",
+  accepted: "重試已受理，等待回執",
+  blocked: "操作已停止",
+  conflict: "版本已變更",
+  queried: "等待更新回執",
+};
+
+export function formatTime(value?: string | null): string {
   if (!value) return "未提供";
   return new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", timeZoneName: "short" });
 }
@@ -76,35 +85,33 @@ export function DeliveryMonitor({
                 {page.items.map((delivery) => {
                   const attempt = attempts.get(recoveryKey(delivery));
                   return (
-                  <tr key={recoveryKey(delivery)} aria-selected={selected === delivery}>
-                    <td>{delivery.publication_id}<br />交付 {delivery.id} · v{delivery.version}</td>
-                    <td>{delivery.customer_id.slice(0, 8)}…{delivery.customer_id.slice(-4)}</td>
-                    <td>{delivery.channel}</td>
-                    <td>
-                      <span className={`m09-state m09-state-${delivery.state}`} role="status">
-                        {STATE_LABELS[delivery.state]}
-                      </span>
-                      {attempt && awaitingOriginal(delivery, attempt) && <p>{
-                        attempt.phase === "unknown" ? "原請求待查" : attempt.phase === "accepted" ? "重試已受理，等待回執" :
-                        attempt.phase === "submitting" ? "處理中" : attempt.phase === "blocked" ? "操作已停止" :
-                        attempt.phase === "conflict" ? "版本已變更" : "等待更新回執"
-                      }</p>}
-                    </td>
-                    <td>{formatTime(delivery.accepted_at)}</td>
-                    <td>{formatTime(delivery.sent_at)}</td>
-                    <td>{formatTime(delivery.delivered_at)}</td>
-                    <td>
-                      {delivery.read_capability === "unsupported"
-                        ? "此渠道不支援已讀回報"
-                        : formatTime(delivery.read_at)}
-                    </td>
-                    <td>{delivery.provider_message_ref ?? "未提供"}</td>
-                    <td>{delivery.last_error_code ?? "—"}</td>
-                    <td>
-                      <button disabled={state.kind !== "ready"} title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
-                      </button>
-                    </td>
-                  </tr>
+                    <tr key={recoveryKey(delivery)} aria-selected={selected === delivery}>
+                      <td>{delivery.publication_id}<br />交付 {delivery.id} · v{delivery.version}</td>
+                      <td>{delivery.customer_id.slice(0, 8)}…{delivery.customer_id.slice(-4)}</td>
+                      <td>{delivery.channel}</td>
+                      <td>
+                        <span className={`m09-state m09-state-${delivery.state}`} role="status">
+                          {STATE_LABELS[delivery.state]}
+                        </span>
+                        {attempt && (attempt.phase === "conflict" || awaitingOriginal(delivery, attempt)) &&
+                          <p>{RECOVERY_LABELS[attempt.phase]}</p>}
+                      </td>
+                      <td>{formatTime(delivery.accepted_at)}</td>
+                      <td>{formatTime(delivery.sent_at)}</td>
+                      <td>{formatTime(delivery.delivered_at)}</td>
+                      <td>
+                        {delivery.read_capability === "unsupported"
+                          ? "此渠道不支援已讀回報"
+                          : formatTime(delivery.read_at)}
+                      </td>
+                      <td>{delivery.provider_message_ref ?? "未提供"}</td>
+                      <td>{delivery.last_error_code ?? "—"}</td>
+                      <td>
+                        <button disabled={state.kind !== "ready"}
+                          title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
+                        </button>
+                      </td>
+                    </tr>
                   );
                 })}
               </tbody>
