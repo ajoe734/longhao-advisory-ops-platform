@@ -725,6 +725,15 @@ def clear_candidate_evidence(task: dict[str, Any], *, preserve_failed_sha: bool 
         task["candidate_sha"] = candidate_sha
 
 
+def tracked_dependencies_ready(state: dict[str, Any], task: dict[str, Any], *, final: bool = False) -> bool:
+    if not task.get("dependency_tracks"):
+        return True
+    # Repeated GitHub merge observations must respect the same terminal gate
+    # as record-acceptance, even if local evidence happens to be complete.
+    target = {**task, "status": "acceptance"} if final else task
+    return dependencies_satisfied(target, {t["id"]: t for t in state["tasks"]}, DEPENDENCY_DONE_STATUSES)
+
+
 def transition_after_merge(state: dict[str, Any], task: dict[str, Any], *, message: str, timestamp: str) -> None:
     validate_completion_handoffs(state, task, message)
     task["last_update"] = timestamp
@@ -732,7 +741,7 @@ def transition_after_merge(state: dict[str, Any], task: dict[str, Any], *, messa
     task.pop("waiting_for", None)
     mark_blockers_resolved(state, str(task.get("id") or ""))
     mark_handoffs_done(state, str(task.get("id") or ""))
-    if required_acceptance(task) and not acceptance_complete(task):
+    if (required_acceptance(task) and not acceptance_complete(task)) or not tracked_dependencies_ready(state, task, final=True):
         task["status"] = "acceptance"
         return
     task["status"] = "done"
@@ -1141,13 +1150,6 @@ def task_metadata_from_env() -> dict[str, Any]:
             validate_next_text(metadata[field])
 
     return metadata
-
-
-def dependency_is_satisfied(task_map: dict[str, dict[str, Any]], dep_id: str) -> bool:
-    dependency = task_map.get(dep_id)
-    if dependency is None:
-        return True
-    return dependency.get("status") in DEPENDENCY_DONE_STATUSES
 
 
 def ensure_owner_resume_handoff(
@@ -1866,23 +1868,29 @@ def normalize_handoffs(state: dict[str, Any]) -> None:
             handoff["status"] = "done"
             handoff["resolved_at"] = iso_now()
 
+
 def command_dependency_track(state: dict[str, Any], args: list[str]) -> None:
     """Bind a single existing edge before dispatch, preserving the final gate."""
-    if len(args) != 5 or current_actor() != "Supervisor":
+    if len(args) != 5 or current_actor() != "Supervisor" or os.environ.get("ORCH_RUN_ID"):
         raise SystemExit("Supervisor: dependency-track <task> <dep> <development|terminal> <merge-sha> <reason>")
     key, dep, track, merge, reason = args
     task = get_task(state, key)
     if (not task or key == dep or dep not in (task.get("depends_on") or [])
             or task.get("status") not in {"backlog", "todo"} or task.get("candidate_sha")
             or task.get("task_class") != "implementation" or not required_acceptance(task)
+            or task.get("mutates_canonical") is False or task.get("waiting_for")
             or any(task.get(k) for k in ("external_gate", "non_dispatchable", "dispatch_hold_reason",
                                          "human_required_roles", "operator_hold", "manual_hold"))
             or not reason.strip()):
         raise SystemExit("Requires an existing edge on an unstarted implementation with final acceptance")
     validate_next_text(reason)
+    if not isinstance(task.get("dependency_tracks", {}), dict):
+        raise SystemExit("Malformed dependency tracks")
     tracks = dict(task.get("dependency_tracks") or {})
     if track == "terminal":
-        if tracks.get(dep, {}).get("receipt", {}).get("merge_sha") != merge:
+        entry = tracks.get(dep)
+        if (not isinstance(entry, dict) or not isinstance(entry.get("receipt"), dict)
+                or entry["receipt"].get("merge_sha") != merge):
             raise SystemExit("Expected delivery changed")
         del tracks[dep]
     elif track == "development":
@@ -1913,8 +1921,11 @@ def command_assign(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit("Reviewer cannot equal owner")
 
     task = get_task(state, task_id)
-    if task and task.get("dependency_tracks") and "TASK_DEPENDS_ON" in os.environ:
-        if list(task.get("depends_on") or []) != parse_csv_env("TASK_DEPENDS_ON"):
+    if task and task.get("dependency_tracks"):
+        for field in ("depends_on", "task_class", "mutates_canonical", "required_acceptance"):
+            if field in metadata and metadata[field] != task.get(field):
+                raise SystemExit("Restore terminal dependency tracks before editing the contract")
+        if "TASK_DEPENDS_ON" in os.environ and task["depends_on"] != parse_csv_env("TASK_DEPENDS_ON"):
             raise SystemExit("Restore terminal dependency tracks before editing dependencies")
     timestamp = iso_now()
     if task is None:
@@ -2238,6 +2249,8 @@ def command_start(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can start {task_id}")
+    if not tracked_dependencies_ready(state, task):
+        raise SystemExit("Tracked delivery is no longer ready")
     if task.get("status") in {"acceptance", "done"}:
         raise SystemExit(
             f"Cannot start {task_id} from {task['status']}; use note/progress for a status report, "
@@ -2274,6 +2287,8 @@ def command_progress(state: dict[str, Any], args: list[str]) -> None:
         return
     timestamp = iso_now()
     if task["status"] in {"backlog", "todo", "integrating"}:
+        if not tracked_dependencies_ready(state, task):
+            raise SystemExit("Tracked delivery is no longer ready")
         task["status"] = "in_progress"
         clear_candidate_evidence(task)
     task["last_update"] = timestamp
@@ -2420,6 +2435,8 @@ def command_handoff(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Unknown task: {task_id}")
     if task.get("owner") != actor:
         raise SystemExit(f"Only the owner ({task.get('owner')}) can hand off {task_id} for review")
+    if not tracked_dependencies_ready(state, task):
+        raise SystemExit("Tracked delivery is no longer ready")
     if task.get("reviewer") != to_agent:
         raise SystemExit(
             f"{task_id} handoff target must match the assigned reviewer ({task.get('reviewer')}); reassign reviewer first if needed"
@@ -2562,6 +2579,8 @@ def command_approve(state: dict[str, Any], args: list[str]) -> None:
         raise SystemExit(f"Only the reviewer ({task.get('reviewer')}) can approve {task_id}")
     if task.get("status") != "review":
         raise SystemExit(f"{task_id} must be in review before it can move to integrating")
+    if not tracked_dependencies_ready(state, task):
+        raise SystemExit("Tracked delivery is no longer ready")
     if not candidate_is_locked(task):
         raise SystemExit(f"{task_id} has no locked candidate to approve")
 
@@ -2773,9 +2792,7 @@ def command_record_acceptance(state: dict[str, Any], args: list[str]) -> None:
     if task.get("status") != "acceptance":
         raise SystemExit(f"{task_id} is not awaiting acceptance evidence")
 
-    if task.get("dependency_tracks") and not dependencies_satisfied(
-        task, {t["id"]: t for t in state["tasks"]}, DEPENDENCY_DONE_STATUSES
-    ):
+    if not tracked_dependencies_ready(state, task, final=True):
         raise SystemExit("Final acceptance requires completed upstream acceptance")
     evidence = parse_json_env("ACCEPTANCE_EVIDENCE_JSON")
     allowed_keys = set(required_acceptance(task))

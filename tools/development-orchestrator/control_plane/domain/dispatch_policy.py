@@ -124,6 +124,21 @@ def task_index(tasks: list[Mapping[str, Any]] | tuple[Mapping[str, Any], ...]) -
     return {record.id: record for record in records if record.id}
 
 
+def current_approval_id(task: Mapping[str, Any]) -> str | None:
+    """Find the receipt proving review of this exact handoff generation."""
+    receipts = task.get("worker_outcomes")
+    if (not isinstance(receipts, Mapping) or not task.get("candidate_generation")
+            or not task.get("candidate_sha") or task.get("reviewed_sha") != task["candidate_sha"]):
+        return None
+    for run, receipt in reversed(list(receipts.items())):
+        if (isinstance(receipt, Mapping) and receipt.get("role") == "reviewer"
+                and receipt.get("agent") == task.get("reviewer") and receipt.get("outcome") == "advanced"
+                and receipt.get("command") == "approve" and receipt.get("candidate_sha") == task["candidate_sha"]
+                and receipt.get("candidate_generation") == task["candidate_generation"]):
+            return run
+    return None
+
+
 def development_receipt(task: Mapping[str, Any]) -> dict[str, str] | None:
     """Freeze the reviewed integration, without awarding any acceptance credit."""
     snapshot = acceptance_review_snapshot(task)
@@ -132,30 +147,35 @@ def development_receipt(task: Mapping[str, Any]) -> dict[str, str] | None:
     if any(task.get(k) for k in ("external_gate", "dispatch_hold_reason", "non_dispatchable",
                                   "manual_hold", "operator_hold", "pending_review_decision")):
         return None
-    if task["owner"].casefold() == task["reviewer"].casefold():
+    if task["owner"].strip().casefold() == task["reviewer"].strip().casefold():
+        return None
+    request = task.get("acceptance_review_request")
+    if request is not None and (not isinstance(request, Mapping) or request.get("state") != "declined"):
         return None
     handoff = {k: task.get(k) for k in ("owner", "reviewer", "candidate_sha",
                                         "candidate_generation", "candidate_branch")}
-    if not handoff["candidate_branch"] or task.get("candidate_review_handoff") != handoff:
+    if (not isinstance(handoff["candidate_branch"], str) or not handoff["candidate_branch"].strip()
+            or task.get("candidate_review_handoff") != handoff):
         return None
     evidence = task.get("acceptance_evidence")
     if not isinstance(evidence, Mapping) or evidence.get("operational_acceptance_sha") != task["merge_sha"]:
         return None
-    receipts = task.get("worker_outcomes")
-    if not isinstance(receipts, Mapping) or not any(
-        isinstance(r, Mapping) and r.get("role") == "reviewer" and r.get("agent") == task["reviewer"]
-        and r.get("outcome") == "advanced" and r.get("command") == "approve"
-        and r.get("candidate_generation") == task["candidate_generation"]
-        and r.get("candidate_sha") == task["candidate_sha"] for r in receipts.values()
-    ):
+    if current_approval_id(task) is None:
         return None
     links = {k: task.get(k) for k in ("pr_url", "ci_run_url")}
     if not all(isinstance(v, str) and v.strip() for v in links.values()):
         return None
+    pr = re.fullmatch(r"(https://github[.]com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/[1-9][0-9]*", links["pr_url"])
+    if not pr or not re.fullmatch(
+        re.escape(pr[1]) + r"/actions/runs/[1-9][0-9]*(?:/job/[1-9][0-9]*)?", links["ci_run_url"]
+    ):
+        return None
     return {**snapshot, **handoff, **links}
 
 
-def _edge_ready(record, index, dep, completed):
+def _edge_ready(
+    record: TaskRecord, index: Mapping[str, TaskRecord | Mapping[str, Any]], dep: str, completed: set[str]
+) -> bool:
     upstream = index.get(dep)
     contracts = record.raw.get("dependency_tracks", {})
     if not isinstance(contracts, Mapping):
@@ -166,13 +186,17 @@ def _edge_ready(record, index, dep, completed):
     if upstream is None:
         return False
     source = _task(upstream)
+    if source.id != dep:
+        return False
     if source.status == "done":
         return True
     spec = contracts[dep]
     if not (isinstance(spec, Mapping) and spec.get("track") == "development"
-            and record.status in {"backlog", "todo", "in_progress"}
+            and record.status in {"backlog", "todo", "in_progress", "review", "integrating"}
             and record.raw.get("task_class") == "implementation" and record.raw.get("required_acceptance")
-            and source.id == dep and source.status == "acceptance"):
+            and record.raw.get("mutates_canonical") is not False and source.status == "acceptance"
+            and not any(record.raw.get(k) for k in ("external_gate", "manual_hold", "operator_hold",
+                                                    "dispatch_hold_reason", "non_dispatchable", "human_required_roles"))):
         return False
     actual = development_receipt(source.raw)
     return bool(actual) and spec.get("receipt") == actual
@@ -184,6 +208,9 @@ def dependencies_satisfied(
     done_statuses: set[str] | frozenset[str],
 ) -> bool:
     record = _task(task)
+    tracks = record.raw.get("dependency_tracks", {})
+    if not isinstance(tracks, Mapping) or (tracks and not set(tracks).issubset(record.depends_on)):
+        return False
     if not record.depends_on:
         return True
     completed = {str(value).strip().lower() for value in done_statuses}
@@ -214,6 +241,8 @@ def dependency_signature(
     tasks_by_id: Mapping[str, TaskRecord | Mapping[str, Any]],
 ) -> str:
     record = _task(task)
+    if not isinstance(record.raw.get("dependency_tracks", {}), Mapping):
+        return "invalid-dependency-tracks"
     if record.raw.get("dependency_tracks"):
         return json.dumps([(dep, _dependency_status(tasks_by_id, dep),
                             _edge_ready(record, tasks_by_id, dep, {"done"}),
@@ -247,6 +276,10 @@ def resolve_dispatch_target(
                                     or request.get("state") not in ("declined", "reopened")):
             return None
     if record.status in policy.review_statuses and record.reviewer:
+        if record.raw.get("dependency_tracks") and not dependencies_satisfied(
+            record, tasks_by_id, policy.dependency_done_statuses
+        ):
+            return None
         return DispatchDecision(record.id, record.reviewer, DispatchReason.REVIEW_READY)
     if not dependencies_satisfied(record, tasks_by_id, policy.dependency_done_statuses):
         return None
