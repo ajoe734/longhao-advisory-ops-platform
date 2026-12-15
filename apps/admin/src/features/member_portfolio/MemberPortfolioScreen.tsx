@@ -133,6 +133,46 @@ function isWithdrawal(command: Mutation): boolean {
   return command.path === "/authorization" && Array.isArray(scopes) && scopes.length === 0;
 }
 
+// A withdrawal and every OTHER command kind (grant, source bind, adoption
+// report) for the SAME contract are independent actions: the backend command
+// bus already treats them as unrelated commands (a withdrawal's own CAS only
+// ever competes with another command's version, never with "being the same
+// kind"), and the self-service withdrawal entry must be able to act on a
+// contract's authorization regardless of whatever unrelated, unresolved
+// command WorkspaceDetail happens to be sitting on for that same contract --
+// see `isWithdrawal`'s own doc comment on why a withdrawal bypasses the
+// read-permission gate non-withdrawal commands depend on. Pending/busy/
+// settlement are therefore tracked per (contract, slot) pair, never per
+// contract alone, so the two commands can never overwrite, misdirect, or
+// block each other, and each stays independently resendable by its own key
+// even while both are simultaneously unresolved for the same contract.
+type Slot = "withdrawal" | "action";
+const SLOT_SEPARATOR = "::";
+
+function slotOf(command: Mutation): Slot {
+  return isWithdrawal(command) ? "withdrawal" : "action";
+}
+
+function slotKey(contractId: string, slot: Slot): string {
+  return `${contractId}${SLOT_SEPARATOR}${slot}`;
+}
+
+function contractOfSlotKey(key: string): string {
+  return key.slice(0, key.indexOf(SLOT_SEPARATOR));
+}
+
+// Narrows a slot-keyed registry down to one slot, re-keyed back to the plain
+// contract id -- used wherever a consumer (WithdrawalPanel) only ever cares
+// about ONE slot across every contract, not the contract it happens to be
+// mounted for.
+function narrowToSlot<T>(bySlot: Record<string, T>, slot: Slot): Record<string, T> {
+  const result: Record<string, T> = {};
+  for (const [key, value] of Object.entries(bySlot)) {
+    if (key.endsWith(SLOT_SEPARATOR + slot)) result[contractOfSlotKey(key)] = value;
+  }
+  return result;
+}
+
 // A command's definitive settlement (never "unknown" -- that is `pending`'s
 // job): the exact command submitted, together with its own receipt or
 // rejection. Kept in the SAME shared, contract-keyed registry as
@@ -210,11 +250,19 @@ function isLocked(rejectedFloor: number | undefined, observedFloor: number | und
 }
 
 type SessionState = {
-  pendingByContract: Record<string, Mutation>;
+  // Keyed by `slotKey(contractId, slot)` -- see the comment above `Slot` --
+  // never by the bare contract id: a withdrawal and any other command kind
+  // for the same contract are tracked, and resolved, completely
+  // independently of one another.
+  pendingBySlot: Record<string, Mutation>;
+  busyBySlot: Record<string, boolean>;
+  settlementBySlot: Record<string, Settlement>;
+  // These three, by contrast, are genuinely about the shared aggregate
+  // version itself (the CAS target every command kind competes over, and
+  // every plain read observes) -- never about which kind of command produced
+  // them -- so they stay keyed by the bare contract id, shared across slots.
   staleByContract: Record<string, number>;
-  busyByContract: Record<string, boolean>;
   observedByContract: Record<string, number>;
-  settlementByContract: Record<string, Settlement>;
   // The latest definitive, content-bearing read (not just a version number)
   // used to decide whether a settled WITHDRAWAL still holds as the CURRENT
   // authorization -- see `withdrawalMessage` in WithdrawalPanel -- keyed by
@@ -225,8 +273,8 @@ type SessionState = {
 };
 
 const EMPTY_SESSION: SessionState = {
-  pendingByContract: {}, staleByContract: {}, busyByContract: {}, observedByContract: {},
-  settlementByContract: {}, verificationByContract: {},
+  pendingBySlot: {}, busyBySlot: {}, settlementBySlot: {},
+  staleByContract: {}, observedByContract: {}, verificationByContract: {},
 };
 
 // This module's own entry (`#/entitlements`) is unmounted on every in-app
@@ -259,11 +307,13 @@ class ContractSession {
     this.listeners.forEach((listener) => listener());
   }
 
-  setPending(contractId: string, command: Mutation | undefined) {
+  // `key` is a slot key (`slotKey(contractId, slot)`), not a bare contract id
+  // -- see the comment above `Slot`.
+  setPending(key: string, command: Mutation | undefined) {
     this.patch((prev) => {
-      const next = { ...prev.pendingByContract };
-      if (command) next[contractId] = command; else delete next[contractId];
-      return { ...prev, pendingByContract: next };
+      const next = { ...prev.pendingBySlot };
+      if (command) next[key] = command; else delete next[key];
+      return { ...prev, pendingBySlot: next };
     });
   }
 
@@ -275,11 +325,11 @@ class ContractSession {
     });
   }
 
-  setBusy(contractId: string, busy: boolean) {
+  setBusy(key: string, busy: boolean) {
     this.patch((prev) => {
-      const next = { ...prev.busyByContract };
-      if (busy) next[contractId] = true; else delete next[contractId];
-      return { ...prev, busyByContract: next };
+      const next = { ...prev.busyBySlot };
+      if (busy) next[key] = true; else delete next[key];
+      return { ...prev, busyBySlot: next };
     });
   }
 
@@ -297,11 +347,12 @@ class ContractSession {
     });
   }
 
-  setSettlement(contractId: string, settlement: Settlement | undefined) {
+  // `key` is a slot key, not a bare contract id -- see `setPending` above.
+  setSettlement(key: string, settlement: Settlement | undefined) {
     this.patch((prev) => {
-      const next = { ...prev.settlementByContract };
-      if (settlement) next[contractId] = settlement; else delete next[contractId];
-      return { ...prev, settlementByContract: next };
+      const next = { ...prev.settlementBySlot };
+      if (settlement) next[key] = settlement; else delete next[key];
+      return { ...prev, settlementBySlot: next };
     });
   }
 
@@ -343,13 +394,16 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   // unmounts on in-app navigation -- and is shared by both entry points, since
   // they can both mutate the very same authorization for the same contract.
   const session = useMemo(() => sessionFor(fetcher), [fetcher]);
-  const { pendingByContract, staleByContract, busyByContract, observedByContract, settlementByContract, verificationByContract } =
+  const { pendingBySlot, staleByContract, busyBySlot, observedByContract, settlementBySlot, verificationByContract } =
     useSyncExternalStore(session.subscribe, session.snapshot);
-  const setPending = (contractId: string, command: Mutation | undefined) => session.setPending(contractId, command);
+  // `key` is a slot key (`slotKey(contractId, slot)`) for pending/busy/
+  // settlement -- a bare contract id for stale/observed/recordVersion, which
+  // stay shared across slots (see the comment above `Slot`).
+  const setPending = (key: string, command: Mutation | undefined) => session.setPending(key, command);
   const setStale = (contractId: string, version: number | undefined) => session.setStale(contractId, version);
-  const setBusy = (contractId: string, busy: boolean) => session.setBusy(contractId, busy);
+  const setBusy = (key: string, busy: boolean) => session.setBusy(key, busy);
   const recordVersion = (contractId: string, version: number) => session.recordVersion(contractId, version);
-  const setSettlement = (contractId: string, settlement: Settlement | undefined) => session.setSettlement(contractId, settlement);
+  const setSettlement = (key: string, settlement: Settlement | undefined) => session.setSettlement(key, settlement);
 
   // Keeps re-checking the CURRENT authorization for every contract that just
   // settled a withdrawal "ok", as long as the session-wide observed-version
@@ -374,8 +428,9 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
     // (which only ever reports its OWN command outcome, never a "still
     // withdrawn?" claim) from unexpectedly consuming an extra GET.
     if (!showWithdrawal) return;
-    Object.entries(settlementByContract).forEach(([contractId, settlement]) => {
+    Object.entries(settlementBySlot).forEach(([key, settlement]) => {
       if (settlement.outcome.kind !== "ok" || !isWithdrawal(settlement.command)) return;
+      const contractId = contractOfSlotKey(key);
       const requiredFloor = Math.max(settlement.outcome.version, settlement.command.version, observedByContract[contractId] ?? 0);
       const existing = verificationByContract[contractId];
       // Skip re-fetching when EITHER the last attempt already reached at
@@ -402,7 +457,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
       return () => { active = false; };
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [showWithdrawal, settlementByContract, observedByContract]);
+  }, [showWithdrawal, settlementBySlot, observedByContract]);
 
   // The main contract list is a plain read like any other: every successful
   // load must feed this session's per-contract observed-version floor too
@@ -425,27 +480,31 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   // the (possibly now-inaccessible) workspace detail; it only ever offers to
   // resend the exact same stored command.
   const visibleContractIds = page.kind === "ready" ? new Set(page.data.items.map((item) => item.contract_id)) : null;
+  // Each entry is its own slot key -- a withdrawal and a non-withdrawal
+  // command for the SAME contract that are BOTH orphaned appear as two
+  // independent entries here, each with its own resend, never merged.
   const orphanedPending = visibleContractIds
-    ? Object.entries(pendingByContract).filter(([contractId]) => !visibleContractIds.has(contractId))
+    ? Object.entries(pendingBySlot).filter(([key]) => !visibleContractIds.has(contractOfSlotKey(key)))
     : [];
 
   // Once resolved here, the orphaned entry's own `<li>` would otherwise vanish
-  // the instant `pendingByContract` drops the contract -- discarding the
-  // receipt before anyone ever sees it. This keeps the resend's own outcome
-  // (a settled version, or an explicit conflict) visible even after that,
-  // until the contract becomes reachable through a normal list again (at
-  // which point its own entry points take back over).
+  // the instant `pendingBySlot` drops this slot -- discarding the receipt
+  // before anyone ever sees it. This keeps the resend's own outcome (a
+  // settled version, or an explicit conflict) visible even after that, until
+  // the contract becomes reachable through a normal list again (at which
+  // point its own entry points take back over). Keyed by slot key for the
+  // same reason `orphanedPending` is.
   const [orphanResults, setOrphanResults] = useState<Record<string, { kind: "ok" | "conflict"; text: string }>>({});
   useEffect(() => {
     if (page.kind !== "ready") return;
     const visible = new Set(page.data.items.map((item) => item.contract_id));
     setOrphanResults((prev) => {
-      const next = Object.fromEntries(Object.entries(prev).filter(([contractId]) => !visible.has(contractId)));
+      const next = Object.fromEntries(Object.entries(prev).filter(([key]) => !visible.has(contractOfSlotKey(key))));
       return Object.keys(next).length === Object.keys(prev).length ? prev : next;
     });
   }, [page]);
   const resolvedOrphans = visibleContractIds
-    ? Object.entries(orphanResults).filter(([contractId]) => !visibleContractIds.has(contractId) && !pendingByContract[contractId])
+    ? Object.entries(orphanResults).filter(([key]) => !visibleContractIds.has(contractOfSlotKey(key)) && !pendingBySlot[key])
     : [];
 
   useEffect(() => {
@@ -456,43 +515,60 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
     }
   }, [contract, page]);
 
+  // WithdrawalPanel only ever acts on the withdrawal slot, across every
+  // contract it lists -- narrow the slot-keyed registries down once here
+  // rather than have it reason about slot keys itself.
+  const withdrawalPendingByContract = narrowToSlot(pendingBySlot, "withdrawal");
+  const withdrawalBusyByContract = narrowToSlot(busyBySlot, "withdrawal");
+  const withdrawalSettlementByContract = narrowToSlot(settlementBySlot, "withdrawal");
+  const setWithdrawalPending = (contractId: string, command: Mutation | undefined) => setPending(slotKey(contractId, "withdrawal"), command);
+  const setWithdrawalBusy = (contractId: string, busy: boolean) => setBusy(slotKey(contractId, "withdrawal"), busy);
+  const setWithdrawalSettlement = (contractId: string, settlement: Settlement | undefined) => setSettlement(slotKey(contractId, "withdrawal"), settlement);
+
   return <section className="member-workspace" id="ux4-12" aria-labelledby="member-workspace-heading">
     <h1 id="member-workspace-heading">會員專屬 Portfolio</h1>
     {contract
       ? <WorkspaceDetail key={contract} api={api} contract={contract} onBack={() => { setContract(null); refreshPage(); }}
-          pending={pendingByContract[contract]} stale={staleByContract[contract]} busy={!!busyByContract[contract]}
-          observedVersion={observedByContract[contract]}
-          setPending={(command) => setPending(contract, command)} setStale={(version) => setStale(contract, version)}
-          setBusy={(busy) => setBusy(contract, busy)} recordVersion={(version) => recordVersion(contract, version)}
-          setSettlement={(settlement) => setSettlement(contract, settlement)} />
+          actionPending={pendingBySlot[slotKey(contract, "action")]} actionBusy={!!busyBySlot[slotKey(contract, "action")]}
+          withdrawalPending={pendingBySlot[slotKey(contract, "withdrawal")]} withdrawalBusy={!!busyBySlot[slotKey(contract, "withdrawal")]}
+          stale={staleByContract[contract]} observedVersion={observedByContract[contract]}
+          setActionPending={(command) => setPending(slotKey(contract, "action"), command)}
+          setActionBusy={(busy) => setBusy(slotKey(contract, "action"), busy)}
+          setActionSettlement={(settlement) => setSettlement(slotKey(contract, "action"), settlement)}
+          setWithdrawalPending={(command) => setWithdrawalPending(contract, command)}
+          setWithdrawalBusy={(busy) => setWithdrawalBusy(contract, busy)}
+          setWithdrawalSettlement={(settlement) => setWithdrawalSettlement(contract, settlement)}
+          setStale={(version) => setStale(contract, version)} recordVersion={(version) => recordVersion(contract, version)} />
       : <>
         {(orphanedPending.length > 0 || resolvedOrphans.length > 0) && <section aria-labelledby="member-unresolved-heading">
           <h2 id="member-unresolved-heading">尚待查明的命令結果</h2>
           <ul>
-            {orphanedPending.map(([contractId, command]) => <li key={contractId}>
-              <OrphanedCommand
-                api={api} contractId={contractId} command={command}
-                busy={!!busyByContract[contractId]} staleFloor={staleByContract[contractId]}
-                setPending={(next) => setPending(contractId, next)}
-                setStale={(version) => setStale(contractId, version)}
-                setBusy={(busy) => setBusy(contractId, busy)}
-                setSettlement={(settlement) => setSettlement(contractId, settlement)}
-                onResolved={(result) => {
-                  setOrphanResults((prev) => ({ ...prev, [contractId]: result }));
-                  refreshPage();
-                }}
-              />
-            </li>)}
-            {resolvedOrphans.map(([contractId, result]) => <li key={contractId}>
-              <p role={result.kind === "conflict" ? "alert" : "status"}>契約 {contractId}：{result.text}</p>
+            {orphanedPending.map(([key, command]) => {
+              const contractId = contractOfSlotKey(key);
+              return <li key={key}>
+                <OrphanedCommand
+                  api={api} contractId={contractId} command={command}
+                  busy={!!busyBySlot[key]} staleFloor={staleByContract[contractId]}
+                  setPending={(next) => setPending(key, next)}
+                  setStale={(version) => setStale(contractId, version)}
+                  setBusy={(busy) => setBusy(key, busy)}
+                  setSettlement={(settlement) => setSettlement(key, settlement)}
+                  onResolved={(result) => {
+                    setOrphanResults((prev) => ({ ...prev, [key]: result }));
+                    refreshPage();
+                  }}
+                />
+              </li>;
+            })}
+            {resolvedOrphans.map(([key, result]) => <li key={key}>
+              <p role={result.kind === "conflict" ? "alert" : "status"}>契約 {contractOfSlotKey(key)}：{result.text}</p>
             </li>)}
           </ul>
         </section>}
         {showWithdrawal && <WithdrawalPanel api={api} onWithdrawn={refreshPage}
-          pendingByContract={pendingByContract} staleByContract={staleByContract} busyByContract={busyByContract}
-          observedByContract={observedByContract} settlementByContract={settlementByContract} verificationByContract={verificationByContract}
-          setPending={setPending} setStale={setStale} setBusy={setBusy} recordVersion={recordVersion} setSettlement={setSettlement}
-          onOpenContract={(id) => { focusedContract.current = id; setContract(id); }} />}
+          pendingByContract={withdrawalPendingByContract} staleByContract={staleByContract} busyByContract={withdrawalBusyByContract}
+          observedByContract={observedByContract} settlementByContract={withdrawalSettlementByContract} verificationByContract={verificationByContract}
+          setPending={setWithdrawalPending} setStale={setStale} setBusy={setWithdrawalBusy} recordVersion={recordVersion} setSettlement={setWithdrawalSettlement} />}
         {page.kind === "loading" && <p role="status">載入親帶契約…</p>}
         {page.kind === "failed" && <p role="alert">{loadError(page.error)} <button onClick={refreshPage}>重試</button></p>}
         {page.kind === "ready" && <>
@@ -546,7 +622,13 @@ function OrphanedCommand({ api, contractId, command, busy, staleFloor, setPendin
     </>;
 }
 
-function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract, busyByContract, observedByContract, settlementByContract, verificationByContract, setPending, setStale, setBusy, recordVersion, setSettlement, onOpenContract }: {
+// `pendingByContract`/`busyByContract`/`settlementByContract` here are
+// already narrowed to the withdrawal slot ONLY (see `narrowToSlot` in
+// MemberPortfolioScreen) -- any unresolved, non-withdrawal command for the
+// same contract (e.g. a grant or adoption report left pending by
+// WorkspaceDetail) is invisible here by construction, so it can never block
+// or be confused with an independent withdrawal through this panel.
+function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract, busyByContract, observedByContract, settlementByContract, verificationByContract, setPending, setStale, setBusy, recordVersion, setSettlement }: {
   api: MemberPortfolioApi; onWithdrawn: () => void;
   pendingByContract: Record<string, Mutation>; staleByContract: Record<string, number>; busyByContract: Record<string, boolean>;
   observedByContract: Record<string, number>;
@@ -557,7 +639,6 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
   recordVersion: (contractId: string, version: number) => void;
   setSettlement: (contractId: string, settlement: Settlement | undefined) => void;
   setBusy: (contractId: string, busy: boolean) => void;
-  onOpenContract: (contractId: string) => void;
 }) {
   type Selected = { row: WithdrawableAuthorization; key: string; policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256"> };
   const [cursor, setCursor] = useState<string>();
@@ -700,22 +781,16 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
                 <button onClick={() => void submit(row.contract_id, pending ?? withdrawCommand(activeSelection.row, activeSelection.key, activeSelection.policy))}>確認撤回資料授權</button>
                 <button onClick={() => setSelected(undefined)}>取消</button>
               </div>;
-              if (pending) {
-                // A pending command here is not necessarily a withdrawal -- the
-                // same contract-keyed registry is shared with WorkspaceDetail,
-                // which can leave behind an unresolved grant, source bind, or
-                // adoption report. Resending it under this panel's own "確認
-                // 撤回資料授權" label and declaring "已撤回資料授權" on success
-                // would misreport what the command actually did; only an
-                // actual withdrawal command may be offered and labelled here.
-                return isWithdrawal(pending) ? <div className="member-actions">
-                  <p role="alert">尚無法確認撤回結果，可重送原請求。</p>
-                  <button onClick={() => void submit(row.contract_id, pending)}>確認撤回資料授權</button>
-                </div> : <div className="member-actions">
-                  <p role="alert">此契約另有操作結果尚待查明，請至工作區詳情頁處理後再撤回。</p>
-                  <button onClick={() => onOpenContract(row.contract_id)}>前往工作區查明</button>
-                </div>;
-              }
+              // `pending` here is always a withdrawal command -- this panel is
+              // only ever given the withdrawal slot (see the comment above
+              // `WithdrawalPanel`). An unresolved, non-withdrawal command for
+              // the same contract (left behind by WorkspaceDetail) lives in a
+              // completely separate slot and is simply invisible here; it
+              // neither blocks nor is ever offered under this label.
+              if (pending) return <div className="member-actions">
+                <p role="alert">尚無法確認撤回結果，可重送原請求。</p>
+                <button onClick={() => void submit(row.contract_id, pending)}>確認撤回資料授權</button>
+              </div>;
               if (locked) return <div className="member-actions">
                 <button disabled>撤回這筆授權</button>
                 <button onClick={refresh}>重新讀取</button>
@@ -738,12 +813,28 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
   </section>;
 }
 
-function WorkspaceDetail({ api, contract, onBack, pending, stale, busy, observedVersion, setPending, setStale, setBusy, recordVersion, setSettlement }: {
+function WorkspaceDetail({
+  api, contract, onBack, actionPending, actionBusy, withdrawalPending, withdrawalBusy, stale, observedVersion,
+  setActionPending, setActionBusy, setActionSettlement, setWithdrawalPending, setWithdrawalBusy, setWithdrawalSettlement,
+  setStale, recordVersion,
+}: {
   api: MemberPortfolioApi; contract: string; onBack: () => void;
-  pending: Mutation | undefined; stale: number | undefined; busy: boolean; observedVersion: number | undefined;
-  setPending: (command: Mutation | undefined) => void; setStale: (version: number | undefined) => void;
-  setBusy: (busy: boolean) => void; recordVersion: (version: number) => void;
-  setSettlement: (settlement: Settlement | undefined) => void;
+  // Split by slot (see the comment above `Slot`): WorkspaceContent's own
+  // "撤回資料授權" button submits a withdrawal just as much as any of its
+  // other buttons submit a non-withdrawal command, and -- independently --
+  // the self-service withdrawal entry (WithdrawalPanel) may have its own
+  // withdrawal in flight for this very contract. Both must be visible here
+  // (so this page locks/shows "送出中" for either one), but each is tracked,
+  // and resolved, through its own dedicated pair of setters so neither can
+  // overwrite or misdirect the other.
+  actionPending: Mutation | undefined; actionBusy: boolean;
+  withdrawalPending: Mutation | undefined; withdrawalBusy: boolean;
+  stale: number | undefined; observedVersion: number | undefined;
+  setActionPending: (command: Mutation | undefined) => void; setActionBusy: (busy: boolean) => void;
+  setActionSettlement: (settlement: Settlement | undefined) => void;
+  setWithdrawalPending: (command: Mutation | undefined) => void; setWithdrawalBusy: (busy: boolean) => void;
+  setWithdrawalSettlement: (settlement: Settlement | undefined) => void;
+  setStale: (version: number | undefined) => void; recordVersion: (version: number) => void;
 }) {
   const read = useMemo(() => () => api.get(contract), [api, contract]);
   const [view, refresh] = useMemberResource(read, (data) => recordVersion(data.version));
@@ -756,8 +847,18 @@ function WorkspaceDetail({ api, contract, onBack, pending, stale, busy, observed
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
 
+  // This page can submit either kind of command (a plain "撤回資料授權"
+  // button is one of WorkspaceContent's own actions); route each submission
+  // to its own slot's setters based on what it actually is, decided fresh
+  // for every command -- never which slot happened to be active before.
+  const pending = actionPending ?? withdrawalPending;
+  const busy = actionBusy || withdrawalBusy;
+
   const execute = async (command: Mutation) => {
     setResult(undefined);
+    const [setPending, setBusy, setSettlement] = isWithdrawal(command)
+      ? [setWithdrawalPending, setWithdrawalBusy, setWithdrawalSettlement]
+      : [setActionPending, setActionBusy, setActionSettlement];
     const outcome = await runCommand(api, contract, command, setPending, setStale, setBusy, setSettlement, stale);
     if (outcome.kind === "ok") {
       setResult({ kind: "ok", text: "已儲存。" });

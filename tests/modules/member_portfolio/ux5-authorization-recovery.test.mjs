@@ -401,40 +401,65 @@ test("a pending command started from WorkspaceDetail survives navigating back to
 // submission resolves, and a known-bad version floor that never un-sticks on
 // a regressed reread. ---
 
-test("a non-withdrawal pending command must never be resent or declared resolved as a withdrawal by the self-service entry", async (t) => {
+test("a non-withdrawal pending command for the same contract does not block an independent withdrawal through the self-service entry -- the two commands must not overwrite or misdirect each other, and each stays resendable by its own key", async (t) => {
   // WorkspaceDetail: the member had analysis-only authorization at v2, checks
   // "allow reporting too" and confirms -- a *grant* (scopes stay non-empty),
-  // not a withdrawal. The response is lost.
+  // not a withdrawal. The response is lost; the grant never actually reached
+  // the server (so the real aggregate stays at v2, still analysis-only) --
+  // this is the exact shape of a confirmed finding: the entitlement is then
+  // suspended, so the member can no longer reach WorkspaceDetail at all to
+  // resolve the grant, yet must still be able to withdraw independently.
   const row = { contract_id: CONTRACT, version: 2, authorization_version: 1, scopes: ["member_portfolio_analysis"] };
   const page = { items: [row], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) };
   const { authorizationKeys } = await setupScreen(t, {
     showWithdrawal: true,
-    // The reopened detail's own GET keeps returning the pre-command version --
-    // a reread never resolves anything regardless, so this is just confirming
-    // the pending grant is still there to be exercised below.
-    detail: [() => ok(workspace(2)), () => ok(workspace(2))],
-    // WithdrawalPanel mounts once at initial render (contract is null) and
-    // again after "返回契約清單" -- two independent list loads.
-    withdrawable: [() => ok(page), () => ok(page)],
+    detail: [
+      () => ok(workspace(2)),             // WorkspaceDetail's initial open
+      () => ok(workspace(3, WITHDRAWN)),  // the withdrawal's own post-success verification GET
+      () => ok(workspace(3, WITHDRAWN)),  // reopening the same contract afterwards
+    ],
+    // WithdrawalPanel mounts at initial render (contract is null) and again
+    // after "返回契約清單"; the withdrawal's own success also refreshes it.
+    withdrawable: [() => ok(page), () => ok(page), () => ok({ ...page, items: [] })],
+    // Both commands target the SAME /authorization endpoint but must stay
+    // independently tracked: the grant's lost response must never be
+    // resolved or overwritten by the withdrawal going through, or vice versa.
     authorization: [lost, () => ok({ contract_id: CONTRACT, version: 3 })],
   });
   await openWorkspaceDetail();
   await click("確認授權用途");
   await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
+  assert.equal(authorizationKeys.length, 1);
 
   await click("返回契約清單");
-  await until(() => find('[role="alert"]')?.textContent.includes("此契約另有操作結果尚待查明"));
-  assert.equal(button("撤回這筆授權"), undefined, "a fresh withdrawal must not be offered while a different command for this contract is unresolved");
-  assert.equal(button("確認撤回資料授權"), undefined, "the pending grant must never be surfaced under the withdrawal label");
+  await until(() => button("撤回這筆授權"));
+  assert.ok(
+    button("撤回這筆授權"),
+    "an unresolved non-withdrawal command elsewhere for this contract must not block offering an independent withdrawal",
+  );
 
-  await click("前往工作區查明");
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => find('[role="status"]')?.textContent.includes("已撤回資料授權"));
+  assert.equal(authorizationKeys.length, 2, "the withdrawal is its own, independent command -- never a resend of the unrelated pending grant");
+  assert.notEqual(
+    authorizationKeys[0], authorizationKeys[1],
+    "the withdrawal must mint its own distinct Idempotency-Key, never reuse the unrelated pending grant's key",
+  );
+
+  // The grant submitted earlier from WorkspaceDetail must still be exactly as
+  // it was -- neither resolved nor discarded just because the unrelated,
+  // independent withdrawal went through.
+  await click(CONTRACT);
   await until(() => find("h2")?.textContent.includes(CONTRACT));
-  assert.ok(button("重送原請求") && button("重讀資料"), "the original grant command -- not a fabricated withdrawal -- must still be resendable from its own entry");
-
-  await click("重送原請求");
-  await until(() => find('[role="status"]')?.textContent === "已儲存。");
-  assert.equal(authorizationKeys.length, 2);
-  assert.equal(authorizationKeys[0], authorizationKeys[1], "the resend must carry the exact original grant, never relabelled as a withdrawal");
+  assert.ok(
+    button("重送原請求") && button("重讀資料"),
+    "the original grant command must still be independently resendable -- the unrelated withdrawal must not have resolved or discarded it",
+  );
+  assert.ok(
+    find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"),
+    "the grant's own unresolved status, not a fabricated withdrawal outcome",
+  );
 });
 
 test("authorization contention: an unrelated version bump -- even one leaving the submitted value already matching -- is never resolved by reread; the resend's own receipt or conflict is what's authoritative", async (t) => {
@@ -1273,4 +1298,118 @@ test("a command's shared settlement reaching a DIFFERENT entry point (the orphan
     "the withdrawal entry's own banner for this exact command must disappear once the shared registry learns its real outcome through a DIFFERENT entry point -- it must never be a frozen local copy that only ever clears from its own submit()",
   );
   assert.equal(authorizationKeys.length, 2, "the already-rejected command must never be resent a third time just because the stale local banner would otherwise have offered to");
+});
+
+// --- Seventh-round findings: a pending NON-withdrawal command (the member's
+// own adoption report) sharing a contract with the member's independent
+// self-service withdrawal entry must not block that withdrawal, even once
+// the entitlement the report depended on is suspended (a withdrawal depends
+// only on member ownership, never on entitlement visibility -- see
+// `isWithdrawal`'s own doc comment). Submitting the withdrawal must neither
+// resend, overwrite, nor discard the report; the report stays queryable by
+// its own key once access is restored, and a different identity inherits
+// neither command. ---
+
+test("an unresolved own-report command, and the entitlement it depends on being suspended, do not block an independent self-service withdrawal -- the withdrawal neither resends nor discards the report, which stays queryable by its own key once access is restored; a different identity inherits neither", async (t) => {
+  const decisionRow = {
+    decision_id: "d1", decided_at: "2026-11-01T00:00:00Z", research_kind: "shared",
+    report_version_id: "rv1", publication_id: "pub1", adoption_status: "unknown", execution_status: "unknown",
+  };
+  const base = { decisions: [decisionRow], allowed_actions: ["report_member_portfolio_adoption"] };
+  const TWO_SCOPES = Object.freeze({
+    id: "auth-0001", version: 1, scopes: ["member_portfolio_analysis", "member_execution_reporting"],
+    profile_version: 1, policy_version: "synthetic-member-portfolio-v1", recorded_at: "2026-12-01T00:00:00Z",
+  });
+  const row = (version) => ({ contract_id: CONTRACT, version, authorization_version: 1, scopes: ["member_portfolio_analysis", "member_execution_reporting"] });
+  const page = (version) => ({ items: [row(version)], next_cursor: null, policy_version: "synthetic-member-portfolio-v1", policy_sha256: "b".repeat(64) });
+  const { authorizationKeys, calls } = await setupScreen(t, {
+    showWithdrawal: true,
+    detail: [
+      () => ok(workspace(3, TWO_SCOPES, { ...base, adoption_reports: [] })), // initial open
+      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404), // the ambiguous-404's own immediate refresh, already suspended
+      // The fix's own post-withdrawal verification GET (showWithdrawal is
+      // true): the entitlement is still suspended, so even the member's own
+      // read of the CURRENT authorization 404s the same way -- this must
+      // leave the withdrawal's own settled version honestly unresolved
+      // rather than fabricate "already confirmed withdrawn".
+      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404),
+    ],
+    decision: [
+      lost, // the report actually lands server-side (aggregate -> v4), but the response never reaches the client
+      () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404), // resend attempted while suspended -- still ambiguous, not rejected
+      () => ok({ contract_id: CONTRACT, version: 4, adoption_report_id: "rep-1" }), // access restored: the real receipt replays
+    ],
+    // The main list shows the contract initially, then goes empty once the
+    // entitlement is suspended. The withdrawable list still shows it
+    // throughout -- withdrawal depends only on member ownership, never
+    // entitlement visibility -- advancing to v4 once it reflects the report
+    // having actually landed server-side.
+    list: [
+      () => ok({ items: [{ contract_id: CONTRACT, customer_id: "c0000000-0000-0000-0000-000000000001", member_portfolio_ref: null, version: 3, status: "active" }], next_cursor: null }),
+      () => ok({ items: [], next_cursor: null }),
+      () => ok({ items: [], next_cursor: null }),
+      () => ok({ items: [], next_cursor: null }),
+      () => ok({ items: [], next_cursor: null }),
+    ],
+    withdrawable: [() => ok(page(3)), () => ok(page(4)), () => ok({ ...page(4), items: [] })],
+    authorization: [() => ok({ contract_id: CONTRACT, version: 5 })],
+  });
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  await until(() => find('[role="alert"]')?.textContent.includes("尚無法確認儲存結果"));
+
+  // Resend while suspended: ambiguous for the report itself (the
+  // read-permission gate ahead of the command bus, never the bus rejecting
+  // it), but definitive for reading -- stale content clears, the report's
+  // own pending identity does not.
+  await click("重送原請求");
+  await until(() => calls.detail === 2, "the ambiguous read-denial must trigger its own refresh");
+  await until(() => anyAlertIncludes("無法檢視此工作區"));
+  assert.ok(anyAlertIncludes("尚無法確認儲存結果"), "the report's own pending identity survives the read-denial");
+
+  await click("返回契約清單");
+  await until(() => button("撤回這筆授權"));
+  assert.ok(
+    button("撤回這筆授權"),
+    "an unresolved report for this contract, with the entitlement now suspended on top, must not block an independent withdrawal",
+  );
+
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+  await until(() => anyAlertIncludes("版本 5"), "the withdrawal's own settled version is reported");
+  assert.equal(calls.authorization, 1, "the withdrawal is submitted exactly once, entirely independently of the report");
+  assert.equal(authorizationKeys.length, 1);
+  assert.doesNotMatch(
+    find('[role="status"]')?.textContent ?? "", /已撤回資料授權/,
+    "with the entitlement still suspended, the post-withdrawal verification read itself 404s -- this must stay honestly unresolved, never fabricated as confirmed",
+  );
+
+  // The report's own unresolved identity must still be exactly as it was --
+  // neither resolved nor discarded by the independent withdrawal having gone
+  // through -- and stays queryable from its own dedicated (orphaned) entry
+  // now that the contract is gone from the main list.
+  await until(() => find("#member-unresolved-heading"), "the still-unresolved report must stay queryable even though the contract is absent from the main list");
+  assert.ok(find('[role="alert"]')?.textContent.includes(CONTRACT));
+  assert.equal(button("撤回這筆授權"), undefined, "the withdrawal itself is resolved -- the withdrawable list is now empty");
+
+  // Access restored: the report's own resend (the exact same key) now
+  // reaches the command bus for real and replays its own past success.
+  await click("重送原請求");
+  await until(() => calls.decision === 3);
+  await until(
+    () => find("#member-unresolved-heading")?.parentElement.textContent.includes("版本 4 生效"),
+    "the report's own resend outcome is reported once access is restored",
+  );
+  assert.equal(button("重送原請求"), undefined, "a resolved command must stop offering a resend");
+  assert.equal(calls.decision, 3, "only the report's own original key was ever sent -- never a second, distinct command");
+
+  // A different identity (a fresh login session) for the SAME contract id
+  // inherits neither the report's pending identity nor the fact that the
+  // withdrawal already happened.
+  const { calls: callsB } = await setupScreen(t, {
+    detail: [() => ok(workspace(3, TWO_SCOPES, { ...base, adoption_reports: [] }))],
+  });
+  await openWorkspaceDetail();
+  await until(() => callsB.detail === 1);
+  assert.ok(button("送出本人回報") && !button("送出本人回報").disabled, "a different identity must start clean -- inheriting neither the report's pending state nor the withdrawal");
 });
