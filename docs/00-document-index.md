@@ -4,6 +4,8 @@
 
 - **[UX v5 流程與介面設計原稿](ux-v5/README.md)**：2026-12-12 Claude Design 交付，21 個主 UC、89 條具名子流程、60 個畫面及 11 種共用狀態；[覆蓋表](ux-v5/coverage.md)列出每條子流程與畫面的工程任務，派工見[UX v5 工程派工與驗收](../project/ux-v5-execution.md)。產品與 UX 以 v5 為準，API/schema/DB 仍走契約變更流程。
 
+- **[2026-12-15 UX v5 開發評估與可執行工作包](../project/reviews/2026-12-15-ux5/README.md)**：從PR123原稿核對現有程式與PR，24項任務／117個工作項、89流程／199例外／60畫面完整驗收；含Supervisor原生接回參數與7條E2E計畫。
+
 ## 如何交給HerdR
 
 讀[根AGENTS](../AGENTS.md)、[平行開發計畫](../agents/PARALLEL_DEVELOPMENT.md)、[HerdR手冊](../agents/HERDR_RUNBOOK.md)，再將[協調者提示詞](../agents/COORDINATOR_PROMPT.md)交給協調agent。十四工作流清單在[module-manifest](../project/module-manifest.json)，每個模組有獨立規格、任務包與Issue。
