@@ -3,7 +3,7 @@ import { confirmImpact, StatePanel } from "../shell/states";
 import { ResearchWorkbench } from "../features/research/ResearchWorkbench";
 // UI-11..UI-18: research candidates, review, report signature, publication, delivery (M05-M09).
 import { useCandidateDecisions } from "./candidateDecisions";
-import { useLayoutEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { DecisionInbox, DecisionReviewOrigin } from "../features/decision/DecisionInbox";
 import { INBOX_PATH, inboxLink } from "../features/decision/view";
 import { M05ApiError, CandidateQueue, EvidenceInspector, FetchM05Api, failedState as m05Failed } from "../features/pantheon_intake";
@@ -15,7 +15,7 @@ import type { ReportVersion, ReportWorkbench as ReportWorkbenchModel, ViewState 
 import type { SigningCredential } from "../features/report_signature/SignatureConfirmation";
 import { CorrectionWorkspace, FetchM08Api, PublicationMonitor, failedState as m08Failed } from "../features/publication";
 import type { Page as M08Page, Publication, ViewState as M08View } from "../features/publication/types";
-import { DeliveryMonitor, FetchM09Api, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
+import { DeliveryMonitor, deliveryClient, recoveryKey, RedriveReconciliation, failedState as m09Failed } from "../features/legendflow_delivery";
 import type { Delivery, Page as M09Page, ViewState as M09View } from "../features/legendflow_delivery/types";
 import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../shell/runtime";
 import { ActionError, IdLookup, describe, type ScreenProps, useCursorPagination } from "./common";
@@ -404,68 +404,83 @@ export function PublicationScreen({ path, template, fetcher, identity }: ScreenP
 }
 
 // ------------------------------------------------------------------- M09
-export function DeliveriesScreen({ fetcher, search, identity }: ScreenProps) {
-  const publication = new URLSearchParams(search).get("publication");
+export function DeliveriesScreen(props: ScreenProps) {
+  return <DeliveryWorkspace key={JSON.stringify([props.identity?.key, props.identity?.actor_id, props.search])} {...props} />;
+}
+
+function DeliveryWorkspace({ fetcher, search, identity }: ScreenProps) {
+  const params = new URLSearchParams(search);
+  const publication = params.get("publication");
+  const original = params.get("delivery");
   const [member, setMember] = useState("");
-  const originalDeliveryId = new URLSearchParams(search).get("delivery");
-  const api = useMemo(() => new FetchM09Api("/api/v1", fetcher), [fetcher]);
-  const [selectedId, setSelectedId] = useState(originalDeliveryId);
-  const [error, setError] = useState<string | null>(null);
-  const [state, reload] = useViewState<M09View<M09Page<Delivery>>>(
-    async () => {
-      try {
-        let page = await api.listDeliveries({ limit: 50 });
-        const asOf = page.as_of;
-        const items = [...page.items];
-        while (page.next_cursor && (!originalDeliveryId || !items.some(item => item.id === originalDeliveryId))) {
-          page = await api.listDeliveries({ limit: 50, cursor: page.next_cursor, asOf });
-          items.push(...page.items);
-        }
-        page = { ...page, items: items.filter(row => !publication || row.publication_id === publication) };
-        page.total_estimate = page.items.length;
-        if (originalDeliveryId && !page.items.some((item) => item.id === originalDeliveryId)) {
-          return { kind: "empty", message: "目前查無這筆交付，請返回原工作清單確認。" };
-        }
-        return page.items.length ? { kind: "ready", value: page } : { kind: "empty", message: "尚無交付紀錄。" };
-      } catch (failure) { return m09Failed<M09Page<Delivery>>(failure); }
-    },
-    { kind: "loading" }, [api, originalDeliveryId, publication],
+  const [filter, setFilter] = useState("");
+  const [selectedId, setSelectedId] = useState(original);
+  const api = deliveryClient(identity, fetcher);
+  const { attempts, refresh } = useSyncExternalStore(api.subscribe, api.snapshot);
+  const [revision, setRevision] = useState(0);
+  const reload = () => setRevision(n => n + 1);
+  const [state, setState] = useState<M09View<M09Page<Delivery>>>({ kind: "loading" });
+  const [updating, setUpdating] = useState(false);
+  useEffect(() => {
+    let live = true;
+    setUpdating(true);
+    api.listDeliveries(publication, original).then(page => {
+      if (!live) return;
+      setState(original && !page.items.length
+        ? { kind: "empty", message: "目前查無這筆交付，請返回原工作清單確認。" }
+        : { kind: "ready", value: page });
+    }).catch(error => {
+      if (!live) return;
+      const failed = m09Failed<M09Page<Delivery>>(error);
+      setState(previous => {
+        if (failed.kind !== "error") return failed;
+        if (failed.problem.status === 401) return { kind: "denied", correlationId: failed.problem.correlation_id };
+        if (previous.kind !== "ready" && previous.kind !== "stale") return failed;
+        return { kind: "stale", value: previous.value, message: `${failed.problem.code}（${failed.problem.correlation_id}）` };
+      });
+    }).finally(() => { if (live) setUpdating(false); });
+    return () => { live = false; };
+  }, [api, original, publication, revision, refresh]);
+
+  const page = state.kind === "ready" || state.kind === "stale" ? state.value : undefined;
+  const members = page?.items.filter(row => row.customer_id.toLowerCase().startsWith(member.trim().toLowerCase())) ?? [];
+  const visible = members.filter(row => !filter || row.state === filter ||
+    (filter === "stopped" && ["suppressed", "expired"].includes(row.state)));
+  // A resolved row may leave the exception filter. Keep its outcome in the
+  // detail until the operator changes filters or selects another member.
+  const selected = members.find(row => row.id === selectedId);
+  const selectedPublication = selected?.publication_id;
+  const mayReadPublication = identity?.roles.some(role => ["analyst", "service_agent", "compliance_reviewer"].includes(role));
+  const [source] = useViewState<M08View<Publication>>(
+    () => selectedPublication && mayReadPublication
+      ? new FetchM08Api("/api/v1", fetcher).getPublication(selectedPublication)
+        .then(({ value }) => ({ kind: "ready" as const, value })).catch(error => m08Failed<Publication>(error))
+      : Promise.resolve({ kind: "empty", message: "" }),
+    { kind: "loading" }, [fetcher, selectedPublication, mayReadPublication],
   );
-  const visible = state.kind === "ready" ? state.value.items.filter(row =>
-    row.customer_id.startsWith(member.trim().toLowerCase())) : [];
-  const selected = visible.find(item => item.id === selectedId);
-  const reconcile = async (reasonCode: string) => {
-    if (!selected) return;
-    try {
-      const value = selected as unknown as { id: string; version: number };
-      await api.reconcileDelivery(value.id, `"${value.version}"`, { reason_code: reasonCode }, idempotencyKey("reconcile_delivery"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
-  };
-  const redrive = async (reasonCode: string, approvedBy: string, expectedEventId: string) => {
-    if (!selected) return;
-    try {
-      const value = selected.dead_letter;
-      if (!value) throw new Error("此交付沒有 dead letter，可不需重送。");
-      await api.redriveDeadLetter(value.id, `"${value.version}"`, { reason_code: reasonCode, approved_by: approvedBy, expected_event_id: expectedEventId, revalidate_entitlement: true, revalidate_content_expiry: true }, idempotencyKey("redrive_delivery_event"));
-      setError(null);
-      reload();
-    } catch (failure) { setError(describe(failure)); }
-  };
-  return (
-    <>
-      <ActionError error={error} />
-      <RecoveryLink kind="delivery" roles={identity?.roles} />
-      <section className="panel">
-        {publication && <p>發布 {publication}</p>}
-        <label>會員 ID<input value={member} onChange={event => setMember(event.target.value)} /></label>
-        {state.kind === "ready" && <p>共 {visible.length} 筆 · 未知 {visible.filter(row => row.state === "unknown").length} ·
-          失敗 {visible.filter(row => row.state === "failed").length} · 停止 {visible.filter(row => row.state === "suppressed").length} ·
-          已送達 {visible.filter(row => row.delivered_at).length}</p>}
-      </section>
-      <DeliveryMonitor state={state.kind === "ready" ? { ...state, value: { ...state.value, items: visible, total_estimate: visible.length } } : state} onReload={reload} onSelect={(delivery) => setSelectedId(delivery.id)} />
-      {selected && <RedriveReconciliation key={selected.id} state={{ kind: "ready", value: selected }} onReconcile={reconcile} onRedrive={redrive} />}
-    </>
-  );
+  const reportVersion = source.kind === "ready" && source.value.id === selectedPublication &&
+    source.value.tenant_id === selected?.tenant_id ? source.value.report_version_id : undefined;
+
+  return <>
+    <RecoveryLink kind="delivery" roles={identity?.roles} />
+    <section className="panel">
+      {publication && <p>發布 {publication}</p>}
+      <label>會員 ID<input value={member} onChange={event => { setMember(event.target.value); setSelectedId(null); }} /></label>
+      <label>交付狀態<select value={filter} onChange={event => { setFilter(event.target.value); setSelectedId(null); }}>
+        <option value="">全部</option><option value="unknown">結果未知</option>
+        <option value="failed">明確失敗</option><option value="stopped">已停止或過期</option>
+      </select></label>
+      {updating && page && <p role="status">更新回執中…</p>}
+      {state.kind === "ready" && <p>共 {visible.length} 筆 · 未知 {visible.filter(row => row.state === "unknown").length} ·
+        失敗 {visible.filter(row => row.state === "failed").length} · 停止 {visible.filter(row => ["suppressed", "expired"].includes(row.state)).length} ·
+        受理 {visible.filter(row => row.accepted_at).length} · 送出 {visible.filter(row => row.sent_at).length} ·
+        已送達 {visible.filter(row => row.delivered_at).length} · 已讀回執 {visible.filter(row => row.read_at).length}</p>}
+    </section>
+    <DeliveryMonitor state={state.kind === "ready" || state.kind === "stale" ? { ...state, value: { ...state.value, items: visible, total_estimate: visible.length } } : state}
+      attempts={attempts} selected={selected} onReload={reload} onSelect={row => setSelectedId(row.id)}
+      onClear={() => { setMember(""); setFilter(""); setSelectedId(original); }} />
+    {selected && <RedriveReconciliation key={JSON.stringify([recoveryKey(selected), selected.version, selected.dead_letter?.event_id])}
+      delivery={selected} reportVersion={reportVersion} attempt={attempts.get(recoveryKey(selected))}
+      api={api} stale={updating || state.kind !== "ready"} onReload={reload} />}
+  </>;
 }
