@@ -61,7 +61,8 @@ function PoolRow({ entry, ready, pending, onClaim }: {
   pending?: PendingClaim;
   onClaim: Claim;
 }) {
-  const [dueAt, setDueAt] = useState("");
+  const submitted = pending?.customer_id === entry.customer_id ? pending : undefined;
+  const [dueAt, setDueAt] = useState(submitted && submitted.version === entry.version ? submitted.dueAt : "");
   const [unconfirmed, setUnconfirmed] = useState(false);
   const claimable = ready && entry.state === "available" && isAllowed(entry.allowed_actions, "claim_pool_customer");
   const editable = claimable && !pending;
@@ -84,8 +85,7 @@ function PoolRow({ entry, ready, pending, onClaim }: {
     <td>
       <label>
         首次聯絡期限
-        <input type="datetime-local" disabled={!editable}
-          value={pending?.customer_id === entry.customer_id ? pending.dueAt : dueAt}
+        <input type="datetime-local" disabled={!editable} value={submitted?.dueAt ?? dueAt}
           onChange={event => { if (editable) setDueAt(event.target.value); }} />
       </label>
       <button disabled={!editable || !dueAt} title={!claimable ? "目前狀態不可認領" : undefined} onClick={submit}>
