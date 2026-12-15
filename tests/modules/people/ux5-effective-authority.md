@@ -24,7 +24,7 @@
 | 主管離職後仍持有先前解析的身分，或讀取研究待辦期間到點 | People 讀取時、回執前及交易內重查當前職務 | 7fc9c11 舊身分可重取回執，b89e591 讀取期間到點後仍改派 200。227d5d0 兩例均 403，投影與回執不變 | C、D。外部 IdP 撤銷仍由母卡驗收 |
 | 雙報告中僅 A 到期，B 仍有效 | change_work 先查 A 的權限，SQLitePeopleRepository.command 找到原鍵時會略過 apply | 基底仍回 A 的迴避回執 200。f80d426 到期前同鍵可查，到期後 403，清單只剩 B，仍可迴避 B | A、D、F。M07 原鍵另列 |
 | 同條件重取 A 的簽署回執 | M07 的 _context_resolver → PeopleAuthenticator.authenticate → access_principal。request_analyst_signature 先查原鍵再進 eligibility | 406b714 及 1e122d5 到期後仍回 202。ac6bf12 僅從 POST /api/v1/report-versions/{id}/signature 正規化 UUID。到期前原鍵回 202，到期後標準、大寫、無連字號三種寫法均 403，B 保持有效 | E、F、G。非該路徑不套用，錯誤 UUID 仍由 M07 回 422 |
-| 資格缺漏或到期的拒絕碼 | M07 第 525 行先檢查角色。People 驗證入口先按當下生效條件給出具體原因 | f80d426 及 330c116 回 403 forbidden，QA 第 203、331、346 行共五敗。ac6bf12 保留原 PEOPLE_* 拒絕碼。仍由 M07 核對指定憑證、衝突、改派及回呼 | B、F、G。未核發替代的登入角色 |
+| 資格缺漏或到期的拒絕碼 | M07 第 525 行先檢查角色。People 驗證入口先按當下生效條件給出具體原因 | f80d426 及 330c116 回 403 forbidden，QA 第 203、331、346 行共五敗。ac6bf12 保留原 `PEOPLE_*` 拒絕碼。仍由 M07 核對指定憑證、衝突、改派及回呼 | B、F、G。未核發替代的登入角色 |
 | 調職後原簽署人缺新複核 | qa/test_ux_v4_recovery.py 第 420–425 行，PeopleService.recovery_access、RecoveryWorkbench._authorize、_action_target、RecoverySources.read、lookup | 330c116 他人原案清單實收 403。ef0e6ab 在任原簽署人可查本人原案，缺複核仍不可新送簽。其他簽署人清單 200 空陣列，明細及動作 404，退款 403 | H。授權限定查原，無真實供應商操作 |
 | 查原時到達職務或範圍邊界 | _handle_command 在供應商查詢後重新核對原人、報告版本、查詢鍵與職務。_original 在 M07 讀前、讀後重判 | A 到期而 B 仍有效，A 查原與原鍵 404，B 可處理。撤權、離職或轉唯讀，操作及原鍵 403。只有訓練到期，原簽署人仍能查原，送簽 403。c5c0683 在 M07 讀取中離職仍回 200，fc3aafa 改為 403 | H、I。拒絕無新查原紀錄 |
 | 等候儲存層回執時離職 | SQLitePeopleRepository.command 與 InMemoryAtomicStore.execute 命中舊鍵會跳過處理函式。PeopleService._command 及 RecoveryWorkbench.act 在拿到重播結果後再驗權 | 41c4926 兩例均回 200。9397f9a 生效前同鍵可讀，生效後兩例均 403，不含 history 或 timeline | J。以時鐘模擬等待，沒有對資料庫做壓力測試 |
@@ -65,7 +65,7 @@ PYTHONPATH="$probe/apps/api/src:.:apps/api/src" python3 -m pytest -q -ra "$probe
 - 330c116 執行 `PYTHONPATH=.:apps/api/src python3 scripts/validate_contracts.py`，退出 0，240 個操作、406 個 schema、64 個事件契約。另執行 `python3 scripts/check_public_repository.py` 退出 0。兩者僅為各自範圍內的檢查。
 - 資格對照、必要課程及時數、週期、衝突處置與代理制度仍為合成政策 TBD。未執行正式 PG、實機或瀏覽器、真實 IdP、外部撤權、正式簽署或發布。完整人員流程及實機驗收留在母卡。Claude2 同版獨審、完整 hosted CI、合併均待辦。
 
-### 330c116 整組重跑
+### 330c116 整組重跑（修正前）
 
 ```bash
 PYTHONPATH=.:apps/api/src python3 -m pytest -q -ra --tb=short tests/modules/people
@@ -76,7 +76,7 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q -ra --tb=short qa/test_ux_v4_peop
 ```
 
 1. 退出 1，18 過、1 敗、0 跳過。新測試 16 過、簽署回執跨案 1 敗。前卡 HTTP 2 過。
-2. 退出 1，11 過、6 敗、0 跳過。People 7 過、拒絕碼 5 敗。查原 4 過、調職後查原 1 敗。合計 29 過、7 敗，尚不可交審。
+2. 退出 1，11 過、6 敗、0 跳過。People 7 過、拒絕碼 5 敗。查原 4 過、調職後查原 1 敗。合計 29 過、7 敗。這一版未交審。
 
 以 A 的基底模組對照六個既有失敗案例。以下指令在 `b0916bc4386994337d701b884f18cc14f3e58913` 的模組上退出 0，6 過、0 跳過，確認這六例由本分支修改引起。
 
@@ -137,3 +137,21 @@ for module in people recovery; do
   node --test --test-reporter=spec tests/modules/$module/ux5-command-recovery.test.mjs
 done
 ```
+
+## 交審版本回歸
+
+產品和測試均取自 `61edef576e336322599589faf1e893fed8037e82`。以下每列使用上文的 pytest 指令前綴，分開執行，計數不含修正前或窄測的重複案例。
+
+| pytest 參數 | 退出碼 | 通過 | 失敗 | 跳過 |
+| --- | --- | --- | --- | --- |
+| `tests/modules/people qa/test_ux_v4_people.py` | 0 | 40 | 0 | 0 |
+| `tests/modules/recovery qa/test_ux_v4_recovery.py` | 0 | 19 | 0 | 0 |
+| `qa/test_ux_v5_foundation.py qa/test_ux_v4_shell.py qa/test_synthetic_identities.py` | 0 | 56 | 0 | 0 |
+| `tests/modules/report_signature` | 0 | 56 | 0 | 0 |
+| `qa/test_ux_v4_member_research.py qa/test_ux_v4_research.py qa/test_ux_v4_service.py qa/test_ux_v4_analytics.py::test_unknown_repeated_lookup_counts_one_episode qa/test_ux_v4_analytics.py::test_recovery_callback_is_required_for_unknown_duration` | 0 | 17 | 0 | 0 |
+
+- 五組共 188 過。People 一組涵蓋本卡 26 例、原命令恢復 2 例與 Q 12 例。先前將最後兩列合成一個 pytest 命令時，M07 的三個檔案匯入到 QA 的同名 `conftest.py`，收集階段退出 2。隨後依 CI 模組隔離方式分開實跑，結果列於表中。
+- 以上述前端指令將 `git archive` 的版本替換為 `61edef5` 重跑。安裝、建置、兩組 jsdom 均退出 0，28 + 18 過，0 敗，0 跳過，仍有套件棄用與主程式大小警告。
+- `PYTHONPATH=.:apps/api/src python3 scripts/validate_contracts.py` 退出 0，14 模組、240 操作、406 schemas、64 事件契約、447 正例及 475 反例。`python3 scripts/check_public_repository.py` 退出 0，檢查 1466 檔。補記證據的 `fbe2a004edd812cf41b2c3f65ec8c18708dd413b` 執行 `python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py` 和 `git diff --check 8c74b30...HEAD` 均退出 0。
+
+本卡的本機驗證止於上述合成環境。資格、訓練時數及週期等制度仍待核定。Claude2 獨審、完整 hosted CI 與合併由同版候選流程記錄。外部 IdP、正式資料庫、實機瀏覽器、人員全流程及跨系統撤權證據接回 UX5-PEOPLE。
