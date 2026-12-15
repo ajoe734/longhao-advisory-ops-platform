@@ -174,6 +174,58 @@ class QuotaTest(unittest.TestCase):
         self.assertEqual([self.key], self.tick())
         self.assertFalse(self.blocked())
 
+    def test_default_failure_cannot_overwrite_a_miskeyed_legacy_hold(self):
+        self.pause["model"] = "model-a"
+        self.config["agents"]["peer"]["model_preference"] = "model-a"
+        self.assertTrue(self.blocked("peer"))
+        self.fail_worker(self.start_codex())
+        self.assertTrue(self.blocked())
+        self.assertTrue(self.blocked("peer"))
+        self.assertEqual(2, len(self.state["provider_pauses"]))
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        self.assertEqual([self.key], self.tick())
+        self.assertFalse(self.blocked())
+        self.assertTrue(self.blocked("peer"))
+
+    def test_new_failure_in_same_second_never_reuses_an_earlier_probe(self):
+        self.state = {}
+        with patch.object(runtime, "utc_now", return_value=self.failure["paused_at"]):
+            worker = self.start_codex()
+            self.fail_worker(worker)
+            self.assertEqual([], self.tick())
+            self.job.set_result(True)
+            self.fail_worker(dict(worker, run_id="new"))
+            self.assertEqual([], self.tick())
+        self.assertTrue(self.blocked())
+        quota._executor.submit.assert_called_once()
+
+    def test_recovery_clears_only_matching_worker_record_for_a_shared_provider(self):
+        self.state = {}
+        worker = self.start_codex()
+        self.fail_worker(worker)
+        self.assertEqual([], self.tick())
+        record = dict(self.failure, provider=worker["provider"], worker_run_id=worker["run_id"],
+                      paused_at=self.state["provider_pauses"][self.key]["paused_at"])
+        other = [dict(record, worker_run_id="other"), dict(record, provider="other"),
+                 dict(record, failure_kind="auth"),
+                 dict(record, blocked_until="operator")]
+        self.state["dispatch_pauses"] = [record, *other]
+        self.job.set_result(True)
+        self.assertEqual([self.key], self.tick())
+        self.assertEqual(other, self.state["dispatch_pauses"])
+
+    def test_chair_clear_must_check_every_target_before_clearing(self):
+        self.state["provider_pauses"] = {
+            "login": dict(self.pause, scope="identity", kind="auth", resume_at=None),
+            self.key: self.pause,
+        }
+        action = {"action": "clear_pause", "agent": "lane", "reason": "login restored"}
+        with patch.object(runtime, "write_activity_log"):
+            self.assertFalse(runtime.apply_chair_provider_action(self.config, self.state, action))
+        self.assertTrue(self.blocked())
+        self.assertIn(self.key, self.state["provider_pauses"])
+
     def test_queue_checks_explicit_override_then_resumes_on_its_own_evidence(self):
         self.state = {}
         self.config["agents"]["lane"]["model_preference"] = "model-b"

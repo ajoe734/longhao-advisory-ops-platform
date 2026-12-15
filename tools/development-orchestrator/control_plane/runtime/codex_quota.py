@@ -171,6 +171,7 @@ class Probe:
     fingerprint: str
     lane: str
     paused_at: str
+    worker_run_id: str | None = None
 
     def run(self) -> bool:
         runtime = {"config_home": self.home, "model": self.model}
@@ -254,7 +255,9 @@ def recovered(config: dict, pause: dict, info: dict, metadata: dict | None = Non
         if (not binary or binary != paths.get("binary") or home != paths.get("resolved_codex_home")
                 or not Path(home).is_absolute()):
             return False
-        probe = Probe(binary, home, model, fingerprint, lane, pause["paused_at"])
+        # paused_at has only second resolution. Two failures in one second
+        # must not share a completed probe, even on the same lane and model.
+        probe = Probe(binary, home, model, fingerprint, lane, pause["paused_at"], pause.get("worker_run_id"))
         now = time.monotonic()
         if pool in _checks:
             previous, started, future = _checks[pool]
