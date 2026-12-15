@@ -98,6 +98,7 @@ type Attempt = {
   version: number;
   evaluation: number | null;
   reference?: string;
+  minimumVersion?: number;
 };
 type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "loading" | "sending" | "check" }
@@ -114,7 +115,7 @@ async function requestScope(key: string | null, endpoint: string, signal: AbortS
   const identities = await fetchDevIdentities(signal);
   const actor = identities?.find(row => row.key === key);
   if (!key || document.querySelector<HTMLSelectElement>(".identity select")?.value !== key
-    || !actor?.actor_id || !actor.roles.includes("suitability_reviewer")) throw new Error("MATCHING_IDENTITY");
+    || !actor?.actor_id || !actor.roles.includes("suitability_reviewer")) return null;
   return JSON.stringify(["portfolio-matching:v1", actor.actor_id, endpoint]);
 }
 
@@ -130,6 +131,7 @@ function readAttempt(scope: string): Attempt | undefined {
     || !Number.isSafeInteger(row.version) || row.version < 1
     || !(row.evaluation === null || Number.isSafeInteger(row.evaluation) && row.evaluation > 0)
     || typeof row.sent !== "string" || !Number.isFinite(Date.parse(row.sent))
+    || (row.minimumVersion !== undefined && (!Number.isSafeInteger(row.minimumVersion) || row.minimumVersion < row.version))
     || (row.reference !== undefined && typeof row.reference !== "string")) throw new Error("MATCHING_RECORD");
   return row;
 }
@@ -183,7 +185,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
   const view = page?.kind === "ready" ? page.view : null;
   const requestedRun = page?.run ?? null;
   const attempt = page?.attempt;
-  const status = attempt?.kind === "changed" && view && view.version > attempt.version ? "compare" : attempt?.kind;
+  const status = attempt?.kind === "changed" && view && view.version > attempt.version
+    && view.version >= (attempt.minimumVersion ?? attempt.version) ? "compare" : attempt?.kind;
   const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
     && view.evaluation_version === attempt.evaluation && view.clarification_requested;
   const editable = view && requestedRun === null && !attempt;
@@ -194,7 +197,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
 
   async function load(endpoint: string, run: number | null = null) {
     const signal = begin();
-    const target = { endpoint, run, attempt: page?.endpoint === endpoint && page.run === run && attempt?.kind === "changed" ? attempt : undefined };
+    const target = { endpoint, run,
+      attempt: page?.endpoint === endpoint && page.run === run && attempt?.kind === "changed" ? attempt : undefined };
     const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
       : page.kind === "ready" ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` }
       : page.kind === "failed" ? page.previous : undefined;
@@ -212,6 +216,10 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         if (run !== null && data.evaluation_version !== run) throw new Error("WRONG_MATCHING_RUN");
         const scope = await requestScope(identityKey, endpoint, signal);
         if (signal.aborted) return;
+        if (!scope) {
+          setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
+          return;
+        }
         setPage({ endpoint, run, scope, attempt: run === null ? readAttempt(scope) : undefined,
           kind: "ready", view: data, at: new Date().toISOString() });
       }
@@ -238,6 +246,7 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
       version: view.version, evaluation: view.evaluation_version,
     };
     const target = { endpoint, run: null };
+    let minimumVersion = view.version;
     setPage({ ...target, kind: "sending" });
     try {
       if (replay) {
@@ -250,9 +259,14 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
           return;
         }
         const latest = await readView(current);
-        if (latest.version < request.version || latest.version < view.version
-          || await requestScope(identityKey, endpoint, signal) !== scope) throw new Error("MATCHING_STALE");
+        minimumVersion = latest.version;
+        if (latest.version < request.version || latest.version < view.version) throw new Error("MATCHING_STALE");
+        const verified = await requestScope(identityKey, endpoint, signal);
         if (signal.aborted) return;
+        if (verified !== scope) {
+          setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
+          return;
+        }
       }
       replaceAttempt(scope, replay, request);
     } catch {
@@ -268,12 +282,15 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
       });
       if (signal.aborted) return;
       if (response.status === 412) {
-        const changed: Attempt = { ...request, kind: "changed", reference: reference(response) };
+        const changed: Attempt = { ...request, kind: "changed", minimumVersion, reference: reference(response) };
         replaceAttempt(scope, request, changed);
         setPage({ ...target, kind: "check", attempt: changed });
         return;
       }
       if (denied(response)) {
+        if (!replay) {
+          try { replaceAttempt(scope, request); } catch { /* Keep the view denied even if storage is unavailable. */ }
+        }
         setPage({ ...target, kind: "denied", reference: reference(response) });
         return;
       }
@@ -327,7 +344,8 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
     {page?.kind === "ready" && view && <>
       <ActionError error={page.error ?? null} />
       {attempt && status === "unknown" && <>
-        <p role="status">{(view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
+        <p role="status">原客戶 {decodeURIComponent(page.endpoint.split("/")[4] ?? "")}。
+          {(view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
           目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。</p>
         <button disabled={view.version < attempt.version}
           onClick={() => void command(attempt.action, attempt)}>以原鍵重播</button>

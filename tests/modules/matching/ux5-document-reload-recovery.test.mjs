@@ -112,3 +112,154 @@ test("document reload keeps the original command locked even after another revie
   assert.equal(receipts.size, 1);
   assert.ok(!ui.button("重新評估").disabled);
 });
+
+test("same selector key with a different actor, another target and revoked reads cannot recover the command", async t => {
+  let status = 200;
+  const reload = tab(t, ({ method }) => method === "POST" ? problem(503)
+    : status === 200 ? Response.json(view) : problem(status));
+  const original = await lose(reload, "請求釐清");
+  const key = original.headers["idempotency-key"];
+  const other = await reload("b", "a");
+  other.lookup();
+  await until(() => other.button("請求釐清"));
+  assert.equal(other.requests.at(-1).headers.authorization, "synthetic-b");
+  assert.ok(!other.text().includes(key) && !other.button("以原鍵重播"));
+  assert.ok(!other.button("請求釐清").disabled);
+  const ui = await reload();
+  ui.lookup(customer.slice(0, -1) + "b");
+  await until(() => ui.button("重新評估"));
+  assert.ok(!ui.text().includes(key) && !ui.button("以原鍵重播"));
+  status = 403;
+  ui.lookup();
+  await until(() => ui.text().includes("無權限"));
+  assert.ok(!ui.text().includes(key) && !ui.text().includes("profile-1"));
+  status = 200;
+  ui.lookup();
+  await until(() => ui.button("以原鍵重播"));
+  assert.ok(ui.text().includes(key));
+  status = 403;
+  ui.button("以原鍵重播").click();
+  await until(() => ui.text().includes("無權限"));
+  assert.ok(!ui.text().includes(key) && !ui.text().includes("profile-1"));
+  assert.equal(ui.posts().length, 1);
+  status = 200;
+  const restored = await reload();
+  restored.lookup();
+  await until(() => restored.button("以原鍵重播"));
+  assert.ok(restored.text().includes(key));
+});
+
+test("unchanged, stale and failed reads or missing receipt evidence keep clarification pending", async t => {
+  let current = view;
+  let result = 503;
+  const reload = tab(t, ({ method }) => {
+    if (method === "GET") return current ? Response.json(current) : problem(502);
+    return result === 200 ? Response.json(view) : problem(result);
+  });
+  const original = await lose(reload, "請求釐清");
+  current = null;
+  const ui = await reload();
+  ui.lookup();
+  await until(() => ui.button("重新載入"));
+  assert.ok(!ui.text().includes(original.headers["idempotency-key"]));
+  current = { ...view, version: 3, evaluation_version: 1 };
+  ui.button("重新載入").click();
+  await until(() => ui.button("以原鍵重播"));
+  assert.ok(ui.button("以原鍵重播").disabled && ui.button("重新評估").disabled);
+  current = view;
+  ui.button("查詢原筆").click();
+  await until(() => ui.button("以原鍵重播") && !ui.button("以原鍵重播").disabled);
+  assert.ok(ui.button("請求釐清").disabled);
+  current = null;
+  ui.button("以原鍵重播").click();
+  await until(() => ui.button("重新載入"));
+  assert.equal(ui.posts().length, 1);
+  current = view;
+  for (result of [503, 409, 200, 403]) {
+    ui.lookup();
+    await until(() => ui.button("以原鍵重播"));
+    assert.ok(ui.text().includes(original.headers["idempotency-key"]));
+    ui.button("以原鍵重播").click();
+    await until(() => result === 403 ? ui.text().includes("無權限") : ui.button("查詢原筆") && !ui.button("以原鍵重播"));
+    assert.deepEqual(ui.posts().at(-1), original);
+  }
+  assert.equal(ui.posts().length, 5);
+  const restored = await reload();
+  restored.lookup();
+  await until(() => restored.button("以原鍵重播"));
+  assert.ok(restored.text().includes(original.headers["idempotency-key"]));
+});
+
+test("replay 412 survives a further reload and requires comparison before a new intent", async t => {
+  let current = view;
+  let writes = 0;
+  const reload = tab(t, ({ method }) => {
+    if (method === "GET") return Response.json(current);
+    writes++;
+    return problem(writes === 1 ? 503 : 412);
+  });
+  const original = await lose(reload);
+  const ui = await reload();
+  current = { ...view, version: 6, evaluation_version: 3 };
+  ui.lookup();
+  await until(() => ui.button("以原鍵重播"));
+  ui.button("以原鍵重播").click();
+  await until(() => ui.text().includes("request-412"));
+  assert.deepEqual(ui.posts()[1], original);
+  const next = await reload();
+  current = { ...view, version: 5 };
+  next.lookup();
+  await until(() => next.button("重新整理"));
+  assert.ok(!next.button("比較差異") && next.button("重新評估").disabled);
+  current = { ...view, version: 6, evaluation_version: 3 };
+  next.button("重新整理").click();
+  await until(() => next.button("比較差異"));
+  assert.ok(!next.button("以原鍵重播") && next.button("重新評估").disabled);
+  next.button("比較差異").click();
+  await until(() => next.button("已核對最新版本"));
+  assert.match(next.text(), /request-412.*原評估 2.*評估 3/);
+  next.button("已核對最新版本").click();
+  await until(() => !next.button("重新評估").disabled);
+  assert.equal(writes, 2);
+  next.button("重新評估").click();
+  await until(() => writes === 3);
+  assert.notEqual(next.posts()[2].headers["idempotency-key"], original.headers["idempotency-key"]);
+  assert.equal(next.posts()[2].headers["if-match"], '"6"');
+});
+
+test("storage write failure prevents sending an unrecoverable command", async t => {
+  const ui = await tab(t, () => Response.json(view))();
+  ui.lookup();
+  await until(() => ui.button("重新評估"));
+  ui.window.Storage.prototype.setItem = () => { throw new Error("quota"); };
+  ui.button("重新評估").click();
+  await until(() => ui.button("重新載入"));
+  assert.equal(ui.posts().length, 0);
+});
+
+test("explicit replay can execute a never-delivered clarification exactly once after authorization", async t => {
+  let current = view;
+  let attempts = 0;
+  const reload = tab(t, ({ method }) => {
+    if (method === "GET") return Response.json(current);
+    if (++attempts === 1) throw new TypeError("lost before delivery");
+    current = { ...view, version: 5, clarification_requested: true };
+    return Response.json(current, { headers: { "Idempotency-Replayed": "false" } });
+  });
+  const original = await lose(reload, "請求釐清");
+  const ui = await reload();
+  ui.lookup();
+  await until(() => ui.button("以原鍵重播"));
+  const replay = ui.button("以原鍵重播");
+  replay.click();
+  replay.click();
+  await until(() => ui.text().includes("已登記釐清") && !ui.button("以原鍵重播"));
+  assert.deepEqual(ui.posts(), [original, original]);
+  assert.deepEqual(ui.requests.map(r => r.method), ["GET", "POST", "GET", "GET", "POST", "GET"]);
+  assert.ok(ui.requests.filter(r => r.method === "GET").every(r => r.url === path(customer)));
+  const next = await reload();
+  next.lookup();
+  await until(() => next.button("重新評估"));
+  assert.ok(!next.button("重新評估").disabled && next.button("請求釐清").disabled);
+  assert.ok(!next.text().includes(original.headers["idempotency-key"]));
+});
