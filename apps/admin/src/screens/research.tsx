@@ -56,7 +56,7 @@ function CandidateConflict({ current, viewed, reject, reload }: ConflictProps & 
         拒絕權限：可拒絕 → {canReject(current) ? "可拒絕" : "不可拒絕"}</p>
       {canReject(current) && <button type="button" onClick={() => reject(current)}>拒絕</button>}
     </>} />
-    <button type="button" onClick={reload}>重新載入候選</button>
+    <button type="button" className="worklist-reload" onClick={reload}>重新載入候選</button>
   </section>;
 }
 
@@ -172,7 +172,7 @@ function CandidateEvidenceScreen({ path, template, fetcher }: ScreenProps) {
   return <>
     {state.kind === "ready" && state.value.id === id && state.value.state === "rejected"
       ? <RejectedEvidence candidate={state.value} /> : <EvidenceInspector state={state} />}
-    {state.kind === "error" && <button type="button" onClick={reload}>重新載入候選</button>}
+    {state.kind === "error" && <button type="button" className="worklist-reload" onClick={reload}>重新載入候選</button>}
     {state.kind === "ready" && feedback}
     {state.kind === "ready" && state.value.id === id && available(state.value) &&
       <button type="button" onClick={() => reject(state.value)}>拒絕</button>}
@@ -250,7 +250,7 @@ export function ReviewWorkspaceScreen({ path, template, fetcher, identity }: Scr
         <StatePanel kind="changed" viewed={`v${conflict.version}`} current={`v${current.version}`}
           differences={<><p>承辦人：未指派 → {current.assignee_id ?? "未指派"}。階段：{conflict.state} → {current.state}</p>
             {current.version > conflict.version && assignment}</>} />
-        <button type="button" onClick={reload}>重新載入案件</button>
+        <button type="button" className="worklist-reload" onClick={reload}>重新載入案件</button>
       </>}
       {conflict?.id !== id && assignment}
       <ActionError error={error} />
