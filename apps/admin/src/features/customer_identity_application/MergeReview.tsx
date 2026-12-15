@@ -1,7 +1,6 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
-import type { Review } from "./api";
 import type { LegendFlowRegistration, MergeCase, ViewState } from "./types";
 import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
 
@@ -13,11 +12,9 @@ function draftKey(customerId: string, merge: MergeCase, version = merge.version)
     merge.source_customer_id, merge.target_customer_id, version]);
 }
 
-// A review belongs to one authorized fetcher and customer, even across a
-// drawer remount. Keep the decision out of the editable draft.
-const awaitingConfirmation = new WeakMap<Review, {
-  draft: string; version: number; choice: Decision; receipt: LegendFlowRegistration;
-}>();
+type Submission = {
+  draft: string; merge: MergeCase; choice: Decision; receipt: LegendFlowRegistration;
+};
 
 function DecisionForm({ merge, decide, draft }: { merge: MergeCase; decide: Decide; draft: string }) {
   const drafts = useContext(Drafts);
@@ -73,6 +70,7 @@ export function MergeReview({ state, onDecision, onReload }: {
   const receipt = scope?.receipt;
   const drafts = useContext(Drafts);
   const dialog = useRef<HTMLDialogElement>(null);
+  const awaitingConfirmation = useRef<Submission | null>(null);
   const merge = state.kind === "ready" ? state.value : null;
   const inScope = receipt && merge && receipt.row.tenant_id === scope.tenantId
     && receipt.row.customer_id === scope.customerId && receipt.row.tenant_id === merge.tenant_id
@@ -80,20 +78,31 @@ export function MergeReview({ state, onDecision, onReload }: {
     && outcome?.kind !== "denied";
   const visible = inScope && receipt.row.duplicate_review_case_ids.includes(merge.id);
   useLayoutEffect(() => {
-    if (!inScope || !review || outcome?.kind !== "idle") return;
-    const sent = awaitingConfirmation.get(review);
+    const sent = awaitingConfirmation.current;
     if (!sent) return;
     // Customer360Screen catches errors. Both 412 and success yield "reload",
     // but only success refreshes the registration as well as the case. Consume
     // this check once so a later manual lookup cannot turn a 412 into success.
-    awaitingConfirmation.delete(review);
-    if (receipt.row === sent.receipt || receipt.row.id !== sent.receipt.id
-        || merge.version <= sent.version || draftKey(receipt.row.customer_id, merge, sent.version) !== sent.draft
-        || !merge.reviewer_id || merge.reviewer_id === merge.proposer_id) return;
-    if (sent.choice === "approve" ? merge.status === "applied" || merge.status === "approved" : merge.status === "rejected") {
+    if (!receipt || receipt.row === sent.receipt) {
+      if (receipt && ((merge && merge !== sent.merge) || state.kind === "error" || state.kind === "denied")) {
+        awaitingConfirmation.current = null;
+      }
+      return;
+    }
+    if (receipt.row.id !== sent.receipt.id || receipt.row.tenant_id !== sent.receipt.tenant_id
+        || receipt.row.customer_id !== sent.receipt.customer_id || scope.customerId !== receipt.row.customer_id
+        || scope.tenantId !== receipt.row.tenant_id) return;
+    // The new registration can arrive first. Once it drops this case,
+    // readReview no longer permits the detail GET to expose its result.
+    const removed = !receipt.row.duplicate_review_case_ids.includes(sent.merge.id);
+    if (!removed && state.kind === "loading") return;
+    awaitingConfirmation.current = null;
+    if (removed || (inScope && merge.version > sent.merge.version && merge.reviewer_id
+        && merge.reviewer_id !== merge.proposer_id && draftKey(receipt.row.customer_id, merge, sent.merge.version) === sent.draft
+        && (sent.choice === "approve" ? merge.status === "applied" || merge.status === "approved" : merge.status === "rejected"))) {
       drafts?.delete(sent.draft);
     }
-  }, [inScope, review, outcome, receipt, merge, drafts]);
+  }, [inScope, scope, receipt, merge, state.kind, drafts]);
   useLayoutEffect(() => {
     if (visible && dialog.current && !dialog.current.open) dialog.current.showModal();
   }, [visible]);
@@ -112,7 +121,7 @@ export function MergeReview({ state, onDecision, onReload }: {
   const prior = allowed && previous && drafts?.get(draftKey(receipt.row.customer_id, merge, previous.version));
   const decide: Decide = async (choice, reason) => {
     if (!allowed || !review || previous || review.snapshot().kind !== "idle") return;
-    awaitingConfirmation.delete(review);
+    awaitingConfirmation.current = null;
     let posted = false;
     const unsubscribe = review.subscribe(() => {
       if (review.snapshot().kind === "sending") posted = true;
@@ -120,7 +129,7 @@ export function MergeReview({ state, onDecision, onReload }: {
     try {
       await review.submit(merge, () => onDecision(choice, reason));
       if (review.snapshot().kind === "reload") {
-        if (posted) awaitingConfirmation.set(review, { draft, version: merge.version, choice, receipt: receipt.row });
+        if (posted) awaitingConfirmation.current = { draft, merge, choice, receipt: receipt.row };
         onReload();
       }
     } finally {
