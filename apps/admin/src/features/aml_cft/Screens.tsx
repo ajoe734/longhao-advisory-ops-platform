@@ -5,7 +5,7 @@ import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
 import { CheckStatusPanel } from "./CheckStatusPanel";
 import { FetchM04Api, M04ApiError } from "./api";
 import type { AmlCase, AmlCaseInvestigation, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
-import { failedState, type Conflict } from "./viewState";
+import { failedState, isAllowed, type Conflict } from "./viewState";
 import "./styles.css";
 
 export function AmlQueueScreen({ fetcher, identity }: ScreenProps) {
@@ -55,9 +55,16 @@ function RestrictedQueue({ api }: { api: FetchM04Api }) {
 type Comparison = Pick<AmlCaseInvestigation, "tenant_id" | "version" | "risk_level"> & { actionCount: number };
 
 type CaseCommand = {
+  readonly operation: "add_aml_case_action" | "decide_aml_case";
   readonly original: Comparison;
   readonly send: () => Promise<unknown>;
 };
+
+function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
+  // Resolved cases offer no new actions. The server still authorizes receipt lookup.
+  return item.state === "cleared" || item.state === "rejected" || item.state === "closed"
+    || isAllowed(item.allowed_actions, command.operation);
+}
 
 type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison>;
 type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand; currentVersion: number };
@@ -124,6 +131,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
   }, [state, recovery, remember]);
   const retry = state.kind === "ready" && recovery?.kind === "unknown" ? recovery.command : null;
+  const replayAllowed = state.kind === "ready" && retry && canReplay(state.value, retry);
   // GET has no command identifier. Even matching history cannot release the key.
   const reread = async () => {
     if (!id || pending) return;
@@ -134,20 +142,21 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       const { value } = await api.getCase(id);
       const next = checkedCase(value, id, recovery);
       setState(next);
-      if (next.kind === "ready") {
+      if (next.kind === "ready" && recovery.kind === "unknown" && canReplay(next.value, recovery.command)) {
         setError("原請求結果仍未確認。可沿用原請求重送，或稍後再查。");
       }
     } catch (failure) {
       const reason = failedState<AmlCaseInvestigation>(failure);
       if (reason.kind === "denied") setState(reason);
       else setError(recovery.kind === "conflict" ? "重讀案件失敗，請稍後重載並檢視差異。"
-        : "重讀案件失敗，原請求仍待查。可沿用原請求重送，或稍後再查。");
+        : "重讀案件失敗，原請求仍待查。請稍後再查。");
     } finally {
       setPending(false);
     }
   };
   const submit = async (command: CaseCommand) => {
     if (!active.current || !id || pending || state.kind !== "ready") return;
+    if (retry ? command !== retry || !canReplay(state.value, command) : !isAllowed(state.value.allowed_actions, command.operation)) return;
     // A route change while POST is in flight also leaves its result unknown.
     const currentVersion = recovery?.currentVersion ?? command.original.version;
     remember({ kind: "unknown", command, currentVersion });
@@ -207,22 +216,22 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
     if (scope === "investigation") {
       const body = { action: kind, reason_code: reason, restricted_note_asset_id: evidence };
-      await submit({ original, send: () => api.addCaseAction(id, etag, body, key) });
+      await submit({ original, operation: "add_aml_case_action", send: () => api.addCaseAction(id, etag, body, key) });
     } else {
       const body = {
         decision: kind, risk_level: kind === "deny" ? "high" : original.risk_level,
         reason_code: reason, restricted_evidence_ids: [evidence],
       };
-      await submit({ original, send: () => api.decideCase(id, etag, body, key) });
+      await submit({ original, operation: "decide_aml_case", send: () => api.decideCase(id, etag, body, key) });
     }
   };
   return <div className="m04-stack">
     <a href="#/aml/cases">返回工作佇列</a>
     {message && <p role="status">{message}</p>}
     <ActionError error={error} />
-    {retry && !pending && !error && <p role="status">原請求結果仍未確認，請查原案件或重送原請求。</p>}
+    {retry && !pending && !error && <p role="status">原請求結果仍未確認，請查原案件。</p>}
     {retry && !pending && <div className="m04-buttons">
-      <button onClick={() => void submit(retry)}>重送原請求</button>
+      {replayAllowed && <button onClick={() => void submit(retry)}>重送原請求</button>}
       <button onClick={() => void reread()}>查原案件</button>
     </div>}
     {state.kind === "stale" && recovery?.kind === "conflict" && <button onClick={() => {
