@@ -168,6 +168,7 @@ for (const [status, state] of [[422, "failed"], [503, "unknown"]]) {
       assert.ok(fields.every(field => ui.checkbox(field).checked));
     } else {
       const count = ui.reads.length;
+      assert.equal(count, 3, "one automatic GET after the 503");
       ui.button("查詢原筆").click();
       await ui.until(() => ui.reads.length > count && ui.find('[data-state="unknown"]'));
       assert.deepEqual(ui.reads.slice(count), ["true"]);
@@ -193,6 +194,26 @@ test("202 waits for the original GET and a queued request clears only the exact 
   assert.deepEqual([...ui.drafts.keys()], ["other"]);
   assert.equal(ui.drafts.get("other"), "保留其他草稿");
   assert.ok(ui.find('[data-state="pending"]') && ui.text().includes(request.id));
+  assert.doesNotMatch(ui.text(), /草稿|網站通知已送出/);
+  assert.equal(ui.writes.length, 1);
+});
+
+test("failed confirmation GET keeps v1 until an authorized newer receipt includes that exact v1 request", async t => {
+  const ui = await screen(t);
+  await ui.submit();
+  ui.server.read = () => failure(503);
+  ui.server.post.resolve(acknowledged());
+  await ui.until(() => ui.find('[data-state="failed"]'));
+  assert.deepEqual([...ui.drafts.values()].map(JSON.parse), [{ fields, reason }]);
+  assert.ok(!ui.input() && !ui.text().includes(reason.trim()));
+  ui.server.read = undefined;
+  ui.server.receipt = withOpen(newer);
+  ui.button("重新載入").click();
+  await ui.until(() => ui.button("比較差異"));
+  ui.button("比較差異").click();
+  await ui.until(() => ui.button("核對新版"));
+  assert.equal(ui.drafts.size, 0);
+  assert.ok(ui.text().includes(request.id) && ui.text().includes("Q-02"));
   assert.doesNotMatch(ui.text(), /草稿|網站通知已送出/);
   assert.equal(ui.writes.length, 1);
 });
@@ -374,8 +395,9 @@ for (const status of [412, 503]) {
     } else {
       await ui.until(() => ui.button("查詢原筆"));
       ui.button("查詢原筆").click();
-      await ui.until(() => ui.reads.length > count && ui.find('[data-state="unknown"]'));
+      await ui.until(() => ui.reads.length === count + 2 && ui.find('[data-state="unknown"]'));
     }
+    assert.deepEqual(ui.reads.slice(count), status === 412 ? ["true"] : ["true", "true"]);
     assert.ok(ui.text().includes(reason) && !ui.text().includes("另一客戶的草稿") && !ui.input());
     assert.equal(ui.drafts.size, 2);
     assert.equal(ui.writes.length, 1);

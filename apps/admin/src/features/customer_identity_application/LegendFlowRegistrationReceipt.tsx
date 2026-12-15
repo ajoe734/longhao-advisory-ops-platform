@@ -180,8 +180,17 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   const outside = state.kind === "ready" &&
     (state.value.customer_id !== scope?.customerId || state.value.tenant_id !== scope.tenantId);
   const active = state.kind === "ready" && !outside && outcome?.kind !== "denied" ? state.value : null;
+  const submittedHere = useRef<Review | null>(null);
   const sent = review && submissions.get(review);
-  const confirmed = active && sent && confirmsCorrection(active, sent) ? sent : null;
+  const confirmed = active && sent && drafts?.get(sent.key) === sent.draft && confirmsCorrection(active, sent) ? sent : null;
+  useLayoutEffect(() => {
+    if (!active || !review) return;
+    // The original screen reloads after a lost response, unless it was
+    // unmounted. Only the screen still viewing this Review can recover it.
+    if (outcome?.kind === "reload" || (outcome?.kind === "reconciling" && submittedHere.current !== review)) {
+      onReload();
+    }
+  }, [active, review, outcome, onReload]);
   useLayoutEffect(() => {
     if (!review || !confirmed || submissions.get(review) !== confirmed) return;
     if (drafts?.get(confirmed.key) === confirmed.draft) drafts.delete(confirmed.key);
@@ -210,11 +219,11 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   const open = receipt.open_corrections ?? [];
   const editable = !open.length && permitted && receipt.submission_state === "submitted" && !issue
     && (receipt.state === "validated" || receipt.state === "data_inconsistent");
-  const reference = (row: Receipt, label: string) => {
-    if (!permitted && !open.length || row.customer_id !== receipt.customer_id) return null;
+  const draftReference = (row: Receipt, label: string) => {
+    if ((!permitted && !open.length) || row.customer_id !== receipt.customer_id) return null;
     const key = draftKey(row);
     const draft = savedCorrection(drafts, row);
-    if (!draft.reason || (confirmed?.key === key && drafts?.get(key) === confirmed.draft)) return null;
+    if (!draft.reason || confirmed?.key === key) return null;
     const unsent = sent?.key !== key && outcome?.kind === "idle";
     return <p>{label}{unsent ? "未送出" : "更正"}草稿（僅供參考）　{draft.fields.join("、")}　{draft.reason}</p>;
   };
@@ -222,6 +231,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
     if (!review || !editable || previous || review.snapshot().kind !== "idle") return;
     const key = draftKey(receipt);
     const draft = drafts?.get(key);
+    submittedHere.current = review;
     submissions.delete(review);
     // Capture the acknowledgment before the screen's automatic GET can
     // replace it. A lost response has no request ID to match, even if the
@@ -238,12 +248,11 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
     } finally {
       unsubscribe();
     }
-    if (review.snapshot().kind === "reload") onReload();
   };
   return <section className="m01-panel" aria-labelledby="legendflow-receipt-title">
     <h2 id="legendflow-receipt-title">客戶 360・資料核對模式</h2>
     {open.map(item => <OriginalCorrection key={item.request.id} item={item} query={onReload} />)}
-    {(open.length > 0 || outcome?.kind !== "idle") && reference(receipt, "本版")}
+    {(open.length > 0 || outcome?.kind !== "idle") && draftReference(receipt, "本版")}
     {!open.length && (permitted || receipt.open_corrections) &&
       (outcome?.kind === "unknown" || outcome?.kind === "acknowledged") &&
       <CorrectionStatus request={outcome.request} sent={outcome.sent} queued={outcome.kind === "acknowledged"} query={onReload} />}
@@ -251,7 +260,7 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
       <p>網站已有新版，請重新核對受影響項目。檢視新版不會完成核對或關閉更正要求。</p>
       <StatePanel kind="changed" viewed={`v${previous.version}`} current={`v${receipt.version}`} differences={<>
         <h3>原版</h3>{evidence(previous)}
-        {reference(previous, "原版")}
+        {draftReference(previous, "原版")}
         <h3>新版</h3>{evidence(receipt)}
         <button type="button" onClick={accept}>核對新版</button>
       </>} />
