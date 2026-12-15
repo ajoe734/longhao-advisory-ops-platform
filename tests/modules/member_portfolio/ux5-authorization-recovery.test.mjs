@@ -108,7 +108,7 @@ const ok = (body) => Response.json(body);
 const failed = (code, status) => Response.json({ code }, { status });
 const lost = () => { throw new TypeError("synthetic network failure"); };
 
-async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision, list } = {}) {
+async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision, list, transport } = {}) {
   const dom = new JSDOM("<main></main>");
   const { window } = dom;
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -144,6 +144,7 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
   // that merely happened to both land).
   const decisionKeys = [];
   const fetcher = async (url, options = {}) => {
+    if (transport) return transport(url, options);
     if (url === BASE) { calls.list++; return listQueue(); }
     if (url === `${BASE}/withdrawable-authorizations`) { calls.withdrawable++; return withdrawableQueue(); }
     if (url === `${BASE}/${CONTRACT}`) { calls.detail++; return detailQueue(); }
@@ -1646,4 +1647,167 @@ test("a success or conflict settling for one command must only ever RAISE the sh
     button("撤回這筆授權").disabled, true,
     "the floor must stay at the higher, already-known-rejected version 4 -- a later-settling command's own lower target version must never pull it back down",
   );
+});
+
+// PR 131, Codex review of 42c52f5. Only the transport is synthetic.
+// The companion TestClient case checks real receipts and domain event counts.
+const detailUrl = BASE + "/" + CONTRACT;
+const ownUrl = BASE + "/withdrawable-authorizations";
+const reportUrl = detailUrl + "/decisions/d1/adoption-reports";
+const authUrl = detailUrl + "/authorization";
+const receipt = version => ok({ contract_id: CONTRACT, version, adoption_report_id: version === 4 ? "r1" : null });
+const denied = () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404);
+const conflict = () => failed("STALE_AGGREGATE_VERSION", 412);
+
+async function recovery(t, decision, authorization) {
+  const state = { version: 3, visible: true, own: true, gets: [], posts: [] };
+  state.detail = () => ok(workspace(state.version, AUTHORIZED, {
+    portfolio: portfolioRef(), allowed_actions: ["report_member_portfolio_adoption"],
+    decisions: [{ decision_id: "d1", publication_id: "p1", adoption_status: "unknown", execution_status: "unknown" }],
+  }));
+  const report = queue(...decision);
+  const auth = queue(...authorization);
+  const { remount } = await setupScreen(t, { showWithdrawal: true, transport(url, init) {
+    if (init.method === "POST") {
+      state.posts.push({ url, key: init.headers["Idempotency-Key"], match: init.headers["If-Match"], body: JSON.parse(init.body) });
+      return url === reportUrl ? report() : auth();
+    }
+    state.gets.push(url);
+    const row = { contract_id: CONTRACT, version: state.version, status: "active", authorization_version: 1, scopes: AUTHORIZED.scopes };
+    if (url === BASE) return ok({ items: state.visible ? [row] : [], next_cursor: null });
+    if (url === ownUrl) return ok({ items: state.own ? [row] : [], next_cursor: null,
+      policy_version: AUTHORIZED.policy_version, policy_sha256: "b".repeat(64) });
+    if (url === detailUrl) return state.detail();
+    throw new Error(url);
+  } });
+  return Object.assign(state, { remount });
+}
+
+async function withdraw() {
+  await click("撤回這筆授權");
+  await click("確認撤回資料授權");
+}
+
+function checkPost(post, url, version, body) {
+  assert.ok(post.key);
+  assert.deepEqual(post, { url, match: '"' + version + '"', body, key: post.key });
+}
+const withdrawalBody = { scopes: [], policy_version: AUTHORIZED.policy_version, policy_sha256: "b".repeat(64) };
+
+test("PR131 late list resend denial clears remounted detail and retains report", async t => {
+  let release;
+  const s = await recovery(t, [lost, () => new Promise(resolve => { release = resolve; }), () => receipt(4)], []);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.visible = false;
+  s.version = 4;
+  await click("返回契約清單");
+  await click("重送原請求");
+  s.visible = true;
+  await s.remount();
+  await openWorkspaceDetail();
+  assert.ok(button("送出本人回報"));
+  s.detail = denied;
+  s.gets.length = 0;
+  await act(async () => release(denied()));
+  assert.deepEqual(s.gets, [detailUrl]);
+  assert.doesNotMatch(document.body.textContent, /會員持倉來源|專屬投組可使用|送出本人回報/);
+  s.detail = () => ok(workspace(4));
+  await click("重送原請求");
+  checkPost(s.posts[0], reportUrl, 3, { adoption: "adopted", executed_at: null });
+  assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+  assert.match(document.body.textContent, /版本 4 生效/);
+});
+
+for (const status of [200, 412]) test("PR131 grant " + status + " invalidates v4 until explicit v5 read", async t => {
+  const s = await recovery(t, [], [() => ok({ contract_id: CONTRACT, version: 4 }), status === 200 ? () => receipt(5) : conflict]);
+  s.detail = () => ok(workspace(4, WITHDRAWN));
+  await withdraw();
+  assert.match(document.body.textContent, /已撤回資料授權/);
+  s.version = 4;
+  await openWorkspaceDetail();
+  s.detail = () => failed("UNAVAILABLE", 503);
+  await click("確認授權用途");
+  await click("返回契約清單");
+  assert.doesNotMatch(document.body.textContent, /已撤回資料授權/);
+  assert.match(document.body.textContent, /現況待查/);
+  s.version = 5;
+  await s.remount();
+  s.detail = () => ok(workspace(5, { ...AUTHORIZED, version: 3 }));
+  await openWorkspaceDetail();
+  await click("返回契約清單");
+  assert.match(document.body.textContent, /目前已有新的授權/);
+  checkPost(s.posts[0], authUrl, 3, withdrawalBody);
+  checkPost(s.posts[1], authUrl, 4, { ...withdrawalBody, scopes: AUTHORIZED.scopes, policy_sha256: "a".repeat(64) });
+  assert.equal(s.posts.length, 2);
+});
+
+for (const visible of [true, false]) test("PR131 two lost receipts independently recoverable, visible=" + visible, async t => {
+  let release;
+  const s = await recovery(t, [lost, () => failed("BUSY", 429), () => new Promise(resolve => { release = resolve; })],
+    [lost, () => receipt(5)]);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.version = 4;
+  await click("返回契約清單");
+  await withdraw();
+  s.version = 5;
+  s.own = false;
+  s.visible = visible;
+  s.detail = () => ok(workspace(5, WITHDRAWN));
+  await s.remount();
+  const entries = () => [...document.querySelectorAll("button")].filter(b => b.textContent === "重送原請求");
+  assert.equal(entries().length, 2);
+  if (visible) await openWorkspaceDetail();
+  const retry = async (label, version) => {
+    const target = entries().find(b => b.closest("li")?.textContent.includes(label));
+    assert.ok(target && !target.disabled);
+    assert.match(target.closest("li").textContent, new RegExp(CONTRACT + ".*版本 " + version));
+    await act(async () => target.click());
+  };
+  await retry("本人回報", 3);
+  await retry("本人回報", 3);
+  await retry("撤回", 4);
+  assert.match(document.body.textContent, /撤回.*版本 5 生效/);
+  await act(async () => release(receipt(4)));
+  assert.equal(entries().length, 0);
+  assert.match(document.body.textContent, /本人回報.*版本 4 生效/);
+  const [report, withdrawal] = s.posts;
+  checkPost(report, reportUrl, 3, { adoption: "adopted", executed_at: null });
+  checkPost(withdrawal, authUrl, 4, withdrawalBody);
+  assert.notEqual(report.key, withdrawal.key);
+  assert.deepEqual(s.posts, [report, withdrawal, report, report, withdrawal]);
+});
+
+test("PR131 list resend 412 refreshes both lists exactly once", async t => {
+  const s = await recovery(t, [], [lost, conflict]);
+  s.visible = false;
+  s.version = 5;
+  await s.remount();
+  await withdraw();
+  s.own = false;
+  s.gets.length = 0;
+  await click("重送原請求");
+  assert.deepEqual(s.gets.sort(), [BASE, ownUrl].sort());
+  assert.ok(!button("撤回這筆授權") && !button("重送原請求"));
+  checkPost(s.posts[0], authUrl, 5, withdrawalBody);
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+  assert.ok(anyAlertIncludes("工作區已更新"));
+});
+
+test("PR131 known denial prevents detail preload after independent withdrawal", async t => {
+  const s = await recovery(t, [lost, denied], [() => receipt(5)]);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.detail = denied;
+  await click("重送原請求");
+  s.visible = false;
+  s.version = 4;
+  await click("返回契約清單");
+  s.gets.length = 0;
+  await withdraw();
+  assert.deepEqual(s.gets.sort(), [BASE, ownUrl].sort());
+  assert.match(document.body.textContent, /現況待查/);
+  assert.deepEqual(s.posts[0], s.posts[1]);
+  checkPost(s.posts[2], authUrl, 4, withdrawalBody);
 });
