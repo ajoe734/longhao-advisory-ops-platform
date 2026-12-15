@@ -1,20 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { idempotencyKey } from "../../shell/runtime";
-import { kinds, RecoveryApi, RecoveryProblem, states } from "./api";
-import type { CaseDetail, Input, Kind, Reason, State, Summary } from "./api";
-import { duration, errorText, kindLabel, nextRole, reasons, roleLabel, sourceLink, stateLabel, time, useRecoveryData } from "./view";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { StatePanel } from "../../shell/states";
+import { kinds, states } from "./api";
+import type { CaseDetail, Kind, Reason, RecoveryProblem, State, Summary, Versioned } from "./api";
+import {
+  accessLost, canCheckReceipt, describe, duration, errorText, kindLabel, nextRole, reasons, roleLabel,
+  rowId, sessionFor, sourceLink, stateLabel, time, useRecoveryData, type Attempt, type RecoverySession,
+} from "./view";
 import "./styles.css";
 
 const countStates = ["waiting", "unknown", "failed", "succeeded"] as const;
 const missing = "未取得";
-
-function rowId(row: Summary) {
-  return `recovery-${row.kind}-${row.id}`;
-}
-
-function accessLost(error: unknown): error is RecoveryProblem {
-  return error instanceof RecoveryProblem && [401, 403, 404].includes(error.status);
-}
 
 function queuePosition(list: HTMLDivElement) {
   return { left: list.scrollLeft, top: list.scrollTop, x: window.scrollX, y: window.scrollY };
@@ -34,8 +29,13 @@ export function RecoveryLink({ kind, roles }: { kind: Kind; roles?: string[] }) 
 }
 
 export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; roles: string[] }) {
+  const session = sessionFor(fetcher);
+  return <Inbox key={session.id} session={session} roles={roles} />;
+}
+
+function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }) {
+  const { api } = session;
   const available = kinds.filter((source) => readRoles[source].some((role) => roles.includes(role)));
-  const api = useMemo(() => new RecoveryApi(fetcher), [fetcher]);
   const [kind, setKind] = useState<Kind | "">("");
   const [state, setState] = useState<State | "">("");
   const [query, setQuery] = useState("");
@@ -71,8 +71,16 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
   const data = useRecoveryData(load);
 
   useLayoutEffect(() => {
-    if (data.kind === "error" && accessLost(data.error)) setSelected(null);
-  }, [data]);
+    session.refresh = refresh;
+    return () => { delete session.refresh; };
+  }, [session, refresh]);
+
+  useLayoutEffect(() => {
+    if (data.kind === "error" && accessLost(data.error)) {
+      session.attempts.clear();
+      setSelected(null);
+    }
+  }, [data, session]);
 
   // Only a refresh of the same queue may resume a pending return.
   useLayoutEffect(() => {
@@ -177,7 +185,7 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
         </div>
       </>}
     </section>
-    {selected && <Detail key={`${selected.kind}:${selected.id}`} api={api} row={selected}
+    {selected && <Detail key={rowId(selected)} session={session} row={selected}
       queueLoading={data.kind === "loading"} onChanged={refresh} onClose={() => {
         refreshFocus.current = null;
         returnId.current = rowId(selected);
@@ -186,14 +194,22 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
   </div>;
 }
 
-function Detail({ api, row, queueLoading, onChanged, onClose }: {
+function Detail({ session, row, queueLoading, onChanged, onClose }: {
   queueLoading: boolean;
-  api: RecoveryApi; row: Summary; onChanged: () => void; onClose: () => void;
+  session: RecoverySession; row: Summary; onChanged: () => void; onClose: () => void;
 }) {
+  const id = rowId(row);
+  const [attempt, setAttempt] = useState(() => session.attempts.get(id));
+  const [reason, setReason] = useState<Reason | "">(attempt?.draft ?? "");
+  const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState("");
   const [denial, setDenial] = useState<RecoveryProblem | null>(null);
-  const load = useCallback((signal: AbortSignal) => api.get(row.kind, row.id, signal), [api, row.kind, row.id, revision]);
+  const load = useCallback(async (signal: AbortSignal) => {
+    const current = await session.api.get(row.kind, row.id, signal);
+    if (current.value.related_id !== row.related_id) throw new Error("RECOVERY_TARGET_CHANGED");
+    return current;
+  }, [session, row.kind, row.id, row.related_id, revision]);
   const detail = useRecoveryData(load);
   const data = denial ? { kind: "error" as const, error: denial } : detail;
   const panel = useRef<HTMLElement>(null);
@@ -208,14 +224,58 @@ function Detail({ api, row, queueLoading, onChanged, onClose }: {
   useEffect(() => { detailTitle.current?.focus(); }, []);
   useLayoutEffect(() => {
     // A grant can disappear between the queue response and opening the detail.
-    if (detail.kind === "error" && accessLost(detail.error)) onChanged();
-  }, [detail, onChanged]);
+    if (detail.kind === "error" && accessLost(detail.error)) {
+      session.attempts.delete(id);
+      setAttempt(undefined);
+      setNotice("");
+      setReason("");
+      setError("");
+      onChanged();
+    }
+  }, [detail, session, id, onChanged]);
 
   function preserveDetailFocus() {
     const active = document.activeElement;
     if (panel.current?.contains(active) && active !== detailTitle.current && active !== back.current) {
       back.current?.focus();
     }
+  }
+
+  // Only the mounted detail for this identity and original can receive results.
+  useLayoutEffect(() => {
+    session.detail = { id, receive(outcome) {
+      setAttempt(session.attempts.get(id));
+      setNotice("");
+      setError("");
+      if (outcome.kind === "pending") {
+        if (document.activeElement?.closest(".recovery-actions, [data-state=unknown]")) back.current?.focus();
+      } else if (outcome.kind === "denied") {
+        preserveDetailFocus();
+        setReason("");
+        setDenial(outcome.error);
+      } else if (outcome.kind === "saved" || outcome.kind === "changed") {
+        preserveDetailFocus();
+        setReason("");
+        setNotice(outcome.kind === "saved" ? outcome.message : "案件已有更新，請比較後再確認。");
+        setRevision(value => value + 1);
+      } else if (outcome.kind === "failed") setError(outcome.message);
+    } };
+    return () => { delete session.detail; };
+  }, [id, session]);
+
+  function reload() {
+    back.current?.focus();
+    setDenial(null);
+    setRevision(value => value + 1);
+  }
+
+  function confirm(current: Versioned, original: Attempt, restore: boolean) {
+    if (session.attempts.get(id) !== original || current.value.version <= original.version || !current.etag) return;
+    session.attempts.delete(id);
+    setAttempt(undefined);
+    setNotice("");
+    setReason(restore && current.value.allowed_actions.includes("handoff") ? original.draft : "");
+    back.current?.focus();
   }
 
   return <section ref={panel} className="panel recovery-detail" aria-labelledby="recovery-detail">
@@ -227,32 +287,19 @@ function Detail({ api, row, queueLoading, onChanged, onClose }: {
     {data.kind === "loading" && <p role="status">讀取原業務物件中…</p>}
     {data.kind === "error" && <>
       <p role="alert">{errorText(data.error)}</p>
-      <button type="button" onClick={() => {
-        back.current?.focus();
-        setNotice("");
-        setDenial(null);
-        setRevision((value) => value + 1);
-      }}>重新載入詳情</button>
+      {!accessLost(data.error) && attempt && <p role="status">
+        {attempt.kind === "changed" ? "案件已有更新，尚未取得可比較的版本。" : "原操作結果未知，待查原筆。"}
+      </p>}
+      <button type="button" onClick={reload}>重新載入詳情</button>
     </>}
     {data.kind === "ready" && <>
       <Facts value={data.value.value} />
-      <Actions key={data.value.etag} api={api} value={data.value.value} etag={data.value.etag}
-        onStart={() => {
-          // Move before disabling the trigger. Never reclaim focus on completion.
-          if (document.activeElement?.closest(".recovery-actions")) back.current?.focus();
-        }}
-        onDenied={(error) => {
-          preserveDetailFocus();
-          setDenial(error);
-          onChanged();
-          if (document.activeElement === document.body) detailTitle.current?.focus();
-        }}
-        onResult={(message) => {
-          preserveDetailFocus();
-          setNotice(message);
-          onChanged();
-          setRevision((value) => value + 1);
-        }} />
+      {!data.value.etag && <p role="alert">未取得有效版本，請先<button type="button" onClick={reload}>重新載入詳情</button>。</p>}
+      {error && <p role="alert">{error}</p>}
+      {attempt?.kind === "changed"
+        ? <Conflict current={data.value} attempt={attempt} reload={reload}
+            confirm={restore => confirm(data.value, attempt, restore)} />
+        : <Actions session={session} current={data.value} attempt={attempt} reason={reason} setReason={setReason} reload={reload} />}
     </>}
   </section>;
 }
@@ -292,59 +339,66 @@ function Facts({ value }: { value: CaseDetail }) {
   </>;
 }
 
-function Actions({ api, value, etag, onStart, onResult, onDenied }: {
-  onStart: () => void;
-  api: RecoveryApi; value: CaseDetail; etag: string; onResult: (message: string) => void;
-  onDenied: (error: RecoveryProblem) => void;
+function intent(attempt: Attempt) {
+  return attempt.input.action === "handoff" ? `人工核對 · ${reasons[attempt.input.reason]}` : "查詢原始結果";
+}
+
+function Conflict({ current, attempt, reload, confirm }: {
+  current: Versioned; attempt: Attempt; reload: () => void; confirm: (restore: boolean) => void;
 }) {
-  const [reason, setReason] = useState<Reason | "">("");
-  const [busy, setBusy] = useState(false);
-  const [retry, setRetry] = useState<{ key: string; input: Input } | null>(null);
-  const [error, setError] = useState("");
-  if (!value.allowed_actions.length) return null;
+  const { value } = current;
+  const newer = current.etag && value.version > attempt.version;
+  const valid = newer && value.allowed_actions.includes(attempt.input.action);
+  return <StatePanel kind="changed" viewed={`v${attempt.version}`} current={`v${value.version}`}
+    differences={<>
+      <p>原操作 · {intent(attempt)}</p>
+      <p>原版 · {attempt.viewed}</p>
+      <p>目前 · {describe(value)}</p>
+      {!newer && <p>尚未取得有效新版。<button type="button" onClick={reload}>查詢原筆</button></p>}
+      {newer && <>
+        <p>{valid ? "確認後可依新版重新操作，仍需另行送出。" : "原操作在此版本已不可用。"}</p>
+        <button type="button" onClick={() => confirm(false)}>捨棄草稿，確認使用新版</button>
+      </>}
+    </>}
+    reapplyValid={valid ? () => confirm(true) : undefined} />;
+}
 
-  async function send(input: Input, key: string) {
-    if (busy || !etag) return;
-    onStart();
-    setBusy(true);
-    setError("");
-    try {
-      const result = await api.act(value.kind, value.id, input, etag, key);
-      setRetry(null);
-      onResult(input.action === "handoff" && result.responsible_role
-        ? `已記錄交接給${roleLabel[result.responsible_role]}。`
-        : "已查詢原筆，請核對供應商觀察與原業務狀態。");
-    } catch (failure) {
-      if (accessLost(failure)) {
-        onDenied(failure);
-      } else if (failure instanceof RecoveryProblem && failure.status === 412) {
-        onResult("案件已有更新，請核對新版本後再操作。");
-      } else {
-        setRetry(!(failure instanceof RecoveryProblem) || failure.status >= 500 ? { input, key } : null);
-        setError(errorText(failure));
-      }
-    } finally {
-      setBusy(false);
-    }
-  }
+function Actions({ session, current, attempt, reason, setReason, reload }: {
+  session: RecoverySession; current: Versioned; attempt?: Attempt; reason: Reason | "";
+  setReason: (reason: Reason | "") => void; reload: () => void;
+}) {
+  const { value } = current;
+  const request = attempt && {
+    request: `${kindLabel[value.kind]} ${value.id} · v${attempt.version} · ${intent(attempt)} · ${attempt.command.key}`,
+    sent: attempt.sent, owner: "目前登入者", last: value.last_lookup ? time(value.last_lookup.at) : "尚未查詢",
+  };
+  if (attempt?.kind === "unknown" && request) return <>
+    <StatePanel kind="unknown" {...request} query={reload}
+      guidance="查詢原筆只讀取案件。版本變化與供應商觀察無法確認本次操作，請核對原命令回執。" />
+    {canCheckReceipt(attempt, current) && <div className="recovery-actions">
+      <button type="button" onClick={() => void session.send(current, attempt.input, attempt.draft, attempt)}>
+        以原鍵核對操作回執
+      </button>
+    </div>}
+  </>;
+  if (!value.allowed_actions.length && !attempt) return null;
 
+  const disabled = !!attempt || !current.etag;
   return <div className="recovery-actions">
-    {value.allowed_actions.includes("query_original") && <button type="button" disabled={busy || !!retry}
-      onClick={() => void send({ action: "query_original" }, idempotencyKey("lookup-original"))}>查詢原始結果</button>}
+    {value.allowed_actions.includes("query_original") && <button type="button" disabled={disabled}
+      onClick={() => void session.send(current, { action: "query_original" }, reason)}>查詢原始結果</button>}
     {value.allowed_actions.includes("handoff") && <form onSubmit={(event) => {
       event.preventDefault();
-      if (reason && !retry) void send({ action: "handoff", reason }, idempotencyKey("recovery-handoff"));
+      if (!disabled && reason) void session.send(current, { action: "handoff", reason }, reason);
     }}>
       <label>交接給{roleLabel[nextRole[value.kind]]}
-        <select required value={reason} disabled={busy || !!retry} onChange={(event) => setReason(event.target.value as Reason | "")}>
+        <select required value={reason} disabled={disabled} onChange={(event) => setReason(event.target.value as Reason | "")}>
           <option value="">選擇交接原因</option>
           {Object.entries(reasons).map(([code, label]) => <option key={code} value={code}>{label}</option>)}
         </select>
       </label>
-      <button type="submit" disabled={busy || !!retry || !reason}>開啟人工核對</button>
+      <button type="submit" disabled={disabled || !reason}>開啟人工核對</button>
     </form>}
-    {busy && <p role="status">正在處理…</p>}
-    {error && <p role="alert">{error}</p>}
-    {retry && <button type="button" disabled={busy} onClick={() => void send(retry.input, retry.key)}>重試同一筆操作</button>}
+    {request && <StatePanel kind="pending" {...request} next="收到回應後核對原筆" />}
   </div>;
 }
