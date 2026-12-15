@@ -121,3 +121,157 @@ def binding(product_sha, tool_sha, run_id, channel, negative):
                    design_sha=DESIGN, source_sha256={k: digest(v) for k, v in raw.items()},
                    provider_mode="synthetic", persistence_mode="memory")
     return context, ledger(raw)
+
+
+TEST_ID = "browser.mjs::workbench"
+COMMANDS = ("archive", "install", "build", "playwright", "fixture", "browser")
+
+
+def artifact(folder, name):
+    # Only fixed filenames constructed by the verifier, never paths from a receipt.
+    path = folder / name
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size, f"missing evidence {name}")
+    return path.read_bytes()
+
+
+def browser_evidence(folder, context, code):
+    raw = artifact(folder, "browser.json")
+    trace = decode(raw)
+    evidence = {"browser.json": digest(raw)}
+    edge = context["channel"] == "msedge"
+    require(trace["binding"] == context and trace["entry"] == ENTRY, "mixed browser run or entry")
+    require(trace["platform"] in ("win32", "darwin", "linux") and trace["os_version"]
+            and (not edge or trace["platform"] == "win32") and trace["headed"] is edge,
+            "invalid browser platform")
+    require((trace["result"], code) in (("PASS", 0), ("FAIL", 1)), "browser exit mismatch")
+    checks = trace["checks"]
+    reason = trace.get("reason")
+    require(isinstance(checks, list) and len(checks) <= len(WIDTHS), "invalid checks")
+    if code == 0:
+        require(not context["negative"] and not reason and len(checks) == len(WIDTHS), "incomplete smoke")
+    elif reason == "completed-count":
+        require(checks, "count assertion never reached")
+    else:
+        require(reason == "workbench-interaction", "unknown failure")
+
+    for i, check in enumerate(checks):
+        width = WIDTHS[i]
+        require(check["width"] == width and check["height"] == 900 and check["locale"] == "zh-TW"
+                and check["timezone"] == "Asia/Taipei" and check["role"] == "service-agent"
+                and check["filter"] == "completed" and check["search"] == "合成瀏覽器驗收案件"
+                and check["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
+                and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", check["version"])
+                and check["version"] == checks[0]["version"], "invalid interaction trace")
+
+        image, effects = f"work-{width}.png", f"effects-{width}.json"
+        png = artifact(folder, image)
+        require(png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") and
+                png[16:24] == width.to_bytes(4) + (900).to_bytes(4)
+                and png.endswith(b"IEND\xaeB\x60\x82"), f"invalid screenshot {image}")
+        data = artifact(folder, effects)
+        evidence.update({image: digest(png), effects: digest(data)})
+        side = decode(data)
+        expected = 13 if context["negative"] else 12
+        require(side["binding"] == context and side["width"] == width and check["expected"] == expected,
+                "mixed side effects or assertion")
+        if code == 0 or reason == "completed-count":
+            ids = check["ids"]
+            require(len(ids) == len(set(ids)) == 12 and ids == checks[0]["ids"]
+                    and all(re.fullmatch(r"support:[0-9a-f-]{36}", key) for key in ids),
+                    "wrong synthetic records")
+            before = side["before"]
+            require(before == side["after"] and before["ids"] == ids and type(side["write_requests"]) is int
+                    and side["write_requests"] == 0 and all(type(before[k]) is int and before[k] >= 0
+                    for k in ("outbox", "relayed_events")), "side effect assertion")
+            require((len(ids) == expected) == (code == 0), "count assertion mismatch")
+    return trace["result"], reason, evidence
+
+
+def report(folder, context, rows, selected, commands, problem=None):
+    """Rebuild every row from the trusted catalog and the probe's raw observations."""
+    require(selected and select(rows, selected) == selected, "invalid selection")
+    require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
+    require(set(commands) <= set(COMMANDS) and all(type(c) is int for c in commands.values()),
+            "invalid command log")
+    if problem:
+        require(isinstance(problem, str) and problem.strip(), "missing failure reason")
+    elif SCREEN in selected:
+        require(set(commands) == set(COMMANDS) and all(commands[k] == 0 for k in COMMANDS[:-1]),
+                "missing or failed command")
+    else:
+        require(not commands, "unexpected commands")
+
+    cases = []
+    identity = {k: context[k] for k in ("product_sha", "tool_sha", "run_id", "tenant_id")}
+    for key, source in rows.items():
+        probe = key == SCREEN
+        state, reason, evidence = "NOT_RUN", "not selected", {}
+        if key in selected:
+            state, reason = "BLOCKED", "no registered browser test"
+            if probe:
+                if problem:
+                    reason = problem
+                else:
+                    state, reason, evidence = browser_evidence(folder, context, commands["browser"])
+        cases.append(dict(case_id=key, source=source, **identity,
+                          test_id=TEST_ID if probe else None, entry=ENTRY if probe else None,
+                          scope="workbench_smoke" if probe else "unmapped",
+                          executed=int(state in ("PASS", "FAIL")), skipped=0, result=state,
+                          reason=reason, evidence=evidence))
+
+    totals = {state: sum(row["result"] == state for row in cases)
+              for state in ("PASS", "FAIL", "BLOCKED", "NOT_RUN")}
+    # The only registered probe covers a small part of S00.1. Never promote it to a screen pass.
+    outcome = "FAIL" if totals["FAIL"] else "BLOCKED" if totals["BLOCKED"] else "PARTIAL"
+    return dict(schema="UX5-UAT/1", binding=context, selected=selected, commands=commands, problem=problem,
+                cases=cases, totals=totals, coverage="PARTIAL", acceptance="NOT_RUN", result=outcome,
+                exit_code={"PARTIAL": 0, "FAIL": 1, "BLOCKED": 2}[outcome])
+
+
+def verify(folder, expected_digest, context, rows, selected):
+    raw = artifact(folder, "receipt.json")
+    require(digest(raw) == expected_digest, "receipt digest mismatch")
+    recorded = decode(raw)
+    expected = report(folder, context, rows, selected, recorded["commands"], recorded["problem"])
+    # A closed comparison also rejects missing/duplicate rows, extra keys, skips and bool-as-int.
+    require(json.dumps(expected, sort_keys=True, allow_nan=False) ==
+            json.dumps(recorded, sort_keys=True, allow_nan=False), "receipt differs from ledger or evidence")
+    return expected
+
+
+def arguments(offline=False):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("folder", type=Path)
+    parser.add_argument("--product-sha", required=True)
+    parser.add_argument("--tool-sha", required=True)
+    parser.add_argument("--run-id", required=True)
+    parser.add_argument("--channel", choices=("chrome", "msedge"), default="chrome")
+    parser.add_argument("--negative", action="store_true", help="intentionally expect 13 instead of 12")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--case", action="append", help="ledger ID or flow group, repeatable (default S00.1)")
+    group.add_argument("--all", action="store_true", help="unmapped cases will block")
+    if offline:
+        parser.add_argument("--receipt-sha256", required=True)
+        parser.add_argument("--require-full", action="store_true", help="reject even successful partial runs")
+    args = parser.parse_args()
+    context, rows = binding(args.product_sha, args.tool_sha, args.run_id, args.channel, args.negative)
+    selected = list(rows) if args.all else select(rows, args.case or [SCREEN])
+    require(not args.negative or selected == [SCREEN], "negative requires S00.1 alone")
+    return args, context, rows, selected
+
+
+def main():
+    try:
+        args, context, rows, selected = arguments(offline=True)
+        result = verify(args.folder, args.receipt_sha256, context, rows, selected)
+        print(result["result"], result["totals"], "acceptance:", result["acceptance"])
+        if args.require_full and result["coverage"] != "FULL":
+            return 2
+        return result["exit_code"]
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        print("Invalid UX5 evidence:", error, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
