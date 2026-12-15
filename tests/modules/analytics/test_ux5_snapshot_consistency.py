@@ -150,6 +150,22 @@ def workbench_fixtures():
         metric = "automatic_reconciliation_rate" if key == "finance-operator" else "service_cost_per_customer"
         if index(overview)[metric]["can_drill"]:
             result["records"] = service.records(principal, metric, *args, None, 0, 50)
+
+    class Replay(MockFacts):
+        def economy(self, tenant, period):
+            data = super().economy(tenant, period)
+            return replace(data, costs=tuple(change(c) if c.category == "labor" else c for c in data.costs))
+
+    principal = PERSONAS_BY_KEY["finance-operator"].principal()
+    for name, change in {
+        "blankVersion": lambda c: replace(c, evidence=replace(c.evidence, version=" ")),
+        "blankId": lambda c: replace(c, evidence=replace(c.evidence, id="")),
+        "multiCurrency": lambda c: replace(c, currency="USD"),
+        "otherVersion": lambda c: replace(c, evidence=replace(c.evidence, version="labor-v7")),
+    }.items():
+        facts = Replay(str(principal.tenant_id))
+        service = AnalyticsService(facts, facts, clock=lambda: cutoff)
+        fixtures[name] = service.economics(principal, *args)
     return fixtures
 
 

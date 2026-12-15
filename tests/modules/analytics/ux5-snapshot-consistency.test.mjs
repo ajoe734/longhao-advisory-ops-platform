@@ -715,7 +715,6 @@ test("a cost metric's own groups still report complete, but a same-snapshot serv
       { key: "guided_member", state: "complete", value: "153.33", numerator: "306.66", denominator: "2", observations: 2, pending: 0, gaps: [] },
     ],
   });
-  const costSource = (id) => ({ module: "MOCK", resource: "cost", id, at: BASE_AS_OF, version: "v1", link: null });
   const { text } = await mount(t, "finance-operator", request => {
     const url = new URL(request.url, "https://example.invalid");
     if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([costMetricSegmented], true));
@@ -725,8 +724,7 @@ test("a cost metric's own groups still report complete, but a same-snapshot serv
         consolidated: { ...Object.fromEntries(FLOW_KINDS.map((key) => [key, null])), recognized: "5800" },
         // "labor" is deliberately absent -- the other four required categories are all present,
         // so this is specifically a missing-cost-category signal, not a missing-revenue one.
-        allocations: ["shared_research", "ai", "data", "fulfilment"].map((category, index) =>
-          ({ category, source_cost: "100", currency: "TWD", shares: [], source: costSource(`c-${index + 1}`) })),
+        allocations: fixtures[finance.key].economics.allocations.filter(a => a.category !== "labor"),
       },
     }));
     return problem(404);
@@ -748,15 +746,13 @@ test("a revenue-only gap in the same-snapshot service-economics response does no
     observations: null, pending: null, can_drill: false,
     groups: [{ key: "guided_member", state: "complete", value: "153.33", numerator: "306.66", denominator: "2", observations: 2, pending: 0, gaps: [] }],
   });
-  const costSource = (id) => ({ module: "MOCK", resource: "cost", id, at: BASE_AS_OF, version: "v1", link: null });
   const { text } = await mount(t, "finance-operator", request => {
     const url = new URL(request.url, "https://example.invalid");
     if (url.pathname === "/api/v1/analytics/metrics") return Response.json(envelope([costMetricSegmented], true));
     if (url.pathname === "/api/v1/analytics/service-economics") return Response.json(economics({
       fields: {
         state: "unavailable", gaps: ["三條服務鏈須各有收入認列證據，零收入也需明確記錄。"],
-        allocations: COST_CATEGORIES.map((category, index) =>
-          ({ category, source_cost: "100", currency: "TWD", shares: [], source: costSource(`c-${index + 1}`) })),
+        allocations: fixtures[finance.key].economics.allocations,
       },
     }));
     return problem(404);
@@ -1185,5 +1181,43 @@ for (const field of ["source_cost", "share"]) {
     view.data.economics = fixtures[finance.key].economics;
     view.submit();
     await until(() => view.text().includes("4,999.99") && view.text().includes("156.665 元"));
+  });
+}
+
+for (const [name, change] of [
+  ["blankVersion"], ["blankId"], ["multiCurrency"],
+  ["empty shares", (_, labor) => { labor.shares = []; }],
+  ["missing guided share", (_, labor) => { labor.shares = labor.shares.filter(s => s.chain !== "guided_member"); }],
+  ["duplicate chain", (_, labor) => { labor.shares[1].chain = labor.shares[0].chain; }],
+  ["zero guided share", (_, labor) => { labor.shares.find(s => s.chain === "guided_member").amount = "0"; }],
+  ["labor currency", (_, labor) => { labor.currency = "USD"; }],
+  ["income currency", e => { e.entries.find(guidedRecognition).currency = "USD"; }],
+  ["empty currency", e => { e.entries.find(guidedRecognition).currency = ""; }],
+  ["unknown currency", e => { e.currency = null; }],
+]) {
+  const currency = /currency/i.test(name);
+  test((currency ? "currency comparison: " : "allocation basis: ") + name, async t => {
+    const view = await serviceView(t, finance.key, data => {
+      if (change) change(data.economics, data.economics.allocations.find(a => a.category === "labor"));
+      else data.economics = fixtures[name];
+    });
+    await until(() => view.find(".analytics-economics table"));
+    view.find(".analytics-economics summary").click();
+    for (const column of ["全體", "親帶會員"]) {
+      assert.equal(economicCell(view, "服務貢獻", column), "不可計算");
+      assert.equal(economicCell(view, "總服務成本", column), "—");
+      assert.equal(economicCell(view, "人工", column), "—");
+    }
+    if (!currency || name === "labor currency") assert.equal(economicCell(view, "已認列收入", "全體"), "5,800");
+    assert.match(view.find(".analytics-economics p").textContent, currency ? /不可計算.*幣別/ : /不可計算.*分攤/);
+    const guided = [...view.panel().querySelectorAll("li")].find(li => li.textContent.includes("guided_member"));
+    assert.match(guided.textContent, currency ? /不可計算.*幣別/ : /不可計算.*分攤/);
+    assert.doesNotMatch(view.text(), /156\.665 元|3,086\.67|4,999\.99/);
+    view.data.economics = fixtures.otherVersion;
+    view.submit();
+    await until(() => view.text().includes("4,999.99") && view.text().includes("156.665 元"));
+    assert.equal(economicCell(view, "人工", "線上訂閱"), "0");
+    assert.equal(economicCell(view, "服務貢獻", "親帶會員"), "3,086.67");
+    assert.match(view.text(), /labor-v7/);
   });
 }
