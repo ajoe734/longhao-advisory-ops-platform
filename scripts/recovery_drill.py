@@ -1,9 +1,9 @@
-"""Offline UX5-OPS drill. Only this run's synthetic M10 data may be restored."""
+"""Offline UX5-OPS drill. Only this run's synthetic data may be restored."""
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import asdict, replace
-from datetime import timedelta
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
 import json
@@ -19,19 +19,25 @@ if __name__ == "__main__":
     sys.path[:0] = [str(root / "apps/api/src"), str(root)]
 
 from longhao_platform.app import SyntheticAuthenticator
-from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_identities import PERSONAS, PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
-from longhao_platform.types import Request
+from longhao_platform.types import PlatformError, Principal, Request
 from modules.crm.domain import ActorContext, DomainError, canonical_hash, new_id, utc_now, wire_time
 from modules.crm.ports import FakeEvidencePort
 from modules.crm.repository import SqliteRepository
 from modules.crm.synthetic_sources import SyntheticSourceInputs
 from modules.crm.ux_sources import SourceCrmService
+from modules.people.policy import CLASSIFICATION, PURPOSE, SIGNING_ROLE, ResearchWork, StaffIdentity
+from modules.people.repository import SQLitePeopleRepository
+from modules.people.service import PeopleService
 from workers.tasks.crm.consumer import M10EventConsumer
 from workers.tasks.crm.tasks import LocalEventBus, OutboxPublisher
 
 DATABASE = "crm.sqlite3"
 EVIDENCE = "activity.json"
+PEOPLE_DATABASE = "people.sqlite3"
+PEOPLE_EVIDENCE = "governance.json"
+SOURCES = {"m10": (DATABASE, EVIDENCE), "people": (PEOPLE_DATABASE, PEOPLE_EVIDENCE)}
 FORMAT_VERSION = 1
 FAULTS = ("corrupt-db", "missing-db", "missing-evidence", "corrupt-evidence", "incompatible-version")
 
@@ -59,10 +65,14 @@ class DrillBus(LocalEventBus):
         return super().publish(envelope)
 
 
-def _actor(key: str) -> ActorContext:
-    principal = SyntheticAuthenticator().authenticate(
-        Request("POST", "/crm", {"authorization": PERSONAS_BY_KEY[key].authorization})
+def _principal(key: str, method: str = "GET", path: str = "/api/v1/people/staff") -> Principal:
+    return SyntheticAuthenticator().authenticate(
+        Request(method, path, {"authorization": PERSONAS_BY_KEY[key].authorization})
     )
+
+
+def _actor(key: str) -> ActorContext:
+    principal = _principal(key, "POST", "/crm")
     return ActorContext(str(principal.tenant_id), str(principal.actor_id), principal.roles)
 
 
@@ -155,33 +165,188 @@ def _measure(state, asset: AssetRecord, bus: DrillBus) -> dict:
     }
 
 
-def _backup(source: Path, backup: Path) -> dict:
+@dataclass(frozen=True)
+class DrillResearchQueue:
+    """One synthetic report reference, with no M07 runtime or provider."""
+
+    tenant: str
+    report: ResearchWork
+
+    def list_for_tenant(self, tenant: str) -> list[ResearchWork]:
+        return [self.report] if tenant == self.tenant else []
+
+
+def _people_service(directory: Path, world: SyntheticWorld, asset: AssetRecord) -> PeopleService:
+    record = json.loads(asset.content)
+    report = ResearchWork(record["version_id"], "Synthetic report", (), "ready_to_sign",
+                          datetime.fromisoformat(record["valid_until"]))
+    return PeopleService(
+        [StaffIdentity(persona.principal(), persona.label) for persona in PERSONAS if persona.actor_type == "human"],
+        DrillResearchQueue(world.tenant_id, report),
+        lambda tenant, ref: tenant == world.tenant_id and ref in world.assets,
+        repository=SQLitePeopleRepository(directory / PEOPLE_DATABASE),
+    )
+
+
+def _authority(service: PeopleService, asset: AssetRecord) -> dict:
+    issued = _principal("analyst-signer")
+    current = service.access_principal(issued)
+    record = json.loads(asset.content)
+    version = record["version_id"]
+    staff = service.get_staff(_principal("hr-supervisor"), str(issued.actor_id)).body["staff"]
+    _require(staff["roles"] == sorted(current.roles), "people_roles_mismatch")
+    access = service.recovery_access(issued)
+    _require(access.signer_resources == ({version} if SIGNING_ROLE in current.roles else set()),
+             "people_signature_scope")
+    return {
+        "employment": staff["employment"], "enabled": current.enabled, "roles": sorted(current.roles),
+        "can_recover_signature": access.covers_signature(version),
+        "signing_denial": service.signing_denial(
+            str(issued.tenant_id), str(issued.actor_id), version, (), record["credential_id"],
+            PURPOSE, CLASSIFICATION, service.clock(),
+        ),
+        "visible_work": len(service.list_work(current).body["items"]),
+    }
+
+
+def _seed_people(source: Path):
+    world = SyntheticWorld()
+    now = utc_now()
+    until = wire_time(now + timedelta(days=1))
+    version, credential = new_id(), new_id()
+    asset = world.register_asset("UX5-OPS synthetic governance", content=json.dumps({
+        "version_id": version, "credential_id": credential, "valid_until": until,
+    }))
+    (source / PEOPLE_EVIDENCE).write_text(json.dumps(asdict(asset)), encoding="utf-8")
+    service = _people_service(source, world, asset)
+    maker, checker = _principal("hr-operator"), _principal("hr-supervisor")
+    staff_id = str(_principal("analyst-signer").actor_id)
+
+    def approve(kind: str, details: dict):
+        proposal = service.request_change(maker, staff_id, {
+            "kind": kind, "details": details, "reason": "Synthetic " + kind,
+            "effective_at": wire_time(now), "evidence_id": asset.asset_id,
+        }, service.get_staff(maker, staff_id).revision, "drill-request-" + kind)
+        decision = service.decide_change(checker, proposal.body["id"], {
+            "decision": "approve", "reason": "Synthetic independent review",
+        }, proposal.revision, "drill-approve-" + kind)
+        _require(not proposal.replayed and not decision.replayed and decision.body["state"] == "approved",
+                 "people_approval")
+
+    approve("qualification", {"credential_id": credential, "valid_until": until})
+    approve("training", {"course_code": PURPOSE, "valid_until": until})
+    approve("review", {"review_due_at": until})
+    approve("grant", {"role": SIGNING_ROLE, "purpose": PURPOSE, "classification": CLASSIFICATION,
+                      "resource_id": version, "valid_until": until})
+    supervisor = _principal("research-supervisor")
+    work, = service.list_work(supervisor).body["items"]
+    service.change_work(supervisor, version, {
+        "action": "assign", "assignee_id": staff_id, "reason": "Synthetic assignment", "evidence_id": asset.asset_id,
+    }, work["revision"], "drill-assign")
+    active = _authority(service, asset)
+    _require(active["enabled"] and SIGNING_ROLE in active["roles"] and active["can_recover_signature"]
+             and active["signing_denial"] is None and active["visible_work"] == 1, "people_grant_inactive")
+    approve("revoke", {"role": SIGNING_ROLE})
+    return _measure_people(service, asset), active
+
+
+def _people_records(db: sqlite3.Connection) -> dict:
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    return {
+        "staff_work_projection": [dict(row) for row in cursor.execute("SELECT * FROM staff_work_projection ORDER BY tenant")],
+        "people_command": [dict(row) for row in cursor.execute("SELECT * FROM people_command ORDER BY sequence")],
+    }
+
+
+def _measure_people(service: PeopleService, asset: AssetRecord) -> dict:
+    repo = service.repository
+    issued = _principal("analyst-signer")
+    tenant, staff_id = str(issued.tenant_id), str(issued.actor_id)
+    projection = repo.read(tenant)
+    detail = service.get_staff(_principal("hr-supervisor"), staff_id)
+    work, = service.list_work(_principal("research-supervisor")).body["items"]
+    authority = _authority(service, asset)
+    _require(authority["enabled"] and authority["employment"] == "active" and authority["roles"] == ["analyst"]
+             and not authority["can_recover_signature"] and authority["signing_denial"] == "PEOPLE_ROLE_OUT_OF_SCOPE"
+             and not authority["visible_work"], "people_revocation_lost")
+
+    # The command ledger is the immutable audit and receipt store. Reconstruct
+    # the published histories from it without running any command on the copy.
+    with closing(sqlite3.connect(repo.path.as_uri() + "?mode=ro", uri=True)) as db:
+        records = _people_records(db)
+    stored, commands = records["staff_work_projection"], records["people_command"]
+    _require(len(stored) == 1 and stored[0]["tenant"] == tenant
+             and all(row["tenant"] == tenant for row in commands), "people_tenant_mismatch")
+    history = [json.loads(row["body"]) for row in commands if row["event_type"] == "people.change_approved"]
+    assignments = [json.loads(row["body"]) for row in commands if row["event_type"] == "people.work_assign"]
+    _require([row["kind"] for row in history] == ["qualification", "training", "review", "grant", "revoke"]
+             and history == detail.body["history"] and detail.revision == 11
+             and all(row["evidence_id"] == asset.asset_id and row["maker_id"] != row["checker_id"] for row in history)
+             and len(commands) == 11 and len(assignments) == 1, "people_history_mismatch")
+    assignment = assignments[0]
+    _require(assignment["report_version_id"] == work["report_version_id"]
+             and assignment["assignee_id"] == work["assignee_id"] == staff_id
+             and assignment["history"] == work["history"] and work["history"][0]["evidence_id"] == asset.asset_id,
+             "people_work_mismatch")
+    rows = asdict(projection)
+    for item in rows["work"].values():
+        item["recusals"] = sorted(item["recusals"])
+    rows.update({
+        **records, "history": history, "work_history": work["history"], "authority": {staff_id: authority},
+    })
+    return {
+        "counts": {key: len(value) for key, value in rows.items()},
+        "sha256": {key: canonical_hash(value) for key, value in rows.items()},
+        "asset_sha256": asset.sha256, "authority": authority,
+    }
+
+
+def _schema_digest(db: sqlite3.Connection) -> str:
+    # Include indexes and immutability triggers. The repository constructor
+    # creates missing objects, which could otherwise hide an incomplete image.
+    return canonical_hash(db.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
+    ).fetchall())
+
+
+def _backup(source: Path, backup: Path, *, dataset: str = "m10") -> dict:
+    database, evidence = SOURCES[dataset]
+    manifest = {"format_version": FORMAT_VERSION}
     # SqliteRepository uses WAL. A filesystem copy of the main live file could miss commits.
-    with closing(sqlite3.connect((source / DATABASE).as_uri() + "?mode=ro", uri=True)) as live, \
-            closing(sqlite3.connect(backup / DATABASE)) as image:
+    with closing(sqlite3.connect((source / database).as_uri() + "?mode=ro", uri=True)) as live, \
+            closing(sqlite3.connect(backup / database)) as image:
+        if dataset == "people":
+            manifest["schema_sha256"] = _schema_digest(live)
+            manifest["records_sha256"] = canonical_hash(_people_records(live))
         live.backup(image)
-    shutil.copyfile(source / EVIDENCE, backup / EVIDENCE)
-    hashes = {name: sha256((backup / name).read_bytes()).hexdigest() for name in (DATABASE, EVIDENCE)}
-    manifest = {"format_version": FORMAT_VERSION, "sha256": hashes}
+    # Evidence is a byte-for-byte copy. Pin the original before copying it.
+    manifest["sha256"] = {
+        database: sha256((backup / database).read_bytes()).hexdigest(),
+        evidence: sha256((source / evidence).read_bytes()).hexdigest(),
+    }
+    shutil.copyfile(source / evidence, backup / evidence)
     (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
 
 
-def _damage(backup: Path, fault: str) -> None:
+def _damage(backup: Path, fault: str, *, dataset: str = "m10") -> None:
     if fault == "incompatible-version":
         path = backup / "manifest.json"
         manifest = json.loads(path.read_text(encoding="utf-8"))
         manifest["format_version"] += 1
         path.write_text(json.dumps(manifest), encoding="utf-8")
     else:
-        path = backup / (DATABASE if fault.endswith("-db") else EVIDENCE)
+        database, evidence = SOURCES[dataset]
+        path = backup / (database if fault.endswith("-db") else evidence)
         if fault.startswith("missing-"):
             path.unlink()
         else:
             path.write_bytes(b"damaged")
 
 
-def _restore(backup: Path, target: Path, trusted: dict):
+def _restore(backup: Path, target: Path, trusted: dict, *, dataset: str = "m10"):
+    database, evidence = SOURCES[dataset]
     try:
         manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError) as error:
@@ -189,23 +354,28 @@ def _restore(backup: Path, target: Path, trusted: dict):
     # JSON true and 1.0 compare equal to 1 in Python but are not format IDs.
     version = manifest.get("format_version") if isinstance(manifest, dict) else None
     _require(type(version) is int and version == FORMAT_VERSION, "incompatible_version")
-    _require(manifest == trusted, "manifest_mismatch")
+    _require(manifest == trusted and set(manifest["sha256"]) == {database, evidence}, "manifest_mismatch")
     # M10 decodes pickle. Only open a fresh copy pinned to THIS run, even if
     # a damaged backup supplies a new, internally consistent manifest.
-    for name in (DATABASE, EVIDENCE):
+    for name in (database, evidence):
         path = target / name
         try:
             shutil.copyfile(backup / name, path)
         except FileNotFoundError as error:
             raise DrillError(f"missing:{name}") from error
         _require(sha256(path.read_bytes()).hexdigest() == trusted["sha256"][name], f"corrupt:{name}")
-    with closing(sqlite3.connect((target / DATABASE).as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect((target / database).as_uri() + "?mode=ro", uri=True)) as db:
         _require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "sqlite_integrity")
+        if dataset == "people":
+            _require(_schema_digest(db) == trusted.get("schema_sha256"), "incompatible_people_schema")
+            _require(canonical_hash(_people_records(db)) == trusted.get("records_sha256"), "people_records_mismatch")
     world = SyntheticWorld()
-    record = json.loads((target / EVIDENCE).read_text(encoding="utf-8"))
+    record = json.loads((target / evidence).read_text(encoding="utf-8"))
     digest = record.pop("sha256")
     asset = world.register_asset(**record)
     _require(asset.sha256 == digest, "asset_digest")
+    if dataset == "people":
+        return _people_service(target, world, asset), asset
     return _service(target, world), asset
 
 
@@ -263,55 +433,70 @@ def _elapsed_ms(start: float) -> float:
     return round((perf_counter() - start) * 1000, 3)
 
 
-def run_drill(fault: str | None = None) -> dict:
+def run_drill(fault: str | None = None, *, source: str = "m10") -> dict:
     """No environment-configured database, import directory or external provider."""
     _require(fault is None or fault in FAULTS, "invalid_fault")
-    bus = DrillBus()
+    _require(source in SOURCES, "invalid_source")
     with TemporaryDirectory(prefix="ux5-backup-") as archive:
         backup = Path(archive)
-        with TemporaryDirectory(prefix="ux5-source-") as source:
-            before, batch, offer = _seed(Path(source), bus)
+        with TemporaryDirectory(prefix="ux5-source-") as live:
+            if source == "people":
+                before, active = _seed_people(Path(live))
+            else:
+                bus = DrillBus()
+                before, batch, offer = _seed(Path(live), bus)
             point = wire_time(utc_now())
             start = perf_counter()
-            trusted = _backup(Path(source), backup)
+            trusted = _backup(Path(live), backup, dataset=source)
             backup_ms = _elapsed_ms(start)
         # The live directory has been removed. Never seed the destination.
         if fault:
-            _damage(backup, fault)
+            _damage(backup, fault, dataset=source)
         start = perf_counter()
         with TemporaryDirectory(prefix="ux5-restore-") as fresh:
-            service, asset = _restore(backup, Path(fresh), trusted)
-            restored = _measure(service.repository.snapshot(), asset, bus)
+            service, asset = _restore(backup, Path(fresh), trusted, dataset=source)
+            if source == "people":
+                restored = _measure_people(service, asset)
+            else:
+                restored = _measure(service.repository.snapshot(), asset, bus)
             _require(restored == before, "restored_state_mismatch")
             restore_ms = _elapsed_ms(start)
-            duplicates = _replay(service, bus, batch, offer)
-            replayed = _measure(service.repository.snapshot(), asset, bus)
-            _require(replayed == before, "replay_changed_state")
-            rejected = _isolation(service, offer.data["opportunity"]["id"])
-            _require(bus.calls == before["fake_publish_calls"], "extra_publish")
+            if source == "people":
+                extra = {"scope": "synthetic People SQLite", "before_revoke": active,
+                         "commands_added": restored["counts"]["people_command"] - before["counts"]["people_command"]}
+            else:
+                duplicates = _replay(service, bus, batch, offer)
+                replayed = _measure(service.repository.snapshot(), asset, bus)
+                _require(replayed == before, "replay_changed_state")
+                rejected = _isolation(service, offer.data["opportunity"]["id"])
+                _require(bus.calls == before["fake_publish_calls"], "extra_publish")
+                extra = {"scope": "synthetic M10 SQLite + LocalEventBus", "after_replay": replayed,
+                         "duplicate_inbox": duplicates, "rejections": rejected}
     return {
-        "scope": "synthetic M10 SQLite + LocalEventBus", "recovery_point_utc": point,
+        "source": source, "recovery_point_utc": point,
         "backup_ms": backup_ms, "restore_and_verify_ms": restore_ms, "backup": trusted,
-        "before": before, "restored": restored, "after_replay": replayed,
-        "duplicate_inbox": duplicates, "rejections": rejected,
+        "before": before, "restored": restored, **extra,
     }
 
 
 def main(args: list[str]) -> int:
-    usage = "python3 scripts/recovery_drill.py [--fault " + "|".join(FAULTS) + "]"
+    usage = f"python3 scripts/recovery_drill.py [--source {'|'.join(SOURCES)}] [--fault {'|'.join(FAULTS)}]"
     if args == ["--help"]:
         print(usage)
         return 0
-    if args and not (len(args) == 2 and args[0] == "--fault" and args[1] in FAULTS):
+    choices = {"--source": SOURCES, "--fault": FAULTS}
+    options = dict(zip(args[::2], args[1::2]))
+    if len(options) * 2 != len(args) or any(value not in choices.get(key, ()) for key, value in options.items()):
         print(usage, file=sys.stderr)
         return 2
     start = perf_counter()
-    report = {"started_utc": wire_time(utc_now()), "fault": args[1] if args else None}
+    report = {"started_utc": wire_time(utc_now()), "source": options.get("--source", "m10"),
+              "fault": options.get("--fault")}
     try:
-        report.update(run_drill(report["fault"]), status="passed")
+        report.update(run_drill(report["fault"], source=report["source"]), status="passed")
     except DrillError as error:
         report.update(status="failed", reason=str(error))
-    except (OSError, ValueError, sqlite3.Error, DomainError) as error:
+    except (OSError, ValueError, sqlite3.Error, DomainError, PlatformError) as error:
         report.update(status="failed", reason=type(error).__name__)
     print(json.dumps({**report, "elapsed_ms": _elapsed_ms(start)}, sort_keys=True))
     return int(report["status"] != "passed")
