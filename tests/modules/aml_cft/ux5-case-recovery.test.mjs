@@ -936,3 +936,118 @@ for (const review of [false, true]) {
     assert.equal(ui.evidencePosts().length, 1);
   });
 }
+
+function partialCase(snapshot, omitted) {
+  const value = { ...snapshot, restricted_evidence_ids: ["restricted-ref"] };
+  for (const key of omitted) delete value[key];
+  return value;
+}
+
+const details = ["actions", "screenings", "third_party_payments", "evidence_previews"];
+for (const review of [false, true]) {
+  const original = review ? 4 : 3;
+  const snapshot = version => baseCase("case-1", { version, state: review ? "escalated" : "open",
+    allowed_actions: [review ? "decide_aml_case" : "add_aml_case_action"],
+    restricted_evidence_ids: ["restricted-ref"], evidence_previews: [{ asset_id: "restricted-ref", text: "舊預覽" }] });
+  const send = async ui => {
+    await until(() => ui.find("input"));
+    if (!review) ui.chooseInvestigation("escalate");
+    ui.fillReason("合成案件理由");
+    ui.button(review ? "退回補正" : "送出調查作業").click();
+  };
+  for (const omitted of [...details.map(key => [key]), [...details, "policy_status"]]) {
+    test(`partial GET during unknown and confirmed, review=${review}, omit=${omitted}`, async t => {
+      let reads = 0;
+      const commands = [];
+      const ui = await mount(t, req => {
+        if (req.method === "GET") {
+          reads++;
+          if (reads === 2 || reads === 4) return Response.json(partialCase(snapshot(reads === 2 ? 6 : 7), omitted));
+          return Response.json(snapshot([0, original, 0, 6, 0, 6, 7][reads]));
+        }
+        commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+        if (commands.length === 1) throw new TypeError("lost after commit");
+        return Response.json(review ? { version: 10 } : partialCase(snapshot(4), details),
+          { headers: { "Idempotency-Replayed": "true" } });
+      }, { as: review ? "supervisor" : "officer" });
+      await send(ui);
+      await until(() => ui.button("查原案件"));
+      ui.button("查原案件").click();
+      await until(() => !ui.main() || ui.text().includes("明細不完整"));
+      assert.ok(ui.main());
+      assert.doesNotMatch(ui.text(), /舊預覽|restricted-ref|目前沒有調查/);
+      assert.ok(!ui.find("input") && !ui.button("重送原請求"));
+      ui.button("查原案件").click();
+      await until(() => ui.button("重送原請求"));
+      ui.button("重送原請求").click();
+      await until(() => ui.text().includes("作業已記錄") && ui.text().includes("明細不完整"));
+      assert.ok(!ui.button("重送原請求") && !ui.find("input"));
+      ui.button("重試").click();
+      await until(() => ui.text().includes("尚未讀到"));
+      assert.ok(!ui.find("input"));
+      ui.button("重試").click();
+      await until(() => ui.find("input") && !ui.find("input").disabled);
+      assert.match(ui.text(), /版本 7/);
+      assert.deepEqual(commands, [commands[0], commands[0]]);
+      assert.equal(ui.evidencePosts().length, 1);
+    });
+  }
+
+  for (const route of ["manual", "mount", "wrong-case", "wrong-tenant", "late"]) {
+    test(`partial GET conflict floor, review=${review}, route=${route}`, async t => {
+      const late = Promise.withResolvers();
+      const trusted = route === "manual" || route === "mount";
+      let reads = 0;
+      const versions = [];
+      const ui = await mount(t, req => {
+        if (req.url === path("case-2")) return Response.json(baseCase("case-2"));
+        if (req.method === "POST") {
+          versions.push(req.headers.get("If-Match"));
+          return versionConflict(original + 1);
+        }
+        if (++reads === 2) {
+          const partial = partialCase(snapshot(6), ["actions"]);
+          if (route === "wrong-case") partial.id = "other";
+          if (route === "wrong-tenant") partial.tenant_id = "other";
+          return route === "late" ? late.promise : Response.json(partial);
+        }
+        return Response.json(snapshot(reads === 1 ? original : reads === 3 || !trusted ? original + 1 : 6));
+      }, { as: review ? "supervisor" : "officer" });
+      await send(ui);
+      const reload = () => ui.button("重載並檢視差異") ?? ui.button("重試");
+      await until(reload);
+      if (route !== "mount") reload().click();
+      if (trusted) {
+        if (route === "mount") {
+          ui.window.location.hash = "/aml/cases/case-2";
+          await until(() => ui.text().includes("案件 case-2"));
+          ui.window.location.hash = "/aml/cases/case-1";
+        }
+        await until(() => reads === 2 && reload() && !reload().disabled);
+        assert.doesNotMatch(ui.text(), /舊預覽|restricted-ref/);
+        reload().click();
+        await until(() => ui.text().includes("尚未取得") || ui.button("確認差異並使用新版"));
+        assert.ok(!ui.button("確認差異並使用新版") && !ui.find("input"));
+        assert.match(ui.text(), /目前版本：6/);
+        reload().click();
+      } else {
+        if (route === "late") await until(() => reads === 2);
+        else await until(() => ui.text().includes("無權限"));
+        await returnToCase(ui);
+        if (route === "late") {
+          late.resolve(Response.json(partialCase(snapshot(6), ["actions"])));
+          await delay(20);
+          await returnToCase(ui);
+        }
+      }
+      await until(() => ui.button("確認差異並使用新版"));
+      const latest = trusted ? 6 : original + 1;
+      assert.ok(ui.text().includes(`原送出版本 ${original}，目前版本 ${latest}`));
+      assert.equal(ui.evidencePosts().length, 1);
+      ui.button("確認差異並使用新版").click();
+      await send(ui);
+      await until(() => versions.length === 2);
+      assert.deepEqual(versions, [`"${original}"`, `"${latest}"`]);
+    });
+  }
+}
