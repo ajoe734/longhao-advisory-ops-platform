@@ -13,13 +13,14 @@ type Intent<T> = {
   // Only editable text can be restored. Decisions and attachments must be supplied again.
   reapply?: { fields: string[]; allowed: (current: T) => boolean };
 };
+type MaterialOwner = Pick<Material, "id" | "tenant_id" | "created_by">;
 type Attempt<T> = Intent<T> & {
   key: string; sent: string; version?: number; viewed: string;
   kind: "pending" | "unknown" | "changed";
   request?: { body: string; matches: (current: T) => boolean };
   edits: Record<string, string>;
   reference?: string;
-  owner?: Pick<Material, "id" | "tenant_id" | "created_by">;
+  owner?: MaterialOwner;
 };
 type Result<T> = { saved: T; message: string } | { denied: true };
 
@@ -37,12 +38,12 @@ function slotFor<T>(api: ComplianceApi, resource: string): Slot<T> {
 }
 
 export type Commands<T> = {
-  slot: Slot<T>; api: ComplianceApi; current?: T; attempt?: Attempt<T>;
+  slot: Slot<T>; api: ComplianceApi; resource: string; current?: T; attempt?: Attempt<T>;
   begin: () => void;
   conflictForm: RefObject<HTMLFormElement | null>;
 };
 
-function validRecord(view: RecordView, path: string, owner?: Attempt<RecordView>["owner"]) {
+function validRecord(view: RecordView, path: string, owner?: MaterialOwner) {
   if (!Number.isSafeInteger(view.version) || view.version < 1 || !Array.isArray(view.allowed_actions)) return false;
   if (path === "/policies") return "lines" in view && Array.isArray(view.lines) && Array.isArray(view.service_gates?.items);
   return "id" in view && !!view.id && (path === "/materials" || path === `/materials/${view.id}`)
@@ -63,11 +64,14 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   const [notice, setNotice] = useState("");
   const [last, setLast] = useState("尚未查詢");
   const [reading, setReading] = useState(!create);
-  const [tick, setTick] = useState(0);
-  const [lookup, setLookup] = useState<string>();
+  const [read, setRead] = useState(() => create ? undefined : { path: resource });
   const reload = () => {
-    setLookup(options.createLookup);
-    setCurrent(undefined); setError(""); setNotice(""); setReading(true); setTick(n => n + 1);
+    const path = create ? options.createLookup : resource;
+    if (!path) {
+      setError("請先從素材清單選擇要核對的原筆。");
+      return;
+    }
+    setCurrent(undefined); setError(""); setNotice(""); setReading(true); setRead({ path });
   };
   const restrict = () => {
     setCurrent(undefined); setRestricted(true); setNotice(""); setError("");
@@ -88,14 +92,9 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
   });
 
   useEffect(() => {
-    if (create && !tick) return;
+    if (!read) return;
     const abort = new AbortController();
-    const path = create ? lookup : resource;
-    if (!path) {
-      setReading(false);
-      setError("請先從素材清單選擇要核對的原筆。");
-      return;
-    }
+    const { path } = read;
     const original = slot.attempt;
     api.get<T>(path, abort.signal).then(next => {
       if (abort.signal.aborted || original !== slot.attempt) return;
@@ -104,14 +103,14 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
       if (original?.kind === "unknown" && next.version > (original.version ?? 0) && original.request?.matches(next)) {
         delete slot.attempt;
         setAttempt(undefined);
-        setNotice("已查到相符的原筆紀錄，請核對版本與證據。");
+        setNotice(`${original.label}已查到相符的原筆紀錄，請核對版本與證據。`);
         options.onSaved?.(next);
       }
       if (!create) setCurrent(next);
     }).catch((failure: unknown) => {
-      if (abort.signal.aborted || original !== slot.attempt) return;
+      if (abort.signal.aborted) return;
       if (denied(failure)) restrict();
-      else setError(failure instanceof ComplianceError ? failure.message : "無法取得原筆，請重新查詢。");
+      else if (original === slot.attempt) setError(failure instanceof ComplianceError ? failure.message : "無法取得原筆，請重新查詢。");
     }).finally(() => {
       if (!abort.signal.aborted) {
         setReading(false);
@@ -119,9 +118,12 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
       }
     });
     return () => abort.abort();
-  }, [api, resource, tick, lookup]);
+  }, [api, read, slot]);
 
-  const commands: Commands<T> = { api, slot, current, attempt, conflictForm, begin: () => { setNotice(""); setLast("尚未查詢"); } };
+  const commands: Commands<T> = {
+    api, slot, resource, current, attempt, conflictForm,
+    begin: () => { setNotice(""); setLast("尚未查詢"); },
+  };
   const panel = restricted ? <StatePanel kind="denied" reference="COMPLIANCE_ACCESS" /> : <>
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error}</p>}
@@ -138,7 +140,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
         : <p role="alert">版本衝突，尚未取得新版。<button type="button" onClick={reload}>查詢原筆</button></p>
     )}
   </>;
-  return { current, commands, panel, reload };
+  return { current: restricted ? undefined : current, commands, panel, reload };
 }
 
 function Conflict<T extends RecordView>({ attempt, current, conflictForm, finish }: {
@@ -181,7 +183,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
     const data = new FormData(event.currentTarget);
     const original: Attempt<T> = {
       ...intent, kind: "pending", key: idempotencyKey("uc18"), version: current?.version,
-      sent: new Date().toISOString(), viewed: current ? intent.describe(current) : "新增",
+      sent: "", viewed: current ? intent.describe(current) : "新增",
       owner: current && "id" in current
         ? { id: current.id, tenant_id: current.tenant_id, created_by: current.created_by } : undefined,
       edits: Object.fromEntries((intent.reapply?.fields ?? []).map(name => [name, value(data, name)])),
@@ -199,10 +201,10 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
         return;
       }
       const body = JSON.stringify(prepared.body);
+      original.sent = new Date().toISOString();
       original.request = { body, matches: prepared.matches };
       const saved = await api.post<T>(intent.path, body, original.key, original.version);
-      const resource = current && "id" in current ? `/materials/${current.id}` : current ? "/policies" : "/materials";
-      if (!validRecord(saved, resource, original.owner) || saved.version !== (original.version ?? 0) + 1
+      if (!validRecord(saved, commands.resource, original.owner) || saved.version !== (original.version ?? 0) + 1
           || !prepared.matches(saved)) throw new Error();
       delete slot.attempt;
       slot.notify?.({ saved, message: complete });
@@ -223,7 +225,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
   };
   const compared = attempt?.kind === "changed" && attempt.path === intent.path && attempt.subject === intent.subject;
   return <form onSubmit={run} className="compliance-form" ref={compared ? commands.conflictForm : undefined}>
-    <fieldset disabled={!!attempt}>{children}<button type="submit">{intent.label}</button></fieldset>
+    <fieldset disabled={!!attempt}>{children}<button type="submit" disabled={!!attempt}>{intent.label}</button></fieldset>
     {error && <p role="alert">{error}</p>}
   </form>;
 }

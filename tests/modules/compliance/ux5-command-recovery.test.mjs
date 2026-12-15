@@ -348,3 +348,96 @@ test("definite rejection and failed attachment do not create an unknown business
   assert.notEqual(posts[0].key, posts[1].key);
   assert.equal(uploads.length, 3);
 });
+
+test("draft creation without returned ID checks only the selected authorized original, then rechecks revisions", async t => {
+  const { model, submit, button, posts, click, text, find, uploads } = await mount(t, { roles: ["marketing"], skipOpen: true });
+  const first = { ...revision, created_by: "operator", content_evidence: evidence(1), state: "draft", submitted_at: null };
+  const draft = { ...material, version: 1, created_by: "operator", versions: [first],
+    allowed_actions: ["revise_compliance_material", "submit_compliance_material"] };
+  const input = { title: first.title, purpose: first.purpose, audience: first.audience, channel: first.channel,
+    service_scope: first.service_scope, content: first.content, source_ref: first.source_ref };
+  await click("新增素材");
+  await until(() => button("建立素材草稿"));
+  submit("建立素材草稿", input);
+  await until(() => button("查詢原筆"));
+  assert.equal(posts[0].version, null);
+  assert.equal(posts[0].route, "/materials");
+  await click("關閉新增表單");
+  await click("重新載入");
+  await until(() => button("查詢原筆"));
+  await click("查詢原筆");
+  await until(() => text().includes("請先從素材清單選擇"));
+  model[path] = { ...draft, versions: [{ ...first, content_evidence: evidence(9) }] };
+  await click(/^合成素材/);
+  await until(() => button("送審 v1"));
+  await click("查詢原筆");
+  await until(() => !text().includes("請先從素材清單選擇") && button("查詢原筆"));
+  assert.ok(text().includes(posts[0].key));
+  model[path] = draft;
+  await click("查詢原筆");
+  await until(() => text().includes("已查到相符") && text().includes("asset-1"));
+  find("details:has(form)").open = true;
+  submit("建立補正版", { ...input, content: "新版" });
+  await until(() => button("查詢原筆"));
+  assert.equal(posts[1].version, '"1"');
+  assert.equal(posts[1].route, path + "/versions");
+  assert.notEqual(posts[1].key, posts[0].key);
+  assert.equal(posts[1].body.content_asset_id, "asset-2");
+  const revised = { ...first, revision: 2, revision_sha256: "d".repeat(64), content: "新版", content_evidence: evidence(2) };
+  model[path] = { ...draft, version: 2, versions: [{ ...first, state: "superseded" }, revised] };
+  await click("查詢原筆");
+  await until(() => button("送審 v2") && !button("查詢原筆"));
+  await click("送審 v2");
+  await until(() => button("查詢原筆"));
+  assert.equal(posts[2].version, '"2"');
+  assert.deepEqual(posts[2].body, { revision: 2, revision_sha256: revised.revision_sha256 });
+  assert.equal(uploads.length, 2);
+  const sent = { ...revised, state: "submitted" };
+  model[path] = { ...model[path], version: 3, allowed_actions: [], versions: [first, sent] };
+  await click("查詢原筆");
+  await until(() => !button("送審 v2") && button("查詢原筆"));
+  assert.ok(text().includes(posts[2].key));
+  sent.submitted_at = "2026-12-15T04:00:00Z";
+  await click("查詢原筆");
+  await until(() => !button("查詢原筆") && text().includes(sent.submitted_at));
+  assert.equal(posts.length, 3);
+});
+
+test("an in-flight decision stays with its material across navigation, even for identical inputs", async t => {
+  const lost = Promise.withResolvers();
+  const { posts, uploads, click, submit, button, text } = await mount(t, {
+    "/materials": { items: ["m1", "m2"].map(id => ({ id, title: "合成素材" + id, state: "submitted", latest_revision: 1 })) },
+    "/materials/m2": { ...material, id: "m2", versions: [{ ...revision, title: "合成第二筆" }] },
+    post: req => req.route.startsWith(path + "/") ? lost.promise : failure(422),
+  });
+  submit("提交覆核決定", fields);
+  await until(() => posts.length === 1);
+  await click(/^合成素材m2/);
+  await until(() => text().includes("合成第二筆"));
+  lost.reject(new TypeError("response lost"));
+  await delay(20);
+  assert.equal(button("查詢原筆"), undefined);
+  submit("提交覆核決定", fields);
+  await until(() => text().includes("ref-422"));
+  assert.equal(posts[1].route, "/materials/m2/decisions");
+  assert.notEqual(posts[0].key, posts[1].key);
+  await click(/^合成素材m1/);
+  await until(() => button("查詢原筆"));
+  assert.ok(text().includes(posts[0].key));
+  assert.equal(uploads.length, 2);
+});
+
+test("switching identity during an evidence upload cannot start the old actor's POST", async t => {
+  const upload = Promise.withResolvers();
+  const { window, submit, find, posts, uploads, text } = await mount(t, { upload: () => upload.promise });
+  submit("提交覆核決定", fields);
+  await until(() => uploads.length === 1);
+  const select = find(".identity select");
+  select.value = "other";
+  select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await until(() => text().includes("無權"));
+  upload.resolve(Response.json(evidence(1), { status: 201 }));
+  await delay(20);
+  assert.equal(posts.length, 0);
+  assert.doesNotMatch(text(), /合成內文|第一次附件|合成依據/);
+});

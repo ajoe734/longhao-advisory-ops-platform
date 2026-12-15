@@ -26,19 +26,20 @@ function Draft({ commands }: { commands: Commands<Material> }) {
     reapply={{ fields: ["title", "source_ref", "content"], allowed: next =>
       !!row && sameRevision(next.versions.at(-1), row) && next.allowed_actions.includes("revise_compliance_material") }}
     prepare={async data => {
-    const title = value(data, "title");
-    const asset = await api.evidence(title, value(data, "content"));
-    const body = {
-      title, content_asset_id: asset.asset_id, purpose: value(data, "purpose"), audience: value(data, "audience"),
-      channel: value(data, "channel"), service_scope: value(data, "service_scope"), source_ref: value(data, "source_ref"),
-    };
-    return { body, matches: next => {
-      const saved = next.versions[row?.revision ?? 0];
-      return !!saved && saved.revision === (row?.revision ?? 0) + 1 && saved.created_by === next.created_by
-        && saved.title === title && saved.content === value(data, "content") && sameEvidence(saved.content_evidence, asset)
-        && saved.purpose === body.purpose && saved.audience === body.audience && saved.channel === body.channel
-        && saved.service_scope === body.service_scope && saved.source_ref === body.source_ref;
-    } };
+      const title = value(data, "title");
+      const content = value(data, "content");
+      const asset = await api.evidence(title, content);
+      const body = {
+        title, content_asset_id: asset.asset_id, purpose: value(data, "purpose"), audience: value(data, "audience"),
+        channel: value(data, "channel"), service_scope: value(data, "service_scope"), source_ref: value(data, "source_ref"),
+      };
+      return { body, matches: next => {
+        const saved = next.versions[row?.revision ?? 0];
+        return !!saved && saved.revision === (row?.revision ?? 0) + 1 && saved.created_by === next.created_by
+          && saved.title === title && saved.content === content && sameEvidence(saved.content_evidence, asset)
+          && saved.purpose === body.purpose && saved.audience === body.audience && saved.channel === body.channel
+          && saved.service_scope === body.service_scope && saved.source_ref === body.source_ref;
+      } };
   }}>
     <Text name="title" label="素材名稱" initial={row?.title} />
     <Choices name="purpose" label="用途" options={purposes} initial={row?.purpose} />
@@ -67,14 +68,14 @@ function MaterialDetail({ commands, material, canCreate }: {
       reapply={{ fields: ["reason"], allowed: next => next.allowed_actions.includes(action)
         && sameRevision(withdraw ? active(next) : next.versions.at(-1), row) }}
       prepare={async data => {
-      const evidence = await api.evidence(`素材 v${row.revision} 覆核`, value(data, "evidence"));
-      const body = { ...target(row), decision: withdraw ? "withdraw" : value(data, "decision"),
-        reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
-      return { body, matches: next => {
-        const saved = next.versions[row.revision - 1];
-        return !!saved && sameRevision(saved, row) && saved.decisions.slice(row.decisions.length).some(record =>
-          record.decision === body.decision && record.reason === body.reason && sameEvidence(record.evidence, evidence));
-      } };
+        const evidence = await api.evidence(`素材 v${row.revision} 覆核`, value(data, "evidence"));
+        const body = { ...target(row), decision: withdraw ? "withdraw" : value(data, "decision"),
+          reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
+        return { body, matches: next => {
+          const saved = next.versions[row.revision - 1];
+          return !!saved && sameRevision(saved, row) && saved.decisions.slice(row.decisions.length).some(record =>
+            !!record.actor_id && record.actor_id !== saved.created_by && record.decision === body.decision && record.reason === body.reason && sameEvidence(record.evidence, evidence));
+        } };
     }}>
       {!withdraw && <Choices name="decision" label="覆核結果" options={{ return: "退回補正", approve: "核准合成使用" }} />}
       <Notes name="reason" label={withdraw ? "撤回原因" : "核准依據或退修要求"} />
@@ -115,16 +116,16 @@ function MaterialDetail({ commands, material, canCreate }: {
         reapply={{ fields: ["placement", "cost", "opportunities", "conversions"], allowed: next =>
           next.allowed_actions.includes("record_compliance_material_use") && sameRevision(active(next), effective) }}
         prepare={async data => {
-        const placement = value(data, "placement");
-        const evidence = await api.evidence(`素材使用：${placement}`, value(data, "evidence"));
-        const body = { ...target(effective), purpose: effective.purpose, audience: effective.audience, channel: effective.channel,
-          placement_ref: placement, evidence_asset_id: evidence.asset_id, cost_twd_cents: Number(value(data, "cost")),
-          opportunities: Number(value(data, "opportunities")), conversions: Number(value(data, "conversions")) };
-        return { body, matches: next => next.uses.slice(material.uses.length).some(use =>
-          use.revision === body.revision && use.revision_sha256 === body.revision_sha256 && use.purpose === body.purpose
-          && use.audience === body.audience && use.channel === body.channel && use.source_ref === effective.source_ref
-          && use.placement_ref === placement && sameEvidence(use.evidence, evidence) && use.cost_twd_cents === body.cost_twd_cents
-          && use.opportunities === body.opportunities && use.conversions === body.conversions) };
+          const placement = value(data, "placement");
+          const evidence = await api.evidence(`素材使用：${placement}`, value(data, "evidence"));
+          const body = { ...target(effective), purpose: effective.purpose, audience: effective.audience, channel: effective.channel,
+            placement_ref: placement, evidence_asset_id: evidence.asset_id, cost_twd_cents: Number(value(data, "cost")),
+            opportunities: Number(value(data, "opportunities")), conversions: Number(value(data, "conversions")) };
+          return { body, matches: next => next.uses.slice(material.uses.length).some(use =>
+            !!use.actor_id && use.mode === "synthetic" && use.revision === body.revision && use.revision_sha256 === body.revision_sha256 && use.purpose === body.purpose
+            && use.audience === body.audience && use.channel === body.channel && use.source_ref === effective.source_ref
+            && use.placement_ref === placement && sameEvidence(use.evidence, evidence) && use.cost_twd_cents === body.cost_twd_cents
+            && use.opportunities === body.opportunities && use.conversions === body.conversions) };
       }}>
         <p>{purposes[effective.purpose]}／{audiences[effective.audience]}／{channels[effective.channel]} · {effective.source_ref}</p>
         <Text name="placement" label="使用位置／活動場次識別碼" />

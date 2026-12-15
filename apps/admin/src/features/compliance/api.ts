@@ -99,10 +99,12 @@ export class ComplianceApi {
     }).then(unpack<T>);
   }
 
-  evidence(label: string, content: string) {
-    return this.fetcher("/internal/platform/world/assets", {
+  async evidence(label: string, content: string) {
+    const asset = await this.fetcher("/internal/platform/world/assets", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ label, classification: "internal", content }),
     }).then(unpack<Evidence>);
+    if (!asset.asset_id || !asset.sha256) throw new Error("COMPLIANCE_EVIDENCE_UNAVAILABLE");
+    return asset;
   }
 }

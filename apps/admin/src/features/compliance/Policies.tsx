@@ -17,13 +17,19 @@ function DocumentLine({ commands, board, line, actorId }: {
     const row = versions(view)?.at(-1);
     return row ? `v${row.revision} · ${states[row.state]} · ${row.change_summary} · ${row.revision_sha256}` : "無版本";
   };
-  const canPropose = (view: PolicyBoard) => !!versions(view) && versions(view)?.at(-1)?.state !== "submitted"
-    && view.allowed_actions.includes("propose_compliance_policy");
+  const canPropose = (view: PolicyBoard) => {
+    const rows = versions(view);
+    return !!actorId && !!rows && rows.at(-1)?.state !== "submitted" && view.allowed_actions.includes("propose_compliance_policy");
+  };
   const canDecide = (view: PolicyBoard) => {
     const row = versions(view)?.at(-1);
-    return row?.state === "submitted" && row.created_by !== actorId && view.allowed_actions.includes("decide_compliance_policy");
+    return !!actorId && row?.state === "submitted" && row.created_by !== actorId && view.allowed_actions.includes("decide_compliance_policy");
   };
   const selector = { service_scope: line.service_scope, document: line.document };
+  const sameVersion = (view: PolicyBoard) => {
+    const row = versions(view)?.at(-1);
+    return row?.revision === latest?.revision && row?.revision_sha256 === latest?.revision_sha256;
+  };
   return <details>
     <summary>{documents[line.document]} · {latest ? `v${latest.revision} ${states[latest.state]}` : "待提出版本"} · 公司核定 {line.company_status}</summary>
     <dl><dt>基準</dt><dd>{line.baseline_source}</dd><dt>待核定差異</dt><dd>{line.gap}</dd>
@@ -44,26 +50,27 @@ function DocumentLine({ commands, board, line, actorId }: {
       <ActionForm commands={commands} label="建立制度版本並送審" complete="已送交法遵主管。"
         subject={subject} describe={describe} path="/policies/versions"
         reapply={{ fields: ["summary", "applicability", "impact", "filing_note"], allowed: next =>
-          canPropose(next) && versions(next)?.at(-1)?.revision_sha256 === latest?.revision_sha256 }}
+          canPropose(next) && sameVersion(next) }}
         prepare={async data => {
-        const filename = documents[line.document];
-        const filingContent = value(data, "filing");
-        const [document, training, filing] = await Promise.all([
-          api.evidence(`${filename}修訂`, value(data, "document")),
-          api.evidence(`${filename}訓練`, value(data, "training")),
-          filingContent ? api.evidence(`${filename}送件回執`, filingContent) : Promise.resolve(null),
-        ]);
-        const body = { ...selector, change_summary: value(data, "summary"), applicability: value(data, "applicability"),
-          system_impact: value(data, "impact"), filing_note: value(data, "filing_note"), document_asset_id: document.asset_id,
-          training_asset_id: training.asset_id, filing_receipt_asset_id: filing?.asset_id ?? null };
-        return { body, matches: next => {
-          const row = versions(next)?.[line.versions.length];
-          return !!row && row.revision === line.versions.length + 1 && row.created_by === actorId
-            && row.change_summary === body.change_summary && row.applicability === body.applicability
-            && row.system_impact === body.system_impact && row.filing_note === body.filing_note
-            && sameEvidence(row.document_evidence, document) && sameEvidence(row.training_evidence, training)
-            && (filing ? !!row.filing_receipt && sameEvidence(row.filing_receipt, filing) : row.filing_receipt === null);
-        } };
+          const filename = documents[line.document];
+          const filingContent = value(data, "filing");
+          const [document, training, filing] = await Promise.all([
+            api.evidence(`${filename}修訂`, value(data, "document")),
+            api.evidence(`${filename}訓練`, value(data, "training")),
+            filingContent ? api.evidence(`${filename}送件回執`, filingContent) : Promise.resolve(null),
+          ]);
+          const body = { ...selector, change_summary: value(data, "summary"), applicability: value(data, "applicability"),
+            system_impact: value(data, "impact"), filing_note: value(data, "filing_note"), document_asset_id: document.asset_id,
+            training_asset_id: training.asset_id, filing_receipt_asset_id: filing?.asset_id ?? null };
+          return { body, matches: next => {
+            const row = versions(next)?.[line.versions.length];
+            return !!row && row.document === line.document && row.service_scope === line.service_scope
+              && row.revision === line.versions.length + 1 && row.created_by === actorId
+              && row.change_summary === body.change_summary && row.applicability === body.applicability
+              && row.system_impact === body.system_impact && row.filing_note === body.filing_note
+              && sameEvidence(row.document_evidence, document) && sameEvidence(row.training_evidence, training)
+              && (filing ? !!row.filing_receipt && sameEvidence(row.filing_receipt, filing) : row.filing_receipt === null);
+          } };
       }}>
         <Notes name="summary" label="修訂內容" initial={latest?.change_summary} />
         <Notes name="applicability" label="適用判斷" initial={latest?.applicability} />
@@ -76,19 +83,19 @@ function DocumentLine({ commands, board, line, actorId }: {
     {latest && canDecide(board) &&
       <ActionForm commands={commands} label="提交制度覆核" complete="已保存合成覆核。"
         subject={subject} describe={describe} path="/policies/decisions"
-        reapply={{ fields: ["reason"], allowed: next => canDecide(next)
-          && versions(next)?.at(-1)?.revision_sha256 === latest.revision_sha256 }}
+        reapply={{ fields: ["reason"], allowed: next => canDecide(next) && sameVersion(next) }}
         prepare={async data => {
-        const evidence = await api.evidence(`${documents[line.document]}覆核`, value(data, "evidence"));
-        const body = { ...selector, ...target(latest), decision: value(data, "decision"),
-          reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
-        return { body, matches: next => {
-          const row = versions(next)?.[latest.revision - 1];
-          const record = row?.decision;
-          return !!row && row.revision === latest.revision && row.revision_sha256 === latest.revision_sha256
-            && !!record && record.actor_id === actorId && record.decision === body.decision
-            && record.reason === body.reason && sameEvidence(record.evidence, evidence);
-        } };
+          const evidence = await api.evidence(`${documents[line.document]}覆核`, value(data, "evidence"));
+          const body = { ...selector, ...target(latest), decision: value(data, "decision"),
+            reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
+          return { body, matches: next => {
+            const row = versions(next)?.[latest.revision - 1];
+            const record = row?.decision;
+            return !!row && row.document === line.document && row.service_scope === line.service_scope
+              && row.revision === latest.revision && row.revision_sha256 === latest.revision_sha256
+              && !!record && record.actor_id === actorId && record.decision === body.decision
+              && record.reason === body.reason && sameEvidence(record.evidence, evidence);
+          } };
       }}>
         <Choices name="decision" label="覆核結果" options={{ return: "退回補正", approve: "合成核准" }} />
         <Notes name="reason" label="決定依據或補正要求" />
