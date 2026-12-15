@@ -1,0 +1,75 @@
+# UX5-CATALOG-DEV 型錄審查執行期間防重入
+
+原卡 [UX5-CATALOG](../../../docs/ux-v5/coverage.md) 接回 UC-02-A／B／C 的 S02.1、S02.2 操作列。依據為 [UC_02](../../../docs/ux-v5/text/UC_02.txt)、[S02.1](../../../docs/ux-v5/text/S02_1.txt)、[S02.2](../../../docs/ux-v5/text/S02_2.txt) 與 [States §2.2](../../../docs/ux-v5/text/States.txt)。本卡只驗證同一個已掛載工作區、同一筆審查回呼尚未結束時的互斥。**失聯後安全重送、跨分頁或重新掛載後的去重、外部目錄同步及完整 UX5-CATALOG 均未驗收**。原卡與其候選保持原狀。
+
+- 分支 `codex/ux5-catalog-dev`，基準 `origin/dev` 為 `e30995121f12a34a587e9f1f2928d035939f2f3d`。程式與測試驗證 head 為 `33d9a02590e1eb20244966fd1f93f89b7f9932d9`。含此表的完整提交由 `git rev-parse HEAD` 與任務紀錄核對，獨審、CI 及合併另依實際候選記錄。
+- [CatalogWorkbench.tsx](../../../apps/admin/src/features/catalog/CatalogWorkbench.tsx) 的 `reviewActions.submit` 取代按鈕直接呼叫。依 `tenant_id` 與記錄 `id` 同步鎖定，版本或順序改變不提前解鎖。React 依快照停用同筆全部按鈕並顯示「審查處理中」。只渲染 `allowed_actions`，卸載清空鎖。沿用現有樣式，未增色彩或版面。
+- [PortfolioCatalogScreen.review](../../../apps/admin/src/screens/catalog.tsx) 回傳 Promise，等待提示、證據、[FetchCatalogApi.review](../../../apps/admin/src/features/catalog/api.ts) 與必要的 412 重讀。成功後 `reload()` 排程清單讀取，回呼本身不等待該 GET。錯誤由原畫面處理。元件支援 `void | Promise<void>`，回呼結束或取消不會自行改寫上架狀態。
+- [App](../../../apps/admin/src/App.tsx) 依身分與位置掛載畫面。[M05](../../../apps/api/src/modules/catalog/service.py) 依受信任身分、租戶與記錄狀態產生可用動作。沿用 [review_portfolio_catalog](../../../api/openapi.yaml) 的五個 `ReviewAction`、`If-Match`、`Idempotency-Key` 及原因與證據欄位。無 API、角色、資料模型、migration 或 production 設定變更。未執行 PG、瀏覽器、外部整合或部署。
+
+## 驗收對照
+
+下表編號為 [Node 測試](ux5-review-inflight.test.mjs) 的執行順序。JSDOM 掛載正式元件與 `src/main.tsx`，App 僅替換 HTTP 邊界與輸入提示，保留原控制器、授權標頭、上傳及命令組裝。全部為合成資料。
+
+| 觸發與驗收 | 程式依據 | 舊版重現與修正後結果 | 證據與限制 |
+| --- | --- | --- | --- |
+| 同筆連點 | submit 在呼叫 onReview 前寫入 ref | 基準延遲 Promise 下兩次 click 呼叫 2 次，App 延遲 POST 時也收到 2 筆 review。修後各 1 次 | 1、6、9，核對一次上傳、路徑、授權、版本、鍵及本文 |
+| 同筆互斥 | 同一鎖涵蓋所有可用動作 | 在回呼返回前再點退修、緊接點暫停，只有核准進入回呼。畫面更新後三鍵全停用 | 2、9，沒有新增控制器 |
+| 不同筆並行 | 鎖不依列序或版本 | 甲等待時乙可退修。乙完成重載且換列後，甲仍鎖定至原請求結束 | 2、7，不同 POST 有不同鍵 |
+| 失敗、取消、重載 | 原畫面 ActionError、failedState 與 GET 結果 | 409、上傳 503、取消、讀取 503 後重試 403 均無假核准。成功也要讀回上架狀態才顯示 | 6、8–10，重載只 GET |
+| 舊版提示、撤權及卸載 | 提示限定失敗動作與版本，清理 ref | `3174da7e72fbcfb850b34171364957fd20447402` 仍顯示舊警示。修後例外解鎖，換版或撤權隱藏提示，卸載後遲到的拒絕不影響新工作區 | 3–5、7，未將提示當作重送許可 |
+| 同候選建置、獨審及 CI | 下列命令及任務紀錄 | 前端與既有型錄回歸通過。模組目錄 pytest 無可收集案例 | 待 Supervisor 核對測試路徑，Claude 獨審與同 SHA CI 尚未通過 |
+
+## 重跑與結果
+
+2026-12-15，Node 22.23.5、npm 10.9.9、Python 3.12.3。用 `git archive` 將指定版本的 `apps/admin` 與上述測試 head 的 .mjs 解到同一個空白暫存目錄，依賴由 `createRequire` 從 admin 套件解析。舊版只連到已安裝的 admin 依賴，不移動工作樹。
+
+- 基準執行 `node --test --test-name-pattern='same-turn|App holds' tests/modules/catalog/ux5-review-inflight.test.mjs` 兩例皆為 `2 !== 1`，exit 1。早期測試提交 `78c4a73acdec3b981b78957860b03984a1432551` 的 admin 與基準相同，亦重現兩例。提示舊版用 `--test-name-pattern='rejected callbacks'` 重現，exit 1。
+- 修後在乾淨封存複本執行下列四步均 exit 0。npm 提示 whatwg-encoding 已棄用，Vite 提醒主檔超過 500 kB。
+
+```sh
+npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund --no-package-lock --prefer-offline --fetch-retries=1
+node --test tests/modules/catalog/ux5-review-inflight.test.mjs  # 10/10
+npm run build --prefix apps/admin
+node --test --test-name-pattern=catalog apps/admin/tests/foundation.test.mjs  # 3/3
+```
+
+- 工作樹執行 `node --test --test-reporter=spec apps/admin/tests/foundation.test.mjs` 通過 95/95，含上述三例。執行 `python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_catalog.py qa/test_ux_v5_foundation.py::test_catalog_stale_request_changes_is_still_permitted_after_product_review` 通過 7/7，Starlette 有一則相依套件棄用警告。兩者均 exit 0，無跳過。
+- [CI 模組迴圈](../../../.github/workflows/ci.yml) 對每個目錄各跑一次 pytest。`python3 -m pytest -q -p no:cacheprovider tests/modules/catalog/` 得到 `no tests ran`，exit 5。此卡目前僅允許元件、.mjs、此表。已提請 Supervisor 核對增列 `tests/modules/catalog/test_ux5_review_inflight.py`，未修改工作流程或收集規則。
+
+### M05 同版本互斥補充檢查
+
+以下命令使用既有 TestClient 及正式路由，exit 0。核准成功後三種舊版命令各回 412，原鍵原內容回放只留一次核准。這是伺服器版本檢查，無法推論失聯時前端可安全產生新鍵。此探測不計為 CI 收集到的測試。
+
+```sh
+PYTHONPATH=.:apps/api/src python3 - <<'PY'
+from contextlib import contextmanager
+from uuid import uuid4
+from qa.test_ux_v4_catalog import catalog_snapshot, client, ingest, review
+
+with contextmanager(client.__wrapped__)() as http:
+    received = ingest(http, catalog_snapshot(str(uuid4()), source_version=1), uuid4().hex)
+    assert received.status_code == 202
+    record = received.json()["id"]
+    assert review(http, record, 1, "product-operator", "product_verified", "product").status_code == 200
+    assert review(http, record, 2, "research-supervisor", "research_verified", "research").status_code == 200
+    def decide(action, key):
+        return review(http, record, 3, "compliance-reviewer", action, key)
+
+    approved = decide("compliance_approved", "approve")
+    assert approved.status_code == 200 and approved.headers["Idempotency-Replayed"] == "false"
+    for action in ("compliance_approved", "request_changes", "pause"):
+        stale = decide(action, "new-" + action)
+        assert stale.status_code == 412 and stale.json()["current_version"] == 4
+    replay = decide("compliance_approved", "approve")
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == approved.json()
+    current = http.get(f"/api/v1/catalog/portfolios/{record}",
+                       headers={"Authorization": "Bearer synthetic-compliance-reviewer"})
+    assert current.status_code == 200 and current.headers["ETag"] == '"4"'
+    assert current.json()["listing_state"] == "approved"
+    assert [row["action"] for row in current.json()["reviews"]] == [
+        "product_verified", "research_verified", "compliance_approved"]
+    print("M05: approved 200, stale 412 x3, original key replay 200, one approval at v4")
+PY
+```
