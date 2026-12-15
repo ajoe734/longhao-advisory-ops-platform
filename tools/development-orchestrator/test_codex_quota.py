@@ -11,7 +11,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 from adapters.base import DeliveryRequest
-from adapters.codex import CodexAdapter
 from control_plane.domain.lane_health import quota_pool_key
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.runtime import codex_quota as quota
@@ -114,12 +113,13 @@ class QuotaTest(unittest.TestCase):
         self.assertFalse(self.blocked())
 
     def test_launch_identity_and_probe_follow_agent_or_provider_preference(self):
-        provider = self.config["providers"]["engine"]
-        provider["model_preference"] = {"lane": "model-a"}
         for source in ("provider", "agent", "provider-default"):
             with self.subTest(source=source):
                 self.state = {}
                 quota._checks.clear()
+                self.config["agents"]["lane"] = {"provider": "engine"}
+                provider = self.config["providers"]["engine"]
+                provider["model_preference"] = {"lane": "model-a"}
                 if source == "agent":
                     self.config["agents"]["lane"]["model_preference"] = "model-a"
                     provider["model_preference"]["lane"] = "ignored"
@@ -139,11 +139,41 @@ class QuotaTest(unittest.TestCase):
                 self.assertFalse(self.blocked("peer"))
                 self.assertEqual([], self.tick())
                 self.assertEqual("model-a", quota._checks[pool][0].model)
-                if source == "agent":
-                    self.config["agents"]["lane"]["model_preference"] = "model-b"
-                    self.job.set_result(True)
-                    self.assertEqual([], self.tick())
-                    self.assertFalse(self.blocked())
+
+    def test_preference_change_during_probe_retains_the_old_pool(self):
+        self.state = {}
+        lane = self.config["agents"]["lane"]
+        lane["model_preference"] = "model-a"
+        self.fail_worker(self.start_codex())
+        self.assertEqual([], self.tick())
+        lane["model_preference"] = "model-b"
+        self.job.set_result(True)
+        self.assertEqual([], self.tick())
+        with patch.object(runtime, "write_activity_log"):
+            self.assertFalse(runtime.prune_unmatched_provider_pauses({}, self.config, self.state, self.report))
+        self.assertFalse(self.blocked())
+        lane["model_preference"] = "model-a"
+        self.assertTrue(self.blocked())
+        self.assertEqual(1, len(self.tick()))
+        quota._executor.submit.assert_called_once()
+
+    def test_fixed_scope_is_pinned_at_launch_and_requires_matching_override(self):
+        self.state = {}
+        key = self.select_model("model-b", "shared")
+        self.config["agents"]["lane"]["model_preference"] = "model-a"
+        worker = self.start_codex()
+        self.select_model("model-b")
+        self.fail_worker(worker)
+        self.assertEqual([key], list(self.state["provider_pauses"]))
+        self.assertEqual([], self.tick())
+        quota._executor.submit.assert_not_called()
+        self.select_model("model-b", "shared")
+        self.assertTrue(self.blocked("peer"))
+        self.assertEqual([], self.tick())
+        self.assertEqual("model-a", quota._checks[key.removeprefix("pool:")][0].model)
+        self.job.set_result(True)
+        self.assertEqual([key], self.tick())
+        self.assertFalse(self.blocked("peer"))
 
     def test_old_worker_command_corrects_provider_pool_at_both_failure_entries(self):
         for live in (False, True):
@@ -321,8 +351,7 @@ class QuotaTest(unittest.TestCase):
         worker = {"agent_id": "lane", "mode": "codex", "identity": deepcopy(self.info["identity"]),
                   "command": ["codex", "exec", "--model", "model-a", "task"]}
         self.state = {}
-        runtime.maybe_pause_provider_for_terminal_failure(
-            self.config, self.state, worker, "You've hit your usage limit. Resets in 96h.")
+        self.fail_worker(worker)
         self.pause = self.state["provider_pauses"][self.key]
         self.assertEqual("reason_hint", self.pause["resume_at_source"])
 
@@ -336,21 +365,8 @@ class QuotaTest(unittest.TestCase):
 
     def test_live_failure_uses_launch_override_and_rechecks_model_after_probe(self):
         key = self.select_model("model-b", "shared")
-        request = DeliveryRequest("lane", "engine", "codex", "task", metadata={"model_preference": "model-a"})
-        with (patch("adapters.codex.command_exists", return_value=sys.executable),
-              patch("adapters.codex.worker_result_path", return_value="/work/result.json"),
-              patch("adapters.codex.spawn_background_process", return_value=(Mock(pid=42), None))):
-            result = CodexAdapter(config=self.config, provider_capabilities=self.report).deliver(request)
-        self.assertTrue(result.ok)
-        worker = {"agent_id": "lane", "mode": result.mode, "identity": deepcopy(self.info["identity"]),
-                  "command": result.command, "pid": result.pid}
         self.state = {}
-        signal = runtime.WorkerFailureSignal("You've hit your usage limit. Resets in 96h.", "worker", True)
-        with (patch.object(runtime, "terminate_worker_pid"),
-              patch.object(runtime, "maybe_reassign_task_after_worker_failure", return_value=None),
-              patch.object(runtime, "finalize_terminal_worker_outcome")):
-            runtime.handle_worker_failure_signal(
-                self.config, self.state, self.report, worker, signal, current_mode="execution", live=True)
+        self.fail_worker(self.start_codex(model_preference="model-a"), live=True)
         self.assertEqual("model-a", self.state["provider_pauses"][key]["model"])
         self.assertEqual([], self.tick())
         quota._executor.submit.assert_not_called()
