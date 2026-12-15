@@ -57,7 +57,7 @@ function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
-type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing";
+type CostCheck = "unchecked" | "pending" | "restricted" | "failed" | "complete" | "missing" | "incompleteTotals";
 
 function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
   if (!authorized) return "unchecked";
@@ -65,16 +65,20 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
   if (result.kind === "error") return result.forbidden ? "restricted" : "failed";
   // A revenue gap also nulls cost totals. Allocations still identify the cost categories.
   const data = result.value;
-  return Object.keys(costLabels).every(category =>
-    data.allocations.some(row => row.category === category) &&
-    (data.state !== "complete" || data.cost_totals[category] != null)
-  ) ? "complete" : "missing";
+  if (Object.keys(costLabels).some(category => !data.allocations.some(row => row.category === category)) ||
+      data.allocations.some(row => !isAmount(row.source_cost) || row.shares.some(share => !isAmount(share.amount)))) {
+    return "missing";
+  }
+  // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
+  return data.state === "complete" && Object.keys(costLabels).some(key => !isAmount(data.cost_totals[key]))
+    ? "incompleteTotals" : "complete";
 }
 
 function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
   if (metric.state === "unavailable" || metric.state === "restricted") return metric.state;
   if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
     // Summary access is independent of financial detail access and drill permission.
+    if (costs === "incompleteTotals") return "missing";
     if (costs === "unchecked") return "partial";
     return costs === "pending" ? "checking" : costs;
   }
@@ -141,8 +145,13 @@ function initialFilters(): Filters {
   };
 }
 
+// decimal_wire emits fixed-point strings. Number alone also accepts blanks and hex literals.
+function isAmount(value: Amount | undefined): value is string {
+  return typeof value === "string" && /^-?\d+(?:\.\d+)?$/.test(value) && Number.isFinite(Number(value));
+}
+
 function amount(value: Amount | undefined, unit?: Metric["unit"]): string {
-  if (value == null) return "—";
+  if (!isAmount(value)) return "—";
   if (unit === "ratio") return percentage.format(Number(value));
   return number.format(Number(value)) + (unit === "minutes" ? " 分鐘" : unit === "TWD" ? " 元" : "");
 }
@@ -285,16 +294,22 @@ function MetricRows({ data, costs, onSelect }: {
 function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>; costs: CostCheck; onRetry: () => void }) {
   if (result.kind !== "ready") return <Status result={result} onRetry={onRetry} />;
   const data = result.value;
-  const state = costs === "complete" ? data.state : "missing";
-  // Each column depends on its own reported total and all five categories, including explicit zeros.
-  function contribution(total: Amount, categories: Record<string, Amount>, value: Amount) {
-    if (state !== "complete" || total == null || value == null ||
-        Object.keys(costLabels).some(key => categories[key] == null)) return null;
+  const state = costs === "complete" || costs === "incompleteTotals" ? data.state : "missing";
+  // Zero revenue still requires a ledger entry for that chain. Never infer or recompute amounts.
+  function hasRecognition(id: string) {
+    const entries = data.entries.filter(row => row.kind === "recognized" && row.chain === id);
+    return entries.length > 0 && entries.every(row => isAmount(row.amount) && row.source.id.trim() && row.source.version.trim());
+  }
+  function contribution(total: Amount, categories: Record<string, Amount>, income: Amount, sourced: boolean, value: Amount) {
+    if (state !== "complete" || !isAmount(total) || !isAmount(value) || !isAmount(income) || !sourced ||
+        Object.keys(costLabels).some(key => !isAmount(categories[key]))) return null;
     return amount(value);
   }
   const contributions = [
-    { id: "all", value: contribution(data.total_cost, data.cost_totals, data.contribution) },
-    ...data.chains.map(chain => ({ id: chain.id, value: contribution(chain.total_cost, chain.costs, chain.contribution) })),
+    { id: "all", value: contribution(data.total_cost, data.cost_totals, data.consolidated.recognized,
+      Object.keys(chainLabels).every(hasRecognition), data.contribution) },
+    ...data.chains.map(chain => ({ id: chain.id, value: contribution(chain.total_cost, chain.costs,
+      chain.flows.recognized, hasRecognition(chain.id), chain.contribution) })),
   ];
   const status = state === "complete" && contributions.some(item => item.value === null) ? "部分貢獻不可計算" : labels[state];
   return <section className="analytics-economics">
