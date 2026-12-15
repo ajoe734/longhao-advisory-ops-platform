@@ -300,7 +300,7 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
     const entries = data.entries.filter(row => row.kind === "recognized" && row.chain === id);
     return entries.length > 0 && entries.every(row => isAmount(row.amount) && row.source.id.trim() && row.source.version.trim());
   }
-  function contribution(total: Amount, categories: Record<string, Amount>, income: Amount, sourced: boolean, value: Amount) {
+  function contribution(total: Amount, categories: Record<string, Amount>, income: Amount | undefined, sourced: boolean, value: Amount) {
     if (state !== "complete" || !isAmount(total) || !isAmount(value) || !isAmount(income) || !sourced ||
         Object.keys(costLabels).some(key => !isAmount(categories[key]))) return null;
     return amount(value);

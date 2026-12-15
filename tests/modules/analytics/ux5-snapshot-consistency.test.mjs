@@ -1135,6 +1135,7 @@ for (const [name, column, field, mutate] of [
   ["blank chain income", "親帶會員", "已認列收入", (_, c) => { c.flows.recognized = " "; }],
   ["missing entry", "親帶會員", null, e => { e.entries = e.entries.filter(row => !guidedRecognition(row)); }],
   ["invalid entry", "親帶會員", null, e => { e.entries.find(guidedRecognition).amount = "Infinity"; }],
+  ["unversioned entry", "親帶會員", null, e => { e.entries.find(guidedRecognition).source.version = " "; }],
 ]) {
   test("contribution evidence: " + name, async t => {
     const view = await serviceView(t, finance.key, ({ economics }) =>
@@ -1169,3 +1170,20 @@ test("contribution evidence: explicit zero recognition keeps negative contributi
   assert.equal(economicCell(view, "服務貢獻", "親帶會員"), "-313.33");
   assert.equal(economicCell(view, "服務貢獻", "全體"), "1,599.99");
 });
+
+for (const field of ["source_cost", "share"]) {
+  test("blank allocation blocks cost verification: " + field, async t => {
+    const view = await serviceView(t, finance.key, ({ economics }) => {
+      const labor = economics.allocations.find(row => row.category === "labor");
+      if (field === "share") labor.shares[0].amount = " ";
+      else labor.source_cost = "";
+    });
+    await until(() => view.find(".analytics-economics table"));
+    assert.equal(economicCell(view, "已認列收入", "全體"), "5,800");
+    assert.equal(economicCell(view, "服務貢獻", "全體"), "不可計算");
+    assert.doesNotMatch(view.text(), /156\.665 元|3,086\.67/);
+    view.data.economics = fixtures[finance.key].economics;
+    view.submit();
+    await until(() => view.text().includes("4,999.99") && view.text().includes("156.665 元"));
+  });
+}
