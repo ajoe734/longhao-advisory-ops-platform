@@ -77,10 +77,13 @@ function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }
 
   useLayoutEffect(() => {
     if (data.kind === "error" && accessLost(data.error)) {
-      session.attempts.clear();
+      // A filtered 403 says nothing about pending commands in other domains.
+      for (const [id, attempt] of session.attempts) {
+        if (data.error.status === 401 || !kind || attempt.command.kind === kind) session.attempts.delete(id);
+      }
       setSelected(null);
     }
-  }, [data, session]);
+  }, [data, session, kind]);
 
   // Only a refresh of the same queue may resume a pending return.
   useLayoutEffect(() => {

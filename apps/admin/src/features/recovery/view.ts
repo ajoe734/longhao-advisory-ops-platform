@@ -116,6 +116,8 @@ function matchesReceipt(input: Input, result: CaseDetail, current: CaseDetail) {
   const event = result.timeline.at(-1);
   return !!event?.id && !!event.correlation_id && !!event.actor_id && event.action === input.action
     && event.reason === (input.action === "handoff" ? input.reason : null)
+    && (input.action === "handoff" ? event.assigned_role === result.responsible_role
+      : event.correlation_id === result.last_lookup?.correlation_id)
     && current.timeline.some(item => item.id === event.id && item.correlation_id === event.correlation_id
       && item.actor_id === event.actor_id && item.action === event.action && item.reason === event.reason);
 }
@@ -159,7 +161,10 @@ export class RecoverySession {
         }
         outcome = { kind: "saved", message: `已記錄交接給${roleLabel[result.responsible_role]}。` };
       } else {
-        if (!result.last_lookup?.correlation_id) throw new Error("RECOVERY_LOOKUP_UNCONFIRMED");
+        if (!result.last_lookup?.correlation_id
+          || (!original && result.last_lookup.correlation_id === value.last_lookup?.correlation_id)) {
+          throw new Error("RECOVERY_LOOKUP_UNCONFIRMED");
+        }
         outcome = { kind: "saved", message: "已查詢原筆，請核對供應商觀察與原業務狀態。" };
       }
     } catch (failure) {
