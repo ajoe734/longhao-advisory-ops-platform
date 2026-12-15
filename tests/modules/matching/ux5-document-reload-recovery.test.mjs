@@ -38,7 +38,7 @@ async function until(check) {
 function tab(t, respond) {
   let previous;
   const requests = [];
-  return async (actor = "a", key = actor, laterActor = actor) => {
+  return async (actor = "a", key = actor, laterActor = actor, roster = row => [row]) => {
     const entries = previous ? Object.entries(previous.sessionStorage) : [];
     previous?.close();
     const { window } = new JSDOM('<div id="root"></div>', {
@@ -56,7 +56,7 @@ function tab(t, respond) {
       if (url === "/internal/platform/dev-identities") {
         const row = rosterReads++ === 0 ? identity
           : { ...identity, actor_id: laterActor, authorization: "synthetic-" + laterActor };
-        return Response.json({ items: [row] });
+        return Response.json({ items: roster(row, rosterReads) });
       }
       const request = { url, method: init.method ?? "GET", body: init.body, headers: Object.fromEntries(init.headers) };
       requests.push(request);
@@ -399,3 +399,35 @@ test("R1 stale roster on first lookup cannot file B's pending command under A", 
   assert.deepEqual({ posts: a.posts().length, replay: !!a.button("以原鍵重播") },
     { posts: 0, replay: false });
 });
+
+for (const [reason, change] of [
+  ["key", { key: "other" }],
+  ["actor_id", { actor_id: "b" }],
+  ["actor_type", { actor_type: "service" }],
+  ["reviewer role", { roles: ["sales"] }],
+]) {
+  test(`R1 changed ${reason} after lookup blocks both first send and replay`, async t => {
+    const reload = tab(t, ({ method }) => method === "POST" ? problem(503) : Response.json(view));
+    const changedBeforePost = (row, read) => [read < 3 ? row : { ...row, ...change }];
+    const first = await reload("a", "a", "a", changedBeforePost);
+    first.lookup();
+    await until(() => first.button("重新評估"));
+    first.button("重新評估").click();
+    await until(() => first.text().includes("MATCHING_IDENTITY"));
+    assert.equal(first.posts().length, 0);
+
+    const original = await lose(reload);
+    const next = await reload("a", "a", "a", changedBeforePost);
+    next.lookup();
+    await until(() => next.button("以原鍵重播"));
+    next.button("以原鍵重播").click();
+    await until(() => next.text().includes("MATCHING_IDENTITY"));
+    assert.equal(next.posts().length, 1);
+    assert.ok(!next.text().includes(original.headers["idempotency-key"]));
+
+    const restored = await reload();
+    restored.lookup();
+    await until(() => restored.button("以原鍵重播"));
+    assert.ok(restored.text().includes(original.headers["idempotency-key"]));
+  });
+}
