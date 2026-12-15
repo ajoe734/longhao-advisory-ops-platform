@@ -327,3 +327,24 @@ def test_unrelated_live_grant_does_not_keep_expired_receipt_visible(people):
         seed.call(PROXY, "POST", path, body, etag='"1"', headers=key, expect=(403,))
         assert [row["report_version_id"] for row in seed.call(PROXY, "GET", "/people/work-items").body["items"]] == [other]
     change_work(seed, PROXY, other, 1, "recuse")
+
+
+def test_unrelated_live_grant_does_not_keep_signature_receipt_visible(people):
+    runtime, seed = people
+    version, content, etag = frozen_report(seed)
+    other, _, _ = frozen_report(seed, instrument="0050", title="合成另案授權")
+    end = seed.now + timedelta(minutes=5)
+    credential = qualified_proxy(seed)
+    approved(seed, "grant", scope(version, end), subject=PROXY)
+    approved(seed, "grant", scope(other, end + timedelta(hours=1)), subject=PROXY)
+    path = f"/report-versions/{version}/signature"
+    body = {**content, "credential_id": credential}
+    key = {"Idempotency-Key": f"signature:{uuid4()}"}
+    at(runtime, seed, end - TICK)
+    pending = seed.call(PROXY, "POST", path, body, etag=etag, headers=key, expect=(202,))
+    with no_business_change(runtime, seed, version):
+        assert seed.call(PROXY, "POST", path, body, etag=etag, headers=key, expect=(202,)).body == pending.body
+        at(runtime, seed, end)
+        assert work(seed, PROXY, other)["signing_block"] is None
+        denied = seed.call(PROXY, "POST", path, body, etag=etag, headers=key, expect=(403,))
+        assert denied.body["code"] == "PEOPLE_ROLE_OUT_OF_SCOPE"
