@@ -400,3 +400,36 @@ test("reopening the route retains an unresolved key without using browser storag
   assert.equal(posts.length, 1);
   assert.ok(!JSON.stringify([window.localStorage, window.sessionStorage]).includes(posts[0].key));
 });
+
+test("a denied refund filter cannot erase the unresolved command on an authorized delivery", async t => {
+  const { button, find, model, posts, text, open } = await mount(t);
+  button("查詢原始結果").click();
+  await until(() => find(unknown));
+  model.list = () => failure(403);
+  choose(find(".recovery-filters select"), "refund");
+  await until(() => find(".provider-recovery [role=alert]") && !find(".recovery-detail"));
+  model.list = undefined;
+  choose(find(".recovery-filters select"), "delivery");
+  await open();
+  assert.ok(find(unknown) && text().includes(posts[0].key));
+  assert.equal(button("查詢原始結果"), undefined);
+});
+
+test("a version bump with an old observation cannot stand in for a lookup receipt", async t => {
+  const { button, find, model, posts, text } = await mount(t);
+  model.post = () => detail({ ...row, version: 3 });
+  button("查詢原始結果").click();
+  await until(() => find(unknown) || text().includes("已查詢原筆"));
+  assert.ok(find(unknown) && !text().includes("已查詢原筆"));
+  const event = { ...trace, action: "query_original", assigned_role: null, reason: null,
+    observation: "succeeded", correlation_id: newer.last_lookup.correlation_id };
+  const lookup = { ...newer, timeline: [event] };
+  model.get = () => detail(lookup);
+  button("查詢原筆").click();
+  await until(() => button(checkReceipt));
+  model.post = () => detail(lookup, { "Idempotency-Replayed": "true" });
+  button(checkReceipt).click();
+  await until(() => text().includes("已查詢原筆") && button("查詢原始結果"));
+  assert.match(text(), /待原業務模組驗證/);
+  assert.deepEqual(posts, [posts[0], posts[0]]);
+});
