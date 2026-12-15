@@ -137,7 +137,17 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: va
   .work-item dl { grid-template-columns: 1fr; }
 }
 
-:focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
+/* `.app-shell :focus-visible` outweighs feature-level `input/button/select:focus-visible`
+   overrides (specificity 0,1,1) so the shared focus ring always wins inside the admin
+   shell without editing domain CSS. The skip link renders as `.app-shell`'s previous
+   sibling (App.tsx), so it needs its own selector to beat domain `a:focus-visible`
+   rules (0,1,1). Repeating `:focus-visible` raises `.app-shell`'s descendant selector to
+   (0,3,0) so it also outweighs domain overrides that add their own class, e.g.
+   `.m10-stack button:focus-visible` (0,2,1). */
+:focus-visible,
+.app-shell :focus-visible,
+.app-shell :focus-visible:focus-visible,
+.skip-link:focus-visible { outline: var(--focus-width) solid var(--focus-color); outline-offset: 2px; }
 
 /* S00.1. Keep the document as scroll owner for deep-link focus restoration. */
 .worklist-controls { flex-wrap: wrap; }
@@ -153,6 +163,7 @@ pre.json { overflow: auto; max-height: 28rem; background: var(--bg); padding: va
 }
 .workbench button, .work-drawer summary { cursor: pointer; }
 .workbench button[aria-pressed="true"] { color: var(--primary); background: var(--primary-bg); border-color: var(--primary); }
+.worklist-state button.primary { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
 .work-layout, .work-detail { display: grid; align-items: start; gap: var(--space-4); overflow-wrap: anywhere; }
 .work-layout { grid-template-columns: minmax(0, 360px) minmax(0, 1fr); }
 .work-detail { position: sticky; top: var(--space-4); grid-template-columns: minmax(0, 1fr) 280px; }

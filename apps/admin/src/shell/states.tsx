@@ -58,9 +58,9 @@ export function StatePanel(props: SharedState) {
 
 function Comparison(props: Extract<SharedState, { kind: "changed" }>) {
   const [compared, setCompared] = useState(false);
-  return <section className="panel" data-state="changed" role="alert">
+  return <section className="panel worklist-state" data-state="changed" role="alert">
     <h3>他人已修改此物件</h3><p>您看的版本 {props.viewed}・目前版本 {props.current}</p>
-    <button type="button" onClick={() => setCompared(true)}>比較差異</button>
+    <button type="button" className="primary" onClick={() => setCompared(true)}>比較差異</button>
     {compared && <>{props.differences}
       {props.reapplyValid && <button type="button" onClick={props.reapplyValid}>重新套入仍有效內容</button>}</>}
   </section>;
