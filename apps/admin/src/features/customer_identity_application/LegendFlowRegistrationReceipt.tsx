@@ -1,7 +1,7 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
-import type { LegendFlowRegistration as Receipt, ViewState } from "./types";
+import type { LegendFlowRegistration as Receipt, OpenCorrection, ViewState } from "./types";
 import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
 
 const stateLabel: Record<Receipt["state"], string> = {
@@ -99,6 +99,36 @@ function CorrectionForm({ receipt, send }: { receipt: Receipt; send: RequestCorr
   </>;
 }
 
+function CorrectionStatus({ request, sent, queued, query }: {
+  request: string; sent: string; queued: boolean; query: () => void;
+}) {
+  const info = { request, sent: localTime(sent), owner: "契約營運", last: "未取得通知回執", query };
+  return queued
+    ? <StatePanel kind="pending" {...info} next="已有未結要求，請查原通知回執" />
+    : <StatePanel kind="unknown" {...info} guidance="通知結果待查。請查詢原筆，核對網站回執。" />;
+}
+
+function OriginalCorrection({ item, query }: { item: OpenCorrection; query: () => void }) {
+  const { request, job_id, original_registration_version } = item;
+  const reference = request.provider_reference;
+  const confirmed = request.state === "sent" && typeof reference === "string"
+    && reference.trim().length > 0 && reference.length <= 256;
+  return <section>
+    <h3>已有未結要求・{request.id}</h3>
+    <dl className="m01-detail-list">
+      <dt>原收件版本</dt><dd>{original_registration_version ?? "未提供"}・問卷 {request.original_answers_version ?? "未提供"}</dd>
+      <dt>更正項目</dt><dd>{request.requested_fields.join("、")}</dd>
+      <dt>原因與修正方式</dt><dd>{request.reason_code}</dd>
+      <dt>提出時間</dt><dd>{localTime(request.created_at)}</dd>
+      <dt>通知工作</dt><dd>{job_id ?? "待查"}</dd>
+    </dl>
+    {confirmed ? <>
+      <p role="status">網站通知已送出・原通知回執 {reference}。仍須人工核對，要求尚未結案。</p>
+      <button type="button" onClick={query}>查詢原筆</button>
+    </> : <CorrectionStatus request={request.id} sent={request.created_at} queued={request.state === "queued"} query={query} />}
+  </section>;
+}
+
 export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrection, onOpenMerge }: {
   state: ViewState<Receipt>;
   onReload: () => void;
@@ -132,9 +162,11 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
     retry={onReload} reference={receipt.id} />;
   const issue = sourceIssue(receipt);
   const permitted = isAllowed(receipt.allowed_actions, "request_legendflow_correction");
-  const editable = permitted && receipt.submission_state === "submitted" && !issue
+  const open = receipt.open_corrections ?? [];
+  const editable = !open.length && permitted && receipt.submission_state === "submitted" && !issue
     && (receipt.state === "validated" || receipt.state === "data_inconsistent");
-  const priorDraft = previous && permitted ? correction(drafts?.get(draftKey(previous))) : null;
+  const priorDraft = previous && (permitted || open.length) ? correction(drafts?.get(draftKey(previous))) : null;
+  const unsent = open.length ? correction(drafts?.get(draftKey(receipt))) : null;
   const send: RequestCorrection = async (fields, reason) => {
     if (!review || !editable || previous) return;
     await review.submit(receipt, () => onRequestCorrection(fields, reason));
@@ -146,9 +178,13 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
   };
   return <section className="m01-panel" aria-labelledby="legendflow-receipt-title">
     <h2 id="legendflow-receipt-title">客戶 360・資料核對模式</h2>
+    {open.map(item => <OriginalCorrection key={item.request.id} item={item} query={onReload} />)}
+    {unsent?.reason && <p>本版未送出草稿（僅供參考）　{unsent.fields.join("、")}　{unsent.reason}</p>}
+    {!open.length && (permitted || receipt.open_corrections) &&
+      (outcome?.kind === "unknown" || outcome?.kind === "acknowledged") &&
+      <CorrectionStatus request={outcome.request} sent={outcome.sent} queued={outcome.kind === "acknowledged"} query={onReload} />}
     {previous && <>
-      <p>{outcome?.kind === "queued" || outcome?.kind === "unknown" ? "網站已有新版，原更正通知仍待核對。"
-        : "網站已有新版，本次結果尚未送出。"}請重新核對受影響項目。</p>
+      <p>網站已有新版，請重新核對受影響項目。檢視新版不會完成核對或關閉更正要求。</p>
       <StatePanel kind="changed" viewed={`v${previous.version}`} current={`v${receipt.version}`} differences={<>
         <h3>原版</h3>{evidence(previous)}
         {priorDraft?.reason && <p>原版未送出草稿（僅供參考）　{priorDraft.fields.join("、")}　{priorDraft.reason}</p>}
@@ -170,21 +206,16 @@ export function LegendFlowRegistrationReceipt({ state, onReload, onRequestCorrec
       owner="資訊維運" method="先查網站原件與本地同步，核對版本及雜湊。請勿要求客戶重送。"
       release="驗證來源可讀且一致後再核對。確認源檔損壞才轉內容更正。" reviewPoint="本筆收件" />}
     {outcome?.kind === "failed" && <StatePanel kind="failed" title="更正要求未送出" reference={outcome.reference} retry={onReload} />}
-    {outcome?.kind === "unknown" && <StatePanel kind="unknown" request={outcome.request} sent={localTime(outcome.sent)}
-      owner="契約營運" last="未取得通知回執" guidance="通知結果待查。查詢原筆只更新網站收件，請由承辦核對通知回執。" query={onReload} />}
-    {outcome?.kind === "queued" && <StatePanel kind="pending" request={outcome.request} sent={localTime(outcome.sent)}
-      owner="契約營運" last="未取得通知回執" next="已有未結要求，只能重查收件，通知回執待核對" query={onReload} />}
-    {outcome?.kind === "sent" && <p role="status">更正要求 {outcome.request} 已送出，等待網站回傳新版。</p>}
-    {(outcome?.kind === "checking" || outcome?.kind === "sending" || outcome?.kind === "reload") &&
+    {(outcome?.kind === "checking" || outcome?.kind === "sending" || outcome?.kind === "reconciling" || outcome?.kind === "reload") &&
       <StatePanel kind="loading" title="正在核對更正要求" />}
-    {outcome && (outcome.kind === "idle" || outcome.kind === "sent") &&
+    {!open.length && outcome?.kind === "idle" &&
       <button type="button" onClick={onReload}>查來源證據</button>}
     {!previous && receipt.duplicate_review_case_ids.length > 0 && <aside className="m01-callout" role="status">
         <strong>身分疑似重複・身分待釐清</strong>
         <p>聯絡資料相同不足以認定本人。釐清前請停止本次新承接，依網站身分驗證程序補回證據。</p>
         {receipt.duplicate_review_case_ids.map(id => <button key={id} onClick={() => onOpenMerge(id)}>開啟合併覆核 {id}</button>)}
       </aside>}
-    {!previous && outcome?.kind === "idle" && <>
+    {!previous && !open.length && outcome?.kind === "idle" && <>
       {editable ? <CorrectionForm key={draftKey(receipt)} receipt={receipt} send={send} /> :
         !issue && <p>目前角色或收件狀態不能建立更正要求。</p>}
     </>}
