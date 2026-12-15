@@ -1,22 +1,30 @@
 import { useContext, useId, useLayoutEffect, useRef, useState } from "react";
 import { Drafts, useDraft } from "../../shell/drafts";
 import { ActionBar, confirmImpact, StatePanel } from "../../shell/states";
-import type { MergeCase, ViewState } from "./types";
+import type { Review } from "./api";
+import type { LegendFlowRegistration, MergeCase, ViewState } from "./types";
 import { isAllowed, localTime, ReceiptContext, useReview } from "./viewState";
 
-type Decide = (decision: "approve" | "reject", reason: string) => Promise<void>;
+type Decision = "approve" | "reject";
+type Decide = (decision: Decision, reason: string) => Promise<void>;
 
-function draftKey(customerId: string, merge: MergeCase) {
+function draftKey(customerId: string, merge: MergeCase, version = merge.version) {
   return JSON.stringify(["merge", merge.tenant_id, customerId, merge.id,
-    merge.source_customer_id, merge.target_customer_id, merge.version]);
+    merge.source_customer_id, merge.target_customer_id, version]);
 }
+
+// A review belongs to one authorized fetcher and customer, even across a
+// drawer remount. Keep the decision out of the editable draft.
+const awaitingConfirmation = new WeakMap<Review, {
+  draft: string; version: number; choice: Decision; receipt: LegendFlowRegistration;
+}>();
 
 function DecisionForm({ merge, decide, draft }: { merge: MergeCase; decide: Decide; draft: string }) {
   const drafts = useContext(Drafts);
   const [edit, setEdit] = useDraft(draft + ":edit");
   const reason = edit || drafts?.get(draft) || "";
   const submitting = useRef(false);
-  const [choice, choose] = useState<"approve" | "reject">();
+  const [choice, choose] = useState<Decision>();
   const [attempted, setAttempted] = useState(false);
   const decisionId = useId();
   const reasonId = useId();
@@ -66,11 +74,24 @@ export function MergeReview({ state, onDecision, onReload }: {
   const drafts = useContext(Drafts);
   const dialog = useRef<HTMLDialogElement>(null);
   const merge = state.kind === "ready" ? state.value : null;
-  const visible = receipt && merge && receipt.row.tenant_id === scope.tenantId
+  const inScope = receipt && merge && receipt.row.tenant_id === scope.tenantId
     && receipt.row.customer_id === scope.customerId && receipt.row.tenant_id === merge.tenant_id
-    && receipt.row.duplicate_review_case_ids.includes(merge.id)
     && [merge.source_customer_id, merge.target_customer_id].includes(receipt.row.customer_id)
     && outcome?.kind !== "denied";
+  const visible = inScope && receipt.row.duplicate_review_case_ids.includes(merge.id);
+  useLayoutEffect(() => {
+    if (!inScope || !review || outcome?.kind !== "idle") return;
+    const sent = awaitingConfirmation.get(review);
+    if (!sent || receipt.row === sent.receipt || receipt.row.id !== sent.receipt.id) return;
+    // Customer360Screen catches errors. Both 412 and success yield "reload",
+    // but only success refreshes the registration as well as the case.
+    awaitingConfirmation.delete(review);
+    if (merge.version <= sent.version || draftKey(receipt.row.customer_id, merge, sent.version) !== sent.draft
+        || !merge.reviewer_id || merge.reviewer_id === merge.proposer_id) return;
+    if (sent.choice === "approve" ? merge.status === "applied" || merge.status === "approved" : merge.status === "rejected") {
+      drafts?.delete(sent.draft);
+    }
+  }, [inScope, review, outcome, receipt, merge, drafts]);
   useLayoutEffect(() => {
     if (visible && dialog.current && !dialog.current.open) dialog.current.showModal();
   }, [visible]);
@@ -86,10 +107,23 @@ export function MergeReview({ state, onDecision, onReload }: {
   const allowed = merge.status === "proposed" && isAllowed(merge.allowed_actions, "decide_customer_merge");
   const draft = draftKey(receipt.row.customer_id, merge);
   const saved = allowed && drafts?.get(draft);
+  const prior = allowed && previous && drafts?.get(draftKey(receipt.row.customer_id, merge, previous.version));
   const decide: Decide = async (choice, reason) => {
-    if (!allowed || !review || previous) return;
-    await review.submit(merge, () => onDecision(choice, reason));
-    if (review.snapshot().kind === "reload") onReload();
+    if (!allowed || !review || previous || review.snapshot().kind !== "idle") return;
+    awaitingConfirmation.delete(review);
+    let posted = false;
+    const unsubscribe = review.subscribe(() => {
+      if (review.snapshot().kind === "sending") posted = true;
+    });
+    try {
+      await review.submit(merge, () => onDecision(choice, reason));
+      if (review.snapshot().kind === "reload") {
+        if (posted) awaitingConfirmation.set(review, { draft, version: merge.version, choice, receipt: receipt.row });
+        onReload();
+      }
+    } finally {
+      unsubscribe();
+    }
   };
   return <dialog className="m01-panel m01-drawer" aria-labelledby="merge-title" ref={dialog} onClose={receipt.close}>
     <h2 id="merge-title">重複身分判定・客戶合併異人覆核</h2>
@@ -103,6 +137,7 @@ export function MergeReview({ state, onDecision, onReload }: {
       身分待釐清或歸屬有衝突時請關閉覆核，交由資料責任人查證，勿核准合併。</p>
     {previous && <StatePanel kind="changed" viewed={String(previous.version)} current={String(merge.version)}
       differences={<><p>原案 {previous.status}・新版 {merge.status}。舊判定不沿用。</p>
+        {prior && <p>原版覆核理由草稿（僅供參考）　{prior}</p>}
         <button onClick={accept}>重新核對身分</button></>} />}
     {outcome?.kind === "unknown" && <StatePanel kind="unknown" request={outcome.request} sent={localTime(outcome.sent)}
       owner="資料覆核人" last="尚未確認" guidance="請查詢原覆核案，確認最新判定。" query={onReload} />}
