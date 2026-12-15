@@ -66,15 +66,21 @@ def no_business_change(runtime, seed, version):
         assert latest_event(seed.world, event, report_version_id=version) is None
 
 
-@pytest.mark.parametrize("limit", ["credential_until", "training_until", "review_until"])
-def test_existing_identity_loses_only_the_affected_role_at_expiry(people, limit):
+@pytest.mark.parametrize(("limit", "code"), [
+    ("credential_until", "PEOPLE_QUALIFICATION_EXPIRED_OR_MISSING"),
+    ("training_until", "PEOPLE_TRAINING_EXPIRED_OR_MISSING"),
+    ("review_until", "PEOPLE_ACCESS_REVIEW_EXPIRED"),
+])
+def test_existing_identity_loses_only_the_affected_role_at_expiry(people, limit, code):
     runtime, seed = people
     version, content, etag = frozen_report(seed)
     end = seed.now + timedelta(minutes=5)
     signing_ready(seed, content["credential_id"], **{limit: end})
     token = identity_request(SIGNER)
+    issued = runtime.base_authenticator.authenticate(token)
     at(runtime, seed, end - TICK)
     assert runtime.authenticator.authenticate(token).roles == {"analyst", ROLE}
+    assert ROLE in runtime.people.access_principal(issued, signing_resource=version).roles
     assert work(seed, SIGNER, version)["allowed_actions"] == ["recuse"]
     assert seed.actor(SIGNER) in {p["staff_id"] for p in work(seed, SUPERVISOR, version)["eligible_assignees"]}
 
@@ -85,6 +91,9 @@ def test_existing_identity_loses_only_the_affected_role_at_expiry(people, limit)
         assert seed.actor(SIGNER) not in {p["staff_id"] for p in work(seed, SUPERVISOR, version)["eligible_assignees"]}
         resolved = runtime.authenticator.authenticate(token)
         assert resolved.enabled and resolved.roles == {"analyst"}
+        with pytest.raises(PlatformError) as rejected:
+            runtime.people.access_principal(issued, signing_resource=version)
+        assert (rejected.value.status, rejected.value.code) == (403, code)
         assert staff(seed).body["staff"]["roles"] == ["analyst"]
         change_work(seed, SIGNER, version, 1, "recuse", expected=(403,))
         change_work(seed, SUPERVISOR, version, 1, "assign", SIGNER, expected=(409,))
@@ -324,6 +333,11 @@ def test_unrelated_live_grant_does_not_keep_expired_receipt_visible(people):
     at(runtime, seed, end)
     assert ROLE in runtime.authenticator.authenticate(identity_request(PROXY)).roles
     with no_business_change(runtime, seed, version):
+        issued = runtime.base_authenticator.authenticate(identity_request(PROXY))
+        assert ROLE in runtime.people.access_principal(issued, signing_resource=other).roles
+        with pytest.raises(PlatformError) as rejected:
+            runtime.people.access_principal(issued, signing_resource=version)
+        assert (rejected.value.status, rejected.value.code) == (403, "PEOPLE_ROLE_OUT_OF_SCOPE")
         seed.call(PROXY, "POST", path, body, etag='"1"', headers=key, expect=(403,))
         assert [row["report_version_id"] for row in seed.call(PROXY, "GET", "/people/work-items").body["items"]] == [other]
     change_work(seed, PROXY, other, 1, "recuse")

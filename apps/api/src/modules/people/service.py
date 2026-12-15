@@ -38,13 +38,20 @@ class PeopleService:
         self.clock = clock
         self.repository = repository
 
-    def access_principal(self, principal: Principal) -> Principal:
+    def access_principal(self, principal: Principal, *, signing_resource: str | None = None) -> Principal:
         """Resolve current HR roles before shared or module-specific HTTP authorization."""
         if principal.actor_type != "human" or not principal.enabled or self._principal_key(principal) not in self.identities:
             return principal
         tenant, actor = self._principal_key(principal)
         projection = self.repository.read(tenant)
         state = self._role_state(projection, tenant, actor, self.clock(), base_roles=principal.roles)
+        # A signature receipt can be replayed before M07 evaluates eligibility.
+        # Only narrow access here. M07 still checks the specific credential,
+        # report, assignment and conflicts when starting a new session.
+        if signing_resource is not None and state.signing_required:
+            denial = self._authority_denial(state, signing_resource)
+            if denial:
+                raise PlatformError(403, denial, "目前職權或資格不允許處理此報告的簽署。")
         return replace(principal, enabled=state.employment == "active", roles=frozenset(state.effective_roles))
 
     def list_staff(self, principal: Principal) -> Result:
