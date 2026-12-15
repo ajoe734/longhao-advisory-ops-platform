@@ -1141,6 +1141,54 @@ for (const queue of [true, false]) {
   });
 }
 
+// W①: `CandidateConflict`'s own "重新載入候選" (research.tsx:59) is a sibling of the
+// `[data-state="changed"]` comparison panel it renders, reached via a 412 that resolves
+// cleanly (never through a 503). This is deliberately a *different* trigger path from "M
+// conflict recovery respects withdrawn permission" above, whose "重新載入候選"/"重新載入"
+// buttons belong to the top-level `error`/`failed` states after an upstream 503 — same text,
+// different element, different fix. Covers both entry points (queue and evidence/detail) and
+// both an authorized and a withdrawn-permission outcome, so the shared sizing/secondary-style
+// assertion and the GET-only, single-command guarantee cannot be satisfied by accident via the
+// unrelated 503 button.
+for (const queue of [true, false]) {
+  for (const allowed of [true, false]) {
+    test(`CandidateConflict changed-panel reload stays secondary, sized and GET-only, queue=${queue} allowed=${allowed}`, async t => {
+      let writes = 0, gets = 0;
+      const changed = { ...received, version: 2, allowed_actions: allowed ? ["reject_research_candidate"] : [] };
+      await mount(t, ["analyst_reviewer"], queue ? "/research/candidates" : "/research/candidates/c1", (url, init) => {
+        if (init?.method === "POST") { writes++; return stale(); }
+        gets++;
+        const row = writes ? changed : received;
+        if (url.includes("?")) return Response.json({ items: [row] });
+        return Response.json(row);
+      });
+      injectBuiltCss();
+      await until(() => button("拒絕"));
+      window.confirm = () => true;
+      button("拒絕").click();
+      await until(() => find('[data-state="changed"]'));
+      assert.match(document.body.textContent, /v1.*v2/s);
+      const panel = find('[data-state="changed"]');
+      const reload = panel.nextElementSibling;
+      assert.equal(reload?.tagName, "BUTTON");
+      assert.equal(reload.textContent, "重新載入候選");
+      assert.ok(!reload.classList.contains("primary"),
+        "CandidateConflict reload must stay the secondary action; 比較差異 stays primary");
+      assertSharedControlSized(reload, `CandidateConflict reload (queue=${queue}, allowed=${allowed})`);
+      const writesBefore = writes, getsBefore = gets;
+      reload.click();
+      await until(() => gets > getsBefore);
+      await delay(20);
+      assert.equal(writes, writesBefore, "reloading after a conflict must only re-GET, never resend the rejection command");
+      assert.equal(writes, 1, "the rejection command itself must only be sent once across the whole flow");
+      button("比較差異")?.click();
+      await until(() => document.body.textContent.includes(allowed ? "可拒絕 → 可拒絕" : "可拒絕 → 不可拒絕"));
+      assert.equal(!!button("拒絕"), allowed, "the actionable 拒絕 button must follow the reloaded candidate's live allowed_actions");
+      assert.equal(writes, 1);
+    });
+  }
+}
+
 test("M queue locks only the pending candidate across a same-filter refresh", async t => {
   const writes = [], hold = Promise.withResolvers();
   let reads = 0, done = false;
