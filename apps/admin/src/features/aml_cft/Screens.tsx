@@ -181,6 +181,12 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     }
   }, [memory]);
   useLayoutEffect(() => {
+    if (state.kind === "denied") {
+      // Keep the pending command and version floor. Only a complete, current
+      // read can grant replay authority again after access was denied.
+      delete memory.authority;
+      return;
+    }
     if (state.kind === "ready" || state.kind === "stale" || state.kind === "waiting" || state.kind === "incomplete") {
       if (!state.value.tenant_id || (state.kind === "ready" && !hasSubject(state.value))) return;
       memory.tenant = state.value.tenant_id;
