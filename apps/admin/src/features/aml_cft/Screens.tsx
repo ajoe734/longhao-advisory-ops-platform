@@ -122,7 +122,10 @@ function checkedCase(snapshot: CaseSnapshot, id: string, memory: CaseMemory): Ca
     || previews.length || value.restricted_evidence_ids.length)) return { kind: "denied" };
   // An authorized lookup of the original key remains possible on a lagging read.
   if (recovery?.kind === "unknown") {
-    if (version < floor) return { kind: "unavailable", olderVersion: version, constraint: { version, state: value.state, allowed_actions: value.allowed_actions } };
+    if (version < floor) return {
+      kind: "unavailable", olderVersion: version,
+      constraint: { version, state: value.state, allowed_actions: value.allowed_actions },
+    };
     return { kind: "ready", value };
   }
   if (!recovery) return version < floor ? { kind: "waiting", value: { tenant_id, version } } : { kind: "ready", value };
@@ -181,19 +184,25 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     if (state.kind === "ready" || state.kind === "stale" || state.kind === "waiting" || state.kind === "incomplete") {
       if (!state.value.tenant_id || (state.kind === "ready" && !hasSubject(state.value))) return;
       memory.tenant = state.value.tenant_id;
-      const { version } = state.value;
-      const previous = memory.authority;
-      // Commit only live reads. Partial details can narrow permissions, never restore them.
-      if (version >= memory.floor && version >= (previous?.version ?? 0)) {
-        if (state.kind === "ready" || state.kind === "stale") {
-          memory.authority = { version, state: state.value.state, allowed_actions: state.value.allowed_actions };
-        } else if (state.kind === "incomplete" && state.value.allowed_actions) {
-          const allowed = state.value.allowed_actions;
-          memory.authority = { version,
-            allowed_actions: previous?.allowed_actions.filter(action => allowed.includes(action)) ?? [] };
-        }
+      noteVersion(state.value.version);
+    }
+    // A 412 can advance the floor without returning any permissions. Track
+    // restrictions by their own version, even between the last GET and that floor.
+    const previous = memory.authority;
+    if (state.kind === "ready" || state.kind === "stale") {
+      const { version, state: status, allowed_actions } = state.value;
+      memory.authority = { version, state: status, allowed_actions };
+    } else {
+      const limit = state.kind === "incomplete" ? state.value
+        : state.kind === "unavailable" ? state.constraint : undefined;
+      // Neither partial nor lagging reads may reinstate a revoked operation.
+      if (limit?.allowed_actions && limit.version >= (previous?.version ?? 0)) {
+        const allowed = limit.allowed_actions;
+        memory.authority = {
+          version: limit.version,
+          allowed_actions: previous?.allowed_actions.filter(action => allowed.includes(action)) ?? [],
+        };
       }
-      noteVersion(version);
     }
     if (state.kind === "error" && state.problem.status === 412) noteVersion(state.problem.current_version);
     if (state.kind === "conflict") noteVersion(state.currentVersion);
