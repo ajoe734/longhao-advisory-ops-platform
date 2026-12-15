@@ -3087,10 +3087,16 @@ def _quota_pause_key(registry: dict[str, Any], entry: dict[str, Any]) -> str:
         return key
     # Encode both parts unambiguously, including an unknown launch model.
     model_key = "pool-model:" + json.dumps([pool, entry["model"]], separators=(",", ":"))
-    previous = registry.get(key)
-    if model_key in registry or (isinstance(previous, dict) and previous.get("model") != entry["model"]):
+    if model_key in registry:
         return model_key
-    return key
+    previous = registry.get(key)
+    if not isinstance(previous, dict) or previous.get("model") == entry["model"]:
+        return key
+    # As in codex_quota.recovered, a missing legacy model can be inferred
+    # from a per-model pool, never from a fixed scope or an explicit None.
+    if "model" not in previous and not (previous.get("quota_scope") or entry.get("quota_scope")):
+        return key
+    return model_key
 
 
 def pause_provider(

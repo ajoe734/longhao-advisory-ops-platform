@@ -6,12 +6,14 @@ from datetime import datetime, timezone
 import json
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from unittest.mock import Mock, patch
 
 from adapters.base import DeliveryRequest
 from control_plane.domain.lane_health import quota_pool_key
+from control_plane.infra.runtime_repo import load_runtime_state, save_runtime_state
 from control_plane.runtime import supervisor_runtime as runtime
 from control_plane.runtime import codex_quota as quota
 
@@ -392,7 +394,8 @@ class QuotaTest(unittest.TestCase):
                 with self.subTest(live=live, first=first):
                     quota._checks.clear()
                     quota._executor.submit.reset_mock()
-                    job = quota._executor.submit.return_value = Future()
+                    job = Future()
+                    quota._executor.submit.return_value = job
                     earlier, later = self.fail_concurrent_models(first, second, live=live)
                     holds = deepcopy(self.state["provider_pauses"])
                     self.assertEqual([], self.tick())
@@ -415,6 +418,91 @@ class QuotaTest(unittest.TestCase):
                     self.assertEqual(holds, self.state["provider_pauses"])
                     self.assertEqual([earlier["run_id"]], [p["worker_run_id"] for p in self.state["dispatch_pauses"]])
                     quota._executor.submit.assert_called_once()
+
+    def test_shared_pool_first_probe_leaves_second_throttled_across_reload(self):
+        first, second = self.fail_concurrent_models("model-a", "model-b", live=True)
+        self.select_model("model-a", "shared")
+        pool = self.info["identity"]["quota_pool"]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.config["paths"].update(state_file=f"{tmp}/state.json", event_queue=f"{tmp}/queue.jsonl")
+            save_runtime_state(self.config, self.state)
+            self.assertEqual([], self.tick())
+            self.assertEqual(first["run_id"], quota._checks[pool][0].worker_run_id)
+            self.job.set_result(True)
+            self.state = load_runtime_state(self.config)
+        self.assertEqual(1, len(self.tick()))
+        remaining, = self.state["provider_pauses"].values()
+        self.assertEqual(second["run_id"], remaining["worker_run_id"])
+        self.assertTrue(self.blocked())
+        self.select_model("model-b", "shared")
+        started = quota._checks[pool][1]
+        job = Future()
+        quota._executor.submit.return_value = job
+        with patch.object(quota.time, "monotonic", return_value=started + 599) as clock:
+            self.assertEqual([], self.tick())
+            quota._executor.submit.assert_called_once()
+            clock.return_value += 1
+            self.assertEqual([], self.tick())
+            self.assertEqual(second["run_id"], quota._checks[pool][0].worker_run_id)
+            self.assertTrue(self.blocked())
+            job.set_result(True)
+            self.assertEqual(1, len(self.tick()))
+        self.assertEqual(2, quota._executor.submit.call_count)
+        self.assertFalse(self.blocked())
+        self.assertFalse(self.state["dispatch_pauses"])
+        self.assertEqual("model-b", quota.worker_model(self.start_codex()))
+
+    def test_shared_pool_repeat_after_independent_expiry_replaces_only_its_own_hold(self):
+        _, second = self.fail_concurrent_models("model-a", "model-b", live=False)
+        holds = self.state["provider_pauses"]
+        keys = {p["model"]: key for key, p in holds.items()}
+        self.assertEqual({"model-a", "model-b"}, set(keys))
+        first_key, second_key = keys["model-a"], keys["model-b"]
+        self.assertGreater(holds[first_key]["resume_at"], holds[second_key]["resume_at"])
+        holds[first_key]["resume_at"] = time.time() - 1
+        self.assertEqual([first_key], self.tick())
+        self.assertTrue(self.blocked())
+        self.job.set_result(True)
+        self.fail_worker(dict(second, run_id="repeat"))
+        self.assertEqual([], self.tick())
+        self.assertEqual([second_key], list(holds))
+        self.assertEqual("repeat", holds[second_key]["worker_run_id"])
+        self.assertTrue(self.blocked())
+        holds[second_key]["resume_at"] = time.time() - 1
+        self.assertEqual([second_key], self.tick())
+        self.assertFalse(self.blocked())
+        quota._executor.submit.assert_called_once()
+
+    def test_concurrent_default_pools_recover_independently(self):
+        self.fail_concurrent_models("model-a", "model-b", live=False, scope=None)
+        self.assertEqual([], self.tick())
+        self.job.set_result(True)
+        self.assertEqual(["pool:codex:account:model-b"], self.tick())
+        self.assertFalse(self.blocked())
+        self.select_model("model-a")
+        self.assertTrue(self.blocked())
+        self.assertEqual(["pool:codex:account:model-a"], list(self.state["provider_pauses"]))
+
+    def test_legacy_pool_without_model_identifies_only_a_default_model(self):
+        # The two configurations produce the same pool key. Only the default
+        # pool itself identifies the model of a legacy failure.
+        for scope in (None, self.model):
+            with self.subTest(scope=scope):
+                self.state = {}
+                self.select_model(self.model, scope)
+                worker = self.start_codex()
+                self.state["provider_pauses"] = {self.key: deepcopy(self.pause)}
+                self.fail_worker(worker)
+                holds = self.state["provider_pauses"]
+                if scope is None:
+                    self.assertEqual([self.key], list(holds))
+                    self.assertEqual(worker["run_id"], holds[self.key]["worker_run_id"])
+                else:
+                    self.assertEqual([], self.tick())
+                    self.job.set_result(True)
+                    self.assertEqual(1, len(self.tick()))
+                    self.assertEqual({self.key: self.pause}, holds)
+                    self.assertTrue(self.blocked())
 
     def test_live_failure_uses_launch_override_and_rechecks_model_after_probe(self):
         key = self.select_model("model-b", "shared")
