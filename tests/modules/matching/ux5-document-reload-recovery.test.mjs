@@ -355,13 +355,21 @@ test("R2 unknown command remembers both lookup and preflight versions across rel
   version = 6;
   next.lookup();
   await until(() => next.button("以原鍵重播"));
-  next.button("以原鍵重播").click();
-  if (!next.button("以原鍵重播")?.disabled) {
+  const staleReplay = next.button("以原鍵重播");
+  staleReplay.click();
+  if (!staleReplay.disabled) {
     await until(() => next.posts().length > 1 || next.button("重新載入"));
   }
   assert.deepEqual(next.posts(), [original]);
   version = 8;
   next.lookup();
+  await until(() => next.text().includes("private-8"));
+  version = 6;
+  next.button("以原鍵重播").click();
+  await until(() => next.button("重新載入"));
+  assert.deepEqual(next.posts(), [original]);
+  version = 8;
+  next.button("重新載入").click();
   await until(() => next.text().includes("private-8"));
   version = 9;
   next.button("以原鍵重播").click();
