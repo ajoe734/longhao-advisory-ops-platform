@@ -1199,7 +1199,7 @@ for (const [name, change] of [
   test((currency ? "currency comparison: " : "allocation basis: ") + name, async t => {
     const view = await serviceView(t, finance.key, data => {
       if (change) change(data.economics, data.economics.allocations.find(a => a.category === "labor"));
-      else data.economics = fixtures[name];
+      else data.economics = data[name];
     });
     await until(() => view.find(".analytics-economics table"));
     view.find(".analytics-economics summary").click();
@@ -1213,7 +1213,7 @@ for (const [name, change] of [
     const guided = [...view.panel().querySelectorAll("li")].find(li => li.textContent.includes("guided_member"));
     assert.match(guided.textContent, currency ? /不可計算.*幣別/ : /不可計算.*分攤/);
     assert.doesNotMatch(view.text(), /156\.665 元|3,086\.67|4,999\.99/);
-    view.data.economics = fixtures.otherVersion;
+    view.data.economics = view.data.otherVersion;
     view.submit();
     await until(() => view.text().includes("4,999.99") && view.text().includes("156.665 元"));
     assert.equal(economicCell(view, "人工", "線上訂閱"), "0");
