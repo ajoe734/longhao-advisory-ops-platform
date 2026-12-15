@@ -1,6 +1,8 @@
 """Quota checks never require an online account in the test suite."""
 from concurrent.futures import Future
+from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 import json
 import subprocess
 import sys
@@ -61,14 +63,19 @@ class QuotaTest(unittest.TestCase):
     def blocked(self, lane="lane"):
         return runtime.is_agent_dispatch_paused(self.config, self.state, lane, provider_report=self.report)
 
-    def start_codex(self, **metadata):
+    @contextmanager
+    def fake_launcher(self):
         self.config["agents"]["lane"]["adapter"] = "codex"
-        request = runtime.build_request(self.config, {
-            "target_agent": "lane", "message": "task", "metadata": metadata})
         with (patch("adapters.codex.command_exists", return_value=sys.executable),
               patch("adapters.codex.worker_result_path", return_value="/work/result.json"),
-              patch("adapters.codex.spawn_background_process", return_value=(Mock(pid=42), None)),
+              patch("adapters.codex.spawn_background_process", return_value=(Mock(pid=42), None)) as spawn,
               patch.object(runtime, "write_activity_log")):
+            yield spawn
+
+    def start_codex(self, **metadata):
+        with self.fake_launcher():
+            request = runtime.build_request(self.config, {
+                "target_agent": "lane", "message": "task", "metadata": metadata})
             ok, run_id, _ = runtime.start_worker_for_request(
                 self.config, self.state, self.report, request, queue_event_id="event",
                 attempt_count=1, event_id_for_log="event")
@@ -166,6 +173,88 @@ class QuotaTest(unittest.TestCase):
         self.job.set_result(True)
         self.assertEqual([self.key], self.tick())
         self.assertFalse(self.blocked())
+
+    def test_queue_checks_explicit_override_then_resumes_on_its_own_evidence(self):
+        self.state = {}
+        self.config["agents"]["lane"]["model_preference"] = "model-b"
+        worker = self.start_codex(model_preference="model-a")
+        self.fail_worker(worker, live=True)
+        worker["status"] = "failed"
+        pool = quota_pool_key("codex", "account", "model-a")
+        self.assertEqual(pool, worker["identity"]["quota_pool"])
+        self.assertFalse(self.blocked())
+        self.assertEqual([], self.tick())
+        quota._executor.submit.assert_not_called()
+        event = {"event_id": "queued", "target_agent": "lane", "message": "task",
+                 "metadata": {"model_preference": "model-a"}}
+        with (self.fake_launcher() as spawn,
+              patch.object(runtime, "load_status", return_value={"tasks": []}),
+              patch.object(runtime, "load_event_queue", return_value=[event])):
+            self.assertTrue(runtime.process_queue(self.config, self.state, self.report))
+            record = runtime.queue_status(self.state, "queued")
+            self.assertEqual("waiting_capacity", record["status"])
+            self.assertEqual(0, record["attempt_count"])
+            spawn.assert_not_called()
+            self.assertEqual("model-a", quota._checks[pool][0].model)
+            self.job.set_result(True)
+            record["next_retry_at"] = "2020-01-01T00:00:00Z"
+            self.assertTrue(runtime.process_queue(self.config, self.state, self.report))
+            self.assertEqual("started", record["status"])
+            self.assertNotIn("pool:" + pool, self.state["provider_pauses"])
+            self.assertEqual("model-a", quota.worker_model(self.state["workers"][record["run_id"]]))
+            spawn.assert_called_once()
+            quota._executor.submit.assert_called_once()
+
+    def test_explicit_independent_pool_does_not_bypass_other_restrictions(self):
+        self.config["agents"]["lane"]["model_preference"] = self.model
+        self.assertTrue(self.blocked())
+        worker = self.start_codex(model_preference="model-b")
+        self.assertEqual("model-b", quota.worker_model(worker))
+        self.assertIn(self.key, self.state["provider_pauses"])
+        worker["status"] = "failed"
+        for kind in ("auth", "manual", "capacity"):
+            with self.subTest(kind=kind), self.fake_launcher() as spawn:
+                self.state["provider_pauses"]["lane"] = {"kind": kind, "scope": "lane", "lane_id": "lane"}
+                request = runtime.request_for_worker(self.config, worker)
+                ok, _, _ = runtime.start_worker_for_request(
+                    self.config, self.state, self.report, request, queue_event_id="queued",
+                    attempt_count=1, event_id_for_log="queued")
+                self.assertFalse(ok)
+                spawn.assert_not_called()
+
+    def test_retry_uses_snapshot_model_instead_of_new_preference(self):
+        # The retry parent occupies one slot under the existing capacity policy.
+        self.config["ready_dispatcher"] = {"max_tasks_per_agent": 2}
+        self.config["agents"]["lane"].update(adapter="codex", model_preference="another")
+        request = DeliveryRequest("lane", "engine", "codex", "retry", metadata={"model_preference": self.model})
+        worker = {"status": "retry_backoff", "next_retry_at": "2020-01-01T00:00:00Z", "run_id": "old",
+                  "queue_event_id": "retry", "agent_id": "lane", "request_snapshot": runtime.request_snapshot(request)}
+        self.state["workers"] = {"old": worker}
+        with self.fake_launcher() as spawn:
+            self.assertTrue(runtime.retry_due_workers(
+                self.config, self.state, self.report, datetime.now(timezone.utc)))
+            self.assertEqual("retry_backoff", worker["status"])
+            spawn.assert_not_called()
+            self.pause["resume_at"] = time.time() - 1
+            self.assertEqual([self.key], self.tick())
+            worker["next_retry_at"] = "2020-01-01T00:00:00Z"
+            self.assertTrue(runtime.retry_due_workers(
+                self.config, self.state, self.report, datetime.now(timezone.utc)))
+            self.assertEqual("retried", worker["status"])
+            spawn.assert_called_once()
+
+    def test_login_recovery_cannot_clear_quota_or_manual_holds_on_the_same_lane(self):
+        self.state["chair_review"] = {"blocked": {"reason": "no lane"}}
+        self.state["provider_pauses"].update({
+            "login": dict(self.pause, kind="auth", scope="identity"),
+            "manual": {"kind": "manual", "scope": "lane", "lane_id": "lane"},
+        })
+        with (patch.object(runtime, "_force_recovery_probe", return_value=self.report),
+              patch.object(runtime, "write_activity_log")):
+            self.assertTrue(runtime.break_full_deadlock(
+                self.config, self.state, {"tasks": [{"id": "task", "status": "todo"}]}))
+        self.assertEqual({self.key, "manual"}, set(self.state["provider_pauses"]))
+        self.assertEqual([self.failure], self.state["dispatch_pauses"])
 
     def select_model(self, model, scope=None):
         settings = self.config["providers"]["engine"]["codex"]
