@@ -1311,3 +1311,98 @@ for (const review of [false, true]) {
     });
   }
 }
+
+const outcomes = {
+  escalate: ["escalated", "under_review"],
+  request_edd: ["under_review", "escalated"],
+  record_investigation: ["under_review", "under_review"],
+  approve: ["approved", "pending", "核定解除"],
+  deny: ["denied", "approved", "核定限制"],
+  request_information: ["pending", "approved", "退回補正"],
+};
+for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
+  const version = label ? 4 : 3;
+  const snapshot = v => baseCase("case-1", { version: v, state: label ? "escalated" : "under_review",
+    allowed_actions: [label ? "decide_aml_case" : "add_aml_case_action"] });
+  const send = ui => {
+    if (!label) ui.chooseInvestigation(kind);
+    ui.fillReason("synthetic_probe");
+    ui.button(label ?? "送出調查作業").click();
+  };
+  const receipt = valid => label ? { ...clearance(12), decision: valid ? expected : wrong }
+    : { ...snapshot(version + 1), state: valid ? expected : wrong,
+      restricted_evidence_ids: [!valid && kind === "record_investigation" ? "other" : "evidence-1"] };
+  for (const replay of [false, true]) {
+    test(`same case contradictory ${kind} replay=${replay}`, async t => {
+      const commands = [];
+      const ui = await mount(t, req => {
+        if (req.method === "GET") return Response.json(snapshot(commands.length ? 6 : version));
+        commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+        if (replay && commands.length === 1) throw new TypeError("lost");
+        const valid = commands.length === (replay ? 3 : 2);
+        return Response.json(receipt(valid), { headers: valid || replay ? { "Idempotency-Replayed": "true" } : { ETag: '"99"' } });
+      }, { as: label ? "supervisor" : "officer" });
+      await until(() => ui.find("input"));
+      send(ui);
+      if (replay) {
+        await until(() => ui.button("查原案件"));
+        ui.button("查原案件").click();
+        await until(() => ui.text().includes("版本 6") && ui.button("重送原請求"));
+        ui.button("重送原請求").click();
+      }
+      await until(() => commands.length === (replay ? 2 : 1) && /作業已記錄|結果尚未確認/.test(ui.text()));
+      assert.doesNotMatch(ui.text(), /作業已記錄/);
+      assert.ok(ui.button("重送原請求") && ui.find("input").disabled);
+      const [url, body, key, match] = commands[0];
+      assert.equal(url, path("case-1") + (label ? "/decision" : "/actions"));
+      assert.ok(key);
+      assert.equal(match, `"${version}"`);
+      assert.deepEqual(JSON.parse(body), label
+        ? { decision: kind, risk_level: kind === "deny" ? "high" : "standard", reason_code: "synthetic_probe", restricted_evidence_ids: ["evidence-1"] }
+        : { action: kind, reason_code: "synthetic_probe", restricted_note_asset_id: "evidence-1" });
+      ui.button("重送原請求").click();
+      await until(() => ui.text().includes("作業已記錄") && ui.find("input")?.disabled === false);
+      assert.deepEqual(commands, Array(replay ? 3 : 2).fill(commands[0]));
+      assert.equal(ui.evidencePosts().length, 1);
+    });
+  }
+
+  if (!["escalate", "request_information"].includes(kind)) continue;
+  for (const mode of ["503", "network", "older"]) {
+    test(`unknown reread ${mode} ${kind}`, async t => {
+      let reads = 0;
+      const commands = [];
+      const ui = await mount(t, req => {
+        if (req.method === "POST") {
+          commands.push([req.url, req.body, req.headers.get("Idempotency-Key"), req.headers.get("If-Match")]);
+          if (commands.length === 1) throw new TypeError("lost");
+          return Response.json(receipt(true), { headers: { "Idempotency-Replayed": "true" } });
+        }
+        reads++;
+        if (reads === 3 && mode === "503") return problem(503);
+        if (reads === 3 && mode === "network") throw new TypeError("offline");
+        return Response.json({ ...snapshot(reads === 1 || reads === 3 ? version : 6),
+          actions: reads === 2 || reads === 3 ? [{ id: "a", action: "escalate", reason_code: "PRIVATE",
+            actor_id: "officer", occurred_at: "2026-12-15T05:00:00Z" }] : [] });
+      }, { as: label ? "supervisor" : "officer" });
+      await until(() => ui.find("input"));
+      send(ui);
+      await until(() => ui.button("查原案件"));
+      ui.button("查原案件").click();
+      await until(() => ui.text().includes("PRIVATE") && ui.button("查原案件"));
+      ui.button("查原案件").click();
+      await until(() => reads === 3 && /重讀案件失敗|舊版|目前階段：.*版本 [34]/.test(ui.text()));
+      assert.match(ui.text(), /已知版本 6/);
+      assert.doesNotMatch(ui.text(), /目前階段|PRIVATE|作業已記錄/);
+      assert.ok(ui.button("重送原請求") && !ui.find("input"));
+      ui.button("查原案件").click();
+      await until(() => ui.text().includes("目前階段") && ui.text().includes("版本 6"));
+      assert.doesNotMatch(ui.text(), /PRIVATE|舊版|重讀案件失敗/);
+      assert.ok(ui.find("input").disabled);
+      ui.button("重送原請求").click();
+      await until(() => ui.text().includes("作業已記錄"));
+      assert.deepEqual(commands, [commands[0], commands[0]]);
+      assert.equal(ui.evidencePosts().length, 1);
+    });
+  }
+}
