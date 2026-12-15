@@ -22,6 +22,14 @@ function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment
 }
 
 export function AuditWorkbench({ api }: { api: AuditApi }) {
+  // The caller binds each API to its authorized fetcher. Reset the whole
+  // session before children can render or request the previous user's plan.
+  const [session, setSession] = useState({ api, key: 0 });
+  if (session.api !== api) setSession({ api, key: session.key + 1 });
+  return <AuditSession key={session.key} api={api} />;
+}
+
+function AuditSession({ api }: { api: AuditApi }) {
   const [workspace, setWorkspace] = useState<Workspace>();
   const [cursor, setCursor] = useState("");
   const [workspaceError, setWorkspaceError] = useState("");
@@ -36,8 +44,14 @@ export function AuditWorkbench({ api }: { api: AuditApi }) {
   useEffect(() => {
     const abort = new AbortController();
     const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-    api.get<Workspace>(`/workspace${query}`, abort.signal).then(setWorkspace).catch((failure: Error) => {
-      if (!abort.signal.aborted) setWorkspaceError(failure.message);
+    api.get<Workspace>(`/workspace${query}`, abort.signal).then((data) => {
+      if (abort.signal.aborted) return;
+      setWorkspaceError("");
+      setWorkspace(data);
+    }, (failure: unknown) => {
+      if (abort.signal.aborted) return;
+      setWorkspace(undefined);
+      setWorkspaceError(failure instanceof Error && failure.message || "稽核工作區暫時無法載入。");
     });
     return () => abort.abort();
   }, [api, cursor, tick]);
@@ -45,8 +59,14 @@ export function AuditWorkbench({ api }: { api: AuditApi }) {
   useEffect(() => {
     if (!selected) return;
     const abort = new AbortController();
-    api.get<Plan>(`/plans/${selected}`, abort.signal).then(setPlan).catch((failure: Error) => {
-      if (!abort.signal.aborted) setDetailError(failure.message);
+    api.get<Plan>(`/plans/${selected}`, abort.signal).then((data) => {
+      if (abort.signal.aborted) return;
+      setDetailError("");
+      setPlan(data);
+    }, (failure: unknown) => {
+      if (abort.signal.aborted) return;
+      setPlan(undefined);
+      setDetailError(failure instanceof Error && failure.message || "計畫暫時無法載入。");
     });
     return () => abort.abort();
   }, [api, selected, detailTick]);
