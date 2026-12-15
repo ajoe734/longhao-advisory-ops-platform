@@ -833,6 +833,8 @@ class CustomerIdentityApplicationService:
 
             latest_key = (context.tenant_id, registration_id)
             latest_version = state.registration_latest_versions.get(latest_key, 0)
+            if latest_version and state.registrations[(*latest_key, latest_version)].customer_id != customer_id:
+                raise ConflictError("registration belongs to a different customer", code="registration_customer_conflict")
             same_version = state.registrations.get((context.tenant_id, registration_id, body["event_version"]))
             if same_version is not None:
                 if self._registration_source_fingerprint(same_version) != source_fingerprint:
@@ -883,7 +885,10 @@ class CustomerIdentityApplicationService:
 
         return self._run_command(context, "receive_legendflow_registration", idempotency_key, body, correlation_id, mutate)
 
-    def get_legendflow_registration(self, context: ActorContext, registration_id: str, *, correlation_id: str | None = None) -> ServiceResponse:
+    def get_legendflow_registration(
+        self, context: ActorContext, registration_id: str, *,
+        correlation_id: str | None = None, include_open_corrections: bool = False,
+    ) -> ServiceResponse:
         self._authorize_registration_reader(context)
         registration_id = require_uuid(registration_id, "registration_id")
         correlation_id = self._correlation(correlation_id)
@@ -893,14 +898,23 @@ class CustomerIdentityApplicationService:
             if version is None:
                 raise NotFoundError("LegendFlow registration was not found")
             registration = state.registrations[(context.tenant_id, registration_id, version)]
-            self._audit(state, context, "get_legendflow_registration", "legendflow_registration", registration.id, registration.version, correlation_id, "succeeded")
-            return ServiceResponse(
-                registration.to_api(
-                    self._registration_actions(registration, context),
-                    self._registration_duplicate_review_case_ids(state, registration, context),
-                ),
-                etag=self._etag(registration.version),
+            operator = self._staff(context, {"cms_operator"})
+            requests = state.open_corrections(registration) if operator else []
+            data = registration.to_api(
+                self._registration_actions(registration, context) if not requests else [],
+                self._registration_duplicate_review_case_ids(state, registration, context),
             )
+            if operator and include_open_corrections:
+                data["open_corrections"] = [
+                    {
+                        "request": row.to_api(),
+                        "original_registration_version": row.original_registration_version,
+                        "job_id": state.correction_job_id(row),
+                    }
+                    for row in requests
+                ]
+            self._audit(state, context, "get_legendflow_registration", "legendflow_registration", registration.id, registration.version, correlation_id, "succeeded")
+            return ServiceResponse(data, etag=self._etag(registration.version))
 
         return self.repository.atomic(query)
 
@@ -935,8 +949,14 @@ class CustomerIdentityApplicationService:
             self._cas(registration.version, expected_version)
             if registration.status == "unsubmitted":
                 raise ConflictError("unsubmitted registrations cannot receive a correction request", code="registration_not_submitted")
+            # The idempotency lookup has already handled an exact replay.
+            # Competing keys and operators must observe this check in the same
+            # transaction as the request, job and successful audit.
+            if state.open_corrections(registration):
+                raise ConflictError("an open correction already exists", code="correction_already_open")
             correction = RegistrationCorrectionRequest(
                 id=new_id(), tenant_id=context.tenant_id, registration_id=registration.id, customer_id=registration.customer_id,
+                original_registration_version=registration.version,
                 original_answers_version=registration.answers_version, requested_fields=sorted(requested_fields),
                 reason_code=body["reason_code"], requested_by=context.actor_id, created_at=now, updated_at=now,
             )

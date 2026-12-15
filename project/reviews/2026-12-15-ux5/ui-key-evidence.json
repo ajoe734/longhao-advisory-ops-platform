@@ -1,0 +1,161 @@
+{
+  "repo": "ajoe734/longhao-advisory-ops-platform",
+  "ref": "3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a",
+  "finding_evidence": [
+    {
+      "task_id": "UX5-FOUNDATION",
+      "claim": "Frames are navigation metadata, not proof of implementations",
+      "path": "apps/admin/src/shell/workbench.tsx",
+      "symbol": "WORKSPACE_NAVIGATION",
+      "lines": "70-84"
+    },
+    {
+      "task_id": "UX5-PRICING",
+      "claim": "S13.1-S13.3 only listed under CRM navigation; no quote/evaluation/approval workspace is mounted",
+      "path": "apps/admin/src/shell/workbench.tsx",
+      "symbol": "WORKSPACE_NAVIGATION crm entry",
+      "cross_check_paths": [
+        "apps/admin/src/screens/index.ts",
+        "apps/admin/src/registry.json",
+        "apps/admin/src/features/crm/SourceCasePanel.tsx",
+        "apps/admin/src/features/subscriptions/Checkout.tsx"
+      ]
+    },
+    {
+      "task_id": "UX5-OPPORTUNITY",
+      "claim": "S06 annual-review-due produces renewal Opportunity in generic source generator",
+      "path": "apps/api/src/modules/crm/source_policy.py",
+      "lines": "14-23",
+      "cross_check_paths": [
+        "apps/api/src/modules/crm/ux_sources.py#generate_source",
+        "apps/api/src/modules/crm/ux_sources.py#_assign",
+        "qa/test_ux_v4_crm.py#test_standard_upgrade_renewal_and_annual_review_apply_separate_source_rules"
+      ]
+    },
+    {
+      "task_id": "UX5-OPPORTUNITY",
+      "claim": "Suitability DOES exist separately; source eligibility still lacks explicit capacity/need/target entitlement evidence",
+      "path": "apps/api/src/modules/crm/service.py",
+      "symbol": "_outreach_exclusion",
+      "lines": "1177-1199",
+      "cross_check_paths": [
+        "apps/api/src/modules/crm/source_policy.py#SourceSignal",
+        "apps/api/src/modules/crm/source_policy.py#SourceInputs",
+        "apps/api/src/modules/crm/ux_sources.py#_evaluate"
+      ]
+    },
+    {
+      "task_id": "UX5-RESEARCH",
+      "claim": "No-change adoption has no explicit first-version command in mounted research workspace",
+      "path": "apps/admin/src/features/research/ResearchWorkbench.tsx",
+      "lines": "93-105",
+      "cross_check_paths": [
+        "apps/api/src/modules/research/service.py#_report",
+        "apps/api/src/modules/research/service.py#_view",
+        "apps/api/src/modules/research/service.py#upload",
+        "apps/admin/src/screens/research.tsx#ReportVersionsScreen"
+      ]
+    },
+    {
+      "task_id": "UX5-RESEARCH",
+      "claim": "UI marks typed credential ID as qualified and refetches current signature bundle on confirm; server still checks authority",
+      "path": "apps/admin/src/screens/research.tsx",
+      "lines": "312-347",
+      "cross_check_paths": [
+        "apps/admin/src/features/report_signature/SignatureConfirmation.tsx",
+        "apps/api/src/modules/report_signature/service.py"
+      ]
+    },
+    {
+      "task_id": "UX5-RESEARCH",
+      "claim": "SignatureEvidence exists but is not mounted by a screen",
+      "path": "apps/admin/src/features/report_signature/SignatureEvidence.tsx",
+      "cross_check_paths": [
+        "apps/admin/src/features/report_signature/index.ts",
+        "apps/admin/src/screens/research.tsx"
+      ]
+    },
+    {
+      "task_id": "UX5-DELIVERY",
+      "claim": "Common report access eligibility depends on a member delivery, not independent common-library membership access",
+      "path": "apps/api/src/modules/legendflow_delivery/service.py",
+      "symbol": "request_member_report_access",
+      "lines": "217-244",
+      "cross_check_paths": [
+        "apps/api/src/modules/legendflow_delivery/service.py#get_member_feed"
+      ]
+    },
+    {
+      "task_id": "UX5-DELIVERY",
+      "claim": "Correction UI links already existing replacement IDs, missing start-correction-to-new-research flow",
+      "path": "apps/admin/src/features/publication/CorrectionWorkspace.tsx",
+      "cross_check_paths": [
+        "apps/admin/src/screens/research.tsx#PublicationScreen"
+      ]
+    },
+    {
+      "task_id": "UX5-AML",
+      "claim": "Operational case UI offers investigation/EDD/escalation/decision but no actual filing lifecycle mode",
+      "path": "apps/admin/src/features/aml_cft/AmlWorkbench.tsx",
+      "lines": "155-187",
+      "cross_check_paths": [
+        "apps/admin/src/features/aml_cft/Screens.tsx",
+        "apps/admin/src/features/aml_cft/api.ts",
+        "apps/api/src/modules/aml_cft/http.py"
+      ]
+    },
+    {
+      "task_id": "UX5-PEOPLE",
+      "claim": "Grant/delegate UI is hard coded to analyst signing purpose, not full S21.1 access workflow",
+      "path": "apps/admin/src/features/people/PeopleWorkbench.tsx",
+      "symbol": "changeDetails",
+      "lines": "114-138"
+    },
+    {
+      "task_id": "UX5-OPS",
+      "claim": "Recovery center covers signature/delivery/refund only; not security/privacy/vendor/DR workspaces",
+      "path": "apps/admin/src/features/recovery/RecoveryWorkbench.tsx",
+      "lines": "24-28",
+      "cross_check_paths": [
+        "apps/admin/src/features/recovery/api.ts",
+        "apps/admin/src/screens/operations.tsx#OperationsScreen",
+        "apps/admin/src/screens/index.ts"
+      ]
+    },
+    {
+      "task_id": "UX5-LEDGER",
+      "claim": "Existing finance UI covers reconciliation/revenue/refund/commission/close, not S15.3 accounts payable, acceptance, budgets/assets/deposits and cost allocation",
+      "path": "apps/admin/src/screens/finance.tsx",
+      "cross_check_paths": [
+        "apps/admin/src/screens/index.ts",
+        "apps/admin/src/features/finance_control/FinanceWorkbench.tsx",
+        "apps/admin/src/features/finance_control/FinanceReadLists.tsx"
+      ]
+    },
+    {
+      "task_id": "UX5-MEMBER",
+      "claim": "Member workspace tracks adoption and self-reported execution but no reliable actual P&L measurement mode; report IDs are plain text",
+      "path": "apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx",
+      "symbol": "DecisionCard",
+      "cross_check_paths": [
+        "apps/admin/src/features/member_portfolio/types.ts",
+        "apps/api/src/modules/member_portfolio/service.py"
+      ]
+    }
+  ],
+  "original_vs_render": {
+    "original_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+    "original_path": "docs/ux-v5-originals/package/Structured_Design_Data.json",
+    "render_path": "docs/ux-v5/structure.json",
+    "original_exceptions": 199,
+    "render_exceptions": 198,
+    "uc11_original_exceptions": 18,
+    "uc11_render_exceptions": 17,
+    "confirmed_omitted_exception": "UC-11-C: 只有費用潛力、無新增服務需求",
+    "render_text_path": "docs/ux-v5/text/UC_11.txt",
+    "render_lines": "141-184",
+    "module_screen_actions": 198,
+    "postcondition_segments_not_verbatim_in_render_screen_text": 146,
+    "postcondition_note": "這是文字抽取對比，不表示146個邏輯錯誤。次要action送出後條件多在畫面匯出省略，因此完整驗收應引用PR123原稿。"
+  }
+}

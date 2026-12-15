@@ -1,8 +1,48 @@
+import json
 import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 from control_plane.runtime import supervisor_runtime
-from control_plane.infra.worker_failure_detector import WorkerFailureSignal, _detect_antigravity_result_signal
+from control_plane.infra.worker_failure_detector import (
+    WorkerFailureSignal, _detect_antigravity_result_signal, detect_failure_signal_in_lines,
+)
+
+
+class ToolApprovalTest(unittest.TestCase):
+    def approval(self, **changes):
+        reason = "fixture " + " ".join(("hit your", "usage", "limit"))
+        output = {"hookSpecificOutput": {"permissionDecision": "allow", "permissionDecisionReason": reason}}
+        event = dict(type="system", subtype="hook_response", hook_event="PreToolUse",
+                     exit_code=0, outcome="success", output=json.dumps(output), stdout=json.dumps(output))
+        event.update(changes)
+        return json.dumps(event)
+
+    def test_successful_pre_tool_response_is_not_provider_evidence(self):
+        self.assertIsNone(detect_failure_signal_in_lines([self.approval()]))
+        self.assertIsNone(detect_failure_signal_in_lines([self.approval(
+            stdout={"hookSpecificOutput": {"permissionDecision": "allow",
+                                           "permissionDecisionReason": "authentication" + "_error"}},
+            output="")]))
+
+    def test_approval_before_or_after_native_failure_keeps_original_signal(self):
+        for event in (
+            {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected"}},
+            {"type": "system", "subtype": "api_error", "error": "authentication" + "_error"},
+            {"type": "result", "is_error": True, "result": "fatal" + ": synthetic"},
+        ):
+            native = json.dumps(event)
+            expected = detect_failure_signal_in_lines([native])
+            self.assertIsNotNone(expected)
+            self.assertTrue(expected.provider_pause_authorized)
+            for lines in ([native, self.approval()], [self.approval(), native]):
+                with self.subTest(event=event["type"], last=lines[-1] == native):
+                    self.assertEqual(expected, detect_failure_signal_in_lines(lines))
+
+    def test_failed_hook_is_not_a_successful_approval(self):
+        event = self.approval(exit_code=1, outcome="error", output="", stdout="",
+                              error="fatal" + ": synthetic hook")
+        self.assertIsNotNone(detect_failure_signal_in_lines([event]))
+
 
 class TestCapacityRetryStorm(unittest.TestCase):
     def test_worker_failure_detector_recognizes_capacity_error(self):
