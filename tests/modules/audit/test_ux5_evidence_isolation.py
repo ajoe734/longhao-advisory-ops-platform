@@ -1,0 +1,143 @@
+"""UC-20 source pages and immutable sample reads through the composed HTTP app."""
+import hashlib
+import json
+from datetime import timedelta
+from uuid import uuid4
+
+from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import utc_now
+from qa.test_ux_v4_audit import (
+    LEAD, OWNER, REVIEWER, approve_plan, checked, denied, get, identity, internal_asset,
+    plan_body, platform, post, schemas, source_event,
+)
+
+
+def business_outboxes(runtime):
+    # M14 records audit access separately from business events.
+    finance = existing_world(runtime).service("M14", "service")
+    return runtime.store.outbox(), finance.repository.read(lambda state: state.outbox)
+
+
+def capture(client, path, approved, source, schemas, actor=LEAD):
+    body = {"source_event_id": source["id"], "selection_reason": "合成核對原件", "collection_minutes": 8}
+    result = checked(post(client, path + "/samples", body, actor, version=approved["version"]),
+                     201, schemas, "AuditPlanDetail")
+    sample, = result["samples"]
+    assert sample["source"]["id"] == source["id"]
+    assert "snapshot" not in sample
+    return result, sample
+
+
+def check_original(snapshot, sample, original):
+    fields = (
+        "id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome", "classification",
+        "actor_id", "correlation_id", "evidence_asset_ids", "before_sha256", "after_sha256",
+    )
+    expected = {key: original[key] for key in fields}
+    canonical = json.dumps(expected, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    assert snapshot["source_sha256"] == sample["source_sha256"] == hashlib.sha256(canonical).hexdigest()
+    assert snapshot == {**expected, "source_sha256": sample["source_sha256"], "captured_at": sample["captured_at"]}
+
+
+def test_assigned_readers_can_repeat_only_the_approved_page_and_original(platform, schemas):
+    client, runtime = platform
+    first, second = source_event(client), source_event(client)
+    scope = plan_body(client, first)
+    scope["scopes"].extend(plan_body(client, second)["scopes"])
+    path, approved = approve_plan(client, scope, LEAD, schemas)
+    _, sample = capture(client, path, approved, first, schemas)
+    other, _ = approve_plan(client, plan_body(client, second), LEAD, schemas)
+    suffix = f"/samples/{sample['id']}/evidence"
+    before = business_outboxes(runtime)
+    assert any(event.event_type == "audit.plan_changed" for event in before[0])
+
+    def page(actor, **params):
+        return checked(get(client, path + "/source-events", actor, limit=1, **params),
+                       200, schemas, "AuditScopedSourceList")
+
+    initial = page(LEAD)
+    cursor = initial["next_cursor"]
+    assert cursor and cursor == initial["items"][0]["id"]
+    continuation = page(LEAD, cursor=cursor)
+    assert continuation["next_cursor"] is None
+    rows = initial["items"] + continuation["items"]
+    assert {row["id"] for row in rows} == {first["id"], second["id"]}
+    assert all("evidence_asset_ids" not in row and "correlation_id" not in row for row in rows)
+    for actor in (REVIEWER, LEAD):
+        assert page(actor, cursor=cursor) == continuation
+        assert page(actor) == initial
+        detail = checked(get(client, path, actor), 200, schemas, "AuditPlanDetail")
+        assert ("sample_audit_evidence" in detail["allowed_actions"]) == (actor == LEAD)
+        denied(get(client, other + suffix, actor), 404, "AUDIT_SAMPLE_NOT_FOUND")
+        original = checked(get(client, path + suffix, actor), 200, schemas, "AuditSourceSnapshot")
+        check_original(original, sample, first)
+    assert business_outboxes(runtime) == before
+
+
+def test_remediation_assignment_does_not_authorize_sources_or_snapshots(platform, schemas):
+    client, runtime = platform
+    source = source_event(client)
+    path, approved = approve_plan(client, plan_body(client, source), LEAD, schemas)
+    sampled, sample = capture(client, path, approved, source, schemas)
+    paper = {"title": "合成抽樣底稿", "procedure": "核對原件", "conclusion": "待改善", "sample_ids": [sample["id"]]}
+    documented = checked(post(client, path + "/workpapers", paper, version=sampled["version"]),
+                         201, schemas, "AuditPlanDetail")
+    finding = {
+        "title": "合成改善項目", "description": "請提交改善說明", "severity": "medium",
+        "due_on": (utc_now().date() + timedelta(days=7)).isoformat(),
+        "workpaper_id": documented["workpapers"][0]["id"],
+        "responsible_unit": "finance", "owner_id": identity(client, OWNER),
+    }
+    assigned = checked(post(client, path + "/findings", finding, version=documented["version"]),
+                       201, schemas, "AuditPlanDetail")
+    evidence = f"{path}/samples/{sample['id']}/evidence"
+    before = business_outboxes(runtime)
+    original = checked(get(client, evidence, LEAD), 200, schemas, "AuditSourceSnapshot")
+    check_original(original, sample, source)
+    workspace = checked(get(client, "/workspace", OWNER), 200, schemas, "AuditWorkspace")
+    assignment, = workspace["assignments"]
+    assert assignment["id"] == assigned["findings"][0]["id"]
+    assert not workspace["plans"] and "workpaper_id" not in assignment
+    private = (source["id"], sample["id"], sample["source_sha256"], *source["evidence_asset_ids"])
+    assert all(value not in json.dumps(workspace) for value in private)
+    for actor, status, code in (
+        (OWNER, 403, "AUTHORIZATION_DENIED"),
+        ("outside-tenant", 404, "AUDIT_PLAN_NOT_FOUND"),
+        ("platform-admin", 404, "AUDIT_PLAN_NOT_FOUND"),
+    ):
+        for resource in (path + "/source-events", evidence):
+            response = get(client, resource, actor)
+            denied(response, status, code)
+            assert all(value not in response.text for value in private)
+    assert checked(get(client, evidence, REVIEWER), 200, schemas, "AuditSourceSnapshot") == original
+    assert business_outboxes(runtime) == before
+
+
+def test_restricted_sibling_is_neither_listed_nor_a_sample_even_for_dual_role(platform, schemas):
+    client, runtime = platform
+    actor = "dual-auditor"
+    export = checked(post(client, "/evidence-exports", {
+        "scope": "customer", "subject_id": str(uuid4()), "purpose": "internal_audit",
+        "include_restricted_aml": True, "approval_record_id": internal_asset(client, actor),
+        "expires_at": (utc_now() + timedelta(days=1)).isoformat(),
+    }, actor), 202, schemas)
+    assert get(client, f"/evidence-exports/{export['id']}", actor).status_code == 200
+    events = checked(get(client, "/events", actor, limit=200), 200, schemas)["items"]
+    siblings = [row for row in events if row["aggregate_id"] == export["id"]]
+    internal = next(row for row in siblings if row["classification"] == "internal")
+    restricted = next(row for row in siblings if row["classification"] == "aml_restricted")
+    path, approved = approve_plan(client, plan_body(client, internal), actor, schemas)
+    denied(post(client, path + "/samples", {
+        "source_event_id": restricted["id"], "selection_reason": "分級邊界", "collection_minutes": 8,
+    }, actor, version=approved["version"]), 404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
+    _, sample = capture(client, path, approved, internal, schemas, actor)
+    before = business_outboxes(runtime)
+    for reader in (actor, REVIEWER):
+        rows = checked(get(client, path + "/source-events", reader, limit=1), 200, schemas, "AuditScopedSourceList")
+        assert rows == {"items": [sample["source"]], "next_cursor": None}
+        denied(get(client, f"{path}/samples/{restricted['id']}/evidence", reader), 404, "AUDIT_SAMPLE_NOT_FOUND")
+        original = checked(get(client, f"{path}/samples/{sample['id']}/evidence", reader),
+                           200, schemas, "AuditSourceSnapshot")
+        check_original(original, sample, internal)
+        assert restricted["id"] not in json.dumps([rows, original])
+    assert business_outboxes(runtime) == before
