@@ -4,7 +4,7 @@ import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewS
 import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
 import { CheckStatusPanel } from "./CheckStatusPanel";
 import { FetchM04Api, M04ApiError, type CaseSnapshot, type Versioned } from "./api";
-import type { AmlCase, AmlCaseInvestigation, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
+import type { AmlCase, AmlCaseInvestigation, BusinessClearance, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
 import { failedState, isAllowed, type Conflict } from "./viewState";
 import "./styles.css";
 
@@ -56,9 +56,21 @@ type Comparison = Pick<AmlCaseInvestigation, "tenant_id" | "version" | "risk_lev
 
 type CaseCommand = {
   readonly operation: "add_aml_case_action" | "decide_aml_case";
-  readonly original: Comparison;
-  readonly send: () => Promise<Versioned<{ version: number }>>;
+  readonly original: Comparison & Pick<AmlCase, "id" | "application_id" | "customer_id">;
+  readonly send: () => Promise<Versioned<AmlCase | BusinessClearance>>;
 };
+
+function matchesReceipt(command: CaseCommand, receipt: AmlCase | BusinessClearance) {
+  const original = command.original;
+  if (!receipt?.id || receipt.tenant_id !== original.tenant_id
+    || !Number.isSafeInteger(receipt.version) || receipt.version < 1) return false;
+  if (command.operation === "add_aml_case_action") {
+    // The action response may omit every investigation detail.
+    return receipt.id === original.id && receipt.version > original.version && "state" in receipt;
+  }
+  return "decision" in receipt && receipt.application_id === original.application_id
+    && receipt.customer_id === original.customer_id;
+}
 
 function canReplay(item: AmlCaseInvestigation, command: CaseCommand) {
   // Resolved cases offer no new actions. The server still authorizes receipt lookup.
@@ -201,10 +213,11 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     try {
       const receipt = await command.send();
       if (!active.current) return;
+      if (!matchesReceipt(command, receipt.value)) throw new Error("unverified receipt");
       // The decision body versions a clearance. Only the aggregate ETag
       // (absent on replay) and investigation body can advance the case floor.
       const etag = Number(/^"(\d+)"$/.exec(receipt.etag)?.[1]);
-      const actionVersion = command.operation === "add_aml_case_action" ? receipt.value?.version : 0;
+      const actionVersion = command.operation === "add_aml_case_action" ? receipt.value.version : 0;
       const { tenant_id, version } = command.original;
       remember({ kind: "confirmed", value: { tenant_id, version },
         currentVersion: Math.max(currentVersion, Number.isSafeInteger(etag) ? etag : 0,
@@ -237,8 +250,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   };
   const act = async (scope: "investigation" | "review", kind: InvestigationAction | ReviewAction, reason: string) => {
     if (!id || pending || state.kind !== "ready" || sessions.get(session)?.has(id)) return;
-    const { tenant_id, version, risk_level, actions } = state.value;
-    const original = { tenant_id, version, risk_level, actionCount: actions.length };
+    const { tenant_id, application_id, customer_id, version, risk_level, actions } = state.value;
+    const original = { id, tenant_id, application_id, customer_id, version, risk_level, actionCount: actions.length };
     const etag = `"${original.version}"`;
     const key = idempotencyKey("aml_case");
     setPending(true);
