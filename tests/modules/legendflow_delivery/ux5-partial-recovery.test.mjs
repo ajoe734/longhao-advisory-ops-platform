@@ -317,15 +317,18 @@ test("a response for another member or job never becomes evidence for this deliv
 
 test("redrive 412 compares the job versions, rechecks the new action and never copies approval", async t => {
   const next = { ...failed, version: 5, dead_letter: { ...letter, version: 10, event_id: crypto.randomUUID() } };
+  const fresh = Promise.withResolvers();
   const ui = await mount(t, (_, data) => {
-    data.items = [delivered, unknown, next];
+    data.read = () => { data.read = null; return fresh.promise; };
     return problem(412, "changed_job", 10);
   });
   await ui.select(failed);
   await ui.reason();
   ui.button(redrive).click();
   await until(() => ui.detail()?.textContent.match(/v9.*v10/));
-  assert.ok(!ui.button(redrive));
+  assert.ok(!ui.button(redrive) && !ui.button("比較差異"));
+  fresh.resolve(Response.json({ items: [delivered, unknown, next], as_of: now }));
+  await until(() => ui.button("比較差異"));
   ui.button("比較差異").click();
   await until(() => ui.button("重新套入仍有效內容"));
   ui.button("重新套入仍有效內容").click();
@@ -392,10 +395,9 @@ test("412 reports the server version even while the list still has the viewed jo
   await ui.select(failed);
   await ui.reason();
   ui.button(redrive).click();
-  await until(() => ui.button("比較差異"));
+  await until(() => ui.button("重讀原交付"));
   assert.match(ui.find('[data-state="changed"]').textContent, /v9.*v10/);
-  ui.button("比較差異").click();
-  await delay(20);
+  assert.ok(!ui.button("比較差異"));
   assert.ok(!ui.button("重新套入仍有效內容") && !ui.button(redrive));
   assert.equal(ui.posts().length, 1);
 });

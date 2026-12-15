@@ -18,16 +18,21 @@ function VersionConflict({ delivery, attempt, reapply, onReload }: {
   onReload: () => void;
 }) {
   const { original, operation } = attempt;
-  const comparable = canCompareNewVersion(delivery, attempt);
-  const current = comparable ? commandVersion(delivery, operation) : attempt.currentVersion;
+  const viewed = commandVersion(original, operation);
+  if (!canCompareNewVersion(delivery, attempt)) {
+    return <section className="panel" role="alert" data-state="changed">
+      <h3>版本已變更</h3>
+      <p>您看的版本 v{viewed}・目前版本 {attempt.currentVersion ? `v${attempt.currentVersion}` : "待重讀"}</p>
+      <p>清單尚未取得可比較的新版，請重讀原交付。</p>
+      <button onClick={onReload}>重讀原交付</button>
+    </section>;
+  }
   return <>
-    <StatePanel kind="changed" viewed={`v${commandVersion(original, operation)}`}
-      current={current ? `v${current}` : "待重讀"}
-      differences={comparable ? <p>{operation === "redrive_delivery_event" ? "死信工作" : "交付"}版本已變更。
+    <StatePanel kind="changed" viewed={`v${viewed}`} current={`v${commandVersion(delivery, operation)}`}
+      differences={<p>{operation === "redrive_delivery_event" ? "死信工作" : "交付"}版本已變更。
         {STATE_LABELS[original.state]} → {STATE_LABELS[delivery.state]}。
-        {reapply ? "只可套回原因，請重新確認操作。" : "目前無法重新操作。"}</p> :
-        <p>清單尚未取得可比較的新版，請重讀原交付。</p>}
-      reapplyValid={comparable ? reapply : undefined} />
+        {reapply ? "只可套回原因，請重新確認操作。" : "目前無法重新操作。"}</p>}
+      reapplyValid={reapply} />
     <button onClick={onReload}>重讀原交付</button>
   </>;
 }
