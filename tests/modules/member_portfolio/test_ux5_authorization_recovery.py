@@ -374,7 +374,7 @@ def test_withdrawal_replay_checks_current_ownership_before_receipt(scenario):
     assert member_events(runtime) == events
 
 
-@pytest.mark.parametrize("operation", ["report", "withdraw", "renew"])
+@pytest.mark.parametrize("operation", ["report", "withdraw", "renew", "partial"])
 def test_access_refusal_precedes_receipt_without_duplicating_history(scenario, operation, monkeypatch):
     s, runtime, entry = scenario
     route = workspace(entry)
@@ -383,12 +383,15 @@ def test_access_refusal_precedes_receipt_without_duplicating_history(scenario, o
     path = f"{route}/authorization"
     etag = bound.etag
     body = {"scopes": [], "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256}
-    if operation == "report":
+    if operation in {"report", "partial"}:
         ref = UUID(s.call(MEMBER, "GET", route).body["member_portfolio_ref"])
         port = s.service("M02", "member_portfolio_binding")
         decision = decision_for(s, port.lookup_binding(UUID(s.world.tenant_id), ref))
-        path = f"{route}/decisions/{decision.id}/adoption-reports"
-        body = {"adoption": "adopted", "executed_at": None}
+        if operation == "report":
+            path = f"{route}/decisions/{decision.id}/adoption-reports"
+            body = {"adoption": "adopted", "executed_at": None}
+        else:
+            body["scopes"] = [ANALYSIS]
     elif operation == "renew":
         etag = consent(s, route, etag, scopes=()).etag
         body["scopes"] = [ANALYSIS]
@@ -406,11 +409,29 @@ def test_access_refusal_precedes_receipt_without_duplicating_history(scenario, o
     assert len(events) == (4 if operation == "renew" else 3)
     assert snapshot["version"] == first.json()["version"] == len(events) + 1
     assert len(snapshot["adoption_reports"]) == int(operation == "report")
-    assert len(snapshot["authorization_history"]) == {"report": 1, "withdraw": 2, "renew": 3}[operation]
+    assert len(snapshot["authorization_history"]) == {"report": 1, "withdraw": 2, "renew": 3, "partial": 2}[operation]
     if operation != "report":
         assert snapshot["authorization"]["scopes"] == body["scopes"]
 
+    own = f"{BASE}/withdrawable-authorizations"
+    if operation == "partial":
+        assert port.lookup_binding(UUID(s.world.tenant_id), ref) is not None
+        assert len(snapshot["decisions"]) == 1
+        assert "report_member_portfolio_adoption" not in snapshot["allowed_actions"]
+        row, = s.call(MEMBER, "GET", own).body["items"]
+        assert row["version"] == 4 and row["scopes"] == [ANALYSIS]
+
     principals = runtime.base_authenticator._principals
+    if operation == "report":
+        with monkeypatch.context() as disabled:
+            disabled.setitem(principals, key, replace(principals[key], enabled=False))
+            refused = submit()
+            assert refused.status_code == 403 and refused.json()["code"] == "COMPANY_CAPABILITY_NOT_APPROVED"
+            s.call(MEMBER, "GET", own, expect=(403,))
+        s.world.link_customer(s.actor(MEMBER), s.actor(MEMBER))
+        assert submit().status_code == 404
+        assert s.call(MEMBER, "GET", own).body["items"] == []
+        s.world.link_customer(s.actor(MEMBER), entry["customer_id"])
     with monkeypatch.context() as missing:
         missing.delitem(principals, key)
         assert submit().status_code == 401
@@ -420,6 +441,9 @@ def test_access_refusal_precedes_receipt_without_duplicating_history(scenario, o
             code = "MEMBER_ACTION_FORBIDDEN"
         else:
             restricted.setattr(runtime.service_capabilities._authority, "rows", {})
+            if operation == "report":
+                row, = s.call(MEMBER, "GET", own).body["items"]
+                assert row["version"] == snapshot["version"]
             code = "COMPANY_CAPABILITY_NOT_APPROVED"
             assert s.client.get(f"/api/v1{route}", headers={"Authorization": key}).status_code == 403
         refused = submit()
