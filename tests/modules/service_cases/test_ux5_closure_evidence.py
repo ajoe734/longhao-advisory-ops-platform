@@ -27,13 +27,16 @@ from uuid import uuid4
 import pytest
 
 from modules.service_cases.domain import (
-    ActorContext, ConflictError, DependencyUnavailableError, ServiceCase, wire_time,
+    ActorContext, ConflictError, DependencyUnavailableError, ServiceCase, ValidationError, wire_time,
 )
 from modules.service_cases.ports import FakeRefundOutcomes
+from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender
 
 from tests.modules.service_cases.conftest import (
     CHANNEL_BINDING,
+    CONTEXT_EVIDENCE,
     CUSTOMER_ID,
+    INTERACTION_CONTENT_ASSET,
     NOTICE_EVIDENCE,
     NOW,
     RECEIPT_EVIDENCE,
@@ -192,6 +195,266 @@ def test_resolve_action_hidden_and_blocked_once_a_reopened_case_refund_goes_pend
             expected_version=current["version"], idempotency_key="refund-relink-resolve-002",
         )
     assert failure.value.code == "refund_outcome_pending"
+
+
+def test_resolve_blocked_for_refund_case_with_no_refund_ever_linked(m13, agent):
+    """Codex retry finding 1: escalating a refund case to finance without
+    ever filling in linked_refund_id is "no result yet", not an exemption
+    from the refund-result gate -- before this fix the gate only checked a
+    refund it was explicitly told about, so omitting linked_refund_id
+    entirely bypassed it."""
+    service = m13["service"]
+    case = create_case(service, agent, "refund-never-linked-create-001", category="refund").data
+    escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "finance", "reason_code": "customer_requested_refund", "due_at": wire_time(NOW),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=case["version"], idempotency_key="refund-never-linked-escalate-001").data
+    assert escalated["linked_refund_id"] is None
+    assert escalated["state"] == "waiting_internal"
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=latest["version"], idempotency_key="refund-never-linked-resolve-001",
+        )
+    assert failure.value.code == "refund_outcome_pending"
+
+
+def test_resolve_blocked_for_technical_case_with_no_customer_facing_response(m13, agent):
+    """Codex retry finding 1, technical half: a technical case handed to the
+    technical queue with no response ever sent has "沒有處置結果"; before
+    this fix nothing checked that a technical case actually produced a
+    processed customer-facing response before resolving."""
+    service = m13["service"]
+    case = create_case(service, agent, "technical-no-dispatch-create-001", category="technical").data
+    escalated = service.escalate_service_case(agent, case["id"], {
+        "target_queue": "technical", "reason_code": "repair_login_required", "due_at": wire_time(NOW),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=case["version"], idempotency_key="technical-no-dispatch-escalate-001").data
+    assert escalated["state"] == "waiting_internal"
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=latest["version"], idempotency_key="technical-no-dispatch-resolve-001",
+        )
+    assert failure.value.code == "technical_result_pending"
+
+
+def test_resolve_allowed_for_technical_case_once_a_response_is_processed(m13, agent, agent_two, messaging_adapter):
+    service = m13["service"]
+    case = create_case(service, agent, "technical-dispatch-create-001", category="technical").data
+    dispatch = _send_response(m13, agent, agent_two, case, "technical-dispatch")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-technical-1",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="technical-dispatch-receipt-001")
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" in latest["allowed_actions"]
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
+        expected_version=latest["version"], idempotency_key="technical-dispatch-resolve-001",
+    ).data
+    assert resolved["state"] == "resolved"
+
+
+# ---- a linked refund cannot be substituted --------------------------------
+
+def test_resolve_blocked_when_resolve_tries_to_substitute_a_different_refund(m13, agent):
+    """Codex retry finding 2: once a case is linked to refund A, naming a
+    different (even confirmed) refund B at resolve time must not silently
+    swap the case onto B's result and discard A's still-pending refund."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-swap-create-001", category="refund").data
+    refund_a = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_a, "confirmed")
+    resolved = service.resolve_service_case(
+        agent, case["id"], _resolve_body(linked_refund_id=refund_a),
+        expected_version=case["version"], idempotency_key="refund-swap-resolve-001",
+    ).data
+    reopened = service.reopen_service_case(
+        agent, case["id"], {"reason_code": "customer_disputes_refund_amount"},
+        expected_version=resolved["version"], idempotency_key="refund-swap-reopen-001",
+    ).data
+    refund_outcomes.set_status(TENANT, refund_a, "reconciliation_required")
+    refund_b = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_b, "confirmed")
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(linked_refund_id=refund_b, resolution_code="refund_reconciled"),
+            expected_version=reopened["version"], idempotency_key="refund-swap-resolve-002",
+        )
+    assert failure.value.code == "refund_already_linked"
+
+    snapshot = m13["repository"].snapshot()
+    stored = snapshot.cases[(TENANT, case["id"])]
+    assert stored.linked_refund_id == refund_a
+    assert stored.status != "resolved"
+
+
+def test_resolve_blocked_when_refund_port_reports_an_unrecognized_status(m13, agent):
+    """Codex retry finding 2: an unrecognized status string from the
+    read-only refund port (not one of finance_control's known terminal or
+    working states) must stay blocking by default -- the gate used a
+    deny-list of known-pending states, so any other string (including a
+    typo or a new upstream status this module has not been told about) fell
+    through as if it were a known result."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-garbage-status-create-001", category="refund").data
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "unknown")
+
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(linked_refund_id=refund_id),
+            expected_version=case["version"], idempotency_key="refund-garbage-status-resolve-001",
+        )
+    assert failure.value.code == "refund_outcome_pending"
+
+
+# ---- an unconfirmed-unknown dispatch cannot be masked by a newer one -----
+
+def test_resolve_blocked_after_worker_dead_letters_an_unknown_provider_result(m13, agent, agent_two):
+    """Codex retry finding 3: workers/tasks/service_cases/tasks.py's
+    ResponseDispatchSender dead-letters a response whose provider result was
+    never confirmed as status "failed" with last_error_code
+    "provider_unknown" -- not as a genuine confirmed failure. resolve must
+    still treat that the same as "unknown", not as an answerable result."""
+    service = m13["service"]
+    case = create_case(service, agent, "worker-unknown-create-001").data
+    _send_response(m13, agent, agent_two, case, "worker-unknown")
+    provider = LocalMessagingProvider()
+    provider.failure_mode = "unknown"
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=1)
+    result = sender.run_once("worker-1")
+    assert result.dead_lettered == 1
+
+    latest = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in latest["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=latest["version"], idempotency_key="worker-unknown-resolve-001",
+        )
+    assert failure.value.code == "response_outcome_unknown"
+
+
+def test_resolve_stays_blocked_even_after_a_second_dispatch_is_queued(m13, agent, agent_two):
+    """Codex retry finding 3: the still-unconfirmed dispatch above must not
+    be bypassed just because an unrelated second response is queued
+    afterwards -- checking only the most recently created dispatch let a
+    fresh "queued" row mask an older one that was never actually
+    confirmed."""
+    service = m13["service"]
+    case = create_case(service, agent, "worker-unknown-second-create-001").data
+    _send_response(m13, agent, agent_two, case, "worker-unknown-second-first")
+    provider = LocalMessagingProvider()
+    provider.failure_mode = "unknown"
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=3)
+    result = sender.run_once("worker-1")
+    assert result.retried == 1
+
+    latest = service.get_service_case(agent, case["id"]).data
+    second_draft = service.draft_service_response(
+        agent, case["id"], draft_body(), expected_version=latest["version"], idempotency_key="worker-unknown-second-draft-001",
+    ).data
+    sha = _draft_content_sha(m13, second_draft)
+    approval = service.approve_service_response_draft(agent_two, second_draft["id"], {
+        "draft_content_sha256": sha, "decision": "approve", "approval_mode": "human_reviewed",
+        "template_version": "manual", "policy_version": "policy-v1", "reason_code": "ok_to_send",
+        "publication_reference_ids": [], "valid_until": "2027-01-01T00:00:00Z",
+    }, expected_version=1, idempotency_key="worker-unknown-second-approve-001").data
+    after_draft = service.get_service_case(agent, case["id"]).data
+    service.send_service_response(agent, case["id"], {
+        "draft_id": second_draft["id"], "draft_content_sha256": approval["draft_content_sha256"],
+        "channel_binding_id": CHANNEL_BINDING, "channel": "email", "approval_mode": "human_reviewed",
+        "approval_id": approval["id"], "template_version": "manual", "publication_reference_ids": [],
+        "valid_until": "2027-01-01T00:00:00Z",
+    }, expected_version=after_draft["version"], idempotency_key="worker-unknown-second-send-001").data
+
+    current = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" not in current["allowed_actions"]
+    with pytest.raises(ConflictError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(),
+            expected_version=current["version"], idempotency_key="worker-unknown-second-resolve-001",
+        )
+    assert failure.value.code == "response_outcome_unknown"
+
+
+# ---- resolution_code must match the case's actual evidence ---------------
+
+def test_resolve_rejects_customer_no_response_without_any_delivered_response(m13, agent):
+    """Codex retry finding 4: nothing was ever delivered to the customer, so
+    claiming customer_no_response (已送達，客戶無回覆) is not a result this
+    case actually has."""
+    service = m13["service"]
+    case = create_case(service, agent, "no-response-claim-create-001").data
+
+    with pytest.raises(ValidationError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+            expected_version=case["version"], idempotency_key="no-response-claim-resolve-001",
+        )
+    assert failure.value.code == "customer_no_response_unsupported"
+
+
+def test_resolve_rejects_customer_no_response_once_the_customer_actually_replied(m13, agent, agent_two, messaging_adapter):
+    """Codex retry finding 4: the customer did reply (an inbound interaction
+    recorded after delivery), so customer_no_response misrepresents the
+    actual outcome even though a response was delivered."""
+    service = m13["service"]
+    case = create_case(service, agent, "no-response-replied-create-001").data
+    dispatch = _send_response(m13, agent, agent_two, case, "no-response-replied")
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "ref-replied-1",
+        "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="no-response-replied-receipt-001")
+    latest = service.get_service_case(agent, case["id"]).data
+    m13["clock"].advance(60)
+    service.add_case_interaction(
+        agent, case["id"], {
+            "channel": "email", "direction": "inbound", "occurred_at": wire_time(m13["clock"]()),
+            "content_asset_id": INTERACTION_CONTENT_ASSET, "summary": "客戶回覆表示已收到答覆",
+        }, expected_version=latest["version"], idempotency_key="no-response-replied-interaction-001",
+    )
+    current = service.get_service_case(agent, case["id"]).data
+
+    with pytest.raises(ValidationError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+            expected_version=current["version"], idempotency_key="no-response-replied-resolve-001",
+        )
+    assert failure.value.code == "customer_no_response_unsupported"
+
+
+def test_resolve_rejects_refund_rejected_when_the_refund_is_actually_confirmed(m13, agent):
+    """Codex retry finding 4: the linked refund is confirmed (paid out), not
+    rejected -- storing resolution_code "refund_rejected" would misrepresent
+    a successful refund as a denied one."""
+    service = m13["service"]
+    refund_outcomes = FakeRefundOutcomes()
+    service.refund_outcomes = refund_outcomes
+    case = create_case(service, agent, "refund-rejected-claim-create-001", category="refund").data
+    refund_id = str(uuid4())
+    refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+
+    with pytest.raises(ValidationError) as failure:
+        service.resolve_service_case(
+            agent, case["id"], _resolve_body(linked_refund_id=refund_id, resolution_code="refund_rejected"),
+            expected_version=case["version"], idempotency_key="refund-rejected-claim-resolve-001",
+        )
+    assert failure.value.code == "refund_rejected_unsupported"
 
 
 # ---- unknown technical delivery result -----------------------------------

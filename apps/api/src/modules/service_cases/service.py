@@ -86,13 +86,24 @@ _LOW_RISK_TEMPLATE_APPROVERS = {"service_response_service"}
 # the compliance (AML) queue.
 _LOW_RISK_TEMPLATE_BLOCKED_CATEGORIES = {"complaint", "refund", "research_question"}
 _CUSTOMER_VISIBLE_DISPATCH_STATES = {"sent", "delivered"}
-# finance_control's _REFUND_STATES minus its terminal/known outcomes
-# (confirmed/failed/rejected/accounting_adjusted/closed); a case may only be
-# resolved once its linked refund has left this set, per UC-14/S14.3 "仍待退款
-# ／技術結果" (docs/ux-v5/text/S14_3.txt).
-_REFUND_OUTCOME_PENDING_STATES = {
-    "requested", "calculated", "approval_pending", "approved", "submitted", "reconciliation_required",
-}
+# finance_control's terminal/known refund outcomes; anything else (still
+# working, or a status string this module does not recognise at all) keeps
+# a case open, per UC-14/S14.3 "仍待退款／技術結果" (docs/ux-v5/text/S14_3.txt).
+# An allow-list of known-terminal states, not a deny-list of known-pending
+# ones, so an unexpected or garbled port response can never be mistaken for
+# a known result.
+_REFUND_OUTCOME_KNOWN_STATES = {"confirmed", "failed", "rejected", "accounting_adjusted", "closed"}
+# A dispatch that has actually left the send queue with some provider
+# acknowledgement; required as the "必要結果" for a technical case before it
+# may resolve (UC-14-C: transferring the problem to the technical queue is
+# not itself a result).
+_DISPATCH_PROCESSED_STATES = {"accepted", "sent", "delivered", "failed"}
+# resolution_code values that assert a specific, checkable fact rather than
+# a free-text label; resolve_service_case verifies each against the case's
+# own evidence before storing it (UC-14/S14.3 "不同類型有不同品質分母,不能都
+# 算成功").
+_CUSTOMER_NO_RESPONSE_CODES = {"customer_no_response"}
+_REFUND_REJECTED_CODES = {"refund_rejected"}
 
 
 @dataclass(frozen=True)
@@ -946,6 +957,9 @@ class ServiceCaseService:
             technical_block = self._unknown_technical_result_block(state, case)
             if technical_block is not None:
                 raise technical_block
+            claim_block = self._resolution_claim_block(state, case, resolution_code, linked_refund_id)
+            if claim_block is not None:
+                raise claim_block
             resolution = CaseResolution(
                 id=new_id(), tenant_id=context.tenant_id, case_id=case_id, resolution_code=resolution_code,
                 resolution_summary=resolution_summary, customer_notice_evidence_id=notice_evidence_id,
@@ -1541,21 +1555,37 @@ class ServiceCaseService:
         return self._authorized(context, _SERVICE_AGENT)
 
     def _pending_refund_block(self, case: ServiceCase, candidate_refund_id: str | None = None) -> DomainError | None:
-        """None once the case's linked refund (if any) has a known outcome.
+        """None once the case's necessary refund result is known.
 
         A refund still in a finance_control working state (not yet confirmed,
         rejected, failed or closed) means the case must stay open; per UC-14/
         S14.3 "仍待退款／技術結果" only a confirmed result may be resolved as
         done, and explicit rejection/failure still counts as known so it does
-        not block resolution forever.
+        not block resolution forever. A refund case that was never linked to
+        any refund at all (e.g. handed off to finance but the id was never
+        filled in) is exactly the same "no result yet" case, not an
+        exemption. Once a case is linked to one refund, resolving it against
+        a *different* refund id is refused outright: that would silently
+        discard the first refund's still-open obligation instead of
+        resolving it.
         """
+        if case.linked_refund_id and candidate_refund_id and candidate_refund_id != case.linked_refund_id:
+            return ConflictError(
+                "case is already linked to a different refund; resolve that refund's own result, not a substitute",
+                code="refund_already_linked",
+            )
         refund_id = candidate_refund_id or case.linked_refund_id
         if not refund_id:
+            if case.category == "refund":
+                return ConflictError(
+                    "a refund case requires its refund linked and confirmed before resolving",
+                    code="refund_outcome_pending",
+                )
             return None
         if self.refund_outcomes is None:
             return DependencyUnavailableError("refund outcome confirmation is unavailable")
         status = self.refund_outcomes.status(case.tenant_id, refund_id)
-        if status is None or status in _REFUND_OUTCOME_PENDING_STATES:
+        if status not in _REFUND_OUTCOME_KNOWN_STATES:
             return ConflictError(
                 "linked refund outcome is not yet confirmed; resolve once the refund result is known",
                 code="refund_outcome_pending",
@@ -1563,28 +1593,72 @@ class ServiceCaseService:
         return None
 
     def _unknown_technical_result_block(self, state: StoreState, case: ServiceCase) -> DomainError | None:
-        """None unless the latest customer response delivery result is unknown.
+        """None unless the case's necessary technical/response result is unknown.
 
-        An explicit delivery failure or a delivered-but-unanswered response is
-        a known outcome that may still be resolved (with that outcome
-        recorded); only "unknown" (the provider never confirmed a result)
-        blocks resolution, per UC-14-C "unknown 查原筆；只按安全條件重試".
+        A technical case handed to its queue is not itself a result -- it must
+        have actually produced a processed customer-facing response (UC-14-C:
+        "未解問題不因已轉交即結案"). Separately, once *any* of the case's
+        dispatches has an unconfirmed provider outcome -- status "unknown", or
+        dead-lettered with last_error_code "provider_unknown" after the
+        worker's retries ran out without ever confirming it -- the case stays
+        blocked even if a newer, unrelated dispatch was queued afterwards;
+        checking only the most recent dispatch let a fresh "queued" row mask
+        an older, still-unconfirmed one. An explicit delivery failure
+        confirmed by a provider receipt (no last_error_code set) is a known
+        outcome and does not block, per UC-14-C "unknown 查原筆；只按安全條件
+        重試".
         """
-        latest = self._latest_response_dispatch(state, case.tenant_id, case.id)
-        if latest is not None and latest.status == "unknown":
+        dispatches = self._case_response_dispatches(state, case.tenant_id, case.id)
+        if case.category == "technical" and not any(row.status in _DISPATCH_PROCESSED_STATES for row in dispatches):
             return ConflictError(
-                "latest response delivery result is unknown; confirm the technical result before resolving",
+                "a technical case requires a processed customer-facing response before resolving",
+                code="technical_result_pending",
+            )
+        if any(row.status == "unknown" or row.last_error_code == "provider_unknown" for row in dispatches):
+            return ConflictError(
+                "a response delivery result is unknown; confirm the technical result before resolving",
                 code="response_outcome_unknown",
             )
         return None
 
+    def _resolution_claim_block(
+        self, state: StoreState, case: ServiceCase, resolution_code: str, candidate_refund_id: str | None,
+    ) -> DomainError | None:
+        """None unless resolution_code asserts a fact the case's own evidence does not support.
+
+        "customer_no_response" and "refund_rejected" each claim a specific,
+        checkable result; UC-14/S14.3 "不同類型有不同品質分母,不能都算成功"
+        means the service must verify the claim instead of trusting the
+        free-text resolution_code outright.
+        """
+        if resolution_code in _CUSTOMER_NO_RESPONSE_CODES:
+            delivered = [row for row in self._case_response_dispatches(state, case.tenant_id, case.id) if row.status == "delivered"]
+            if not delivered:
+                return ValidationError(
+                    "customer_no_response requires a delivered response with no reply", code="customer_no_response_unsupported", field_name="resolution_code",
+                )
+            last_delivered_at = max(row.delivered_at or row.created_at for row in delivered)
+            replied = any(
+                interaction.direction == "inbound" and interaction.occurred_at > last_delivered_at
+                for (tenant, _), interaction in state.interactions.items()
+                if tenant == case.tenant_id and interaction.case_id == case.id
+            )
+            if replied:
+                return ValidationError(
+                    "the customer already replied; customer_no_response does not apply", code="customer_no_response_unsupported", field_name="resolution_code",
+                )
+        if resolution_code in _REFUND_REJECTED_CODES:
+            refund_id = candidate_refund_id or case.linked_refund_id
+            status = self.refund_outcomes.status(case.tenant_id, refund_id) if refund_id and self.refund_outcomes else None
+            if status != "rejected":
+                return ValidationError(
+                    "refund_rejected requires the linked refund's confirmed rejection", code="refund_rejected_unsupported", field_name="resolution_code",
+                )
+        return None
+
     @staticmethod
-    def _latest_response_dispatch(state: StoreState, tenant_id: str, case_id: str) -> ResponseDispatch | None:
-        dispatches = [
-            row for (tenant, _), row in state.response_dispatches.items()
-            if tenant == tenant_id and row.case_id == case_id
-        ]
-        return max(dispatches, key=lambda row: (row.created_at, row.id), default=None)
+    def _case_response_dispatches(state: StoreState, tenant_id: str, case_id: str) -> list[ResponseDispatch]:
+        return [row for (tenant, _), row in state.response_dispatches.items() if tenant == tenant_id and row.case_id == case_id]
 
     @staticmethod
     def _page_offset(cursor: str | None, limit: int) -> int:

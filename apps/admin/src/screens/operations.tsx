@@ -2,7 +2,7 @@ import { StatePanel } from "../shell/states";
 import { canReadCompanyPool } from "../shell/workbench";
 import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
@@ -16,7 +16,7 @@ import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page a
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
-import { AppealRefundPanel, CaseDetail, FetchM13Api, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
+import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
 import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
 import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
 import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
@@ -316,7 +316,20 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const [error, setError] = useState<string | null>(null);
   const interactionPagination = useCursorPagination();
   const responsePagination = useCursorPagination();
-  const [state, reload] = useViewState<M13View<CaseDetailModel>>(
+  // Keyed by "operation:version:requestSignature" so a user retrying the
+  // exact same attempt (e.g. after a 503) replays the same Idempotency-Key
+  // instead of minting a fresh one every click; a genuinely new attempt
+  // (different input, or the case moved to a new version) gets its own key.
+  const idempotencyKeyCache = useRef(new Map<string, string>());
+  const stableIdempotencyKey = (operation: string, signature: string): string => {
+    const cacheKey = `${operation}:${signature}`;
+    const existing = idempotencyKeyCache.current.get(cacheKey);
+    if (existing) return existing;
+    const fresh = idempotencyKey(operation);
+    idempotencyKeyCache.current.set(cacheKey, fresh);
+    return fresh;
+  };
+  const [state, reload, setState] = useViewState<M13View<CaseDetailModel>>(
     () => id ? Promise.all([
       api.getCase(id),
       api.listCaseInteractions(id, { limit: 50, cursor: interactionPagination.cursor, asOf: interactionPagination.asOf }),
@@ -327,20 +340,51 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
     { kind: "loading" }, [api, id, interactionPagination.cursor, interactionPagination.asOf, responsePagination.cursor, responsePagination.asOf],
   );
   if (!id) return <IdLookup label="客服案件 ID" base="/support" />;
-  const act = async (run: (etag: string) => Promise<unknown>) => {
+  // The ETag sent with each command must be the version actually displayed
+  // (states.txt "他人已修改": compare against what the user saw, never
+  // silently re-fetch the latest version right before mutating it) -- using
+  // a fresh GET here defeats optimistic concurrency, since the If-Match
+  // would then always match whatever the server currently holds.
+  const previousModel = (): CaseDetailModel | undefined =>
+    state.kind === "ready" || state.kind === "stale" || state.kind === "conflict" ? state.value : undefined;
+  const currentCase = previousModel()?.case ?? null;
+  const act = async (operation: string, signature: string, run: (etag: string, key: string) => Promise<unknown>) => {
+    if (!currentCase) return;
     try {
-      const current = await api.getCase(id);
-      await run(current.etag);
+      await run(etagOf(currentCase), stableIdempotencyKey(operation, signature));
       setError(null);
       interactionPagination.reset();
       responsePagination.reset();
       reload();
-    } catch (failure) { setError(describe(failure)); }
+    } catch (failure) {
+      if (failure instanceof M13ApiError && failure.problem.status === 412) {
+        // Stop and let the operator compare, per S14.3 "他人已修改"; do not
+        // retry with a newer version behind their back.
+        setState(m13Failed<CaseDetailModel>(failure, previousModel()));
+        return;
+      }
+      setError(describe(failure));
+    }
   };
-  const escalate = () => act(async (etag) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, idempotencyKey("escalate_service_case")));
-  const resolve = () => act(async (etag) => api.resolveCase(id, etag, { resolution_code: "answered", resolution_summary: "已回覆客戶並確認處理完畢。", customer_notice_evidence_id: await attachSyntheticEvidence(fetcher, `resolution notice ${id}`) }, idempotencyKey("resolve_service_case")));
-  const reopen = () => act((etag) => api.reopenCase(id, etag, { reason_code: "same_problem_reported_again" }, idempotencyKey("reopen_service_case")));
-  const draft = () => act((etag) => api.draftResponse(id, etag, { knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional", model_policy_version: "local-drafting-v1" }, idempotencyKey("draft_service_response")));
+  const escalate = () => act(
+    "escalate_service_case", `escalate:${currentCase?.version ?? ""}`,
+    async (etag, key) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, key),
+  );
+  const resolve = (resolutionCode: string, resolutionSummary: string) => act(
+    "resolve_service_case", `resolve:${currentCase?.version ?? ""}:${resolutionCode}:${resolutionSummary}`,
+    async (etag, key) => api.resolveCase(id, etag, {
+      resolution_code: resolutionCode, resolution_summary: resolutionSummary,
+      customer_notice_evidence_id: await attachSyntheticEvidence(fetcher, `resolution notice ${id}: ${resolutionSummary}`),
+    }, key),
+  );
+  const reopen = (reasonCode: string, note: string) => act(
+    "reopen_service_case", `reopen:${currentCase?.version ?? ""}:${reasonCode}:${note}`,
+    (etag, key) => api.reopenCase(id, etag, { reason_code: reasonCode, note }, key),
+  );
+  const draft = () => act(
+    "draft_service_response", `draft:${currentCase?.version ?? ""}`,
+    (etag, key) => api.draftResponse(id, etag, { knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional", model_policy_version: "local-drafting-v1" }, key),
+  );
   const panel: M13View<AppealRefundModel> = state.kind === "ready" ? {
     kind: "ready", value: {
       case: state.value.case,
