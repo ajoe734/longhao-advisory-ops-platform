@@ -65,14 +65,14 @@ class DrillBus(LocalEventBus):
         return super().publish(envelope)
 
 
-def _principal(key: str) -> Principal:
+def _principal(key: str, method: str = "GET", path: str = "/api/v1/people/staff") -> Principal:
     return SyntheticAuthenticator().authenticate(
-        Request("GET", "/api/v1/people/staff", {"authorization": PERSONAS_BY_KEY[key].authorization})
+        Request(method, path, {"authorization": PERSONAS_BY_KEY[key].authorization})
     )
 
 
 def _actor(key: str) -> ActorContext:
-    principal = _principal(key)
+    principal = _principal(key, "POST", "/crm")
     return ActorContext(str(principal.tenant_id), str(principal.actor_id), principal.roles)
 
 
@@ -278,11 +278,13 @@ def _measure_people(service: PeopleService, asset: AssetRecord) -> dict:
              and assignment["assignee_id"] == work["assignee_id"] == staff_id
              and assignment["history"] == work["history"] and work["history"][0]["evidence_id"] == asset.asset_id,
              "people_work_mismatch")
-    rows = {
-        "staff_work_projection": stored, "people_command": commands, "changes": projection.changes,
-        "revisions": projection.revisions, "work": projection.work, "history": history,
+    rows = asdict(projection)
+    for item in rows["work"].values():
+        item["recusals"] = sorted(item["recusals"])
+    rows.update({
+        "staff_work_projection": stored, "people_command": commands, "history": history,
         "work_history": work["history"], "authority": {staff_id: authority},
-    }
+    })
     return {
         "counts": {key: len(value) for key, value in rows.items()},
         "sha256": {key: canonical_hash(value) for key, value in rows.items()},
@@ -290,15 +292,25 @@ def _measure_people(service: PeopleService, asset: AssetRecord) -> dict:
     }
 
 
+def _schema_digest(db: sqlite3.Connection) -> str:
+    # Include indexes and immutability triggers. The repository constructor
+    # creates missing objects, which could otherwise hide an incomplete image.
+    return canonical_hash(db.execute(
+        "SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name"
+    ).fetchall())
+
+
 def _backup(source: Path, backup: Path, *, dataset: str = "m10") -> dict:
     database, evidence = SOURCES[dataset]
+    manifest = {"format_version": FORMAT_VERSION}
     # SqliteRepository uses WAL. A filesystem copy of the main live file could miss commits.
     with closing(sqlite3.connect((source / database).as_uri() + "?mode=ro", uri=True)) as live, \
             closing(sqlite3.connect(backup / database)) as image:
+        if dataset == "people":
+            manifest["schema_sha256"] = _schema_digest(live)
         live.backup(image)
     shutil.copyfile(source / evidence, backup / evidence)
-    hashes = {name: sha256((backup / name).read_bytes()).hexdigest() for name in (database, evidence)}
-    manifest = {"format_version": FORMAT_VERSION, "sha256": hashes}
+    manifest["sha256"] = {name: sha256((backup / name).read_bytes()).hexdigest() for name in (database, evidence)}
     (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return manifest
 
@@ -340,8 +352,7 @@ def _restore(backup: Path, target: Path, trusted: dict, *, dataset: str = "m10")
     with closing(sqlite3.connect((target / database).as_uri() + "?mode=ro", uri=True)) as db:
         _require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "sqlite_integrity")
         if dataset == "people":
-            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-            _require({"staff_work_projection", "people_command"} <= tables, "incompatible_people_schema")
+            _require(_schema_digest(db) == trusted.get("schema_sha256"), "incompatible_people_schema")
     world = SyntheticWorld()
     record = json.loads((target / evidence).read_text(encoding="utf-8"))
     digest = record.pop("sha256")
