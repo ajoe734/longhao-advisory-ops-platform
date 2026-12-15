@@ -56,7 +56,12 @@ function loadError(error: unknown) {
 
 const UNKNOWN_RESULT_TEXT = "尚無法確認儲存結果。可重送原請求查明結果；重讀資料僅更新顯示，讀取失敗或版本未變時不會解除待查。";
 
-type Mutation = { path: string; body: object; version: number; key: string };
+// `baseline` is the sub-resource's own identifying count/version as of the
+// moment this command was submitted -- e.g. authorization.version, or how
+// many source-binding / adoption-report entries already existed. It is what
+// lets effectVisible tell "this command's own new record landed" apart from
+// "the value already looked like that before I even sent anything".
+type Mutation = { path: string; body: object; version: number; key: string; baseline: number };
 type Outcome =
   | { kind: "ok" }
   | { kind: "conflict"; status: number; message: string }
@@ -87,29 +92,68 @@ function sameScopes(a: Purpose[], b: Purpose[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
 }
 
+// Computed at submission time, from the data then on screen -- the baseline a
+// later reread must be shown to have moved past before THIS command's own
+// effect can be believed visible (see effectVisible below).
+function baselineFor(path: string, data: Workspace): number {
+  if (path === "/authorization") return data.authorization?.version ?? 0;
+  if (path === "/portfolio") return data.source_history.length;
+  const decision = /^\/decisions\/([^/]+)\/adoption-reports$/.exec(path);
+  if (decision) {
+    const decisionId = decodeURIComponent(decision[1]!);
+    return data.adoption_reports.filter((row) => row.decision_id === decisionId).length;
+  }
+  return 0;
+}
+
+// A withdrawal is specifically an /authorization command that sets scopes to
+// empty -- never any other command kind, and never an /authorization command
+// that grants or changes (non-empty) scopes.
+function isWithdrawal(command: Mutation): boolean {
+  const scopes = (command.body as { scopes?: Purpose[] }).scopes;
+  return command.path === "/authorization" && Array.isArray(scopes) && scopes.length === 0;
+}
+
 // The workspace's aggregate version is shared across three unrelated command
-// types (authorization, source binding, adoption reporting), so a newer version
-// alone never proves THIS pending command's effect -- an unrelated command can
-// just as easily have produced it. Only a change matching this command's own
-// submitted body, on top of a newer version, counts as a verified result.
+// types (authorization, source binding, adoption reporting), so a newer
+// aggregate version alone never proves THIS pending command's effect -- an
+// unrelated command can just as easily have produced it, and the sub-resource
+// can already have held the submitted values before this command was ever
+// sent (nothing to do with it). Only a NEW sub-resource record (version/count
+// past this command's own baseline) that also matches the submitted body
+// counts as a verified result of this specific command.
 function effectVisible(command: Mutation, data: Workspace): boolean {
   if (data.version <= command.version) return false;
   if (command.path === "/authorization") {
     const scopes = (command.body as { scopes?: Purpose[] }).scopes ?? [];
-    return sameScopes(scopes, data.authorization?.scopes ?? []);
+    return !!data.authorization && data.authorization.version > command.baseline && sameScopes(scopes, data.authorization.scopes);
   }
   if (command.path === "/portfolio") {
     const body = command.body as { source_snapshot_id: string; advisor_id: string };
-    return data.portfolio?.source_snapshot_id === body.source_snapshot_id && data.portfolio?.advisor_id === body.advisor_id;
+    return data.source_history.length > command.baseline
+      && data.portfolio?.source_snapshot_id === body.source_snapshot_id && data.portfolio?.advisor_id === body.advisor_id;
   }
   const decision = /^\/decisions\/([^/]+)\/adoption-reports$/.exec(command.path);
   if (decision) {
     const decisionId = decodeURIComponent(decision[1]!);
     const body = command.body as { adoption: AdoptionStatus; executed_at: string | null };
-    return data.adoption_reports.some((row) =>
-      row.decision_id === decisionId && row.adoption === body.adoption && !!row.execution_evidence === !!body.executed_at);
+    const forDecision = data.adoption_reports.filter((row) => row.decision_id === decisionId);
+    if (forDecision.length <= command.baseline) return false;
+    const latest = forDecision[forDecision.length - 1]!;
+    return latest.adoption === body.adoption && !!latest.execution_evidence === !!body.executed_at;
   }
   return false;
+}
+
+// Once a command has been definitively rejected (412) for a contract, the
+// version it was rejected at never again counts as safe to edit from -- not
+// just immediately after, but for as long as this screen holds state for the
+// contract. `floor` only ever ratchets up (on a new rejection); it is never
+// cleared, so a later read that regresses back to or below it (a stale/lagged
+// GET, not a real rollback -- versions never actually go backwards) is still
+// caught, even across navigating away and reopening the same contract.
+function isLocked(floor: number | undefined, version: number): boolean {
+  return floor !== undefined && version <= floor;
 }
 
 export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: typeof fetch; showWithdrawal: boolean }) {
@@ -157,7 +201,8 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
           setPending={(command) => setPending(contract, command)} setStale={(version) => setStale(contract, version)} />
       : <>
         {showWithdrawal && <WithdrawalPanel api={api} onWithdrawn={refreshPage}
-          pendingByContract={pendingByContract} staleByContract={staleByContract} setPending={setPending} setStale={setStale} />}
+          pendingByContract={pendingByContract} staleByContract={staleByContract} setPending={setPending} setStale={setStale}
+          onOpenContract={(id) => { focusedContract.current = id; setContract(id); }} />}
         {page.kind === "loading" && <p role="status">載入親帶契約…</p>}
         {page.kind === "failed" && <p role="alert">{loadError(page.error)} <button onClick={refreshPage}>重試</button></p>}
         {page.kind === "ready" && <>
@@ -181,11 +226,12 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
   </section>;
 }
 
-function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract, setPending, setStale }: {
+function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract, setPending, setStale, onOpenContract }: {
   api: MemberPortfolioApi; onWithdrawn: () => void;
   pendingByContract: Record<string, Mutation>; staleByContract: Record<string, number>;
   setPending: (contractId: string, command: Mutation | undefined) => void;
   setStale: (contractId: string, version: number | undefined) => void;
+  onOpenContract: (contractId: string) => void;
 }) {
   type Selected = { row: WithdrawableAuthorization; key: string; policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256"> };
   const [cursor, setCursor] = useState<string>();
@@ -195,24 +241,22 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
   const load = useMemo(() => () => api.listWithdrawable(cursor), [api, cursor]);
   const [view, refresh] = useMemberResource(load);
 
-  // A 412 locks the stale row (it must not be resubmitted blind); once a reread
-  // genuinely shows a different version for that contract, the lock lifts.
-  useEffect(() => {
-    if (view.kind !== "ready") return;
-    for (const row of view.data.items) {
-      const staleVersion = staleByContract[row.contract_id];
-      if (staleVersion !== undefined && row.version !== staleVersion) setStale(row.contract_id, undefined);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view]);
-
   function withdrawCommand(row: WithdrawableAuthorization, key: string, policy: Pick<WithdrawalPage, "policy_version" | "policy_sha256">): Mutation {
-    return { path: "/authorization", version: row.version, key, body: { scopes: [], policy_version: policy.policy_version, policy_sha256: policy.policy_sha256 } };
+    return {
+      path: "/authorization", version: row.version, key, baseline: row.authorization_version,
+      body: { scopes: [], policy_version: policy.policy_version, policy_sha256: policy.policy_sha256 },
+    };
   }
 
   async function submit(contractId: string, command: Mutation) {
     setBusy(true);
     setMessage(undefined);
+    // Register the command as pending BEFORE sending it, not only once an
+    // unknown result comes back -- WorkspaceDetail, mounted for the same
+    // contract, shares this registry and must see the lock immediately, not
+    // only after this request resolves, so it cannot start a second command
+    // against the same contract while this one is still in flight.
+    setPending(contractId, command);
     const outcome = await send(api, contractId, command);
     if (outcome.kind === "ok") {
       setPending(contractId, undefined);
@@ -224,7 +268,7 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
       setPending(contractId, undefined);
       setSelected(undefined);
       setMessage({ error: true, text: "無法依原版本撤回，請核對重新載入的授權。" });
-      if (outcome.status === 412) setStale(contractId, command.version);
+      if (outcome.status === 412) setStale(contractId, Math.max(staleByContract[contractId] ?? 0, command.version));
       refresh();
     } else {
       // Unknown result: keep the exact same key/version/body resendable under the
@@ -246,6 +290,7 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
         {view.data.items.map((row) => {
           const pending = pendingByContract[row.contract_id];
           const stale = staleByContract[row.contract_id];
+          const locked = isLocked(stale, row.version);
           return <li key={row.contract_id}>
             <p>契約 {row.contract_id} · 授權第 {row.authorization_version} 版 · {
               row.scopes.map((scope) => scope === ANALYSIS ? "專屬投組分析" : "會員執行回報").join("、")
@@ -253,12 +298,27 @@ function WithdrawalPanel({ api, onWithdrawn, pendingByContract, staleByContract,
             {selected?.row.contract_id === row.contract_id ? <div className="member-actions">
               <button disabled={busy} onClick={() => void submit(row.contract_id, withdrawCommand(selected.row, selected.key, selected.policy))}>確認撤回資料授權</button>
               <button disabled={busy} onClick={() => setSelected(undefined)}>取消</button>
-            </div> : pending ? <div className="member-actions">
-              <p role="alert">尚無法確認撤回結果，可重送原請求。</p>
-              <button disabled={busy} onClick={() => void submit(row.contract_id, pending)}>確認撤回資料授權</button>
-            </div> : <button disabled={busy || !!selected || (stale !== undefined && stale === row.version)} onClick={() => setSelected({
-              row, key: idempotencyKey("member_authorization_withdrawal"), policy: view.data,
-            })}>撤回這筆授權</button>}
+            </div> : pending ? (
+              // A pending command here is not necessarily a withdrawal -- the same
+              // contract-keyed registry is shared with WorkspaceDetail, which can
+              // leave behind an unresolved grant, source bind, or adoption report.
+              // Resending it under this panel's own "確認撤回資料授權" label and
+              // declaring "已撤回資料授權" on success would misreport what the
+              // command actually did; only an actual withdrawal command may be
+              // offered and labelled here.
+              isWithdrawal(pending) ? <div className="member-actions">
+                <p role="alert">尚無法確認撤回結果，可重送原請求。</p>
+                <button disabled={busy} onClick={() => void submit(row.contract_id, pending)}>確認撤回資料授權</button>
+              </div> : <div className="member-actions">
+                <p role="alert">此契約另有操作結果尚待查明，請至工作區詳情頁處理後再撤回。</p>
+                <button disabled={busy} onClick={() => onOpenContract(row.contract_id)}>前往工作區查明</button>
+              </div>
+            ) : <div className="member-actions">
+              <button disabled={busy || !!selected || locked} onClick={() => setSelected({
+                row, key: idempotencyKey("member_authorization_withdrawal"), policy: view.data,
+              })}>撤回這筆授權</button>
+              {locked && <button disabled={busy} onClick={refresh}>重新讀取</button>}
+            </div>}
           </li>;
         })}
       </ul>}
@@ -291,6 +351,11 @@ function WorkspaceDetail({ api, contract, onBack, pending, stale, setPending, se
   const execute = async (command: Mutation) => {
     setBusy(true);
     setResult(undefined);
+    // Register as pending BEFORE sending, not only once an unknown result comes
+    // back -- the withdrawal entry shares this same contract-keyed registry and
+    // must see the lock immediately, so it cannot start a second command
+    // against the same contract while this one is still in flight.
+    setPending(command);
     const outcome = await send(api, contract, command);
     if (outcome.kind === "ok") {
       setPending(undefined);
@@ -300,7 +365,7 @@ function WorkspaceDetail({ api, contract, onBack, pending, stale, setPending, se
       setPending(undefined);
       setResult({ kind: "error", text: outcome.message });
       if ([412, 403, 404].includes(outcome.status)) refresh();
-      if (outcome.status === 412) setStale(command.version);
+      if (outcome.status === 412) setStale(Math.max(stale ?? 0, command.version));
     } else {
       setPending(command);
       setResult({ kind: "error", text: UNKNOWN_RESULT_TEXT });
@@ -321,22 +386,19 @@ function WorkspaceDetail({ api, contract, onBack, pending, stale, setPending, se
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending, view]);
 
-  // A 412 means the data on screen is provably stale; it stays locked -- re-readable,
-  // but not editable -- until a reread genuinely shows a newer version, never from a
-  // single reread that itself still echoes the rejected version.
-  useEffect(() => {
-    if (stale !== undefined && view.kind === "ready" && view.data.version > stale) {
-      setStale(undefined);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stale, view]);
+  const locked = view.kind === "ready" && isLocked(stale, view.data.version);
 
   return <div className="member-workspace">
     <button onClick={onBack} className="member-back" disabled={busy}>返回契約清單</button>
     <h2 tabIndex={-1} ref={heading}>契約 {contract}</h2>
     {result && <p role={result.kind === "error" ? "alert" : "status"}>{result.text}
-      {!pending && stale !== undefined && <> <button disabled={busy} onClick={refresh}>重新讀取最新版本</button></>}
+      {!pending && locked && <> <button disabled={busy} onClick={refresh}>重新讀取最新版本</button></>}
     </p>}
+    {/* A persisted lock (set by an earlier 412, possibly in a prior mount of this
+        very contract) must keep showing the reread path even once `result` itself
+        has reset -- e.g. right after reopening the same contract fresh. */}
+    {!result && !pending && locked &&
+      <p role="alert">工作區已更新。請重新讀取最新版本後再送出。 <button disabled={busy} onClick={refresh}>重新讀取最新版本</button></p>}
     {pending && <div className="member-actions">
       <button disabled={busy} onClick={() => void execute(pending)}>重送原請求</button>
       <button disabled={busy} onClick={refresh}>重讀資料</button>
@@ -346,8 +408,10 @@ function WorkspaceDetail({ api, contract, onBack, pending, stale, setPending, se
     {view.kind === "ready" && <WorkspaceContent
       key={view.data.version}
       data={view.data}
-      disabled={busy || !!pending || stale !== undefined}
-      submit={(path, body) => void execute({ path, body, version: view.data.version, key: idempotencyKey("member_workspace") })}
+      disabled={busy || !!pending || locked}
+      submit={(path, body) => void execute({
+        path, body, version: view.data.version, key: idempotencyKey("member_workspace"), baseline: baselineFor(path, view.data),
+      })}
     />}
   </div>;
 }
