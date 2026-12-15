@@ -19,6 +19,8 @@ from provider_permissions import _codex_home, _codex_identity
 
 def has_headroom(result: dict, now: float) -> bool:
     """Unknown, stale, ambiguous or exhausted windows are not proof."""
+    if result.get("ordinaryUsageAllowed") is False:
+        return False
     primary = result.get("rateLimits")
     groups = result.get("rateLimitsByLimitId") or {}
     if not isinstance(primary, dict) or not isinstance(groups, dict):

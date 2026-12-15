@@ -124,6 +124,10 @@ class QuotaTest(unittest.TestCase):
             self.assertEqual([], self.tick())
             self.assertEqual(2, quota._executor.submit.call_count)
 
+    def test_ordinary_usage_denial_overrides_available_windows(self):
+        result = dict(limits(), ordinaryUsageAllowed=False)
+        self.assertFalse(quota.has_headroom(result, time.time()))
+
     def test_checks_all_windows_and_rejects_unknowns(self):
         window = limits()["rateLimits"]["primary"]
         now = time.time()
