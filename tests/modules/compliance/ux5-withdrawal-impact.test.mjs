@@ -72,7 +72,10 @@ async function mount(t, first = material("m1", [previous, banner, footer])) {
   const auditor = { ...actor, key: "audit", actor_id: "audit", label: "稽核",
     authorization: "synthetic-audit", roles: ["internal_auditor"] };
   const posts = [], uploads = [];
-  const model = { m1: first, m2: material("m2", [other]), decide: () => Response.json(withdrawn(first)) };
+  const model = { m1: first, m2: material("m2", [other]), decide: () => {
+    model.m1 = withdrawn(model.m1);
+    return Response.json(model.m1);
+  } };
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M14", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor, auditor] });
@@ -89,7 +92,8 @@ async function mount(t, first = material("m1", [previous, banner, footer])) {
       return model.decide();
     }
     if (url === api) return Response.json({ items: ["m1", "m2"].map(id =>
-      ({ id, title: "素材 " + id, latest_revision: 3, state: "draft", effective_revision: 2 })), next_cursor: null });
+      ({ id, title: "素材 " + id, latest_revision: 3, state: "draft",
+        effective_revision: model[id].versions ? model[id].effective_revision : 2 })), next_cursor: null });
     const result = url === api + "/m1" ? model.m1 : url === api + "/m2" ? model.m2 : 404;
     if (typeof result === "function") return result();
     return typeof result === "number" ? failure(result) : Response.json(result);
@@ -146,8 +150,7 @@ test("withdraw the effective revision only, keeping all historical uses and sour
   assert.match(posts[0].key, /^uc18:.+/);
   assert.deepEqual(posts[0].body, { decision: "withdraw", revision: 2, revision_sha256: approved.revision_sha256,
     reason: withdrawal.reason, evidence_asset_id: withdrawal.evidence.asset_id });
-  assert.match(text(), /內部核准已撤回/);
-  assert.match(text(), /外部通路撤下狀態未知/);
+  assert.match(text(), /v2 內部核准已撤回。外部通路撤下狀態未知/);
   assert.doesNotMatch(text(), /通路已撤下|已全數撤下|other-material/);
   for (const value of [previous.id, banner.id, footer.id, "NT$ 109.01", "NT$ 91.00", "NT$ 12.34", "NT$ 5.67"]) {
     assert.ok(text().includes(value), value);
@@ -226,6 +229,7 @@ test("unknown withdrawal stays locked until the original decision and internal s
 test("412 compares the effective uses before and after a concurrent placement, without resubmission", async t => {
   const { model, form, submit, click, posts, uploads, button, find } = await mount(t);
   await until(form);
+  const save = model.decide;
   model.decide = () => failure(412);
   model.m1 = material("m1", [...model.m1.uses, use(approved, "new-placement", 100, "9")]);
   submit();
@@ -243,13 +247,34 @@ test("412 compares the effective uses before and after a concurrent placement, w
   assert.equal(form().elements.namedItem("evidence").value, "");
   assert.equal(posts.length, 1);
   assert.equal(uploads.length, 1);
-  model.decide = () => Response.json(withdrawn(model.m1));
+  model.decide = save;
   submit();
   await until(() => !form());
   assert.equal(posts.length, 2);
   assert.equal(posts[1].version, '"11"');
   assert.notEqual(posts[0].key, posts[1].key);
   assert.equal(uploads.length, 2);
+});
+
+test("412 replacing the active revision cannot carry the old scope or reason to the new form", async t => {
+  const { model, form, submit, click, button, posts, find } = await mount(t);
+  await until(form);
+  model.decide = () => failure(412);
+  const replacement = { ...draft, state: "approved", decisions: [approval] };
+  model.m1 = { ...model.m1, version: 12, effective_revision: 3,
+    versions: [old, { ...approved, state: "superseded" }, replacement] };
+  submit();
+  await click("比較差異");
+  await until(() => button("捨棄原輸入，查看新版"));
+  assert.match(find('[data-state="changed"]').textContent, /原版：核准版 v2.*新版：核准版 v3/);
+  assert.equal(button("重新套入仍有效內容"), undefined);
+  assert.match(form().textContent, /修訂中 v3.*尚無相符/);
+  assert.doesNotMatch(form().textContent, /home-banner|site-footer|previous-mail/);
+  assert.ok(button("撤回核准版").matches(":disabled"));
+  await click("捨棄原輸入，查看新版");
+  await until(() => !find('[data-state="changed"]'));
+  assert.equal(form().elements.namedItem("reason").value, "");
+  assert.equal(posts.length, 1);
 });
 
 test("412 cannot restore a withdrawal across lost action rights, and 403 clears all evidence", async t => {

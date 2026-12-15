@@ -24,7 +24,7 @@ function withdrawalScope(material: Material, row: Variant) {
   // Source metrics can include other revisions of the same material.
   const uses = material.uses.filter(use => sameRevision(use, row));
   const cost = uses.reduce((sum, use) => sum + use.cost_twd_cents, 0);
-  return { uses, summary: `歷史使用 ${uses.length} 筆 · 成本合計 ${money(cost)}` };
+  return { uses, summary: `歷史使用 ${uses.length} 筆（合成） · 成本合計 ${money(cost)}` };
 }
 
 function describeWithdrawal(material: Material) {
@@ -46,7 +46,7 @@ function WithdrawalImpact({ material, row }: { material: Material; row: Variant 
   const { uses, summary } = withdrawalScope(material, row);
   return <section aria-label="撤回影響">
     <h4>撤回影響 · {row.title} v{row.revision}</h4>
-    <p>素材 <code>{material.id}</code> · 版次 SHA-256 <code>{row.revision_sha256}</code></p>
+    <p>素材 <code>{material.id}</code> · 核准通路 {channels[row.channel]} · 版次 SHA-256 <code>{row.revision_sha256}</code></p>
     <p>撤回內部核准後，系統將阻擋此版新增使用，保留歷史使用紀錄與成本。</p>
     <p>{externalNotice}</p>
     {uses.length === 0 ? <p>此版次與摘要尚無相符的使用紀錄。</p> : <>
@@ -120,7 +120,8 @@ function MaterialDetail({ commands, material, canCreate }: {
           return !!saved && sameRevision(saved, row)
             && (!withdraw || (saved.state === "withdrawn" && next.effective_revision !== row.revision))
             && saved.decisions.slice(row.decisions.length).some(record =>
-            !!record.actor_id && record.actor_id !== saved.created_by && record.decision === body.decision && record.reason === body.reason && sameEvidence(record.evidence, evidence));
+              !!record.actor_id && record.actor_id !== saved.created_by && record.decision === body.decision
+              && record.reason === body.reason && sameEvidence(record.evidence, evidence));
         } };
     }}>
       {withdraw ? <WithdrawalImpact material={material} row={row} /> :
@@ -184,7 +185,8 @@ function MaterialDetail({ commands, material, canCreate }: {
     {canCreate && effective && effective.service_scope !== "existing_services" && !allowed("record_compliance_material_use") &&
       <p>此服務受制度覆核限制，請查閱制度版本。</p>}
     <h4>歷史使用、來源與成本（全部版本）</h4>
-    {material.versions.some(row => row.state === "withdrawn") && <p>{externalNotice}</p>}
+    {material.versions.filter(row => row.state === "withdrawn").map(row =>
+      <p key={row.revision}>v{row.revision} 內部核准已撤回。{externalNotice}</p>)}
     {material.metrics_by_source.length === 0 && <p>尚無使用證據。</p>}
     {material.metrics_by_source.map((metrics) => <dl key={metrics.source_ref}>
       <dt>{metrics.source_ref}</dt>
