@@ -26,3 +26,207 @@ def test_ui_has_keyboard_focus_and_non_color_status_text():
     assert ":focus-visible" in css
     assert "目前階段" in timeline
     assert 'role="status"' in timeline
+
+
+# Exercise the production bundle and its real routes. Only the HTTP boundary and
+# native browser dialogs are synthetic. CI's Python job precedes npm install.
+import shutil
+import subprocess
+
+import pytest
+
+
+ADMIN = ROOT / "apps" / "admin"
+
+
+@pytest.fixture(scope="module")
+def admin_bundle():
+    if not shutil.which("node") or not (ADMIN / "node_modules/jsdom").is_dir():
+        pytest.skip("Install apps/admin dependencies to run the offline App interaction suite")
+    subprocess.run(["npm", "run", "build"], cwd=ADMIN, check=True, timeout=120)
+
+
+APP = r"""
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+import { JSDOM } from "jsdom";
+
+const dom = new JSDOM(readFileSync("dist/index.html", "utf8"), {
+  url: "https://example.invalid/admin/?as=operator#/customers", pretendToBeVisual: true,
+});
+for (const key of ["window", "document", "location", "Event", "MutationObserver", "Node", "HTMLElement",
+  "Element", "AbortController", "FormData"]) globalThis[key] = dom.window[key];
+const find = selector => document.querySelector(selector);
+const button = label => [...document.querySelectorAll("button")].find(b => b.textContent.trim() === label);
+const text = () => document.querySelector(".screen")?.textContent ?? "";
+async function until(check) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.fail(String(check) + " — " + text());
+}
+function change(input, value) {
+  Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
+  input.dispatchEvent(new Event(input.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+}
+const confirmations = [];
+window.confirm = message => { confirmations.push(message); return true; };
+window.scrollTo = () => {};
+// jsdom has no native modal implementation.
+window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+window.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new Event("close")); };
+const id = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const at = "2026-12-12T02:00:00Z";
+const base = { tenant_id: id(1), created_at: at, updated_at: at, version: 1, allowed_actions: [] };
+const customer = { ...base, id: id(2), status: "active", display_name: "合成客戶" };
+const actor = { actor_id: id(3), key: "operator", group: "合成", label: "營運", actor_type: "human",
+  roles: ["cms_operator", "cms_supervisor"], authorization: "synthetic-operator" };
+const viewer = { ...actor, key: "viewer", actor_id: id(4), roles: ["internal_auditor"], authorization: "synthetic-reader" };
+const receipt = { ...base, id: id(5), customer_id: customer.id, event_id: id(6), event_version: 1,
+  submission_state: "submitted", state: "validated", occurred_at: "2026-12-12T01:00:00Z",
+  answers_version: "Q-01", answer_sha256: "a".repeat(64), answer_snapshot_asset_id: id(7), reason_code: null,
+  attachments: [{ asset_id: id(8), attachment_version: 1, media_type: "application/pdf", sha256: "b".repeat(64), state: "readable" }],
+  inconsistency_codes: [], consents: [], duplicate_review_case_ids: [], allowed_actions: ["request_legendflow_correction"] };
+const merge = { ...base, id: id(9), source_customer_id: customer.id, target_customer_id: id(10),
+  proposer_id: id(11), reviewer_id: null, status: "proposed", allowed_actions: ["decide_customer_merge"] };
+const sources = [];
+const writes = [], reads = [], unexpected = [];
+const registrationPath = "/api/v1/legendflow/registrations/" + receipt.id;
+const mergePath = "/api/v1/customer-merges/" + merge.id;
+const json = value => Response.json(value, { headers: { ETag: '"' + value.version + '"' } });
+const failure = status => Response.json({ status, code: "synthetic", detail: "private-detail",
+  correlation_id: id(12), retryable: false }, { status });
+let readStatus = 200, post = () => failure(503);
+const queue = [];
+globalThis.fetch = async (url, init) => {
+  if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M01", status: "loaded" }] });
+  if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor, viewer] });
+  const auth = init.headers.get("Authorization");
+  if (![actor.authorization, viewer.authorization].includes(auth)) { unexpected.push(url); return failure(401); }
+  if (init.method && init.method !== "GET") {
+    writes.push({ url, auth, method: init.method, headers: init.headers, body: JSON.parse(init.body) });
+    return post(writes.at(-1));
+  }
+  reads.push(url);
+  if (url === "/api/v1/customers?limit=50") return Response.json({ items: [customer], as_of: at });
+  if (url === "/api/v1/customers/" + customer.id + "/360") return json({ customer, sources });
+  if (url === registrationPath) return readStatus !== 200 ? failure(readStatus)
+    : json(auth === actor.authorization ? receipt : { ...receipt, allowed_actions: [], duplicate_review_case_ids: [] });
+  if (url === mergePath) return json(merge);
+  if (url === "/api/v1/subscriptions/plans") return Response.json({ items: [] });
+  if (url === "/api/v1/applications?limit=50") return queue.shift() ?? failure(503);
+  unexpected.push(url);
+  return failure(404);
+};
+async function openCustomer() {
+  await until(() => button("開啟"));
+  button("開啟").click();
+  await until(() => button("開啟收件"));
+}
+async function lookup() {
+  change(find('.screen input[placeholder="UUID"]'), receipt.id);
+  await delay(5);
+  button("開啟收件").click();
+  await until(() => text().includes(receipt.answers_version) || find('[data-state="denied"]'));
+}
+async function correct() {
+  // The UX4 repro uses its prefilled inline form. UX5 requires an explicit selection.
+  if (button("提出更正要求")) {
+    button("提出更正要求").click();
+    await until(() => find('dialog[open] input[value="attachments"]'));
+    find('dialog input[value="attachments"]').click();
+    change(find('dialog input[name="reason_code"]'), "請回網站更正附件日期");
+    await delay(10);
+  }
+  const send = button("送出更正要求");
+  assert.ok(send && !send.disabled, "correction must be actionable");
+  send.click();
+}
+await import("./dist/" + new URL(find('script[type="module"]').src).pathname.replace("/admin/", ""));
+try {
+"""
+
+
+def run_app(scenario):
+    result = subprocess.run(
+        ["node", "--input-type=module"], cwd=ADMIN,
+        input=APP + scenario + "\nassert.deepEqual(unexpected, []);\n} finally { window.close(); }",
+        text=True, capture_output=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-3000:]
+
+
+def test_document_unreadable_stops_correction_until_source_rechecked(admin_bundle):
+    run_app(r"""
+    receipt.state = "attachment_unreadable";
+    receipt.inconsistency_codes = ["attachment_unreadable"];
+    receipt.attachments[0].state = "unreadable";
+    await openCustomer();
+    await lookup();
+    assert.ok(!button("送出更正要求") && !button("提出更正要求"), "unreadable source must block correction");
+    assert.match(text(), /文件不可讀.*來源待查/s);
+    assert.match(text(), /網站提交時間.*09:00.*本地接收時間.*10:00/s);
+    receipt.state = "validated";
+    receipt.attachments[0].state = "readable";
+    receipt.inconsistency_codes = [];
+    Object.assign(receipt, { version: 2, event_version: 2, answers_version: "Q-02" });
+    button("查來源證據").click();
+    await until(() => find('[data-state="changed"]'));
+    button("比較差異").click();
+    await until(() => button("核對新版"));
+    assert.match(text(), /Q-01.*Q-02/s);
+    button("核對新版").click();
+    await until(() => button("提出更正要求"));
+    assert.equal(writes.length, 0);
+    """)
+
+
+def test_version_changed_during_review_does_not_send_on_new_etag(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    Object.assign(receipt, { version: 2, event_version: 2, answers_version: "Q-02" });
+    await correct();
+    await until(() => writes.length || find('[data-state="changed"]'));
+    assert.equal(writes.length, 0, "old review must not be posted with freshly read ETag");
+    button("比較差異").click();
+    await until(() => button("核對新版"));
+    assert.match(text(), /請回網站更正附件日期/);
+    assert.ok(!button("送出更正要求"));
+    button("核對新版").click();
+    await until(() => button("提出更正要求"));
+    button("提出更正要求").click();
+    await until(() => find("dialog[open]"));
+    assert.equal(find('input[name="reason_code"]').value, "");
+    assert.equal(find('input[value="attachments"]').checked, false);
+    assert.equal(writes.length, 0);
+    """)
+
+
+def test_unknown_notification_rechecks_only_original_receipt(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    post = () => { throw new TypeError("connection lost"); };
+    await correct();
+    await until(() => writes.length === 1);
+    await until(() => find('[data-state="unknown"]') || find(".action-error"));
+    assert.ok(find('[data-state="unknown"]'), "lost response is not a definite failure");
+    const sent = writes[0];
+    assert.equal(sent.url, registrationPath + "/correction-requests");
+    assert.equal(sent.method, "POST");
+    assert.equal(sent.headers.get("If-Match"), '"1"');
+    assert.equal(sent.auth, actor.authorization);
+    assert.deepEqual(sent.body, { requested_fields: ["attachments"], reason_code: "請回網站更正附件日期" });
+    assert.ok(text().includes(sent.headers.get("Idempotency-Key")));
+    assert.match(text(), /通知結果待查/);
+    assert.ok(!button("送出更正要求") && !button("提出更正要求"));
+    const count = reads.length;
+    button("查詢原筆").click();
+    await until(() => reads.length > count && find('[data-state="unknown"]'));
+    assert.deepEqual(reads.slice(count), [registrationPath]);
+    assert.equal(writes.length, 1);
+    assert.ok(!button("提出更正要求"));
+    """)
