@@ -44,7 +44,8 @@ function snapshotMismatch(
   if (expected.metric_version !== undefined && actual.metric_version !== expected.metric_version) {
     return "回傳資料的指標口徑版本已變更，請重新查詢。";
   }
-  if (expected.as_of !== undefined && actual.period.as_of !== expected.as_of) {
+  const snapshot = instantMicros(actual.period.as_of);
+  if (snapshot === null || (expected.as_of !== undefined && snapshot !== instantMicros(expected.as_of))) {
     return "回傳資料的快照時間與目前查詢不一致，請重新查詢。";
   }
   return null;
@@ -80,22 +81,31 @@ function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
   return row.state;
 }
 
-/** Mirrors `Period.contains` (domain.py) and the `sources` filter in `records()` (service.py):
- * a record must fall inside the queried Taipei half-open period and not be later than the
- * snapshot; a source reference is only checked against the snapshot, since a legitimate source
- * may predate the period it is cited from. */
-function withinPeriod(at: string, period: Period): boolean {
-  const date = new Date(at);
-  if (Number.isNaN(date.getTime()) || date > new Date(period.as_of)) return false;
-  const localDate = new Intl.DateTimeFormat("en-CA", { timeZone: period.timezone, year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
-  return period.start <= localDate && localDate < period.end;
+// domain.wire emits up to six fractional digits. Parse the offset on whole seconds
+// and keep the fraction out of Date so a one-microsecond difference survives.
+function instantMicros(at: string): bigint | null {
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(at);
+  if (!parts) return null;
+  const millis = Date.parse(parts[1]! + parts[3]!);
+  if (!Number.isFinite(millis)) return null;
+  return BigInt(millis) * 1000n + BigInt((parts[2] ?? "").padEnd(6, "0"));
 }
+
 function notAfterSnapshot(at: string, asOf: string): boolean {
-  const date = new Date(at);
-  return !Number.isNaN(date.getTime()) && date <= new Date(asOf);
+  const instant = instantMicros(at);
+  const cutoff = instantMicros(asOf);
+  return instant !== null && cutoff !== null && instant <= cutoff;
 }
+
+// Only the record itself must be inside the Taipei period. Evidence can predate it.
+const taipeiDay = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Taipei", year: "numeric", month: "2-digit", day: "2-digit",
+});
 function recordMatchesSnapshot(record: RecordPage["records"][number], period: Period): boolean {
-  return withinPeriod(record.at, period) && record.sources.every((source) => notAfterSnapshot(source.at, period.as_of));
+  if (!notAfterSnapshot(record.at, period.as_of)) return false;
+  const day = taipeiDay.format(new Date(record.at));
+  return period.start <= day && day < period.end &&
+    record.sources.every(source => notAfterSnapshot(source.at, period.as_of));
 }
 
 /** A trusted "partial" number is real but not final: for a ratio/time metric it is disclosed as
