@@ -245,3 +245,45 @@ guard 拒絕（避免同時修改其他工作樹共用的依賴）。改以 `tar
   `DEFAULT_PERIOD_FRESH_AS_OF`（皆由 `DEFAULT_PERIOD.start` 推導，見上方「本輪新增」說明）未另跑假時鐘腳本
   重現，僅以建構方式（恆落在 `DEFAULT_PERIOD` 內）推導正確性；與既有假時鐘重現的範圍不同，特此註明不是以
   實際切換時鐘驗證過。
+
+## PR #148 第四輪退修後的 Codex2 接續驗證
+
+Codex 第四輪獨審比較 `514d3390afad3a368266849f5955f57901c3b4e5` 與
+`5d9443ed01c3344360528a64a4e703882f6b64e1`。後者已修復前輪 #1A、#1B
+在有效回應到達後的遮蔽，以及 #2 下鑽分層、時間與重試。前述舊版
+`groupCompleteness` 的說明只適用到該候選。這次接手核對唯一執行中的
+UX5-KPI-DEV worker 與 Codex2 owner，在指定 worktree 以
+`origin/dev dd11fe58e77778240cc093e7c769a619aa285a19` 合併既有 PR 歷史，
+整合點 `96548d3a3b2009d97797b648be693130384c6551`。下列修前測試錨點
+`0d1fc54f9d05c047e6f321b55baae19b0fcb21d8` 的 AnalyticsWorkbench 與
+5d9443e 相同。修後程式與測試為 `f71339bcf310a235760d208bda52cd927b8a8281`，
+交審 SHA 由後續證據提交及 handoff 記錄。
+
+### UC-21-H 步驟 01–03 與 S21.4
+
+沿用 `apps/admin/src/features/analytics/AnalyticsWorkbench.tsx`，由真實 App 經
+`/crm/funnel` 進入。operations.tsx 與 finance.tsx 的入口均仍只傳 fetcher。
+`tests/modules/analytics/ux5-snapshot-consistency.test.mjs` 用合成 HTTP 回應，
+成本反例採 module_data 當月、同一 as_of 及相同 URL。金額用於辨識畫面是否誤用，
+未做真實帳務對帳。
+
+| Codex 第四輪情境 | 修前反例與修正邊界 | 修後互動 |
+| --- | --- | --- |
+| #1 相同條件套用 | 第 18 例在 v3 摘要下仍看到 v2 的 4,999.99。useAnalytics 用本次摘要物件識別請求及結果，檢查期間、時區、模式、版本及 as_of | 暫扣第二次成本時顯示成本待核對，舊成本與貢獻消失。缺人工回來後收入 5,800 保留 |
+| #2 未核對與缺類 | 第 19–23 例中，即便缺人工仍顯示總額，或無權、503、403、錯快照仍見 153.33 元。checkCosts、metricState、MetricRows、ServiceEconomics 共用成本查核結果 | 無權不預載。失敗與拒絕可區分並重試。即使宣稱 complete 也遮蔽缺類的每戶、總成本、總貢獻和各鏈金額。五類齊全而僅缺收入仍有每戶值。第 9 例改在獲授權且五類齊全時核對 partial 暫估，未授權另驗 |
+| #3 來源時間 | 第 24–25 例分別接受晚於快照的 entries、allocations。成本驗證沿用 notAfterSnapshot | 拒用整份回應，重試可見期間前的 ledger 與 labor 來源及完整貢獻 |
+| #4 跨月、遲到下鑽 | 於隔離 git archive 用 node --import 將兩個 realm 的 Intl.formatToParts 預設日固定在 2027-01-15，修前第 2、6、10 例也逾時，共 14 過 11 敗，exit 1 | 成功紀錄跟隨查詢月份。改日期與原條件刷新都先開新下鑽再回舊請求，前後在 .analytics-drill 查三筆、逐筆 ID 與 v2。切換身分、空頁與讀取失敗回歸保留 |
+
+### 執行記錄
+
+Node v22.23.5，共用 node_modules 缺 jsdom，將 admin 套件清單複製到暫存目錄
+以 npm install --offline 安裝，僅隔離工作樹的依賴連結暫指該處。未改 lockfile。
+
+- `node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs` 修前 17 過 8 敗，exit 1。修後 25/25，exit 0。
+- `ANALYTICS_TODAY=2027-01-15 node --test tests/modules/analytics/ux5-snapshot-consistency.test.mjs` 同步 Node 與 jsdom 預設日。中途 0399835 尚有第 1 例寫死 2026 年，改為比對完整台北快照後 25/25，exit 0。用修前同一 --import 再驗 25/25，exit 0。
+- `PYTHONPATH=.:apps/api/src python3 -m pytest -q -p no:cacheprovider qa/test_ux_v4_analytics.py tests/modules/analytics/` 26 passed，exit 0，Starlette TestClient 棄用警告 1 則。
+- `npm run build --prefix apps/admin` exit 0，Vite 提示 JS chunk 超過 500 kB。 `git diff --check` 與 `git diff --check origin/dev...HEAD` exit 0。
+
+沿用 API、授權、設計元件與既有樣式，無資料庫或 migration 變更。App.tsx 由 FOUNDATION 管理。
+待 Codex 在 PR #148 新 SHA 獨審、同 SHA CI 及正常合併後接回 UX5-KPI。
+舊 CI 49536399849 未跑本 Node 專項。VM 禁止開站，1440×900 實機、跨域實績、政策核定與上列母卡其餘驗收仍待辦。
