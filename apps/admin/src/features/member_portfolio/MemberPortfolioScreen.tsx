@@ -471,7 +471,11 @@ function WithdrawalPanel({ api, session, state }: SessionProps) {
     {view.kind === "loading" && <p role="status">載入可撤回授權…</p>}
     {view.kind === "failed" && <p role="alert">無法讀取授權。 <button onClick={refresh}>重試</button></p>}
     {view.kind === "ready" && <>
-      {view.data.items.length === 0 ? <p>目前沒有可撤回的資料授權。</p> : <ul>
+      {/* Empty pages carry no contract version. Detail can show a newer
+          grant, but only this independent list can offer withdrawal. */}
+      {view.data.items.length === 0 ? <p>
+        本頁清單未列出可撤回的資料授權。 <button onClick={refresh}>重新讀取本人授權</button>
+      </p> : <ul>
         {view.data.items.map((row) => {
           const key = slotKey(row.contract_id, "withdrawal");
           const pending = state.pendingBySlot[key];
