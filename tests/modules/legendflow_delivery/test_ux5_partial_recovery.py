@@ -50,11 +50,11 @@ def messages(env):
     })
 
 
-def assert_calls(env, *, failed=5, lookups=5):
+def assert_calls(env, *, failed=5, lookups=5, originally_unknown=1):
     keys = {row.provider_idempotency_key: member for member, row in messages(env).items()}
     port = env["channel_send"]
     assert Counter(keys[c.args[2]] for c in port.send.call_args_list) == {
-        SUCCESS: 1, UNKNOWN: 1, FAILED: failed,
+        SUCCESS: 1, UNKNOWN: originally_unknown, FAILED: failed,
     }
     assert Counter(keys[c.args[1]] for c in port.lookup.call_args_list) == {UNKNOWN: lookups}
 
@@ -130,6 +130,29 @@ def test_only_failed_member_is_sent_again_even_after_lost_response(m09, partial)
         assert message.provider_idempotency_key == before[member].provider_idempotency_key
         assert message.rendered_sha256 == before[member].rendered_sha256 == current[member]["content_sha256"]
         assert message.entitlement_id == before[member].entitlement_id
+
+
+def test_competing_lookup_confirms_failure_on_the_same_delivery(m09, partial):
+    client, page, worker = partial
+    original = page[UNKNOWN]
+    m09["channel_send"].lookup.return_value = SendOutcome("rejected", error_code="provider_rejected")
+    assert call(client, original, "lookup-first").status_code == 202
+    stale = call(client, original, "lookup-second")
+    assert stale.status_code == 412
+    current = rows(client)[UNKNOWN]
+    assert current["id"] == original["id"] and current["state"] == "failed"
+    assert current["version"] == stale.json()["current_version"] == original["version"] + 1
+    assert "redrive_delivery_event" in current["allowed_actions"]
+    assert_calls(m09, lookups=6)
+    accepted = call(client, current, "retry-confirmed-failure")
+    assert accepted.status_code == 202
+    assert accepted.json()["event_id"] == current["dead_letter"]["event_id"]
+    assert worker.run_once("ux5", TENANT).accepted == 1
+    assert worker.run_once("ux5", TENANT).leased == 0
+    assert_calls(m09, lookups=6, originally_unknown=2)
+    after = rows(client)
+    assert after[UNKNOWN]["state"] == "accepted"
+    assert after[SUCCESS] == page[SUCCESS] and after[FAILED] == page[FAILED]
 
 
 def test_failed_lookup_and_replay_query_only_the_unknown_original(m09, partial):

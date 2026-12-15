@@ -440,3 +440,38 @@ test("a concurrent redrive changes the delivery to unknown: only a new original 
   assert.deepEqual(ui.posts().map(r => r.url), [retry, "/api/v1/deliveries/" + failed.id + "/reconciliation"]);
   assert.equal(ui.posts()[1].headers.get("If-Match"), '"5"');
 });
+
+test("a competing lookup confirms failure: compare first, then start a fresh authorized retry", async t => {
+  const job = { id: crypto.randomUUID(), event_id: crypto.randomUUID(), version: 12 };
+  const current = { ...unknown, version: 5, state: "failed", dead_letter: job,
+    allowed_actions: failed.allowed_actions, last_error_code: "provider_rejected" };
+  const ui = await mount(t, ({ url }, data) => {
+    data.items = [delivered, current, failed];
+    return url === lookup ? problem(412, "delivery_changed", 5) : answer({ ...receipt, event_id: job.event_id });
+  });
+  await ui.select(unknown);
+  await ui.reason();
+  ui.button(query).click();
+  await until(() => ui.button("比較差異") && !ui.text().includes("更新回執中"));
+  assert.ok(!ui.button(redrive));
+  ui.button("比較差異").click();
+  await until(() => ui.detail().textContent.includes("→ 明確失敗"));
+  assert.doesNotMatch(ui.detail().textContent, /目前無法重新操作/);
+  assert.ok(!ui.button("重新套入仍有效內容"));
+  assert.ok(ui.button("使用新版交付"), "the new confirmed failure must not be locked by the stale lookup");
+  ui.button("使用新版交付").click();
+  await until(() => ui.button(redrive));
+  assert.equal(ui.find("#m09-reason").value, "");
+  assert.ok(!enabled(ui.button(redrive)));
+  assert.equal(ui.posts().length, 1);
+  assert.equal(ui.confirmations.length, 0);
+  await ui.reason();
+  ui.button(redrive).click();
+  await until(() => ui.posts().length === 2);
+  assert.equal(ui.confirmations.length, 1);
+  assert.ok(ui.confirmations[0].includes(unknown.customer_id));
+  assert.equal(ui.posts()[1].url, "/api/v1/dead-letters/" + job.id + "/redrive");
+  assert.equal(ui.posts()[1].headers.get("If-Match"), '"12"');
+  assert.equal(JSON.parse(ui.posts()[1].body).expected_event_id, job.event_id);
+  assert.notEqual(ui.posts()[1].headers.get("Idempotency-Key"), ui.posts()[0].headers.get("Idempotency-Key"));
+});
