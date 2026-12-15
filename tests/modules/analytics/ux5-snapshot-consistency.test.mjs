@@ -231,7 +231,10 @@ test("metrics, drill-down and service-economics for one mount share a single sna
   button("查看自動對帳率來源").click();
   await until(() => seen.records.length > 0);
   assert.equal(seen.records[0].searchParams.get("as_of"), BASE_AS_OF);
-  assert.match(text(), /快照.*2026/);
+  const snapshot = new Intl.DateTimeFormat("zh-TW", {
+    timeZone: "Asia/Taipei", dateStyle: "short", timeStyle: "medium",
+  }).format(new Date(BASE_AS_OF));
+  assert.ok(text().includes("快照 " + snapshot));
   assert.ok(find('[aria-label="指標來源紀錄"]'));
 });
 
@@ -593,7 +596,7 @@ test("changing the date while a drill is pending discards the stale drill, and t
   await until(() => text().includes("mv-test-2"));
   assert.match(text(), /2026-12-02 至 2027-01-02/, "the resolved summary must reflect the newly submitted period");
 
-  // The stale drill-down response arrives very late, under the old as_of; it must not resurrect.
+  // Let the stale request finish only after the new drill has rendered.
   button("查看自動對帳率來源").click();
   await until(() => find(".analytics-drill")?.textContent.includes("共 3 筆授權紀錄"));
   assertFreshDrill(find);
@@ -869,7 +872,7 @@ test("submitting a narrower period that legitimately has no automatic-reconcilia
 function costStatement(version, variant) {
   const data = economics({ metricVersion: version });
   const source = id => ({ module: "MOCK", resource: "cost", id, version: "v1", link: null,
-    at: "2025-11-28T10:00:00Z" });
+    at: new Date(Date.parse(DEFAULT_PERIOD.start) - 86400000).toISOString() });
   data.consolidated.recognized = "5800";
   data.entries = [{ kind: "recognized", chain: "guided_member", amount: "5800", source: source("ledger") }];
   data.total_cost = "800.01";
@@ -889,7 +892,7 @@ function costStatement(version, variant) {
     const row = variant === "entries" ? data.entries[0] : data.allocations.find(a => a.category === "labor");
     row.source = { ...row.source, id: "future-source", at: BASE_AS_OF.replace("12T", "13T") };
   }
-  if (variant === "snapshot") data.period.as_of = STALE_AS_OF;
+  if (variant === "snapshot") data.period.as_of = DEFAULT_PERIOD_STALE_AS_OF;
   return Response.json(data);
 }
 
@@ -923,6 +926,7 @@ test("same URL refresh drops v2 costs before v3 missing labor arrives", async t 
   assert.equal(calls[0], calls[1]);
   assert.doesNotMatch(text(), /4,999\.99|153\.33 元|266\.67|1,666\.66/);
   assert.ok(find('[role="status"]'));
+  assert.match(text(), /成本待核對/);
   pending.resolve(costStatement("ux4-kpi-v3", "missing"));
   await until(() => text().includes("5,800"));
   assert.doesNotMatch(text(), /4,999\.99|153\.33 元|266\.67|1,666\.66/);
@@ -946,6 +950,7 @@ for (const variant of [503, 403, "snapshot", "entries", "allocations"]) {
     const { text, find } = await costView(t, [v => typeof variant === "number" ? problem(variant) : costStatement(v, variant), costStatement]);
     await until(() => find('[role="alert"]') || find(".analytics-economics"));
     assert.doesNotMatch(text(), /future-source|4,999\.99|153\.33 元/);
+    assert.match(text(), variant === 403 ? /權限不足/ : /成本核對失敗/);
     assert.match(find('[role="alert"]').textContent, variant === 403 ? /無權/ : variant === 503 ? /synthetic-503/ : /快照/);
     find('[role="alert"] button').click();
     await until(() => text().includes("4,999.99"));
