@@ -180,7 +180,12 @@ export class FetchM01Api implements M01Api {
       return result;
     } catch (error) {
       review.readFailed(error);
-      throw error;
+      // The existing screen renders caught detail verbatim outside the scoped
+      // panel. Only pass a neutral description and correlation reference.
+      if (error instanceof M01ApiError) {
+        throw new M01ApiError({ ...error.problem, detail: "無法核對原件，請確認讀取權限與版本。" });
+      }
+      throw new Error("無法核對原件，請重新讀取。");
     }
   }
 

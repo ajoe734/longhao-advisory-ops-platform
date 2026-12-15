@@ -230,3 +230,137 @@ def test_unknown_notification_rechecks_only_original_receipt(admin_bundle):
     assert.equal(writes.length, 1);
     assert.ok(!button("提出更正要求"));
     """)
+
+
+def test_queued_request_is_not_delivery_or_resubmitted_on_return(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    post = ({body}) => Response.json({ ...base, id: id(13), registration_id: receipt.id, customer_id: customer.id,
+      original_answers_version: receipt.answers_version, ...body, state: "queued", provider_reference: null }, { status: 202 });
+    await correct();
+    await until(() => find('[data-state="pending"]'));
+    assert.ok(text().includes(id(13)));
+    assert.match(text(), /已有未結要求/);
+    assert.ok(confirmations.some(msg => msg.includes(receipt.id) && msg.includes("請回網站更正附件日期")));
+    location.hash = "/customers";
+    await openCustomer();
+    await lookup();
+    assert.ok(find('[data-state="pending"]'));
+    assert.ok(!button("提出更正要求"));
+    change(find(".identity select"), "viewer");
+    await until(() => find(".screen input")?.value === "" && button("開啟收件"));
+    await lookup();
+    assert.ok(!text().includes(id(13)) && !button("提出更正要求"));
+    assert.equal(writes.length, 1);
+    """)
+
+
+def test_server_412_discards_decision_and_revocation_hides_evidence(admin_bundle):
+    run_app(r"""
+    await openCustomer();
+    await lookup();
+    post = () => {
+      Object.assign(receipt, { version: 2, event_version: 2, answers_version: "Q-02" });
+      return failure(412);
+    };
+    await correct();
+    await until(() => find('[data-state="changed"]'));
+    assert.equal(writes.length, 1);
+    button("比較差異").click();
+    await until(() => button("核對新版"));
+    assert.match(text(), /請回網站更正附件日期/);
+    button("核對新版").click();
+    await until(() => button("提出更正要求"));
+    readStatus = 403;
+    await correct();
+    await until(() => find('[data-state="denied"]'));
+    assert.equal(writes.length, 1);
+    assert.ok(!text().includes(receipt.answer_sha256) && !text().includes("private-detail"));
+    assert.ok(!button("提出更正要求"));
+    """)
+
+
+@pytest.mark.parametrize("wrong_field", ["tenant_id", "customer_id", "id"])
+def test_receipt_must_belong_to_active_customer_and_tenant(admin_bundle, wrong_field):
+    run_app(f'receipt.{wrong_field} = id(99);' + r"""
+    receipt.duplicate_review_case_ids = [merge.id];
+    await openCustomer();
+    change(find('.screen input[placeholder="UUID"]'), id(5));
+    await delay(10);
+    button("開啟收件").click();
+    await until(() => find('[data-state="denied"]') || text().includes(receipt.answer_sha256));
+    assert.ok(!text().includes(receipt.answer_sha256) && !button("提出更正要求"));
+    assert.ok(!reads.includes(mergePath));
+    assert.equal(writes.length, 0);
+    """)
+
+
+def test_application_queue_failure_retry_and_customer_context(admin_bundle):
+    run_app(r"""
+    const item = { ...base, id: id(16), customer_id: customer.id, state: "customer_signed",
+      kyc_status: "pending", suitability_status: "pending", business_clearance: "pending", payment_status: "pending" };
+    sources.push({ source: "contracts", source_status: "available", last_success_at: at, items: [
+      { contract_id: id(17), state: "effective", effective_at: at, service_count: 1 },
+      { contract_id: id(18), state: "effective", effective_at: at, service_count: 2 }] },
+      { source: "profile", source_status: "stale", last_success_at: at, items: null },
+      { source: "services", source_status: "degraded", last_success_at: null, items: null });
+    queue.push(failure(503), Response.json({ items: [item], as_of: at, next_cursor: null }));
+    await until(() => button("開啟"));
+    location.hash = "/applications";
+    await until(() => text().includes("synthetic") || find('[data-state="failed"]'));
+    assert.ok(find('[data-state="failed"]') && !find('[data-state="empty"]'));
+    button("重新載入").click();
+    await until(() => button("查看審查"));
+    button("客戶 360").click();
+    await until(() => button("開啟收件"));
+    assert.match(text(), /多契約並行/);
+    assert.ok(text().includes(id(17)) && text().includes(id(18)));
+    assert.match(text(), /資料過期/);
+    assert.ok(!text().includes("查看實際摘要（0）"));
+    assert.ok(!reads.includes(registrationPath));
+    """)
+
+
+def test_merge_review_denied_or_revoked_cannot_decide(admin_bundle):
+    run_app(r"""
+    receipt.duplicate_review_case_ids = [merge.id];
+    merge.allowed_actions = [];
+    await openCustomer();
+    await lookup();
+    assert.ok(!reads.includes(mergePath));
+    button("開啟合併覆核 " + merge.id).click();
+    await until(() => text().includes(merge.target_customer_id));
+    assert.ok(!button("核准合併") && !button("送出身分判定"));
+    readStatus = 403;
+    button("查來源證據").click();
+    await until(() => find('[data-state="denied"]'));
+    assert.ok(!text().includes(merge.target_customer_id));
+    assert.equal(writes.length, 0);
+    """)
+
+
+def test_authorized_independent_merge_reviewer_rejects_without_auto_link(admin_bundle):
+    run_app(r"""
+    receipt.duplicate_review_case_ids = [merge.id];
+    await openCustomer();
+    await lookup();
+    button("開啟合併覆核 " + merge.id).click();
+    await until(() => text().includes(merge.target_customer_id));
+    assert.ok(!find('input[name="decision"]:checked'));
+    find('input[value="reject"]').click();
+    change(find('input[name="merge_reason"]'), "不同本人");
+    await delay(10);
+    post = () => {
+      Object.assign(merge, { version: 2, status: "rejected", allowed_actions: [], reviewer_id: actor.actor_id });
+      receipt.duplicate_review_case_ids = [];
+      return json(merge);
+    };
+    button("送出身分判定").click();
+    await until(() => writes.length && !text().includes(merge.id) && text().includes(receipt.answers_version));
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].url, mergePath + "/decision");
+    assert.equal(writes[0].headers.get("If-Match"), '"1"');
+    assert.deepEqual(writes[0].body, { decision: "reject", reason_code: "不同本人" });
+    assert.ok(confirmations.some(msg => msg.includes(customer.id) && msg.includes(merge.target_customer_id)));
+    """)
