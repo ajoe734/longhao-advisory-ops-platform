@@ -386,6 +386,9 @@ class RegistrationCorrectionRequest:
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    # Independent of the request's own worker-updated version and the
+    # questionnaire label, which may be reused by later registrations.
+    original_registration_version: int | None = None
 
     def to_api(self) -> dict[str, Any]:
         return {
