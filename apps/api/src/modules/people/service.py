@@ -59,11 +59,13 @@ class PeopleService:
         if not principal.enabled or principal.actor_type != "human":
             return RecoveryAccess.from_roles(frozenset())
         tenant, actor = self._principal_key(principal)
-        if (tenant, actor) not in self.identities:
+        identity = self.identities.get((tenant, actor))
+        if identity is None:
             return RecoveryAccess.from_roles(principal.roles)
         # The authenticated roles already exclude unqualified signers. Resolve
         # their appointment from HR, never from a prior session or receipt.
-        state = self._role_state(self.repository.read(tenant), tenant, actor, self.clock())
+        duties = principal.roles | (identity.principal.roles & {SIGNING_ROLE})
+        state = self._role_state(self.repository.read(tenant), tenant, actor, self.clock(), base_roles=duties)
         if state.employment != "active":
             return RecoveryAccess.from_roles(frozenset())
         roles = principal.roles & state.roles
@@ -341,10 +343,12 @@ class PeopleService:
         identity = self.identities.get((tenant, actor))
         if not identity or not identity.principal.enabled:
             return StaffState(employment="unknown")
-        # A recheck may receive an already expanded principal. Never treat its
-        # temporary authorities as independent directory appointments.
-        roles = identity.principal.roles
-        state = StaffState(roles=set(roles if base_roles is None else roles & base_roles))
+        # Keep the issuer's other duties. Only signing can come from a
+        # temporary grant, which must be resolved again from approved changes.
+        roles = identity.principal.roles if base_roles is None else base_roles
+        state = StaffState(roles=set(roles))
+        if SIGNING_ROLE not in identity.principal.roles:
+            state.roles.discard(SIGNING_ROLE)
         relevant = (change for change in self._staff_changes(projection, actor) if change.state == "approved"
                     and self._effective_at(change) <= now)
         current = sorted(relevant, key=lambda item: (
