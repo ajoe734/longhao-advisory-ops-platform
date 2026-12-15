@@ -1299,7 +1299,7 @@ test("blank dataset version blocks just the affected metric and its drill until 
   assert.match(view.text(), /來源版本缺漏/);
   assert.doesNotMatch(view.text(), /156\.665 元/);
   assert.ok(!guidedDrill(view) && !view.button("查看每戶服務成本來源"));
-  assert.ok(view.button("查看自動對帳率來源"));
+  assert.ok(view.button("查看對帳自動匹配率來源"));
   Object.assign(view.data, fixtures[finance.key].original);
   view.submit();
   await until(() => view.text().includes("156.665 元"));
@@ -1322,4 +1322,19 @@ test("blank dataset version on records alone is rejected and can be retried", as
   view.find('.analytics-drill [role="alert"] button').click();
   await until(() => view.find(".analytics-drill tbody"));
   assert.match(view.find(".analytics-drill").textContent, /313\.33 \/ 2/);
+});
+
+test("cost snapshot: matching IDs from different modules or resources do not conflict", async t => {
+  const view = await serviceView(t, finance.key, data => {
+    Object.assign(data, data.otherVersion);
+    const refs = data.records.records[0].sources;
+    const labor = refs.find(ref => ref.id === "labor-log-1");
+    refs.push({ ...labor, resource: "service", version: "service-v1" },
+      { ...labor, module: "OTHER", resource: labor.resource, version: "other-v2" });
+  });
+  await until(() => view.find(".analytics-economics table"));
+  guidedDrill(view).click();
+  await until(() => view.find(".analytics-drill tbody"));
+  assert.match(view.find(".analytics-drill").textContent, /labor-v7.*service-v1.*other-v2/);
+  assert.equal(economicCell(view, "服務貢獻", "親帶會員"), "3,086.67");
 });
