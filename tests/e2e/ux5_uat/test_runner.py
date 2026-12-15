@@ -59,6 +59,9 @@ def test_browser_count_assertion_only(negative, code):
 
 
 def test_missing_playwright_is_nonzero_without_launch(tmp_path):
+    admin = tmp_path / "apps/admin"
+    admin.mkdir(parents=True)
+    (admin / "package.json").write_bytes((receipt.ROOT / "apps/admin/package.json").read_bytes())
     proc = subprocess.run(["node", receipt.HERE / "browser.mjs", "--preflight"],
                           cwd=tmp_path, capture_output=True, env=run.environment())
     assert proc.returncode == 2 and b"Playwright" in proc.stderr
@@ -114,3 +117,34 @@ def test_unmapped_cli_roundtrip(tmp_path):
 def test_binding_requires_full_expected_sha(product, tool):
     with pytest.raises(ValueError, match="SHA|checkout"):
         receipt.binding(product, tool, "fixture", "chrome", False)
+
+
+def browser_pair():
+    """Explicit hosted/desktop entry point. Never invoked by offline pytest discovery."""
+    args, _, _, selected = receipt.arguments()
+    receipt.require(not args.negative and selected == [receipt.SCREEN] and len(args.run_id) <= 71,
+                    "supply one S00.1 run prefix of at most 71 characters")
+    args.folder.mkdir(parents=True, exist_ok=False)
+    for name, expected in (("positive", 0), ("negative", 1)):
+        output = args.folder / name
+        options = [output, "--product-sha", args.product_sha, "--tool-sha", args.tool_sha,
+                   "--channel", args.channel, "--run-id", f"{args.run_id}-{name}"]
+        if expected:
+            options.append("--negative")
+        code = subprocess.run([sys.executable, receipt.HERE / "run.py", *options]).returncode
+        receipt.require(code == expected, f"{name} runner exited {code}")
+        raw = receipt.artifact(output, "receipt.json")
+        check = subprocess.run([sys.executable, receipt.HERE / "receipt.py", *options,
+                                "--receipt-sha256", receipt.digest(raw)])
+        report = receipt.decode(raw)
+        receipt.require(check.returncode == report["exit_code"] == expected, f"{name} receipt mismatch")
+        probe = next(row for row in report["cases"] if row["case_id"] == receipt.SCREEN)
+        receipt.require(probe["executed"] == 1 and probe["skipped"] == 0 and
+                        probe["result"] == ("FAIL" if expected else "PASS"), "missing smoke result")
+        if expected:
+            receipt.require(probe["reason"] == "completed-count", "negative failed for the wrong reason")
+    print("Workbench probe distinguished 12 from 13. UX5 coverage remains PARTIAL.")
+
+
+if __name__ == "__main__":
+    browser_pair()

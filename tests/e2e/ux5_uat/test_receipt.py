@@ -72,8 +72,10 @@ def sample(folder, *, negative=False, channel="chrome"):
                  os_version="test", headed=edge, checks=[], result="PASS")
     commands = dict.fromkeys(receipt.COMMANDS, 0)
     for width in receipt.WIDTHS:
-        (folder / f"work-{width}.png").write_bytes(png(width))
+        image = png(width)
+        (folder / f"work-{width}.png").write_bytes(image)
         write_json(folder / f"effects-{width}.json", dict(binding=binding, width=width,
+                   screenshot_sha256=receipt.digest(image),
                    before=snapshot, after=snapshot, write_requests=0))
         trace["checks"].append(dict(width=width, height=900, locale="zh-TW", timezone="Asia/Taipei",
                                     brand="Microsoft Edge" if edge else "Google Chrome", version="133.0.1.2",
@@ -155,13 +157,15 @@ def test_missing_or_corrupt_artifact(tmp_path, name):
         validate(tmp_path, binding, rows, ["S00.1"], report)
 
 
-@pytest.mark.parametrize("fault", ["mixed", "mutated", "writes", "non_windows", "width", "count"])
+@pytest.mark.parametrize("fault", ["mixed", "mutated", "writes", "non_windows", "width", "count", "image"])
 def test_reject_invalid_observation_before_credit(tmp_path, fault):
     binding, rows, commands = sample(tmp_path, channel="msedge")
     path = tmp_path / ("browser.json" if fault in ("non_windows", "width", "count") else "effects-1280.json")
     data = json.loads(path.read_bytes())
     if fault == "mixed":
         data["binding"]["run_id"] = "different-run"
+    if fault == "image":
+        data["screenshot_sha256"] = "0" * 64
     if fault == "mutated":
         data["after"]["outbox"] += 1
     if fault == "writes":

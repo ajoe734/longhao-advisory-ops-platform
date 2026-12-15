@@ -47,7 +47,7 @@ def serve():
         server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None))
 
         def stop_on_eof():
-            sys.stdin.buffer.read(1)
+            os.read(0, 1)
             server.should_exit = True
 
         threading.Thread(target=stop_on_eof, daemon=True).start()
@@ -85,23 +85,20 @@ def fixture(repo, env, commands):
     receipt.require(server.returncode == 0, "fixture shutdown failed")
 
 
-def capture(repo, folder, context, commands):
-    env = environment()
+def prepare(repo, context, commands, env):
+    """Export and build without launching the app or claiming a test result."""
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
     receipt.require(context["channel"] != "msedge" or sys.platform == "win32", "visible Edge requires Windows")
     receipt.require(shutil.which("node") and shutil.which(npm), "Node and npm required")
     browser = receipt.HERE / "browser.mjs"
 
-    def execute(name, *args, payload=None):
+    def execute(name, *args):
         print("Running", name, flush=True)
         proc = subprocess.run(args, cwd=repo, env=env, timeout=300,
-                              input=json.dumps(payload).encode() if payload else b"",
+                              stdin=subprocess.DEVNULL,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         commands[name] = proc.returncode
-        if name == "browser" and proc.returncode == 1:
-            return  # Recorded assertion failure, verified against browser.json below.
-        hint = " (check Playwright, browser channel and readiness)" if name in ("browser", "playwright") else ""
-        receipt.require(proc.returncode == 0, f"{name} exited {proc.returncode}{hint}")
+        receipt.require(proc.returncode == 0, f"{name} exited {proc.returncode}")
 
     archive = repo.parent / "product.zip"
     execute("archive", "git", "--no-replace-objects", "-C", receipt.ROOT, "archive",
@@ -116,9 +113,18 @@ def capture(repo, folder, context, commands):
     execute("build", npm, "run", "build", "--prefix", "apps/admin")
     receipt.require((repo / "apps/admin/dist/index.html").is_file(), "missing admin build")
     execute("playwright", "node", browser, "--preflight")
+
+
+def capture(repo, folder, context, commands):
+    env = environment()
+    prepare(repo, context, commands, env)
     with fixture(repo, env, commands) as origin:
-        execute("browser", "node", browser, origin, folder,
-                payload=dict(binding=context, entry=receipt.ENTRY, widths=receipt.WIDTHS))
+        payload = dict(binding=context, entry=receipt.ENTRY, widths=receipt.WIDTHS)
+        proc = subprocess.run(["node", receipt.HERE / "browser.mjs", origin, folder], cwd=repo,
+                              env=env, timeout=300, input=json.dumps(payload).encode())
+        commands["browser"] = proc.returncode
+        receipt.require(proc.returncode in (0, 1),
+                        f"browser exited {proc.returncode}, check channel and readiness")
 
 
 def collect(folder, context, rows, selected):

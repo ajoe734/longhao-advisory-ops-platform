@@ -111,10 +111,12 @@ def binding(product_sha, tool_sha, run_id, channel, negative):
     require(re.fullmatch("[a-zA-Z0-9_-]{1,80}", run_id), "invalid run ID")
     require(channel in ("chrome", "msedge") and type(negative) is bool, "invalid browser mode")
     raw = sources()
-    paths = [HERE / name for name in ("receipt.py", "browser.mjs", "run.py")]
-    for path in paths + [PLAN / name for name in SOURCES]:
+    paths = {HERE / name: (HERE / name).read_bytes()
+             for name in ("receipt.py", "browser.mjs", "run.py", "test_runner.py")}
+    paths.update({PLAN / name: data for name, data in raw.items()})
+    for path, data in paths.items():
         expected = git("show", f"{tool_sha}:{path.relative_to(ROOT).as_posix()}")
-        require(not path.is_symlink() and path.read_bytes() == expected, f"modified {path.name}")
+        require(not path.is_symlink() and data == expected, f"modified {path.name}")
     fixture = git("show", f"{product_sha}:{FIXTURE}")
     context = dict(product_sha=product_sha, tool_sha=tool_sha, run_id=run_id, tenant_id=TENANT,
                    channel=channel, negative=negative, fixture_sha256=digest(fixture),
@@ -172,12 +174,14 @@ def browser_evidence(folder, context, code):
         evidence.update({image: digest(png), effects: digest(data)})
         side = decode(data)
         expected = 13 if context["negative"] else 12
-        require(side["binding"] == context and side["width"] == width and check["expected"] == expected,
+        require(side["binding"] == context and side["width"] == width and check["expected"] == expected
+                and side["screenshot_sha256"] == evidence[image],
                 "mixed side effects or assertion")
         if code == 0 or reason == "completed-count":
             ids = check["ids"]
             require(len(ids) == len(set(ids)) == 12 and ids == checks[0]["ids"]
-                    and all(re.fullmatch(r"support:[0-9a-f-]{36}", key) for key in ids),
+                    and all(re.fullmatch(r"support:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", key)
+                            for key in ids),
                     "wrong synthetic records")
             before = side["before"]
             require(before == side["after"] and before["ids"] == ids and type(side["write_requests"]) is int

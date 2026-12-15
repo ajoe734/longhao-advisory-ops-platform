@@ -1,5 +1,6 @@
 // Run from the exported product, with that product's pinned Playwright dependency.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
@@ -109,10 +110,11 @@ async function workbench(browser, origin, output, identities, trace, width) {
     const version = info.brands.find(item => item.brand === brand)?.version;
     assert.match(version, /^\d+\.\d+\.\d+\.\d+$/);
     delete info.brands;
-    await page.screenshot({ path: join(output, 'work-' + width + '.png') });
+    const png = await page.screenshot({ path: join(output, `work-${width}.png`) });
     const after = await snapshot(origin, identities, binding.tenant_id);
-    writeFileSync(join(output, 'effects-' + width + '.json'), JSON.stringify({
+    writeFileSync(join(output, `effects-${width}.json`), JSON.stringify({
       binding, width, before, after, write_requests: writes,
+      screenshot_sha256: createHash("sha256").update(png).digest("hex"),
     }));
     trace.checks.push({ ...info, version, brand, ids, expected: binding.negative ? 13 : 12,
       role: identities.agent.key, filter: "completed", search: "合成瀏覽器驗收案件" });
