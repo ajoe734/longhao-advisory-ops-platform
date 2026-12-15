@@ -153,3 +153,168 @@ def _measure(state, asset: AssetRecord, bus: DrillBus) -> dict:
         "published": len(events),
         "fake_publish_calls": bus.calls,
     }
+
+
+def _backup(source: Path, backup: Path) -> dict:
+    # SqliteRepository uses WAL. A filesystem copy of the main live file could miss commits.
+    with closing(sqlite3.connect((source / DATABASE).as_uri() + "?mode=ro", uri=True)) as live, \
+            closing(sqlite3.connect(backup / DATABASE)) as image:
+        live.backup(image)
+    shutil.copyfile(source / EVIDENCE, backup / EVIDENCE)
+    hashes = {name: sha256((backup / name).read_bytes()).hexdigest() for name in (DATABASE, EVIDENCE)}
+    manifest = {"format_version": FORMAT_VERSION, "sha256": hashes}
+    (backup / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest
+
+
+def _damage(backup: Path, fault: str) -> None:
+    if fault == "incompatible-version":
+        path = backup / "manifest.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["format_version"] += 1
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+    else:
+        path = backup / (DATABASE if fault.endswith("-db") else EVIDENCE)
+        if fault.startswith("missing-"):
+            path.unlink()
+        else:
+            path.write_bytes(b"damaged")
+
+
+def _restore(backup: Path, target: Path, trusted: dict):
+    try:
+        manifest = json.loads((backup / "manifest.json").read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError) as error:
+        raise DrillError("missing_or_invalid_manifest") from error
+    _require(isinstance(manifest, dict) and manifest.get("format_version") == FORMAT_VERSION,
+             "incompatible_version")
+    _require(manifest == trusted, "manifest_mismatch")
+    # M10 decodes pickle. Only open a fresh copy pinned to THIS run, even if
+    # a damaged backup supplies a new, internally consistent manifest.
+    for name in (DATABASE, EVIDENCE):
+        path = target / name
+        try:
+            shutil.copyfile(backup / name, path)
+        except FileNotFoundError as error:
+            raise DrillError(f"missing:{name}") from error
+        _require(sha256(path.read_bytes()).hexdigest() == trusted["sha256"][name], f"corrupt:{name}")
+    with closing(sqlite3.connect((target / DATABASE).as_uri() + "?mode=ro", uri=True)) as db:
+        _require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)], "sqlite_integrity")
+    world = SyntheticWorld()
+    record = json.loads((target / EVIDENCE).read_text(encoding="utf-8"))
+    digest = record.pop("sha256")
+    asset = world.register_asset(**record)
+    _require(asset.sha256 == digest, "asset_digest")
+    return _service(target, world), asset
+
+
+def _replay(service, bus, batch, offer):
+    repo = service.repository
+    opportunity_id = offer.data["opportunity"]["id"]
+    actor = _actor("sales")
+    case = service.get_source_case(actor, opportunity_id, correlation_id=new_id())
+    _require(case == offer, "owner_readback")
+    _require(_generate(service) == replace(batch, idempotency_replayed=True), "source_receipt")
+    _require(_recommend(service, actor, opportunity_id) == replace(offer, idempotency_replayed=True),
+             "offer_receipt")
+    consumer = M10EventConsumer(repo, service)
+    duplicates = 0
+    for event in repo.snapshot().outbox.values():
+        _require(consumer.consume(event.envelope()).status == "duplicate", "inbox_reapplied")
+        duplicates += 1
+    result = OutboxPublisher(repo, bus).run_once("drill-replay")
+    _require(not any(asdict(result).values()), "outbox_reprocessed")
+    return duplicates
+
+
+def _isolation(service, opportunity_id: str) -> dict:
+    owner = _actor("sales")
+    other = _actor("sales-2")
+    foreign = replace(owner, tenant_id=new_id())
+    revoked = replace(owner, roles=frozenset())
+    probes = {
+        "wrong_owner": (403, lambda: _recommend(service, other, opportunity_id)),
+        "wrong_tenant": (404, lambda: _recommend(service, foreign, opportunity_id)),
+        "revoked_role": (403, lambda: _recommend(service, revoked, opportunity_id)),
+        "changed_body": (409, lambda: _recommend(service, owner, opportunity_id,
+                                                body={"action": "close_failed", "outcome": "declined"})),
+        "stale_version": (412, lambda: _recommend(service, owner, opportunity_id, key="drill-new-offer")),
+    }
+    state = service.repository.snapshot()
+    rejected = {}
+    for name, (status, command) in probes.items():
+        try:
+            command()
+        except DomainError as error:
+            _require(error.status == status, f"unexpected_rejection:{name}")
+            rejected[name] = error.status
+        else:
+            raise DrillError(f"unexpected_success:{name}")
+    after = service.repository.snapshot()
+    # Rejected commands append security audit records. Nothing else may change.
+    added = after.audit_events[len(state.audit_events):]
+    _require(len(added) == len(probes) and all(row.result == "rejected" for row in added), "rejection_audit")
+    _require(replace(after, audit_events=after.audit_events[:-len(added)]) == state, "rejection_mutated_state")
+    return rejected
+
+
+def _elapsed_ms(start: float) -> float:
+    return round((perf_counter() - start) * 1000, 3)
+
+
+def run_drill(fault: str | None = None) -> dict:
+    """No environment-configured database, import directory or external provider."""
+    _require(fault is None or fault in FAULTS, "invalid_fault")
+    bus = DrillBus()
+    with TemporaryDirectory(prefix="ux5-backup-") as archive:
+        backup = Path(archive)
+        with TemporaryDirectory(prefix="ux5-source-") as source:
+            before, batch, offer = _seed(Path(source), bus)
+            point = wire_time(utc_now())
+            start = perf_counter()
+            trusted = _backup(Path(source), backup)
+            backup_ms = _elapsed_ms(start)
+        # The live directory has been removed. Never seed the destination.
+        if fault:
+            _damage(backup, fault)
+        start = perf_counter()
+        with TemporaryDirectory(prefix="ux5-restore-") as fresh:
+            service, asset = _restore(backup, Path(fresh), trusted)
+            restored = _measure(service.repository.snapshot(), asset, bus)
+            _require(restored == before, "restored_state_mismatch")
+            restore_ms = _elapsed_ms(start)
+            duplicates = _replay(service, bus, batch, offer)
+            replayed = _measure(service.repository.snapshot(), asset, bus)
+            _require(replayed == before, "replay_changed_state")
+            rejected = _isolation(service, offer.data["opportunity"]["id"])
+            _require(bus.calls == before["fake_publish_calls"], "extra_publish")
+    return {
+        "scope": "synthetic M10 SQLite + LocalEventBus", "recovery_point_utc": point,
+        "backup_ms": backup_ms, "restore_and_verify_ms": restore_ms, "backup": trusted,
+        "before": before, "restored": restored, "after_replay": replayed,
+        "duplicate_inbox": duplicates, "rejections": rejected,
+    }
+
+
+def main(args: list[str]) -> int:
+    usage = "python3 scripts/recovery_drill.py [--fault " + "|".join(FAULTS) + "]"
+    if args == ["--help"]:
+        print(usage)
+        return 0
+    if args and not (len(args) == 2 and args[0] == "--fault" and args[1] in FAULTS):
+        print(usage, file=sys.stderr)
+        return 2
+    start = perf_counter()
+    report = {"started_utc": wire_time(utc_now()), "fault": args[1] if args else None}
+    try:
+        report.update(run_drill(report["fault"]), status="passed")
+    except DrillError as error:
+        report.update(status="failed", reason=str(error))
+    except (OSError, ValueError, sqlite3.Error, DomainError) as error:
+        report.update(status="failed", reason=type(error).__name__)
+    print(json.dumps({**report, "elapsed_ms": _elapsed_ms(start)}, sort_keys=True))
+    return int(report["status"] != "passed")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
