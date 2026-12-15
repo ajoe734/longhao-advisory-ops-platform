@@ -343,3 +343,32 @@ def test_report_and_withdrawal_replay_independently_preserving_research(scenario
     rebound = bind(s, route, renewed.etag, source_for(s, entry))
     assert s.call(MEMBER, "GET", route).body["decisions"] == []
     s.call(MEMBER, "POST", report_path, report_body, etag=rebound.etag, expect=(404,))
+
+
+def test_withdrawal_replay_checks_current_ownership_before_receipt(scenario):
+    s, runtime, entry = scenario
+    route = workspace(entry)
+    granted = consent(s, route, s.call(MEMBER, "GET", route).etag)
+    headers = {"Authorization": auth_header(MEMBER), "If-Match": granted.etag,
+               "Idempotency-Key": "withdrawal-ownership-recovery-001"}
+    body = {"scopes": [], "policy_version": POLICY_VERSION, "policy_sha256": POLICY_SHA256}
+
+    def submit():
+        return s.client.post(f"/api/v1{route}/authorization", headers=headers, json=body)
+
+    first = submit()
+    assert first.status_code == 200 and first.json()["version"] == 3
+    events = member_events(runtime)
+    assert len(events) == 2
+    s.world.link_customer(s.actor(MEMBER), s.actor(MEMBER))
+    rejected = submit()
+    assert rejected.status_code == 404 and rejected.json()["code"] == "MEMBER_WORKSPACE_NOT_FOUND"
+    assert s.client.get(f"/api/v1{route}", headers={"Authorization": auth_header(MEMBER)}).status_code == 404
+    assert member_events(runtime) == events
+
+    s.world.link_customer(s.actor(MEMBER), entry["customer_id"])
+    replay = submit()
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == first.json()
+    assert s.call(MEMBER, "GET", route).body["authorization"]["scopes"] == []
+    assert member_events(runtime) == events

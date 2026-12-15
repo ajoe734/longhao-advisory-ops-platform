@@ -108,7 +108,7 @@ const ok = (body) => Response.json(body);
 const failed = (code, status) => Response.json({ code }, { status });
 const lost = () => { throw new TypeError("synthetic network failure"); };
 
-async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision, list, transport } = {}) {
+async function setupScreen(t, { showWithdrawal = false, detail, authorization, withdrawable, portfolio, decision, list } = {}) {
   const dom = new JSDOM("<main></main>");
   const { window } = dom;
   Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
@@ -144,7 +144,6 @@ async function setupScreen(t, { showWithdrawal = false, detail, authorization, w
   // that merely happened to both land).
   const decisionKeys = [];
   const fetcher = async (url, options = {}) => {
-    if (transport) return transport(url, options);
     if (url === BASE) { calls.list++; return listQueue(); }
     if (url === `${BASE}/withdrawable-authorizations`) { calls.withdrawable++; return withdrawableQueue(); }
     if (url === `${BASE}/${CONTRACT}`) { calls.detail++; return detailQueue(); }
@@ -198,7 +197,7 @@ test.before(async () => {
     root: ADMIN_ROOT, configFile: false, logLevel: "error",
     build: {
       outDir: screenOutDir,
-      lib: { entry: { screen: "src/features/member_portfolio/MemberPortfolioScreen.tsx" }, formats: ["es"], fileName: (_, name) => name + ".js" },
+      lib: { entry: { app: "src/App.tsx", screen: "src/features/member_portfolio/MemberPortfolioScreen.tsx" }, formats: ["es"], fileName: (_, name) => name + ".js" },
       rolldownOptions: { external: ["react", "react/jsx-runtime"] },
     },
   });
@@ -208,7 +207,7 @@ test.after(async () => { await rm(screenOutDir, { recursive: true, force: true }
 async function openWorkspaceDetail() {
   await until(() => button(CONTRACT));
   await click(CONTRACT);
-  await until(() => find("h2")?.textContent.includes(CONTRACT));
+  await until(() => find("#ux4-12 h2")?.textContent.includes(CONTRACT));
 }
 
 test("a reread never resolves a pending command on its own -- however convincing the data it shows looks -- only an explicit resend yields a definitive result", async (t) => {
@@ -462,7 +461,7 @@ test("a non-withdrawal pending command for the same contract does not block an i
   // it was -- neither resolved nor discarded just because the unrelated,
   // independent withdrawal went through.
   await click(CONTRACT);
-  await until(() => find("h2")?.textContent.includes(CONTRACT));
+  await until(() => find("#ux4-12 h2")?.textContent.includes(CONTRACT));
   assert.ok(
     button("重送原請求") && button("重讀資料"),
     "the original grant command must still be independently resendable -- the unrelated withdrawal must not have resolved or discarded it",
@@ -609,7 +608,7 @@ test("a submission in flight from the withdrawal entry locks WorkspaceDetail for
   await click("確認撤回資料授權"); // fires the POST; it never resolves until we call resolveAuthorization below
 
   await click(CONTRACT);
-  await until(() => find("h2")?.textContent.includes(CONTRACT));
+  await until(() => find("#ux4-12 h2")?.textContent.includes(CONTRACT));
   assert.equal(
     button("撤回資料授權").disabled, true,
     "WorkspaceDetail must already see the shared lock from the still in-flight withdrawal -- it must not be able to mint a second, distinct command for the same contract",
@@ -651,7 +650,7 @@ test("a withdrawal submitted from the list resolves consistently in WorkspaceDet
   await click("確認撤回資料授權"); // fires the POST from the list entry; stays unresolved until resolveAuthorization below
 
   await click(CONTRACT);
-  await until(() => find("h2")?.textContent.includes(CONTRACT));
+  await until(() => find("#ux4-12 h2")?.textContent.includes(CONTRACT));
   assert.ok(find('[role="status"]')?.textContent.includes("送出中"), "WorkspaceDetail, opened after the fact, must see the same in-flight lock the list entry set");
 
   await act(async () => { resolveAuthorization(ok({ contract_id: CONTRACT, version: 8 })); });
@@ -1269,7 +1268,7 @@ test("a withdrawal's 'still withdrawn' banner self-corrects once a LATER read --
   // `onBack`'s `refreshPage`). The shared session (settlement and
   // verification alike) must notice without needing a remount at all.
   await click(CONTRACT);
-  await until(() => find("h2")?.textContent.includes(CONTRACT));
+  await until(() => find("#ux4-12 h2")?.textContent.includes(CONTRACT));
   await click("返回契約清單");
   await until(() => calls.list === 3);
   await until(
@@ -1652,6 +1651,45 @@ const receipt = version => ok({ contract_id: CONTRACT, version, adoption_report_
 const denied = () => failed("MEMBER_WORKSPACE_NOT_FOUND", 404);
 const conflict = () => failed("STALE_AGGREGATE_VERSION", 412);
 
+async function mountApp(t, transport) {
+  const dom = new JSDOM("<main></main>", { url: "https://example.invalid/admin/?as=member-a#/entitlements" });
+  const originalFetch = globalThis.fetch;
+  const { window } = dom;
+  Object.assign(globalThis, { window, document: window.document, IS_REACT_ACT_ENVIRONMENT: true });
+  const app = createRoot(document.querySelector("main"));
+  t.after(() => { act(() => app.unmount()); window.close(); globalThis.fetch = originalFetch; });
+  const identities = ["member-a", "member-b"].map(key => ({ key, label: key, roles: ["member"], authorization: key }));
+  let other;
+  globalThis.fetch = async (url, init) => {
+    if (url === "/health/ready") return ok({ status: "ready", modules: [{ module_id: "M02", status: "loaded" }] });
+    if (url === "/internal/platform/dev-identities") return ok({ items: identities });
+    if (url === "/api/v1/work-items") return ok({ items: [] });
+    if (init.headers.get("Authorization") === "member-b") return other(url, init);
+    return transport(url, init);
+  };
+  const { App } = await import(pathToFileURL(join(screenOutDir, "app.js")).href);
+  await act(async () => app.render(createElement(App)));
+  assert.ok(find("#ux4-12"), document.body.textContent);
+  const navigate = hash => act(async () => {
+    window.history.replaceState(null, "", hash);
+    window.dispatchEvent(new window.Event("hashchange"));
+  });
+  return async login => {
+    if (login) {
+      other = login;
+      await act(async () => {
+        const select = find(".identity select");
+        select.value = "member-b";
+        select.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+    } else {
+      await navigate("#/work");
+      assert.equal(find("#ux4-12"), null);
+      await navigate("#/entitlements");
+    }
+  };
+}
+
 async function recovery(t, decision, authorization) {
   const state = { version: 3, visible: true, own: true, gets: [], posts: [] };
   state.detail = () => ok(workspace(state.version, AUTHORIZED, {
@@ -1660,19 +1698,20 @@ async function recovery(t, decision, authorization) {
   }));
   const report = queue(...decision);
   const auth = queue(...authorization);
-  const { remount } = await setupScreen(t, { showWithdrawal: true, transport(url, init) {
+  const remount = await mountApp(t, (url, init) => {
     if (init.method === "POST") {
-      state.posts.push({ url, key: init.headers["Idempotency-Key"], match: init.headers["If-Match"], body: JSON.parse(init.body) });
+      state.posts.push({ url, key: init.headers.get("Idempotency-Key"), match: init.headers.get("If-Match"), body: JSON.parse(init.body) });
       return url === reportUrl ? report() : auth();
     }
     state.gets.push(url);
     const row = { contract_id: CONTRACT, version: state.version, status: "active", authorization_version: 1, scopes: AUTHORIZED.scopes };
+    if (state.listFailure && [BASE, ownUrl].includes(url)) return failed("UNAVAILABLE", 503);
     if (url === BASE) return ok({ items: state.visible ? [row] : [], next_cursor: null });
-    if (url === ownUrl) return ok({ items: state.own ? [row] : [], next_cursor: null,
+    if (url === ownUrl) return ok({ items: state.rows ?? (state.own ? [row] : []), next_cursor: null,
       policy_version: AUTHORIZED.policy_version, policy_sha256: "b".repeat(64) });
     if (url === detailUrl) return state.detail();
     throw new Error(url);
-  } });
+  });
   return Object.assign(state, { remount });
 }
 
@@ -1827,4 +1866,138 @@ test("PR131 late list denial belongs only to the submitting login", async t => {
   assert.doesNotMatch(document.body.textContent, /尚無法確認|命令結果|無法檢視/);
   checkPost(s.posts[0], reportUrl, 3, { adoption: "adopted", executed_at: null });
   assert.deepEqual(s.posts, [s.posts[0], s.posts[0]]);
+});
+
+// Codex review of 441a8ee. Exercise both command slots through App's actual routes.
+const restricted = /會員持倉來源|專屬投組可使用|決策 d1|送出本人回報/;
+test("PR131 R1 late denial followed by an older detail cannot restore restricted data", async t => {
+  let release;
+  const s = await recovery(t, [lost, () => new Promise(resolve => { release = resolve; }), () => receipt(4)], []);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.visible = false;
+  s.version = 4;
+  await click("返回契約清單");
+  await click("重送原請求");
+  s.visible = true;
+  await s.remount();
+  await openWorkspaceDetail();
+  assert.match(document.body.textContent, /會員持倉來源.*決策 d1/s);
+  s.version = 3;
+  s.gets.length = 0;
+  await act(async () => release(denied()));
+  assert.deepEqual(s.gets, [detailUrl]);
+  assert.doesNotMatch(document.body.textContent, restricted);
+  s.version = 4;
+  await click("重讀資料");
+  assert.match(document.body.textContent, /會員持倉來源.*決策 d1/s);
+  await click("重送原請求");
+  assert.deepEqual(s.gets, [detailUrl, detailUrl, detailUrl]);
+  checkPost(s.posts[0], reportUrl, 3, { adoption: "adopted", executed_at: null });
+  assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+});
+
+test("PR131 R2 unknown grant supersedes a checked withdrawal even with failed or lagging lists", async t => {
+  const s = await recovery(t, [], [() => receipt(4), lost, () => receipt(5)]);
+  s.detail = () => ok(workspace(4, WITHDRAWN));
+  await withdraw();
+  assert.match(document.body.textContent, /已撤回資料授權/);
+  s.version = 4;
+  s.own = false;
+  await openWorkspaceDetail();
+  await click("確認授權用途");
+  s.detail = () => failed("UNAVAILABLE", 503);
+  await click("重讀資料");
+  s.listFailure = true;
+  await click("返回契約清單");
+  for (const failedLists of [true, false]) {
+    if (!failedLists) {
+      s.listFailure = false;
+      await s.remount();
+    }
+    assert.doesNotMatch(document.body.textContent, /已撤回資料授權/);
+    assert.match(document.body.textContent, /現況待查/);
+    assert.ok(button("重送原請求"));
+  }
+  s.version = 5;
+  s.detail = () => ok(workspace(5, { ...AUTHORIZED, version: 3 }));
+  await click("重送原請求");
+  assert.match(document.body.textContent, /目前已有新的授權/);
+  checkPost(s.posts[1], authUrl, 4, { ...withdrawalBody, scopes: AUTHORIZED.scopes, policy_sha256: "a".repeat(64) });
+  assert.deepEqual(s.posts[2], s.posts[1]);
+});
+
+for (const detail of [false, true]) test("PR131 R3 temporary ownership loss before withdrawal replay, detail=" + detail, async t => {
+  const s = await recovery(t, [], [lost, denied, () => receipt(4)]);
+  if (detail) {
+    s.detail = () => ok(workspace(3, AUTHORIZED, { portfolio: portfolioRef() }));
+    await openWorkspaceDetail();
+    await click("撤回資料授權");
+  } else await withdraw();
+  s.detail = denied;
+  s.visible = s.own = false;
+  await click(detail ? "重送原請求" : "確認撤回資料授權");
+  assert.doesNotMatch(document.body.textContent, restricted);
+  assert.ok(button("重送原請求"));
+  await s.remount();
+  assert.ok(anyAlertIncludes("尚無法確認撤回結果"));
+  s.visible = true;
+  s.version = 4;
+  s.detail = () => ok(workspace(4, WITHDRAWN));
+  await s.remount();
+  await openWorkspaceDetail();
+  await click("重送原請求");
+  assert.match(document.body.textContent, /版本 4 生效/);
+  checkPost(s.posts[0], authUrl, 3, { ...withdrawalBody, policy_sha256: (detail ? "a" : "b").repeat(64) });
+  assert.deepEqual(s.posts, Array(3).fill(s.posts[0]));
+});
+
+test("PR131 R4 receipt after denied detail does not initiate a read until manual recovery", async t => {
+  const s = await recovery(t, [lost, denied], [lost, () => receipt(5)]);
+  await openWorkspaceDetail();
+  await click("送出本人回報");
+  s.version = 4;
+  await click("返回契約清單");
+  await withdraw();
+  s.version = 5;
+  s.own = false;
+  await s.remount();
+  await openWorkspaceDetail();
+  s.detail = denied;
+  await click("重送原請求");
+  assert.doesNotMatch(document.body.textContent, restricted);
+  s.gets.length = 0;
+  const retry = [...document.querySelectorAll("button")].find(b => b.ariaLabel?.includes("撤回資料授權"));
+  await act(async () => retry.click());
+  assert.deepEqual(s.gets, []);
+  assert.deepEqual(s.posts, [s.posts[0], s.posts[1], s.posts[0], s.posts[1]]);
+  assert.doesNotMatch(document.body.textContent, restricted);
+  s.detail = () => ok(workspace(5, WITHDRAWN));
+  await click("重讀資料");
+  assert.deepEqual(s.gets, [detailUrl]);
+  assert.match(document.body.textContent, /尚無有效用途授權/);
+});
+
+test("PR131 R5 removed local confirmation does not lock the remaining contract after 412", async t => {
+  const s = await recovery(t, [], [lost, conflict, lost]);
+  const row = { contract_id: CONTRACT, version: 2, scopes: AUTHORIZED.scopes, authorization_version: 1 };
+  s.visible = false;
+  // Use a new contract for B so the initial page's trusted floor for A stays at 3.
+  const second = "9d4b028d-9869-422c-8268-412424d707ad";
+  s.rows = [{ ...row, contract_id: second }, { ...row, version: 3 }];
+  await s.remount();
+  await withdraw();
+  await click("取消");
+  await click("撤回這筆授權");
+  s.rows = [{ ...s.rows[0], version: 3, authorization_version: 2 }];
+  s.gets.length = 0;
+  await click("重送原請求");
+  assert.deepEqual(s.gets.sort(), [BASE, ownUrl].sort());
+  assert.equal(button("撤回這筆授權").disabled, false);
+  await withdraw();
+  const url = BASE + "/" + second + "/authorization";
+  checkPost(s.posts[0], url, 2, withdrawalBody);
+  assert.deepEqual(s.posts[1], s.posts[0]);
+  checkPost(s.posts[2], url, 3, withdrawalBody);
+  assert.notEqual(s.posts[2].key, s.posts[0].key);
 });
