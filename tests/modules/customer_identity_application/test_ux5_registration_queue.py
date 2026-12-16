@@ -223,3 +223,75 @@ def test_other_readers_cannot_infer_corrections_from_items_filters_or_cursors(m0
     with pytest.raises(ConflictError) as error:
         read(operator, cursor=operator_page["next_cursor"])
     assert error.value.code == "registration_list_changed"
+
+
+def test_stable_filtered_pages_use_receipt_time_then_id_and_ignore_unrelated_changes(m01, operator):
+    read = m01["service"].list_legendflow_registrations
+    customer = receive(m01, THIRD)["customer_id"]
+    receive(m01, SECOND)
+    m01["clock"].advance(5)
+    receive(m01, FIRST)
+    excluded = str(UUID(int=4))
+    receive(m01, excluded, proof=PROOF_C)
+    receive(m01, str(UUID(int=5)), state="sync_failed")
+    filters = {"customer_id": customer, "state_filter": "validated", "has_open_correction": False}
+    first = read(operator, limit=1, **filters).data
+    assert first["next_cursor"] and first["as_of"] == wire_time(m01["clock"]())
+    m01["clock"].advance(10)
+    receive(m01, SECOND, tenant=OTHER_TENANT, state="unsubmitted")
+    receive(m01, excluded, 2, proof=PROOF_C)
+    second = read(operator, limit=1, cursor=first["next_cursor"], **filters).data
+    assert second == read(operator, limit=1, cursor=first["next_cursor"], **filters).data
+    third = read(operator, limit=200, cursor=second["next_cursor"], **filters).data
+    assert third["next_cursor"] is None and first["as_of"] == second["as_of"] == third["as_of"]
+    combined = first["items"] + second["items"] + third["items"]
+    assert [row["id"] for row in combined] == [SECOND, THIRD, FIRST]
+    assert combined == read(operator, **filters).data["items"]
+
+
+def test_cursor_is_bound_to_reader_tenant_filters_and_original_position(m01, operator):
+    read = m01["service"].list_legendflow_registrations
+    customer = receive(m01, FIRST)["customer_id"]
+    receive(m01, SECOND)
+    cursor = read(operator, limit=1).data["next_cursor"]
+    changed = cursor[:-1] + ("0" if cursor[-1] != "0" else "1")
+    before = m01["repository"].snapshot()
+    for actor, token, filters in [
+        (operator, changed, {}), (operator, cursor[:-1], {}),
+        (replace(operator, tenant_id=OTHER_TENANT), cursor, {}),
+        (replace(operator, actor_id=str(uuid4())), cursor, {}),
+        (replace(operator, purpose="other"), cursor, {}),
+        (operator, cursor, {"customer_id": customer}),
+        (operator, cursor, {"state_filter": "validated"}),
+        (operator, cursor, {"has_open_correction": False}),
+    ]:
+        with pytest.raises(ValidationError) as error:
+            read(actor, cursor=token, **filters)
+        assert error.value.field_name == "cursor" and error.value.current_version is None
+    with pytest.raises(ForbiddenError):
+        read(replace(operator, roles=frozenset()), cursor=cursor)
+    assert m01["repository"].snapshot() == before
+
+
+@pytest.mark.parametrize("changed,version,state", [
+    (FIRST, 2, "submitted"),       # Already displayed, same clock, state and questionnaire label.
+    (SECOND, 2, "submitted"),      # Unread receipt replaced in place.
+    (SECOND, 2, "sync_failed"),    # Leaves the filter.
+    (THIRD, 1, "submitted"),       # New receipt enters the filter.
+])
+def test_changed_result_requires_restart_even_with_identical_timestamps(m01, operator, changed, version, state):
+    read = m01["service"].list_legendflow_registrations
+    receive(m01, FIRST)
+    receive(m01, SECOND)
+    first = read(operator, state_filter="validated", limit=1).data
+    receive(m01, changed, version, state=state)
+    with pytest.raises(ConflictError) as error:
+        read(operator, state_filter="validated", cursor=first["next_cursor"])
+    assert error.value.code == "registration_list_changed"
+    refreshed = read(operator, state_filter="validated").data
+    expected = [(FIRST, 2 if changed == FIRST else 1)]
+    if state == "submitted":
+        expected.append((SECOND, 2 if changed == SECOND else 1))
+    if changed == THIRD:
+        expected.append((THIRD, 1))
+    assert [(item["id"], item["version"]) for item in refreshed["items"]] == expected
