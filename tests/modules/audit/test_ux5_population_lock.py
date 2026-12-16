@@ -472,16 +472,17 @@ def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch)
     from fastapi.testclient import TestClient
 
     from longhao_platform.http import create_app
-    from longhao_platform.synthetic_world import world_for
+    from longhao_platform.synthetic_world import existing_world
     from modules.audit import http
-    from modules.finance_control import InMemoryRepository
+    from qa.test_ux_v4_analytics import live_period, read
     from qa.test_ux_v4_audit import REVIEWER as reviewer, denied, get, post
 
-    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
-    provider = Source()
-    world_for(runtime).bind("M14", InMemoryRepository(), service=provider)
     monkeypatch.setattr(http, "AuditService", partial(AuditService, sampling_policy=POLICY))
-    http.register(runtime)
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    provider = Source()
+    finance = existing_world(runtime).service("M14", "service")
+    monkeypatch.setattr(finance, "list_audit_events", provider.list_audit_events)
+    monkeypatch.setattr(finance, "audit_population_manifest", provider.audit_population_manifest, raising=False)
 
     def checked(response, status):
         assert response.status_code == status, response.text
@@ -509,6 +510,8 @@ def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch)
         denied(post(client, url, body, version=4, key=key), 409, "AUDIT_POPULATION_UNVERIFIED")
         assert (runtime.store.outbox(), runtime.store.audits(), len(runtime.store._receipts)) == before
         assert checked(get(client, path), 200)["version"] == 4
+        metric = "/metrics/audit_evidence_time/records"
+        assert read(client, metric, reviewer, **live_period())["records"][0]["state"] == "pending"
         provider.proof["complete"] = True
         sealed = checked(post(client, url, body, version=4, key=key), 200)
         assert sealed["state"] == "evidence_ready" and sealed["version"] == 5
@@ -517,3 +520,14 @@ def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch)
         provider.rows.clear()
         replay = post(client, url, body, version=4, key=key)
         assert replay.headers["Idempotency-Replayed"] == "true" and checked(replay, 200) == sealed
+        entry, = read(client, metric, reviewer, **live_period())["records"]
+        assert entry["id"] == draft["id"] and entry["denominator"] == "1"
+        assert [ref["resource"] for ref in entry["sources"]] == ["audit_plan", "evidence_pack"]
+        paper = {
+            "title": "合成查核", "procedure": "核對封存樣本", "conclusion": "合成查核結果",
+            "sample_ids": sealed["evidence_pack"]["sample_ids"],
+        }
+        checked(post(client, path + "/workpapers", paper, version=5), 201)
+        reported = checked(post(client, path + "/reports", {"note": "合成報告"}, version=6), 201)
+        assert reported["report"]["evidence_pack_sha256"] == sealed["evidence_pack"]["sha256"]
+        assert reported["samples"] == sealed["samples"]
