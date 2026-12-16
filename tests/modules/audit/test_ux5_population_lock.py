@@ -1,8 +1,10 @@
 """UC-20-A through the registered commands. Only the M14 reader is synthetic."""
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
+from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -535,6 +537,93 @@ def test_command_rejects_blank_lock_reason_before_source_read():
     with pytest.raises(PlatformError, match="AUDIT_INVALID_REQUEST"):
         plan.execute(SEAL, 4, {"note": " "})
     assert plan.effects() == before and len(plan.source.calls) == calls
+
+
+@contextmanager
+def synthetic_control_population(client, draft, success):
+    """Extend a real QA control event with a synthetic failure on the last page."""
+    runtime = client.app.state.runtime
+    assert runtime.config.synthetic_providers and runtime.config.environment in {"test", "development"}
+    assert success["outcome"] == "success" and success["aggregate_type"] == "control_exception"
+    scope = {key: deepcopy(draft[key]) for key in PERIOD}
+    assert scope["scopes"] == [{"aggregate_type": "control_exception", "aggregate_id": success["aggregate_id"]}]
+    # Freeze the expected ledger before the first page read. M14 issues UUIDv4 IDs.
+    failure = dict(success, id=str(UUID(int=2**128 - 1)), outcome="failed", action="m14.synthetic_failure")
+    ledger = [success, failure]
+    manifest = [{
+        "id": row["id"], "version": row["version"], "outcome": row["outcome"],
+        "source_sha256": digest({key: row[key] for key in ORIGINALS[0]}),
+    } for row in ledger]
+    policy = dict(POLICY, size=1)
+    snapshot = {"manifest": manifest, "manifest_sha256": digest(manifest)}
+    chosen, = select(snapshot, policy)
+
+    def declare(context, *, scope, as_of, correlation_id):
+        assert context.tenant_id == TENANT and context.purpose == "internal_audit"
+        assert digest(scope) == scope_hash
+        return {
+            "source_version": "synthetic-controls-v1", "tenant_id": TENANT, "scope_sha256": scope_hash,
+            "as_of": as_of.isoformat().replace("+00:00", "Z"), "complete": True,
+            "outcomes": ["denied", "failed", "success"], "count": 2, "manifest_sha256": snapshot["manifest_sha256"],
+        }
+
+    scope_hash = digest(scope)
+    # Only replace the source and settings on this already composed test instance.
+    # The HTTP router and registered command handlers continue to use the same service.
+    audit = runtime.commands._handlers[f"m14.{APPROVE}"].handler.__self__
+    read = audit.evidence.service.list_audit_events
+
+    def page(context, *, cursor, limit, as_of, correlation_id):
+        result = read(context, cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id)
+        data = result.data
+        if result.status == 200 and data["next_cursor"] is None and cursor != failure["id"]:
+            if data["items"]:
+                return replace(result, data={**data, "next_cursor": data["items"][-1]["id"]})
+            return replace(result, data={**data, "items": [deepcopy(failure)], "total_estimate": None})
+        return result
+
+    provider = SimpleNamespace(list_audit_events=page, audit_population_manifest=declare)
+    with patch.object(audit.evidence, "service", provider), patch.object(audit, "sampling_policy", policy):
+        yield next(row for row in ledger if row["id"] == chosen)
+
+
+def test_composed_control_with_synthetic_failure_and_unconfigured_followup():
+    from fastapi.testclient import TestClient
+
+    from longhao_platform.http import create_app
+    from qa.test_ux_v4_audit import REVIEWER as reviewer, denied, get, plan_body, post, source_event
+
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    with TestClient(create_app(runtime)) as client:
+        success = source_event(client)
+        draft = plan_body(client, success)
+
+        def approve():
+            path = "/plans/" + post(client, "/plans", draft).json()["id"]
+            assert post(client, path + "/approval", {"note": "核定合成範圍"}, reviewer, version=1).status_code == 200
+            return path
+
+        def sample(path, source):
+            body = {"source_event_id": source["id"], "selection_reason": "合成控制抽樣", "collection_minutes": 32}
+            response = post(client, path + "/samples", body, version=2)
+            assert response.status_code == 201, response.text
+            return response.json()["samples"][0]
+
+        with synthetic_control_population(client, draft, success) as chosen:
+            path = approve()
+            rows = get(client, path + "/source-events").json()["items"]
+            assert [row["outcome"] for row in rows] == ["success", "failed"]
+            assert rows[0]["id"] == success["id"]
+            original = sample(path, chosen)
+            sealed = post(client, path + "/evidence-pack", {"note": "合成鎖樣"}, version=3)
+            assert sealed.status_code == 200, sealed.text
+            assert sealed.json()["evidence_pack"]["sample_ids"] == [original["id"]]
+        assert get(client, path + f"/samples/{original['id']}/evidence", reviewer).json()["id"] == chosen["id"]
+        other = approve()
+        assert get(client, other + "/source-events").json()["items"] == rows[:1]
+        sample(other, success)
+        denied(post(client, other + "/evidence-pack", {"note": "無來源證明"}, version=3),
+               409, "AUDIT_POPULATION_UNVERIFIED")
 
 
 def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch):
