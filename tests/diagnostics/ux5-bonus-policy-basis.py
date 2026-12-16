@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 from uuid import UUID
@@ -52,9 +52,8 @@ class Probe:
         self.revenue = world.service("M12", "revenue")
         self.ownership = world.service("M12", "ownership")
         self.conversions = world.service("M12", "conversions")
-        self.validator = Draft202012Validator(
-            yaml.safe_load((ROOT / "api/openapi.yaml").read_text()), format_checker=FormatChecker()
-        )
+        schema = yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))
+        self.validator = Draft202012Validator(schema, format_checker=FormatChecker())
         self.reads = {}
         # Observe only the synthetic ports. Forward every call including failures.
         self.observe(self.revenue, "eligible_recognitions")
@@ -71,6 +70,8 @@ class Probe:
                 record["filters"] = kwargs
             elif method == "cohort":
                 record["as_of"] = args[2]
+            elif method == "assisted_conversion":
+                record["recognition_id"] = args[1]
             result = original(*args, **kwargs)
             if method == "eligible_recognitions":
                 record["rows"] = [vars(row) for row in result]
@@ -139,12 +140,23 @@ class Probe:
         if path == PREVIEW:
             delta = {key: len(getattr(after, key)) - len(getattr(before, key)) for key in FORMAL}
             delta["relayed_commission_events"] = self.event_count() - relayed
+            delta["paid_batches"] = sum(b.paid_at is not None for b in after.payout_batches.values()) - sum(
+                b.paid_at is not None for b in before.payout_batches.values()
+            )
             evidence.update(
                 provider_reads=self.reads, formal_delta=delta,
                 audit=[(e.action, e.result) for e in after.audit_events[len(before.audit_events):]],
                 receipts=len(after.idempotency) - len(before.idempotency),
             )
         return {"wire": wire, "evidence": evidence}
+
+
+def encode(value):
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        return str(value)
+    raise TypeError(f"Unexpected observation type {type(value).__name__}")
 
 
 def bridge():
@@ -157,7 +169,7 @@ def bridge():
         probe = Probe(existing_world(runtime))
         for line in sys.stdin:
             reply = probe.request(client, json.loads(line))
-            print(json.dumps(reply, default=str), file=channel, flush=True)
+            print(json.dumps(reply, default=encode), file=channel, flush=True)
     return 0
 
 

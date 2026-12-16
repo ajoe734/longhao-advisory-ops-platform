@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual as same } from "node:util";
 
 process.env.TZ = "Asia/Taipei";
 const mode = process.argv[2] ?? "--compare";
@@ -200,13 +201,18 @@ async function diagnose(window, script, http) {
     const step = await post(form, previewPath, change);
     const { request, reply: { wire, evidence } } = step;
     const { body, status } = wire;
-    const { lines, policy_id, live_payable, control_total, code } = body;
-    const response = { status, code, policy_id, live_payable, control_total, lines, fields: Object.keys(body) };
+    const { lines, preview_id, policy_id, live_payable, control_total, code } = body;
+    const response = { status, code, preview_id, policy_id, live_payable, control_total, lines, fields: Object.keys(body) };
     report({ scenario, side, change, path: previewPath, request, response, ...evidence });
     check(request.policy_id === policies[side] && evidence.policy.policy_sha256 === versions[side].policy_sha256 &&
       Object.entries(period).every(([key, value]) => request[key] === value) &&
       request.recognition_ids?.length === 0, "Unexpected preview inputs");
     if (Object.values(evidence.formal_delta).some(Boolean)) findings.add("formal_side_effect");
+    const reads = evidence.provider_reads;
+    const filters = reads.eligible_recognitions[0].filters;
+    check(filters.period_start === request.period_start && filters.period_end === request.period_end &&
+      Date.parse(filters.revenue_cutoff_at) === Date.parse(request.revenue_cutoff_at) &&
+      same(filters.recognition_ids, request.recognition_ids), "Provider received different filters");
     const timeout = change === "timeout";
     check(evidence.audit.length === 1 && evidence.audit[0][0] === "m12.preview_commissions" &&
       evidence.audit[0][1] === (timeout ? "rejected" : "succeeded") &&
@@ -219,7 +225,6 @@ async function diagnose(window, script, http) {
       if (live_payable !== false) findings.add("payable_preview");
       check(lines.every(row => row.policy_id === policy_id) &&
         lines[0].rule_trace_codes.includes("decay:" + modes[side]), "Missing policy or intervention evidence");
-      const reads = evidence.provider_reads;
       check(reads.eligible_recognitions.length === 1 && reads.eligible_recognitions[0].rows.length === lines.length &&
         reads.cohort.length === lines.length && reads.assisted_conversion.length === lines.length,
         "Incomplete provider observations");
@@ -227,8 +232,11 @@ async function diagnose(window, script, http) {
         const fact = reads.eligible_recognitions[0].rows[i];
         const cohort = reads.cohort[i].value;
         const conversion = reads.assisted_conversion[i].value;
-        check(row.recognition_id === fact.recognition_id && row.basis.amount === fact.eligible_untaxed_amount &&
-          row.customer_id === cohort.customer_id && row.marketing_attribution_id === cohort.marketing_attribution_id &&
+        check(row.recognition_id === fact.recognition_id && row.contract_id === fact.contract_id &&
+          row.basis.amount === fact.eligible_untaxed_amount && row.basis.currency === fact.currency &&
+          row.customer_id === fact.customer_id && row.customer_id === cohort.customer_id &&
+          reads.cohort[i].as_of === filters.revenue_cutoff_at && row.marketing_attribution_id === cohort.marketing_attribution_id &&
+          reads.assisted_conversion[i].recognition_id === row.recognition_id &&
           row.salesperson_id === (conversion?.salesperson_id ?? null) &&
           row.conversion_id === (conversion?.conversion_id ?? null), "Provider and response disagree");
       }
@@ -245,10 +253,16 @@ async function diagnose(window, script, http) {
       nonpayable: panel.textContent.includes("否（試算不可付款）") };
   }
 
-  async function deliver(step) {
+  async function deliver(step, late = false) {
     step.gate.resolve();
-    // Let fetch, JSON decoding and React commit finish, including a possible stale write.
-    await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+    // Confirm the newer result really rendered before releasing the older one.
+    // A discarded late response need not produce a React commit.
+    if (late) {
+      await new Promise(resolve => window.requestAnimationFrame(() => window.requestAnimationFrame(resolve)));
+    } else {
+      await until(() => step.change === "timeout" ? screen().timeout :
+        screen().shown.includes(aliases.get(step.request.policy_id)), "preview result or timeout");
+    }
     if (fault) throw fault;
     return screen();
   }
@@ -274,7 +288,7 @@ async function diagnose(window, script, http) {
     if (!reverse) screens.push(await deliver(old));
     const latest = await preview(scenario, second, changes[second]);
     screens.push(await deliver(latest));
-    if (reverse) screens.push(await deliver(old));
+    if (reverse) screens.push(await deliver(old, true));
     const delivery = reverse ? [second, first] : [first, second];
     const final = screens.at(-1);
     report({ scenario, submitted: [first, second], delivery, screens });
@@ -286,47 +300,53 @@ async function diagnose(window, script, http) {
     } else if (final.shown.length !== 2) {
       findings.add("missing_side_by_side");
     }
-    if (reverse && (final.shown.includes(first) || final.timeout !== screens[0].timeout)) {
+    if (reverse && !same(final, screens[0])) {
       findings.add("late_response_overwrite");
     }
     return [old.reply, latest.reply];
   }
 
   const [a, b] = await pair("stable");
-  const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
-  check(same(a.evidence.provider_reads, b.evidence.provider_reads), "Unstable control inputs");
+  const sameObservedInputs = same(a.evidence.provider_reads, b.evidence.provider_reads);
+  check(sameObservedInputs, "Unstable control inputs");
   check(a.wire.body.lines[0].sales_award.amount !== b.wire.body.lines[0].sales_award.amount,
     "Control sample does not distinguish the two policies");
   // Neither a matching set of observations nor preview_id proves a common
   // snapshot. Do not infer authority from an unknown future field either.
   const candidates = [a, b].map(({ wire }) =>
     [...Object.keys(wire.body), ...Object.keys(wire.headers)].filter(key => /basis|snapshot|comparison/i.test(key)));
-  report({ scenario: "stable", sameObservedInputs: true, productBasisFields: candidates });
+  report({ scenario: "stable", sameObservedInputs, productBasisFields: candidates,
+    distinctPreviews: a.wire.body.preview_id !== b.wire.body.preview_id });
   if (candidates.some(keys => !keys.length)) findings.add("missing_product_basis_evidence");
-  else findings.add("unverified_product_basis_contract");
+  else fail("New basis metadata requires validation against the published comparison contract");
 
   for (const side of ["A", "B"]) {
     await pair("failed-" + side, { changes: { [side]: "timeout" } });
     await pair("late-" + side, { first: side, reverse: true });
     await pair("late-failure-" + side, { first: side, reverse: true, changes: { [side]: "timeout" } });
+    const other = side === "A" ? "B" : "A";
+    await pair("late-success-" + side, { first: side, reverse: true, changes: { [other]: "timeout" } });
   }
 
   const [before, after] = await pair("attribution", { changes: { B: "reattribute" } });
   const left = before.wire.body.lines[0], right = after.wire.body.lines[0];
-  const attributionChanged = left.marketing_attribution_id !== right.marketing_attribution_id &&
-    left.conversion_id !== right.conversion_id && left.salesperson_id !== right.salesperson_id;
-  check(same(before.evidence.provider_reads.eligible_recognitions, after.evidence.provider_reads.eligible_recognitions) &&
-    attributionChanged, "Isolated attribution change not observed");
-  findings.add("attribution_drift");
+  const inputs = before.evidence.provider_reads, revised = after.evidence.provider_reads;
+  check(same(inputs.eligible_recognitions, revised.eligible_recognitions) &&
+    inputs.cohort[0].value.current_owner_id !== revised.cohort[0].value.current_owner_id &&
+    !same(inputs.assisted_conversion, revised.assisted_conversion), "Attribution injection not isolated");
+  const changed = ["marketing_attribution_id", "conversion_id", "salesperson_id"].filter(key => left[key] !== right[key]);
+  report({ scenario: "attribution", changed });
+  if (changed.length) findings.add("attribution_drift");
 
   const [one, two] = await pair("revenue", { changes: { A: "restore", B: "add-revenue" } });
   const original = one.wire.body.lines, expanded = two.wire.body.lines;
-  check(original.length === 1 && expanded.length === 2 &&
-    original[0].recognition_id === expanded[0].recognition_id && expanded[0].recognition_id !== expanded[1].recognition_id &&
+  check(two.evidence.provider_reads.eligible_recognitions[0].rows.length === 2 &&
     same(one.evidence.provider_reads.cohort[0], two.evidence.provider_reads.cohort[0]) &&
     same(one.evidence.provider_reads.assisted_conversion[0], two.evidence.provider_reads.assisted_conversion[0]),
     "Isolated revenue addition not observed");
-  findings.add("revenue_set_drift");
+  const ids = rows => rows.map(row => row.recognition_id).sort();
+  report({ scenario: "revenue", original: ids(original), expanded: ids(expanded) });
+  if (!same(ids(original), ids(expanded))) findings.add("revenue_set_drift");
 }
 
 async function run() {
