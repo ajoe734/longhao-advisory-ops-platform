@@ -155,7 +155,7 @@ test("one evidence detail per candidate with actual versions and times, no guess
   assert.doesNotMatch(ui.panel().textContent, /風險資料不足|市場受限制|rule-8|上架版|desc-9|fixed-15|00000000001a/);
   assert.match(ui.panel().textContent, /合成方案.*TWD 100.00/);
   const facts = Object.fromEntries([...drawer.querySelectorAll("dt")].map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
-  assert.equal(facts["匹配資料版本"], "11");
+  assert.equal(facts["目前匹配資料版本"], "11");
   assert.equal(facts["Profile 版本"], view.profile_version);
   assert.equal(facts["適合度評估引用"], view.assessment_ref);
   assert.equal(facts["評估版本"], "4");
@@ -262,6 +262,24 @@ for (const [label, action] of [["請求釐清", "request_clarification"], ["重�
     }
   });
 }
+
+test("confirmed clarification updates the matching version alone and a metrics outage leaves the evidence available", async t => {
+  const ui = await mount(t, ({ url, method }) => {
+    if (url.includes("/metrics?")) return new Response(null, { status: 503 });
+    if (method === "POST") return Response.json({ ...view, version: 12, clarification_requested: true });
+    return Response.json({ ...view, cohort: "2026-12/rule-8" });
+  });
+  await until(() => ui.panel().textContent.includes("暫時無法取得匹配統計"));
+  button(await ui.open(), "請求釐清").click();
+  await until(() => ui.panel().textContent.includes("已登記釐清"));
+  assert.ok(!ui.dialog());
+  const drawer = await ui.open();
+  assert.match(drawer.textContent, /目前匹配資料版本12.*評估版本4.*規則版本rule-8.*已登記釐清/);
+  assert.doesNotMatch(drawer.textContent, /等待客戶|服務終止|原請求結果未知/);
+  assert.ok(button(drawer, "請求釐清").disabled && !button(drawer, "重新評估").disabled);
+  assert.deepEqual(ui.requests.map(r => r.method), ["GET", "GET", "POST"]);
+  assert.deepEqual(JSON.parse(ui.requests[2].body), { action: "request_clarification" });
+});
 
 test("412 comparison survives opening the drawer and never enables a fresh intent before confirmation", async t => {
   let current = view;

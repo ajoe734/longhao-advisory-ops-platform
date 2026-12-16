@@ -78,10 +78,22 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
     </button>}
     {!open && children}
     {open && createPortal(
-      <dialog ref={dialog} aria-labelledby="clarification-title" aria-modal="true" className="work-item"
-        style={{ margin: "0 0 0 auto", width: "min(100%, 48rem)", maxWidth: "100%", height: "100%",
-          maxHeight: "100%", overflowWrap: "anywhere", boxShadow: "var(--shadow-overlay)", color: "var(--text-primary)" }}
+      <dialog ref={dialog} aria-labelledby="clarification-title" aria-modal="true" className="work-item matching-clarification"
         onClose={() => setOpen(false)} onCancel={event => { event.preventDefault(); setOpen(false); }}>
+        {/* The portal is outside .app-shell and its shared focus-ring selector. */}
+        <style>{`
+          .matching-clarification {
+            margin: 0 0 0 auto; width: min(100%, 48rem); max-width: 100%; height: 100%; max-height: 100%;
+            color: var(--text-primary); box-shadow: var(--shadow-overlay); overflow-wrap: anywhere;
+            overscroll-behavior: contain;
+          }
+          .matching-clarification :focus-visible {
+            outline: var(--focus-width) solid var(--focus-color); outline-offset: var(--focus-width);
+          }
+          .matching-clarification > header {
+            position: sticky; top: 0; background: var(--surface); padding-block: var(--space-1);
+          }
+        `}</style>
         <header>
           <h3 id="clarification-title">適合度釐清與重大變動處理</h3>
           <button type="button" className="worklist-reload" ref={close} onClick={() => setOpen(false)}>關閉</button>
@@ -90,7 +102,7 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
         {readOnly && <p>當時結果不可供新申辦。</p>}
         <dl>
           <div><dt>客戶 ID</dt><dd>{subject}</dd></div>
-          <div><dt>匹配資料版本</dt><dd>{view.version}</dd></div>
+          <div><dt>目前匹配資料版本</dt><dd>{view.version}</dd></div>
           <div><dt>Profile 版本</dt><dd>{view.profile_version ?? "尚未取得"}</dd></div>
           <div><dt>適合度評估引用</dt><dd>{view.assessment_ref ?? "尚未取得"}</dd></div>
           <div><dt>評估版本</dt><dd>{view.evaluation_version}</dd></div>

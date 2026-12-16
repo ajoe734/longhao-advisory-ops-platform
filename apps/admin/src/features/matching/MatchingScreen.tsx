@@ -346,10 +346,11 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         <button disabled={view.version < minimumVersion(attempt)}
           onClick={() => void command(attempt.action, attempt)}>以原鍵重播</button>
       </>}
-      {attempt && status === "compare" && <StatePanel kind="changed" viewed={String(attempt.version)} current={String(view.version)}
+      {attempt && status === "compare" && <StatePanel kind="changed" viewed={String(attempt.version)}
+        current={`${view.version} · 規則版本 ${view.rule_version ?? "尚未取得"}`}
         differences={<>
           <p>版本衝突（412）· {attempt.reference}
-            原評估 {attempt.evaluation ?? "尚未建立"} → {summary(view)} · {view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
+            原評估 {attempt.evaluation ?? "尚未建立"} → 評估 {view.evaluation_version ?? "尚未建立"} · {view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
           <button onClick={() => {
             try {
               replaceAttempt(page.scope, attempt);
