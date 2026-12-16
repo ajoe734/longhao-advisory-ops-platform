@@ -3,6 +3,7 @@ import {
   type AuditApi, type DirectoryActor, type Finding, type Plan, type Sample, type Snapshot, type SourcePage,
   findingStates, kinds, planStates, severities, sources, units,
 } from "./api";
+import { FindingDeadline } from "./FindingDeadline";
 import { Action, Choice, Input, Note, field } from "./forms";
 
 function go(id: string) {
@@ -38,14 +39,15 @@ export function NewPlan({ api, reviewers, onSave }: { api: AuditApi; reviewers: 
 export function FindingHistory({ finding }: { finding: Finding }) {
   return <>
     <p>{finding.description}</p>
-    <p>{severities[finding.severity]}級 · {units[finding.responsible_unit]} · {findingStates[finding.state]} · 改善期限 {finding.due_on}</p>
-    {finding.submissions.map((item) => <div key={item.id}>
-      <p>補正 {item.at} · {item.actor_id} · {item.summary}</p>
+    <p>{severities[finding.severity]}級 · {units[finding.responsible_unit]} · <FindingDeadline finding={finding} /></p>
+    {finding.submissions?.map((item) => <div key={item.id}>
+      <p>改善提交紀錄 {item.at} · {item.actor_id} · {item.summary}</p>
       <p>{item.evidence_text}</p>
       <p>證據 SHA-256 <code>{item.sha256}</code></p>
     </div>)}
-    {finding.reviews.map((review) => <p key={review.submission_sha256}>
-      {review.decision === "close" ? "複查結案" : "退回補正"} · {review.at} · {review.actor_id} · {review.note}<br />
+    {finding.reviews?.map((review) => <p key={review.submission_sha256}>
+      {review.decision === "close" ? "複查結案" : review.decision === "return" ? "退回補正" : "複查結果未知"}
+      {" · "}{review.at} · {review.actor_id} · {review.note}<br />
       證據 SHA-256 <code>{review.submission_sha256}</code>
     </p>)}
   </>;
