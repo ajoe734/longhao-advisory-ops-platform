@@ -389,3 +389,82 @@ test("a late lookup cannot restore a supervisor's evidence or retry after switch
     assert.notEqual(ui.posts()[1].headers.get(key), ui.posts()[0].headers.get(key));
   }
 });
+
+test("a new investigation purpose requires reselection and a rejected note requires a new case read", async t => {
+  let item = baseCase("case-1", { screenings: [screening("gone")] });
+  const ui = await mount(t, req => req.method === "GET" ? Response.json(item)
+    : Response.json({ status: 422, code: "evidence_not_found", retryable: false }, { status: 422 }));
+  await until(() => ui.find("input"));
+  ui.fillReason("synthetic_note");
+  ui.selectEvidence("gone");
+  const action = ui.find("select");
+  action.value = "request_edd";
+  action.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+  await until(() => ui.button("送出調查作業").disabled);
+  assert.ok(!ui.evidenceInputs()[0].checked);
+  ui.find("form").requestSubmit();
+  assert.equal(ui.posts().length, 0);
+  ui.selectEvidence("gone");
+  ui.button("送出調查作業").click();
+  await until(() => ui.button("重試"));
+  assert.equal(ui.evidenceInputs().length, 0);
+  assert.ok(!ui.button("重送原請求"));
+  item = baseCase("case-1", { screenings: [screening("replacement")] });
+  ui.button("重試").click();
+  await until(() => ui.find("input"));
+  assert.deepEqual(ui.evidenceInputs().map(node => [node.value, node.checked]), [["replacement", false]]);
+  assert.equal(ui.posts().length, 1);
+  assert.equal(JSON.parse(ui.posts()[0].body).action, "request_edd");
+});
+
+test("a multi-reference decision survives a route remount without showing old choices or changing its body", async t => {
+  const back = Promise.withResolvers();
+  let reads = 0;
+  const ui = await unknownDecision(t, () => {
+    if (++reads === 1) return Response.json(decisionCase());
+    if (reads === 2) return Response.json(baseCase("case-2"));
+    return back.promise;
+  });
+  ui.window.location.hash = "/aml/cases/case-2";
+  await until(() => ui.text().includes("案件 case-2"));
+  assert.doesNotMatch(ui.text(), /first|second|重送原請求|查原案件/);
+  ui.window.location.hash = "/aml/cases/case-1";
+  await until(() => reads === 3);
+  assert.doesNotMatch(ui.text(), /first|second|重送原請求/);
+  back.resolve(Response.json(decisionCase({ version: 6, risk_level: "high" })));
+  await until(() => ui.button("重送原請求"));
+  assert.equal(ui.posts().length, 1);
+  assert.ok(ui.evidenceInputs().every(node => !node.checked && node.matches(":disabled")));
+  ui.button("重送原請求").click();
+  await until(() => ui.posts().length === 2);
+  assertOriginal(ui);
+});
+
+test("an evidence rejection before receipt lookup blocks replay until evidence is available again", async t => {
+  let writes = 0;
+  let item = decisionCase();
+  const ui = await mount(t, req => {
+    if (req.method === "GET") return Response.json(item);
+    if (++writes === 2) return Response.json({ status: 422, retryable: false, code: "evidence_not_found" }, { status: 422 });
+    return problem(503);
+  }, { as: "supervisor" });
+  await until(() => ui.find("input"));
+  ui.fillReason("synthetic");
+  ui.selectEvidence("first");
+  ui.button("核定解除").click();
+  await until(() => ui.button("查原案件"));
+  ui.button("查原案件").click();
+  await until(() => ui.button("重送原請求"));
+  ui.button("重送原請求").click();
+  await until(() => writes === 2 && ui.button("查原案件") && !ui.text().includes("原請求結果仍未確認"));
+  assert.ok(!ui.button("重送原請求"));
+  assert.equal(ui.evidenceInputs().length, 0);
+  item = decisionCase({ evidence_previews: [] });
+  ui.button("查原案件").click();
+  await until(() => ui.text().includes("目前沒有可引用"));
+  assert.ok(!ui.button("重送原請求"));
+  item = decisionCase();
+  ui.button("查原案件").click();
+  await until(() => ui.button("重送原請求"));
+  assertOriginal(ui);
+});
