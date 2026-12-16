@@ -138,9 +138,7 @@ class AuditService:
         if status == "draft" and reviewer:
             actions.append(APPROVE)
         if status == "fieldwork" and lead:
-            actions.append(SAMPLE)
-            if selection_complete(record):
-                actions.append(SEAL)
+            actions.append(SEAL if selection_complete(record) else SAMPLE)
         if status in {"fieldwork", "evidence_ready"}:
             if lead and record["samples"]:
                 actions.append(WORKPAPER)
@@ -200,6 +198,8 @@ class AuditService:
         self._reviewer(record, actor)
         if record["state"] != "draft":
             raise PlatformError(409, "AUDIT_STATE_CONFLICT")
+        if set(cmd.payload) != {"note"}:
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         record.update(state="fieldwork", sampling_policy=deepcopy(self.sampling_policy), approval={
             "actor_id": str(actor.actor_id), "at": wire_time(), "scope_sha256": record["scope_sha256"],
             "note": cmd.payload["note"],
@@ -210,18 +210,18 @@ class AuditService:
         self._lead(record, actor, {"fieldwork"})
         if set(cmd.payload) != {"source_event_id", "selection_reason", "collection_minutes"}:
             raise PlatformError(422, "AUDIT_INVALID_REQUEST")
-        source_id = str(UUID(cmd.payload["source_event_id"]))
-        if any(sample["source"]["id"] == source_id for sample in record["samples"]):
+        source_id = UUID(cmd.payload["source_event_id"])
+        if any(sample["source"]["id"] == str(source_id) for sample in record["samples"]):
             raise PlatformError(409, "AUDIT_SAMPLE_EXISTS")
         if len(record["samples"]) >= CAPACITY:
             raise PlatformError(409, "AUDIT_EVIDENCE_PACK_CAPACITY")
-        snapshot, current = self.evidence.capture(actor, record, UUID(source_id), str(cmd.correlation_id))
+        snapshot, current = self.evidence.capture(actor, record, source_id, str(cmd.correlation_id))
         if current is not None:
-            policy = record.get("sampling_policy")
-            selected = select(current, policy)
             if record["samples"] and record.get("population") != current:
                 raise PlatformError(409, "AUDIT_POPULATION_CHANGED")
-            if source_id not in selected:
+            policy = record.get("sampling_policy")
+            selected = select(current, policy)
+            if str(source_id) not in selected:
                 raise PlatformError(409, "AUDIT_SOURCE_NOT_SELECTED")
             if not record["samples"]:
                 record["population"] = current
@@ -231,6 +231,8 @@ class AuditService:
                 }
         elif record.get("sampling_policy") is not None or record.get("population"):
             raise PlatformError(409, "AUDIT_POPULATION_UNVERIFIED")
+        # Only an unconfigured v4 plan can retain a standalone original.
+        # It has no selection basis, cannot acquire one retroactively and cannot seal.
         sample = {
             "id": _new_id(cmd), "source": {key: snapshot[key] for key in (
                 "id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome", "classification",

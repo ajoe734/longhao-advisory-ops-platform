@@ -171,7 +171,7 @@ def test_nonempty_sample_is_not_a_lock():
     assert SEAL not in plan.service.read_plan(LEAD, PLAN_ID)["allowed_actions"]
 
 
-@pytest.mark.parametrize("fault", ["selected", "unselected", "proof", "offline"])
+@pytest.mark.parametrize("fault", ["selected", "unselected", "proof", "revision", "offline"])
 def test_seal_rechecks_population_and_keeps_originals(fault):
     plan = Plan()
     for version, source_id in enumerate(selected(), 2):
@@ -180,6 +180,8 @@ def test_seal_rechecks_population_and_keeps_originals(fault):
     if fault in {"selected", "unselected"}:
         row = next(row for row in plan.source.rows if row in ORIGINALS and (row["id"] in selected()) == (fault == "selected"))
         row["after_sha256"] = "b" * 64
+    elif fault == "revision":
+        plan.source.proof["source_version"] = "ledger-8"
     elif fault == "proof":
         plan.source.proof["complete"] = False
     else:
@@ -208,6 +210,7 @@ def test_reproducible_lock_preserves_originals_and_one_atomic_receipt():
     plan.source.page_size = 1
     plan.sample(selected()[0], 3)
     assert SEAL in plan.service.read_plan(LEAD, PLAN_ID)["allowed_actions"]
+    assert SAMPLE not in plan.service.read_plan(LEAD, PLAN_ID)["allowed_actions"]
     assert SEAL not in plan.service.read_plan(REVIEWER, PLAN_ID)["allowed_actions"]
     plan.source.page_size = 200
     before, events, audits, receipts = plan.effects()
@@ -276,7 +279,7 @@ def test_second_draft_policy_and_retry_after_interruption():
 @pytest.mark.parametrize("change", [
     {"tenant_id": str(UUID(int=99))}, {"scope_sha256": "a" * 64}, {"as_of": "2025-01-01T00:00:00Z"},
     {"count": 2}, {"count": 3.0}, {"complete": 1}, {"complete": False}, {"source_version": ""},
-    {"outcomes": ["success"]}, {"manifest_sha256": "b" * 64},
+    {"outcomes": ["success"]}, {"manifest_sha256": "b" * 64}, {"gaps": ["missing"]},
 ])
 def test_matching_rows_alone_do_not_attest_coverage(change):
     plan = Plan()
@@ -399,3 +402,118 @@ def test_hidden_original_is_neither_selectable_nor_counted(row):
     assert plan.effects() == before
     plan.sample(selected()[0])
     assert plan.state()["population"]["manifest"] == MANIFEST
+
+
+@pytest.mark.parametrize("fault", [
+    "as_of", "future", "wrong_cursor", "empty_continuation", "duplicate_across_pages", "missing_original",
+    "malformed_hash", "truncated", "manifest_offline",
+])
+def test_inconsistent_provider_fails_closed(monkeypatch, fault):
+    plan = Plan()
+    provider = plan.source.list_audit_events
+
+    def broken_page(*args, **kwargs):
+        result = provider(*args, **kwargs)
+        page = result.data
+        if kwargs["cursor"] is None:
+            if fault == "as_of":
+                page["as_of"] = "2025-02-01T00:00:00Z"
+            if fault == "future":
+                page["items"][0]["occurred_at"] = "2099-01-01T00:00:00Z"
+            if fault == "wrong_cursor":
+                page["next_cursor"] = event(5)["id"]
+            if fault == "empty_continuation":
+                page["items"] = []
+            if fault == "missing_original":
+                del page["items"][0]["evidence_asset_ids"]
+            if fault == "malformed_hash":
+                page["items"][0]["after_sha256"] = "not-a-digest"
+            if fault == "truncated":
+                page["next_cursor"] = None
+        elif fault == "duplicate_across_pages":
+            page["items"][0]["id"] = kwargs["cursor"]
+        return result
+
+    def unavailable(*args, **kwargs):
+        raise TimeoutError("synthetic")
+
+    monkeypatch.setattr(plan.source, "list_audit_events", broken_page)
+    if fault == "manifest_offline":
+        monkeypatch.setattr(plan.source, "audit_population_manifest", unavailable)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_(POPULATION_INVALID_PAGE|POPULATION_UNVERIFIED|EVIDENCE_UNAVAILABLE)"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before
+
+
+def test_cross_tenant_row_is_excluded_and_client_cannot_supply_lock_metadata():
+    plan = Plan()
+    foreign = event(7, tenant_id=str(UUID(int=99)))
+    plan.source.rows.append(foreign)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE"):
+        plan.sample(foreign["id"])
+    assert plan.effects() == before
+    for version, source_id in enumerate(selected(), 2):
+        plan.sample(source_id, version)
+    assert plan.state()["population"]["manifest"] == MANIFEST
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_INVALID_REQUEST"):
+        plan.execute(SEAL, 4, {"note": "合成", "sample_ids": [], "lock_version": 99})
+    with pytest.raises(PlatformError, match="AUDIT_PLAN_EXISTS"):
+        plan.execute(CREATE, 4, {})
+    assert plan.effects() == before
+
+
+def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch):
+    """Exercise existing HTTP schemas only. Inject a source and policy at composition."""
+    from functools import partial
+
+    from fastapi.testclient import TestClient
+
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_world import world_for
+    from modules.audit import http
+    from modules.finance_control import InMemoryRepository
+    from qa.test_ux_v4_audit import REVIEWER as reviewer, denied, get, post
+
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
+    provider = Source()
+    world_for(runtime).bind("M14", InMemoryRepository(), service=provider)
+    monkeypatch.setattr(http, "AuditService", partial(AuditService, sampling_policy=POLICY))
+    http.register(runtime)
+
+    def checked(response, status):
+        assert response.status_code == status, response.text
+        detail = response.json()
+        http._validator("AuditPlanDetail").validate(detail)
+        return detail
+
+    with TestClient(create_app(runtime)) as client:
+        draft = checked(post(client, "/plans", {
+            **PERIOD, "title": "合成稽核", "kind": "project", "objective": "查核全部狀態",
+            "reviewer_id": str(REVIEWER.actor_id),
+        }), 201)
+        path = f"/plans/{draft['id']}"
+        checked(post(client, path + "/approval", {"note": "核定合成範圍"}, reviewer, version=1), 200)
+        for version, source_id in enumerate(selected(), 2):
+            request = {"source_event_id": source_id, "selection_reason": "核對原件", "collection_minutes": 3}
+            checked(post(client, path + "/samples", request, version=version), 201)
+        key = "synthetic-lock"
+        url = path + "/evidence-pack"
+        body = {"note": "合成鎖樣"}
+        denied(post(client, url, body, reviewer, version=4), 403, "AUDIT_LEAD_REQUIRED")
+        denied(post(client, url, body, version=3), 412, "STALE_AGGREGATE_VERSION")
+        provider.proof["complete"] = False
+        before = runtime.store.outbox(), runtime.store.audits(), len(runtime.store._receipts)
+        denied(post(client, url, body, version=4, key=key), 409, "AUDIT_POPULATION_UNVERIFIED")
+        assert (runtime.store.outbox(), runtime.store.audits(), len(runtime.store._receipts)) == before
+        assert checked(get(client, path), 200)["version"] == 4
+        provider.proof["complete"] = True
+        sealed = checked(post(client, url, body, version=4, key=key), 200)
+        assert sealed["state"] == "evidence_ready" and sealed["version"] == 5
+        assert sealed["evidence_pack"]["collection_minutes"] == 6
+        assert checked(get(client, path, reviewer), 200)["evidence_pack"] == sealed["evidence_pack"]
+        provider.rows.clear()
+        replay = post(client, url, body, version=4, key=key)
+        assert replay.headers["Idempotency-Replayed"] == "true" and checked(replay, 200) == sealed

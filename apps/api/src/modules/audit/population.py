@@ -33,6 +33,7 @@ def verify_population(plan: dict, manifest: list[dict], covered: set[tuple[str, 
     }
     if (
         not isinstance(proof, dict)
+        or set(proof) != set(expected) | {"source_version", "complete"}
         or proof.get("complete") is not True
         or type(proof.get("count")) is not int
         or not isinstance(proof.get("source_version"), str)
@@ -46,7 +47,8 @@ def verify_population(plan: dict, manifest: list[dict], covered: set[tuple[str, 
     if not counts["success"] or not counts["failed"]:
         raise PlatformError(409, "AUDIT_POPULATION_OUTCOME_GAP")
     return {
-        **expected, "complete": proof["complete"], "source_version": proof["source_version"], "scope": scope, "manifest": manifest,
+        **expected, "complete": proof["complete"], "source_version": proof["source_version"],
+        "scope": scope, "manifest": manifest,
         "outcome_counts": {outcome: counts[outcome] for outcome in OUTCOMES},
     }
 
