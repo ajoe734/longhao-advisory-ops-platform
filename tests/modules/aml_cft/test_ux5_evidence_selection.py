@@ -128,3 +128,66 @@ def test_missing_required_evidence_fields_are_rejected_and_record_nothing(scenar
     current = s.call("aml-officer", "GET", path).body
     assert current["version"] == decide_version
     assert all(row["action"] != "decision_approve" for row in current["actions"])
+
+
+def test_original_note_receipt_requires_the_submitting_role_and_tenant(scenario):
+    s, config = scenario
+    path = f"/aml/cases/{_restricted_case(s, config)}"
+    case = s.call("aml-officer", "GET", path)
+    note = case.body["screenings"][0]["result_asset_id"]
+    assert note in case.body["restricted_evidence_ids"]
+    assert any(row["asset_id"] == note and row["text"] for row in case.body["evidence_previews"])
+    body = _investigation_body(note)
+    headers = {"If-Match": case.etag, "Idempotency-Key": f"ui-note:{uuid4()}"}
+
+    def post(persona, *, other_tenant=False):
+        return s.client.post(f"/api/v1{path}/actions", json=body,
+                             headers={**auth(persona, other_tenant=other_tenant), **headers})
+
+    committed = post("aml-officer")
+    assert committed.status_code == 200
+    denied = post("aml-supervisor")
+    assert denied.status_code == 403
+    foreign = post("aml-officer", other_tenant=True)
+    assert foreign.status_code == 422 and foreign.json()["code"] == "evidence_not_found"
+    for response in (denied, foreign):
+        assert response.headers.get("Idempotency-Replayed") != "true"
+        assert note not in response.text
+
+    replay = post("aml-officer")
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == committed.json()
+    current = s.call("aml-officer", "GET", path).body
+    assert current["version"] == case.body["version"] + 1
+    assert [row["note_asset_id"] for row in current["actions"]] == [note]
+
+
+def test_decision_replays_only_the_original_ordered_case_references_in_the_original_tenant(scenario):
+    s, config = scenario
+    path, version = _escalate(s, config)
+    case = s.call("aml-supervisor", "GET", path)
+    ids = [case.body["actions"][0]["note_asset_id"], case.body["screenings"][0]["result_asset_id"]]
+    assert len(set(ids)) == 2
+    assert set(ids) == set(case.body["restricted_evidence_ids"])
+    assert set(ids) == {row["asset_id"] for row in case.body["evidence_previews"] if row["text"]}
+    headers = {"If-Match": case.etag, "Idempotency-Key": f"ui-multi:{uuid4()}"}
+
+    def post(evidence, *, other_tenant=False):
+        body = {"decision": "approve", "risk_level": "standard", "reason_code": "synthetic_multi",
+                "restricted_evidence_ids": evidence}
+        return s.client.post(f"/api/v1{path}/decision", json=body,
+                             headers={**auth("aml-supervisor", other_tenant=other_tenant), **headers})
+
+    committed = post(ids)
+    assert committed.status_code == 200
+    foreign = post(ids, other_tenant=True)
+    assert foreign.status_code == 422 and foreign.json()["code"] == "evidence_not_found"
+    assert not any(asset in foreign.text for asset in ids)
+    modified = post(ids[::-1])
+    assert modified.status_code == 409 and modified.json()["code"] == "idempotency_conflict"
+    replay = post(ids)
+    assert replay.status_code == 200 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == committed.json()
+    current = s.call("aml-supervisor", "GET", path).body
+    assert current["version"] == version + 1
+    assert [row["note_asset_id"] for row in current["actions"] if row["action"] == "decision_approve"] == [ids[0]]
