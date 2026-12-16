@@ -119,6 +119,7 @@ test("modal isolates the whole App and restores the trigger, unsent lookup and s
   document.documentElement.style.overflow = "auto";
   for (const cancel of [false, true]) {
     const drawer = await ui.open();
+    assert.ok(drawer.textContent.includes(customer) && !drawer.textContent.includes(other));
     assert.equal(document.activeElement, button(drawer, "關閉"));
     assert.equal(drawer.getAttribute("aria-modal"), "true");
     assert.equal(document.getElementById(drawer.getAttribute("aria-labelledby")).textContent, "適合度釐清與重大變動處理");
@@ -154,12 +155,13 @@ test("one evidence detail per candidate with actual versions and times, no guess
   assert.doesNotMatch(ui.panel().textContent, /風險資料不足|市場受限制|rule-8|上架版|desc-9|fixed-15|00000000001a/);
   assert.match(ui.panel().textContent, /合成方案.*TWD 100.00/);
   const facts = Object.fromEntries([...drawer.querySelectorAll("dt")].map(dt => [dt.textContent, dt.nextElementSibling.textContent]));
+  assert.equal(facts["匹配資料版本"], "11");
   assert.equal(facts["Profile 版本"], view.profile_version);
   assert.equal(facts["適合度評估引用"], view.assessment_ref);
   assert.equal(facts["評估版本"], "4");
   assert.equal(facts["規則版本"], view.rule_version);
   assert.match(facts["評估時點"], /2026\/12\/12.*10:20:00.*臺北時間/);
-  for (const name of ["網站更正案與最後回覆", "專業判斷結論", "契約與既有服務影響", "資料有效期限"]) {
+  for (const name of ["網站更正案與最後回覆", "專業判斷結論", "契約與既有服務影響", "資料有效期限", "Profile 更新時點"]) {
     assert.equal(facts[name], "尚未取得");
   }
   const rows = [...drawer.querySelectorAll("tbody tr")].map(row => row.textContent);

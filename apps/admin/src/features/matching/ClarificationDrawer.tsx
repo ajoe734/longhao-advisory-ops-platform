@@ -35,6 +35,7 @@ export const timestamp = (value: string) => Number.isFinite(Date.parse(value))
 
 interface DrawerProps {
   view: MatchingView;
+  subject: string;
   historical: boolean;
   needsReview: boolean;
   pending?: "unknown" | "changed";
@@ -43,7 +44,7 @@ interface DrawerProps {
 
 // Mounted only for an authorized ready page. Leaving that page discards the
 // open state as well as the evidence. Commands and recovery stay with the page.
-export function ClarificationDrawer({ view, historical, needsReview, pending, children }: DrawerProps) {
+export function ClarificationDrawer({ view, subject, historical, needsReview, pending, children }: DrawerProps) {
   const [open, setOpen] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
@@ -70,7 +71,7 @@ export function ClarificationDrawer({ view, historical, needsReview, pending, ch
     };
   }, [open]);
 
-  return <>
+  return <div className="lookup">
     {view.evaluation_version !== null && <button type="button" className="worklist-reload" ref={trigger}
       aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
       {needsReview && !readOnly && !unavailable ? "檢視需釐清事項" : "檢視評估依據"}
@@ -88,11 +89,14 @@ export function ClarificationDrawer({ view, historical, needsReview, pending, ch
         <p>{historical ? "歷史評估 · 唯讀" : view.stale ? "結果已過期 · 唯讀" : "原評估依據 · 唯讀"}</p>
         {readOnly && <p>當時結果不可供新申辦。</p>}
         <dl>
+          <div><dt>客戶 ID</dt><dd>{subject}</dd></div>
+          <div><dt>匹配資料版本</dt><dd>{view.version}</dd></div>
           <div><dt>Profile 版本</dt><dd>{view.profile_version ?? "尚未取得"}</dd></div>
           <div><dt>適合度評估引用</dt><dd>{view.assessment_ref ?? "尚未取得"}</dd></div>
           <div><dt>評估版本</dt><dd>{view.evaluation_version}</dd></div>
           <div><dt>規則版本</dt><dd>{view.rule_version ?? "尚未取得"}</dd></div>
           <div><dt>評估時點</dt><dd>{view.evaluated_at ? timestamp(view.evaluated_at) : "尚未取得"}</dd></div>
+          <div><dt>Profile 更新時點</dt><dd>尚未取得</dd></div>
           <div><dt>資料有效期限</dt><dd>尚未取得</dd></div>
         </dl>
         <h3>觸發規則與疑點</h3>
@@ -117,7 +121,7 @@ export function ClarificationDrawer({ view, historical, needsReview, pending, ch
         </dl>
         <p>原答案如有誤，須由客戶在網站更正。取得新版資料或規則後再重新評估。</p>
         {pending && <p role="status">{pending === "unknown" ? "原請求結果未知" : "版本衝突"}，請關閉後核對原請求。</p>}
-        {!readOnly && children}
+        {!readOnly && <footer className="lookup">{children}</footer>}
       </dialog>, document.body)}
-  </>;
+  </div>;
 }
