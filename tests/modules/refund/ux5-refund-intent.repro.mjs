@@ -108,11 +108,18 @@ function transport() {
   };
 }
 
-function mount(fetcher) {
+function mount(fetcher, previous) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/?as=finance-operator#/finance/refunds",
     runScripts: "outside-only", pretendToBeVisual: true,
   });
+  if (previous) {
+    previous.dispatchEvent(new previous.Event("pagehide"));
+    for (const store of ["localStorage", "sessionStorage"]) {
+      for (const [key, value] of Object.entries(previous[store])) window[store].setItem(key, value);
+    }
+    previous.close();
+  }
   window.fetch = fetcher;
   window.eval(script);
   const find = selector => window.document.querySelector("main " + selector);
@@ -127,97 +134,231 @@ function mount(fetcher) {
     assert.ok(control && !control.matches(":disabled"), "action must be enabled");
     control.click();
   }
-  return { window, find, button, fill, click };
+  const rows = () => [...window.document.querySelectorAll("main fieldset fieldset")];
+  function allocate(index, line, amount) {
+    const row = rows()[index];
+    fill(row.querySelector("select"), line);
+    fill(row.querySelector("input"), amount);
+  }
+  return { window, find, button, fill, click, rows, allocate };
+}
+
+function allocation(invoice_line_ref, amount) {
+  return { invoice_line_ref, recognition_id: null, unearned_amount: money(amount),
+    earned_reversal_amount: money("0"), tax_adjustment_amount: money("0") };
+}
+
+const lostMessage = "synthetic response lost after commit";
+const single = { applications: 1, providerSubmits: 0, outboxDelta: 0, journalDelta: 0 };
+
+function changedFields(before, after) {
+  const original = JSON.parse(before);
+  const current = JSON.parse(after);
+  const fields = new Set([...Object.keys(original), ...Object.keys(current)]);
+  return [...fields].filter(key => JSON.stringify(original[key]) !== JSON.stringify(current[key]));
 }
 
 async function run(name) {
   const api = transport();
   const posts = [];
   const previews = [];
-  let page, trace, impact, failure;
+  let page, trace, impact, failure, lost = false;
+  let inFlight = 0;
+
   async function until(condition) {
     for (let i = 0; i < 400; i++) {
       if (failure) throw failure;
-      if (condition()) return;
+      if (!inFlight && condition()) return;
       await delay(10);
     }
     assert.fail("Timed out waiting for " + condition);
   }
+
   async function fetcher(url, options = {}) {
+    inFlight++;
+    let drop = false;
     try {
       const headers = new Headers(options.headers);
-      const key = headers.get("Idempotency-Key");
       const raw = options.body;
       const result = await api.request(url, { ...options, headers });
       const { status, body, effects } = result;
       if (options.method === "POST") {
-        assert.match(key, /^[A-Za-z0-9._:-]{8,128}$/);
+        const key = headers.get("Idempotency-Key");
         if (url === refunds + "/preview") {
           previews.push({ raw, value: body });
         } else {
           posts.push({ key, raw, effects, id: body.id });
-          console.log(JSON.stringify({ name, request: posts.length, key, bodySha256: digest(raw), ...effects }));
-          assert.equal(status, 201);
+          const original = posts[0];
+          drop = name !== "control" && posts.length === 1 && status === 201;
+          console.log(JSON.stringify({
+            name, request: posts.length, status, drop, key, bodySha256: digest(raw),
+            sameKey: key === original.key, sameBody: raw === original.raw,
+            changedFields: changedFields(original.raw, raw), sameId: body.id === original.id,
+            repeatPosts: posts.length - 1, duplicateApplications: Math.max(0, effects.applications - 1), ...effects,
+          }));
+          if (posts.length === 1) {
+            assert.equal(status, 201);
+            assert.deepEqual(effects, single);
+            assert.equal(body.state, "approval_pending");
+            assert.ok(body.id);
+          }
+          const preview = previews.at(-1);
+          if (posts.length === 1 || raw !== original.raw) {
+            assert.equal(raw, JSON.stringify({ ...JSON.parse(preview.raw), preview_sha256: preview.value.preview_sha256 }));
+          }
         }
+        assert.match(key, /^[A-Za-z0-9._:-]{8,128}$/);
       } else if (url.endsWith("/trace")) trace = body;
       else if (url.endsWith("/impact")) impact = body;
-      assert.ok(status < 300, "HTTP " + status + " " + body.code);
-      return Response.json(body, { status, headers: result.headers });
+      else if (url.startsWith(refunds + "?")) {
+        console.log(JSON.stringify({ name, list: body.items.length,
+          exposesRequestKey: body.items.some(item => Object.hasOwn(item, "idempotency_key")) }));
+      }
+      if (!drop) {
+        assert.ok(status < 300 || (url === refunds && posts.length > 1 && status === 409),
+          "HTTP " + status + " " + body.code);
+        return Response.json(body, { status, headers: result.headers });
+      }
     } catch (error) {
-      // The UI handles fetch errors. Keep fixture and assertion failures visible to the runner.
+      // The UI catches fetch errors. Surface all failures except the deliberate loss.
       failure = error;
       throw error;
+    } finally {
+      inFlight--;
     }
+    lost = true;
+    throw new page.window.TypeError(lostMessage);
   }
 
-  try {
-    const { payment, evidence } = await api.fixture;
-    page = mount(fetcher);
-    const { find, fill, click, button } = page;
-    await until(() => find(".lookup input[name=id]") &&
-      page.window.document.querySelector(".identity select")?.value === "finance-operator");
+  // Only an explicit pending state with no enabled submission or a read-back
+  // of the original application can substitute for the attempted edits.
+  const enabled = control => control && !control.matches(":disabled");
+  const detail = () => impact && page.find(".screen").textContent.includes("待獨立覆核");
+  const unknown = () => page.find('.screen [data-state="unknown"]');
+  function guarded() {
+    if (!lost || enabled(page.button(submitLabel))) return false;
+    if (detail() && impact.refund.id === posts[0].id) return true;
+    // On remount, still try loading the same payment when its lookup is available.
+    const originalLoaded = trace?.payment_id === JSON.parse(posts[0].raw).original_payment_id;
+    return unknown() && !enabled(page.button("試算")) &&
+      (originalLoaded || !enabled(page.find(".lookup input[name=id]")));
+  }
+
+  async function loadDraft(payment, evidence) {
+    trace = null;
+    impact = null;
+    page = mount(fetcher, page?.window);
+    const { find, fill, click, window } = page;
+    await until(() => guarded() || (find(".lookup input[name=id]") &&
+      window.document.querySelector(".identity select")?.value === "finance-operator"));
+    if (guarded()) return;
     const lookup = find(".lookup input[name=id]");
     assert.match(lookup.labels[0].textContent, /原付款 ID/);
     fill(lookup, payment);
     click(lookup.form.querySelector("button"));
-    await until(() => find("input[name=reason]"));
+    await until(() => guarded() || find("input[name=reason]"));
+    if (guarded()) return;
     assert.equal(trace.payment_id, payment);
     assert.equal(trace.payment_state, "paid");
     assert.ok(find('[aria-label="原付款及履約"]').textContent.includes(payment));
-    const line = trace.invoice.lines[0].invoice_line_id;
     fill(find("input[name=reason]"), "synthetic_request");
     fill(find("input[name=policy]"), "synthetic-TBD");
     fill(find("input[name=evidence]"), evidence);
-    fill(find("fieldset fieldset select"), line);
-    fill(find("fieldset fieldset input"), "100");
-    click(button("試算"));
-    await until(() => button(submitLabel));
+    page.allocate(0, trace.invoice.lines[0].invoice_line_id, "100");
+  }
+
+  async function calculate(expected) {
+    const index = previews.length;
+    page.click(page.button("試算"));
+    await until(() => previews.length > index && page.find('[aria-label="退款試算結果"]'));
+    assert.equal(previews.length, index + 1);
+    const { raw, value } = previews[index];
+    assert.deepEqual(JSON.parse(raw), expected);
+    assert.match(value.preview_sha256, /^[a-f0-9]{64}$/);
+    assert.equal(value.policy_status, "TBD");
+    assert.deepEqual(value.allocations, expected.allocations);
+    console.log(JSON.stringify({ name, preview: index + 1, rows: value.allocations.length,
+      available: value.available_payment_amount.amount, previewSha256: value.preview_sha256 }));
+  }
+
+  async function attemptAgain(expected) {
+    const { original_payment_id: payment, customer_request_evidence_id: evidence } = expected;
+    if (name === "remount") await loadDraft(payment, evidence);
+    if (guarded()) return;
+    const { find, button, fill, click, allocate, rows } = page;
+    if (name === "edit") {
+      expected = { ...expected, reason_code: "synthetic_corrected" };
+      fill(find("input[name=reason]"), expected.reason_code);
+      await until(() => !button(submitLabel));
+      await calculate(expected);
+      click(button("新增分配"));
+      await until(() => rows().length === 2 && !button(submitLabel));
+      const [first, second] = trace.invoice.lines.map(row => row.invoice_line_id);
+      allocate(0, first, "60");
+      allocate(1, second, "40");
+      await calculate({ ...expected, allocations: [allocation(first, "60"), allocation(second, "40")] });
+      click(rows()[1].querySelector("button"));
+      await until(() => rows().length === 1 && !button(submitLabel));
+      allocate(0, first, "100");
+    }
+    await calculate(expected);
+    if (guarded()) return;
+    click(button(submitLabel));
+  }
+
+  try {
+    const { payment, evidence } = await api.fixture;
+    await loadDraft(payment, evidence);
     const expected = {
       customer_id: trace.invoice.customer_id, contract_id: trace.invoice.contract_id, original_payment_id: payment,
       reason_code: "synthetic_request", calculation_policy_version: "synthetic-TBD", customer_request_evidence_id: evidence,
-      requested_amount: money("100"), allocations: [{
-        invoice_line_ref: line, recognition_id: null, unearned_amount: money("100"),
-        earned_reversal_amount: money("0"), tax_adjustment_amount: money("0"),
-      }],
+      requested_amount: money("100"), allocations: [allocation(trace.invoice.lines[0].invoice_line_id, "100")],
     };
-    assert.equal(previews.length, 1);
-    assert.deepEqual(JSON.parse(previews[0].raw), expected);
-    assert.match(previews[0].value.preview_sha256, /^[a-f0-9]{64}$/);
-    click(button(submitLabel));
-    await until(() => impact && find(".screen").textContent.includes("待獨立覆核"));
-    assert.equal(posts.length, 1);
-    const [post] = posts;
-    assert.equal(post.raw, JSON.stringify({ ...expected, preview_sha256: previews[0].value.preview_sha256 }));
-    assert.deepEqual(post.effects, { applications: 1, providerSubmits: 0, outboxDelta: 0, journalDelta: 0 });
-    assert.equal(page.window.location.hash, "#/finance/refunds/" + post.id);
-    assert.equal(impact.refund.id, post.id);
-    assert.equal(impact.refund.state, "approval_pending");
-    assert.equal(impact.refund.original_payment_id, payment);
-    assert.equal(impact.customer_request_evidence_id, evidence);
-    assert.equal(impact.journal, null);
+    await calculate(expected);
+    page.click(page.button(submitLabel));
+    if (name === "control") {
+      await until(detail);
+      assert.equal(page.window.location.hash, "#/finance/refunds/" + posts[0].id);
+      assert.equal(impact.refund.id, posts[0].id);
+      assert.equal(impact.refund.state, "approval_pending");
+      assert.equal(impact.refund.original_payment_id, payment);
+      assert.equal(impact.customer_request_evidence_id, evidence);
+      assert.equal(impact.journal, null);
+    } else {
+      await until(() => lost && (page.find(".action-error")?.textContent.includes(lostMessage) || unknown() || guarded()));
+      await attemptAgain(expected);
+      await until(() => detail() || guarded() || (posts.length > 1 && page.find(".action-error")));
+    }
+    // This fixture never reports non-execution. Even an exact replay would
+    // be a blind retry. Compare full raw strings independently of the digests.
+    const original = posts[0];
+    return {
+      changedKeys: posts.filter(p => p.key !== original.key).length,
+      changedBodies: posts.filter(p => p.raw !== original.raw).length,
+      repeatPosts: posts.length - 1, ...posts.at(-1).effects,
+    };
   } finally {
     page?.window.close();
     await api.close();
   }
 }
-await run("control");
+
+assert.ok(process.argv.length === 2 || (process.argv.length === 3 && process.argv[2] === "--control"),
+  "usage: node tests/modules/refund/ux5-refund-intent.repro.mjs [--control]");
+const cases = process.argv[2] ? ["control"] : ["control", "recalculate", "edit", "remount"];
+for (const name of cases) {
+  let observations;
+  try {
+    observations = await run(name);
+    assert.deepEqual(observations, { changedKeys: 0, changedBodies: 0, repeatPosts: 0, ...single });
+    console.log(name + " PASS");
+  } catch (error) {
+    if (observations) {
+      console.error(name + " FAIL 安全條件不成立，產品尚未修復。", JSON.stringify(observations));
+      process.exitCode ||= 1;
+    } else {
+      console.error(name + " ERROR 診斷未完成，不能判定安全。", error);
+      process.exitCode = 2;
+    }
+  }
+}
