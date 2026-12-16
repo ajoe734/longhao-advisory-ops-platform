@@ -110,21 +110,26 @@ function RoleSelect({ name }: { name: string }) {
   return <select name={name} required>{Object.entries(ROLE_LABELS).map(([code, label]) => <option key={code} value={code}>{label}</option>)}</select>;
 }
 
+function durationLabel(seconds: number) {
+  if (seconds % 86400 === 0) return `${seconds / 86400} 天`;
+  if (seconds % 3600 === 0) return `${seconds / 3600} 小時`;
+  return seconds % 60 === 0 ? `${seconds / 60} 分鐘` : `${seconds} 秒`;
+}
+
 function AccessFields({ rules, kind }: { rules: AccessRule[]; kind: ChangeKind }) {
   const [choice, setChoice] = useState("");
   const selected = rules.find(rule => JSON.stringify(rule) === choice);
   return <>
-    <label>職務、用途、資料分類及資源
-      <select name="access_rule" required value={choice} onChange={event => setChoice(event.target.value)}>
-        <option value="">請選擇核定範圍</option>
+    <label style={{ minWidth: 0 }}>職務、用途、資料分類及資源
+      <select name="access_rule" required value={choice} style={{ minWidth: 0 }} onChange={event => setChoice(event.target.value)}>
+        <option value="">請選擇申請範圍</option>
         {rules.map(rule => <option key={JSON.stringify(rule)} value={JSON.stringify(rule)}>
           {ROLE_LABELS[rule.role]}・{rule.purpose}・{rule.classification}・
           {rule.resource === "tenant" ? "本租戶全部" : rule.resource === "report_version" ? "指定報告版本" : rule.resource}
         </option>)}
       </select>
     </label>
-    {selected && <p role="status">最長授權期間 {selected.max_seconds % 60 === 0
-      ? `${selected.max_seconds / 60} 分鐘` : `${selected.max_seconds} 秒`}</p>}
+    {selected && <p role="status">最長授權期間 {durationLabel(selected.max_seconds)}</p>}
     {selected?.resource === "report_version" && <label>限用的報告版本 ID <input required name="resource_id" /></label>}
     {kind === "delegate" && <label>被代理人 ID <input required name="delegator_id" /></label>}
   </>;
@@ -272,7 +277,8 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     <p>有效職務 {view.staff.roles.join("、") || "—"}・複核期限 {formatTime(view.staff.review_due_at)}</p>
     <CommandFeedback command={command} resource={id} />
     {attempt && status(attempt)}
-    {allowed.length !== view.allowed_changes.length && <p role="status">目前無符合政策的授權範圍。</p>}
+    {(view.policy.access_rules?.length === 0 || allowed.length !== view.allowed_changes.length) &&
+      <p role="status">目前無符合政策的授權範圍。</p>}
     {kind && attempt?.state !== "changed" && <details key={view.staff.revision}>
       <summary>提出人員異動或申報</summary>
       <form className="people-form" ref={!reviewId ? form : undefined} inert={!!attempt}
@@ -295,7 +301,8 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
       <summary>{CHANGE_LABELS[item.kind]}・{CHANGE_STATES[item.state]}・{formatTime(item.proposed_at)}</summary>
       <p>異動編號 {item.id}・預定生效 {formatTime(item.effective_at)}</p>
       <p>提出人 {item.maker_id}・證據 {item.evidence_id}・{item.reason}</p>
-      {scoped(item.kind) && <p>授權政策 {item.policy_version}・資源 {item.details.resource_id ?? "本租戶全部"}
+      {scoped(item.kind) && <p>授權政策 {item.policy_version}
+        {item.details.resource_id === null && "・本租戶全部"}
         {item.state === "approved" && (view.effective_access?.includes(item.id) ? "・目前生效" : "・目前未生效")}
         {item.policy_version !== view.policy.version && "・政策已變更，須重新申請"}
       </p>}
