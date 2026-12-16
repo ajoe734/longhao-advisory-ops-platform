@@ -18,13 +18,19 @@ const script = bundle.output.find(item => item.type === "chunk").code;
 
 const path = id => `/api/v1/aml/cases/${id}`;
 
+// Every synthetic case carries one screening-sourced candidate so forms have
+// a fixture-provided restricted asset to select; production code never
+// uploads one. The reference and preview come from the same case GET.
 function baseCase(id, overrides = {}) {
   return {
     id, tenant_id: "tenant-1", version: 3, created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z",
     allowed_actions: ["add_aml_case_action"], customer_id: "customer-1", application_id: "application-1",
     screening_ids: ["screening-1"], state: "under_review", risk_level: "standard", assignee_id: "officer",
-    restricted_evidence_ids: [], opened_at: "2026-12-10T00:00:00Z", next_review_due_at: null,
-    policy_status: "TBD", evidence_previews: [], screenings: [], third_party_payments: [], actions: [],
+    restricted_evidence_ids: ["evidence-1"], opened_at: "2026-12-10T00:00:00Z", next_review_due_at: null,
+    policy_status: "TBD", evidence_previews: [{ asset_id: "evidence-1", text: "合成比對結果" }],
+    screenings: [{ id: "screening-1", provider: "合成篩檢", list_version: "list-v1", result: "possible_match",
+      policy_version: "policy-v1", screened_at: "2026-12-10T00:00:00Z", result_asset_id: "evidence-1" }],
+    third_party_payments: [], actions: [],
     ...overrides,
   };
 }
@@ -42,7 +48,7 @@ async function until(check) {
   assert.fail(String(check));
 }
 
-async function mount(t, respond, { caseId = "case-1", as = "officer", upload } = {}) {
+async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: `https://example.invalid/admin/?as=${as}#/aml/cases/${caseId}`,
     runScripts: "outside-only", pretendToBeVisual: true,
@@ -53,13 +59,12 @@ async function mount(t, respond, { caseId = "case-1", as = "officer", upload } =
   const supervisor = { key: "supervisor", roles: ["aml_supervisor"], label: "合成主管", group: "合成",
     actor_id: "supervisor", authorization: "synthetic-supervisor" };
   const requests = [];
-  let evidenceSeq = 0;
+  t.after(() => assert.equal(requests.filter(r => r.url.startsWith("/internal/platform/world/assets")).length, 0));
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M04", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [officer, supervisor] });
     const request = { url, method: init.method ?? "GET", headers: new Headers(init.headers), body: init.body, signal: init.signal };
     requests.push(request);
-    if (url === "/internal/platform/world/assets") return upload?.() ?? Response.json({ asset_id: `evidence-${++evidenceSeq}` });
     return respond(request);
   };
   window.eval(script);
@@ -68,10 +73,20 @@ async function mount(t, respond, { caseId = "case-1", as = "officer", upload } =
   const find = selector => main().querySelector(selector);
   const button = label => [...main().querySelectorAll("button")].find(node =>
     typeof label === "string" ? node.textContent === label : label.test(node.textContent));
+  // Evidence is never uploaded by the production path; it is explicitly
+  // selected from candidates the case snapshot already carries (a fixture
+  // concern), so selection is a DOM interaction, never a network call.
+  const selectEvidence = (assetId) => {
+    const candidates = [...main().querySelectorAll(".m04-evidence-selection input")];
+    const target = assetId ? candidates.find(node => node.value === assetId) : candidates[0];
+    if (!target) throw new Error(`no evidence candidate available${assetId ? ` for ${assetId}` : ""}`);
+    if (!target.checked) target.click();
+  };
   const fillReason = (value) => {
     const field = find("input");
     Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, value);
     field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    selectEvidence();
   };
   const chooseInvestigation = (value) => {
     const select = find("select");
@@ -79,10 +94,9 @@ async function mount(t, respond, { caseId = "case-1", as = "officer", upload } =
     select.dispatchEvent(new window.Event("change", { bubbles: true }));
   };
   return {
-    window, main, button, find, requests, fillReason, chooseInvestigation,
+    window, main, button, find, requests, fillReason, chooseInvestigation, selectEvidence,
     text: () => main().textContent,
     posts: () => requests.filter(r => r.method === "POST" && r.url.endsWith("/actions")),
-    evidencePosts: () => requests.filter(r => r.url === "/internal/platform/world/assets"),
     gets: () => requests.filter(r => r.method === "GET"),
   };
 }
@@ -143,7 +157,7 @@ test("重送原請求 replays the original key and evidence; it never re-uploads
   let visible = baseCase(caseId);
   let committed = null;
   let postCount = 0;
-  const { button, find, text, posts, evidencePosts, fillReason } = await mount(t, request => {
+  const { button, find, text, posts, fillReason } = await mount(t, request => {
     if (request.method === "GET") return Response.json(committed ?? visible);
     postCount += 1;
     const body = JSON.parse(request.body);
@@ -158,12 +172,14 @@ test("重送原請求 replays the original key and evidence; it never re-uploads
   await until(() => text().includes(`案件 ${caseId}`));
   fillReason("合成調查理由");
   button("送出調查作業").click();
+  await until(() => button("查原案件"));
+  assert.ok(!button("重送原請求"));
+  button("查原案件").click();
   await until(() => button("重送原請求"));
 
   const key1 = posts()[0].headers.get("Idempotency-Key");
   const evidence1 = JSON.parse(posts()[0].body).restricted_note_asset_id;
   assert.equal(posts()[0].headers.get("If-Match"), '"3"');
-  assert.equal(evidencePosts().length, 1);
 
   button("重送原請求").click();
   await until(() => text().includes("作業已記錄"));
@@ -171,7 +187,6 @@ test("重送原請求 replays the original key and evidence; it never re-uploads
   assert.equal(posts()[1].headers.get("Idempotency-Key"), key1, "resend must reuse the original key");
   assert.equal(posts()[1].headers.get("If-Match"), '"3"', "resend must reuse the original submitted version");
   assert.equal(JSON.parse(posts()[1].body).restricted_note_asset_id, evidence1);
-  assert.equal(evidencePosts().length, 1, "resend must not upload a second evidence asset");
   await until(() => find(".m04-timeline"));
   assert.ok(!button("重送原請求") && !button("查原案件"));
   assert.equal(find(".m04-timeline").querySelectorAll("li").length, 1, "replay must not duplicate the action");
@@ -182,7 +197,7 @@ test("a confirmed command releases the key so a distinct new command can use a f
   let visible = baseCase(caseId, { version: 5 });
   let committed = null;
   let postCount = 0;
-  const { button, find, text, posts, evidencePosts, fillReason, chooseInvestigation } = await mount(t, request => {
+  const { button, find, text, posts, fillReason, chooseInvestigation } = await mount(t, request => {
     if (request.method === "GET") return Response.json(committed ?? visible);
     postCount += 1;
     const body = JSON.parse(request.body);
@@ -217,7 +232,6 @@ test("a confirmed command releases the key so a distinct new command can use a f
 
   assert.equal(posts().length, 3);
   assert.notEqual(posts()[0].headers.get("Idempotency-Key"), posts()[2].headers.get("Idempotency-Key"));
-  assert.equal(evidencePosts().length, 2, "a genuinely new intent uploads its own evidence");
   await until(() => find(".m04-timeline")?.querySelectorAll("li").length === 2);
   assert.match(text(), /移交主管/);
   assert.match(text(), /記錄調查/);
@@ -324,7 +338,6 @@ test("review replay preserves the full request after a risk change", async t => 
   assert.equal(commands[0].match, '"3"');
   assert.equal(JSON.parse(commands[0].body).risk_level, "standard");
   assert.deepEqual(commands, [commands[0], commands[0]]);
-  assert.equal(ui.evidencePosts().length, 1);
 });
 
 test("412 after an unknown result compares the submitted snapshot and blocks stale commands", async t => {
@@ -423,52 +436,42 @@ for (const review of [false, true]) {
     ui.button("查原案件").click();
     await until(() => ui.find(".m04-timeline"));
     ui.button("重送原請求").click();
-    await until(() => commands.length === 2 && !ui.text().includes("原請求結果仍未確認"));
-    assert.ok(ui.button(action).disabled && ui.button("重送原請求"));
+    await until(() => commands.length === 2 && ui.text().includes("所選證據已無法使用"));
+    assert.ok(!ui.button(action) && !ui.button("重送原請求"));
+    ui.button("查原案件").click();
+    await until(() => ui.button("重送原請求"));
+    assert.ok(ui.button(action).disabled);
     ui.button(action).click();
     assert.equal(commands.length, 2);
     ui.button("重送原請求").click();
     await until(() => ui.text().includes("作業已記錄"));
     assert.deepEqual(commands, Array(3).fill(commands[0]));
-    assert.equal(ui.evidencePosts().length, 1);
   });
 }
 
-test("first 422 permits correction after a transient upload failure", async t => {
-  let first = true;
-  const ui = await mount(t, req => req.method === "GET" ? Response.json(baseCase("case-1")) : problem(422),
-    { upload: () => { if (first) { first = false; return problem(503); } } });
-  await until(() => ui.find("input"));
-  ui.fillReason("合成理由");
-  ui.button("送出調查作業").click();
-  await until(() => ui.text().includes("上傳失敗"));
-  assert.equal(ui.posts().length, 0);
-  ui.button("送出調查作業").click();
-  await until(() => ui.posts().length === 1 && !ui.button("送出調查作業").disabled);
-  assert.ok(!ui.button("重送原請求"));
-});
-
-for (const [stage, status] of [["read", 401], ["read", 404], ["replay", 401], ["upload", 403], ["upload", 401]]) {
+for (const [stage, status] of [["read", 401], ["read", 404], ["replay", 401]]) {
   test(`denial at ${stage} ${status} removes restricted case and controls`, async t => {
     let reads = 0, writes = 0;
     const ui = await mount(t, req => {
-      if (req.method === "GET") return ++reads === 1 ? Response.json(baseCase("case-1", {
+      if (req.method === "GET") return ++reads === 1 || stage === "replay" ? Response.json(baseCase("case-1", {
         restricted_evidence_ids: ["ref"], evidence_previews: [{ asset_id: "ref", text: "PRIVATE-PREVIEW" }],
       })) : problem(status);
       if (++writes === 1) throw new TypeError("lost");
       return new Response(null, { status });
-    }, { upload: () => stage === "upload" ? problem(status) : undefined });
+    });
     await until(() => ui.text().includes("PRIVATE-PREVIEW"));
     ui.fillReason("PRIVATE-REASON");
     ui.button("送出調查作業").click();
-    if (stage !== "upload") {
-      await until(() => ui.button("查原案件"));
-      ui.button(stage === "read" ? "查原案件" : "重送原請求").click();
+    await until(() => ui.button("查原案件"));
+    ui.button("查原案件").click();
+    if (stage === "replay") {
+      await until(() => ui.button("重送原請求"));
+      ui.button("重送原請求").click();
     }
     await until(() => ui.text().includes("無權限"));
     assert.doesNotMatch(ui.text(), /PRIVATE|案件 case-1|重送原請求|查原案件|送出調查作業/);
     assert.ok(!ui.find("input"));
-    assert.equal(writes, stage === "upload" ? 0 : stage === "read" ? 1 : 2);
+    assert.equal(writes, stage === "read" ? 1 : 2);
   });
 }
 
@@ -507,7 +510,6 @@ test("returning A after B reauthorizes before restoring the exact unresolved com
   ui.button("重送原請求").click();
   await until(() => ui.text().includes("作業已記錄"));
   assert.equal(writes, 2);
-  assert.equal(ui.evidencePosts().length, 1);
   assert.equal(ui.posts()[1].body, ui.posts()[0].body);
   assert.equal(ui.posts()[1].headers.get("If-Match"), '"3"');
   assert.equal(ui.posts()[1].headers.get("Idempotency-Key"), ui.posts()[0].headers.get("Idempotency-Key"));
@@ -539,22 +541,6 @@ test("first 412 keeps comparison after a failed reload and a stale return from a
   await until(() => ui.button("確認差異並使用新版"));
   assert.match(ui.text(), /原送出版本 3，目前版本 6.*一般 → 高/);
   assert.equal(ui.posts().length, 1);
-});
-
-test("a late evidence upload cannot start a command after leaving the case", async t => {
-  const late = Promise.withResolvers();
-  const ui = await mount(t, req => Response.json(baseCase(req.url === path("case-1") ? "case-1" : "case-2")),
-    { upload: () => late.promise });
-  await until(() => ui.find("input"));
-  ui.fillReason("PRIVATE");
-  ui.button("送出調查作業").click();
-  await until(() => ui.evidencePosts().length === 1);
-  ui.window.location.hash = "/aml/cases/case-2";
-  await until(() => ui.text().includes("案件 case-2"));
-  late.resolve(Response.json({ asset_id: "late-asset" }));
-  await delay(30);
-  assert.equal(ui.posts().length, 0);
-  assert.equal(ui.find("input").value, "");
 });
 
 async function returnToCase(ui) {
@@ -614,12 +600,14 @@ for (const replay of [false, true]) {
         if (req.method === "GET") return Response.json(baseCase("case-1", { version }));
         posts++;
         if (replay && posts === 1) throw new TypeError("response lost");
-        if (version === 4) return Response.json(baseCase("case-1", { version: 5, restricted_evidence_ids: ["evidence-2"] }));
+        if (version === 4) return Response.json(baseCase("case-1", { version: 5, restricted_evidence_ids: ["evidence-1"] }));
         return Response.json({ type: "about:blank", title: "Conflict", status: 412, code: "stale_version",
           correlation_id: "3570184e-e1c3-41ae-a07b-31c9ab17b77e", retryable: false, current_version }, { status: 412 });
       });
       await submitInvestigation(ui);
       if (replay) {
+        await until(() => ui.button("查原案件"));
+        ui.button("查原案件").click();
         await until(() => ui.button("重送原請求"));
         ui.button("重送原請求").click();
       }
@@ -630,7 +618,6 @@ for (const replay of [false, true]) {
       ui.button("送出調查作業")?.click();
       await delay(20);
       assert.equal(ui.posts().length, replay ? 2 : 1);
-      assert.equal(ui.evidencePosts().length, 1);
       assert.equal(new Set(ui.posts().map(p => p.headers.get("Idempotency-Key"))).size, 1);
       assert.match(ui.text(), /版本 3/);
       if (current_version == null) assert.doesNotMatch(ui.text(), /目前版本：\d/);
@@ -646,7 +633,6 @@ for (const replay of [false, true]) {
       await submitInvestigation(ui);
       await until(() => ui.text().includes("作業已記錄"));
       assert.equal(ui.posts().at(-1).headers.get("If-Match"), '"4"');
-      assert.equal(ui.evidencePosts().length, 2);
     });
   }
 }
@@ -671,7 +657,6 @@ test("conflict re-entry remembers the highest version before confirmation", asyn
   ui.button("重載並檢視差異").click();
   await until(() => ui.button("確認差異並使用新版"));
   assert.equal(ui.posts().length, 1);
-  assert.equal(ui.evidencePosts().length, 1);
 });
 
 test("decision replay with a bodyless 412 keeps the highest pending read across routes", async t => {
@@ -701,7 +686,6 @@ test("decision replay with a bodyless 412 keeps the highest pending read across 
   assert.ok(!ui.button("確認差異並使用新版") && !ui.button("重送原請求"));
   assert.match(ui.text(), /版本 3.*目前版本：6/);
   assert.equal(posts, 2);
-  assert.equal(ui.evidencePosts().length, 1);
 });
 
 for (const status of [200, 412]) {
@@ -773,7 +757,6 @@ for (const mode of ["investigation", "decision", "denied re-entry", "resolved"])
     ui.button("重送原請求").click();
     await until(() => ui.text().includes("作業已記錄"));
     assert.deepEqual(commands, [commands[0], commands[0]]);
-    assert.equal(ui.evidencePosts().length, 1);
   });
 }
 
@@ -807,7 +790,6 @@ for (const route of ["manual", "mount"]) {
     await until(() => ui.button("確認差異並使用新版"));
     assert.match(ui.text(), /原送出版本 3，目前版本 6/);
     assert.equal(ui.posts().length, 1);
-    assert.equal(ui.evidencePosts().length, 1);
   });
 }
 
@@ -860,7 +842,6 @@ for (const review of [false, true]) {
       await until(() => ui.button("確認差異並使用新版"));
       assert.match(ui.text(), /原送出版本 3，目前版本 6/);
       assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 
@@ -887,7 +868,6 @@ for (const review of [false, true]) {
       await until(() => ui.find("input") && !ui.find("input").disabled);
       assert.match(ui.text(), new RegExp("版本 " + minimum));
       assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 }
@@ -936,7 +916,6 @@ for (const review of [false, true]) {
     }
     await until(() => ui.text().includes("版本 8") && !ui.find("input")?.disabled);
     assert.ok(ui.find("input"));
-    assert.equal(ui.evidencePosts().length, 1);
   });
 }
 
@@ -992,7 +971,6 @@ for (const review of [false, true]) {
       await until(() => ui.find("input") && !ui.find("input").disabled);
       assert.match(ui.text(), /版本 7/);
       assert.deepEqual(commands, [commands[0], commands[0]]);
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 
@@ -1046,7 +1024,6 @@ for (const review of [false, true]) {
       await until(() => ui.button("確認差異並使用新版"));
       const latest = trusted ? 6 : original + 1;
       assert.ok(ui.text().includes(`原送出版本 ${original}，目前版本 ${latest}`));
-      assert.equal(ui.evidencePosts().length, 1);
       ui.button("確認差異並使用新版").click();
       await send(ui);
       await until(() => versions.length === 2);
@@ -1084,7 +1061,6 @@ for (const review of [false, true]) {
       }
     }
     assert.equal(posts, 1);
-    assert.equal(ui.evidencePosts().length, 1);
   });
 
   test(`partial GET on unknown re-entry requires fresh authorization, review=${review}`, async t => {
@@ -1106,7 +1082,6 @@ for (const review of [false, true]) {
     ui.button("重送原請求").click();
     await until(() => ui.text().includes("作業已記錄") && ui.text().includes("版本 7"));
     assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
-    assert.equal(ui.evidencePosts().length, 1);
   });
 }
 
@@ -1200,7 +1175,6 @@ for (const review of [false, true]) {
         ui.button("重送原請求").click();
         await until(() => ui.text().includes("作業已記錄"));
         assert.deepEqual(ui.commands, Array(expected + 1).fill(ui.commands[0]));
-        assert.equal(ui.evidencePosts().length, 1);
       });
     }
   }
@@ -1210,12 +1184,11 @@ for (const review of [false, true]) {
     await delay(25);
   }
 
-  test(`worklist summary needs ownership before upload, review=${review}`, async t => {
+  test(`worklist summary needs ownership before evidence selection, review=${review}`, async t => {
     const ui = await open(t, n => n === 1 ? Response.json({ ...snapshot(original), tenant_id: undefined,
-      application_id: undefined, customer_id: undefined }) : readCase(n), lost);
+      application_id: undefined, customer_id: undefined, screenings: [], restricted_evidence_ids: [], evidence_previews: [] }) : readCase(n), lost);
     assert.ok(ui.find("#aml-case-detail-title") && ui.button(action).disabled);
     ui.button(action).click();
-    assert.equal(ui.evidencePosts().length, 0);
     ui.button("重試").click();
     await until(() => ui.find("input") && !ui.find("input").disabled);
     assert.match(ui.text(), /版本 6/);
@@ -1227,12 +1200,13 @@ for (const review of [false, true]) {
       const ui = await open(t, readCase, n => n === 1
         ? Response.json(bad, { headers: { ETag: '"99"' } }) : replay(receipt()));
       send(ui);
-      await until(() => ui.button("重送原請求") || ui.text().includes("作業已記錄"));
+      await until(() => ui.button("查原案件") || ui.text().includes("作業已記錄"));
       assert.doesNotMatch(ui.text(), /作業已記錄|PRIVATE|操作失敗/);
+      ui.button("查原案件").click();
+      await until(() => ui.button("重送原請求"));
       ui.button("重送原請求").click();
       await until(() => ui.text().includes("版本 6") && ui.find("input") && !ui.find("input").disabled);
       assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 
@@ -1266,7 +1240,6 @@ for (const review of [false, true]) {
         }
       }
       assert.deepEqual(ui.commands, Array(mode === "other case" ? 3 : 2).fill(ui.commands[0]));
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 
@@ -1311,13 +1284,11 @@ for (const review of [false, true]) {
           await until(() => ui.button("確認差異並使用新版"));
           ui.button("確認差異並使用新版").click();
         } else if (route === "success") {
-          send(ui);
-          await until(() => ui.button("重送原請求"));
+          await query(ui);
           ui.button("重送原請求").click();
           await until(() => ui.text().includes("作業已記錄"));
         }
         const posts = ui.commands.length;
-        const uploads = ui.evidencePosts().length;
         if (!ui.button("重試")) await until(() => ui.find("input") && !ui.find("input").disabled);
         returning = true;
         if (route === "initial" || route === "partial") ui.button("重試").click();
@@ -1328,7 +1299,6 @@ for (const review of [false, true]) {
         }
         await until(() => /尚未讀到|案件 case-1/.test(ui.text()));
         await tryNew(ui);
-        assert.equal(ui.evidencePosts().length, uploads + Number(!stale));
         assert.equal(ui.commands.length, posts + Number(!stale));
         if (stale) assert.ok(ui.button("重試") && !ui.find("input") && !ui.button("確認差異並使用新版"));
         else assert.equal(ui.commands.at(-1)[3], '"6"');
@@ -1410,6 +1380,11 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
       }
       await until(() => commands.length === (replay ? 2 : 1) && /作業已記錄|結果尚未確認/.test(ui.text()));
       assert.doesNotMatch(ui.text(), /作業已記錄/);
+      if (!replay) {
+        assert.ok(!ui.button("重送原請求"));
+        ui.button("查原案件").click();
+        await until(() => ui.button("重送原請求"));
+      }
       assert.ok(ui.button("重送原請求") && ui.find("input").disabled);
       const [url, body, key, match] = commands[0];
       assert.equal(url, path("case-1") + (label ? "/decision" : "/actions"));
@@ -1421,7 +1396,6 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
       ui.button("重送原請求").click();
       await until(() => ui.text().includes("作業已記錄") && ui.find("input")?.disabled === false);
       assert.deepEqual(commands, Array(replay ? 3 : 2).fill(commands[0]));
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 
@@ -1451,7 +1425,6 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
       assert.ok(ui.text().includes(`原送出版本 ${version}，目前版本 ${version + 1}`));
       assert.ok(!ui.find("input") && !ui.button("重送原請求"));
       assert.deepEqual(commands, Array(3).fill(commands[0]));
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 
@@ -1490,7 +1463,6 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
         await delay(20);
         assert.equal(commands.length, 1);
         assert.ok(!ui.button("重送原請求") && !ui.find("input"));
-        assert.equal(ui.evidencePosts().length, 1);
         current = null;
         ui.button("查原案件").click();
         await until(() => ui.text().includes("重讀案件失敗") && ui.button("查原案件"));
@@ -1501,7 +1473,6 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
         ui.button("重送原請求").click();
         await until(() => ui.text().includes("作業已記錄"));
         assert.deepEqual(commands, [commands[0], commands[0]]);
-        assert.equal(ui.evidencePosts().length, 1);
       });
     }
   }
@@ -1539,7 +1510,6 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
       ui.button("重送原請求").click();
       await until(() => ui.text().includes("作業已記錄"));
       assert.deepEqual(commands, [commands[0], commands[0]]);
-      assert.equal(ui.evidencePosts().length, 1);
     });
   }
 }
@@ -1570,6 +1540,5 @@ for (const partial of [false, true]) {
     ui.button("重送原請求").click();
     await until(() => ui.text().includes("作業已記錄"));
     assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
-    assert.equal(ui.evidencePosts().length, 1);
   });
 }
