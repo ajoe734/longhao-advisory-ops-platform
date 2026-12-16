@@ -1,11 +1,12 @@
 """UC-13-B synthetic assumptions. No customer results or live providers."""
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, localcontext
 
 import pytest
 
 from modules.pricing.assessment import Cost, Evidence, Scenario, assess
+from qa.test_ux_v4_subscriptions import APPLICATIONS, platform as subscription_platform
 
 
 ORIGINAL = Scenario(
@@ -116,3 +117,80 @@ def test_customer_evidence_never_sets_price_or_becomes_a_score(source, purpose, 
     assert result.proposal.expected_contribution == Decimal("450")
     assert result.mode == "internal_simulation"
     assert not hasattr(result, "customer_score")
+
+
+def test_renewal_unknowns_are_not_erased_by_zero_probability_or_pool_results():
+    unknown = replace(ORIGINAL, retention_probability=Decimal("0"), costs=(
+        replace(ORIGINAL.costs[0], amount=None), *ORIGINAL.costs[1:],
+    ))
+    result = assess(original=unknown, proposal=replace(PROPOSAL, retention_probability=None),
+                    evidence=replace(EVIDENCE, source="pool"), policy_version="TBD")
+    assert result.original.missing_inputs == ("cost:service",)
+    assert result.proposal.missing_inputs == ("retention_probability",)
+    assert result.original.expected_contribution is result.proposal.expected_contribution is result.delta is None
+    with pytest.raises(TypeError):
+        replace(result.evidence, pool_return=Decimal("0.4"), customer_assets=Decimal("10000"))
+
+
+def test_small_change_survives_low_caller_precision_and_replays_from_the_snapshot():
+    revised = replace(ORIGINAL, fixed_fee=Decimal("1000.000001"), assumptions_version="new-price-v2")
+    with localcontext() as context:
+        context.prec = 4
+        result = compare(revised)
+    assert result.delta == Decimal("0.0000009")
+    assert assess(original=result.original.scenario, proposal=result.proposal.scenario,
+                  evidence=result.evidence, policy_version=result.policy_version) == result
+
+
+@pytest.mark.parametrize("q", [Decimal("-0.01"), Decimal("1.01"), Decimal("NaN"), Decimal("Infinity"), 0.5, True])
+def test_invalid_probability_is_not_clamped_or_coerced(q):
+    with pytest.raises(ValueError, match="probability"):
+        replace(PROPOSAL, retention_probability=q)
+
+
+@pytest.mark.parametrize("amount", [
+    Decimal("-1"), Decimal("NaN"), Decimal("Infinity"), Decimal("1E14"), Decimal("0.0000001"), 2.5,
+])
+def test_invalid_money_is_rejected_for_fees_and_costs(amount):
+    with pytest.raises(ValueError, match="amount"):
+        replace(PROPOSAL, fixed_fee=amount)
+    with pytest.raises(ValueError, match="amount"):
+        replace(PROPOSAL.costs[0], amount=amount)
+
+
+def test_invalid_scope_metadata_or_mutable_lines_cannot_enter_a_snapshot():
+    for change in ({"currency": "twd"}, {"end": ORIGINAL.start}, {"assumptions_version": " "},
+                   {"allocation_basis": ""}, {"costs": list(ORIGINAL.costs)}):
+        with pytest.raises(ValueError):
+            replace(ORIGINAL, **change)
+    with pytest.raises(ValueError, match="cost kind"):
+        replace(ORIGINAL.costs[0], kind="unclassified")
+    with pytest.raises(ValueError, match="time zone"):
+        replace(EVIDENCE, as_of=datetime(2026, 12, 1))
+    with pytest.raises(ValueError, match="purpose"):
+        replace(EVIDENCE, purpose="unspecified")
+    with pytest.raises(ValueError, match="policy version"):
+        compare(policy_version="")
+
+
+def test_trial_and_checkout_rejection_leave_business_records_unchanged(subscription_platform):
+    demo, _, _, active = subscription_platform
+    world = demo.world
+    subscriptions = world.service("M02", "subscriptions")
+
+    def snapshot():
+        return (
+            tuple(world.modules[key].repository.snapshot() for key in ("M01", "M02", "M10", "M12", "M14")),
+            dict(subscriptions.records), dict(subscriptions.requests), tuple(world.events),
+        )
+
+    before = snapshot()
+    result = compare(policy_version="TBD")
+    assert result.mode == "internal_simulation"
+    assert snapshot() == before
+    # The existing member application endpoint cannot consume the forecast as a quote.
+    demo.call("member-a", "POST", APPLICATIONS, {
+        "plan_id": "standard_member", "preceding_contract_id": active["contract_id"],
+        "assessment": {"mode": result.mode, "expected_contribution": str(result.proposal.expected_contribution)},
+    }, expect=(422,))
+    assert snapshot() == before
