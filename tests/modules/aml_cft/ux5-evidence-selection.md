@@ -1,78 +1,79 @@
-# UX5-AML-DEV-2 AML 正式案件動作綁定明確受限證據並保留恢復本文
+# UX5-AML-DEV-2　正式案件動作的受限證據與原命令恢復
 
-本卡是 [UX5-AML](../../../project/ux-v5-execution.md#ux5-aml-aml-例外比對edd-與受限申報) 的獨立可驗證開發分支，接回點為
-`#/aml/cases/:id`（UI-10）正式 `AmlCaseScreen`／`AmlCaseDetail`。原卡 UX5-AML 與其候選未被本卡修改，
-完整 UC-17、EDD、申報與母卡畫面驗收仍由原卡保留；本卡也不變更 [UX5-AML-DEV](ux5-case-recovery.md) 既有的查原／未知結果恢復機制，
-只在其之上補上「明確受限證據選取」這一層契約。
+[UX5-AML](../../../project/ux-v5-execution.md#ux5-aml-aml-例外比對edd-與受限申報) 合併後接回 UI-10 `#/aml/cases/:id` 的 S17.1／S17.2 操作區，涵蓋 REQ-M04-005 的明確引用與 [UX5-AML-DEV](ux5-case-recovery.md) 恢復回歸。母卡候選、政策、申報與其他 UC-17 驗收維持原狀。
 
-## 重現（修前）
+## 交接與版本
 
-正式 `AmlCaseScreen` 的 `act()`（`apps/admin/src/features/aml_cft/Screens.tsx`）在使用者填完理由、按下
-「送出調查作業」或任一核決按鈕後，無條件呼叫 `shell/runtime.ts` 的 `attachSyntheticEvidence(fetcher, "AML 合成作業證據", "aml_restricted")`，
-對 `/internal/platform/world/assets` 發出一次 POST，取得一筆全新合成資產，再把該資產 id 分別放進
-`add_aml_case_action` 的 `restricted_note_asset_id` 或 `decide_aml_case` 的 `restricted_evidence_ids`。
-承辦或主管看不到、也不能選擇任何既有受限證據（既有 `screenings[].result_asset_id`、`evidence_previews`、
-`actions[].note_asset_id`）——每次動作都會新造一筆與案件實際調查來源無關的證據，等同把「有無正式核決依據」
-這個判斷完全交給前端自動生成，而非使用者明確核對來源、用途與當前授權後指定。
+- 起點為 Claude2 的 `f1743143ba612f8836b95780d97fdbc6db18b9af`，父提交 `7c449ec1ecfb033e6c41e6a62f3547ffa99de4eb`。原作者的實作、測試及當時的驗證紀錄可由該提交查閱。交接只見本次 Codex worker，舊分支未掛載，沒有舊工作樹或 stash 待救回，沒有已鎖候選、遠端任務頭或 PR。
+- 指定隔離工作樹 `codex/ux5-aml-dev-2` 已在 `origin/dev` 的 `be411aefd0caebd9e9190c992f819bed572ead8b`，含 `06571e81779426472cdacbd6914db5b62f373e25`。正常合併原分支為 `c8a0ca92f907392c588816582aef70d8bba2329e`，再執行 `git merge origin/dev` 已同步。兩版在本卡八檔逐檔 `git diff --exit-code` 均相同。保留作者與兩側歷史，普通推送至原分支 `claude2/ux5-aml-dev-2`。
+- 本輪產品與測試版本為 `9bede0fa0de2d73649698b2d3f9302ad738d3fbe`。後續只更新本文件，最終完整 SHA 以本卡 handoff、PR head 與遠端分支核對。獨審由 Claude 執行，完整 CI、合併與母卡驗收依各自記錄判定。
 
-## 修正
+## 正式入口重現
 
-- 新增 `apps/admin/src/features/aml_cft/EvidenceSelection.tsx`：`evidenceCandidates(item)` 由當次
-  `AmlCaseInvestigation` 的 `screenings[].result_asset_id`、`actions[].note_asset_id`、`evidence_previews[].asset_id`
-  去重組成候選清單（只讀，不發任何網路請求）；`EvidenceSelection` 元件以 radio（調查，單選對應
-  `restricted_note_asset_id`）或 checkbox（核決，複選對應 `restricted_evidence_ids`）呈現每筆候選的來源
-  （篩檢結果／先前處理紀錄／已引用受限證據）與明細，候選為空時顯示「目前沒有可引用的受限證據」且不渲染任何輸入控制項。
-- `apps/admin/src/features/aml_cft/AmlWorkbench.tsx` 的 `AmlCaseDetail` 在調查表單與核決區塊各掛一個
-  `EvidenceSelection`；`onInvestigate`／`onReview` 回呼新增 `noteAssetId`／`evidenceIds` 參數，未選取時對應的
-  送出／核定／退回按鈕維持 `disabled`。
-- `apps/admin/src/features/aml_cft/Screens.tsx` 移除 `attachSyntheticEvidence` 匯入、呼叫與其失敗處理分支（含
-  `EVIDENCE_UPLOAD_FAILED_*` 判斷）。`act()` 改為接收呼叫端已選的證據，若調查缺 `noteAssetId`、或核決的
-  `evidenceIds` 為空陣列，直接 `return`，不建立 `CaseCommand`、不送任何案件命令、也不新增合成資產。
-  既有 `CaseCommand`、`matchesReceipt`、`canReplay`、待查命令保存（`memory.recovery`／`remember()`）與
-  `AmlCaseScreen` 的 412 比較、撤權清除授權、跨案跨身分隔離機制完全不變：送出時的完整 `body`（含使用者當次
-  選取的證據）被 `command.send` 閉包捕捉，之後「重送原請求」只會重播同一把鍵與同一份本文，不會因使用者在
-  查原期間改動了目前表單的勾選而重新組出不同內容。
+Node 22.23.5，Vite 記憶體打包 `src/main.tsx`，jsdom 操作 App → AmlCaseScreen → AmlCaseDetail。只模擬 HTTP 邊界，所有資料為合成 fixture。先在上述 dev，再於合併版及本輪產品版對照。兩角色各掛載一次，輸入 `synthetic_probe`，零候選時按調查或解除。下表計數為每次掛載的 POST 次數。
 
-## 範圍邊界
-
-- 未修改共用 `apps/admin/src/shell/runtime.ts`（`attachSyntheticEvidence` 仍供其他畫面合成上傳使用，不在本卡範圍）、
-  `apps/admin/src/screens/`、`api/openapi.yaml` 或任何後端程式（`apps/api/**`）。後端既有的
-  `self.evidence.exists(tenant_id, asset_id)` 租戶範圍檢查、`AmlActionRequest`／`AmlDecisionRequest` 必填欄位
-  （`restricted_note_asset_id` 必填、`restricted_evidence_ids` 核決至少 1 筆）維持原樣，前端只是不再繞過使用者
-  自行生成憑證。
-- 既有受限證據讀取契約（`AmlCaseInvestigation.screenings`／`evidence_previews`／`actions`）已足以支撐本卡候選清單；
-  未發現需要擴權或新增讀取端點的缺口。
-
-## 逐項驗證
-
-| 驗收項 | 正式路徑與修正位置 | 修前重現 → 修後結果 | 命令與結果 |
+| 入口 | dev 資產／案件 | 合併版及本輪資產／案件 | dev 實際案件本文 |
 | --- | --- | --- | --- |
-| 正式調查與核決由使用者明確指定可用受限證據 | `EvidenceSelection.tsx` 的 `evidenceCandidates`／`EvidenceSelection`；`AmlWorkbench.tsx` 的 `AmlCaseDetail` | 修前：按鈕可用即自動送出合成證據，使用者看不到任何候選。修後：候選以 radio／checkbox 呈現來源與明細，未勾選前送出／核定按鈕停用 | `ux5-evidence-selection.test.mjs`：「explicitly selecting one of several candidates…」「a decision can explicitly cite multiple…」通過 |
-| 缺證據時不送案件命令且不自造合成作業證據 | `Screens.tsx` 的 `act()` 早期 `return`；已移除 `attachSyntheticEvidence` 呼叫 | 修前：零候選仍會造出一筆合成證據並送出命令。修後：零候選時按鈕停用，程式層另有 `!evidence`／`!evidence.length` 守門，點擊無效 | `ux5-evidence-selection.test.mjs`：「an investigation form with no restricted evidence candidate…」「a decision form with no restricted evidence candidate…」斷言 `posts().length===0` 且 `assetPosts().length===0`，通過 |
-| 未知結果恢復保持原鍵與完整原本文 | `Screens.tsx` 既有 `CaseCommand`／`remember()`／`submit(retry)`，未改動 | 候選清單或表單勾選在查原期間可能改變，但重送僅重播原 `command.send` 閉包鎖住的本文與鍵 | `ux5-evidence-selection.test.mjs`：「a 503 after an investigation submit keeps the result unknown; retry resends the exact originally selected evidence」通過；`ux5-case-recovery.test.mjs` 全部 174 例（含既有未知結果恢復矩陣）通過 |
-| 撤權及跨身分與跨租戶不能恢復舊證據或舊命令 | `Screens.tsx` 既有身分／位置重掛與 `memory.authority` 收緊；後端 `AmlCftService` 的 tenant 範圍 `evidence.exists` 檢查 | 身分切換後表單與選取狀態一律隨元件 remount 重置，不帶到另一身分的命令中；後端對不存在於本租戶證據庫的資產一律拒絕 | `ux5-evidence-selection.test.mjs`：「switching identity clears an unsent evidence selection…」通過；`test_ux5_evidence_selection.py`：`test_an_evidence_id_outside_this_tenants_store_is_rejected_and_nothing_is_recorded`、`test_decision_rejects_an_evidence_id_outside_this_tenants_store_even_with_valid_supervisor_authority`、`test_missing_required_evidence_fields_are_rejected_and_record_nothing` 通過 |
-| 既有案件恢復回歸通過並完成同候選獨審與 CI | `tests/modules/aml_cft/ux5-case-recovery.test.mjs` 改為從 fixture（`baseCase` 預設一筆篩檢來源證據 `evidence-1`）提供候選，`mount()` 的 `fillReason` 內嵌 `selectEvidence()`；移除依賴 `attachSyntheticEvidence` HTTP 呼叫語意的三個既有測試（合成上傳失敗重試、`upload` 拒絕兩例、晚到上傳取消） | 修前（沿用舊產品碼對照）：174 例中 170 例因表單從未送出而失敗（零候選、零命令）。修後：174 例全過，含受限預覽、412 比較、重載、撤權、跨案跨身分隔離矩陣 | 見下方命令表 |
+| 承辦送出調查作業 | 1／1 | 0／0 | `{"action":"record_investigation","reason_code":"synthetic_probe","restricted_note_asset_id":"synthetic-probe"}` |
+| 主管核定解除 | 1／1 | 0／0 | `{"decision":"approve","risk_level":"standard","reason_code":"synthetic_probe","restricted_evidence_ids":["synthetic-probe"]}` |
 
-## 執行命令與結果
+兩次修前 `/internal/platform/world/assets` 本文均為 `{"label":"AML 合成作業證據","classification":"aml_restricted"}`，後接 `/api/v1/aml/cases/case-1/actions` 或 `/decision`。以下觀察命令在各版本根目錄執行，每版 2 次觀察、exit 0。修後零 POST 另有專項斷言。重跑舊版可用 `git archive <SHA> apps/admin tests/modules/aml_cft` 解至隔離目錄，沿用同一份 admin 依賴，從本分支取得原作者測試前段。
 
-於本任務隔離 worktree `claude2/ux5-aml-dev-2`（base `origin/dev` 7c449ec，含 06571e8），Node 22、Python 3.12，
-使用既有合成平台 venv（`/tmp/claude2-ux5-decision-dev-venv`）。全部零跳過。
+```bash
+(git show f1743143ba612f8836b95780d97fdbc6db18b9af:tests/modules/aml_cft/ux5-evidence-selection.test.mjs | sed '/^test("/,$d'; cat <<'JS'
+for (const as of ["officer", "supervisor"]) test(as, async t => {
+ const item = baseCase("case-1",as==="officer" ? {} : {state:"escalated",allowed_actions:["decide_aml_case"]});
+ const ui = await mount(t, req => req.method === "GET" ? Response.json(item) :
+   req.url.endsWith("/world/assets") ? Response.json({asset_id:"synthetic-probe"}) : problem(422), {as});
+ await until(() => ui.find("input"));
+ ui.fillReason("synthetic_probe");
+ await delay(20);
+ const btn = ui.button(as==="officer" ? "送出調查作業" : "核定解除");
+ btn.click();
+ if (!btn.disabled) await until(()=>ui.posts().length);
+ await delay(50);
+ console.log(as, ui.assetPosts().length, ui.posts().length, ui.requests.filter(r=>r.method==="POST").map(r=>[r.url,r.body]));
+});
+JS
+) | (cd tests/modules/aml_cft && node --input-type=module)
+```
 
-| 命令 | 結果 | exit |
+## 逐項修復與回歸
+
+下表的路徑以 `apps/admin/src/features/aml_cft/` 及 `tests/modules/aml_cft/` 為根。除上述 dev 重現外，本輪發現來自 owner 的正式入口回歸，尚待獨立審查。命令及執行版本見下一節。
+
+| 觸發情境與驗收 | 正式路徑和改動 | 對照結果與案例 |
 | --- | --- | --- |
-| `cd apps/admin && npm run typecheck` | `tsc -b` 無輸出即通過 | 0 |
-| `npm run build --prefix apps/admin` | 208 模組，`dist` 主檔 809.26 kB（超過 500 kB 警告門檻，既有警告，非本卡新增） | 0 |
-| `node --test tests/modules/aml_cft/ux5-evidence-selection.test.mjs` | 7 過、0 敗 | 0 |
-| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 174 過、0 敗（含第一輪僅改production code、未改測試時的基準對照：170/178 敗，證明新守門生效） | 0 |
-| `node --test apps/admin/tests/foundation.test.mjs` | 102 過、0 敗 | 0 |
-| `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src /tmp/claude2-ux5-decision-dev-venv/bin/python -m pytest -q -p no:cacheprovider --import-mode=importlib -o pythonpath=tests/modules/aml_cft tests/modules/aml_cft/test_ux5_evidence_selection.py` | 5 過、0 敗 | 0 |
-| 同前綴，路徑改為 `tests/modules/aml_cft/ qa/test_ux_v4_aml.py`（含新專項與既有 `test_ux5_case_recovery.py`） | 64 過、0 敗，一則 `starlette.testclient` 棄用警告（既有，非本卡新增） | 0 |
+| 沒有證據、填了理由但沒有勾選 | `AmlWorkbench.tsx` 的表單與三個核決按鈕，`Screens.tsx` 的 `act` 二次檢查 | 原先自造資產，現有空狀態與停用控制。兩套 App 測試每次掛載均檢查零資產請求。變更調查用途清空原選取，直接提交表單也不能繞過。 |
+| 多來源、重複、失效或孤立的引用 | `EvidenceSelection.tsx` 的 `availableEvidence`、`evidenceCandidates`、`canCite` 核對本案當次引用及非空受限預覽。顯示來源與 ID，調查單選，核決依勾選順序複選。`styles.css` 新規則使用共用 tokens | 原版混入 4 筆無法核對者且可勾第 51 筆。修後僅有篩檢、歷史筆記、引用各 1 筆，核決上限 50，取消一筆後才能再選。專項 `only cited`、`50-reference`、`explicitly`。 |
+| 412 或相同版本的授權／預覽更新 | `AmlCaseDetail` 的 `useEvidenceSelection` 將選取綁定本次明細。`checkedCase` 比較版本，`authorityFor` 與 `canReplay` 核對整組引用 | 412 要求重讀、比較及確認後重選。原版撤掉預覽仍能引用，修後少一筆就不能重播，後續離線也無法回復權限。撤權、完整重新授權與舊版回讀由 `same-version`、`revoked before stale read` 等覆蓋。 |
+| 503、回執失聯、切案返回 | `Screens.tsx` 的 `submit`、`reread`、`CaseCommand` 及 `memory.recovery` | 原先首送失聯就能重送。現先查原，切案重掛也先 GET。鎖住新送，查原不自動發 POST。原鍵、URL、If-Match、身分及逐字本文相同，包括多選次序、原風險和理由。保留既有未撤權時查原失敗或讀到舊版的原鍵回執查詢與版本下限。 |
+| 首送或重送回 422 `evidence_not_found` | `submit` 的 `missingEvidence`，`ux5-case-recovery.test.mjs` 的兩角色 422 案例 | 原重送仍可再送。修後移除表單及原授權。首送明確拒絕後須重讀重選，重送拒絕時保留待查原鍵，待完整資料及證據重新可用才可重送。 |
+| 撤權、跨身分／租戶、遲到結果 | `checkedCase` 核對案件、租戶、申請與客戶。`reread` 及 `submit` 拒用卸載後回應。App 既有身分及路徑重掛隔離 | 原同案號換申請或客戶會呈現異案證據，現拒絕並隱藏重送。跨租戶同案、主管切承辦後舊查詢晚到均無舊表單或原命令。TestClient 以真實已登記的 fixture 證據和原鍵跨角色 403、切租戶 422，變更多選順序 409，同身分原本文回執重播成功且只寫一次。 |
+| 既有恢復回歸、獨審及 CI | `ux5-case-recovery.test.mjs` 的 `baseCase` 提供同案引用、預覽及篩檢，DOM 明確選取。移除僅適用舊上傳流程的 4 例，保留 174 例並驗零上傳 | 全數通過。獨審及完整 CI 由同一正式候選另行記錄，未計入本機通過數。 |
 
-## 未驗項與限制
+## 可重跑命令與實測結果
 
-- PG、實機瀏覽器（1440×900 繁中）及外部申報驗收未跑；VM 依指示未啟動開發伺服器或瀏覽器測試。
-- 本卡不含真實申報內容、不核定公司政策；完整 UC-17 流程與母卡 UI-10 畫面最終驗收仍由 UX5-AML 母卡保留。
-- 未新增或變更任何讀取端點；若未來需要「候選不足」以外的受限證據瀏覽/搜尋能力，應回原卡或另立任務評估，
-  本卡刻意不自行擴權。
+- `747693a8333af2f3893d4eee370db4777897b282` 沿用原作者產品碼，執行下表選取專項加 `--test-reporter=spec`，9 過、6 敗、0 略過，exit 1。失敗為首送未查原、來源、50 筆上限、撤預覽、換申請與換客戶。選取修正版 `878c9da7e9d7ae78447e318f29151777d2195600` 用 `--test-name-pattern='only cited|50-reference|no restricted|explicitly|confirming a newer'` 跑 7 過。恢復修正版 `7e95eb03551a19b01289d20316e8917b9a1c452d` 通過選取 15 與恢復 174 例。初次型別檢查偵測可能缺少索引值，改成逐筆核對原引用後通過。
+- `7d934c19d1792ae50838667403554a7c988543c1` 在選取專項用 `--test-name-pattern='new investigation purpose|route remount|evidence rejection'`，2 過、1 敗、0 略過，exit 1。重送收到 422 後仍顯示重送按鈕。本輪產品版再跑兩套 App 測試，用同一 pattern 加 `|422 before receipt`，5 過、0 敗、0 略過，exit 0。
+- Python 3.12.3、pytest 9.2.0，使用共用 venv。Python 整套開始於 `70aa18d7c10ae57c7193a1e9daa3c8970e18969c`，至本輪產品版 Python 檔無變更。專項 7 例已包含在 66 例內。兩次各有 OpenTelemetry 和 Starlette TestClient 棄用警告。
 
-新候選完整 SHA、已推送分支與 PR 參考見本卡 handoff；交 Codex 同 SHA 獨審與 GitHub bus CI。
+| 命令 | 通過／失敗／略過或建置結果 | exit |
+| --- | --- | --- |
+| `node --test tests/modules/aml_cft/ux5-evidence-selection.test.mjs` | 18／0／0 | 0 |
+| `node --test tests/modules/aml_cft/ux5-case-recovery.test.mjs` | 174／0／0 | 0 |
+| `npm run typecheck --prefix apps/admin` | tsc -b 通過 | 0 |
+| `npm run build --prefix apps/admin` | 208 模組，主檔 814.35 kB，Vite 超過 500 kB 警告 | 0 |
+| `node --test apps/admin/tests/foundation.test.mjs` | 102／0／0 | 0 |
+| `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src "$AI_STATUS_ROOT/.venv/bin/python" -m pytest -q -p no:cacheprovider --import-mode=importlib -o pythonpath=tests/modules/aml_cft tests/modules/aml_cft/test_ux5_evidence_selection.py` | 7／0／0 | 0 |
+| `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src "$AI_STATUS_ROOT/.venv/bin/python" -m pytest -q -p no:cacheprovider --import-mode=importlib -o pythonpath=tests/modules/aml_cft tests/modules/aml_cft/ qa/test_ux_v4_aml.py` | 66／0／0 | 0 |
+| `git diff --check origin/dev...HEAD` | 通過 | 0 |
+
+`git grep -n -E 'attachSyntheticEvidence|EVIDENCE_UPLOAD_FAILED|AML 合成作業證據|world/assets' HEAD -- apps/admin/src/features/aml_cft` 無符合項，exit 1。搜尋 `AmlCaseDetail|addCaseAction\(|decideCase\(`，正式呼叫端僅 `Screens.tsx`，經 `FetchM04Api` 原路徑送出。
+
+## 契約及未驗項
+
+- OpenAPI 3.1.0、API 1.0.0 的 `AmlActionRequest.restricted_note_asset_id` 與 `AmlDecisionRequest.restricted_evidence_ids`（1–50）沿用既有欄位。未改共用 shell、screens、權限、API、`aml.case_changed` 1.0.0、DB 或 `aml.case_action`，無 migration。
+- `AmlCftService._case_detail` 從本案引用取得受限預覽，合成 M04 plugin 僅對 `aml_restricted` 提供內容。前端以此為可用依據，無預覽的歷史 ID 僅供查閱。現行 GET 沒有逐筆用途許可或資產搜尋，POST 的 `evidence.exists` 核對租戶內存在性，無法單靠此確認個別資產的核決用途。實際用途由授權人核對，缺口留給母卡和契約負責人，沒有自行擴權。
+- 待查命令只在同一 App 工作階段的記憶體中保留，涵蓋查原、重讀及站內切案重掛。整頁關閉或硬重新整理後沒有跨文件持久保存。沒有把受限本文寫入瀏覽器儲存。
+- TestClient 走正式 API 與 service，使用合成身分、provider 和記憶體 repository。PG、實機 1440×900、完整 UC-17、外部申報與 BIZ-AML-01 政策核定未驗。未啟動服務、瀏覽器或 Compose，未修改外部專案。
