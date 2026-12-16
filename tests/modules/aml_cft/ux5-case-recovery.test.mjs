@@ -436,8 +436,11 @@ for (const review of [false, true]) {
     ui.button("查原案件").click();
     await until(() => ui.find(".m04-timeline"));
     ui.button("重送原請求").click();
-    await until(() => commands.length === 2 && !ui.text().includes("原請求結果仍未確認"));
-    assert.ok(ui.button(action).disabled && ui.button("重送原請求"));
+    await until(() => commands.length === 2 && ui.text().includes("所選證據已無法使用"));
+    assert.ok(!ui.button(action) && !ui.button("重送原請求"));
+    ui.button("查原案件").click();
+    await until(() => ui.button("重送原請求"));
+    assert.ok(ui.button(action).disabled);
     ui.button(action).click();
     assert.equal(commands.length, 2);
     ui.button("重送原請求").click();

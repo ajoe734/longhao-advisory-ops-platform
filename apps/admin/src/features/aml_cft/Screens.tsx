@@ -95,6 +95,7 @@ function canReplay(item: CaseAuthority, command: CaseCommand) {
 
 type CaseVersion = Pick<AmlCase, "tenant_id" | "version">;
 type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> | Conflict<Comparison> | { kind: "waiting"; value: CaseVersion }
+  | { kind: "missingEvidence" }
   | { kind: "incomplete"; value: CaseVersion & { allowed_actions?: string[] } }
   | { kind: "unavailable"; olderVersion?: number; constraint?: CaseAuthority };
 type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
@@ -303,15 +304,15 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       } else if (reason.kind === "denied") {
         if (!retry) remember();
         setState(reason);
-      } else if (retry || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
-        // Evidence validation precedes receipt lookup, so a rejected replay
+      } else if (reason.problem.status === 422 && reason.problem.code === "evidence_not_found") {
+        // Evidence validation precedes receipt lookup. A rejected replay
         // cannot establish that the original request failed.
+        if (!retry) remember();
+        delete memory.authority;
+        setState({ kind: "missingEvidence" });
+      } else if (retry || !(failure instanceof M04ApiError) || failure.problem.retryable || failure.problem.status >= 500) {
         setNeedsLookup(!retry);
         setMessage("原請求待查，結果尚未確認。請查原案件核對處理紀錄。");
-      } else if (failure.problem.code === "evidence_not_found") {
-        remember();
-        setError("所選證據已無法使用，請重新讀取案件並選取證據。");
-        setState({ kind: "error", problem: failure.problem });
       } else {
         remember();
         setError(describe(failure));
@@ -369,7 +370,10 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         {state.olderVersion ? `查原僅取得舊版（版本 ${state.olderVersion}）` : "重讀案件失敗"}，已知版本 {memory.floor}。
         原請求仍待查，請稍後再查。
       </p>
-    </section> : state.kind === "incomplete" ? <div role="alert">
+    </section> : state.kind === "missingEvidence" ? <div role="alert">
+      <p>所選證據已無法使用。{recovery ? "原請求仍待查，請查原案件。" : "請重新讀取案件並選取證據。"}</p>
+      <button disabled={pending} onClick={() => void reread()}>{recovery ? "查原案件" : "重試"}</button>
+    </div> : state.kind === "incomplete" ? <div role="alert">
       <p>案件明細不完整，請重新讀取。{recovery?.kind === "unknown" && "原請求仍待查。"}</p>
       {recovery?.kind === "conflict" && <p>原送出版本 {recovery.value.version}，目前版本：{Math.max(state.value.version, memory.floor)}</p>}
       <button disabled={pending} onClick={() => void reread()}>
