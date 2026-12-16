@@ -426,3 +426,40 @@ test("invalid dates, suppressed rows, stale grants and tenant mismatches cannot 
   assert.deepEqual(await open().submit(due), { kind: "denied" });
   assert.equal(sends.length + records.size, 0);
 });
+
+test("withdrawal between persistence and transport blocks sending, a missing receipt stays unknown", async () => {
+  const { source, ports, open, records, sends, queries } = await fixture();
+  const { compareAndSet } = ports.store;
+  ports.store.compareAndSet = (...args) => {
+    const saved = compareAndSet(...args);
+    ports.authorize = (_, access) => access === "read" ? source : null;
+    return saved;
+  };
+  assert.deepEqual(await open().submit(due), { kind: "denied" });
+  const saved = [...records];
+  ports.authorize = () => source;
+  const result = await open().recover();
+  assert.equal(result.kind, "unknown");
+  assert.deepEqual(await open().submit(later), result);
+  assert.equal(sends.length, 0);
+  assert.equal(queries.length, 1);
+  assert.deepEqual([...records], saved);
+});
+
+test("an unrelated 201 cannot confirm the send, another pool entry remains independent", async () => {
+  const { ports, open, sends, effects, queries } = await fixture();
+  const second = await request({ action: "seed" });
+  const { send } = ports;
+  ports.send = async command => {
+    const reply = await send(command);
+    reply.assignment.source_pool_entry_id = second.entry.id;
+    return reply;
+  };
+  assert.equal((await open().submit(due)).kind, "unknown");
+  ports.send = send;
+  assert.equal((await open(second.entry).submit(later)).kind, "accepted");
+  assert.equal((await open().recover()).kind, "accepted");
+  assert.deepEqual(queries, [sends[0]]);
+  assert.notEqual(sends[0].key, sends[1].key);
+  assert.deepEqual(effects, [onceOnly, onceOnly]);
+});
