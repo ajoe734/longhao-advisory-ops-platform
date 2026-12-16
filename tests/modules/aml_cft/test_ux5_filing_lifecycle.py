@@ -244,3 +244,159 @@ def test_full_asset_drift_and_non_case_references(flow, officer, supervisor):
     flow.deny(422, officer, submit(approved), 4, "submit-2", code="invalid_filing_evidence")
     rows = flow.check(["draft", "approved"], 3, 0, rejected=4)
     assert rows[0].document.evidence != rows[1].document.evidence
+
+
+def test_lost_response_unknown_restart_and_only_original_lookup(flow, officer, officer_b):
+    body = submit(flow.approved())
+    flow.provider.lose_response = True
+    pending = flow.command(officer, body, 3, "submit-1")
+    assert pending.status == 202 and pending.data["receipt"] is None
+    original, = flow.check(["pending"], 3, 1)
+    identity = (TENANT, original.intent.submission_id)
+    flow.restart()
+    flow.provider.unknown = True
+    again = flow.command(officer, body, 3, "submit-1")
+    assert again.idempotency_replayed and again.data == pending.data and again.etag == pending.etag
+    flow.deny(409, officer, body, 4, "submit-2", code="filing_locked")
+    flow.deny(409, officer_b, body, 4, "submit-1", code="filing_locked")
+    flow.deny(409, officer, DRAFT, 4, "redraft1", code="filing_locked")
+    flow.deny(409, officer, {**DRAFT, "action": "correct", "correction_of": 1}, 4, "correct1")
+    flow.deny(409, officer, {**body, "approval_sha256": "d" * 64}, 3, "submit-1", code="idempotency_conflict")
+    flow.deny(409, officer, body, 4, "submit-1", code="idempotency_conflict")
+    assert flow.check(["pending"], 3, 1, rejected=6, lookups=1) == [original]
+
+    # A historical note while waiting cannot settle the original or prevent its recovery.
+    flow.service.add_aml_case_action(
+        officer, flow.case,
+        {"action": "record_filing_reference", "reason_code": "historical", "restricted_note_asset_id": EVIDENCE_1},
+        expected_version=4, idempotency_key="history-2",
+    )
+    assert flow.command(officer, body, 3, "submit-1").status == 202
+    assert flow.check(["pending"], 4, 1, rejected=6, lookups=2) == [original]
+    flow.provider.unknown = False
+    confirmed = flow.command(officer, body, 3, "submit-1")
+    assert confirmed.status == 200 and confirmed.idempotency_replayed and confirmed.etag == '"6"'
+    flow.restart()
+    assert flow.command(officer, body, 3, "submit-1") == confirmed
+    assert flow.provider.lookups == [identity] * 3
+    row, = flow.check(["accepted"], 5, 1, rejected=6, receipts=1, lookups=3)
+    assert row.receipt == flow.provider.accepted[identity] and row.intent == original.intent
+
+
+@pytest.mark.parametrize("change", [
+    {"tenant_id": OTHER_TENANT}, {"provider": "other"}, {"submission_id": "other"},
+    {"approval_sha256": "d" * 64}, {"receipt_id": " "}, {"outcome": "unknown"},
+])
+def test_mismatched_or_unknown_proof_never_settles(flow, officer, change):
+    body = submit(flow.approved())
+    flow.provider.lose_response = True
+    pending = flow.command(officer, body, 3, "submit-1")
+    identity = TENANT, pending.data["submission_id"]
+    proof = flow.provider.accepted[identity]
+    flow.provider.accepted[identity] = replace(proof, **change)
+    unknown = flow.command(officer, body, 3, "submit-1")
+    assert unknown.status == 202 and unknown.data == pending.data
+    flow.check(["pending"], 3, 1, lookups=1)
+    flow.provider.accepted[identity] = proof
+    assert flow.command(officer, body, 3, "submit-1").status == 200
+    flow.check(["accepted"], 4, 1, receipts=1, lookups=2)
+
+
+def test_correction_reapproval_original_history_and_duplicate_receipt(flow, officer, supervisor):
+    original_body = submit(flow.approved())
+    flow.provider.outcome = "correction_required"
+    response = flow.command(officer, original_body, 3, "submit-1")
+    original, = flow.check(["correction_required"], 4, 1, receipts=1)
+    flow.deny(409, officer, DRAFT, 5, "redraft1")
+    correction = {**DRAFT, "action": "correct", "correction_of": 1}
+    flow.deny(409, officer, correction, 5, "correct1", code="unchanged_correction")
+    correction["content"] = " 合成補正一 "
+    flow.deny(409, officer, {**correction, "correction_of": 2}, 5, "correct1")
+    flow.command(officer, correction, 5, "correct1")
+    draft = flow.command(officer, {**DRAFT, "content": " 合成補正二\n"}, 6, "draft-03")
+    flow.deny(409, officer, {**original_body, "revision": 3}, 7, "submit-3")
+    approved = flow.command(supervisor, decision(draft), 7, "review-3")
+    flow.provider.outcome = "accepted"
+    flow.provider.lose_response = True
+    pending = flow.command(officer, submit(approved), 8, "submit-3")
+    key = TENANT, pending.data["submission_id"]
+    proof = flow.provider.accepted[key]
+    flow.provider.accepted[key] = replace(proof, receipt_id=original.receipt.receipt_id)
+    with pytest.raises(DomainError, match="receipt already recorded") as duplicate:
+        flow.command(officer, submit(approved), 8, "submit-3")
+    assert duplicate.value.status == 409 and duplicate.value.code == "duplicate_filing_receipt"
+    rows = flow.check(["correction_required", "draft", "pending"], 8, 2, rejected=5, receipts=1, lookups=1)
+    assert rows[0] == original
+    flow.provider.accepted[key] = proof
+    flow.command(officer, submit(approved), 8, "submit-3")
+    assert flow.command(officer, original_body, 3, "submit-1").data == response.data
+    rows = flow.check(["correction_required", "draft", "accepted"], 9, 2, rejected=5, receipts=2, lookups=2)
+    assert rows[0] == original and rows[2].receipt == proof
+    assert [r.document.content for r in rows] == [CONTENT, " 合成補正一 ", " 合成補正二\n"]
+    assert all(r.document.correction_of == 1 and r.document.original_receipt_id == original.receipt.receipt_id
+               and r.document.evidence == original.document.evidence for r in rows[1:])
+    assert flow.provider.submissions[-1][1] == rows[2].document
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_authorization_precedes_replay_read_and_lookup(flow, officer, supervisor, pending):
+    body = submit(flow.approved())
+    flow.provider.lose_response = pending
+    flow.command(officer, body, 3, "submit-1")
+    for actor, status in (
+        (replace(officer, tenant_id=OTHER_TENANT), 404),
+        (replace(officer, roles=frozenset()), 403),
+        (replace(officer, roles=frozenset({"sales", "platform_admin"})), 403),
+        (replace(officer, principal_type="service"), 403),
+    ):
+        flow.deny(status, actor, body, 3, "submit-1")
+        flow.deny(status, actor, DRAFT, 1, "draft-01")
+        with pytest.raises(DomainError) as denied:
+            flow.service.get_aml_filing(actor, flow.case)
+        assert denied.value.status == status and denied.value.current_version is None
+        assert "synthetic" not in denied.value.detail and flow.case not in denied.value.detail
+    flow.deny(403, supervisor, body, 3, "submit-1")
+    flow.check(["pending" if pending else "accepted"], 3 if pending else 4, 1, rejected=13, receipts=int(not pending))
+    assert flow.command(officer, body, 3, "submit-1").data["state"] == "accepted"
+    flow.check(["accepted"], 4, 1, rejected=13, lookups=int(pending), receipts=1)
+
+
+@pytest.mark.parametrize("fail_at", [4, 5])
+def test_transaction_failure_before_dispatch_or_after_acceptance(flow, officer, monkeypatch, fail_at):
+    body = submit(flow.approved())
+    emit = flow.service._emit
+
+    def fail_after_write(state, **kwargs):
+        emit(state, **kwargs)
+        if kwargs["aggregate_version"] == fail_at:
+            assert state.filings[flow.scope][-1].case_version == fail_at
+            assert state.audit_events[-1].aggregate_version == fail_at
+            raise RuntimeError("synthetic storage failure")
+
+    monkeypatch.setattr(flow.service, "_emit", fail_after_write)
+    with pytest.raises(RuntimeError, match="synthetic storage failure"):
+        flow.command(officer, body, 3, "submit-1")
+    if fail_at == 4:
+        flow.check(["approved"], 2, 0)
+    else:
+        flow.check(["pending"], 3, 1)
+    flow.restart()
+    result = flow.command(officer, body, 3, "submit-1")
+    assert result.status == 200 and result.idempotency_replayed == (fail_at == 5)
+    flow.check(["accepted"], 4, 1, receipts=1, lookups=int(fail_at == 5))
+
+
+def test_events_keep_existing_schema_and_restricted_material_private(flow, officer):
+    body = submit(flow.approved())
+    flow.command(officer, body, 3, "user-key-" + "x" * 119)
+    flow.check(["accepted"], 4, 1, receipts=1)
+    now = flow.repo.snapshot()
+    schema = Path(__file__).resolve().parents[3] / "events/schemas/aml.case_changed.v1.schema.json"
+    validator = Draft202012Validator(json.loads(schema.read_text()), format_checker=FormatChecker())
+    events = list(now.outbox.values())[len(flow.before.outbox):]
+    for event in events:
+        validator.validate(event.envelope())
+    assert len({e.idempotency_key for e in events}) == 4
+    exported = str([e.envelope() for e in events]) + str(now.audit_events)
+    for private in ("合成申報", "合成核決", EVIDENCE_2, "synthetic-proof", "user-key-", body["approval_sha256"]):
+        assert private not in exported
