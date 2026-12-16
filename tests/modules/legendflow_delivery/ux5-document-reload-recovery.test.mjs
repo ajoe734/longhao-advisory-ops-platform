@@ -306,3 +306,49 @@ test("failed storage write prevents POST and malformed saved body cannot become 
   assertLocked(broken);
   assert.equal(session.posts.length, 1);
 });
+
+test("only a matching replay response acknowledges the lookup, stale reads still wait for its version", async t => {
+  const session = tab(t);
+  const original = await loseCommand(session, unknown, query);
+  const next = { ...unknown, version: 5, state: "accepted", provider_message_ref: "confirmed" };
+  // The reconciliation response omits list-only fields in Delivery.to_api.
+  const { entitlement_id, entitlement_version, receipts, ...result } = next;
+  const ui = await session.load(unknown, { post: () => Response.json(result, { status: 202 }) });
+  await ui.submit(query);
+  await until(() => session.reads.length >= 3 && ui.text().includes("等待更新回執") && !ui.text().includes("更新回執中"));
+  assertLocked(ui);
+  ui.close();
+  const stale = await session.load(unknown);
+  assertLocked(stale);
+  assert.ok(stale.text().includes(original.key) && stale.find('[data-state="pending"]'));
+  stale.close();
+  const confirmed = await session.load(unknown, { items: [next] });
+  assert.match(confirmed.text(), /原交付更新為 v5/);
+  assert.ok(confirmed.text().includes("confirmed") && !confirmed.button(redrive));
+  assert.deepEqual(session.posts.map(p => p.envelope), [original, original]);
+});
+
+test("403 during replay cannot acknowledge the lost request or disclose it without a current grant", async t => {
+  const session = tab(t);
+  const original = await loseCommand(session, unknown, query);
+  let revoked = false;
+  const ui = await session.load(unknown, {
+    post: () => {
+      revoked = true;
+      return Response.json({ code: "forbidden", correlation_id: "revoked" }, { status: 403 });
+    },
+    read: () => Response.json({ items: [revoked ? { ...unknown, allowed_actions: [],
+      last_error_code: "readonly-after-revocation" } : unknown], as_of: now }),
+  });
+  await ui.submit(query);
+  await until(() => ui.text().includes("readonly-after-revocation") && !ui.text().includes("更新回執中"));
+  assertLocked(ui);
+  assert.ok(!ui.text().includes(original.key));
+  ui.close();
+  const restored = await session.load(unknown);
+  assert.ok(restored.find('[data-state="unknown"]'));
+  assert.equal(restored.find("#m09-reason").value, reason);
+  await restored.submit(query);
+  await until(() => session.posts.length === 3);
+  assert.deepEqual(session.posts.map(p => p.envelope), [original, original, original]);
+});
