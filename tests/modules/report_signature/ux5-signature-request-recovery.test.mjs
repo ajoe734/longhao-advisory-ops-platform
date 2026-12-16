@@ -333,3 +333,23 @@ test("storage failures, corrupt envelopes and unauthorized or changed packages f
   await assert.rejects(send(api), unknown);
   assert.equal(provider.posts.length, 1);
 });
+
+test("a completed request absent from the queue needs an independently known, matching original ID", async t => {
+  const { provider, reload } = tab(t);
+  await assert.rejects(send(reload().client()), unknown);
+  provider.row = { version: 6, state: "signed", signature_id: crypto.randomUUID(), allowed_actions: [] };
+  provider.page = { items: [] };
+  provider.detail = { state: "succeeded", domain_state: "verified", allowed_actions: [] };
+  const { storage, client } = reload();
+  const api = client();
+  await assert.rejects(api.recoverSignatureRequest(version), unknown);
+  await assert.rejects(api.recoverSignatureRequest(version, crypto.randomUUID()));
+  const id = provider.sessions[0].id;
+  provider.detail.correlation_id = crypto.randomUUID();
+  await assert.rejects(api.recoverSignatureRequest(version, id), unknown);
+  assert.equal(storage.length, 1);
+  delete provider.detail.correlation_id;
+  assert.equal((await api.recoverSignatureRequest(version, id)).id, id);
+  assert.equal(storage.length, 0);
+  assert.equal(provider.posts.length, 1);
+});
