@@ -137,7 +137,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
   const can = (action: string) => plan.allowed_actions.includes(action);
   const post = (segment: string, body: object, key: string) =>
     api.post<Plan>(`${base}/${segment}`, body, key, plan.version);
-  const savedPlan = (saved: Plan) => {
+  const saveMatchingPlan = (saved: Plan) => {
     if (saved?.id !== plan.id) throw new Error("回應與提交的計畫不符，請重新載入計畫核對。");
     onSave(saved);
   };
@@ -156,9 +156,9 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
       {sources[scope.aggregate_type]} <code>{scope.aggregate_id}</code></li>)}</ul>
     <p>範圍 SHA-256 <code>{plan.scope_sha256}</code></p>
     {plan.approval && <p>核定 {plan.approval.at} · {plan.approval.actor_id} · {plan.approval.note}</p>}
-    {can("approve_audit_plan") && <Action label="核定期間與主體" version={plan.version} onSaved={savedPlan}
+    {can("approve_audit_plan") && <Action label="核定期間與主體" version={plan.version} onSaved={saveMatchingPlan}
       submit={(form, key) => post("approval", { note: field(form, "note") }, key)}><Note label="核定依據" /></Action>}
-    {can("sample_audit_evidence") && <SourceSelection api={api} base={base} plan={plan} onSave={savedPlan} />}
+    {can("sample_audit_evidence") && <SourceSelection api={api} base={base} plan={plan} onSave={saveMatchingPlan} />}
     <h4>證據索引與工時</h4>
     {!plan.samples.length && <p>尚未選樣。</p>}
     {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row}
@@ -168,7 +168,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
       <dd>{plan.evidence_pack.collection_minutes} 分鐘／{plan.evidence_pack.elapsed_seconds} 秒</dd>
       <dt>證據包封存</dt><dd>{plan.evidence_pack.ready_at} · <code>{plan.evidence_pack.sha256}</code></dd>
     </dl>}
-    {can("seal_audit_evidence_pack") && <Action label="封存證據包" version={plan.version} onSaved={savedPlan}
+    {can("seal_audit_evidence_pack") && <Action label="封存證據包" version={plan.version} onSaved={saveMatchingPlan}
       submit={(form, key) => post("evidence-pack", { note: field(form, "note") }, key)}><Note label="證據完整性說明" /></Action>}
 
     <h4>查核底稿</h4>
@@ -177,7 +177,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
       <summary>{row.title}</summary><p>{row.procedure}</p><p>{row.conclusion}</p>
       <p>取證來源 {refLinks("sample", row.sample_ids, samples)}</p>
     </details>)}
-    {can("create_audit_workpaper") && <Action label="新增底稿" version={plan.version} onSaved={savedPlan} submit={(form, key) =>
+    {can("create_audit_workpaper") && <Action label="新增底稿" version={plan.version} onSaved={saveMatchingPlan} submit={(form, key) =>
       post("workpapers", {
         title: field(form, "title"), procedure: field(form, "procedure"), conclusion: field(form, "conclusion"),
         sample_ids: form.getAll("sample").map(String),
@@ -195,7 +195,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
       <FindingHistory finding={row} /><p>責任人 {names([row.owner_id])[row.owner_id]}</p>
       <p>關聯底稿 {refLinks("paper", [row.workpaper_id], papers)}</p>
       {can("review_audit_finding") && row.state === "submitted" &&
-        <Action label="提交獨立複查" version={plan.version} onSaved={savedPlan} submit={(form, key) => post(`findings/${row.id}/review`, {
+        <Action label="提交獨立複查" version={plan.version} onSaved={saveMatchingPlan} submit={(form, key) => post(`findings/${row.id}/review`, {
           decision: field(form, "decision"), submission_sha256: row.submissions.at(-1)?.sha256,
           note: field(form, "note"),
         }, key)}>
@@ -203,7 +203,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
           <Note label="複查依據或補正要求" />
         </Action>}
     </details>)}
-    {can("create_audit_finding") && owners.length > 0 && <Action label="指派分級缺失" version={plan.version} onSaved={savedPlan} submit={(form, key) => {
+    {can("create_audit_finding") && owners.length > 0 && <Action label="指派分級缺失" version={plan.version} onSaved={saveMatchingPlan} submit={(form, key) => {
       const ownerId = field(form, "owner");
       return post("findings", {
         title: field(form, "title"), description: field(form, "description"), severity: field(form, "severity"),
@@ -228,7 +228,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
       <p>底稿 {refLinks("paper", plan.report.workpaper_ids, papers)}</p>
       <p>缺失 {plan.report.finding_ids.length ? refLinks("finding", plan.report.finding_ids, findings) : "無"}</p>
     </section> : can("issue_audit_report") ?
-      <Action label="留存董事會報告" version={plan.version} onSaved={savedPlan}
+      <Action label="留存董事會報告" version={plan.version} onSaved={saveMatchingPlan}
         submit={(form, key) => post("reports", { note: field(form, "note") }, key)}><Note label="查核摘要" /></Action> :
       <p>證據封存、各樣本完成底稿且缺失皆經獨立結案後，由主辦留存報告。</p>}
   </section>;

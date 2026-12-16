@@ -109,10 +109,7 @@ function AuditSession({ api }: { api: AuditApi }) {
     setTick((n) => n + 1);
   };
 
-  // select advances detailTick on every selection, page change and reload.
-  // Opening or closing the creation form also changes the active work.
-  return <CommandView.Provider value={`${detailTick}:${creating}`}>
-  <div className="audit-workspace">
+  const content = <div className="audit-workspace">
     <section className="panel">
       <h3>年度／專案稽核</h3>
       {!workspaceError && <button type="button" onClick={refresh}>重新載入</button>}
@@ -138,6 +135,8 @@ function AuditSession({ api }: { api: AuditApi }) {
     {detailError ? <p role="alert">{detailError} <button type="button" onClick={() => select(selected)}>重新載入計畫</button></p> :
       plan && workspace ? <PlanDetail key={plan.id} api={api} plan={plan} owners={workspace.owners} onSave={savedPlan} /> :
       selected && workspace && <p role="status">載入計畫中…</p>}
-  </div>
-  </CommandView.Provider>;
+  </div>;
+  // select advances detailTick on every selection, page change and reload.
+  // Opening or closing the creation form also changes the active work.
+  return <CommandView.Provider value={`${detailTick}:${creating}`}>{content}</CommandView.Provider>;
 }

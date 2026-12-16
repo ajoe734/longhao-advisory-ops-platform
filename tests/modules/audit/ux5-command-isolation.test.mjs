@@ -66,7 +66,7 @@ async function click(label) {
 }
 function checkPlan(plan, note) {
   assert.equal(document.querySelector('[aria-pressed=true]')?.textContent.split(" · ")[0], plan.title);
-  assert.equal(document.querySelector(".audit-workspace > section:nth-of-type(2) h3")?.textContent, plan.title);
+  assert.equal(document.querySelector(".audit-workspace > section + section h3")?.textContent, plan.title);
   assert.ok(document.body.textContent.includes(plan.objective));
   assert.equal(input("note")?.value, note);
 }
@@ -133,7 +133,7 @@ for (const outcome of ["success", "failure"]) {
     outcome === "success" ? post.reply(result, status) : post.fail();
 
   for (const change of ["plan", "page", "return", "identity"]) {
-    test("approval after " + change + " change ignores late " + outcome, async t => {
+    test("approval ignores late " + outcome + " after navigation: " + change, async t => {
       const first = await mount(t, change === "page" ? { ...workspace(a), next_cursor: a.id } : workspace(a, b));
       const post = await approve(first);
       let active = first;
@@ -269,6 +269,9 @@ for (const outcome of ["success", "failure"]) {
     const post = await createPlan(client);
     await select(client, b);
     input("note").value = "乙的核定草稿";
+    assert.ok(input("title").matches(":disabled"));
+    await act(async () => input("title").form.requestSubmit());
+    client.get();
     await settle(post, created, 201);
     checkPlan(b, "乙的核定草稿");
     assert.equal(input("title").value, created.title);
@@ -388,5 +391,39 @@ test("late A cannot replace B's own save notice, detail or refresh requests", as
   assert.deepEqual(messages(), ["已保存 乙計畫 · 取證中"]);
   checkPlan(saved, undefined);
   assert.ok(document.body.textContent.includes(note));
+  client.get();
+});
+
+test("returning to the same mounted form does not revive a previous approval", async t => {
+  const client = await mount(t);
+  const post = await approve(client);
+  const form = input("note").form;
+  await click("新增稽核計畫");
+  await click("關閉新增計畫");
+  assert.equal(input("note").form, form);
+  assert.ok(input("note").matches(":disabled"));
+  await post.reply(approved);
+  checkPlan(a, reason);
+  assert.deepEqual(messages(), []);
+  client.get();
+  await click("重新載入");
+  const [list, detail] = client.get("/workspace", path(a));
+  await list.reply(workspace(approved, b));
+  await detail.reply(approved);
+  checkPlan(approved, undefined);
+  assert.ok(document.body.textContent.includes(reason));
+  client.get();
+});
+
+test("closing and reopening creation preserves the replacement draft", async t => {
+  const client = await mount(t);
+  const post = await createPlan(client);
+  await click("關閉新增計畫");
+  await click("新增稽核計畫");
+  input("title").value = "另一個草稿";
+  await post.reply(created, 201);
+  assert.equal(input("title")?.value, "另一個草稿");
+  assert.equal(document.querySelector("[aria-pressed=true]"), null);
+  assert.deepEqual(messages(), []);
   client.get();
 });
