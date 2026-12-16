@@ -65,7 +65,7 @@ async function click(label) {
   await act(async () => target.click());
 }
 function checkPlan(plan, note) {
-  assert.ok(document.querySelector('[aria-pressed=true]')?.textContent.startsWith(plan.title), "選取 " + plan.title);
+  assert.equal(document.querySelector('[aria-pressed=true]')?.textContent.split(" · ")[0], plan.title);
   assert.equal(document.querySelector(".audit-workspace > section:nth-of-type(2) h3")?.textContent, plan.title);
   assert.ok(document.body.textContent.includes(plan.objective));
   assert.equal(input("note")?.value, note);
@@ -182,8 +182,7 @@ for (const outcome of ["success", "failure"]) {
     const before = writes;
     assert.ok(before > 0);
     await settle(post);
-    assert.equal(writes, before);
-    assert.equal(reset.mock.callCount(), 0);
+    assert.deepEqual({ writes: writes - before, resets: reset.mock.callCount() }, { writes: 0, resets: 0 });
     assert.equal(document.body.textContent, "");
     first.get();
   });
@@ -226,5 +225,168 @@ test("another plan's receipt cannot select it or clear the submitted draft", asy
   checkPlan(a, reason);
   assert.ok(document.querySelector("[role=alert]"));
   assert.equal(document.querySelector("[role=status]"), null);
+  client.get();
+});
+
+const created = { ...draft(7, "丙計畫"), lead_id: id(4), reviewer_id: id(3), allowed_actions: [] };
+async function createPlan(client) {
+  await click("新增稽核計畫");
+  const { title, kind, objective, period_start, period_end, reviewer_id, scopes } = created;
+  for (const [name, value] of Object.entries({ title, objective, period_start, period_end, "id-1": scopes[0].aggregate_id })) {
+    input(name).value = value;
+  }
+  await click("建立計畫並送核定");
+  return client.post("/plans", { title, kind, objective, period_start, period_end, reviewer_id, scopes });
+}
+
+const assignment = {
+  plan_id: a.id, id: id(8), version: 6, title: "合成缺失", description: "合成描述", owner_id: id(9), state: "open",
+  severity: "medium", due_on: "2026-12-31", responsible_unit: "finance", submissions: [], reviews: [],
+};
+const remediation = { summary: "合成改善", evidence_text: "合成證據" };
+const receipt = { finding: {
+  ...assignment, version: 7, state: "submitted",
+  submissions: [{ ...remediation, actor_id: assignment.owner_id, id: id(10), at: time, sha256: "b".repeat(64) }],
+} };
+const assigned = row => ({ ...workspace(), reviewers: [], assignments: [row] });
+async function remediate(client) {
+  await clickSummary();
+  input("summary").value = remediation.summary;
+  input("evidence").value = remediation.evidence_text;
+  await click("提交改善證據");
+  return client.post(path(a) + "/findings/" + assignment.id + "/remediation", remediation, assignment.version);
+}
+async function clickSummary() {
+  await act(async () => document.querySelector("summary").click());
+  assert.ok(document.querySelector("details").open);
+}
+
+for (const outcome of ["success", "failure"]) {
+  const settle = (post, result, status = 200) => outcome === "success" ? post.reply(result, status) : post.fail();
+
+  test("new plan still mounted after selecting B ignores late " + outcome, async t => {
+    const client = await mount(t);
+    const post = await createPlan(client);
+    await select(client, b);
+    input("note").value = "乙的核定草稿";
+    await settle(post, created, 201);
+    checkPlan(b, "乙的核定草稿");
+    assert.equal(input("title").value, created.title);
+    assert.ok(!input("title").matches(":disabled"));
+    assert.deepEqual(messages(), []);
+    client.get();
+  });
+
+  test("opening a new draft during approval isolates late " + outcome, async t => {
+    const client = await mount(t);
+    const post = await approve(client);
+    await click("新增稽核計畫");
+    input("title").value = "新計畫草稿";
+    await settle(post, approved);
+    checkPlan(a, reason);
+    assert.equal(input("title").value, "新計畫草稿");
+    assert.deepEqual(messages(), []);
+    client.get();
+  });
+
+  test("remediation on previous page cannot notify or refresh after late " + outcome, async t => {
+    const client = await mount(t, { ...assigned(assignment), next_cursor: a.id });
+    const post = await remediate(client);
+    await click("下一頁");
+    const other = { ...assignment, id: id(11), plan_id: b.id, title: "乙的缺失" };
+    await client.get("/workspace?cursor=" + a.id)[0].reply(assigned(other));
+    await clickSummary();
+    input("summary").value = "乙的改善草稿";
+    await settle(post, receipt);
+    assert.ok(document.querySelector("summary").textContent.includes(other.title));
+    assert.equal(input("summary").value, "乙的改善草稿");
+    assert.deepEqual(messages(), []);
+    client.get();
+  });
+
+  test("sampling on previous source page ignores late " + outcome, async t => {
+    const plan = { ...approved, allowed_actions: ["sample_audit_evidence"] };
+    const event = {
+      ...a.scopes[0], id: id(12), action: "合成來源", classification: "internal", occurred_at: time, outcome: "success",
+    };
+    const sample = {
+      id: id(13), source: event, source_sha256: "c".repeat(64), captured_by: plan.lead_id,
+      captured_at: time, selection_reason: "核對來源", collection_minutes: 9,
+    };
+    const client = await mount(t, workspace(plan));
+    await select(client, plan);
+    const sources = path(a) + "/source-events";
+    await client.get(sources)[0].reply({ items: [event], next_cursor: event.id });
+    input("reason").value = sample.selection_reason;
+    input("minutes").value = "9";
+    await click("選樣並保存取證工時");
+    const post = client.post(path(a) + "/samples", {
+      source_event_id: event.id, selection_reason: sample.selection_reason, collection_minutes: 9,
+    }, plan.version);
+    await click("下一頁來源");
+    const next = { ...event, id: id(14) };
+    await client.get(sources + "?cursor=" + event.id)[0].reply({ items: [next], next_cursor: null });
+    input("reason").value = "新選樣草稿";
+    await settle(post, { ...plan, samples: [sample], version: 3 }, 201);
+    assert.equal(input("source").value, next.id);
+    assert.equal(input("reason").value, "新選樣草稿");
+    assert.deepEqual(messages(), []);
+    client.get();
+  });
+}
+
+test("a current creation selects the created plan and closes its own form", async t => {
+  const client = await mount(t);
+  const post = await createPlan(client);
+  await post.reply(created, 201);
+  const [list, detail] = client.get("/workspace", path(created));
+  await list.reply(workspace(a, b, created));
+  await detail.reply(created);
+  checkPlan(created, undefined);
+  assert.equal(input("title"), null);
+  assert.deepEqual(messages(), ["已保存 丙計畫 · 待範圍核定"]);
+  client.get();
+});
+
+test("a current remediation notifies the owner and only refreshes the workspace", async t => {
+  const client = await mount(t, assigned(assignment));
+  const post = await remediate(client);
+  await post.reply(receipt);
+  await client.get("/workspace")[0].reply(assigned(receipt.finding));
+  assert.deepEqual(messages(), ["已提交改善證據，等候指定內稽複查。"]);
+  assert.equal(input("summary"), null);
+  assert.match(document.querySelector("summary").textContent, /待獨立複查/);
+  client.get();
+});
+
+test("a receipt for another finding cannot report success or clear the evidence", async t => {
+  const client = await mount(t, assigned(assignment));
+  const post = await remediate(client);
+  await post.reply({ finding: { ...receipt.finding, id: id(11) } });
+  assert.equal(input("summary").value, remediation.summary);
+  assert.equal(input("evidence").value, remediation.evidence_text);
+  assert.ok(document.querySelector("[role=alert]"));
+  assert.equal(document.querySelector("[role=status]"), null);
+  client.get();
+});
+
+test("late A cannot replace B's own save notice, detail or refresh requests", async t => {
+  const client = await mount(t);
+  const first = await approve(client);
+  await select(client, b);
+  const note = "核定乙計畫";
+  input("note").value = note;
+  await click("核定期間與主體");
+  const second = client.post(path(b) + "/approval", { note }, b.version);
+  assert.notEqual(first.key, second.key);
+  const saved = { ...approved, id: b.id, title: b.title, objective: b.objective, approval: { ...approved.approval, note } };
+  await second.reply(saved);
+  const [list, detail] = client.get("/workspace", path(b));
+  await list.reply(workspace(a, saved));
+  await detail.reply(saved);
+  await first.reply(approved);
+  assert.deepEqual(messages(), ["已保存 乙計畫 · 取證中"]);
+  checkPlan(saved, undefined);
+  assert.ok(document.body.textContent.includes(note));
   client.get();
 });
