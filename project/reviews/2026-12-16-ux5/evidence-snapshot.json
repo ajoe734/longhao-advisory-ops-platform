@@ -1,0 +1,237 @@
+{
+  "snapshot_at": "2026-12-16",
+  "timezone": "Asia/Taipei",
+  "repository": "ajoe734/longhao-advisory-ops-platform",
+  "active_branch": "dev",
+  "dev_head": "c80cd53d85c7afd5c504877590446c9b415e410b",
+  "main_head_at_check": "0931ca7e4a5a62f2fe278617810eb6d373ec976d",
+  "main_dev_compare": {
+    "dev_ahead": 98,
+    "dev_behind": 5,
+    "state": "diverged"
+  },
+  "design_source": {
+    "pr": 123,
+    "head": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+    "merged": false,
+    "source_path": "docs/ux-v5-originals/"
+  },
+  "task_registry": {
+    "path": "project/ux-v5-tasks.json",
+    "task_count": 24,
+    "flow_count": 89,
+    "exception_count": 199,
+    "screen_mode_count": 60,
+    "field_count": 460,
+    "action_count": 204,
+    "runtime_import_status": "NOT_IMPORTED",
+    "registry_role": "versioned_definitions_not_live_task_board"
+  },
+  "acceptance_ledger": {
+    "flow_file": "project/reviews/2026-12-15-ux5/flow-acceptance.json",
+    "flow_count": 89,
+    "has_per_row_status": false,
+    "screen_file": "project/reviews/2026-12-15-ux5/screen-acceptance.json",
+    "screen_mode_count": 60
+  },
+  "uat_runner": {
+    "path": "tests/e2e/ux5_uat/README.md",
+    "coverage": "PARTIAL",
+    "acceptance": "NOT_RUN",
+    "scope": "S00.1 workbench worklist read/filter only",
+    "sample_gap_receipt": {
+      "blocked": 5,
+      "not_run": 350,
+      "pass": 0,
+      "note": "illustrative missing-case receipt, not a full product execution"
+    }
+  },
+  "merged_prs_relevant": [
+    {
+      "number": 165,
+      "area": "KPI initial analytics workbench/snapshot consistency",
+      "state": "merged"
+    },
+    {
+      "number": 166,
+      "area": "FOUNDATION 13 nav, shell, 11 common states",
+      "state": "merged"
+    },
+    {
+      "number": 168,
+      "area": "DELIVERY command recovery partial",
+      "state": "merged"
+    },
+    {
+      "number": 169,
+      "area": "PEOPLE role change/handoff recovery partial",
+      "state": "merged"
+    },
+    {
+      "number": 171,
+      "area": "AML restricted evidence selection/recovery partial",
+      "state": "merged"
+    },
+    {
+      "number": 172,
+      "area": "AUDIT due date/review progress partial",
+      "state": "merged"
+    },
+    {
+      "number": 173,
+      "area": "MATCH reload/re-authorize recovery",
+      "state": "merged"
+    }
+  ],
+  "open_prs_relevant": [
+    {
+      "number": 130,
+      "area": "DECISION source conflict and recovery",
+      "state": "open",
+      "head": "49c625d4089fa1266a8600bf07b1dda96511949a"
+    },
+    {
+      "number": 131,
+      "area": "MEMBER authorization withdrawal/recovery",
+      "state": "open",
+      "head": "441a8eec02f594c5c5378e2fbdd2a57153e92b17"
+    },
+    {
+      "number": 133,
+      "area": "SERVICE closure evidence",
+      "state": "open",
+      "head": "85f90563ff11050bb86ae3ec53de3c625de216dd"
+    },
+    {
+      "number": 148,
+      "area": "KPI snapshot consistency and completeness",
+      "state": "open",
+      "head": "d9ff2a397cd61bb41ed70864b4157c1c194f1acf",
+      "review_findings_remaining": 2
+    },
+    {
+      "number": 170,
+      "area": "CATALOG same-source snapshot compare",
+      "state": "open",
+      "head": "4d41e90bdd811c82a32269f2b5ed3256855419ce"
+    },
+    {
+      "number": 174,
+      "area": "PEOPLE role policy scope and delegation",
+      "state": "open"
+    },
+    {
+      "number": 175,
+      "area": "OPS privacy request core",
+      "state": "open"
+    },
+    {
+      "number": 176,
+      "area": "COMPLIANCE policy versioning",
+      "state": "open"
+    },
+    {
+      "number": 177,
+      "area": "ATTRIBUTION company pool claim recovery core",
+      "state": "open",
+      "formal_ui_entry_wired": false
+    },
+    {
+      "number": 178,
+      "area": "AML filing workflow",
+      "state": "open"
+    },
+    {
+      "number": 179,
+      "area": "MEMBER execution-result provenance",
+      "state": "open",
+      "provider_mode": "synthetic"
+    },
+    {
+      "number": 180,
+      "area": "AUDIT sample population lock",
+      "state": "open"
+    },
+    {
+      "number": 181,
+      "area": "UAT-PREP browser runner W03",
+      "state": "open",
+      "coverage": "S00.1 only"
+    },
+    {
+      "number": 182,
+      "area": "DELIVERY shared report eligibility/private feed split",
+      "state": "open",
+      "provider_mode": "synthetic"
+    },
+    {
+      "number": 183,
+      "area": "MATCH clarification drawer evidence",
+      "state": "open",
+      "base": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head": "9f614dc344052608edcd378f36bab67e59ab42a0"
+    }
+  ],
+  "direction_findings": [
+    {
+      "id": "DIR-01",
+      "severity": "P0",
+      "finding": "S06 annual_review_due is currently classified as opportunity kind renewal in apps/api/src/modules/crm/source_policy.py; PR123 original UC-11 defines annual review as contractual fulfilment and only additional demand creates a sales opportunity.",
+      "action": "Trace workers/tasks/crm source-generation consumer and separate service obligation from sales opportunity; add negative tests proving annual review alone creates no sales opportunity."
+    },
+    {
+      "id": "DIR-02",
+      "severity": "P0",
+      "finding": "PR182 separates shared signed report access from private recommendation delivery, but only candidate and synthetic same-service entitlement tests exist.",
+      "action": "Merge/review then test all member tiers with common RESEARCH_ACCESS and prove no private recommendation/feed/portfolio leakage."
+    },
+    {
+      "id": "DIR-03",
+      "severity": "P0",
+      "finding": "M09 plugin states no real LINE/SMS/email/entitlement/publication adapters; production guard rejects fake adapters and module registration fails.",
+      "action": "Build and verify real provider adapters/sandbox, durable storage and production auth; do not label PR182 as production-ready."
+    },
+    {
+      "id": "DIR-04",
+      "severity": "P1",
+      "finding": "PR179 member execution-result provenance is synthetic; no authoritative customer trade/position source verified.",
+      "action": "Connect authorized customer data source; separate fills, positions, cash flows, self-reported outcomes and model pool metrics."
+    },
+    {
+      "id": "DIR-05",
+      "severity": "P1",
+      "finding": "No UX5-PRICING dedicated PR found in current open/closed search; fixed offers exist but S13.1-S13.3 full value evaluation/approval/customer acceptance loop is not evidenced.",
+      "action": "Implement internal value assessment and fixed-fee quote workflow; fees must remain service-based, not performance share."
+    },
+    {
+      "id": "DIR-06",
+      "severity": "P1",
+      "finding": "UAT ledger has design coverage only; runner currently PARTIAL/NOT_RUN for S00.1 only.",
+      "action": "Complete domain browser journeys and same-SHA evidence for all 89 flows/199 exception groups/60 modes/7 E2E."
+    },
+    {
+      "id": "DIR-07",
+      "severity": "P1",
+      "finding": "No current dedicated UX5-OPPORTUNITY PR found; current S06 classification requires semantic correction.",
+      "action": "Complete S01-S07 trigger, consent, dedupe, assignment, additional-demand qualification and mature cohort outcomes."
+    },
+    {
+      "id": "DIR-08",
+      "severity": "P1",
+      "finding": "Finance baseline has revenue/refund foundations, but formal expense/payables, cost source, bonus policy and close/reconciliation not verified as complete.",
+      "action": "Connect authoritative accounting evidence and close S15.1-S15.5 including expenses, costs, bonus, refunds."
+    }
+  ],
+  "workflow_evidence": {
+    "latest_dev_head_push_runs": "none returned for exact head query",
+    "pr174_to_pr182_general_checks": "specification/database verification passed; does not prove all product behavior",
+    "pr181_manual_browser_scope": "S00.1 only; positive/negative worklist read/filter; not domain E2E",
+    "pr182_targeted_local_tests": "123 Python M09; 17 Node partial recovery; 10 Node document reload; 46 cross-module tests as PR evidence; synthetic providers only"
+  },
+  "limits": [
+    "GitHub task manifest is not the live supervisor board; runtime_import_status is NOT_IMPORTED.",
+    "No VM/supervisor runtime inspection was performed; live worker assignment and task state are unknown.",
+    "No production provider, real customer data, real LegendFlow, bank, PSP or AML sandbox was accessed.",
+    "PR statuses and SHAs are a snapshot; refresh before dispatch or merge."
+  ]
+}
