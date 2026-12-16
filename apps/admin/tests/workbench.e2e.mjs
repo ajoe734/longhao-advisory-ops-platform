@@ -286,7 +286,7 @@ try {
         candidateGone = true;
         return route.fulfill({ json: candidate(2, "rejected", []), headers: { ETag: '"2"' } });
       });
-      await page.goto(origin + "/admin/?as=analyst_reviewer#/work");
+      await page.goto(origin + "/admin/?as=analyst-reviewer#/work");
       await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
       const longRow = page.locator('[id="research:c1"]');
       await longRow.waitFor();

@@ -1493,8 +1493,11 @@ test("X worklist return focuses the first visible row when the saved row no long
   let excluded = false;
   await mount(t, ["analyst_reviewer"], "/work", url => {
     if (url === "/work-items") {
+      // c1 stays in the response even once excluded — someone else moved it off this filter
+      // (status changed, not removed), so the row must disappear via the client-side
+      // `matching()` filter rather than the server simply omitting it.
       const c1 = { ...researchItem, status: excluded ? "waiting_person" : "ready_for_decision" };
-      return Response.json({ items: excluded ? [other] : [c1, other] });
+      return Response.json({ items: [c1, other] });
     }
     return Response.json({ code: "unavailable" }, { status: 404 });
   });
