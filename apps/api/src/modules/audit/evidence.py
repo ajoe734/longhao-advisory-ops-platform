@@ -82,6 +82,15 @@ class M14AuditEvidence:
             result = self.service.list_audit_events(
                 _context(actor), cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
             )
+            # Only a successful list_audit_events receipt authorizes use of its body.
+            status = getattr(result, "status", None)
+            if not isinstance(status, int) or (status != 200 and not 400 <= status < 600):
+                raise _invalid_page()
+            if status != 200:
+                raise PlatformError(
+                    status if status < 500 else 503, "AUDIT_EVIDENCE_UNAVAILABLE",
+                    retryable=status == 429 or status >= 500,
+                )
             batch = getattr(result, "data", None)
             if not _page_schema().is_valid(batch):
                 raise _invalid_page()
