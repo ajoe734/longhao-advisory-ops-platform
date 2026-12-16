@@ -46,6 +46,17 @@ export function AmlCaseList({ state, onSelect, onReload }: { state: ViewState<Pa
   );
 }
 
+// Even a same-version reread may have different permissions or previews.
+// A selection belongs to the exact detail response that the operator saw.
+function useEvidenceSelection(state: ViewState<AmlCaseInvestigation>) {
+  const [selection, select] = useState<{ snapshot: AmlCaseInvestigation; ids: string[] }>();
+  const snapshot = state.kind === "ready" ? state.value : undefined;
+  return [
+    snapshot && selection?.snapshot === snapshot ? selection.ids : [],
+    (ids: string[]) => select(snapshot ? { snapshot, ids } : undefined),
+  ] as const;
+}
+
 export function AmlCaseDetail({
   state,
   busy,
@@ -62,8 +73,8 @@ export function AmlCaseDetail({
   const [investigation, setInvestigation] = useState<InvestigationAction>("record_investigation");
   const [reason, setReason] = useState("");
   const [decisionReason, setDecisionReason] = useState("");
-  const [noteAssetId, setNoteAssetId] = useState<string[]>([]);
-  const [decisionEvidenceIds, setDecisionEvidenceIds] = useState<string[]>([]);
+  const [noteIds, setNoteIds] = useEvidenceSelection(state);
+  const [decisionEvidenceIds, setDecisionEvidenceIds] = useEvidenceSelection(state);
 
   if (state.kind === "loading") return <p role="status">案件載入中…</p>;
   if (state.kind === "denied") return <p role="alert">無權限檢視此資料，或資料不存在。</p>;
@@ -128,11 +139,14 @@ export function AmlCaseDetail({
       {(canAct || canDecide) && <p className="m04-restricted-banner">不可同一人完成受限例外製作與核定。</p>}
       {canAct && <form className="m04-decision-grid" onSubmit={(event) => {
         event.preventDefault();
-        if (!noteAssetId[0]) return;
-        onInvestigate(investigation, reason.trim(), noteAssetId[0]);
+        if (busy || !reason.trim() || !noteIds[0]) return;
+        onInvestigate(investigation, reason.trim(), noteIds[0]);
       }}>
         <label>調查動作
-          <select disabled={busy} value={investigation} onChange={(event) => setInvestigation(event.target.value as InvestigationAction)}>
+          <select disabled={busy} value={investigation} onChange={(event) => {
+            setInvestigation(event.target.value as InvestigationAction);
+            setNoteIds([]);
+          }}>
             <option value="record_investigation">記錄調查</option>
             <option value="request_edd">要求加強審查</option>
             <option value="escalate">移交主管</option>
@@ -140,8 +154,8 @@ export function AmlCaseDetail({
         </label>
         <label>調查或處置理由<input disabled={busy} maxLength={80} value={reason} onChange={(event) => setReason(event.target.value)} required /></label>
         <EvidenceSelection legend="本次調查引用的受限筆記" mode="single" disabled={busy}
-          candidates={candidates} selected={noteAssetId} onChange={setNoteAssetId} />
-        <button type="submit" disabled={busy || !reason.trim() || !noteAssetId[0]}>送出調查作業</button>
+          candidates={candidates} selected={noteIds} onChange={setNoteIds} />
+        <button type="submit" disabled={busy || !reason.trim() || !noteIds[0]}>送出調查作業</button>
       </form>}
       {canDecide && <div className="m04-stack">
         <label>核定或退回理由<input disabled={busy} maxLength={80} value={decisionReason} onChange={(event) => setDecisionReason(event.target.value)} /></label>

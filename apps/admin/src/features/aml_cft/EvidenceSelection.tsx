@@ -18,24 +18,36 @@ export interface EvidenceCandidate {
   detail: string;
 }
 
-// The server already scopes every asset id below to this case and the caller's
-// current read authority; nothing here is invented or fetched client-side.
-// Explicit, affirmative selection is still required so an officer or
-// supervisor judges source, purpose and current authorization before an
-// asset becomes the basis of a new case action or decision.
+const MAX_DECISION_EVIDENCE = 50; // AmlDecisionRequest.restricted_evidence_ids.maxItems
+
+// History alone does not establish current availability. M04 _case_detail
+// projects restricted previews only for references on this case.
+function availableEvidence(item: AmlCaseInvestigation) {
+  const cited = new Set(item.restricted_evidence_ids);
+  return new Set(item.evidence_previews
+    .filter(({ asset_id, text }) => typeof asset_id === "string" && asset_id.trim() && cited.has(asset_id)
+      && typeof text === "string" && text.trim())
+    .map(({ asset_id }) => asset_id));
+}
+
+export function canCite(item: AmlCaseInvestigation, ids: readonly string[]) {
+  const available = availableEvidence(item);
+  return ids.length > 0 && ids.length <= MAX_DECISION_EVIDENCE
+    && new Set(ids).size === ids.length && ids.every(id => available.has(id));
+}
+
 export function evidenceCandidates(item: AmlCaseInvestigation): EvidenceCandidate[] {
-  const seen = new Set<string>();
+  const available = availableEvidence(item);
   const candidates: EvidenceCandidate[] = [];
   const add = (candidate: EvidenceCandidate) => {
-    if (seen.has(candidate.asset_id)) return;
-    seen.add(candidate.asset_id);
+    if (!available.delete(candidate.asset_id)) return;
     candidates.push(candidate);
   };
   for (const row of item.screenings) {
     if (row.result_asset_id) add({
       asset_id: row.result_asset_id, source: "screening",
       label: `篩檢結果（${SCREENING_LABEL[row.result]}）`,
-      detail: `${row.provider || "合成篩檢"}・名單 ${row.list_version ?? "未提供"}・政策 ${row.policy_version}・${row.screened_at}`,
+      detail: `${row.provider || "來源未提供"}・名單 ${row.list_version ?? "未提供"}・政策 ${row.policy_version}・${row.screened_at}`,
     });
   }
   for (const row of item.actions) {
@@ -66,7 +78,7 @@ export function EvidenceSelection({
   }
   return (
     <fieldset className="m04-evidence-selection" disabled={disabled}>
-      <legend>{legend}</legend>
+      <legend>{legend}{mode === "multiple" && `（最多 ${MAX_DECISION_EVIDENCE} 筆）`}</legend>
       {candidates.map((candidate) => {
         const checked = selected.includes(candidate.asset_id);
         return (
@@ -76,13 +88,14 @@ export function EvidenceSelection({
               name={mode === "single" ? legend : undefined}
               value={candidate.asset_id}
               checked={checked}
+              disabled={disabled || (!checked && selected.length >= MAX_DECISION_EVIDENCE)}
               onChange={() => {
                 if (mode === "single") { onChange([candidate.asset_id]); return; }
                 onChange(checked ? selected.filter((assetId) => assetId !== candidate.asset_id) : [...selected, candidate.asset_id]);
               }}
             />
             {candidate.label}
-            <small>{candidate.detail}</small>
+            <small>證據 {candidate.asset_id}・{candidate.detail}</small>
           </label>
         );
       })}

@@ -20,14 +20,14 @@ const path = id => `/api/v1/aml/cases/${id}`;
 
 // Every synthetic case carries one screening-sourced candidate so forms have
 // a fixture-provided restricted asset to select; production code never
-// uploads one. Tests needing zero candidates override `screenings`.
+// uploads one. The reference and preview come from the same case GET.
 function baseCase(id, overrides = {}) {
   return {
     id, tenant_id: "tenant-1", version: 3, created_at: "2026-12-10T00:00:00Z", updated_at: "2026-12-10T00:00:00Z",
     allowed_actions: ["add_aml_case_action"], customer_id: "customer-1", application_id: "application-1",
     screening_ids: ["screening-1"], state: "under_review", risk_level: "standard", assignee_id: "officer",
-    restricted_evidence_ids: [], opened_at: "2026-12-10T00:00:00Z", next_review_due_at: null,
-    policy_status: "TBD", evidence_previews: [],
+    restricted_evidence_ids: ["evidence-1"], opened_at: "2026-12-10T00:00:00Z", next_review_due_at: null,
+    policy_status: "TBD", evidence_previews: [{ asset_id: "evidence-1", text: "合成比對結果" }],
     screenings: [{ id: "screening-1", provider: "合成篩檢", list_version: "list-v1", result: "possible_match",
       policy_version: "policy-v1", screened_at: "2026-12-10T00:00:00Z", result_asset_id: "evidence-1" }],
     third_party_payments: [], actions: [],
@@ -59,6 +59,7 @@ async function mount(t, respond, { caseId = "case-1", as = "officer" } = {}) {
   const supervisor = { key: "supervisor", roles: ["aml_supervisor"], label: "合成主管", group: "合成",
     actor_id: "supervisor", authorization: "synthetic-supervisor" };
   const requests = [];
+  t.after(() => assert.equal(requests.filter(r => r.url.startsWith("/internal/platform/world/assets")).length, 0));
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M04", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ items: [officer, supervisor] });
@@ -1171,9 +1172,9 @@ for (const review of [false, true]) {
     await delay(25);
   }
 
-  test(`worklist summary needs ownership before upload, review=${review}`, async t => {
+  test(`worklist summary needs ownership before evidence selection, review=${review}`, async t => {
     const ui = await open(t, n => n === 1 ? Response.json({ ...snapshot(original), tenant_id: undefined,
-      application_id: undefined, customer_id: undefined, screenings: [] }) : readCase(n), lost);
+      application_id: undefined, customer_id: undefined, screenings: [], restricted_evidence_ids: [], evidence_previews: [] }) : readCase(n), lost);
     assert.ok(ui.find("#aml-case-detail-title") && ui.button(action).disabled);
     ui.button(action).click();
     ui.button("重試").click();
