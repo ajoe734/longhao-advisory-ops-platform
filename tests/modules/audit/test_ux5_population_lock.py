@@ -67,7 +67,11 @@ class Source:
     def list_audit_events(self, context, *, cursor, limit, as_of, correlation_id):
         assert context.tenant_id == TENANT and context.purpose == "internal_audit"
         self.calls.append((cursor, limit, as_of, correlation_id))
-        rows = [dict(row, tenant_id=TENANT, version=1) for row in self.rows if not cursor or row["id"] > cursor]
+        rows = [
+            {"tenant_id": TENANT, "version": 1, "allowed_actions": [], "actor_type": "staff",
+             "created_at": row["occurred_at"], "updated_at": row["occurred_at"], **row}
+            for row in self.rows if not cursor or row["id"] > cursor
+        ]
         page = rows[:min(self.page_size, limit)]
         next_cursor = page[-1]["id"] if len(rows) > len(page) else None
         # Bound even a broken reader's retry loop during the pre-fix probe.

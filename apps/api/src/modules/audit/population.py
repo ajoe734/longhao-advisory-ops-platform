@@ -24,7 +24,7 @@ def approved_scope(plan: dict) -> dict:
     return scope
 
 
-def population(plan: dict, manifest: list[dict], covered: set[tuple[str, str]], proof: dict) -> dict:
+def verify_population(plan: dict, manifest: list[dict], covered: set[tuple[str, str]], proof: dict) -> dict:
     """Check an independent source declaration, never infer coverage from the page count."""
     scope = approved_scope(plan)
     expected = {
@@ -46,7 +46,7 @@ def population(plan: dict, manifest: list[dict], covered: set[tuple[str, str]], 
     if not counts["success"] or not counts["failed"]:
         raise PlatformError(409, "AUDIT_POPULATION_OUTCOME_GAP")
     return {
-        **expected, "source_version": proof["source_version"], "scope": scope, "manifest": manifest,
+        **expected, "complete": proof["complete"], "source_version": proof["source_version"], "scope": scope, "manifest": manifest,
         "outcome_counts": {outcome: counts[outcome] for outcome in OUTCOMES},
     }
 
@@ -70,7 +70,7 @@ def select(snapshot: dict, policy: dict | None) -> list[str]:
     return sorted((row["id"] for row in snapshot["manifest"]), key=rank)[:policy["size"]]
 
 
-def ready(plan: dict) -> bool:
+def selection_complete(plan: dict) -> bool:
     basis = plan.get("sampling")
     if not basis or not plan.get("population"):
         return False
@@ -79,8 +79,8 @@ def ready(plan: dict) -> bool:
     return bool(actual) and len(actual) == len(selected) and set(actual) == set(selected)
 
 
-def lock(plan: dict, current: dict, version: int) -> dict:
-    if not ready(plan):
+def lock_selection(plan: dict, current: dict, version: int) -> dict:
+    if not selection_complete(plan):
         raise PlatformError(409, "AUDIT_SELECTION_INCOMPLETE")
     basis = plan["sampling"]
     expected = select(current, plan["sampling_policy"])

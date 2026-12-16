@@ -3,15 +3,20 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
+from functools import lru_cache
 from itertools import islice
 from typing import Iterator
 from uuid import UUID
 
+import yaml
+from jsonschema import Draft202012Validator, FormatChecker
+
+from longhao_platform.contracts import ROOT
 from longhao_platform.synthetic_identities import PERSONAS, SYNTHETIC_TENANT_ID
 from longhao_platform.types import PlatformError, Principal, utc_now
 from modules.finance_control.domain import ActorContext, DomainError
 
-from .population import OUTCOMES, approved_scope, digest, population
+from .population import approved_scope, digest, verify_population
 
 AUDITOR = frozenset({"internal_auditor"})
 OWNER = frozenset({"control_remediation_owner"})
@@ -48,6 +53,16 @@ def _observable(row: dict, record: dict, actor: Principal) -> bool:
     )
 
 
+@lru_cache(maxsize=1)
+def _page_schema() -> Draft202012Validator:
+    # Validate the upstream contract, including fields omitted by the list projection.
+    components = yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
+    return Draft202012Validator(
+        {"$ref": "#/components/schemas/AuditEventPage", "components": components},
+        format_checker=FormatChecker(),
+    )
+
+
 def _invalid_page() -> PlatformError:
     return PlatformError(409, "AUDIT_POPULATION_INVALID_PAGE")
 
@@ -64,9 +79,13 @@ class M14AuditEvidence:
         if self.service is None:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True)
         try:
-            return self.service.list_audit_events(
+            result = self.service.list_audit_events(
                 _context(actor), cursor=cursor, limit=limit, as_of=as_of, correlation_id=correlation_id,
-            ).data
+            )
+            batch = getattr(result, "data", None)
+            if not _page_schema().is_valid(batch):
+                raise _invalid_page()
+            return batch
         except DomainError as error:
             raise PlatformError(error.status, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=error.retryable) from error
         except OSError as error:
@@ -77,33 +96,27 @@ class M14AuditEvidence:
         as_of = datetime.fromisoformat(plan["approval"]["at"])
         while True:
             batch = self._page(actor, cursor, 200, as_of, correlation_id)
-            try:
-                rows = batch["items"]
-                next_cursor = batch["next_cursor"]
-                if not isinstance(rows, list) or len(rows) > 200 or datetime.fromisoformat(batch["as_of"]) != as_of:
+            rows = batch["items"]
+            next_cursor = batch["next_cursor"]
+            if datetime.fromisoformat(batch["as_of"]) != as_of:
+                raise _invalid_page()
+            previous = cursor
+            for row in rows:
+                # M14's UUID cursor is exclusive. Check progress before filtering
+                # so even a loop through entirely hidden rows terminates.
+                identifier = row["id"]
+                if str(UUID(identifier)) != identifier or (previous is not None and identifier <= previous):
                     raise _invalid_page()
-                previous = cursor
-                for row in rows:
-                    # M14's UUID cursor is exclusive. Check progress before filtering
-                    # so even a loop through entirely hidden rows terminates.
-                    identifier = row["id"]
-                    if str(UUID(identifier)) != identifier or (previous is not None and identifier <= previous):
+                if datetime.fromisoformat(row["occurred_at"]) > as_of or type(row["version"]) is not int:
+                    raise _invalid_page()
+                previous = identifier
+            if next_cursor is not None and (not rows or next_cursor != previous):
+                raise _invalid_page()
+            for row in rows:
+                if _observable(row, plan, actor):
+                    if not row["action"]:
                         raise _invalid_page()
-                    previous = identifier
-                if next_cursor is not None and (not rows or next_cursor != previous):
-                    raise _invalid_page()
-                for row in rows:
-                    if _observable(row, plan, actor):
-                        occurred = row["occurred_at"]
-                        if (
-                            not occurred.endswith("Z") or datetime.fromisoformat(occurred) > as_of
-                            or row["outcome"] not in OUTCOMES or not row["action"]
-                            or type(row["version"]) is not int or row["version"] < 1
-                        ):
-                            raise _invalid_page()
-                        yield row
-            except (AttributeError, KeyError, TypeError, ValueError) as error:
-                raise _invalid_page() from error
+                    yield row
             if next_cursor is None:
                 return
             cursor = next_cursor
@@ -122,10 +135,7 @@ class M14AuditEvidence:
         covered = set()
         original = None
         for row in self._rows(actor, plan, None, correlation_id):
-            try:
-                snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
-            except KeyError as error:
-                raise _invalid_page() from error
+            snapshot = {field: row[field] for field in _SNAPSHOT_FIELDS}
             manifest.append({
                 "id": row["id"], "version": row["version"], "outcome": row["outcome"],
                 "source_sha256": digest(snapshot),
@@ -150,4 +160,4 @@ class M14AuditEvidence:
             raise PlatformError(error.status, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=error.retryable) from error
         except OSError as error:
             raise PlatformError(503, "AUDIT_EVIDENCE_UNAVAILABLE", retryable=True) from error
-        return original, population(plan, manifest, covered, proof)
+        return original, verify_population(plan, manifest, covered, proof)

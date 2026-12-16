@@ -9,7 +9,7 @@ from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
 from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory, wire_time
-from .population import CAPACITY, digest, lock, ready, select
+from .population import CAPACITY, digest, lock_selection, select, selection_complete
 
 PLAN = "audit_plan"
 CREATE = "create_audit_plan"
@@ -49,7 +49,7 @@ def _new_id(cmd: Command) -> str:
 
 
 def _plan_visibility(record: dict, actor: Principal) -> None:
-    if not _assigned(record, actor):
+    if not record or not _assigned(record, actor):
         raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
 
 
@@ -139,7 +139,7 @@ class AuditService:
             actions.append(APPROVE)
         if status == "fieldwork" and lead:
             actions.append(SAMPLE)
-            if ready(record):
+            if selection_complete(record):
                 actions.append(SEAL)
         if status in {"fieldwork", "evidence_ready"}:
             if lead and record["samples"]:
@@ -208,6 +208,8 @@ class AuditService:
 
     def _sample(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"fieldwork"})
+        if set(cmd.payload) != {"source_event_id", "selection_reason", "collection_minutes"}:
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         source_id = str(UUID(cmd.payload["source_event_id"]))
         if any(sample["source"]["id"] == source_id for sample in record["samples"]):
             raise PlatformError(409, "AUDIT_SAMPLE_EXISTS")
@@ -242,6 +244,8 @@ class AuditService:
 
     def _seal(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"fieldwork"})
+        if set(cmd.payload) != {"note"}:
+            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
         if not record["samples"]:
             raise PlatformError(409, "AUDIT_SAMPLE_REQUIRED")
         if not record.get("population"):
@@ -249,7 +253,7 @@ class AuditService:
         _, current = self.evidence.capture(actor, record, None, str(cmd.correlation_id))
         if current is None:
             raise PlatformError(409, "AUDIT_POPULATION_UNVERIFIED")
-        sample_lock = lock(record, current, cmd.expected_version + 1)
+        sample_lock = lock_selection(record, current, cmd.expected_version + 1)
         samples = record["samples"]
         ready = utc_now()
         duration = ready - datetime.fromisoformat(record["created_at"])
