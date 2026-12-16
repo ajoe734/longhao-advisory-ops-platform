@@ -227,6 +227,25 @@ test("loading, failed and denied reads clear the old applicability until a fresh
   assert.equal(summaryRows(ui.summary())[0], current);
 });
 
+test("an inconsistent document cannot claim another approval or offer a decision", async t => {
+  const ui = await mount(t, board(3, [first]));
+  for (const malformed of [
+    [{ ...first, service_scope: otherScope }, pending],
+    [{ ...first, document: "disclosure" }, pending],
+    [first, version(2, "approved")],
+    null,
+  ]) {
+    await ui.reload(board(4, malformed, decide));
+    const service = ui.find(".panel section");
+    assert.doesNotMatch(service.textContent, /現行合成適用版|合成契約修訂|尚無核准版本/);
+    assert.match(service.querySelector('[role="alert"]').textContent, /服務契約.*重新載入/);
+    assert.equal(service.querySelector("form"), null);
+  }
+  await ui.reload(board(4, [first, pending], decide));
+  checkVersion(summaryRows(ui.summary())[0], first, "合成核准");
+  assert.ok(ui.button("提交制度覆核"));
+});
+
 for (const [next, status] of [[pending, "待法遵覆核"], [returned, "退回補正"]]) {
   test(`closed contract summary keeps v1 applicable alongside v2 ${next.state}`, async t => {
     const submitted = next === pending;

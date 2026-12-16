@@ -17,8 +17,13 @@ function DocumentLine({ commands, board, line, actorId }: {
   commands: Commands<PolicyBoard>; board: PolicyBoard; line: PolicyLine; actorId?: string;
 }) {
   const { api } = commands;
-  // A returned revision remains in history even after its replacement is approved.
-  const current = line.versions.find(row => row.state === "approved");
+  const approved = Array.isArray(line.versions) && line.versions.filter(row => row?.state === "approved");
+  if (!approved || approved.length > 1 || line.versions.some(row =>
+    row?.service_scope !== line.service_scope || row.document !== line.document)) {
+    return <p role="alert">{documents[line.document]}的版本資料不完整或不一致，請重新載入。</p>;
+  }
+  const [current] = approved;
+  // Returned revisions stay in history. Only the latest can still need attention.
   const latest = line.versions.at(-1);
   const revision = latest?.state === "submitted" || latest?.state === "returned" ? latest : undefined;
   const subject = `${services[line.service_scope]}／${documents[line.document]}`;
