@@ -1,8 +1,10 @@
 """UX5-AML-DEV-3. Synthetic staff, evidence and provider. Real M04 commands."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
 import json
 from pathlib import Path
+from threading import Event
 from uuid import uuid4
 
 from jsonschema import Draft202012Validator, FormatChecker
@@ -196,7 +198,7 @@ def test_exact_document_separate_reviewer_and_no_implicit_clearance(flow, office
     assert flow.service.list_aml_check_statuses(sales).data["items"][0]["status"] == "pending"
     assert flow.service.get_business_clearance(company_acceptor, APPLICATION_A).data["decision"] == "pending"
     generic = flow.service.get_aml_case(officer, flow.case).data
-    assert "synthetic-proof" not in str(generic) and CONTENT not in json.dumps(generic, ensure_ascii=False)
+    assert "synthetic-proof" not in str(generic) and "合成申報" not in json.dumps(generic, ensure_ascii=False)
     history = flow.service.get_aml_filing(supervisor, flow.case)
     assert history.data["revisions"][0]["document"]["content"] == CONTENT
     assert history.data["revisions"][0]["receipt"] == result.data["receipt"]
@@ -388,7 +390,7 @@ def test_transaction_failure_before_dispatch_or_after_acceptance(flow, officer, 
 
 def test_events_keep_existing_schema_and_restricted_material_private(flow, officer):
     body = submit(flow.approved())
-    flow.command(officer, body, 3, "user-key-" + "x" * 119)
+    result = flow.command(officer, body, 3, "user-key-" + "x" * 119)
     flow.check(["accepted"], 4, 1, receipts=1)
     now = flow.repo.snapshot()
     schema = Path(__file__).resolve().parents[3] / "events/schemas/aml.case_changed.v1.schema.json"
@@ -398,5 +400,6 @@ def test_events_keep_existing_schema_and_restricted_material_private(flow, offic
         validator.validate(event.envelope())
     assert len({e.idempotency_key for e in events}) == 4
     exported = str([e.envelope() for e in events]) + str(now.audit_events)
+    assert result.data["submission_id"] not in exported
     for private in ("合成申報", "合成核決", EVIDENCE_2, "synthetic-proof", "user-key-", body["approval_sha256"]):
         assert private not in exported

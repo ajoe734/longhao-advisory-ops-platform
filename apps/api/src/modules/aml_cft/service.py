@@ -532,8 +532,9 @@ class AmlCftService:
             return self._filing_outcome(case, history[index], "record_aml_filing_receipt")
 
         # Race-safe even when lookup and the original response arrive simultaneously.
+        record_key = canonical_hash(["record_aml_filing_receipt", context.tenant_id, receipt.submission_id])
         confirmed = self._run_command(
-            context, "record_aml_filing_receipt", receipt.submission_id, asdict(receipt), correlation_id, record,
+            context, "record_aml_filing_receipt", record_key, asdict(receipt), correlation_id, record,
         )
         return replace(
             confirmed, etag=self._etag(confirmed.data["version"]),
