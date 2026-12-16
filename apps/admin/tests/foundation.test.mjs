@@ -1513,6 +1513,101 @@ test("X worklist return focuses the first visible row when the saved row no long
   assert.equal(find('[data-state="empty"]'), null);
 });
 
+test("worklist refresh never chases a row nobody actually focused after an explicit cancel", async t => {
+  const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };
+  const post = Promise.withResolvers();
+  const secondRead = Promise.withResolvers();
+  const writes = [], reads = [];
+  let row = received;
+  await mount(t, ["analyst-reviewer"], "/work", async (url, init) => {
+    if (url === "/work-items") {
+      reads.push(reads.length + 1);
+      if (reads.length === 2) await secondRead.promise;
+      const items = row === rejected ? [other]
+        : [{ ...researchItem, reason: row.state, status: "ready_for_decision" }, other];
+      return Response.json({ items });
+    }
+    if (init.method === "POST") {
+      writes.push([url, init.headers.get("If-Match")]);
+      await post.promise;
+      row = rejected;
+    }
+    return Response.json(row);
+  }, ["analyst_reviewer"]);
+  await until(() => find(".work-item"));
+  change(".worklist-controls select", "ready_for_decision");
+  find(".work-item > button").click();
+  await until(() => button("拒絕"));
+  window.confirm = () => true;
+  button("拒絕").click();
+  await until(() => document.body.textContent.includes("拒絕送出中"));
+  button("返回原工作清單").click();
+  await until(() => reads.length === 2);
+  // Nobody has focused anything yet: c1 (the saved return target) is still present, so the
+  // restore effect has no reason to redirect. A PageDown here means the user is scrolling the
+  // page on their own, before the restore ever lands.
+  document.body.dispatchEvent(new window.KeyboardEvent("keydown", { key: "PageDown", bubbles: true }));
+  secondRead.resolve();
+  await delay(30);
+  assert.equal(document.activeElement, document.body);
+  post.resolve();
+  await until(() => find("#research\\:c1") === null);
+  await delay(30);
+  // c1 disappearing on this later, unrelated refresh must not steal focus to c2 for a target
+  // the user never actually focused.
+  assert.equal(document.activeElement, document.body);
+  assert.ok(find("#research\\:c2"));
+  assert.deepEqual(writes, [["/research-candidates/c1/rejection", '"1"']]);
+});
+
+for (const trigger of ["Tab", "wheel"]) {
+  test("a row genuinely focused via Tab still redirects once a later refresh removes it, trigger=" + trigger, async t => {
+    const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };
+    const post = Promise.withResolvers();
+    const thirdRead = Promise.withResolvers();
+    const writes = [], reads = [];
+    let row = received;
+    await mount(t, ["analyst-reviewer"], "/work", async (url, init) => {
+      if (url === "/work-items") {
+        reads.push(reads.length + 1);
+        if (reads.length === 3) await thirdRead.promise;
+        const items = row === rejected ? [other]
+          : [{ ...researchItem, reason: row.state, status: "ready_for_decision" }, other];
+        return Response.json({ items });
+      }
+      if (init.method === "POST") {
+        writes.push([url, init.headers.get("If-Match")]);
+        await post.promise;
+        row = rejected;
+      }
+      return Response.json(row);
+    }, ["analyst_reviewer"]);
+    await until(() => find(".work-item"));
+    change(".worklist-controls select", "ready_for_decision");
+    find(".work-item > button").click();
+    await until(() => button("拒絕"));
+    window.confirm = () => true;
+    button("拒絕").click();
+    await until(() => document.body.textContent.includes("拒絕送出中"));
+    button("返回原工作清單").click();
+    // Ordinary return: the restore effect genuinely focuses c1 (no cancel yet).
+    await until(() => document.activeElement?.id === "research:c1");
+    post.resolve();
+    await until(() => reads.length === 3 && find('.work-layout[aria-busy="true"]'));
+    // Dispatch the cancel-shaped input first (a real Tab keypress, or a wheel scroll), then let
+    // focus actually land back on the same row's button — simulating where Tab really lands,
+    // or a deliberate wheel scroll followed by the user still choosing to focus this row.
+    if (trigger === "Tab") document.activeElement.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    else document.activeElement.dispatchEvent(new window.WheelEvent("wheel", { deltaY: 40, bubbles: true }));
+    find("#research\\:c1 h3 button").focus();
+    assert.equal(document.activeElement, find("#research\\:c1 h3 button"));
+    thirdRead.resolve();
+    await until(() => document.activeElement?.id === "research:c2");
+    assert.equal(find("#research\\:c1"), null);
+    assert.deepEqual(writes, [["/research-candidates/c1/rejection", '"1"']]);
+  });
+}
+
 for (const timing of ["committed", "late", "queue", "denied", "failed"]) {
   test("R lost rejection response " + timing, async t => {
     const post = Promise.withResolvers(), writes = [];

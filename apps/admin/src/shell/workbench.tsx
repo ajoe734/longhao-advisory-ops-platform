@@ -213,15 +213,26 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const [snapshot, setSnapshot] = useState<{ at: string; items: WorkItem[] }>();
   const [request, setRequest] = useState(0);
   const restoreConsumed = useRef(false);
-  // Tracks the work-item row the current return/refresh cycle intends to keep focused.
-  // Seeded from the saved return context; updated to whatever row the user focuses next,
-  // and cleared once focus moves outside the list (search, nav, …) so a later disappearance
-  // never steals focus back from somewhere the user chose deliberately.
-  const trackedRowId = useRef<string | null>(initialContext.focusId);
-  // Set whenever the user scrolls/pages/wheels while a fetch (initial or refresh) is in
-  // flight: they are already navigating on their own, so the redirect effect below must not
-  // pull focus back once that fetch lands. Reset at the start of every such cycle.
-  const suppressFocusRedirect = useRef(false);
+  // The work-item row that really holds focus: set only when focus actually enters a row
+  // (including the one the restore effect below focuses), never from a saved id alone, so a
+  // cancelled return leaves nothing to redirect later. Cleared once focus moves outside the
+  // list (search, nav, …) so a later disappearance never steals focus back from somewhere the
+  // user chose deliberately.
+  const trackedRowId = useRef<string | null>(null);
+  // Only called when a row that really had focus is gone, or once for an uncancelled return.
+  const focusNearestRow = () => {
+    // Stay where the user is reading: take the row that moved into the lost row's place,
+    // not the top of a long list that may be thousands of pixels off screen.
+    const rows = [...document.querySelectorAll<HTMLElement>(".workbench .work-item")];
+    const row = rows.find(item => item.getBoundingClientRect().top >= 0) ?? rows[rows.length - 1];
+    if (row) {
+      trackedRowId.current = row.id;
+      row.focus({ preventScroll: true });
+      return;
+    }
+    trackedRowId.current = null;
+    document.querySelector<HTMLElement>('.workbench [data-state="empty"] button')?.focus({ preventScroll: true });
+  };
   const reload = () => setRequest(value => value + 1);
   const { decisions } = useCandidateDecisions(reload);
 
@@ -256,11 +267,12 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
       // The saved row may be gone (filtered out, or resolved away while the user was reading
       // elsewhere) even though the rest of a long list kept its order and the old scroll
       // coordinate is still a meaningful reading position. Restore it regardless — the browser
-      // clamps to what a shorter page can actually scroll to — and let the redirect effect
-      // below hand focus to whatever row occupies that position when the exact row is
-      // missing, instead of snapping back to the top.
+      // clamps to what a shorter page can actually scroll to — and hand focus to whatever row
+      // occupies that position when the exact row is missing.
       window.scrollTo({ top: initialContext.scrollY, behavior: "auto" });
-      document.getElementById(initialContext.focusId)?.focus({ preventScroll: true });
+      const row = document.getElementById(initialContext.focusId);
+      if (row) row.focus({ preventScroll: true });
+      else focusNearestRow();
       return;
     }
 
@@ -291,51 +303,20 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     return () => window.removeEventListener("focusin", onFocusIn);
   }, []);
 
-  // Give every loading/refresh cycle its own chance to be cancelled: scrolling, paging or
-  // wheeling while a fetch is in flight means the user is already navigating on their own, so
-  // the redirect effect below must not pull focus back once that fetch lands.
-  const isLoadingOrRefreshing = state.kind === "loading" || (state.kind === "ready" && Boolean(state.refreshing));
-  useLayoutEffect(() => {
-    if (!isLoadingOrRefreshing) return;
-    suppressFocusRedirect.current = false;
-    const startY = window.scrollY;
-    const cancel = () => { suppressFocusRedirect.current = true; };
-    const onScroll = () => { if (window.scrollY !== startY) cancel(); };
-    const onKey = (event: KeyboardEvent) => {
-      if (["Tab", "ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) cancel();
-    };
-    const controller = new AbortController();
-    const options = { capture: true, passive: true, signal: controller.signal };
-    window.addEventListener("keydown", onKey, options);
-    window.addEventListener("wheel", cancel, options);
-    window.addEventListener("touchmove", cancel, options);
-    window.addEventListener("scroll", onScroll, options);
-    return () => controller.abort();
-  }, [isLoadingOrRefreshing]);
-
   // Returning to (or refreshing) the worklist can remove the row that currently holds
   // focus — the saved row never matched after a filter/status change, or a decision that
   // resolved after the user navigated back excluded it. The browser then drops focus to
   // <body>. Hand it to the first visible row, or the empty state's control if none remain,
-  // without touching focus the user has already moved elsewhere, the scroll position, or a
-  // cycle the user explicitly cancelled by scrolling/paging themselves.
+  // without touching focus the user has already moved elsewhere or the scroll position.
+  // trackedRowId only ever holds a row that genuinely had focus (never an unconfirmed saved
+  // id), so a cancelled return — which never focused anything — leaves nothing here to chase,
+  // no matter how many background refreshes land afterwards.
   useLayoutEffect(() => {
     if (state.kind !== "ready" || state.refreshing) return;
     if (document.activeElement !== document.body) return;
     const lost = trackedRowId.current;
     if (!lost || document.getElementById(lost)) return;
-    if (suppressFocusRedirect.current) { trackedRowId.current = null; return; }
-    // Stay where the user is reading: take the row that moved into the lost row's place,
-    // not the top of a long list that may be thousands of pixels off screen.
-    const rows = [...document.querySelectorAll<HTMLElement>(".workbench .work-item")];
-    const row = rows.find(item => item.getBoundingClientRect().top >= 0) ?? rows[rows.length - 1];
-    if (row) {
-      trackedRowId.current = row.id;
-      row.focus({ preventScroll: true });
-      return;
-    }
-    trackedRowId.current = null;
-    document.querySelector<HTMLElement>('.workbench [data-state="empty"] button')?.focus({ preventScroll: true });
+    focusNearestRow();
   });
 
   const update = (next: Filter, order: Sort, text: string) => {

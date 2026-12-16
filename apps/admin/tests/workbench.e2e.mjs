@@ -271,7 +271,104 @@ try {
         review_case_id: null, correlation_reference: null, safe_recovery: null,
       });
       let candidateGone = false;
+      const reads = [], writes = [];
       await page.route("**/api/v1/work-items", route => {
+        reads.push(route.request().headers()["authorization"]);
+        const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
+        const items = candidateGone ? others : [...others.slice(0, 20), workItem("c1", "ready_for_decision"), ...others.slice(20)];
+        return route.fulfill({ json: { items } });
+      });
+      const hold = Promise.withResolvers();
+      await page.route("**/api/v1/research-candidates/c1", route => {
+        const body = candidateGone ? candidate(2, "rejected", []) : candidate(1, "received", ["reject_research_candidate"]);
+        return route.fulfill({ json: body, headers: { ETag: `"${body.version}"` } });
+      });
+      await page.route("**/api/v1/research-candidates/c1/rejection", async route => {
+        const request = route.request();
+        writes.push({ actor: request.headers()["authorization"], ifMatch: request.headers()["if-match"],
+          idempotency: request.headers()["idempotency-key"] });
+        await hold.promise;
+        candidateGone = true;
+        return route.fulfill({ json: candidate(2, "rejected", []), headers: { ETag: '"2"' } });
+      });
+      await page.goto(origin + "/admin/?as=analyst-reviewer#/work");
+      await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
+      const longRow = page.locator('[id="research:c1"]');
+      await longRow.waitFor();
+      const opener = longRow.getByRole("button", { name: "開啟工作" });
+      await opener.click();
+      // Captured right after the click: Playwright's actionability check already scrolled
+      // row 21's button into view before dispatching it, and the click handler saves
+      // `window.scrollY` synchronously (before navigating away) — this is the same value
+      // preserveWorkListContext wrote to the return context.
+      const beforeLeaveScroll = await page.evaluate(() => window.scrollY);
+      assert.ok(beforeLeaveScroll > 1000, "a 31-row list should need real scroll to reach row 21: " + beforeLeaveScroll);
+      await page.waitForURL(/candidates\/c1$/);
+      const reject = page.getByRole("button", { name: "拒絕", exact: true });
+      await reject.waitFor();
+      page.once("dialog", dialog => dialog.accept());
+      await reject.click();
+      await page.getByText("拒絕送出中").waitFor();
+      await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+      await page.waitForURL(/#\/work$/);
+      await page.waitForFunction(() => document.activeElement?.id === "research:c1");
+      const savedScroll = await page.evaluate(() => window.scrollY);
+      // The restored scroll must match where the user actually left, not merely "some
+      // position below the top" — the saved coordinate is captured at the moment of leaving.
+      assert.ok(Math.abs(savedScroll - beforeLeaveScroll) < 2,
+        "return must restore the exact scroll position the user left at: " + JSON.stringify({ beforeLeaveScroll, savedScroll }));
+      hold.resolve();
+      await longRow.waitFor({ state: "detached" });
+      await page.waitForFunction(() => document.activeElement !== document.body
+        && Boolean(document.activeElement?.closest(".workbench")));
+      const after = await page.evaluate(() => {
+        const node = document.activeElement;
+        const rect = node.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight, scrollY: window.scrollY };
+      });
+      assert.ok(after.bottom > 0 && after.top < after.vh,
+        "the row that receives focus must be visible in the viewport: " + JSON.stringify(after));
+      assert.ok(Math.abs(after.scrollY - savedScroll) < 300,
+        "focus redirect must not jump the scroll position back to the top: " + JSON.stringify(after));
+      // The row that received focus must stay genuinely interactive: the next Tab should move
+      // on from it rather than falling back out to <body> or escaping the visible workbench.
+      await page.keyboard.press("Tab");
+      await page.waitForFunction(() => document.activeElement !== document.body);
+      assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest(".workbench"))),
+        "the next Tab after the focus redirect must stay inside the workbench");
+      assert.deepEqual(reads.every(actor => actor === "analyst-reviewer"), true, "every work-items read must carry the analyst-reviewer identity");
+      assert.equal(writes.length, 1, "exactly one rejection POST, never a silent resend");
+      assert.equal(writes[0].actor, "analyst-reviewer");
+      assert.equal(writes[0].ifMatch, '"1"');
+      assert.ok(writes[0].idempotency, "rejection POST must carry an idempotency key");
+      await screenshot("long-list-return-focus");
+      await page.unroute("**/api/v1/work-items");
+      await page.unroute("**/api/v1/research-candidates/c1");
+      await page.unroute("**/api/v1/research-candidates/c1/rejection");
+    }
+
+    // #1/#2: once an ordinary return has restored (or not yet restored) focus into a long
+    // list, a *later* background refresh — triggered after the user is back on #/work, not
+    // the initial restore itself — must not chase a row the user never actually focused, but
+    // must still redirect away from a row that genuinely had focus and then disappeared, even
+    // if the user pressed Tab or scrolled the wheel while that refresh was in flight.
+    for (const scenario of ["never-focused-cancel", "genuinely-focused-survives-tab"]) {
+      const candidate = (version, state, allowedActions) => ({
+        id: "c1", version, state, artifact_ref: { system: "synthetic", kind: "report", external_id: "report-c1" },
+        validation_failure_codes: [], evidence_bundle_refs: [{ system: "synthetic", external_id: "source-c1", kind: "report" }],
+        received_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", allowed_actions: allowedActions,
+      });
+      const workItem = (id, status) => ({
+        work_item_id: "research:" + id, work_type: "研究候選", workspace: "研究與決策",
+        title: "確認研究候選與來源版本", source: "Pantheon adapter", subject: "候選：" + id,
+        reason: "候選狀態：received", assignee: "未提供承辦人", assigned_to_other: null, due_at: null,
+        priority: "high", status, next_step: "查看候選證據並決定是否拒絕", open_path: "/research/candidates/" + id,
+        review_case_id: null, correlation_reference: null, safe_recovery: null,
+      });
+      let candidateGone = false;
+      const reads = [];
+      await page.route("**/api/v1/work-items", route => {
+        reads.push(route.request().headers()["authorization"]);
         const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
         const items = candidateGone ? others : [...others.slice(0, 20), workItem("c1", "ready_for_decision"), ...others.slice(20)];
         return route.fulfill({ json: { items } });
@@ -297,25 +394,53 @@ try {
       page.once("dialog", dialog => dialog.accept());
       await reject.click();
       await page.getByText("拒絕送出中").waitFor();
+      // Hold the return's own work-items read so the cancel/focus input lands before the
+      // restore has a chance to focus anything — this is what distinguishes both scenarios
+      // from the already-covered "ordinary return" above.
+      const returnRead = Promise.withResolvers();
+      await page.route("**/api/v1/work-items", async route => {
+        reads.push(route.request().headers()["authorization"]);
+        await returnRead.promise;
+        const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
+        const items = candidateGone ? others : [...others.slice(0, 20), workItem("c1", "ready_for_decision"), ...others.slice(20)];
+        return route.fulfill({ json: { items } });
+      }, { times: 1 });
+      const returning = page.waitForRequest("**/api/v1/work-items");
       await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
-      await page.waitForURL(/#\/work$/);
-      await page.waitForFunction(() => document.activeElement?.id === "research:c1");
-      const savedScroll = await page.evaluate(() => window.scrollY);
-      assert.ok(savedScroll > 1000, "a 31-row list should need real scroll to reach row 21: " + savedScroll);
+      await returning;
+      await page.locator(".worklist-state[aria-busy=true]").waitFor();
+      if (scenario === "never-focused-cancel") {
+        // The user scrolls on their own before the restore ever lands — nothing has been
+        // focused yet, so the saved row must not be chased once it later disappears.
+        await page.keyboard.press("PageDown");
+      }
+      returnRead.resolve();
+      if (scenario === "never-focused-cancel") {
+        await longRow.waitFor();
+        await delay(150);
+        assert.equal(await page.evaluate(() => document.activeElement === document.body), true,
+          "a cancelled return must leave focus on <body>, not snap into the restored row");
+      } else {
+        await page.waitForFunction(() => document.activeElement?.id === "research:c1");
+      }
       hold.resolve();
+      await page.locator('.work-layout[aria-busy="true"]').waitFor();
+      if (scenario === "genuinely-focused-survives-tab") {
+        // A Tab keypress while the refresh that will remove this very row is already in
+        // flight must not be treated as "give up" now that the row has genuinely been
+        // focused — the next visible row must still receive focus once c1 disappears.
+        await page.keyboard.press("Tab");
+      }
       await longRow.waitFor({ state: "detached" });
-      await page.waitForFunction(() => document.activeElement !== document.body
-        && Boolean(document.activeElement?.closest(".workbench")));
-      const after = await page.evaluate(() => {
-        const node = document.activeElement;
-        const rect = node.getBoundingClientRect();
-        return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight, scrollY: window.scrollY };
-      });
-      assert.ok(after.bottom > 0 && after.top < after.vh,
-        "the row that receives focus must be visible in the viewport: " + JSON.stringify(after));
-      assert.ok(Math.abs(after.scrollY - savedScroll) < 300,
-        "focus redirect must not jump the scroll position back to the top: " + JSON.stringify(after));
-      await screenshot("long-list-return-focus");
+      if (scenario === "never-focused-cancel") {
+        await delay(150);
+        assert.equal(await page.evaluate(() => document.activeElement === document.body), true,
+          "a row nobody ever focused must not be chased across a later background refresh");
+      } else {
+        await page.waitForFunction(() => document.activeElement !== document.body
+          && Boolean(document.activeElement?.closest(".workbench")));
+      }
+      await screenshot("return-refresh-" + scenario);
       await page.unroute("**/api/v1/work-items");
       await page.unroute("**/api/v1/research-candidates/c1");
       await page.unroute("**/api/v1/research-candidates/c1/rejection");
