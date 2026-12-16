@@ -292,10 +292,11 @@ async function verifyIdentity(session: PeopleSession, signal: AbortSignal, work?
   const mismatch = new PeopleError(403, "PEOPLE_IDENTITY", "無法核對目前身分，請重新登入。");
   if (!response.ok) throw mismatch;
   const roster: { tenant_id?: string; items: DevIdentity[] } = await response.json();
-  const matches = roster.items.filter(row => row.actor_id === actor || row.authorization === identity.authorization);
+  const matches = roster.items.filter(row => row.key === identity.key || row.actor_id === actor ||
+    row.authorization === identity.authorization);
   const current = matches[0];
   if (!actor || !identity.authorization || identity.actor_type !== "human" || matches.length !== 1 ||
-      current?.actor_type !== "human" || current.actor_id !== actor || current.authorization !== identity.authorization ||
+      current?.actor_type !== "human" || current.key !== identity.key || current.actor_id !== actor || current.authorization !== identity.authorization ||
       JSON.stringify([...current.roles].sort()) !== JSON.stringify([...identity.roles].sort())) throw mismatch;
 
   // Older rosters omit tenant_id. Only an authorized, non-empty, single-tenant
@@ -387,7 +388,9 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
 
   const lifetime = useRef<AbortController | null>(null);
   useLayoutEffect(() => {
-    const activate = () => { lifetime.current = new AbortController(); };
+    const activate = () => {
+      if (!lifetime.current || lifetime.current.signal.aborted) lifetime.current = new AbortController();
+    };
     const leave = () => {
       lifetime.current?.abort();
       for (const [resource, attempt] of slot.attempts) {
@@ -437,21 +440,14 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
   async function submit(intent: Intent, fields: FormData, message: string, before: string) {
     const { resource, revision, path } = target(intent);
     const signal = lifetime.current?.signal;
-    if (!signal || signal.aborted || slot.attempts.has(resource) || !slot.notify || sessions.get(fetcher) !== session) return;
+    if (result.kind !== "ready" || !signal || signal.aborted || slot.attempts.has(resource) ||
+        !slot.notify || sessions.get(fetcher) !== session) return;
     const attempt: Attempt = { intent, actor, revision, path, key: idempotencyKey("people"),
       body: JSON.stringify(intent.body), sent: new Date().toISOString(), state: "pending" };
     slot.attempts.set(resource, attempt);
     slot.notify(resource);
-    try {
-      await verifyIdentity(session, signal);
-    } catch (error) {
-      if (!signal.aborted) {
-        slot.attempts.delete(resource);
-        restrict(error);
-      }
-      return;
-    }
-    if (signal.aborted) return;
+    // Keep the authorized form, reservation and dispatch in one turn. A
+    // subsequent identity change detaches the response, never the reservation.
     try {
       const name = storageKey(session, route, resource);
       if (window.sessionStorage.getItem(name) !== null) throw new Error("Unresolved People command");
