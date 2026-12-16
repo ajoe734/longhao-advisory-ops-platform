@@ -12,8 +12,8 @@ from longhao_platform.types import Command, HandlerResult, PendingEvent, Platfor
 
 from .outcomes import ExecutionOutcome, evaluate_execution
 from .ports import (
-    ExecutionEvidencePort, ExecutionPurpose, ExecutionTarget,
-    ADVISOR, SUPERVISOR, MemberDecisionReference, MemberEligibilityPort, MemberInputPort, MemberPortfolioBinding, MemberService,
+    ADVISOR, SUPERVISOR, ExecutionEvidencePort, ExecutionPurpose, ExecutionTarget,
+    MemberDecisionReference, MemberEligibilityPort, MemberInputPort, MemberPortfolioBinding, MemberService,
 )
 
 MEMBER = "member"
@@ -373,7 +373,9 @@ class MemberPortfolioService:
             and row.published_at is not None and row.decision_at <= row.published_at <= datetime.now(timezone.utc)
         )
 
-    def _execution_context(self, principal: Principal, contract_id: UUID, decision_id: UUID) -> tuple[ExecutionTarget, int, dict]:
+    def _execution_context(
+        self, principal: Principal, contract_id: UUID, decision_id: UUID,
+    ) -> tuple[ExecutionTarget, int, dict]:
         service, version, state = self._record(principal, contract_id)
         binding = self._binding(principal.tenant_id, service, state)
         if (
@@ -381,6 +383,8 @@ class MemberPortfolioService:
             or REPORTING not in self._authorization(state)["scopes"]
             or self.eligibility.customer_for(binding.tenant_id, binding.member_id) != binding.customer_id
             or (self._member(principal) and principal.actor_id != binding.member_id)
+            or (self._staff(principal, ADVISOR) and not self._staff(principal, SUPERVISOR)
+                and not self.eligibility.advisor_is_authorized(binding.tenant_id, principal.actor_id))
         ):
             raise PlatformError(404, "MEMBER_WORKSPACE_NOT_FOUND")
         matches = [row for row in self._decisions(binding) if row.id == decision_id]
@@ -414,7 +418,7 @@ class MemberPortfolioService:
             "decision_id": str(row.id), "decided_at": wire_time(row.decision_at),
             "research_kind": row.research_kind,
             "report_version_id": str(row.report_version_id) if row.report_version_id else None,
-            "publication_id": str(row.publication_id) if row.publication_id else None,
+            "publication_id": str(row.publication_id) if row.publication_id and row.recipient_customer_id == row.customer_id else None,
             "adoption_status": outcome.adoption_status,
             "execution_status": outcome.execution_status,
         }

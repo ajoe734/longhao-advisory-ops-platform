@@ -381,3 +381,21 @@ def test_adoption_changes_neither_assert_nor_erase_verified_fills(case, validato
     assert (outcome.adoption_status, outcome.execution_status) == ("not_adopted", "unknown")
     assert outcome.verified_execution is True and outcome.current.net_profit_minor == 700
     assert case.snapshot() == before
+
+
+def test_current_advisor_qualification_required_even_when_assignment_remains(case):
+    before = case.snapshot()
+    case.service.eligibility.advisors = frozenset()
+    with pytest.raises(PlatformError, match="MEMBER_WORKSPACE_NOT_FOUND"):
+        case.read()
+    assert not case.provider.queries and case.snapshot() == before
+
+
+def test_no_underlying_statement_disclosure_for_period_outside_grant(case):
+    p = case.provider
+    before = case.snapshot()
+    old = p.grant.valid_from - timedelta(days=1)
+    p.rows = (replace(p.original, period=replace(p.original.period, start=old)),)
+    result = case.read()
+    assert result.revisions == () and result.unavailable == "invalid_source"
+    assert case.snapshot() == before

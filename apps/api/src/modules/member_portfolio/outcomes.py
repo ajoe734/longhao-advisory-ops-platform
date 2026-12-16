@@ -91,10 +91,11 @@ def _period_result(period: PeriodFacts | None, fills: tuple[MemberFill, ...],
 
 
 def _history(access: ExecutionAccess, rows: tuple[ExecutionRevision, ...],
-             earliest: datetime, now: datetime) -> tuple[AssessedRevision, ...]:
+             authorized_at: datetime, now: datetime) -> tuple[AssessedRevision, ...]:
     """Reject incomplete or conflicting chains instead of falling back to a favorable row."""
     if not rows or len(rows) != access.head_version or rows[-1].evidence_sha256 != access.head_sha256:
         return ()
+    earliest = max(authorized_at, access.target.decision.published_at)
     results = []
     seen = set()
     previous = None
@@ -109,16 +110,21 @@ def _history(access: ExecutionAccess, rows: tuple[ExecutionRevision, ...],
             or row.evidence_sha256 in seen
             or row.previous_sha256 != (previous.evidence_sha256 if previous else None)
             or not _aware(row.observed_at) or not earliest <= row.observed_at <= now
-            or (previous and (previous.observed_at > row.observed_at or not row.correction_reason
+            or (previous and (previous.observed_at > row.observed_at or not isinstance(row.correction_reason, str)
                               or not row.correction_reason.strip()))
         ):
+            return ()
+        # Incomplete facts may be inspected, but evidence predating the
+        # current permission must not even be included in the history.
+        if row.period and any(_aware(at) and at < authorized_at for at in (row.period.start, row.period.end)):
             return ()
         seen.add(row.evidence_sha256)
         by_id = {}
         for fill in row.fills:
             if (not isinstance(fill.id, UUID) or not _aware(fill.executed_at)
-                    or not earliest <= fill.executed_at <= row.observed_at
-                    or by_id.setdefault(fill.id, fill) != fill):
+                    or not earliest <= fill.executed_at <= row.observed_at):
+                return ()
+            if by_id.setdefault(fill.id, fill) != fill:
                 return ()
         cancelled = set(row.cancelled_fill_ids)
         if not prior_ids <= by_id.keys() or not cancellations <= cancelled <= by_id.keys():
@@ -159,6 +165,8 @@ def evaluate_execution(target: ExecutionTarget, reports: list[dict], *, reader_i
             )
     if provider is None:
         return replace(outcome, unavailable="no_provider")
+    if not _aware(authorized_at) or not _aware(decision.published_at):
+        return replace(outcome, unavailable="access_denied")
     try:
         access = provider.access(target, reader_id, purpose)
         if not _allowed(access, target, reader_id, purpose, datetime.now(timezone.utc)):
@@ -171,8 +179,7 @@ def evaluate_execution(target: ExecutionTarget, reports: list[dict], *, reader_i
     now = datetime.now(timezone.utc)
     if current != access or not _allowed(current, target, reader_id, purpose, now):
         return replace(outcome, unavailable="access_denied")
-    earliest = max(access.valid_from, authorized_at, decision.published_at)
-    history = _history(access, rows, earliest, now)
+    history = _history(access, rows, max(access.valid_from, authorized_at), now)
     if not history:
         return replace(outcome, unavailable="invalid_source" if rows else "no_source")
     return replace(outcome, access=access, revisions=history)
