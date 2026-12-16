@@ -14,6 +14,7 @@ from longhao_platform.types import Command, PlatformError
 from modules.audit.evidence import M14AuditEvidence
 from modules.audit.population import select
 from modules.audit.service import APPROVE, CREATE, PLAN, SAMPLE, SEAL, AuditService, digest
+from modules.finance_control.service import ServiceResponse
 
 LEAD = PERSONAS_BY_KEY["internal-auditor"].principal()
 REVIEWER = PERSONAS_BY_KEY["audit-reviewer"].principal()
@@ -84,7 +85,7 @@ class Source:
                 next_cursor = event(2)["id"]
             if self.fault == "duplicate":
                 page.insert(0, dict(page[0]))
-        return SimpleNamespace(data={
+        return ServiceResponse(data={
             "items": page, "next_cursor": next_cursor, "total_estimate": len(rows),
             "as_of": as_of.isoformat().replace("+00:00", "Z"),
         })
@@ -150,6 +151,33 @@ def test_bad_continuation_blocks_capture_without_mutation(fault):
         plan.sample(selected()[0])
     assert plan.effects() == before
     assert len(plan.source.calls) <= 3
+
+
+@pytest.mark.parametrize("stage", ["list", "sample", "seal"])
+@pytest.mark.parametrize("status", [403, 503])
+def test_failed_page_with_intact_body_is_never_evidence(monkeypatch, stage, status):
+    plan = Plan()
+    if stage == "seal":
+        for version, source_id in enumerate(selected(), 2):
+            plan.sample(source_id, version)
+    provider = plan.source.list_audit_events
+
+    def failed_page(*args, **kwargs):
+        result = provider(*args, **kwargs)
+        # Simulate an unsuccessful read carrying the previous, valid page body.
+        return replace(result, status=status) if kwargs["cursor"] else result
+
+    monkeypatch.setattr(plan.source, "list_audit_events", failed_page)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_EVIDENCE_UNAVAILABLE") as exc:
+        if stage == "list":
+            plan.service.list_sources(LEAD, PLAN_ID, None, 20, "synthetic")
+        elif stage == "sample":
+            plan.sample(selected()[0])
+        else:
+            plan.seal()
+    assert exc.value.status == status and exc.value.retryable == (status == 503)
+    assert plan.effects() == before
 
 
 @pytest.mark.parametrize("fault", ["duplicate", "repeat", "cycle"])
