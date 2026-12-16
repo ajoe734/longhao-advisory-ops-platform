@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import sys
+from datetime import datetime, timezone
 
 import uvicorn
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.http import create_app
-from longhao_platform.synthetic_seed import Seeder, seed_app
+from longhao_platform.synthetic_seed import Seeder, iso, seed_app
 from longhao_platform.synthetic_world import existing_world
 from modules.legendflow_delivery.ports import SendOutcome
 
@@ -33,10 +34,17 @@ def main() -> None:
             assigned = seeder.call("service-supervisor", "POST", f"{route}/assignment", {
                 "assignee_id": seeder.actor("service-agent"), "reason_code": "synthetic_browser_test",
             }, etag=receipt.etag)
+            seeder.call("service-agent", "POST", f"{route}/interactions", {
+                "channel": "email", "direction": "outbound", "occurred_at": iso(datetime.now(timezone.utc)),
+                "content_asset_id": notice.asset_id, "summary": "合成回覆完成",
+            }, etag=assigned.etag)
+            # The interaction response's ETag is the interaction's own version, not the
+            # case's -- refetch the case to resolve it with its real current version.
+            current = seeder.call("service-agent", "GET", route)
             seeder.call("service-agent", "POST", f"{route}/resolution", {
                 "resolution_code": "answered", "resolution_summary": "合成回覆完成",
                 "customer_notice_evidence_id": notice.asset_id,
-            }, etag=assigned.etag)
+            }, etag=current.etag)
 
     uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[1]), log_config=None)
 

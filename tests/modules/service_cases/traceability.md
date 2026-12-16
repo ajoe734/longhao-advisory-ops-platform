@@ -252,3 +252,26 @@ database verification）於 2026-12-15T16:48:48Z 完成，結果 `30 passed, 11 
 - 未變更 `api/openapi.yaml`／`events/schemas/*`／`database/migrations/*`；`consumer.py` 新增建構子參數為向下相容的可選參數（預設 `None`），`plugin.py`（write_scope 外）現有呼叫不受影響。
 - 五審 #1（已於 `350a6c1`／`2e4f053` 收斂）、#2（`billing→finance/invoice_copy_only` 子項）、#4（write_scope 外阻擋）、#5、#6 維持前述已記錄之未解原因，本輪未動；殘留 11 項 `test_manual_scenarios.py` setup error 的 write_scope 擴充或 FOUNDATION 種子修復待 Supervisor 核定，本輪未重複處理。
 - 未跑 PG、真實 finance_control／messaging provider、完整瀏覽器驗收；外部接線、成本與日程仍由 UX5-SERVICE 原卡續接。
+
+## UX5-SERVICE-DEV：`apps/admin/tests/serve-workbench.py` 直接收斂殘留 11 項 setup error（候選 `7fe94f4` → 本輪）
+
+Supervisor 核定將 `apps/admin/tests/serve-workbench.py` 納入本卡 `write_scopes`（單檔交接），
+解除上一輪記錄之「write_scope 外阻擋」。本輪在根因所在的共用種子檔直接修法，取代
+`test_scenario_fixture.py` 原本只在自身範圍內用 `unittest.mock.patch.object(Seeder, "call", ...)`
+包一層的權宜收斂；因兩個既有測試檔（`test_scenario_fixture.py`、`test_manual_scenarios.py`）
+的 fixture 都經由 `run_windows.build_fixture()` 呼叫同一顆 `serve-workbench.py` 做種子，於根因處
+修正可一次解除兩檔的 setup error，無需再個別替 `test_manual_scenarios.py` 擴充 write_scope。
+
+| Finding | 已修復 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- | --- |
+| 共用合成種子 `serve-workbench.py` 對每個案件結案時，直接引用同一顆預先建立的 `notice` 資產當 `customer_notice_evidence_id`，從未對該案件記一筆真實 outbound 互動——正是 `_notice_evidence_block`（五審 #1 收斂後）要擋下的「憑空引用無關資產」樣式，導致 `POST .../resolution` 回 409 `customer_notice_mismatch`，兩個共用此種子的測試檔 fixture setup 全部失敗 | 是 | `apps/admin/tests/serve-workbench.py` `main()`：在呼叫 `/resolution` 之前，先以 `service-agent` 對同一案件 `POST {route}/interactions`（`direction=outbound`，`content_asset_id=notice.asset_id`）留下真實紀錄；因該回應的 ETag 是新建互動自己的版本（固定為 1）而非案件版本，另外 `GET {route}` 取得案件更新後的版本，才用該 ETag 送 `/resolution`。`tests/e2e/ux4_uat/windows/test_scenario_fixture.py`：移除整段 `_log_outbound_notice_before_resolution`／`patch.object(Seeder, "call", ...)` 包裝（根因已在共用檔修正，不再需要測試自建的權宜攔截），`desktop` fixture 直接呼叫 `build_fixture("replay")`；對應更新 `test_workbench_seeds_resolve_by_citing_a_real_outbound_contact` 的 docstring 描述新機制位置 | 修前（候選 `7fe94f4`，含上一輪 `test_scenario_fixture.py` 的攔截包裝）：`PYTHONPATH=.:apps/api/src python3 -m pytest tests/e2e/ux4_uat -q` → **30 passed, 11 errors**（全部在 `test_manual_scenarios.py`，與先前兩輪 CI/本機重現一致）。修後：同指令 → **41 passed, 0 errors**（`test_manual_scenarios.py` 與 `test_scenario_fixture.py` 皆零 setup error；`test_scenario_fixture.py` 原本攔截測的 `test_workbench_seeds_resolve_by_citing_a_real_outbound_contact` 仍斷言案件 `state=="resolved"` 且恰有一筆 `outbound` 互動，改用共用檔真實產生的互動後繼續通過） | `PYTHONPATH=.:apps/api/src python3 -m pytest tests/e2e/ux4_uat -q` → exit 0，**41 passed**（77 subtests passed）；`PYTHONPATH=apps/api/src:. python3 -B -m pytest -p no:cacheprovider tests/modules/service_cases qa/test_ux_v4_service.py qa/test_ui_registry.py tests/e2e/ux4_uat -q` → exit 0，**150 passed**（109 既有單元/契約測試 + 41 e2e，無任何 error/failure，含 77 subtests）；`node --test tests/modules/service_cases/ux5-closure-evidence.test.mjs` → **18 passed**，未變動；`cd apps/admin && npm run build`（`tsc -b && vite build`）：通過（僅既有 chunk-size 警告）；`node --test tests/*.test.mjs`（於 `apps/admin`） → **106 passed**，無回歸（本 worktree 需先 `npm run build` 產生 `dist/index.html`，`foundation.test.mjs` 等測試才能掛載，純因全新 isolated worktree 缺建置產物，未違反 VM 限制）；`git diff --check` 無空白字元錯誤 | 未變更 `api/openapi.yaml`／`events/schemas/*`／`database/migrations/*`；本輪只動 `serve-workbench.py`（新增 import `datetime`/`timezone`、`iso`，main() 內插入一次互動與一次 GET）與 `test_scenario_fixture.py`（移除攔截包裝），未改動任何生產業務邏輯；五審 #2（`invoice_copy_only` 子項）／#4（production `plugin.py` 接線）／#5／#6 維持前述已記錄之未解原因與範圍，本輪未動 |
+
+### 本輪整體回歸
+
+- `PYTHONPATH=apps/api/src:. python3 -B -m pytest -p no:cacheprovider tests/modules/service_cases qa/test_ux_v4_service.py qa/test_ui_registry.py tests/e2e/ux4_uat -q`：exit 0，**150 passed, 1 warning, 77 subtests passed**（0 errors，11 項殘留 setup error 本輪全部消除）。
+- `node --test tests/modules/service_cases/ux5-closure-evidence.test.mjs`：exit 0，**18 passed**，未變動。
+- `node --test tests/*.test.mjs`（`apps/admin`）：exit 0，**106 passed**，無回歸。
+- `cd apps/admin && npm run build`：通過（僅既有 chunk-size 警告）。
+- `git diff --check`：無空白字元錯誤。
+- 未變更任何公開契約或 migration。此前待 Supervisor 核定之「擴充 write_scope 納入 `test_manual_scenarios.py` 或由 FOUNDATION 補種子」事項已由「擴充 write_scope 納入 `serve-workbench.py` 本身、owner 直接在根因修正」解決，不再需要個別處理 `test_manual_scenarios.py`。
+- 五審 #2（`invoice_copy_only` 子項）、#4（production `plugin.py` 接線）、#5、#6 維持前述已記錄之未解原因，本輪未動；未跑 PG、真實 finance_control／messaging provider、完整瀏覽器驗收；外部接線、成本與日程仍由 UX5-SERVICE 原卡續接。
