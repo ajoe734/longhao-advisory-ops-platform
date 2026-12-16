@@ -135,6 +135,11 @@ def _assess(state: dict, original: Original, actor_id: str) -> None:
         executed = state["plans"][state["processed_revision"] - 1]["material"]
         if any(executed[key] != material[key] for key in ("origin", "scope_evidence", "items")):
             raise PlatformError(409, "PRIVACY_PROCESSED_SCOPE_CHANGED")
+        for operation in state["operations"]:
+            if operation["status"] == "returned":
+                prior = state["plans"][operation["target"]["revision"] - 1]["material"]
+                if all(prior[key] == material[key] for key in ("channel_id", "reply_sha256")):
+                    raise PlatformError(409, "PRIVACY_REPLY_UNCHANGED")
     revision = len(state["plans"]) + 1
     state["plans"].append({
         "revision": revision, "digest": _digest({"revision": revision, **material}),
@@ -178,9 +183,8 @@ def _dispatch(state: dict, original: Original, action: str) -> None:
         raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
     state["processed_revision"] = plan["revision"]
     for item in plan["material"]["items"]:
-        if item["action"] == "retain":
-            continue
-        operations.append(_operation(plan, item["action"], item=item))
+        if item["action"] != "retain":
+            operations.append(_operation(plan, item["action"], item=item))
         if item["action"] == "stop_use":
             operations.append(_operation(plan, "reassess_services", item=item))
         for copy_id in item["copy_ids"]:
@@ -200,11 +204,15 @@ def _observe(operation: dict, original: Original, receipts: PrivacyReceipts, now
         if (receipt.tenant_id, receipt.request_id, receipt.operation_id) != key:
             raise PlatformError(409, "PRIVACY_RECEIPT_MISMATCH")
         status = receipt.status
-        terminal = ("sent", "delivered", "returned") if operation["kind"] == "secure_reply" else ("confirmed", "failed")
-        if status not in ("pending", "unknown", *terminal) or (
-                status in terminal and not isinstance(receipt.evidence_id, UUID)):
+        evidenced = ("sent", "delivered", "returned") if operation["kind"] == "secure_reply" else ("confirmed", "failed")
+        if status not in ("pending", "unknown", *evidenced) or (
+                status in evidenced and not isinstance(receipt.evidence_id, UUID)):
             raise PlatformError(409, "PRIVACY_RECEIPT_INVALID")
-        observation.update(observed_at=_time(receipt.observed_at),
+        observed_at = _time(receipt.observed_at)
+        previous = next((o for o in reversed(operation["observations"]) if "observed_at" in o), None)
+        if previous and receipt.observed_at < datetime.fromisoformat(previous["observed_at"]):
+            raise PlatformError(409, "PRIVACY_RECEIPT_STALE")
+        observation.update(observed_at=observed_at,
                            evidence_id=str(receipt.evidence_id) if receipt.evidence_id else None)
         if status == "confirmed" and operation["kind"] == "append_version":
             if not isinstance(receipt.new_version_id, UUID) or str(receipt.new_version_id) == operation["version_id"]:
@@ -270,11 +278,11 @@ def _transition(state: dict | None, original: Original, command: Command, actor:
 
 def _customer_result(state: dict) -> dict:
     """Closed vocabulary only. No raw source values, links, holds or receipt text."""
-    items = state["plans"][-1]["material"]["items"]
+    items = [item for item in state["plans"][-1]["material"]["items"] if item["category"] != "restricted"]
+    limited = not items or any(i["action"] in ("retain", "deletion_preview") for i in items)
     return {
-        "outcome": "limited" if any(i["action"] in ("retain", "deletion_preview") for i in items) else "processed",
-        "items": [{"category": i["category"], "action": i["action"], "reason": i["reason"]}
-                  for i in items if i["category"] != "restricted"],
+        "outcome": "limited" if limited else "processed",
+        "items": [{"category": i["category"], "action": i["action"], "reason": i["reason"]} for i in items],
     }
 
 
@@ -319,7 +327,7 @@ class PrivacyRequests:
             scoped = replace(actor, roles=actor.roles | {_SCOPED})
             result = self.bus.execute(command, scoped)
             if result.replayed:
-                self._original(actor, command.aggregate_id, action)
+                self._read(actor, command.aggregate_id, action)
             return result
         except PlatformError as exc:
             if exc.status == 403 and exc.code in ("PRIVACY_ACCESS_DENIED", "PRIVACY_INDEPENDENT_APPROVAL_REQUIRED"):
