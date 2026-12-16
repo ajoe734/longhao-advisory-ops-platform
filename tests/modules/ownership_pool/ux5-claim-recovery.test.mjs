@@ -255,6 +255,8 @@ test("no response, lookup failure, denial, ambiguous rejection and mismatched re
   const mutations = [
     () => { throw new Error("lookup offline"); }, () => ({ kind: "unknown" }),
     r => ({ kind: "rejected", command: r.command, status: 409, code: "idempotency_conflict" }),
+    r => ({ kind: "rejected", command: r.command, status: 409, code: "stale_version" }),
+    r => ({ kind: "rejected", command: r.command, status: 422, code: {} }),
     r => ({ kind: "rejected", command: r.command, status: 503, code: "unavailable" }),
     r => ({ kind: "rejected", command: { ...r.command, key: "wrong" }, status: 422, code: "validation_failed" }),
     r => ({ ...r, status: 202 }), r => ({ ...r, command: undefined }),
@@ -299,7 +301,7 @@ test("logout, revoked grant, different identity selector, actor or tenant cannot
     assert.deepEqual(await open().recover(), denied);
   }
   assert.deepEqual(reads, []);
-  for (const current of [actor, tenant]) {
+  for (const current of [actor, tenant, { ...source, key: "different" }]) {
     ports.authorize = () => current;
     const other = open({ ...entry, tenant_id: current.tenant_id }, current);
     assert.deepEqual(await other.recover(), { kind: "idle" });
