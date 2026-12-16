@@ -1,0 +1,459 @@
+{
+  "schema": "longhao-progress-acceptance-review/1",
+  "snapshot_at": "2026-12-16T20:36:13+08:00",
+  "repository": "ajoe734/longhao-advisory-ops-platform",
+  "dev_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+  "scope": "Read-only static source, PR metadata, CI raw logs, artifact metadata and git genealogy; no product/worker/runtime mutation and no local product test execution.",
+  "existing_review_pr": {
+    "number": 184,
+    "head": "8c1e83a796733238632fd328722d18f6a54deed8"
+  },
+  "native_task_state": {
+    "manifest_version": "2026-12-15.1",
+    "manifest_status": "NOT_IMPORTED",
+    "manifest_status_meaning": "This 2026-12-15 planning delivery did not import its payload.",
+    "current_live_status": "NOT_OBSERVED",
+    "do_not_infer": "No assertion that current supervisor is stopped or that UX5 tasks have not been assigned.",
+    "seed_source": "tools/development-orchestrator/config/project-tasks.json",
+    "seed_task_count": 14,
+    "seed_not_ux5_manifest": true,
+    "cli_and_seed_changed_since_pr132": false
+  },
+  "dev_exact_sha_actions": {
+    "total_count": 0,
+    "workflow_runs": []
+  },
+  "ci": [
+    {
+      "pr": 173,
+      "run_id": 49734676651,
+      "job_id": 153208786970,
+      "job": "contracts-and-documentation",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49734676651/job/153208786970",
+      "candidate": "b1ea997de28e76b2f3874da415958922b5bca920",
+      "actual_checkout": "63f204fb2f83337f94cb76af01ceae68f1aa5ac1",
+      "checkout_type": "GitHub PR test merge",
+      "merge_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "conclusion": "success",
+      "pytest": {
+        "mocks": 8,
+        "ux4": 40,
+        "qa": 270,
+        "module_directories": 837,
+        "total_top_level_executions": 1155,
+        "ux4_subtests_separate": 77,
+        "skipped": 17
+      },
+      "skip_detail": "M01 App/DOM cases skip when jsdom unavailable; npm install occurs after module pytest.",
+      "log_excerpts": [
+        {
+          "line": 267,
+          "text": "2026-12-16T06:30:49.4001322Z 63f204fb2f83337f94cb76af01ceae68f1aa5ac1"
+        },
+        {
+          "line": 526,
+          "text": "2026-12-16T06:31:13.0892728Z 8 passed in 2.45s"
+        },
+        {
+          "line": 549,
+          "text": "2026-12-16T06:32:28.3026654Z 40 passed, 2 warnings, 77 subtests passed in 74.76s (0:01:14)"
+        },
+        {
+          "line": 575,
+          "text": "2026-12-16T06:40:46.0904086Z 270 passed, 2 warnings in 496.80s (0:08:16)"
+        },
+        {
+          "line": 692,
+          "text": "2026-12-16T06:42:12.6815619Z 56 passed, 17 skipped, 2 warnings in 5.16s"
+        }
+      ]
+    },
+    {
+      "pr": 166,
+      "run_id": 49731589913,
+      "job_id": 153198728820,
+      "job": "contracts-and-documentation",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49731589913/job/153198728820",
+      "candidate": "14d15144d2fbf1471bca5d3368e09c57e43a3b9a",
+      "actual_checkout": "e01d798b75f75dac8b42b2ed7bc5487ca42f37ad",
+      "checkout_type": "GitHub PR test merge",
+      "merge_sha": "1d44f8f9423c5c5f003614dc6d8cfc516c520003",
+      "conclusion": "success",
+      "pytest": {
+        "total_top_level_executions": 1155,
+        "skipped": 17
+      },
+      "limitation": "No workbench.e2e.mjs or Windows full foundation evidence established by this job.",
+      "log_excerpts": [
+        {
+          "line": 266,
+          "text": "2026-12-16T06:10:47.7220508Z e01d798b75f75dac8b42b2ed7bc5487ca42f37ad"
+        },
+        {
+          "line": 691,
+          "text": "2026-12-16T06:22:05.7400163Z 56 passed, 17 skipped, 2 warnings in 5.02s"
+        }
+      ]
+    },
+    {
+      "pr": 181,
+      "run_id": 49786201894,
+      "job_id": 153381816054,
+      "job": "ux5-uat",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49786201894/job/153381816054",
+      "candidate": "f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b",
+      "actual_checkout": "f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b",
+      "checkout_type": "exact PR candidate",
+      "conclusion": "success",
+      "pytest_runner": 59,
+      "node_dom": 822,
+      "node_dom_skipped": 0,
+      "product_route": "/admin/?as=service-agent#/work",
+      "provider_mode": "synthetic",
+      "persistence_mode": "memory",
+      "browser": "Chrome (headless)",
+      "positive_widths": [
+        1280,
+        1440,
+        1600
+      ],
+      "height": 900,
+      "registered_probe": "browser.mjs::workbench",
+      "registered_case": "S00.1",
+      "coverage": "PARTIAL",
+      "acceptance": "NOT_RUN",
+      "positive": {
+        "PASS": 1,
+        "FAIL": 0,
+        "BLOCKED": 0,
+        "NOT_RUN": 354
+      },
+      "negative": {
+        "PASS": 0,
+        "FAIL": 1,
+        "BLOCKED": 0,
+        "NOT_RUN": 354,
+        "reason": "completed-count"
+      },
+      "partial_case_warning": "The one PASS is workbench_smoke only. It is not full S00.1 acceptance and cannot form a 1/355 product completion percentage.",
+      "positive_receipt_sha256": "cb034f544656923e41186d2807288f8b805d3bf09b01a6f06350f6a2d39c1192",
+      "negative_receipt_sha256": "91db1b6c28cfd3a6ccca91794fa4e77615b88f9f12d3dcba66708b5b2427a367",
+      "log_excerpts": [
+        {
+          "line": 150,
+          "text": "2026-12-16T11:29:44.9450985Z expected=f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b"
+        },
+        {
+          "line": 151,
+          "text": "2026-12-16T11:29:44.9452900Z checkout=f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b"
+        },
+        {
+          "line": 453,
+          "text": "2026-12-16T11:30:38.6837626Z PARTIAL {'PASS': 1, 'FAIL': 0, 'BLOCKED': 0, 'NOT_RUN': 354} receipt SHA256 cb034f544656923e41186d2807288f8b805d3bf09b01a6f06350f6a2d39c1192"
+        },
+        {
+          "line": 454,
+          "text": "2026-12-16T11:30:38.7807790Z PARTIAL {'PASS': 1, 'FAIL': 0, 'BLOCKED': 0, 'NOT_RUN': 354} acceptance: NOT_RUN"
+        },
+        {
+          "line": 459,
+          "text": "2026-12-16T11:30:53.1551752Z completed-count"
+        },
+        {
+          "line": 460,
+          "text": "2026-12-16T11:30:53.6967706Z FAIL {'PASS': 0, 'FAIL': 1, 'BLOCKED': 0, 'NOT_RUN': 354} receipt SHA256 91db1b6c28cfd3a6ccca91794fa4e77615b88f9f12d3dcba66708b5b2427a367"
+        },
+        {
+          "line": 461,
+          "text": "2026-12-16T11:30:53.7842319Z FAIL {'PASS': 0, 'FAIL': 1, 'BLOCKED': 0, 'NOT_RUN': 354} acceptance: NOT_RUN"
+        },
+        {
+          "line": 491,
+          "text": "2026-12-16T11:31:06.3677575Z 59 passed, 2 warnings in 11.98s"
+        },
+        {
+          "line": 5475,
+          "text": "2026-12-16T11:32:02.1682194Z # tests 822"
+        },
+        {
+          "line": 5477,
+          "text": "2026-12-16T11:32:02.1682602Z # pass 822"
+        },
+        {
+          "line": 5478,
+          "text": "2026-12-16T11:32:02.1682799Z # fail 0"
+        },
+        {
+          "line": 5480,
+          "text": "2026-12-16T11:32:02.1683225Z # skipped 0"
+        },
+        {
+          "line": 5520,
+          "text": "2026-12-16T11:32:03.8949450Z Artifact ux5-uat-49786201894-1.zip successfully finalized. Artifact ID 16994061648"
+        },
+        {
+          "line": 5521,
+          "text": "2026-12-16T11:32:03.8950923Z Artifact ux5-uat-49786201894-1 has been successfully uploaded! Final size is 530166 bytes. Artifact ID is 16994061648"
+        }
+      ]
+    },
+    {
+      "pr": 181,
+      "run_id": 49786201894,
+      "job_id": 153381816728,
+      "job": "contracts-and-documentation",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49786201894/job/153381816728",
+      "candidate": "f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b",
+      "actual_checkout": "1c9137193dd2f19394a8cd2575c68595c26506b3",
+      "checkout_type": "GitHub PR test merge",
+      "conclusion": "success",
+      "pytest": {
+        "mocks": 8,
+        "ux4": 40,
+        "qa": 270,
+        "module_directories": 854,
+        "total_top_level_executions": 1172,
+        "ux4_subtests_separate": 77,
+        "skipped": 0
+      },
+      "delta": "Node/jsdom installed before module pytest, so previously skipped 17 M01 cases execute.",
+      "log_excerpts": [
+        {
+          "line": 276,
+          "text": "2026-12-16T11:29:44.6095512Z 1c9137193dd2f19394a8cd2575c68595c26506b3"
+        },
+        {
+          "line": 536,
+          "text": "2026-12-16T11:30:04.4141636Z 8 passed in 1.90s"
+        },
+        {
+          "line": 559,
+          "text": "2026-12-16T11:31:04.1963479Z 40 passed, 2 warnings, 77 subtests passed in 59.31s"
+        },
+        {
+          "line": 585,
+          "text": "2026-12-16T11:37:37.6981111Z 270 passed, 2 warnings in 392.33s (0:06:32)"
+        },
+        {
+          "line": 747,
+          "text": "2026-12-16T11:39:02.4293837Z 73 passed, 2 warnings in 13.43s"
+        }
+      ]
+    },
+    {
+      "pr": 181,
+      "run_id": 49786201894,
+      "job_id": 153381816611,
+      "job": "database-runtime-and-isolation",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49786201894/job/153381816611",
+      "candidate": "f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b",
+      "actual_checkout": "1c9137193dd2f19394a8cd2575c68595c26506b3",
+      "checkout_type": "GitHub PR test merge",
+      "conclusion": "success",
+      "postgresql_version": 16,
+      "business_assertions": 52,
+      "rls_role_assertions": 12,
+      "total_assertions": 64,
+      "log_excerpts": [
+        {
+          "line": 208,
+          "text": "2026-12-16T11:29:57.2471042Z 1c9137193dd2f19394a8cd2575c68595c26506b3"
+        },
+        {
+          "line": 367,
+          "text": "2026-12-16T11:30:05.2145474Z PASS database/tests/001_invariants.sql (52 assertions)"
+        },
+        {
+          "line": 368,
+          "text": "2026-12-16T11:30:05.2146261Z PASS database/tests/002_rls_roles.sql (12 assertions)"
+        },
+        {
+          "line": 380,
+          "text": "2026-12-16T11:30:05.2154415Z   \"assertions_passed\": 64"
+        }
+      ]
+    }
+  ],
+  "artifact_metadata": {
+    "total_count": 1,
+    "artifacts": [
+      {
+        "id": 16994061648,
+        "node_id": "MDg6QXJ0aWZhY3QxNjk5NDA2MTY0OA==",
+        "name": "ux5-uat-49786201894-1",
+        "size_in_bytes": 530166,
+        "url": "https://api.github.com/repos/ajoe734/longhao-advisory-ops-platform/actions/artifacts/16994061648",
+        "archive_download_url": "https://api.github.com/repos/ajoe734/longhao-advisory-ops-platform/actions/artifacts/16994061648/zip",
+        "expired": false,
+        "digest": "sha256:8dee16291c61be958add1a783a489d2f2b9d14267a0de92708eb681f3527761d",
+        "created_at": "2026-12-16T11:32:03Z",
+        "updated_at": "2026-12-16T11:32:03Z",
+        "expires_at": "2026-12-30T11:32:02Z",
+        "workflow_run": {
+          "id": 49786201894,
+          "repository_id": 1467522700,
+          "head_repository_id": 1467522700,
+          "head_branch": "codex/ux5-uat-dev-2",
+          "head_sha": "f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b"
+        }
+      }
+    ]
+  },
+  "superseded_prs": [
+    {
+      "old_pr": 131,
+      "old_head": "441a8eec02f594c5c5378e2fbdd2a57153e92b17",
+      "replacement_pr": 163,
+      "candidate": "2b67069d5e88881f6977d180fca8f5562b00f6e6",
+      "merge": "83d22cd81be1013c218af01b257b07d2c4ac71a1",
+      "paths": [
+        "apps/admin/src/features/member_portfolio/MemberPortfolioScreen.tsx",
+        "apps/admin/src/features/member_portfolio/api.ts",
+        "tests/modules/member_portfolio/test_ux5_authorization_recovery.py",
+        "tests/modules/member_portfolio/ux5-authorization-recovery.test.mjs"
+      ],
+      "old_pr_state": "open",
+      "replacement_state": "merged",
+      "old_head_is_ancestor_of_replacement_candidate": true,
+      "candidate_to_merge_changed_path_diff": [],
+      "merge_reachable_from_dev": true,
+      "old_head_reachable_from_dev": false,
+      "merge_method_caveat": "squash; candidate ancestry and changed-path blob equality, not old-head-to-dev ancestry, prove transfer",
+      "action": "Supervisor refreshes current heads and live task linkage; then retire old PR as superseded without deleting history or closing the parent UX5 task. No mutation performed."
+    },
+    {
+      "old_pr": 148,
+      "old_head": "d9ff2a397cd61bb41ed70864b4157c1c194f1acf",
+      "replacement_pr": 165,
+      "candidate": "d0ccf7280821383735a2d93886d3294947b8d6f0",
+      "merge": "32222c6cafe688ce9671512ecdc673d97cfb2193",
+      "paths": [
+        "apps/admin/src/features/analytics/AnalyticsWorkbench.tsx",
+        "tests/modules/analytics/test_ux5_snapshot_consistency.py",
+        "tests/modules/analytics/ux5-snapshot-consistency.test.mjs",
+        "tests/modules/analytics/ux5-snapshot-evidence.md"
+      ],
+      "old_pr_state": "open",
+      "replacement_state": "merged",
+      "old_head_is_ancestor_of_replacement_candidate": true,
+      "candidate_to_merge_changed_path_diff": [],
+      "merge_reachable_from_dev": true,
+      "old_head_reachable_from_dev": false,
+      "merge_method_caveat": "squash; candidate ancestry and changed-path blob equality, not old-head-to-dev ancestry, prove transfer",
+      "action": "Supervisor refreshes current heads and live task linkage; then retire old PR as superseded without deleting history or closing the parent UX5 task. No mutation performed."
+    },
+    {
+      "old_pr": 160,
+      "old_head": "04d3a9670a6d08ec3e74f339e966f38d316aa2ae",
+      "replacement_pr": 173,
+      "candidate": "b1ea997de28e76b2f3874da415958922b5bca920",
+      "merge": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "paths": [
+        "apps/admin/src/features/matching/MatchingScreen.tsx",
+        "apps/admin/src/screens/suitabilityMatching.tsx",
+        "tests/modules/matching/ux5-document-reload-recovery.md",
+        "tests/modules/matching/ux5-document-reload-recovery.test.mjs"
+      ],
+      "old_pr_state": "open",
+      "replacement_state": "merged",
+      "old_head_is_ancestor_of_replacement_candidate": true,
+      "candidate_to_merge_changed_path_diff": [],
+      "merge_reachable_from_dev": true,
+      "old_head_reachable_from_dev": false,
+      "merge_method_caveat": "squash; candidate ancestry and changed-path blob equality, not old-head-to-dev ancestry, prove transfer",
+      "action": "Supervisor refreshes current heads and live task linkage; then retire old PR as superseded without deleting history or closing the parent UX5 task. No mutation performed."
+    }
+  ],
+  "findings": [
+    {
+      "id": "ACC-01",
+      "priority": "P1",
+      "task": "UX5-UAT-PREP",
+      "state": "CANDIDATE_VERIFIED_NOT_MERGED",
+      "finding": "#181 closes a real CI gap: same-candidate Chrome smoke plus 822 Node/DOM tests and prevents 17 M01 pytest UI cases silently skipping.",
+      "action": "Complete independent same-candidate review and merge #181 through normal flow; run affected acceptance on resulting merge SHA. Preserve raw exit codes, partial status and known excluded suites.",
+      "acceptance": "Final candidate and review/CI/merge receipts agree; mandatory suites run without silent skips; 17 M01 cases execute; smoke remains partial until expanded.",
+      "sources": [
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/.github/workflows/ci.yml",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b/.github/workflows/ci.yml",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49786201894/job/153381816054"
+      ]
+    },
+    {
+      "id": "ACC-02",
+      "priority": "P1",
+      "task": "UX5-UAT",
+      "state": "INCOMPLETE",
+      "finding": "355 source-bound ledger entries exist but the runner registers only one read/filter probe of S00.1 and blocks any write request. No 89-flow/199-exception/60-screen/7-journey complete same-SHA execution established.",
+      "action": "Domain owners register original case IDs and business side-effect assertions on actual product routes; build all seven cross-domain journeys with common synthetic identities; attach database/restart/concurrency and Windows/three-width evidence separately.",
+      "acceptance": "Same integrated product SHA, per-case evidence and full screen/mode actions, expected business records, original receipts, audit/outbox/ledger counts. Unknown/unrun remains explicit; no aggregate percentage derived from raw test counts.",
+      "sources": [
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/tests/e2e/ux5_uat/receipt.py",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/tests/e2e/ux5_uat/browser.mjs",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/tests/e2e/ux5_uat/run.py"
+      ]
+    },
+    {
+      "id": "ACC-03",
+      "priority": "P1",
+      "task": "Supervisor reconciliation",
+      "state": "LIVE_NOT_OBSERVED",
+      "finding": "execution_review.runtime_import_status=NOT_IMPORTED belongs to version2026-12-15.1. It is historical delivery status, not today's live board state. PR ReviewBus shows historical UX5 task activity, but runtime board/active release/heartbeats are not exposed in Git.",
+      "action": "Correct #184 wording. Use approved read-only CLI for live/archive snapshot and preserve live owners/candidates/acceptance. Attach updated packet references without unconditional reassign.",
+      "acceptance": "Public sanitized reconciliation receipt states observed time/release and each task's KEEP/ADD/ATTACH/REVIEW decision; unavailable live state remains NOT_OBSERVED.",
+      "sources": [
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/project/ux-v5-tasks.json",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/project/reviews/2026-12-15-ux5/supervisor-runbook.md",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/.gitignore",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/166"
+      ]
+    },
+    {
+      "id": "ACC-04",
+      "priority": "P1",
+      "task": "Supervisor PR lifecycle",
+      "state": "SUPERSEDED_OPEN_PRS_VERIFIED",
+      "finding": "Open #131/#148/#160 were carried into merged #163/#165/#173. Counting old review findings as new blockers or reassigning their scope would duplicate work.",
+      "action": "Refresh heads, match live candidate/task mapping and preserve history; retire old PR entries as superseded after proof. Parent MEMBER/KPI/MATCH tasks retain all uncompleted acceptance.",
+      "acceptance": "Old-head ancestry into replacement candidate, replacement changed-path contents equal merge, merge reachable from dev, and no newer orphan commits before closure.",
+      "sources": [
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/163",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/165",
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/173"
+      ]
+    },
+    {
+      "id": "ACC-05",
+      "priority": "P1",
+      "task": "UX5-UAT / release evidence",
+      "state": "MERGE_ACCEPTANCE_NOT_ESTABLISHED",
+      "finding": "Exact head Actions query for dev c80cd53 returned no runs; current CI triggers pushes only on main, PRs and workflow_dispatch. PR test-merge success is not a recorded operational acceptance of dev merge SHA.",
+      "action": "Attach a sanctioned workflow_dispatch or equivalent reviewer-accepted operation at the integrated product SHA; don't claim absence of push runs is CI failure or global absence of all tests.",
+      "acceptance": "Candidate, actual CI checkout, merge and operational acceptance SHA are separate and traceable.",
+      "sources": [
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/.github/workflows/ci.yml",
+        "https://api.github.com/repos/ajoe734/longhao-advisory-ops-platform/actions/runs?head_sha=c80cd53d85c7afd5c504877590446c9b415e410b&per_page=100"
+      ]
+    },
+    {
+      "id": "ACC-06",
+      "priority": "P2",
+      "task": "Supervisor evidence interpretation",
+      "state": "INTERPRETATION_CORRECTION",
+      "finding": "Platform readiness.release_gate_passed is computed from 14 modules loading without broken modules, including synthetic mode. It does not verify UX/UAT/business/provider release conditions.",
+      "action": "Keep bootstrap readiness evidence distinct from full release authorization in status dashboards and progress reports.",
+      "acceptance": "No product-complete claim derives solely from release_gate_passed=true or test totals.",
+      "sources": [
+        "https://github.com/ajoe734/longhao-advisory-ops-platform/blob/c80cd53d85c7afd5c504877590446c9b415e410b/apps/api/src/longhao_platform/app.py"
+      ]
+    }
+  ],
+  "limitations": [
+    "No VM/live supervisor inspection.",
+    "No browser rerun in this review. CI logs and artifact metadata were verified; screenshots/artifact bytes not re-downloaded by this reviewer.",
+    "No authenticated external provider acceptance.",
+    "GitHub reviews endpoint returned empty for #166/#173/#163/#165/#181; no inference that internal independent review did not occur.",
+    "UAT smoke 1 PASS is partial and not a full-screen pass.",
+    "Previous Windows/UX4 evidence cannot be relabeled current UX5 same-SHA evidence."
+  ]
+}

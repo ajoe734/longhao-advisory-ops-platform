@@ -1,237 +1,890 @@
 {
-  "snapshot_at": "2026-12-16",
+  "schema_version": "1.1",
+  "artifact_kind": "progress_and_direction_review_not_live_task_board",
+  "snapshot_date": "2026-12-16",
   "timezone": "Asia/Taipei",
+  "collection_started_at_utc": "2026-12-16T12:30:32Z",
   "repository": "ajoe734/longhao-advisory-ops-platform",
-  "active_branch": "dev",
-  "dev_head": "c80cd53d85c7afd5c504877590446c9b415e410b",
-  "main_head_at_check": "0931ca7e4a5a62f2fe278617810eb6d373ec976d",
-  "main_dev_compare": {
-    "dev_ahead": 98,
-    "dev_behind": 5,
-    "state": "diverged"
-  },
-  "design_source": {
+  "code_baseline_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+  "previous_integration_sha": "e30995121f12a34a587e9f1f2928d035939f2f3d",
+  "original_design": {
     "pr": 123,
-    "head": "e6860703a5c3fa1743d0031928b95c8d03653df6",
-    "merged": false,
-    "source_path": "docs/ux-v5-originals/"
+    "sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+    "merged_at_snapshot": false
   },
-  "task_registry": {
-    "path": "project/ux-v5-tasks.json",
-    "task_count": 24,
-    "flow_count": 89,
-    "exception_count": 199,
-    "screen_mode_count": 60,
-    "field_count": 460,
-    "action_count": 204,
-    "runtime_import_status": "NOT_IMPORTED",
-    "registry_role": "versioned_definitions_not_live_task_board"
+  "previous_review": {
+    "pr": 132,
+    "candidate": "5d301d6f94c47d1937c9c770a317f0adee417cfb",
+    "merge": "6ba5bca48f86f4ae4c6807ecbb759c8e29d6aa28",
+    "merged": true
   },
-  "acceptance_ledger": {
-    "flow_file": "project/reviews/2026-12-15-ux5/flow-acceptance.json",
-    "flow_count": 89,
-    "has_per_row_status": false,
-    "screen_file": "project/reviews/2026-12-15-ux5/screen-acceptance.json",
-    "screen_mode_count": 60
+  "continued_review_pr": {
+    "number": 184,
+    "branch": "docs/ux-v5-progress-direction-20261216",
+    "parent_before_this_refresh": "8c1e83a796733238632fd328722d18f6a54deed8"
   },
-  "uat_runner": {
-    "path": "tests/e2e/ux5_uat/README.md",
-    "coverage": "PARTIAL",
-    "acceptance": "NOT_RUN",
-    "scope": "S00.1 workbench worklist read/filter only",
-    "sample_gap_receipt": {
-      "blocked": 5,
-      "not_run": 350,
-      "pass": 0,
-      "note": "illustrative missing-case receipt, not a full product execution"
-    }
+  "main_sha": "0931ca7e4a5a62f2fe278617810eb6d373ec976d",
+  "main_dev_compare": {
+    "ahead_by": 98,
+    "behind_by": 5,
+    "status": "diverged",
+    "main_only_commits": [
+      "0931ca7e4a5a62f2fe278617810eb6d373ec976d",
+      "6f4b671b6b60ef40cf5dd1f290b413139a84e017",
+      "1dceafadd43f0978a6aadf0585263e61e4981ee9",
+      "04a29fae151c0078f200a6187ce3ae9c72ca7023",
+      "f4751a6536e5187830cbc44962fa0cf02b0e14c1"
+    ],
+    "note": "four older UX4 documentation commits plus prior release promotion; topology is not a product defect or completion ratio"
   },
-  "merged_prs_relevant": [
+  "design_inventory": {
+    "tasks": 24,
+    "work_items": 117,
+    "flows": 89,
+    "exception_groups": 199,
+    "screen_modes": 60,
+    "fields": 460,
+    "actions": 204,
+    "e2e_journeys": 7
+  },
+  "task_state": {
+    "registry_role": "versioned_definitions_not_live_task_board",
+    "historical_execution_review_version": "2026-12-15.1",
+    "historical_import_status": "NOT_IMPORTED",
+    "current_live_status": "NOT_OBSERVED",
+    "runtime_mutation_performed": false
+  },
+  "merged_since_previous_cutoff": {
+    "after_utc": "2026-12-15T02:04:43Z",
+    "pr_count": 34,
+    "product_or_tests": 28,
+    "orchestrator": 5,
+    "documentation": 1,
+    "numbers": [
+      132,
+      134,
+      135,
+      137,
+      138,
+      139,
+      140,
+      142,
+      143,
+      144,
+      145,
+      146,
+      147,
+      149,
+      150,
+      151,
+      152,
+      154,
+      155,
+      156,
+      157,
+      158,
+      159,
+      161,
+      162,
+      163,
+      165,
+      166,
+      167,
+      168,
+      169,
+      171,
+      172,
+      173
+    ]
+  },
+  "pull_requests": [
     {
-      "number": 165,
-      "area": "KPI initial analytics workbench/snapshot consistency",
-      "state": "merged"
-    },
-    {
-      "number": 166,
-      "area": "FOUNDATION 13 nav, shell, 11 common states",
-      "state": "merged"
-    },
-    {
-      "number": 168,
-      "area": "DELIVERY command recovery partial",
-      "state": "merged"
-    },
-    {
-      "number": 169,
-      "area": "PEOPLE role change/handoff recovery partial",
-      "state": "merged"
-    },
-    {
-      "number": 171,
-      "area": "AML restricted evidence selection/recovery partial",
-      "state": "merged"
-    },
-    {
-      "number": 172,
-      "area": "AUDIT due date/review progress partial",
-      "state": "merged"
-    },
-    {
-      "number": 173,
-      "area": "MATCH reload/re-authorize recovery",
-      "state": "merged"
-    }
-  ],
-  "open_prs_relevant": [
-    {
-      "number": 130,
-      "area": "DECISION source conflict and recovery",
+      "number": 185,
+      "title": "UX5-PROFILE-DEV-5｜依租戶、來源版本與讀取權限列出待核對網站收件",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/185",
       "state": "open",
-      "head": "49c625d4089fa1266a8600bf07b1dda96511949a"
+      "merged_at": null,
+      "created_at": "2026-12-16T11:59:02Z",
+      "updated_at": "2026-12-16T11:59:02Z",
+      "head_sha": "230c149d259bce1953b11852c4d98f751484d828",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-profile-dev-5",
+      "merge_commit_sha": "a7b4770e936dd65998e8c14c0cd569e2930015ff"
     },
     {
-      "number": 131,
-      "area": "MEMBER authorization withdrawal/recovery",
+      "number": 184,
+      "title": "docs(ux): add 2026-12-16 UX v5 progress and direction review",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/184",
       "state": "open",
-      "head": "441a8eec02f594c5c5378e2fbdd2a57153e92b17"
-    },
-    {
-      "number": 133,
-      "area": "SERVICE closure evidence",
-      "state": "open",
-      "head": "85f90563ff11050bb86ae3ec53de3c625de216dd"
-    },
-    {
-      "number": 148,
-      "area": "KPI snapshot consistency and completeness",
-      "state": "open",
-      "head": "d9ff2a397cd61bb41ed70864b4157c1c194f1acf",
-      "review_findings_remaining": 2
-    },
-    {
-      "number": 170,
-      "area": "CATALOG same-source snapshot compare",
-      "state": "open",
-      "head": "4d41e90bdd811c82a32269f2b5ed3256855419ce"
-    },
-    {
-      "number": 174,
-      "area": "PEOPLE role policy scope and delegation",
-      "state": "open"
-    },
-    {
-      "number": 175,
-      "area": "OPS privacy request core",
-      "state": "open"
-    },
-    {
-      "number": 176,
-      "area": "COMPLIANCE policy versioning",
-      "state": "open"
-    },
-    {
-      "number": 177,
-      "area": "ATTRIBUTION company pool claim recovery core",
-      "state": "open",
-      "formal_ui_entry_wired": false
-    },
-    {
-      "number": 178,
-      "area": "AML filing workflow",
-      "state": "open"
-    },
-    {
-      "number": 179,
-      "area": "MEMBER execution-result provenance",
-      "state": "open",
-      "provider_mode": "synthetic"
-    },
-    {
-      "number": 180,
-      "area": "AUDIT sample population lock",
-      "state": "open"
-    },
-    {
-      "number": 181,
-      "area": "UAT-PREP browser runner W03",
-      "state": "open",
-      "coverage": "S00.1 only"
-    },
-    {
-      "number": 182,
-      "area": "DELIVERY shared report eligibility/private feed split",
-      "state": "open",
-      "provider_mode": "synthetic"
+      "merged_at": null,
+      "created_at": "2026-12-16T11:58:52Z",
+      "updated_at": "2026-12-16T11:58:52Z",
+      "head_sha": "8c1e83a796733238632fd328722d18f6a54deed8",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "docs/ux-v5-progress-direction-20261216",
+      "merge_commit_sha": "92082b14fe0d7a578948fc524bbe11d3ed009fe7"
     },
     {
       "number": 183,
-      "area": "MATCH clarification drawer evidence",
+      "title": "UX5-MATCH-DEV-3｜UI-08 釐清抽屜顯示原評估依據與逐項阻擋原因",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/183",
       "state": "open",
-      "base": "c80cd53d85c7afd5c504877590446c9b415e410b",
-      "head": "9f614dc344052608edcd378f36bab67e59ab42a0"
+      "merged_at": null,
+      "created_at": "2026-12-16T11:50:42Z",
+      "updated_at": "2026-12-16T11:50:42Z",
+      "head_sha": "9f614dc344052608edcd378f36bab67e59ab42a0",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-match-dev-3",
+      "merge_commit_sha": "363444f95a15232ac51badff869dc70e2cf04675"
+    },
+    {
+      "number": 181,
+      "title": "UX5-UAT-DEV-2｜候選版工作台 Chrome 雙例、離線回歸與失敗證據",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/181",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T11:08:33Z",
+      "updated_at": "2026-12-16T11:42:12Z",
+      "head_sha": "f8f0f7aa87778dcc6580ba13ba993fd41bc0d15b",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-uat-dev-2",
+      "merge_commit_sha": "1c9137193dd2f19394a8cd2575c68595c26506b3"
+    },
+    {
+      "number": 182,
+      "title": "UX5-DELIVERY-DEV-3 共用正式研究取用與私人建議交付分離",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/182",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T11:21:13Z",
+      "updated_at": "2026-12-16T11:21:13Z",
+      "head_sha": "15df39b71b34648b9e6c36458137ae68f4713997",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-delivery-dev-3",
+      "merge_commit_sha": "33707cd62f46bc13b40c539a86acfa4691e0238f"
+    },
+    {
+      "number": 180,
+      "title": "UX5-AUDIT-DEV-5｜核對完整稽核母體並按版本鎖定可重現樣本",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/180",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T10:56:42Z",
+      "updated_at": "2026-12-16T11:08:16Z",
+      "head_sha": "58efe0f0a3607adfa14b5414d7576720a8d69ad7",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-audit-dev-5",
+      "merge_commit_sha": "616ec8fdeb9b945c0c06a349caa750894d18e530"
+    },
+    {
+      "number": 179,
+      "title": "UX5-MEMBER-DEV-2 依會員授權與確切發布版本判讀實績來源、缺漏和更正",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/179",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T10:43:20Z",
+      "updated_at": "2026-12-16T10:43:20Z",
+      "head_sha": "cd25e5d277b01a3bc36f7da6ba7ff4dffb3d4df4",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-member-dev-2",
+      "merge_commit_sha": "42badfc5f24cdbf2cabe1a0303803ac4143d0abe"
+    },
+    {
+      "number": 178,
+      "title": "UX5-AML-DEV-3｜受限申報版本核決、原回執恢復與補正鏈",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/178",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T10:36:33Z",
+      "updated_at": "2026-12-16T10:36:33Z",
+      "head_sha": "c1548be23a0fc2cd7c3f48a0d2f750e3e01475df",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-aml-dev-3",
+      "merge_commit_sha": "fcc9f8e702319b82b0b0ea7c46c0b6356de49d7e"
+    },
+    {
+      "number": 176,
+      "title": "UX5-COMPLIANCE-DEV-3｜制度工作頁分列現行合成適用版與待審改版",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/176",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T10:02:20Z",
+      "updated_at": "2026-12-16T10:19:21Z",
+      "head_sha": "cbe403b2178821302872bc0747bd42caac8e9998",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-compliance-dev-3",
+      "merge_commit_sha": "6952ce8bb7ccc683e6849cdefd5c818ce9470da3"
+    },
+    {
+      "number": 177,
+      "title": "UX5-ATTRIBUTION-DEV-2 公司名單認領保存原命令與未知結果恢復核心",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/177",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T10:02:34Z",
+      "updated_at": "2026-12-16T10:02:34Z",
+      "head_sha": "666a4ba648d1249465d7b26fc87ff1df1b8f2a02",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-attribution-dev-2",
+      "merge_commit_sha": "52a80de311e97cd4ac2276582e2a175d1c7a9c77"
+    },
+    {
+      "number": 175,
+      "title": "UX5-OPS-DEV-4｜UC-21-E 個資請求、保存限制與原回執處理核心",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/175",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T10:00:27Z",
+      "updated_at": "2026-12-16T10:00:27Z",
+      "head_sha": "ca5a71cebbc75071c68c58b7653fdf26ca32c80f",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-ops-dev-4",
+      "merge_commit_sha": "c1a03c39e4e8934d518437b614f74f3f73e2ab56"
+    },
+    {
+      "number": 174,
+      "title": "UX5-PEOPLE-DEV-4｜按版本化政策申請職務用途、資源範圍及代理期限",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/174",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T09:25:05Z",
+      "updated_at": "2026-12-16T09:25:05Z",
+      "head_sha": "f4ba69aab5f0d0ee3bf23334d16c5a27b21c4223",
+      "base_sha": "c80cd53d85c7afd5c504877590446c9b415e410b",
+      "head_ref": "codex/ux5-people-dev-4",
+      "merge_commit_sha": "c8111f1558037d0ec17d43feb95df03dd8b80085"
+    },
+    {
+      "number": 173,
+      "title": "UX5-MATCH-DEV-2 匹配整頁重載後保留原命令並重新授權（接續 #160）",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/173",
+      "state": "closed",
+      "merged_at": "2026-12-16T06:48:30Z",
+      "created_at": "2026-12-16T06:25:10Z",
+      "updated_at": "2026-12-16T06:48:30Z",
+      "head_sha": "b1ea997de28e76b2f3874da415958922b5bca920",
+      "base_sha": "81accdd8f645d5e932a7a90433bf4104f4efc2bd",
+      "head_ref": "claude/ux5-match-dev-2",
+      "merge_commit_sha": "c80cd53d85c7afd5c504877590446c9b415e410b"
+    },
+    {
+      "number": 166,
+      "title": "[ReviewBus] UX5-FOUNDATION 共用外框、13 項主導覽、我的工作與 11 種共用狀態",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/166",
+      "state": "closed",
+      "merged_at": "2026-12-16T06:26:09Z",
+      "created_at": "2026-12-16T02:43:03Z",
+      "updated_at": "2026-12-16T06:26:09Z",
+      "head_sha": "14d15144d2fbf1471bca5d3368e09c57e43a3b9a",
+      "base_sha": "83d22cd81be1013c218af01b257b07d2c4ac71a1",
+      "head_ref": "claude/ux5-foundation",
+      "merge_commit_sha": "1d44f8f9423c5c5f003614dc6d8cfc516c520003"
+    },
+    {
+      "number": 133,
+      "title": "[ReviewBus] UX5-SERVICE-DEV 同案服務結案證據與未完事項檢核",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/133",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-15T02:16:26Z",
+      "updated_at": "2026-12-16T05:53:41Z",
+      "head_sha": "85f90563ff11050bb86ae3ec53de3c625de216dd",
+      "base_sha": "be411aefd0caebd9e9190c992f819bed572ead8b",
+      "head_ref": "claude/ux5-service-dev",
+      "merge_commit_sha": "515d9413ddef5ef11efbd0c13fddff544d1cb4e8"
+    },
+    {
+      "number": 130,
+      "title": "[ReviewBus] UX5-DECISION-DEV 決策來源衝突核驗與失效恢復差異",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/130",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-15T01:39:39Z",
+      "updated_at": "2026-12-16T05:42:51Z",
+      "head_sha": "49c625d4089fa1266a8600bf07b1dda96511949a",
+      "base_sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+      "head_ref": "claude/ux5-decision-dev",
+      "merge_commit_sha": "ecdee699c657c427d669df3cad8be40229488dc3"
+    },
+    {
+      "number": 172,
+      "title": "UX5-AUDIT-DEV-4｜稽核計畫與責任人工作同步顯示原期限、逾期及複查進度",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/172",
+      "state": "closed",
+      "merged_at": "2026-12-16T05:31:10Z",
+      "created_at": "2026-12-16T05:05:06Z",
+      "updated_at": "2026-12-16T05:31:10Z",
+      "head_sha": "c81c0174e1a67e31faa5ced85343265684f53e69",
+      "base_sha": "8ecc30119d7188cdb0062987b5354379276b86e1",
+      "head_ref": "codex/ux5-audit-dev-4",
+      "merge_commit_sha": "81accdd8f645d5e932a7a90433bf4104f4efc2bd"
+    },
+    {
+      "number": 171,
+      "title": "UX5-AML-DEV-2｜正式案件明確選取受限證據並保留查原重送本文",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/171",
+      "state": "closed",
+      "merged_at": "2026-12-16T05:19:01Z",
+      "created_at": "2026-12-16T05:01:26Z",
+      "updated_at": "2026-12-16T05:19:01Z",
+      "head_sha": "a9cfb2f442d4501e006c14af95d8589b74bfa0dc",
+      "base_sha": "be411aefd0caebd9e9190c992f819bed572ead8b",
+      "head_ref": "claude2/ux5-aml-dev-2",
+      "merge_commit_sha": "af8b455048fa034b087b2ce6651be52c519fca84"
+    },
+    {
+      "number": 169,
+      "title": "UX5-PEOPLE-DEV-3｜整頁重載後依原身分查核人員異動與工作交接",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/169",
+      "state": "closed",
+      "merged_at": "2026-12-16T05:04:06Z",
+      "created_at": "2026-12-16T03:55:45Z",
+      "updated_at": "2026-12-16T05:04:06Z",
+      "head_sha": "402c36b9bc9e38112ca20e6e6856450ccbc1892c",
+      "base_sha": "be411aefd0caebd9e9190c992f819bed572ead8b",
+      "head_ref": "codex/ux5-people-dev-3",
+      "merge_commit_sha": "8ecc30119d7188cdb0062987b5354379276b86e1"
+    },
+    {
+      "number": 170,
+      "title": "UX5-CATALOG-DEV-2：目錄同來源快照比較與過期比較阻擋",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/170",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-16T04:54:45Z",
+      "updated_at": "2026-12-16T04:54:45Z",
+      "head_sha": "4d41e90bdd811c82a32269f2b5ed3256855419ce",
+      "base_sha": "be411aefd0caebd9e9190c992f819bed572ead8b",
+      "head_ref": "codex/ux5-catalog-dev-2",
+      "merge_commit_sha": "313edac6871f37f82a27cf37a1cc7c8fe7699713"
+    },
+    {
+      "number": 158,
+      "title": "切版等待期間暫緩新派工，保留既有 worker 與審批續跑",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/158",
+      "state": "closed",
+      "merged_at": "2026-12-16T03:31:39Z",
+      "created_at": "2026-12-15T12:54:36Z",
+      "updated_at": "2026-12-16T03:31:39Z",
+      "head_sha": "bba25a7fe2ada450a00e422742b7e85463d99e41",
+      "base_sha": "6915181a8ae40968bd425805fc155994533567ae",
+      "head_ref": "codex/longhao-release-intake",
+      "merge_commit_sha": "be411aefd0caebd9e9190c992f819bed572ead8b"
+    },
+    {
+      "number": 168,
+      "title": "UX5-DELIVERY-DEV-2｜整頁重載後保留逐會員交付原命令並重新核對授權",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/168",
+      "state": "closed",
+      "merged_at": "2026-12-16T03:28:42Z",
+      "created_at": "2026-12-16T03:16:45Z",
+      "updated_at": "2026-12-16T03:28:42Z",
+      "head_sha": "19eea87f07213430ecbd80101ad62a8bd0c832b9",
+      "base_sha": "7c449ec1ecfb033e6c41e6a62f3547ffa99de4eb",
+      "head_ref": "codex/ux5-delivery-dev-2",
+      "merge_commit_sha": "2a075c6eb3db5b2b901224a29588922c00e552c4"
+    },
+    {
+      "number": 167,
+      "title": "UX5-AUDIT-DEV-3｜隔離稽核命令遲到回應，保留目前計畫、草稿與通知",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/167",
+      "state": "closed",
+      "merged_at": "2026-12-16T03:04:58Z",
+      "created_at": "2026-12-16T02:54:34Z",
+      "updated_at": "2026-12-16T03:04:58Z",
+      "head_sha": "745c69d46e7d1ed0ea3af03ca45c53dea7182c8f",
+      "base_sha": "06571e81779426472cdacbd6914db5b62f373e25",
+      "head_ref": "codex/ux5-audit-dev-3",
+      "merge_commit_sha": "7c449ec1ecfb033e6c41e6a62f3547ffa99de4eb"
+    },
+    {
+      "number": 159,
+      "title": "UX5-AML-DEV 保留失聯案件命令並以原鍵與原內容恢復",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/159",
+      "state": "closed",
+      "merged_at": "2026-12-16T02:45:34Z",
+      "created_at": "2026-12-15T12:56:53Z",
+      "updated_at": "2026-12-16T02:45:34Z",
+      "head_sha": "b69eea3748f0d3f69ecb340065e3e31b097b15c4",
+      "base_sha": "4fa14736e32f7537b57f834c35e5d3409b93de8e",
+      "head_ref": "codex2/ux5-aml-dev",
+      "merge_commit_sha": "06571e81779426472cdacbd6914db5b62f373e25"
+    },
+    {
+      "number": 163,
+      "title": "UX5-MEMBER-DEV 修復會員撤回重播、拒讀與授權現況核對",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/163",
+      "state": "closed",
+      "merged_at": "2026-12-16T00:38:51Z",
+      "created_at": "2026-12-15T15:36:22Z",
+      "updated_at": "2026-12-16T00:38:51Z",
+      "head_sha": "2b67069d5e88881f6977d180fca8f5562b00f6e6",
+      "base_sha": "6915181a8ae40968bd425805fc155994533567ae",
+      "head_ref": "codex2/ux5-member-dev",
+      "merge_commit_sha": "83d22cd81be1013c218af01b257b07d2c4ac71a1"
+    },
+    {
+      "number": 165,
+      "title": "UX5-KPI-DEV｜經營分析摘要授權、成本完整性與微秒快照核對",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/165",
+      "state": "closed",
+      "merged_at": "2026-12-15T19:40:24Z",
+      "created_at": "2026-12-15T15:49:37Z",
+      "updated_at": "2026-12-15T19:40:25Z",
+      "head_sha": "d0ccf7280821383735a2d93886d3294947b8d6f0",
+      "base_sha": "6915181a8ae40968bd425805fc155994533567ae",
+      "head_ref": "codex2/ux5-kpi-dev",
+      "merge_commit_sha": "32222c6cafe688ce9671512ecdc673d97cfb2193"
+    },
+    {
+      "number": 160,
+      "title": "UX5-MATCH-DEV-2 匹配整頁重載後保留原命令並重新授權",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/160",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-15T13:15:26Z",
+      "updated_at": "2026-12-15T15:43:39Z",
+      "head_sha": "04d3a9670a6d08ec3e74f339e966f38d316aa2ae",
+      "base_sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+      "head_ref": "codex2/ux5-match-dev-2",
+      "merge_commit_sha": null
+    },
+    {
+      "number": 162,
+      "title": "UX5-OPS-DEV-3：還原合成人員治理備份並核對撤權與稽核紀錄",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/162",
+      "state": "closed",
+      "merged_at": "2026-12-15T14:33:41Z",
+      "created_at": "2026-12-15T13:46:39Z",
+      "updated_at": "2026-12-15T14:33:42Z",
+      "head_sha": "481f9d413f1f5e463d1b74da1cb2177c56c3aa54",
+      "base_sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+      "head_ref": "codex/ux5-ops-dev-3",
+      "merge_commit_sha": "6915181a8ae40968bd425805fc155994533567ae"
+    },
+    {
+      "number": 161,
+      "title": "UX5-PROFILE-DEV-4｜保留送出中的更正項目與原理由，查明原要求後清除對應草稿",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/161",
+      "state": "closed",
+      "merged_at": "2026-12-15T14:20:45Z",
+      "created_at": "2026-12-15T13:22:32Z",
+      "updated_at": "2026-12-15T14:20:45Z",
+      "head_sha": "9da44916cb46790f2f4182d9640057191f88cc3a",
+      "base_sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+      "head_ref": "codex/ux5-profile-dev-4",
+      "merge_commit_sha": "f18d0c68551a81405bd3d5816cfce445ab49113a"
+    },
+    {
+      "number": 148,
+      "title": "[ReviewBus] UX5-KPI-DEV 經營分析快照一致與完整性狀態操作",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/148",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-15T07:22:53Z",
+      "updated_at": "2026-12-15T14:05:51Z",
+      "head_sha": "d9ff2a397cd61bb41ed70864b4157c1c194f1acf",
+      "base_sha": "ff4ebf14543d1a4a47b88b1948778c2066dab16b",
+      "head_ref": "claude/ux5-kpi-dev",
+      "merge_commit_sha": null
+    },
+    {
+      "number": 131,
+      "title": "[ReviewBus] UX5-MEMBER-DEV 會員授權撤回及未知結果的正式入口恢復",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/131",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-15T02:06:51Z",
+      "updated_at": "2026-12-15T14:03:58Z",
+      "head_sha": "441a8eec02f594c5c5378e2fbdd2a57153e92b17",
+      "base_sha": "dd11fe58e77778240cc093e7c769a619aa285a19",
+      "head_ref": "claude/ux5-member-dev",
+      "merge_commit_sha": null
+    },
+    {
+      "number": 156,
+      "title": "UX5-FOUNDATION: reserve focus-ring space in .screen, share control sizing outside workbench/worklist-state (V/W)",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/156",
+      "state": "closed",
+      "merged_at": "2026-12-15T13:04:39Z",
+      "created_at": "2026-12-15T10:43:01Z",
+      "updated_at": "2026-12-15T13:04:40Z",
+      "head_sha": "f1f9103403b91a54d03cfdf17cae29010c8cd2d1",
+      "base_sha": "ff4ebf14543d1a4a47b88b1948778c2066dab16b",
+      "head_ref": "claude/ux5-foundation",
+      "merge_commit_sha": "dd11fe58e77778240cc093e7c769a619aa285a19"
+    },
+    {
+      "number": 157,
+      "title": "UX5-COMPLIANCE-DEV-2｜撤回前核對指定素材版本的使用證據與成本",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/157",
+      "state": "closed",
+      "merged_at": "2026-12-15T12:30:41Z",
+      "created_at": "2026-12-15T11:31:26Z",
+      "updated_at": "2026-12-15T12:30:41Z",
+      "head_sha": "b29bc9caf052583d4e65f660fdbbd696123767cf",
+      "base_sha": "ff4ebf14543d1a4a47b88b1948778c2066dab16b",
+      "head_ref": "codex/ux5-compliance-dev-2",
+      "merge_commit_sha": "4fa14736e32f7537b57f834c35e5d3409b93de8e"
+    },
+    {
+      "number": 155,
+      "title": "UX5-PEOPLE-DEV-2｜資格到期與離職時同步撤回受管職權，保留合法交接與查原",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/155",
+      "state": "closed",
+      "merged_at": "2026-12-15T11:04:43Z",
+      "created_at": "2026-12-15T10:34:55Z",
+      "updated_at": "2026-12-15T11:04:43Z",
+      "head_sha": "a92d546768d839d1cd902fa8532b961fbcfe16fe",
+      "base_sha": "0bd333a797af16e0d19bd1d9b5d450f64a239d4f",
+      "head_ref": "codex/ux5-people-dev-2",
+      "merge_commit_sha": "ff4ebf14543d1a4a47b88b1948778c2066dab16b"
+    },
+    {
+      "number": 154,
+      "title": "UX5-OPS-DEV-2：還原合成 CRM 備份並核對回執、證據與重播副作用",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/154",
+      "state": "closed",
+      "merged_at": "2026-12-15T10:22:09Z",
+      "created_at": "2026-12-15T09:58:12Z",
+      "updated_at": "2026-12-15T10:22:09Z",
+      "head_sha": "71d59bb00ece5bba49fc7a74853b2927c1a35475",
+      "base_sha": "8c74b3067b5c540a00cef2fcd553ef8e6147e3b6",
+      "head_ref": "codex/ux5-ops-dev-2",
+      "merge_commit_sha": "0bd333a797af16e0d19bd1d9b5d450f64a239d4f"
+    },
+    {
+      "number": 152,
+      "title": "UX5-AUDIT-DEV-2｜隔離稽核來源選樣的遲到回應，重讀原證據時清除舊快照",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/152",
+      "state": "closed",
+      "merged_at": "2026-12-15T10:06:53Z",
+      "created_at": "2026-12-15T09:35:50Z",
+      "updated_at": "2026-12-15T10:06:53Z",
+      "head_sha": "fcf4c91d775b5cf0e5fa02215f6c0481909029a4",
+      "base_sha": "b0916bc4386994337d701b884f18cc14f3e58913",
+      "head_ref": "codex/ux5-audit-dev-2",
+      "merge_commit_sha": "04d320747a56a1eeb82fc38d5c4c4c017d6692f5"
+    },
+    {
+      "number": 151,
+      "title": "UX5-FOUNDATION: fix changed-panel sizing (T) and focus ring override (U)",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/151",
+      "state": "closed",
+      "merged_at": "2026-12-15T09:41:46Z",
+      "created_at": "2026-12-15T08:37:57Z",
+      "updated_at": "2026-12-15T09:41:46Z",
+      "head_sha": "9ea01ef032c742636043051740ea08a6900997f7",
+      "base_sha": "b0916bc4386994337d701b884f18cc14f3e58913",
+      "head_ref": "claude/ux5-foundation",
+      "merge_commit_sha": "8c74b3067b5c540a00cef2fcd553ef8e6147e3b6"
+    },
+    {
+      "number": 149,
+      "title": "UX5-UAT-DEV｜工作台瀏覽器探測與逐案收據校驗",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/149",
+      "state": "closed",
+      "merged_at": "2026-12-15T08:34:21Z",
+      "created_at": "2026-12-15T07:57:33Z",
+      "updated_at": "2026-12-15T08:34:21Z",
+      "head_sha": "4adcf19e1f2539f514a3ae55aa98a58c41d7293a",
+      "base_sha": "3459564340a5e25be19889bd3a3b20bc427655e5",
+      "head_ref": "codex/ux5-uat-dev",
+      "merge_commit_sha": "b0916bc4386994337d701b884f18cc14f3e58913"
+    },
+    {
+      "number": 150,
+      "title": "ORCH-LIVE-QUOTA-RECOVERY-1215：保留共用額度池內各模型的暫停與復原證據",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/150",
+      "state": "closed",
+      "merged_at": "2026-12-15T08:33:37Z",
+      "created_at": "2026-12-15T08:13:33Z",
+      "updated_at": "2026-12-15T08:33:37Z",
+      "head_sha": "a3735058fae37c6271018a772d42cac06a5e5492",
+      "base_sha": "3459564340a5e25be19889bd3a3b20bc427655e5",
+      "head_ref": "codex/orch-live-quota-recovery-1215",
+      "merge_commit_sha": "2f09e208df3d01d397e3e77be04f70cfc5744366"
+    },
+    {
+      "number": 147,
+      "title": "ORCH-LIVE-QUOTA-RECOVERY-1215：依實際派工模型隔離額度暫停並排除工具核准回顯",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/147",
+      "state": "closed",
+      "merged_at": "2026-12-15T07:45:12Z",
+      "created_at": "2026-12-15T07:01:02Z",
+      "updated_at": "2026-12-15T07:45:12Z",
+      "head_sha": "b5e106ed1cffdba34847d40aa2aa7b251ebbaf6d",
+      "base_sha": "d195250229c5bb19ce0239b116cdea733fce9624",
+      "head_ref": "codex/orch-live-quota-recovery-1215",
+      "merge_commit_sha": "3459564340a5e25be19889bd3a3b20bc427655e5"
+    },
+    {
+      "number": 146,
+      "title": "UX5-OPS-DEV：隔離恢復命令、核對原鍵回執及比較 412 新舊版本",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/146",
+      "state": "closed",
+      "merged_at": "2026-12-15T07:28:39Z",
+      "created_at": "2026-12-15T06:51:56Z",
+      "updated_at": "2026-12-15T07:28:39Z",
+      "head_sha": "af470fb53f994baeb3a0e01948c82fdfb19497f6",
+      "base_sha": "d195250229c5bb19ce0239b116cdea733fce9624",
+      "head_ref": "codex/ux5-ops-dev",
+      "merge_commit_sha": "884c89bba3253272053f1151df6a1022c8eda8ac"
+    },
+    {
+      "number": 145,
+      "title": "UX5-PEOPLE-DEV：人員異動與研究交接查原、版本比較及身分隔離",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/145",
+      "state": "closed",
+      "merged_at": "2026-12-15T06:44:23Z",
+      "created_at": "2026-12-15T06:22:21Z",
+      "updated_at": "2026-12-15T06:44:23Z",
+      "head_sha": "0b5111d10335fabec3707b61396c2fc9fb61162e",
+      "base_sha": "012205cb15a92459995740e787be8ac893ef917a",
+      "head_ref": "codex/ux5-people-dev",
+      "merge_commit_sha": "d195250229c5bb19ce0239b116cdea733fce9624"
+    },
+    {
+      "number": 132,
+      "title": "docs: 從 PR123 盤點 UX v5 開發進度並拆分至 E2E",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/132",
+      "state": "closed",
+      "merged_at": "2026-12-15T06:38:13Z",
+      "created_at": "2026-12-15T02:09:57Z",
+      "updated_at": "2026-12-15T06:38:13Z",
+      "head_sha": "5d301d6f94c47d1937c9c770a317f0adee417cfb",
+      "base_sha": "e30995121f12a34a587e9f1f2928d035939f2f3d",
+      "head_ref": "docs/ux5-progress-execution-20261215",
+      "merge_commit_sha": "6ba5bca48f86f4ae4c6807ecbb759c8e29d6aa28"
+    },
+    {
+      "number": 144,
+      "title": "UX5-PROFILE-DEV-3：身分合併覆核失敗或結果未知時保留原理由",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/144",
+      "state": "closed",
+      "merged_at": "2026-12-15T06:32:19Z",
+      "created_at": "2026-12-15T05:56:12Z",
+      "updated_at": "2026-12-15T06:32:19Z",
+      "head_sha": "985e2fd446650298a531639ceb83d236ebf22fa2",
+      "base_sha": "1b83e503bc39a4fc10c958fd936747ad94381d8d",
+      "head_ref": "codex/ux5-profile-dev-3",
+      "merge_commit_sha": "e68c54ed8d0a84568f4c9dd073516cc98b5d4494"
+    },
+    {
+      "number": 139,
+      "title": "UX5-AUDIT-DEV｜隔離稽核工作區遲到回應，支援清單與計畫分區重試",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/139",
+      "state": "closed",
+      "merged_at": "2026-12-15T06:22:16Z",
+      "created_at": "2026-12-15T03:54:01Z",
+      "updated_at": "2026-12-15T06:22:16Z",
+      "head_sha": "77cb64fbf796b92e55013382aa83c58475529c82",
+      "base_sha": "1b83e503bc39a4fc10c958fd936747ad94381d8d",
+      "head_ref": "codex/ux5-audit-dev",
+      "merge_commit_sha": "012205cb15a92459995740e787be8ac893ef917a"
+    },
+    {
+      "number": 143,
+      "title": "ORCH-LIVE-QUOTA-RECOVERY-1215：核對故障模型後才提前解除 Codex 額度暫停",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/143",
+      "state": "closed",
+      "merged_at": "2026-12-15T06:09:30Z",
+      "created_at": "2026-12-15T05:21:36Z",
+      "updated_at": "2026-12-15T06:09:30Z",
+      "head_sha": "0f50a7be4cdf1cf9f8739cc4ce300c9f0496069c",
+      "base_sha": "1b83e503bc39a4fc10c958fd936747ad94381d8d",
+      "head_ref": "codex/orch-live-quota-recovery-1215",
+      "merge_commit_sha": "50897a607ff2e60ae6b64144ca58a85c1c1bdfca"
+    },
+    {
+      "number": 142,
+      "title": "UX5-COMPLIANCE-DEV：法遵表單保留未知命令，查原並比較版本",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/142",
+      "state": "closed",
+      "merged_at": "2026-12-15T05:15:03Z",
+      "created_at": "2026-12-15T04:55:20Z",
+      "updated_at": "2026-12-15T05:15:03Z",
+      "head_sha": "6e7eb32218562bc05d30c010743450460e301d03",
+      "base_sha": "21bf0a7973a4a4094f1e2abc85286636cc6a2804",
+      "head_ref": "codex/ux5-compliance-dev",
+      "merge_commit_sha": "1b83e503bc39a4fc10c958fd936747ad94381d8d"
+    },
+    {
+      "number": 140,
+      "title": "UX5-PROFILE-DEV-2：跨登入查詢客戶原更正要求與通知回執",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/140",
+      "state": "closed",
+      "merged_at": "2026-12-15T05:05:21Z",
+      "created_at": "2026-12-15T04:33:12Z",
+      "updated_at": "2026-12-15T05:05:21Z",
+      "head_sha": "c999af560a9dc2c6de6115c2702184409a557bf5",
+      "base_sha": "c4bad8932faa6cf531d0c5a56049847be085f443",
+      "head_ref": "codex/ux5-profile-dev-2",
+      "merge_commit_sha": "b2431440509ddb789b269483c4c8520a39c9692e"
+    },
+    {
+      "number": 138,
+      "title": "fix(orchestrator) Recheck inferred Codex quota holds before the reported reset",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/138",
+      "state": "closed",
+      "merged_at": "2026-12-15T04:52:56Z",
+      "created_at": "2026-12-15T03:44:16Z",
+      "updated_at": "2026-12-15T04:52:57Z",
+      "head_sha": "bd16ce62799905b1c1eb1880eedf6960e8789eef",
+      "base_sha": "df9eb85f46c35799d7e7b60aa29a60c7dc42f403",
+      "head_ref": "codex/orch-live-quota-recovery-1215",
+      "merge_commit_sha": "21bf0a7973a4a4094f1e2abc85286636cc6a2804"
+    },
+    {
+      "number": 137,
+      "title": "UX5-CATALOG-DEV：防止型錄審查連點與同筆互斥操作重複送出",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/137",
+      "state": "closed",
+      "merged_at": "2026-12-15T03:48:36Z",
+      "created_at": "2026-12-15T03:30:50Z",
+      "updated_at": "2026-12-15T03:48:36Z",
+      "head_sha": "2a7de9ffb721add8c1581de78726f9e6018c77a9",
+      "base_sha": "df9eb85f46c35799d7e7b60aa29a60c7dc42f403",
+      "head_ref": "codex/ux5-catalog-dev",
+      "merge_commit_sha": "c4bad8932faa6cf531d0c5a56049847be085f443"
+    },
+    {
+      "number": 135,
+      "title": "UX5-ATTRIBUTION-DEV: 防止公司名單在認領期間重複送出",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/135",
+      "state": "closed",
+      "merged_at": "2026-12-15T03:18:52Z",
+      "created_at": "2026-12-15T02:57:49Z",
+      "updated_at": "2026-12-15T03:18:52Z",
+      "head_sha": "bac91a63f370b1fdce9b861b905a0a39c5260a56",
+      "base_sha": "e30995121f12a34a587e9f1f2928d035939f2f3d",
+      "head_ref": "codex/ux5-attribution-dev",
+      "merge_commit_sha": "df9eb85f46c35799d7e7b60aa29a60c7dc42f403"
+    },
+    {
+      "number": 134,
+      "title": "UX5-DELIVERY-DEV：逐會員查原交付，僅恢復已確認失敗項",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/134",
+      "state": "closed",
+      "merged_at": "2026-12-15T03:18:08Z",
+      "created_at": "2026-12-15T02:55:20Z",
+      "updated_at": "2026-12-15T03:18:08Z",
+      "head_sha": "0453842dbbd6a5f96a4db283babe5b9da7d16350",
+      "base_sha": "e30995121f12a34a587e9f1f2928d035939f2f3d",
+      "head_ref": "codex/ux5-delivery-dev",
+      "merge_commit_sha": "73e45155787aeb2f231c19b33e65bfeb685ba3de"
+    },
+    {
+      "number": 129,
+      "title": "UX5-MATCH-DEV 修復匹配評估回應遺失後的重複送出與版本衝突恢復",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/129",
+      "state": "closed",
+      "merged_at": "2026-12-15T01:59:30Z",
+      "created_at": "2026-12-15T01:31:32Z",
+      "updated_at": "2026-12-15T01:59:31Z",
+      "head_sha": "633a4124598f08dd6327406b481632c3a145fdd6",
+      "base_sha": "3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a",
+      "head_ref": "codex/ux5-match-dev",
+      "merge_commit_sha": "e30995121f12a34a587e9f1f2928d035939f2f3d"
+    },
+    {
+      "number": 128,
+      "title": "UX5-RESEARCH-DEV｜外部編修上傳保留基底、比較新版與恢復原筆回執",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/128",
+      "state": "closed",
+      "merged_at": "2026-12-15T01:40:16Z",
+      "created_at": "2026-12-15T01:21:07Z",
+      "updated_at": "2026-12-15T01:40:16Z",
+      "head_sha": "17236ffc8126ff26856f4ab79222c157e2872c85",
+      "base_sha": "3bdc7986dd28fce5c7deb4242dbb30e64ae6de1a",
+      "head_ref": "codex/ux5-research-dev",
+      "merge_commit_sha": "54f75f01921f966ee456ba7eeed309c7aabb5312"
+    },
+    {
+      "number": 127,
+      "title": "UX5-PROFILE-DEV｜客戶 360 收件核對、版本比較與通知待查恢復",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/127",
+      "state": "closed",
+      "merged_at": "2026-12-15T01:39:35Z",
+      "created_at": "2026-12-15T01:05:22Z",
+      "updated_at": "2026-12-15T01:39:35Z",
+      "head_sha": "eb4062f9aeca304e01199a277afc9aab3661203e",
+      "base_sha": "bfee05c919b6bab1a4e058dafb8b79f2d946e069",
+      "head_ref": "codex/ux5-profile-dev",
+      "merge_commit_sha": "2dadb61e3369e38799bd83a56ffae95be15f2ca6"
+    },
+    {
+      "number": 126,
+      "title": "ORCH-SINGLE-APPROVAL-1215 同次工具請求只建立一筆審批",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/126",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-15T00:36:52Z",
+      "updated_at": "2026-12-15T00:52:39Z",
+      "head_sha": "a2e4f882ec7e06c01c8130a273c9d74fcaa5632f",
+      "base_sha": "bfee05c919b6bab1a4e058dafb8b79f2d946e069",
+      "head_ref": "codex/orch-single-approval-1215",
+      "merge_commit_sha": "d6bfd1073f2f4eec59c005087dcebea8029940d2"
+    },
+    {
+      "number": 125,
+      "title": "Allow verified development dependencies while preserving final acceptance",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/125",
+      "state": "closed",
+      "merged_at": "2026-12-15T00:49:34Z",
+      "created_at": "2026-12-15T00:27:48Z",
+      "updated_at": "2026-12-15T00:49:34Z",
+      "head_sha": "e0256f46f6159a575adafa611060b76fcec4d1bd",
+      "base_sha": "56ffbf8e36704c5a142ce68ea2858ad102896ce7",
+      "head_ref": "codex/orch-development-dependency-1215",
+      "merge_commit_sha": "bfee05c919b6bab1a4e058dafb8b79f2d946e069"
+    },
+    {
+      "number": 124,
+      "title": "UX4-UAT-F20-FOCUS-DEV｜固定 #117 的 Windows 焦點取證與離線收據核驗",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/124",
+      "state": "closed",
+      "merged_at": "2026-12-14T22:17:38Z",
+      "created_at": "2026-12-14T21:42:59Z",
+      "updated_at": "2026-12-14T22:17:38Z",
+      "head_sha": "2c813c2a8d484fce27d63f39aa98555455f5fe0c",
+      "base_sha": "5ea959fdaad8eeaa7b2bb6467c2b5d2dcbe3f1b1",
+      "head_ref": "codex/ux4-uat-f20-focus-dev",
+      "merge_commit_sha": "56ffbf8e36704c5a142ce68ea2858ad102896ce7"
+    },
+    {
+      "number": 123,
+      "title": "docs: 補存 UX v5 原始流程、畫面規格與設計提示詞",
+      "url": "https://github.com/ajoe734/longhao-advisory-ops-platform/pull/123",
+      "state": "open",
+      "merged_at": null,
+      "created_at": "2026-12-14T17:55:00Z",
+      "updated_at": "2026-12-14T17:55:00Z",
+      "head_sha": "e6860703a5c3fa1743d0031928b95c8d03653df6",
+      "base_sha": "7253c90065bbc2c5591360c4e25bb14255fe3efa",
+      "head_ref": "docs/ux-v5-original-deliverables-20261214",
+      "merge_commit_sha": "9ce6878c37121b76c331470b401cc677abf612a5"
     }
   ],
-  "direction_findings": [
-    {
-      "id": "DIR-01",
-      "severity": "P0",
-      "finding": "S06 annual_review_due is currently classified as opportunity kind renewal in apps/api/src/modules/crm/source_policy.py; PR123 original UC-11 defines annual review as contractual fulfilment and only additional demand creates a sales opportunity.",
-      "action": "Trace workers/tasks/crm source-generation consumer and separate service obligation from sales opportunity; add negative tests proving annual review alone creates no sales opportunity."
-    },
-    {
-      "id": "DIR-02",
-      "severity": "P0",
-      "finding": "PR182 separates shared signed report access from private recommendation delivery, but only candidate and synthetic same-service entitlement tests exist.",
-      "action": "Merge/review then test all member tiers with common RESEARCH_ACCESS and prove no private recommendation/feed/portfolio leakage."
-    },
-    {
-      "id": "DIR-03",
-      "severity": "P0",
-      "finding": "M09 plugin states no real LINE/SMS/email/entitlement/publication adapters; production guard rejects fake adapters and module registration fails.",
-      "action": "Build and verify real provider adapters/sandbox, durable storage and production auth; do not label PR182 as production-ready."
-    },
-    {
-      "id": "DIR-04",
-      "severity": "P1",
-      "finding": "PR179 member execution-result provenance is synthetic; no authoritative customer trade/position source verified.",
-      "action": "Connect authorized customer data source; separate fills, positions, cash flows, self-reported outcomes and model pool metrics."
-    },
-    {
-      "id": "DIR-05",
-      "severity": "P1",
-      "finding": "No UX5-PRICING dedicated PR found in current open/closed search; fixed offers exist but S13.1-S13.3 full value evaluation/approval/customer acceptance loop is not evidenced.",
-      "action": "Implement internal value assessment and fixed-fee quote workflow; fees must remain service-based, not performance share."
-    },
-    {
-      "id": "DIR-06",
-      "severity": "P1",
-      "finding": "UAT ledger has design coverage only; runner currently PARTIAL/NOT_RUN for S00.1 only.",
-      "action": "Complete domain browser journeys and same-SHA evidence for all 89 flows/199 exception groups/60 modes/7 E2E."
-    },
-    {
-      "id": "DIR-07",
-      "severity": "P1",
-      "finding": "No current dedicated UX5-OPPORTUNITY PR found; current S06 classification requires semantic correction.",
-      "action": "Complete S01-S07 trigger, consent, dedupe, assignment, additional-demand qualification and mature cohort outcomes."
-    },
-    {
-      "id": "DIR-08",
-      "severity": "P1",
-      "finding": "Finance baseline has revenue/refund foundations, but formal expense/payables, cost source, bonus policy and close/reconciliation not verified as complete.",
-      "action": "Connect authoritative accounting evidence and close S15.1-S15.5 including expenses, costs, bonus, refunds."
-    }
-  ],
-  "workflow_evidence": {
-    "latest_dev_head_push_runs": "none returned for exact head query",
-    "pr174_to_pr182_general_checks": "specification/database verification passed; does not prove all product behavior",
-    "pr181_manual_browser_scope": "S00.1 only; positive/negative worklist read/filter; not domain E2E",
-    "pr182_targeted_local_tests": "123 Python M09; 17 Node partial recovery; 10 Node document reload; 46 cross-module tests as PR evidence; synthetic providers only"
+  "assessment_artifacts": {
+    "tasks": "task-status.json",
+    "gaps": "gap-delta.json",
+    "actions": "next-actions.json",
+    "source_review": "source-review.json",
+    "ci_review": "ci-and-dispatch-evidence.json"
   },
-  "limits": [
-    "GitHub task manifest is not the live supervisor board; runtime_import_status is NOT_IMPORTED.",
-    "No VM/supervisor runtime inspection was performed; live worker assignment and task state are unknown.",
-    "No production provider, real customer data, real LegendFlow, bank, PSP or AML sandbox was accessed.",
-    "PR statuses and SHAs are a snapshot; refresh before dispatch or merge."
-  ]
+  "limitations": [
+    "No live task board, runtime heartbeat, active release or deployed product inspected.",
+    "Existing CI raw logs inspected; no new local product/browser tests executed in this review.",
+    "Code read baseline and unmerged candidates distinguished; no full UX5 acceptance claimed.",
+    "Public repository assessment only; no real client KYC/AML/payment information included."
+  ],
+  "last_readback_at": "2026-12-16T20:48:20+08:00",
+  "readback": {
+    "dev_same_as_baseline": true,
+    "review_pr184_head_before_update": "8c1e83a796733238632fd328722d18f6a54deed8",
+    "pr181_head_unchanged": true,
+    "pr182_head_unchanged": true,
+    "pr185_head_unchanged": true
+  }
 }

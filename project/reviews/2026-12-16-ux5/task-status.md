@@ -1,38 +1,37 @@
-# UX v5｜24 個工程任務現況
+# UX v5｜24項任務的現況與下一個交付
 
-查核基準：dev c80cd53d85c7afd5c504877590446c9b415e410b；候選 PR 另列其 head。狀態是 GitHub 可觀察的實作／候選狀態，不是 live supervisor board 狀態。父任務完成必須以同一產品 SHA 的畫面、正常／例外／退回／恢復與 E2E 證據判定。
+程式基準 `c80cd53d85c7afd5c504877590446c9b415e410b`。候選依下列PR精確head讀取；已合併、候選領域核心、已掛載UI及全流程驗收分開記錄。本表不改現場任務狀態。
 
-| 任務 | 當前可見成果 | 目前候選／PR | 本次判定 | 尚未能宣告完成的原因 |
-|---|---|---|---|---|
-| UX5-FOUNDATION | 13 主導覽、共用外框、11 共用狀態已合併；#151/#156 修焦點與尺寸 | #166 已合併 | 基礎已進 dev，父任務仍待全模式驗收 | 60 模式入口、各頁共用狀態、1280/1440/1600、鍵盤及跨頁狀態未同版驗收 |
-| UX5-PROFILE | 網站資料接收／核對摘要、版本與原通知恢復的部分修正 | #127、#161 已合併 | 部分實作 | 網站原件更正、人工核對結果、跨工作階段通知回執及完整 E2E 尚未同版驗收 |
-| UX5-CATALOG | 目錄查核與上架既有功能；快照比較及過期阻擋 | #170 開啟 | 候選審查中 | 同來源版本、資料時點、上架核准及瀏覽器流程未完成 |
-| UX5-MATCH | 既有匹配、No Match、原命令重載恢復 | #173 已合併；#183 開啟；#160 為較早候選需核對是否過時 | 基礎合併，釐清抽屜候選中 | 逐項適配理由、網站補件、重大變動重評、完整 UC-03-C 及真瀏覽器驗收仍待完成 |
-| UX5-SUBSCRIPTION | 既有固定方案、契約承接與權益開通基礎 | 本次 open PR 清單未見明確 UX5 專項候選；需核對舊 #71 等基礎是否完整覆蓋 v5 | v5 專項未證明 | 簽署、公司承接、付款、契約生效、權益及前台同步須分欄；多契約、增購、續約、變更與不承接流程未同版驗收 |
-| UX5-DECISION | Decision Inbox、事件來源核驗及局部恢復 | #130 開啟 | 候選審查中 | 原事件版本／hash衝突、證據缺漏、來源權威查詢及 UI 全流程未完成 |
-| UX5-RESEARCH | 外部下載編修、上傳、版本差異與恢復有部分合併成果 | #128 已合併；目前未見可代表整個父任務完成的新候選 | 部分實作 | 原稿直接採用、分析師實質覆核、簽署本人資格、確切版本與自動發布須同版完整驗收 |
-| UX5-DELIVERY | 逐會員交付、原 delivery 查詢、失敗恢復；共用研究取用權限分離 | #182 開啟；#168 等已合併局部恢復 | 重要候選待審 | #182 目前是合成 provider／TestClient；真實 M09 adapters 未接。跨不同會員方案的共用閱讀權益、私人建議隔離及更正撤回 E2E 未完成 |
-| UX5-MEMBER | 會員授權撤回與未知結果恢復；專屬 Portfolio 綁定及採納回報基礎 | #131、#179 開啟；#163 已合併局部恢復 | 部分候選待審 | #179 仍以合成授權來源為主；缺真實會員持倉／交易資料來源、個別研究簽署交付全鏈及本人結果來源品質驗收 |
-| UX5-OPPORTUNITY | S01–S07 source policy、CRM source generation／分派已有基礎 | 本次未找到明確 UX5-OPPORTUNITY 專項 PR | 有基礎但方向需修正 | S06 annual_review_due 在 source_policy.py 分類為 renewal；原 UC-11 要求年度回顧是履約義務，只有額外需求才建立商機。須追查 worker generation handler 與既有測試 |
-| UX5-ATTRIBUTION | 分派、來源 cohort、公司名單認領核心與原命令恢復 | #177 開啟；#135 已合併局部連點修正 | 部分候選待審 | #177 明確未接正式 UI 入口、無 API／migration；成交歸因、公司名單交接及成熟 cohort 完整流程仍在母卡 |
-| UX5-PRICING | FixedOffer／核定方案基礎存在 | 本次未找到明確 UX5-PRICING 專項 PR | 尚未證明完整實作 | S13.1 服務容量與成本、S13.2 內部價值評估、S13.3 固定報價核准與客戶接受尚未形成閉環；不可依投資獲利比例收費或個別議價 |
-| UX5-SERVICE | 同案服務／客服及履約基本路徑 | #133 開啟 | 候選審查中 | 服務來源、日程、未完義務、重開、工時與成本、年度回顧與商機分流仍需完整驗收 |
-| UX5-LEDGER | 收款、收入認列、退款與財會控制基礎 | #75 等既有財會成果；本次未找到新的 UX5-LEDGER 專項 PR | v5 全範圍未證明 | 供應商請款、驗收、應付、出款、預算、資產、保證金、月結與成本分攤尚缺同鏈證據 |
-| UX5-BONUS | 歸因與獎金計算基礎存在 | 本次未找到 UX5-BONUS 專項 PR | 未證明 | 核定政策版本、實際促成人、財會確認收入、退款追調、重複沖減防護與付款回執未同鏈驗收 |
-| UX5-REFUND | 退款試算、核決、原筆查詢的既有基礎 | #75 等舊財會成果；本次未見新的 UX5-REFUND 專項 PR | v5 全範圍未證明 | 契約終止生效與退款分離、拒付、原款項、收入及佣金追調、跨重啟恢復需完整驗收 |
-| UX5-AML | 受限案件、EDD、證據選取與部分恢復 | #178 開啟；#171 已合併局部修正 | 候選審查中 | 受限申報決策、主管核准、送件／人工送件證據、原回執與正式名單 provider 未完成 |
-| UX5-COMPLIANCE | 素材／制度版本治理基礎 | #176 開啟 | 候選審查中 | 核准政策實際生效、通路使用證據、版本影響與制度／契約／系統改版全鏈未驗收 |
-| UX5-PEOPLE | 資格、離職撤權與工作交接局部修正 | #174 開啟；#169 等已合併 | 候選審查中 | 職務用途、資源 scope、代理期限、利益衝突、簽署資格及 Windows 權限負向流程未同版驗收 |
-| UX5-AUDIT | 稽核計畫、證據及缺失改善部分實作 | #180 開啟；#172 已合併 | 候選審查中 | 抽樣母體鎖定、證據來源時點、獨立複查、正式 migration／持久化及全角色瀏覽器驗收未完成 |
-| UX5-OPS | 原筆恢復、權限及事件異常部分實作 | #175 開啟；#168 等已合併 | 候選審查中 | 個資請求、資安事故、供應商退出、備份還原、跨重啟持久化及正式 M09/provider recovery 未完成 |
-| UX5-KPI | 經營分析工作台、同快照與成本完整性部分修正 | #148 開啟；#165 已合併 | 候選審查中 | #148 尚有兩項 review finding；成本來源、正式工時單價、成熟 cohort、實現貢獻與財會關帳對帳未完成 |
-| UX5-UAT-PREP | runner、收據與 S00.1 真瀏覽器雙例部分證據 | #181 開啟；此前有 UAT-DEV 工具成果 | 僅部分完成 | 目前只探測 S00.1 工作清單讀取／篩選，coverage=PARTIAL、acceptance=NOT_RUN；Windows Edge 及全領域 runner 尚待 |
-| UX5-UAT | 89流程、199例外、60模式、7條跨部門鏈的驗收定義 | 未見 89/89 同版完成報告 | 尚未執行完整驗收 | flow/screen ledger 無逐列 PASS；同一產品 SHA 的瀏覽器、API、權限、持久化、副作用與帳務證據未齊 |
+| 任務 | 已確認的增量 | 候選／現況判斷 | 下一個必須交付的結果 |
+|---|---|---|---|
+| [UX5-FOUNDATION](../../ux-v5-workpackets/UX5-FOUNDATION.md) | 共用外框、13 導覽與11狀態；候選/交付/目錄/匹配等入口狀態及焦點已有增量。（[#122](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/122)、[#151](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/151)、[#156](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/156)、[#166](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/166)） | PARTIAL_MERGED | 60模式的正式入口、各角色狀態、桌面三寬及鍵盤完整驗收仍未證明。 |
+| [UX5-PROFILE](../../ux-v5-workpackets/UX5-PROFILE.md) | 跨登入查原更正要求及通知回執已由#140補上；合併覆核與送出草稿保存有進展。#185新增待核對清單領域核心。（[#127](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/127)、[#140](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/140)、[#144](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/144)、[#161](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/161)） | [#185](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/185) | 接#185至正式HTTP、我的工作及客戶360；逐題/原件→固定Profile版人工核對→有效結果供MATCH/SUBSCRIPTION使用；技術同步問題不向客戶重索檔。 |
+| [UX5-CATALOG](../../ux-v5-workpackets/UX5-CATALOG.md) | 目錄審查防重送已合併；#170補同來源快照比較與過期阻擋候選。（[#137](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/137)） | [#170](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/170) | 上架/暫停影響預覽；一般說明修訂與重大風險重評；可讀來源、舊服務與新訂閱分流，全UC02瀏覽器驗收。 |
+| [UX5-MATCH](../../ux-v5-workpackets/UX5-MATCH.md) | #173承接#160補整頁重載原命令及重新授權；#183為原評估依據/逐項阻擋抽屜候選。（[#129](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/129)、[#173](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/173)） | [#183](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/183) | 接正式Profile核對版；重大變動影響哪些有效服務及重評回復；UC03完整流程。舊#160不另重做。 |
+| [UX5-SUBSCRIPTION](../../ux-v5-workpackets/UX5-SUBSCRIPTION.md) | 固定服務、申辦、承接、契約與權益已有基礎；本輪未見涵蓋完整v5的新候選。（[#71](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/71)） | BASELINE_PRESENT_V5_GAPS | 同一申辦對齊客簽/公司承接/付款/契約生效/有效權益；接核准固定報價及原接受事件；多契約、變更、拒絕及未知結果。 |
+| [UX5-DECISION](../../ux-v5-workpackets/UX5-DECISION.md) | #130仍為來源衝突、失效恢復及原事件核驗候選。（既有基礎／本輪無完整新交付） | [#130](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/130) | 合併時保留原Decision Event版/hash；接原稿正式審閱入口，失效來源不可繼續簽署；驗全UC05。 |
+| [UX5-RESEARCH](../../ux-v5-workpackets/UX5-RESEARCH.md) | 外部修訂上傳及版本差異/原筆恢復有基礎；最新research.tsx其他修改沒有修掉簽署資格及已閱版本問題。（[#128](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/128)） | OPEN_RECONFIRMED_GAPS | W01直接採原稿；W03讀權威資格；W04固定已閱bundle，變更必重新檢閱；簽驗成功自動發布；整頁/應用重啟原筆恢復。 |
+| [UX5-DELIVERY](../../ux-v5-workpackets/UX5-DELIVERY.md) | 逐會員原交付查詢與恢復已合併；#182解除原delivery門檻。（[#134](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/134)、[#168](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/168)） | [#182](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/182) | 候選仍依模型訂閱與報告service_codes限制共用研究；獨立共同閱讀資格、跨方案/未訂閱模型可讀、私密資料隔離，再接正式ports及全UC08。 |
+| [UX5-MEMBER](../../ux-v5-workpackets/UX5-MEMBER.md) | #163已承接#131授權撤回/未知恢復；#179補確切發布版本、會員資料來源及缺漏/更正的候選。（[#163](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/163)） | [#179](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/179) | 真實授權持倉/交易來源與完整度；會員實績不等於pool或會員自述；專屬研究簽署交付與用途撤回全鏈。 |
+| [UX5-OPPORTUNITY](../../ux-v5-workpackets/UX5-OPPORTUNITY.md) | 現有S01–S07規則、來源生成、分派及cohort；S06實際仍建立renewal Opportunity。（既有基礎／本輪無完整新交付） | CONFIRMED_DIRECTION_DEFECT | 修W02事件及舊測試；W01只有費用潛力無新增需求時終結本次升級，不自動建調價案；各來源入選/排除、聯絡依據、容量及完整結果。 |
+| [UX5-ATTRIBUTION](../../ux-v5-workpackets/UX5-ATTRIBUTION.md) | 公司名單認領防連點已合併；#177補原命令與未知恢復領域核心。（[#135](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/135)） | [#177](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/177) | #177接正式API/畫面/持久化；實際促成、維護歸屬、獎金受領人分開；已指派成熟分母與未指派規則品質分開。 |
+| [UX5-PRICING](../../ux-v5-workpackets/UX5-PRICING.md) | FixedOffer/核定服務推薦可沿用，S13.1/.2/.3仍不足以完成版本化價值評估與報價流程。（既有基礎／本輪無完整新交付） | OPEN_RECONFIRMED_GAPS | 服務/成本/容量版→可用資料下內部評估→核准固定報價→客戶明示接受→契約；個別固定報價依核定授權帶，不自造禁止或放寬政策。 |
+| [UX5-SERVICE](../../ux-v5-workpackets/UX5-SERVICE.md) | 同案服務/客服已有基礎，#133為結案證據與未完義務候選。（既有基礎／本輪無完整新交付） | [#133](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/133) | 履約來源及年度回顧先入服務；日程、未完義務、重開、實際工時/成本、對客摘要與內部筆記，全UC14。 |
+| [UX5-LEDGER](../../ux-v5-workpackets/UX5-LEDGER.md) | 收款、對帳、認列、退款、會計輸出與月結有既有實作。（既有基礎／本輪無完整新交付） | BASELINE_PRESENT_V5_GAPS | S15.3完整支出應付/驗收/核決/出款/對帳、預算資產押金、正式成本statement；缺資料不填零；接入正式持久化及收入成本同鏈。 |
+| [UX5-BONUS](../../ux-v5-workpackets/UX5-BONUS.md) | 可沿用既有獎金政策、試算、調整及付款核心；本輪無完整v5新證據。（既有基礎／本輪無完整新交付） | BASELINE_PRESENT_V5_GAPS | 以財會已賺取未稅收入E及實際促成核算；核准/付款/原回執；退款追調不重扣E或重複沖回；全鏈與資料庫驗收。 |
+| [UX5-REFUND](../../ux-v5-workpackets/UX5-REFUND.md) | 退款核決、狀態及原筆恢復基礎可沿用。（既有基礎／本輪無完整新交付） | BASELINE_PRESENT_V5_GAPS | 終止生效不等待退款；重複扣款退款不終止合法服務；原款項/收入/獎金調整同鏈；跨重啟不重出款。 |
+| [UX5-AML](../../ux-v5-workpackets/UX5-AML.md) | 受限證據選取、原命令及重送本文保存已合併；#178新增申報核決/回執/補正領域核心。（[#159](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/159)、[#171](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/171)） | [#178](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/178) | #178尚需正式HTTP契約/受限S17.3操作/持久化/worker；公司政策與真名單/申報接線分列；一般角色只看中性限制。 |
+| [UX5-COMPLIANCE](../../ux-v5-workpackets/UX5-COMPLIANCE.md) | 素材/制度命令恢復及撤回前使用證據已有增量；#176顯示合成環境現行版與待審改版。（[#142](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/142)、[#157](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/157)） | [#176](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/176) | 現行政策須追正式權威版本；生效與待審分離、受影響契約/程序/訓練及實際通路使用證據。 |
+| [UX5-PEOPLE](../../ux-v5-workpackets/UX5-PEOPLE.md) | 資格失效/離職撤權與交接、原身分原命令恢復已有增量；#174補版本化授權範圍。（[#145](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/145)、[#155](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/155)、[#169](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/169)） | [#174](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/174) | #174自己揭露新8筆請求/回應對共用OpenAPI 0/8相容，須由steward修生成器/契約/客戶端；再驗核決、生效、到期、會話及下載撤權。 |
+| [UX5-AUDIT](../../ux-v5-workpackets/UX5-AUDIT.md) | 遲到回應隔離、證據重讀、原期限/逾期/複查顯示已合併；#180補完整母體與鎖樣。（[#139](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/139)、[#152](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/152)、[#167](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/167)、[#172](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/172)） | [#180](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/180) | 母體權威來源/版本及可重現抽樣；正式持久化；原件到缺失→改善→獨立複查，全角色UI。 |
+| [UX5-OPS](../../ux-v5-workpackets/UX5-OPS.md) | 原命令/412恢復及合成CRM、人員治理備份演練有進度；#175補個資請求領域核心。（[#146](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/146)、[#154](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/154)、[#162](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/162)） | [#175](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/175) | 個資HTTP/畫面/正式資料處理接線；資安、供應商退出；應用+正式DB+outbox/inbox恢復及control totals，不能將合成快照還原當完整DR。 |
+| [UX5-KPI](../../ux-v5-workpackets/UX5-KPI.md) | #165已承接#148並修摘要授權、缺成本顯示與微秒快照；舊#148 finding不能原樣列為現行bug。（[#165](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/165)） | PARTIAL_MERGED_DATA_GAPS | 可信會員資料、正式成本/單價/分攤、個人成熟有效已指派分母，與來源全樣本入選/排除/未指派另列；涉及轉換結果的規則比較使用一致成熟窗口、財會/獎金/退款同版對帳與貢獻；舊#148待現場收斂。 |
+| [UX5-UAT-PREP](../../ux-v5-workpackets/UX5-UAT-PREP.md) | #149有runner/receipt基礎；#181真Chrome158三寬、故意失敗負例、CI安裝順序及Node/DOM實跑。（[#149](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/149)） | [#181](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/181) | #181未合併；只有S00.1一個probe。將領域案例接實際入口/API/副作用及持久化，保留Windows Edge及完整證據責任。 |
+| [UX5-UAT](../../ux-v5-workpackets/UX5-UAT.md) | 89流程/199例外/60模式/7鏈驗收定義仍完整保留。（既有基礎／本輪無完整新交付） | FULL_ACCEPTANCE_NOT_PROVEN | 同一整合SHA逐項執行；把設計分母、runner probe及產品E2E結果分開，不用1/355推整體完成率。 |
 
-## 如何使用這張表
+## 判定邊界
 
-- 「已合併」只表示某個局部候選已進 dev，不代表父任務完成。
-- 「本次未找到專項 PR」表示本次 GitHub 搜尋未找到可證明 v5 專項已交付的 PR；不是斷言從未有人做過，Supervisor 應對照 live board 與 worktree。
-- 一個 PR 可同時補一個 W 工作項，但不能取代原 UX5 父卡、原始 89 子流程與 E2E 驗收。
-- 所有候選均需確認 branch/head/base、review、CI 實際 checkout SHA、merge SHA、merge 後驗收。
-- 本文件不修改任何 live task 狀態。
+- 尚未查到完整父任務驗收，不能據此推論完全沒有實作。
+- 舊PR被新PR承接的證據見[驗收與候選收斂](uat-and-release-gates.md)；不要從仍open或squash後非祖先就判定需要重做。
+- `execution_review.runtime_import_status=NOT_IMPORTED`是12/15交付的歷史註記，最新live board未觀察。
+- 優先工作接回既有W編號，見[下一工作](next-actions.md)；24任務及117工作項不另造第二套任務板。

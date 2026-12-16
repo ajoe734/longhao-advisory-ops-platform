@@ -1,16 +1,17 @@
 # UX v5 工程派工與驗收
 
-## 2026-12-16 進度刷新與方向驗證
+## 2026-12-16 進度與方向驗證
 
-最新查核與決策依據已移至 [2026-12-16 UX v5 開發進度與方向驗證](reviews/2026-12-16-ux5/README.md)。該報告以 PR #123 原始設計重新核對 dev c80cd53d85c7afd5c504877590446c9b415e410b、最新候選 PR、程式碼與 UAT runner。
+先讀 [最新盤點](reviews/2026-12-16-ux5/README.md)、[24任務狀態](reviews/2026-12-16-ux5/task-status.md)、[18缺口更新](reviews/2026-12-16-ux5/gap-delta.md)及[下一工作](reviews/2026-12-16-ux5/next-actions.md)。本次續接PR184，程式固定dev `c80cd53d85c7afd5c504877590446c9b415e410b`，候選各自固定head。
 
-重要新增判斷：
-- PR #182 正在修正共用正式研究取用與私人建議 feed 分離；仍為合成候選，尚未合併或完成正式 M09 provider 接線。
-- 原始 UC-11 將 S06 年度回顧定義為契約履約義務；目前 CRM source policy 將 annual_review_due 分類為 renewal，需追查來源生成路徑並修正語意。
-- UAT runner 目前只涵蓋 S00.1 工作清單探測，不能宣稱 89 流程、199 例外、60 畫面與 7 條 E2E 完成。
-- 任務清單仍是版本化定義，runtime_import_status=NOT_IMPORTED；Supervisor 必須先核對 live board，不能將本文件當作已匯入的現場派工卡。
+- S06已核實直接建立renewal Opportunity，應改履約義務，新需求才另立商機。
+- #182移除原delivery門檻，但仍有模型/服務閱讀限制；共同研究授權需與私人訊號獨立。
+- #140通知查原、#163會員恢復、#165KPI、#173匹配恢復已有成果；#131/#148/#160為已被承接的舊候選，需現場核對後收斂。
+- #181有同候選Chrome三寬/正負例及Node/DOM，仍只S00.1讀取probe；完整89/199/60/7同版驗收未證明。
+- 原稿採用/簽署、固定報價、正式支出成本、受限申報/治理入口及本庫正式持久化是下一輪重點，十四模組並行。
+- 原manifest `execution_review.runtime_import_status=NOT_IMPORTED`為12/15歷史註記；本輪live未讀，狀態NOT_OBSERVED。最新參照放`latest_progress_review`，未覆寫原任務角色/依賴/驗收。
 
-本次刷新是評估與文件更新，不修改產品程式、不啟動 worker、不變更 live task 狀態。舊的 2026-12-15 評估保留為歷史快照，不覆寫其固定 SHA。
+Supervisor依原runbook核live/archive，將12項行動接回既有24任務/117W；不無條件重播assign、不關掉父任務剩餘範圍。本輪只更新文件與任務規格引用。
 
 ## 2026-12-15 接回入口：以 PR #123 原稿補強現況與執行
 

@@ -1,63 +1,58 @@
-# 龍好投顧 UX v5｜2026-12-16 開發進度盤點與方向驗證
+# 龍好投顧 UX v5｜2026-12-16 進度盤點與方向驗證
 
-查核時間：2026-12-16（Asia/Taipei）。本文件以 PR #123 原始 UX v5 設計為產品依據，核對目前 dev、已合併 PR、開啟中的候選 PR、程式碼、工作包及 UAT runner。這是一次唯讀盤點的文件化結果；本次未修改產品程式、未啟動 supervisor／worker，也未變更 live task board。
+**結論：開發有實際進展，仍處於內部整合與流程補齊階段；完整UX v5營運及E2E驗收尚未被證明。下一輪應優先完成業務正常路徑與正式資料接線，並修正已核實的S06及共同研究閱讀規則。**
 
-## 結論
+本次接續PR #123原稿及已合併PR #132，並在既有 [PR #184](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/184) 追加直接程式/CI核讀及接續工作。只修改盤點、方向及任務規格文件。
 
-**方向大致正確，實作由模組功能逐步轉向跨頁命令恢復與流程一致性；但仍不能宣稱 UX v5 完成或可正式營運。**
+## 基準與進度
 
-- 活躍整合分支 dev：c80cd53d85c7afd5c504877590446c9b415e410b（PR #173 合併後的基準）。
-- 最新 dev 有共用外框、13 項主導覽、11 種共用狀態、會員資料核對、匹配、決策、研究、交付、財會、CRM、AML、稽核等已合併基礎。
-- 12/16 新增多個 UX5 專項候選 PR；#181 的真瀏覽器證據只涵蓋 S00.1 工作清單讀取／篩選，#182 正在分離共用正式研究取用與私人訊號 feed。
-- 89 條流程、199 個例外案例群、60 個畫面模式、460 欄位、204 個動作是設計覆蓋，不是驗收結果。現有 flow/screen ledger 沒有逐列 PASS 狀態；UX5 runner 明示 PARTIAL／NOT_RUN。
-- UX5 任務清單仍是版本化定義，不是 live board。其 execution_review.runtime_import_status 為 NOT_IMPORTED；無法只靠 GitHub task manifest 判定 supervisor／auto worker 現場卡片狀態。
-- dev 與 main 已分歧：dev 相對 main ahead 98 / behind 5。不可直接把 dev 快轉 main，須先決定合併策略與發布基準。
+- 程式基準：`dev@c80cd53d85c7afd5c504877590446c9b415e410b`（#173合併版）。日期2026-12-16，Asia/Taipei；各候選head見證據快照。
+- 相較前次12/15 10:04盤點，核對範圍新增 **34個合併PR**：28個產品/測試相關、5個orchestrator維運、1個文件PR132。這是交付活動，不能換算產品完成率。
+- PROFILE原更正要求/通知GET、MATCH整頁恢復、會員授權、逐人交付、AML證據、People撤權、Audit期限與回應隔離、合成備援，以及KPI快照/缺成本顯示，都有已合併增量。
+- #174/#175/#178/#180/#185等候選有新增功能，但部分只是領域核心或存在正式契約差異；畫面可操作與完整父任務驗收仍需分別確認。
+- #181已有同候選Chrome三寬正負例及Node/DOM實跑；目前僅S00.1讀取/篩選probe，完整89/199/60/7仍未驗完。
+- 本輪未觀察live task board/active release/心跳。12/15 manifest的NOT_IMPORTED是歷史交付註記，不能據此說今日尚未派工。
 
-## 先讀
+## 文件入口
 
-1. [Task-by-task 狀態](task-status.md)
-2. [方向驗證與原稿差異](direction-validation.md)
-3. [E2E、正式串接與發布關卡](uat-and-release-gates.md)
-4. [機器可讀證據快照](evidence-snapshot.json)
+| 文件 | 用途 |
+|---|---|
+| [24任務狀態](task-status.md)／[JSON](task-status.json) | 每個原任務的已合併增量、候選、剩餘交付及證據限制 |
+| [18缺口差異](gap-delta.md)／[JSON](gap-delta.json) | 逐項更新PR132既有UXG，保留已完成部分、不重派舊缺口 |
+| [方向驗證](direction-validation.md) | 哪些符合營運本質、哪些是已核實偏差，以及如何衡量效果 |
+| [12項下一工作](next-actions.md)／[JSON](next-actions.json) | 接回原24任務/117W，列具體修改、範圍、可沿用PR、完成條件及E2E |
+| [直接程式核讀](source-review.md)／[JSON](source-review.json) | 22項客戶/研究/財會/治理發現，固定path、line及SHA |
+| [CI與派工證據](ci-and-dispatch-evidence.md)／[JSON](ci-and-dispatch-evidence.json) | 5個實際CI job、17skip修正、3組承接PR、現場可見度及6項驗收發現 |
+| [E2E與交付判斷](uat-and-release-gates.md) | 七條旅程、同版證據、正式內部/外部/政策界線 |
+| [證據快照](evidence-snapshot.json) | branch、PR、版本與判定來源 |
+| [文件驗證](validation-report.json) | 任務保留、W映射、來源路徑及獨立複核結果 |
 
-## 重要 PR 與證據
+原完整流程、畫面及CTA仍由 [24份工作包](../../ux-v5-workpackets/README.md)、[89流程](../2026-12-15-ux5/flow-acceptance.json)、[60畫面](../2026-12-15-ux5/screen-acceptance.json)及[完整E2E](../2026-12-15-ux5/e2e-acceptance-plan.md)承擔；本次沒有重建第二套設計。
 
-### 已合併、可沿用但不可等同父任務完成
-- [#166 FOUNDATION](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/166)：13 項主導覽、共用外框及 11 種狀態的主要基礎；另有 #151/#156 後續版面／焦點修正。
-- [#165 KPI 初始整合](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/165)：經營分析工作台及同快照一致性基礎；後續 #148 仍在獨立審查。
-- [#168 DELIVERY 恢復](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/168)：原交付查詢與恢復的局部能力。
-- [#169 PEOPLE](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/169)：人員變更與工作交接的部分恢復。
-- [#171 AML](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/171)：受限證據選取及查原恢復。
-- [#172 AUDIT](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/172)：稽核到期與覆核進度的局部修正。
-- [#173 MATCH](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/173)：匹配頁重載後保留原命令並重新授權；#183 再補 S03.2 依據抽屜。
+## 需要經營者與supervisor注意的五件事
 
-### 仍開啟的主要候選
-- [#130 DECISION](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/130)：決策來源衝突與失效恢復。
-- [#131 MEMBER](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/131)：會員授權撤回與未知結果恢復。
-- [#133 SERVICE](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/133)：同案服務結案證據。
-- [#148 KPI](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/148)：分析快照一致性，仍有兩項獨立審查 finding 待修。
-- [#170 CATALOG](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/170)：同來源快照比較與過期比較阻擋。
-- [#174 PEOPLE](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/174)、[#175 OPS](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/175)、[#176 COMPLIANCE](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/176)、[#177 ATTRIBUTION](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/177)、[#178 AML](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/178)、[#179 MEMBER](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/179)、[#180 AUDIT](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/180)。
-- [#181 UAT-PREP](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/181)：瀏覽器雙例與 runner 證據；目前只探測 S00.1。
-- [#182 DELIVERY](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/182)：共用正式研究取用與私人建議 feed 分離。
-- [#183 MATCH](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/183)：S03.2 原評估依據及逐項阻擋原因。
+### 1. 年度回顧實際被建成續約商機
 
-PR #174–#182 的一般規格／資料庫 CI 通過，不代表所有產品 UI 或外部供應商驗收通過。#181/#182 尚無已提交的 GitHub review records；#183 是本次刷新時新開候選。
+已直接追到HTTP→generate_source→_assign；現行S06建立renewal Opportunity，舊QA也期待與S05商機去重。應改成契約履約義務，新增需求才另立商機，並同步修正測試及考核分母。
 
-## 方向總評
+### 2. #182尚未完成共同研究的產品要求
 
-- **符合原始產品方向：** 低階會員訂閱既有模型組合；高階會員有專屬 Portfolio；分析師對確切研究版本負責；共用研究與私人建議分離；會員自行決定及自行下單；顧問費依固定服務內容收取；業務依來源與成熟 cohort 考核。
-- **需立即修正的語意風險：** 目前 CRM SOURCE_CONDITIONS 將 S06 annual_review_due 分類為 renewal/service_review；原始 UC-11 將年度回顧定義為契約履約義務，只有確認額外需求才建立商機。必須追查來源生成 handler，不能讓年度回顧本身變成銷售商機。
-- **尚未被證明的核心承諾：** 所有適用會員可讀共用正式研究庫；所有會員等級共用 RESEARCH_ACCESS 權益映射；高階會員的真實授權持倉／交易來源；固定顧問費內部價值評估到客戶同意、收入、成本與獎金；完整 89/199/60/7 同版 E2E。
-- **正式營運阻斷：** M09 plugin 明確註記目前沒有真實 LINE/SMS/email/entitlement/publication adapters；production guard 會拒絕 fake adapter，模組註冊回報 MODULE_REGISTRATION_FAILED。這是正式串接缺口，不是單純 UI 待美化。
+它已解除原delivery限制，但對model仍要求訂閱binding、對報告仍要求service_codes符合。不同方案/未訂閱該模型的合格會員讀共同正式報告仍需修改授權模型；私人建議及持倉保持本人限定。不能只補一個跨方案測試就宣稱完成。
 
-## 建議執行順序
+### 3. 研究及收費的正常路徑不能留空
 
-1. 先審查並整合 #182、#181、#183 及其他已形成候選的工作；不可因局部 PR 合併就關閉父 UX5 任務。
-2. 修正 S06 年度回顧履約／商機來源分類，補來源生成與成熟 cohort 反例。
-3. 完成 #182 共用報告權益跨會員方案驗收，並明確定義所有會員共同 RESEARCH_ACCESS 的核定映射。
-4. 補齊 UX5-PRICING、OPPORTUNITY、SUBSCRIPTION、LEDGER、BONUS、REFUND 的整條商業與財會流程，不再只做局部恢復。
-5. 由 UAT-PREP 把 89 條流程、199 個例外、60 個畫面和 7 條 E2E 接入真實產品入口；現有 S00.1 runner 不能替代領域 E2E。
-6. 最後固定一個合併 SHA，執行同版 UI、API、權限、資料持久化、重啟恢復及正式 provider sandbox 驗收；再處理 dev/main 分歧與發布。
+原稿直接採用、本人已閱bundle簽署仍缺；S13.1/.2/.3完整服務/成本/容量、內部價值、核准固定報價及客戶接受尚未形成。支出AP與正式CostStatement也缺，現階段不能用缺成本的貢獻數字考核業務。
 
-本文件不宣稱產品已完成，也不修改現場 supervisor board。
+### 4. 本平台正式持久化是自己的工程責任
+
+13個核心plugin直接memory、CRM可選開發SQLite，People/Decision另有局部SQLite。正式repository、跨模組權威ports與原子audit/outbox/inbox不能全部歸因外部沒接。外部sandbox缺少與本庫未實作須分列；production拒絕fake的防護應保留。
+
+### 5. 舊候選與現場狀態要正確接回
+
+已核對 #131→#163、#148→#165、#160→#173 的承接歷史及改動檔內容一致。前面三張仍open不表示要重做，#148舊finding也不能繼續當現行缺陷。Supervisor先核live及最新head，再按原流程清理superseded PR，父任務剩餘範圍保留。
+
+## 下一輪執行方向
+
+按 [next-actions.md](next-actions.md) 將12項行動附回原W。業務/研究/財會正常路徑、治理正式入口、內部資料接線及E2E並行；每個候選交付都要有實際業務結果。保留有價值的查原/恢復修正，不讓局部可靠性工作取代整條營運流程。
+
+本輪沒有改產品、外部repo、CI、live task、worker或部署；GitHub文件變更可由正常review流程接回。完整產品是否通過，以同一整合SHA的操作、帳務、權限、持久化與外部證據判定。
