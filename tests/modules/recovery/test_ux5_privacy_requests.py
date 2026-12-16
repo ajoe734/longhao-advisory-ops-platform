@@ -199,7 +199,7 @@ def test_supplement_in_place_then_access_and_secure_response(case):
 
 def test_correction_requires_a_distinct_version_and_preserves_advice(case):
     advice = replace(case.source.item, category="advice", version_id=uuid4(), purpose="evidence")
-    case.change(kind="correct", scope=(case.source.item, advice))
+    case.change(kind="correct", correction_sha256="a" * 64, scope=(case.source.item, advice))
     case.approve()
     decisions = case.core.view(case.maker, case.uid)["decisions"]
     assert [(i["category"], i["action"]) for i in decisions] == [("advice", "retain"), ("contact", "append_version")]
@@ -224,7 +224,7 @@ def test_stop_use_needs_service_reassessment_even_if_retention_applies(case):
     stop, reassess = case.operations()
     assert [stop["kind"], reassess["kind"]] == ["stop_use", "reassess_services"]
     case.confirm(stop)
-    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_WORK_PENDING")
     assert case.confirm(reassess).response["status"] == "reply_ready"
 
 
@@ -341,8 +341,8 @@ def test_copy_and_reply_unknown_query_only_committed_operations(case):
     assert case.core.execute(process, case.owner).replayed
     assert case.effects() == before
     assert case.source.calls.count((case.tenant, case.uid, key)) == 1
-    case.reject(case.command("process"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
-    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
+    case.reject(case.command("process"), case.owner, 409, "PRIVACY_ALREADY_PROCESSED")
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_WORK_PENDING")
     case.reject(case.command("lookup", operation_id=str(uuid4())), case.owner, 409, "PRIVACY_LOOKUP_UNAVAILABLE")
     assert case.confirm(second, "failed").response["status"] == "processing"
     assert case.confirm(second).response["status"] == "reply_ready"
@@ -354,7 +354,7 @@ def test_copy_and_reply_unknown_query_only_committed_operations(case):
     assert case.core.execute(query, case.owner).response["status"] == "reply_pending"
     assert case.operations()[-1]["status"] == "unknown"
     assert case.core.case_view(case.service, case.uid)["customer_result"] is None
-    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_RECEIPT_PENDING")
     case.reject(case.command("assess"), case.maker, 409, "PRIVACY_ASSESSMENT_UNAVAILABLE")
     assert case.core.execute(reply, case.owner).replayed
     assert case.confirm(original, "sent").response["status"] == "reply_pending"
@@ -575,3 +575,19 @@ def test_actor_sees_pending_work_instead_of_a_reapproval_prompt(case):
     case.confirm(case.operations()[0])
     case.act("reply")
     case.reject(case.command("reply"), case.owner, 409, "PRIVACY_RECEIPT_PENDING")
+
+
+def test_correction_change_invalidates_approval_and_cannot_hide_in_reply_revision(case):
+    case.change(kind="correct", correction_sha256="a" * 64)
+    case.approve()
+    view = case.core.view(case.checker, case.uid)
+    assert view["evidence"]["correction_sha256"] == "a" * 64
+    assert view["approval"]["digest"] == view["target"]["digest"]
+    case.change(correction_sha256="b" * 64)
+    case.reject(case.command("process"), case.owner, 412, "PRIVACY_SOURCE_CHANGED")
+    case.act("assess")
+    case.act("approve", **case.target())
+    case.act("process")
+    case.confirm(case.operations()[0], new_version_id=uuid4())
+    case.change(correction_sha256="c" * 64, reply_sha256="d" * 64)
+    case.reject(case.command("assess"), case.maker, 409, "PRIVACY_PROCESSED_SCOPE_CHANGED")

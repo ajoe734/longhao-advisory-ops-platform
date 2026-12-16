@@ -102,10 +102,14 @@ def _material(original: Original) -> dict:
         raise PlatformError(409, "PRIVACY_SUPPLEMENT_REQUIRED")
     if not isinstance(original.reply_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", original.reply_sha256):
         raise PlatformError(409, "PRIVACY_REPLY_INCOMPLETE")
+    if original.kind == "correct" and (not isinstance(original.correction_sha256, str)
+                                       or not re.fullmatch(r"[0-9a-f]{64}", original.correction_sha256)):
+        raise PlatformError(409, "PRIVACY_CORRECTION_INCOMPLETE")
     return {
         "origin": _origin(original), "identity_evidence": str(original.identity_evidence),
         "scope_evidence": str(original.scope_evidence), "channel_id": str(original.channel_id),
         "reply_sha256": original.reply_sha256,
+        "correction_sha256": original.correction_sha256 if original.kind == "correct" else None,
         "items": [_decision(original.kind, item) for item in sorted(original.scope, key=lambda i: i.category)],
     }
 
@@ -133,7 +137,7 @@ def _assess(state: dict, original: Original, actor_id: str) -> None:
     if state["processed_revision"] is not None:
         # A returned package may be amended. Never repeat or silently replace processed work.
         executed = state["plans"][state["processed_revision"] - 1]["material"]
-        if any(executed[key] != material[key] for key in ("origin", "scope_evidence", "items")):
+        if any(executed[key] != material[key] for key in ("origin", "scope_evidence", "items", "correction_sha256")):
             raise PlatformError(409, "PRIVACY_PROCESSED_SCOPE_CHANGED")
         for operation in state["operations"]:
             if operation["status"] == "returned":
@@ -168,6 +172,12 @@ def _operation(plan: dict, kind: str, *, item: dict | None = None, copy_id: str 
 
 def _dispatch(state: dict, original: Original, action: str) -> None:
     """Commit work identifiers only. Consumers must read the exact approved target."""
+    if action == "process" and state["processed_revision"] is not None:
+        raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
+    if state["status"] == "processing":
+        raise PlatformError(409, "PRIVACY_WORK_PENDING")
+    if state["status"] == "reply_pending":
+        raise PlatformError(409, "PRIVACY_RECEIPT_PENDING")
     plan = _current_plan(state, original)
     approval = plan["approval"]
     if not approval or any(approval[key] != value for key, value in _target(plan).items()):
@@ -179,8 +189,6 @@ def _dispatch(state: dict, original: Original, action: str) -> None:
         operations.append(_operation(plan, "secure_reply"))
         state["status"] = "reply_pending"
         return
-    if state["status"] != "approved" or state["processed_revision"] is not None:
-        raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
     state["processed_revision"] = plan["revision"]
     for item in plan["material"]["items"]:
         if item["action"] != "retain":
@@ -258,9 +266,11 @@ def _transition(state: dict | None, original: Original, command: Command, actor:
             raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
         state["missing"] = _missing(original)
         state["status"] = "needs_supplement" if state["missing"] else "ready"
-        entry.update(missing=state["missing"], identity_evidence=str(original.identity_evidence)
-                     if original.identity_evidence else None, scope_evidence=str(original.scope_evidence)
-                     if original.scope_evidence else None)
+        entry.update(
+            missing=state["missing"],
+            identity_evidence=str(original.identity_evidence) if "identity" not in state["missing"] else None,
+            scope_evidence=str(original.scope_evidence) if "scope" not in state["missing"] else None,
+        )
     elif action == "assess":
         _assess(state, original, actor_id)
     elif action == "approve":
@@ -355,11 +365,15 @@ class PrivacyRequests:
     def view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
         state, version = self._read(actor, uid, "view")
         plan = state["plans"][-1] if state["plans"] and state["status"] not in ("needs_supplement", "ready") else None
+        evidence = ("identity_evidence", "scope_evidence", "channel_id", "reply_sha256", "correction_sha256")
+        decision = ("category", "purpose", "action", "reason", "retention", "basis_id", "version_id", "copy_ids")
         return {
             "request_id": str(uid), "version": version, "status": state["status"], "missing": state["missing"],
             "received_at": state["origin"]["received_at"], "kind": state["origin"]["kind"],
             "target": _target(plan) if plan else None,
-            "decisions": [{field: item[field] for field in ("category", "purpose", "action", "reason", "retention")}
+            "evidence": {key: plan["material"][key] for key in evidence} if plan else None,
+            "approval": plan["approval"] if plan else None,
+            "decisions": [{field: item[field] for field in decision}
                           for item in plan["material"]["items"]] if plan else [],
             "operations": state["operations"],
         }

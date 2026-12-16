@@ -38,7 +38,8 @@ class Original:
 
     request_id is the canonical original across channels. The source resolves
     identity, scope, active secure channel for that subject, and the exact safe
-    response package hash (including reasons, attachments and correction input).
+    response package hash (including reasons and attachments). A correction
+    additionally requires a digest of the proposed change, separate from the reply.
     Restricted sources supply an opaque 'restricted' gate, never investigation data.
     """
 
@@ -54,6 +55,7 @@ class Original:
     scope: tuple[ScopeItem, ...]
     channel_id: UUID | None
     reply_sha256: str | None
+    correction_sha256: str | None = None
 
 
 @dataclass(frozen=True)
