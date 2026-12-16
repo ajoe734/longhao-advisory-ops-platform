@@ -161,9 +161,15 @@ function sameDetails(expected: Record<string, unknown>, actual: Change["details"
     });
 }
 
+// Pre-version envelopes refer only to the original synthetic v1. This is
+// receipt attribution, never a fallback policy for a new command.
+function samePolicy(original: { kind: ChangeKind; policy_version?: string }, row: Change) {
+  return !scoped(original.kind) || row.policy_version === (original.policy_version ?? "ux4-people-synthetic-v1");
+}
+
 function sameChange(change: Decision["change"], row: Change) {
   return row.id === change.id && row.staff_id === change.staff_id && row.maker_id === change.maker_id &&
-    (!scoped(change.kind) || row.policy_version === change.policy_version) &&
+    samePolicy(change, row) &&
     row.kind === change.kind && row.evidence_id === change.evidence_id;
 }
 
@@ -171,7 +177,7 @@ function matchesChange(command: Proposal | Decision, actor: string, row: Change)
   if (command.type === "proposal") {
     const { staff, body, knownIds } = command;
     return row.staff_id === staff.staff_id && !!row.id && !knownIds.includes(row.id) &&
-      (!scoped(body.kind) || row.policy_version === body.policy_version) &&
+      samePolicy(body, row) &&
       row.maker_id === actor && row.state === "requested" && row.revision === 1 && row.kind === body.kind &&
       row.evidence_id === body.evidence_id.toLowerCase() && row.reason === body.reason.trim() &&
       Date.parse(row.effective_at) === Date.parse(body.effective_at) && sameDetails(body.details, row.details);

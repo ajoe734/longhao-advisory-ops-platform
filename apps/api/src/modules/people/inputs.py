@@ -72,7 +72,7 @@ def cas(value: int, expected: int | None):
 
 
 def parse_details(kind: str, body, at: datetime, policy: AccessPolicy) -> dict:
-    details = object_fields(body, FIELDS[kind], {"resource_id"} if kind in ACCESS_KINDS else set()).copy()
+    details = object_fields(body, FIELDS[kind]).copy()
     if kind in {"hire", "transfer"}:
         roles = details["roles"]
         if not isinstance(roles, list) or any(not isinstance(role, str) or role not in MANAGED_ROLES for role in roles):
@@ -80,9 +80,8 @@ def parse_details(kind: str, body, at: datetime, policy: AccessPolicy) -> dict:
         details["roles"] = sorted(set(roles))
     if "role" in details and (not isinstance(details["role"], str) or details["role"] not in MANAGED_ROLES):
         raise invalid("職務超出可管理範圍")
-    if kind in ACCESS_KINDS:
-        if details.get("resource_id") is not None:
-            details["resource_id"] = uuid(details["resource_id"], "resource_id")
+    if kind in ACCESS_KINDS and details["resource_id"] is not None:
+        details["resource_id"] = uuid(details["resource_id"], "resource_id")
     if "course_code" in details:
         details["course_code"] = text(details["course_code"], "course_code", 80)
     for name in ("credential_id", "delegator_id", "disclosure_id"):

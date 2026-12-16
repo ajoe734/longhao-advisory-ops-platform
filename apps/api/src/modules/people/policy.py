@@ -49,12 +49,12 @@ class AccessRule:
             raise ValueError("Invalid signing scope")
 
     def matches(self, kind: str, details: dict, duration: timedelta) -> bool:
-        if (kind not in ACCESS_KINDS or (kind == "delegate" and not self.delegable)
+        if (kind not in ACCESS_KINDS or "resource_id" not in details or (kind == "delegate" and not self.delegable)
                 or not timedelta(0) < duration <= timedelta(seconds=self.max_seconds)
                 or (details["role"], details["purpose"], details["classification"])
                 != (self.role, self.purpose, self.classification)):
             return False
-        resource = details.get("resource_id")
+        resource = details["resource_id"]
         if self.resource == "report_version":
             return resource is not None  # Tenant ownership checked against M07 before commit.
         return resource == (None if self.resource == "tenant" else self.resource)
