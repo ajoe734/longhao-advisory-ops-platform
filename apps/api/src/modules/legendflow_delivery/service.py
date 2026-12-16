@@ -50,6 +50,7 @@ from .ports import (
     PublicationPort,
     PublicationRecipientPort,
     ReportAccessPort,
+    ReportEligibility,
 )
 from .repository import InMemoryRepository, StoreState
 
@@ -70,6 +71,11 @@ class ServiceResponse:
     status: int = 200
     etag: str | None = None
     idempotency_replayed: bool = False
+
+
+@dataclass(kw_only=True)
+class _ReportAccessAudit(AuditEvent):
+    eligibility: ReportEligibility
 
 
 @dataclass
@@ -147,7 +153,8 @@ class LegendflowDeliveryService:
     ) -> None:
         if len(hmac_key) < 32:
             raise ValueError("M09 HMAC key must contain at least 32 bytes")
-        adapters = (repository, publications, recipients, entitlements, report_access, channel_proof, channel_send, integration_keys)
+        adapters = (repository, publications, publications.report_eligibility, recipients, entitlements,
+                    report_access, channel_proof, channel_send, integration_keys)
         if environment == "production" and any(getattr(adapter, "is_fake", False) for adapter in adapters):
             raise RuntimeError("fake M09 adapters are forbidden in production")
         self.repository = repository
@@ -217,51 +224,86 @@ class LegendflowDeliveryService:
     def request_member_report_access(
         self, context: ActorContext, report_version_id: str, *, correlation_id: str | None = None
     ) -> ServiceResponse:
-        self._require_member(context)
         report_version_id = require_uuid(report_version_id, "report_version_id")
         correlation_id = self._correlation(correlation_id)
-        now = self._clock()
+        action = "request_member_report_access"
 
         def query(state: StoreState) -> ServiceResponse:
-            # ``atomic()`` discards the whole working copy when the callback
-            # raises, so a denial/failure audit row must never be appended on
-            # the same path that then raises; it is written by a dedicated
-            # follow-up transaction in the except block below instead.
-            if (context.tenant_id, report_version_id) in state.revoked_signatures:
-                raise ForbiddenError("report access policy denied the request", code="report_access_signature_revoked")
-            eligible = any(
-                state.publications[(tenant, message.publication_id)].state == "published"
-                and report_version_id in state.publications[(tenant, message.publication_id)].report_version_ids
-                and self._currently_entitled(message, context.tenant_id, now)
-                for (tenant, _), message in state.deliveries.items()
-                if tenant == context.tenant_id
-                and message.customer_id == context.customer_id
-                and message.status not in {"suppressed", "expired"} and message.expires_at > now
-                and (tenant, message.publication_id) in state.publications
-            )
-            if not eligible:
+            self._require_member(context)
+            now = self._clock()
+            evidence = self._report_eligibility(state, context, report_version_id, now)
+            if evidence is None:
+                raise ForbiddenError("report access policy denied the request", code="report_access_not_entitled")
+            expires_at = min(now + timedelta(seconds=_REPORT_ACCESS_TTL_SECONDS),
+                             evidence.valid_until, evidence.entitlement.valid_until)
+            if expires_at <= self._clock():
                 raise ForbiddenError("report access policy denied the request", code="report_access_not_entitled")
             grant = self.report_access.sign(context.tenant_id, report_version_id, context.customer_id)
-            audit_access_id = new_id()
-            self._audit(state, context, "request_member_report_access", "delivery", None, None, correlation_id, "succeeded", None, audit_access_id)
-            return ServiceResponse(
-                {
-                    "report_version_id": report_version_id,
-                    "download_url": grant.download_url,
-                    "expires_at": wire_time(now + timedelta(seconds=_REPORT_ACCESS_TTL_SECONDS)),
-                    "content_sha256": grant.content_sha256,
-                    "audit_access_id": audit_access_id,
-                }
+            if grant.content_sha256 != evidence.content_sha256:
+                raise DependencyUnavailableError("report store is not available", code="report_store_unavailable")
+            audit = _ReportAccessAudit(
+                id=new_id(), tenant_id=context.tenant_id, actor_id=context.actor_id, purpose=context.purpose,
+                action=action, aggregate_type="report_version", aggregate_id=report_version_id, aggregate_version=None,
+                correlation_id=correlation_id, result="succeeded", reason_code=None, recorded_at=now, eligibility=evidence,
             )
+            state.audit_events.append(audit)
+            return ServiceResponse({
+                "report_version_id": report_version_id,
+                "download_url": grant.download_url,
+                "expires_at": wire_time(expires_at),
+                "content_sha256": grant.content_sha256,
+                "audit_access_id": audit.id,
+            })
 
         try:
             return self.repository.atomic(query)
-        except ForbiddenError as exc:
-            self._audit_failure(context, "request_member_report_access", correlation_id, exc.code, result="denied")
+        except (ForbiddenError, DependencyUnavailableError) as exc:
+            # atomic() rolls back on raise. Commit the refusal in its own transaction.
+            result = "denied" if isinstance(exc, ForbiddenError) else "failed"
+            self.repository.atomic(lambda state: self._audit(
+                state, context, action, "report_version", report_version_id, None, correlation_id, result, exc.code,
+            ))
             raise
-        except DependencyUnavailableError as exc:
-            self._audit_failure(context, "request_member_report_access", correlation_id, exc.code)
-            raise
+
+    def _report_eligibility(
+        self, state: StoreState, context: ActorContext, report_version_id: str, now: datetime,
+    ) -> ReportEligibility | None:
+        tenant = context.tenant_id
+        if (tenant, report_version_id) in state.revoked_signatures:
+            return None
+        try:
+            evidence = self.publications.report_eligibility.resolve(context, report_version_id, now)
+            if evidence is None:
+                return None
+            right = evidence.entitlement
+            if ((evidence.tenant_id, evidence.actor_id, right.customer_id, evidence.report_version_id)
+                    != (tenant, context.actor_id, context.customer_id, report_version_id)):
+                return None
+            if evidence.scope == "member":
+                if evidence.owner_customer_id != context.customer_id:
+                    return None
+            elif evidence.scope not in {"research", "model"} or evidence.owner_customer_id is not None:
+                return None
+            if (not evidence.feature_code or evidence.feature_code not in evidence.service_codes
+                    or right.state != "active" or right.valid_until <= now or evidence.valid_until <= now
+                    or not right.entitlement_id or not right.decision_id or evidence.entitlement_version < 1
+                    or not evidence.contract_id or not evidence.publication_id or not evidence.signature_id
+                    or not re.fullmatch(r"[0-9a-f]{64}", evidence.policy_sha256)
+                    or not re.fullmatch(r"[0-9a-f]{64}", evidence.content_sha256)):
+                return None
+            # Local revocations can veto a grant, but a projection can never grant access.
+            if (tenant, context.customer_id, evidence.contract_id) in state.terminated_customers:
+                return None
+            publication = state.publications.get((tenant, evidence.publication_id))
+            if publication and (publication.state != "published" or publication.report_version_id != report_version_id
+                                or publication.signature_id != evidence.signature_id):
+                return None
+            if self.report_access.content_sha256(tenant, report_version_id) != evidence.content_sha256:
+                return None
+            return evidence
+        except (DependencyUnavailableError, LookupError, AttributeError, TypeError, ValueError, OSError):
+            # Missing, malformed and unavailable authority data must disclose nothing.
+            return None
 
     def bind_member_channel(
         self, context: ActorContext, body: dict[str, Any], *, idempotency_key: str, correlation_id: str | None = None
