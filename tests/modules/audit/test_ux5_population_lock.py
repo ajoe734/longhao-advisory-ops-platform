@@ -493,6 +493,50 @@ def test_cross_tenant_row_is_excluded_and_client_cannot_supply_lock_metadata():
     assert plan.effects() == before
 
 
+@pytest.mark.parametrize("changes", [
+    {"scopes": [{**SCOPE, "aggregate_type": "security"}]},
+    {"scopes": [SCOPE, SCOPE]},
+    {"period_start": "2024-02-30"},
+])
+def test_command_rejects_invalid_plan_scope_before_approval(changes):
+    plan = Plan()
+    body = {
+        **PERIOD, "title": "合成稽核", "kind": "project", "objective": "核對範圍",
+        "reviewer_id": str(REVIEWER.actor_id), **changes,
+    }
+    plan_id = uuid4()
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_INVALID_REQUEST"):
+        plan.runtime.commands.execute(Command(f"m14.{CREATE}", PLAN, plan_id, 0, str(uuid4()), body), LEAD)
+    assert plan.runtime.store.aggregate(LEAD.tenant_id, PLAN, plan_id) is None
+    assert plan.effects() == before
+
+
+@pytest.mark.parametrize("changes", [
+    {"collection_minutes": -1}, {"collection_minutes": True}, {"collection_minutes": 1441},
+    {"selection_reason": " "}, {"source_event_id": "invalid"},
+])
+def test_command_rejects_invalid_selection_inputs_before_source_read(changes):
+    plan = Plan()
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_INVALID_REQUEST"):
+        plan.execute(SAMPLE, 2, {
+            "source_event_id": selected()[0], "selection_reason": "合成選樣", "collection_minutes": 5, **changes,
+        })
+    assert plan.effects() == before and plan.source.calls == []
+
+
+def test_command_rejects_blank_lock_reason_before_source_read():
+    plan = Plan()
+    for version, source_id in enumerate(selected(), 2):
+        plan.sample(source_id, version)
+    calls = len(plan.source.calls)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_INVALID_REQUEST"):
+        plan.execute(SEAL, 4, {"note": " "})
+    assert plan.effects() == before and len(plan.source.calls) == calls
+
+
 def test_http_projection_and_retries_with_explicit_synthetic_source(monkeypatch):
     """Exercise existing HTTP schemas only. Inject a source and policy at composition."""
     from functools import partial
