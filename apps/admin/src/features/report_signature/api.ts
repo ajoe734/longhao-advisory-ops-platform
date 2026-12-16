@@ -47,8 +47,10 @@ export class FetchM07Api implements M07Api {
     return this.command<ReportVersion>("POST", `/report-versions/${encodeURIComponent(reportVersionId)}/freeze`, body, key, etag);
   }
   requestSignature(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return requestSignature(id => this.getReportVersion(id), this.fetcher, this.baseUrl, reportVersionId,
-      etag, body, key, problem => new M07ApiError(problem));
+    return requestSignature({
+      read: id => this.getReportVersion(id), fetcher: this.fetcher, baseUrl: this.baseUrl,
+      problem: problem => new M07ApiError(problem),
+    }, reportVersionId, etag, body, key);
   }
   recoverSignatureRequest(reportVersionId: string) {
     return recoverSignatureRequest(id => this.getReportVersion(id), this.fetcher, reportVersionId);

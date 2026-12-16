@@ -3,6 +3,12 @@ import type { Versioned } from "./api";
 import type { ApiProblem, ReportVersion, SignatureSession } from "./types";
 
 type ReadVersion = (id: string) => Promise<Versioned<ReportVersion>>;
+type SignatureTransport = {
+  read: ReadVersion;
+  fetcher: typeof fetch;
+  baseUrl: string;
+  problem: (value: ApiProblem) => Error;
+};
 type Original = {
   scope: string;
   reportVersionId: string;
@@ -14,14 +20,15 @@ type Original = {
   requestId?: string;
 };
 
-const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const isId = (id: unknown): id is string =>
+  typeof id === "string" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
+const validKey = (key: unknown) => typeof key === "string" && /^[A-Za-z0-9._:-]{8,128}$/.test(key);
 const digest = /^[\da-f]{64}$/;
-const inFlight = new Set<string>();
-const unknown = "簽署結果待查，請先查明原筆，勿重新簽署。";
+const sessions = new WeakMap<typeof fetch, Set<string>>();
 const storageError = "無法核對分頁內的簽署紀錄，請先查明原筆。";
 
 export class SignatureRequestUnknown extends Error {
-  constructor() { super(unknown); }
+  constructor() { super("簽署結果待查，請先查明原筆，勿重新簽署。"); }
 }
 
 // Never persist extra fields from the generic command interface. Compare the
@@ -30,11 +37,11 @@ function matchesPackage(body: string, row: ReportVersion) {
   const value = JSON.parse(body);
   const reviews = value?.required_review_ids;
   return value?.signing_intent_confirmed === true && Object.keys(value).length === 5 &&
-    typeof value.credential_id === "string" && uuid.test(value.credential_id) &&
+    isId(value.credential_id) &&
     digest.test(row.report_content_sha256) && value.report_content_sha256 === row.report_content_sha256 &&
     digest.test(row.bundle_manifest_sha256) && value.bundle_manifest_sha256 === row.bundle_manifest_sha256 &&
     Array.isArray(reviews) && reviews.length >= 1 && reviews.length <= 10 &&
-    reviews.every(id => typeof id === "string" && uuid.test(id)) &&
+    reviews.every(isId) && Array.isArray(row.required_review_ids) &&
     JSON.stringify([...reviews].sort()) === JSON.stringify([...row.required_review_ids].sort());
 }
 
@@ -42,8 +49,9 @@ function matchesPackage(body: string, row: ReportVersion) {
 // A report-wide interlock also covers a replacement version or a new sign-in.
 // Never infer the signer from the identity menu or return this envelope to a caller.
 async function target(read: ReadVersion, id: string) {
+  if (!isId(id)) throw new Error("報告版本 ID 格式不符。");
   const { value, etag } = await read(id);
-  if (!uuid.test(id) || value.id !== id.toLowerCase() || !uuid.test(value.tenant_id) || !uuid.test(value.report_id) ||
+  if (value.id !== id || !isId(value.tenant_id) || !isId(value.report_id) ||
       !Number.isSafeInteger(value.version) || value.version < 1 || etag !== `"${value.version}"`) {
     throw new Error("無法核對簽署版本與租戶。");
   }
@@ -65,11 +73,35 @@ function replace(scope: string, before: string | null, after: string | null) {
   } catch { throw new Error(storageError); }
 }
 
+function rejected(status: number, result: unknown): result is ApiProblem {
+  const error = result as Partial<ApiProblem> | null;
+  return [400, 401, 403, 404, 409, 412, 422, 428].includes(status) &&
+    error?.status === status && error.retryable === false && typeof error.code === "string" &&
+    !!error.code && error.code !== "idempotency_conflict" && isId(error.correlation_id) &&
+    typeof error.detail === "string";
+}
+
+function validSession(result: unknown, row: ReportVersion): result is SignatureSession {
+  const receipt = result as Partial<SignatureSession> | null;
+  return isId(receipt?.id) && receipt.purpose === "analyst_report" &&
+    receipt.subject_id === row.id && receipt.tenant_id === row.tenant_id &&
+    Number.isSafeInteger(receipt.version) && Number(receipt.version) > 0 &&
+    typeof receipt.provider_session_ref === "string" && !!receipt.provider_session_ref &&
+    typeof receipt.redirect_url === "string" && receipt.redirect_url.startsWith("https://") &&
+    [receipt.created_at, receipt.updated_at, receipt.expires_at].every(at =>
+      typeof at === "string" && Number.isFinite(Date.parse(at))) &&
+    Array.isArray(receipt.allowed_actions) && typeof receipt.status === "string" &&
+    ["pending", "verified", "failed", "expired"].includes(receipt.status);
+}
+
 export async function requestSignature(
-  read: ReadVersion, fetcher: typeof fetch, baseUrl: string, reportVersionId: string,
-  etag: string, input: Record<string, unknown>, key: string, problem: (value: ApiProblem) => Error,
+  { read, fetcher, baseUrl, problem }: SignatureTransport,
+  reportVersionId: string, etag: string, input: Record<string, unknown>, key: string,
 ): Promise<Versioned<SignatureSession>> {
   const id = reportVersionId.toLowerCase();
+  // App memoizes the authorized fetcher per identity. Reserve before any await.
+  let inFlight = sessions.get(fetcher);
+  if (!inFlight) sessions.set(fetcher, inFlight = new Set());
   if (inFlight.has(id)) throw new SignatureRequestUnknown();
   inFlight.add(id);
   try {
@@ -79,7 +111,7 @@ export async function requestSignature(
     if (stored(scope) !== null) throw new SignatureRequestUnknown();
     if (etag !== current.etag || value.state !== "ready_to_sign" ||
         !value.allowed_actions.includes("request_analyst_signature") || !matchesPackage(body, value) ||
-        !/^[A-Za-z0-9._:-]{8,128}$/.test(key)) {
+        !validKey(key)) {
       throw new Error("版本、簽署內容或權限不符，請重新檢視後確認。");
     }
 
@@ -89,7 +121,7 @@ export async function requestSignature(
     const raw = JSON.stringify(original);
     replace(scope, null, raw);
     let response: Response;
-    let result;
+    let result: unknown;
     try {
       response = await fetcher(`${baseUrl}/report-versions/${encodeURIComponent(reportVersionId)}/signature`, {
         method: "POST", credentials: "same-origin", body,
@@ -99,18 +131,14 @@ export async function requestSignature(
       result = await response.json();
     } catch { throw new SignatureRequestUnknown(); }
 
-    if ([400, 401, 403, 404, 409, 412, 422, 428].includes(response.status) &&
-        result?.status === response.status && result.retryable === false && result.code &&
-        result.code !== "idempotency_conflict" && result.correlation_id && result.detail) {
+    if (rejected(response.status, result)) {
       replace(scope, raw, null);
       throw problem(result);
     }
     const replay = response.headers.get("Idempotency-Replayed");
     const receiptTag = response.headers.get("ETag");
-    if (response.status !== 202 || !uuid.test(result?.id) || result.purpose !== "analyst_report" ||
-        result.subject_id !== id || result.tenant_id !== value.tenant_id ||
-        !Number.isSafeInteger(result.version) || result.version < 1 || receiptTag !== `"${result.version}"` ||
-        (replay !== "true" && replay !== "false") || !["pending", "verified", "failed", "expired"].includes(result.status)) {
+    if (response.status !== 202 || !validSession(result, value) || receiptTag !== `"${result.version}"` ||
+        (replay !== "true" && replay !== "false")) {
       throw new SignatureRequestUnknown();
     }
     replace(scope, raw, null);
@@ -124,41 +152,45 @@ export async function recoverSignatureRequest(
   read: ReadVersion, fetcher: typeof fetch, reportVersionId: string,
 ): Promise<Summary | null> {
   const id = reportVersionId.toLowerCase();
-  if (inFlight.has(id)) throw new SignatureRequestUnknown();
+  if (sessions.get(fetcher)?.has(id)) throw new SignatureRequestUnknown();
   const { scope, value } = await target(read, id);
   const raw = stored(scope);
   if (raw === null) return null;
   let original: Original;
   try {
     original = JSON.parse(raw);
-    if (original.scope !== scope || original.reportVersionId.toLowerCase() !== id ||
-        !uuid.test(original.correlation) || !/^[A-Za-z0-9._:-]{8,128}$/.test(original.key) ||
-        !/^"[1-9]\d*"$/.test(original.etag) || !matchesPackage(original.body, value) ||
-        (original.requestId !== undefined && !uuid.test(original.requestId))) throw new Error();
+    if (original.scope !== scope || !isId(original.reportVersionId) || !isId(original.correlation) ||
+        !validKey(original.key) || !/^"[1-9]\d*"$/.test(original.etag) ||
+        !Number.isFinite(Date.parse(original.sent)) || typeof original.body !== "string" ||
+        (original.requestId !== undefined && !isId(original.requestId))) throw new Error();
+    JSON.parse(original.body);
   } catch { throw new Error(storageError); }
+  if (original.reportVersionId.toLowerCase() !== id || !matchesPackage(original.body, value) ||
+      value.version <= Number(original.etag.slice(1, -1))) throw new SignatureRequestUnknown();
 
   // UC-21 filters by current tenant, role and original ownership. Only send
   // the freshly authorized version, never the stored key, credential or body.
-  const api = new RecoveryApi(fetcher);
+  const api = new RecoveryApi((path, init) => fetcher(path, { ...init, cache: "no-store", credentials: "same-origin" }));
   let requestId = original.requestId;
   if (!requestId) {
     const page = await api.list(new URLSearchParams({ kind: "signature", q: id }));
     const matches = page.items.filter(row => row.kind === "signature" && row.related_id === id &&
       row.correlation_id === original.correlation);
-    if (page.next_after !== null || matches.length !== 1 || !uuid.test(matches[0]!.id)) throw new SignatureRequestUnknown();
-    requestId = matches[0]!.id;
+    const [match] = matches;
+    if (page.next_after !== null || matches.length !== 1 || !isId(match?.id)) throw new SignatureRequestUnknown();
+    requestId = match.id;
   }
   const { value: detail, etag } = await api.get("signature", requestId);
-  if (!etag || detail.related_id !== id || detail.correlation_id !== original.correlation ||
-      value.version <= Number(original.etag.slice(1, -1))) throw new SignatureRequestUnknown();
+  if (!etag || detail.related_id !== id || detail.correlation_id !== original.correlation) throw new SignatureRequestUnknown();
 
-  if (detail.domain_state === "pending" && (detail.state === "waiting" || detail.state === "unknown")) {
+  if (value.state === "signature_pending" && detail.domain_state === "pending" &&
+      (detail.state === "waiting" || detail.state === "unknown")) {
     // Completed sessions may disappear from the queue. Remember only the
     // verified server ID for subsequent authorized detail reads.
     replace(scope, raw, JSON.stringify({ ...original, requestId }));
-  } else if ((detail.domain_state === "failed" && detail.state === "failed") ||
-             (detail.domain_state === "expired" && detail.state === "closed") ||
-             (detail.domain_state === "verified" && detail.state === "succeeded")) {
+  } else if ((value.state === "ready_to_sign" && ((detail.domain_state === "failed" && detail.state === "failed") ||
+             (detail.domain_state === "expired" && detail.state === "closed"))) ||
+             (value.state === "signed" && isId(value.signature_id) && detail.domain_state === "verified" && detail.state === "succeeded")) {
     replace(scope, raw, null);
   } else throw new SignatureRequestUnknown();
   return detail;
