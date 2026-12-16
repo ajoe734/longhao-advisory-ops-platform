@@ -3,7 +3,7 @@
 接回 [UX5-MATCH 工作包](../../../project/ux-v5-workpackets/UX5-MATCH.md) W01、W05，沿用 #129。入口為 UI-08 `/suitability/assessments/:id` 的 S03.1 評估與請求釐清。UC-03-A/B/C、S03.2 完整處置、W02–W04、桌面與合併後外部驗收仍由原卡負責。
 
 - 產品基線為 `dd11fe58e77778240cc093e7c769a619aa285a19`。反例提交 `19cba82ffe724c6e71033ad8531fc5cbed3aa27c` 僅加測試。修正與測試版本為 `0ec8ad6a5957ad4553561f90299b7c47e27821f7`。交審 SHA 見本分支 PR head 與 handoff，後續只加本證據檔。
-- 改動為 [MatchingScreen.tsx](../../../apps/admin/src/features/matching/MatchingScreen.tsx)、[重載測試](ux5-document-reload-recovery.test.mjs) 及本檔。無 API、事件、資料表、migration、共享 screens 或設計變更。
+- 改動為 [MatchingScreen.tsx](../../../apps/admin/src/features/matching/MatchingScreen.tsx)、[重載測試](ux5-document-reload-recovery.test.mjs)、本檔，及下方「正式接線」一節記錄的 [suitabilityMatching.tsx](../../../apps/admin/src/screens/suitabilityMatching.tsx) 單行唯一呼叫端接線。無 API、事件、資料表或 migration 變更，未改設計。
 - 正式路徑為 `main.tsx → App → SuitabilityMatchingScreen → MatchingScreen`。測試用 Vite 記憶體打包，每次關閉舊 JSDOM，僅轉移分頁 sessionStorage 字串，重新建立文件、App、授權 fetcher 與模組。僅 HTTP 使用合成回應。另以 Python 測正式合成 runtime 的收據、稽核與 outbox。
 
 ## 契約與資料邊界
@@ -117,3 +117,25 @@ probe_matching wire evaluation
 - `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q tests/modules/matching qa/test_ux_v4_matching.py` 退出 0，11 過，Starlette TestClient 的 httpx 棄用警告一次。合成 M03 驗原鍵重播只留一次評估、收據、稽核與事件。
 - `npm --prefix apps/admin run build` 退出 0，tsc 與 Vite 8.3.8 建置 207 模組，主 JS 超過 500 kB 警告。型別允許省略 identity，建置成功不能證明接線。
 - `git diff --check origin/dev...HEAD` 退出 0。未改 API、migration、樣式或正式設定，未執行瀏覽器或外部驗收。待 FOUNDATION 接線合併後同步 dev 並重跑正式檢查，再交 Codex 同 SHA 獨審與 CI。
+
+## 正式接線（Claude 接手）
+
+Supervisor 已核准擴充本卡 `write_scopes` 納入 `apps/admin/src/screens/suitabilityMatching.tsx`。接續 PR #160 分支 `codex2/ux5-match-dev-2` head `04d3a9670a6d08ec3e74f339e966f38d316aa2ae`，merge `origin/dev`（merge-base 不變，無共享檔衝突）。核對 `App.tsx:62` 的 `fetcher = useMemo(() => authorizedFetch(identity), [identity])` 與 `App.tsx:178,206` 傳給 `ScreenView`／`Workbench` 的 `identity` 為同一變數，確認 `SuitabilityMatchingScreen` 的 `props.identity` 與 `props.fetcher` 同源，才將前幾輪僅在記憶體 probe 驗證過的接線寫入正式碼：
+
+```diff
+-    {canReview && <MatchingScreen fetcher={props.fetcher} />}
++    {canReview && <MatchingScreen fetcher={props.fetcher} identity={props.identity} />}
+```
+
+此為 `suitabilityMatching.tsx` 的唯一變更，未動 `SuitabilityScreen`、其他 screens 或共享契約。
+
+### 正式入口全回歸（取代上一輪 0 過、28 敗的未接線結果）
+
+Node 22.23.5，jsdom 來自 `apps/admin/node_modules`（已安裝，非暫存目錄）。
+
+- `node --test tests/modules/matching/*.test.mjs` 退出 0，28 過、0 敗、0 跳過。涵蓋 R1（同鍵換人、跨分頁偏好、撤權、名冊矛盾）、R2（412 比較、未明重播版本下限）及既有 document-reload／evaluation-recovery 全部案例，沿正式 `main.tsx → App → SuitabilityMatchingScreen → MatchingScreen` 路徑，HTTP 為合成回應。
+- `PYTHONPATH=.:apps/api/src python3 -B -m pytest -p no:cacheprovider -q tests/modules/matching qa/test_ux_v4_matching.py` 退出 0，11 過，Starlette TestClient 的 httpx 棄用警告 1 次（與既有基線一致）。
+- `npm --prefix apps/admin run build` 退出 0，`tsc -b` 與 Vite 8.3.8 建置 209 模組成功（+2 模組為 identity 型別關聯，無新依賴），主 JS 超過 500 kB 既有警告。
+- `git diff --check origin/dev...HEAD` 退出 0。
+
+未啟動產品服務、真瀏覽器或外部驗收；本 VM 限制照常。母卡 UX5-MATCH 的 UC-03、桌面與合併後外部驗收仍由原卡負責，本輪不代表功能或驗收通過。新候選交 Codex 依 §0.7 同 SHA 獨審，並重跑完整必要 CI；先前 SHA（`0c1ddc1`、`495d499`、`8aa87ab` 等）的任何綠燈不可沿用於本候選。
