@@ -1,6 +1,6 @@
 # UX5-AUDIT-DEV-5 完整母體與可重現鎖樣
 
-接回 [UX5-AUDIT W01、UC-20-A 步驟 3–4](../../../project/ux-v5-workpackets/UX5-AUDIT.md)。首次開發，本卡尚無候選或退修。核心及合成來源驗證已有結果，舊 QA 正例有三處待協調。母卡與前案候選均未變更。
+接回 [UX5-AUDIT W01、UC-20-A 步驟 3–4](../../../project/ux-v5-workpackets/UX5-AUDIT.md)。核心及三個 QA 正例已通過本機回歸，最新結果見 O–S。A–N 保留先前定位與各版實跑紀錄。交審前須處理 Git 作者與獨審人重名。母卡與前案候選均未變更。
 
 ## 版本與寫入邊界
 
@@ -19,7 +19,7 @@
 | 非空樣本、可重現與鎖版本 | `_approve` 凍結服務設定，`_sample` 驗排名，`_seal` 再查全母體並執行 `lock_selection`。檢查通過才能更新狀態 | 舊版 1 筆即封包。新案例應抽 2 筆時只取 1 筆沒有封包動作，直接命令亦拒絕。分頁大小 2、1、200 與反向擷取得到相同排名 1、6。另組種子抽到 3。選樣版 3、鎖定版 5、封包與報告摘要可回查 | A、B、D 的 `test_nonempty_sample_*`、`test_reproducible_lock_*`、`test_second_draft_policy_*`。範例政策 TBD，不採用預設抽樣率 |
 | 選後來源異動或撤回 | `capture` 以同一範圍再掃，`lock_selection` 驗原件、清單摘要與來源版本 | 舊版選中及未選中原件異動、證明失效、來源中斷共 4 案均仍封包。修後皆拒絕。另驗新宣告換版、補登、刪列、換附件不覆寫舊快照。已鎖樣後來源不可讀仍可讀回原件 | A、B、D 的 `test_seal_rechecks_*`、`test_declared_ledger_revision_*`、`test_reproducible_lock_*` |
 | 交易、授權及重播 | 實際 `runtime.commands.execute` 及行程內 HTTP 路由。核對聚合全文、稽核、outbox 及回執數 | 來源或完整性失敗時四者增量皆 0。成功封包版本、成功稽核、outbox、回執各 +1。相同鍵重播不再查來源，增量 0。改內容 409、舊版 412、複查者執行 403，另拒絕未指派、停權、服務、跨租戶及責任人 | D 的 `test_only_assigned_*`、`test_http_projection_*`。權限拒絕可追加 denied 安全紀錄，來源調閱日誌獨立。事件不含原件或清單 |
-| 完整 CI、獨審與原卡 | 同候選由 Claude2 獨審 | 未交審。C、D、E、F 顯示舊 QA 須更新合成來源，尚未具備完整 CI 綠燈 | 不自審、不呼叫 done。UX5-AUDIT 的完整 UC-20、三個畫面、公司政策、合併後驗收均未完成 |
+| 完整 CI、獨審與原卡 | 同候選由無實作或作者衝突的指定 reviewer 獨審 | C、D、E 的三項失敗已於 P–Q 修復。完整 CI、獨審及合併狀態以 PR 和本卡同 SHA 紀錄為準 | 不自審、不呼叫 done。UX5-AUDIT 的完整 UC-20、三個畫面、公司政策、合併後驗收均未完成 |
 
 ## 命令與結果
 
@@ -134,8 +134,39 @@ raise SystemExit(pytest.main([
 PY
 ```
 
-## 待處理項
+## 第一次續作交接時的待處理項
 
 1. 三個正例皆使用 `qa/test_ux_v4_audit.py::source_event` 建立單筆成功事件。M14 既有分頁沒有獨立全狀態證明，HTTP 組裝沒有抽樣參數。原基準僅靠非空即可封包。現在 `qa/test_ux_v4_audit.py:153`、`qa/test_ux_v4_analytics.py:348`、`qa/test_ux_v4_uat.py:151` 都收到 409，原預期 200。三個 QA 檔不在授權六檔內，已請 Supervisor 核對寫入範圍。
 2. 本輪透過狀態 CLI 查在辦卡，並以 `git worktree list --porcelain` 和各工作樹的 `git status --short -- qa/test_ux_v4_audit.py qa/test_ux_v4_analytics.py qa/test_ux_v4_uat.py` 核對，未見在辦卡覆蓋該三檔或未提交修改。依 §0.7 仍由 Supervisor 核定範圍。擴充後參照 N，只在三個正例呼叫端明確注入合成台帳與固定參數，保留原權限、複查、指標及報告斷言。維持 `seal_audit_sample(client)` 介面。重跑 D、E、G 與 M 離線案例後才準備候選，核對本機、遠端、PR head，交 Claude2 恢復認證後獨審。
 3. 本輪沒有啟動伺服器、瀏覽器或 Compose，未驗正式 PG、正式 HTTP 來源接線、S20.1–S20.3、真實外部母體、完整 CI 或合併後 UAT。原卡保留補件與新快照歷史、補樣新版、法定留存、公司政策及 `operational_acceptance_sha`、`ux_v5_acceptance_report`。
+
+## 三個封包正例與離線測資的正式回歸
+
+Supervisor 擴充原卡寫入範圍後，Codex 接續 `a76cd994b6b2c2f2802c7e2e42e807751c676f70`。執行 `git fetch origin`、`git ls-remote --heads origin dev codex/ux5-audit-dev-5`，本機和遠端一致，基準仍為 `c80cd53d85c7afd5c504877590446c9b415e410b`，無既有 PR 或候選。前述四筆合併均為祖先，核對在辦卡與各工作樹後未見三檔平行修改。保留前六檔的實作，只有測試與本文件追加差異。O–S 為 owner 驗證，尚無獨審退修。
+
+三個正例直接使用 `synthetic_control_population`。合成台帳在讀頁前凍結同一核定範圍的一筆成功、一筆失敗，來源版本為 `synthetic-controls-v1`。核定時凍結 `sha256-rank-v1`、種子 `synthetic-risk-1`、樣本數 1。各入口送出實際排名選中的 ID，經原有 HTTP 路由與已註冊命令取樣及封包。封包後即還原測試實例。未執行 N 的原始碼改寫探針，未更動正式來源門檻、共用契約、migration 或 Windows 工具。
+
+| 觸發情境 | 修改與保留的檢查 | 修前 → 修後 |
+| --- | --- | --- |
+| [年度計畫、原件及複查](../../../qa/test_ux_v4_audit.py) `test_plan_sample_to_report_and_independent_recheck` | 首頁限 1 筆，確認原成功 ID 和游標。完整清單驗成功、失敗與頁尾。核對選中原件的欄位、結果和摘要，改善責任人看不到原成功及選中 ID。保留報告、複查及 11 次稽核與 outbox 對帳 | O 的第 153 行 409 `AUDIT_POPULATION_UNVERIFIED` → P 封包 200，後續結案及報告通過 |
+| [指標讀權](../../../qa/test_ux_v4_analytics.py) `test_audit_pack_must_be_sealed_and_assigned` | 封包前仍為 pending，封包後複查者看到計畫、證據包及分母 1。歷史讀取、責任人、未指派與跨租戶斷言均保留 | O 的第 348 行 409 → Q 封包 200，讀權與時點斷言通過 |
+| [UAT](../../../qa/test_ux_v4_uat.py) `seal_audit_sample(client)` | 保留單參數和計畫 ID 回傳。三契約測試及 `manual_scenarios.py` 共用相同準備流程 | O 的第 151 行 409、M 的離線準備錯誤 → Q 封包 200，三契約及離線 `test_refs` 皆通過 |
+| 來源失敗、缺證明、換版、授權與重播 | `Plan.effects()` 比對聚合全文、outbox、稽核與回執數。驗證實際命令、失敗頁、舊版非空樣本、HTTP 重播及複查者權限 | P、R 通過。來源或完整性拒絕四項增量均為 0，授權拒絕只允許 denied 稽核。正常封包版本、outbox、成功稽核與回執各 +1，同鍵重播增量 0 |
+
+### O–S 命令與結果
+
+Python 3.12.3、pytest 9.2.0、Node 22.23.5。O 為本輪起點 `a76cd994b6b2c2f2802c7e2e42e807751c676f70`，P–S 程式版為 `409f5e40f065fc63835279a865723a6acc16dde5`。pytest 前綴為 `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider --tb=short`。各組略過 0，有 TestClient 的 httpx 棄用警告，子集不重複累計。
+
+| 編號 | 命令或 pytest 前綴後的參數 | 實跑與退出碼 |
+| --- | --- | --- |
+| O | `qa/test_ux_v4_audit.py::test_plan_sample_to_report_and_independent_recheck qa/test_ux_v4_analytics.py::test_audit_pack_must_be_sealed_and_assigned qa/test_ux_v4_uat.py::test_three_contracts_and_scoped_drills` | 0 過 3 敗，退出 1。三案皆在 `POST /evidence-pack` 預期 200、收到 409 |
+| P | D 的 `tests/modules/audit/ qa/test_ux_v4_audit.py`，事先執行 `npm run build --prefix apps/admin` 以涵蓋管理端靜態入口 | 89 過 0 敗，退出 0，含新 80、原模組 4、QA 5。建置於本輪稽核單案修後執行，退出 0，主檔 823.75 kB 體積警告 |
+| Q | E 的 `qa/test_ux_v4_analytics.py::test_audit_pack_must_be_sealed_and_assigned qa/test_ux_v4_uat.py`，另跑 M 的 `tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_refs` | 分別 2 過 0 敗、1 過 0 敗，均退出 0。後者只在本機行程內建立離線資料，未啟動伺服器 |
+| R | `tests/modules/audit/test_ux5_population_lock.py -k 'bad_continuation or failed_page_with_intact_body or nonempty_sample or seal_rechecks or matching_rows or inadequate_coverage or unattested_source or declared_ledger_revision or inconsistent_provider or command_rejects or only_assigned or reproducible_lock or http_projection'` | P 的子集 60 過 0 敗，退出 0。另 20 案未選入此子集，均已在 P 實跑 |
+| S | G 的 Node 命令，另跑 `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/validate_docs.py`、`python3 scripts/check_public_repository.py`、`git diff --check origin/dev...HEAD` | Node 98 過 0 敗 0 取消。各命令退出 0。契約 240 操作、406 schema、64 事件，SQL 語法 7 檔，文件 224 案，公開倉庫 1505 檔 |
+
+### 獨審與未驗範圍
+
+- 以本卡 `ai-status.sh show` 輸出呼叫 Supervisor release `be411aefd0caebd9e9190c992f819bed572ead8b` 的 `control_plane.domain.task_records.validate_task_eligibility` 和 `task_is_dispatch_eligible_for_agent`。本卡無角色限制清單，Codex 與 Claude2 的角色結果皆為 True。這兩項檢查未比對 Git 作者。
+- `git log origin/dev..a76cd99 --format='%H %an %cn %b'` 顯示 13 筆作者及提交者均為 Claude2，正文為 `LLM-Agent: codex`、本卡 ID 及 `Reviewer: Claude2`。依指定 anchor 格式分段的尾註，`git interpret-trailers --parse` 只解析末段 Reviewer。原卡三次啟動及 owner 回報都指向 Codex。既有作者與指定 reviewer 重名，已請 Supervisor 於本卡改派，保留全部已推送歷史。新提交只在單次命令使用本倉庫既有 Codex 身分，未改共用 Git 設定。
+- 最終提交、遠端、PR head、CI 的實際 checkout 與審查進度由同卡狀態和 PR 記錄。未取得無衝突獨審前不交給原作者或自行核准。正式 HTTP 來源與抽樣設定、外部母體、PG 持久化提案、S20.1–S20.3、公司政策和合併後驗收仍交回 UX5-AUDIT。
