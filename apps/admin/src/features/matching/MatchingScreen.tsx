@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
+import { ClarificationDrawer, labels, reasonText, timestamp } from "./ClarificationDrawer";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
 
-type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
+export type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
 interface MatchingRun {
   evaluation_version: number;
@@ -33,7 +34,7 @@ interface Candidate {
   } | null;
 }
 
-interface MatchingView {
+export interface MatchingView {
   version: number;
   evaluation_version: number | null;
   evaluated_at: string | null;
@@ -58,32 +59,8 @@ interface Metrics {
   acceptance_rate: number | null;
 }
 
-const labels: Record<MatchingState, string> = {
-  eligible: "符合資格", needs_review: "需釐清", no_match: "無匹配", excluded: "已排除",
-};
-const reasons: Record<string, string> = {
-  evaluation_pending: "尚未評估",
-  evaluation_stale: "來源已更新，請重新評估",
-  profile_incomplete: "適合度尚未確認或缺少授權的屬性",
-  profile_expired_or_incomplete: "投資屬性已到期或資料不足",
-  suitability_denied: "適合度未通過，停止推薦",
-  source_unavailable: "型錄或固定方案來源暫不可用",
-  ambiguous_listing: "型錄存在衝突版本",
-  listing_unavailable: "型錄未開放新訂閱",
-  risk_snapshot_unavailable: "風險資料不足或已到期",
-  market_restricted: "市場受限制",
-  risk_outside_profile: "超出有效風險範圍",
-  fixed_offer_unavailable: "固定方案或上架版本待確認",
-  qualification_required: "尚未具備方案資格",
-  service_not_assessed: "適合度尚未涵蓋該服務",
-  meets_versioned_rules: "符合目前規則",
-  eligible_listings: "已有符合資格的既有模型組合",
-  clarification_required: "請釐清缺件，補齊後重新評估",
-  no_eligible_listing: "目前沒有可推薦的組合",
-};
 const intervalLabels: Record<string, string> = { year: "年繳", month: "月繳", one_time: "單次" };
 const riskLabels: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "很高" };
-const timestamp = (value: string) => new Date(value).toLocaleString("zh-TW");
 const percentage = (value: number | null) => value === null ? "不可計算" : new Intl.NumberFormat("zh-TW", {
   style: "percent", maximumFractionDigits: 1,
 }).format(value);
@@ -157,11 +134,6 @@ function observeCurrent(scope: string, version: number) {
   return updated;
 }
 
-function canClarify(view: MatchingView) {
-  return !view.stale && view.evaluation_version !== null && !view.clarification_requested
-    && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
-}
-
 function reference(response: Response) {
   return response.headers.get("X-Correlation-Id") ?? `HTTP ${response.status}`;
 }
@@ -206,9 +178,10 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
     && view.evaluation_version === attempt.evaluation && view.clarification_requested;
   const editable = view && requestedRun === null && !attempt;
+  const needsReview = view && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
   const allowed = {
     evaluate: editable,
-    request_clarification: editable && canClarify(view),
+    request_clarification: editable && !view.stale && view.evaluation_version !== null && !view.clarification_requested && needsReview,
   };
 
   async function load(endpoint: string, run: number | null = null) {
@@ -379,29 +352,29 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
             setPage({ ...page, attempt: undefined });
           }}>已核對最新版本</button>
         </>} />}
-      <h4>{requestedRun !== null ? "歷史評估 · 唯讀" : view.stale ? "結果已過期"
-        : view.reason === "source_unavailable" ? "暫時無法評估"
+      <h4 role="status">{requestedRun !== null ? "歷史評估 · 唯讀" : view.stale ? "結果已過期"
+        : view.reason === "source_unavailable" ? `暫時無法評估 · ${reasonText(view.reason)}`
+        : view.evaluation_version === null ? "尚未評估"
         : view.state === "no_match" ? "目前無可提供的合適組合" : labels[view.state]}</h4>
-      <p role="status">{reasons[view.reason] ?? view.reason}</p>
       {(view.stale || requestedRun !== null) && <p>此結果不可供新申辦，請先核對目前評估。</p>}
-      {view.evaluated_at && <p>評估 {view.evaluation_version} · {timestamp(view.evaluated_at)} · {view.rule_version}</p>}
-      {view.assessment_ref && <p>適合度評估 {view.assessment_ref} · Profile 版本 {view.profile_version}</p>}
-      {requestedRun === null && <div className="actions">
-        <button disabled={!allowed.evaluate} onClick={() => void command("evaluate")}>重新評估</button>
-        <button disabled={!allowed.request_clarification} onClick={() => void command("request_clarification")}>請求釐清</button>
-      </div>}
-      {view.clarification_requested && <p>已登記釐清，補齊來源後可重新評估。</p>}
+      {view.evaluation_version !== null && <p>Profile 版本 {view.profile_version ?? "尚未取得"} · 評估 {view.evaluation_version}</p>}
+      {view.clarification_requested && <p role="status">已登記釐清。</p>}
+      <ClarificationDrawer key={`${page.scope}:${requestedRun}:${view.version}`} view={view} historical={requestedRun !== null}
+        needsReview={Boolean(needsReview)} pending={attempt?.kind}>
+        {requestedRun === null && <div className="actions">
+          <button type="button" disabled={!allowed.evaluate} onClick={() => void command("evaluate")}>重新評估</button>
+          <button type="button" disabled={!allowed.request_clarification} onClick={() => void command("request_clarification")}>請求釐清</button>
+        </div>}
+      </ClarificationDrawer>
       {view.candidates.length > 0 && <table>
         <caption>模型組合比較{(view.stale || requestedRun !== null) && "（當時結果，僅供查閱）"}</caption>
-        <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態／原因</th><th>固定方案</th></tr></thead>
+        <thead><tr><th>組合與核准說明</th><th>市場／風險</th><th>狀態</th><th>固定方案</th></tr></thead>
         <tbody>{view.candidates.map((row) => <tr key={row.portfolio_ref}>
-          <td><strong>{row.name}</strong><div>{row.description}</div>
-            <small>上架版 {row.listing_version} · 說明版 {row.description_version}</small></td>
-          <td>{row.market}／{riskLabels[row.risk_level] ?? row.risk_level}<div>{timestamp(row.risk_as_of)}</div></td>
-          <td>{labels[row.state]} · {reasons[row.reason] ?? row.reason}</td>
+          <td><strong>{row.name}</strong><div>{row.description}</div></td>
+          <td>{row.market}／{riskLabels[row.risk_level] ?? row.risk_level}</td>
+          <td>{labels[row.state]}</td>
           <td>{row.offer ? <>{row.offer.service_name}<div>{row.offer.currency} {row.offer.amount} · {
-            intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月 · {
-            row.offer.offer_version}</small></> : "—"}</td>
+            intervalLabels[row.offer.billing_interval]}</div><small>{row.offer.term_months} 個月</small></> : "—"}</td>
         </tr>)}</tbody>
       </table>}
       {view.history.length > 0 && <div>
