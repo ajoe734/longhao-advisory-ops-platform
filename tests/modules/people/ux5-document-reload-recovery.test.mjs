@@ -139,3 +139,184 @@ for (const item of cases) {
     }
   });
 }
+
+const proposed = { ...initial, ...fields, id: id(10), maker_id: operator.actor_id };
+const decided = { ...initial, state: "approved", revision: 2, checker_id: operator.actor_id,
+  decided_at: at, decision_reason: fields.reason };
+const assigned = { ...assignment, action: "assign", actor_id: operator.actor_id, revision: 2,
+  previous_assignee_id: null, at };
+const history = (rows, revision = 4) => ({ ...detail, staff: { ...person, revision }, history: rows });
+const workHistory = (row, revision = 2) => ({ ...queue, items: [{
+  ...work, revision, assignee_id: person.staff_id, history: [row],
+}] });
+
+for (const [item, route, snapshots, confirmed] of [
+  [cases[0], staffPath, [
+    history([initial, { ...proposed, maker_id: other.actor_id }]),
+    history([initial, { ...proposed, reason: fields.reason + "乙" }]),
+    history([initial, { ...proposed, details: { roles: ["sales"] } }]),
+    history([initial, proposed, { ...proposed, id: id(11) }], 5),
+    history([{ ...initial, id: id(12) }, proposed]),
+    history([initial, proposed], 6),
+  ], history([initial, proposed])],
+  [cases[1], staffPath, [
+    history([{ ...decided, checker_id: other.actor_id }]),
+    history([initial, { ...decided, id: id(11) }], 5),
+    history([{ ...decided, state: "returned" }]),
+    history([decided], 3),
+  ], history([decided])],
+  [cases[2], "/work-items", [
+    workHistory({ ...assigned, actor_id: other.actor_id }),
+    workHistory({ ...assigned, previous_assignee_id: other.actor_id }),
+    workHistory({ ...assigned, evidence_id: id(91) }),
+    workHistory({ ...assigned, revision: 3 }, 3),
+  ], workHistory(assigned)],
+]) {
+  test(item.label + " ignores ambiguous history across documents, clears only on attributable GET", async t => {
+    const { send, open, posts, model } = tab(t);
+    await send(item);
+    for (const response of snapshots) {
+      model[route] = response;
+      const page = open();
+      await until(() => page.text().includes(posts[0].key));
+      assert.doesNotMatch(page.text(), /查到相符/);
+      assert.ok(!page.button(item.label) || page.button(item.label).disabled);
+      if (route === staffPath) {
+        assert.ok(page.button("送出異動").disabled);
+        if (page.button("退回")) assert.ok(page.button("退回").disabled);
+      }
+      // Even a synthetic submit event cannot start a second intention.
+      const form = page.button(route === staffPath ? "送出異動" : item.label).form;
+      form.dispatchEvent(new page.window.SubmitEvent("submit", {
+        bubbles: true, cancelable: true, submitter: form.querySelector('[type="submit"]'),
+      }));
+      assert.equal(posts.length, 1);
+    }
+    model[route] = confirmed;
+    const page = open();
+    await until(() => page.text().includes("查到相符"));
+    assert.deepEqual(page.snapshot(), {});
+    assert.equal(posts.length, 1);
+    const after = open();
+    await until(() => after.button(route === staffPath ? "送出異動" : item.label));
+    assert.doesNotMatch(after.text(), /查到相符|結果未知/);
+    assert.equal(posts.length, 1);
+  });
+
+  test(item.label + " hides the record during a delayed read and after 403, then recovers with renewed authorization", async t => {
+    const { send, open, posts, reads, model } = tab(t);
+    const original = (await send(item)).snapshot();
+    const wait = Promise.withResolvers();
+    model[route] = () => wait.promise;
+    reads.length = 0;
+    const page = open();
+    await until(() => reads.some(row => row.path === route));
+    assert.ok(!page.text().includes(posts[0].key));
+    assert.equal(page.button(item.label), undefined);
+    wait.resolve(failure(403));
+    await until(() => page.text().includes("需要授權角色"));
+    assert.ok(!page.text().includes(posts[0].key));
+    assert.ok(!page.text().includes(route === staffPath ? person.name : work.title));
+    assert.equal(page.button(item.label), undefined);
+    assert.deepEqual(page.snapshot(), original);
+    const renewed = { ...operator, authorization: "synthetic-renewed" };
+    model.roster = { ...roster, items: [renewed] };
+    model[route] = route === staffPath ? detail : queue;
+    const next = open();
+    await until(() => next.text().includes(posts[0].key));
+    for (const path of ["roster", route]) {
+      assert.ok(reads.some(row => row.path === path && row.auth === renewed.authorization && row.cache === "no-store"));
+    }
+    assert.deepEqual(next.snapshot(), original);
+    assert.equal(posts.length, 1);
+  });
+}
+
+for (const change of ["actor", "tenant"]) {
+  test("same menu key, different " + change + " can act independently and cannot consume either original", async t => {
+    const { send, open, model, posts } = tab(t);
+    const item = cases[0];
+    await send(item);
+    const tenant_id = change === "tenant" ? id(40) : roster.tenant_id;
+    model.roster = { tenant_id, items: [change === "actor" ? { ...other, key: operator.key } : operator] };
+    model["/work-items"] = { ...queue, items: [{ ...work, tenant_id }] };
+    const page = open();
+    await until(() => page.button(item.label));
+    assert.ok(!page.text().includes(posts[0].key));
+    page.submit(item);
+    await until(() => page.text().includes("結果未知"));
+    assert.equal(posts.length, 2);
+    assert.notEqual(posts[0].key, posts[1].key);
+    model.roster = roster;
+    model["/work-items"] = queue;
+    const back = open();
+    await until(() => back.text().includes(posts[0].key));
+    assert.ok(!back.text().includes(posts[1].key));
+    assert.equal(Object.keys(back.snapshot()).length, 2);
+    assert.ok(back.button(item.label).disabled);
+  });
+}
+
+for (const direction of ["shell", "recheck"]) {
+  test("stale " + direction + " roster cannot establish identity or discard a pending command", async t => {
+    const { send, open, model, posts } = tab(t);
+    const original = (await send(cases[0])).snapshot();
+    const stale = { ...roster, items: [{ ...other, key: operator.key }] };
+    model.roster = init => Response.json((init.cache === "no-store") === (direction === "recheck") ? stale : roster);
+    model[staffPath] = history([initial, proposed]);
+    const page = open();
+    await until(() => page.text().includes("需要授權角色"));
+    assert.ok(!page.text().includes(posts[0].key));
+    assert.doesNotMatch(page.text(), /合成人員|合成原案|合成研究|查到相符/);
+    assert.equal(page.button("送出異動"), undefined);
+    assert.equal(page.button("改派"), undefined);
+    assert.deepEqual(page.snapshot(), original);
+    assert.equal(posts.length, 1);
+  });
+}
+
+test("HR without research permissions needs a fresh, unique tenant and actor binding", async t => {
+  const { model, open, posts, reads } = tab(t);
+  const hr = { ...operator, roles: ["hr_operator"] };
+  model.roster = { ...roster, items: [hr] };
+  const first = open();
+  await until(() => first.button("送出異動"));
+  first.submit(cases[0]);
+  await until(() => first.text().includes("結果未知"));
+  for (const bad of [
+    { items: [hr] },
+    { ...roster, items: [hr, { ...other, authorization: hr.authorization }] },
+    { ...roster, items: [hr, { ...other, actor_id: hr.actor_id }] },
+    { ...roster, items: [{ ...hr, authorization: "synthetic-stale" }] },
+  ]) {
+    model.roster = init => Response.json(init.cache === "no-store" ? bad : { ...roster, items: [hr] });
+    const page = open();
+    await until(() => page.text().includes("需要授權角色"));
+    assert.ok(!page.text().includes(posts[0].key));
+    assert.equal(page.button("送出異動"), undefined);
+  }
+  model.roster = { ...roster, items: [hr] };
+  const back = open();
+  await until(() => back.text().includes(posts[0].key));
+  assert.equal(reads.some(row => row.path === "/work-items"), false);
+  assert.equal(posts.length, 1);
+});
+
+test("no POST without durable storage, and corrupt pending bytes never become editable", async t => {
+  const { model, open, posts, send } = tab(t);
+  const page = open();
+  await until(() => page.button("送出異動"));
+  page.window.Storage.prototype.setItem = () => { throw new Error("quota"); };
+  page.submit(cases[0]);
+  await until(() => page.text().includes("分頁儲存"));
+  assert.equal(posts.length, 0);
+  model.post = lost;
+  const next = await send(cases[0]);
+  const [key] = Object.keys(next.snapshot());
+  next.window.sessionStorage.setItem(key, "{");
+  const broken = open();
+  await until(() => broken.text().includes("分頁儲存"));
+  assert.equal(broken.button("送出異動"), undefined);
+  assert.equal(broken.button("核准"), undefined);
+  assert.equal(posts.length, 1);
+});
