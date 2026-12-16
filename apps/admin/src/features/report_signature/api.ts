@@ -1,4 +1,7 @@
 import type { ApiProblem, AdvisoryReport, Page, ReportVersion, ReviewDecision, SignatureSession, SignatureRevocation } from "./types";
+import type { Summary } from "../recovery/api";
+import { recoverSignatureRequest, requestSignature } from "./signatureRequestRecovery";
+export { SignatureRequestUnknown } from "./signatureRequestRecovery";
 
 export class M07ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -21,6 +24,7 @@ export interface M07Api {
   recordReview(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReviewDecision>>;
   freezeReportVersion(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReportVersion>>;
   requestSignature(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureSession>>;
+  recoverSignatureRequest(reportVersionId: string): Promise<Summary | null>;
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureRevocation>>;
 }
 
@@ -43,14 +47,18 @@ export class FetchM07Api implements M07Api {
     return this.command<ReportVersion>("POST", `/report-versions/${encodeURIComponent(reportVersionId)}/freeze`, body, key, etag);
   }
   requestSignature(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string) {
-    return this.command<SignatureSession>("POST", `/report-versions/${encodeURIComponent(reportVersionId)}/signature`, body, key, etag);
+    return requestSignature(id => this.getReportVersion(id), this.fetcher, this.baseUrl, reportVersionId,
+      etag, body, key, problem => new M07ApiError(problem));
+  }
+  recoverSignatureRequest(reportVersionId: string) {
+    return recoverSignatureRequest(id => this.getReportVersion(id), this.fetcher, reportVersionId);
   }
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureRevocation>("POST", `/signatures/${encodeURIComponent(signatureId)}/revocation`, body, key, etag);
   }
 
   private async versioned<T>(path: string): Promise<Versioned<T>> {
-    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin" });
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin", cache: "no-store" });
     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 
