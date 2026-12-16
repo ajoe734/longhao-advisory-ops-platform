@@ -5,6 +5,7 @@ import argparse
 from dataclasses import replace
 import json
 from pathlib import Path
+import re
 import sys
 from uuid import uuid4
 
@@ -21,6 +22,7 @@ try:
     from longhao_platform.synthetic_seed import Seeder
     from longhao_platform.synthetic_world import existing_world
     from modules.finance_control import plugin
+    from modules.finance_control.repository import StoreState
 except Exception as exc:
     print(f"INCONCLUSIVE import: {type(exc).__name__}: {exc}", file=sys.stderr)
     sys.exit(2)
@@ -77,7 +79,7 @@ def paid_invoice(seed: Seeder, currency: str) -> str:
     return invoice["id"]
 
 
-def fixture(seed: Seeder, currencies: tuple[str, str]):
+def fixture(seed: Seeder, currencies: tuple[str, str]) -> StoreState:
     tenant = seed.world.tenant_id
     seed.service("M14", "tax_mappings").approve(tenant, TAX_CODE, TAX_MAPPING_VERSION)
     invoices = [paid_invoice(seed, currency) for currency in currencies]
@@ -100,6 +102,121 @@ def fixture(seed: Seeder, currencies: tuple[str, str]):
             and schedule.recognition_policy_version == PERIOD["recognition_policy_version"],
             f"ineligible {currency} schedule {schedule.id}",
         )
-    require(not (state.revenue_runs or state.revenue_recognitions or state.journals
-                 or state.recognition_key_index or state.refunds), "unexpected prior activity")
+    require(not (state.revenue_runs or state.revenue_run_key_index or state.revenue_recognitions
+                 or state.journals or state.recognition_key_index or state.refunds), "unexpected prior activity")
     return state
+
+
+def counts(state: StoreState) -> dict[str, int]:
+    return {
+        "revenue_runs": len(state.revenue_runs),
+        "run_keys": len(state.revenue_run_key_index),
+        "recognitions": len(state.revenue_recognitions),
+        "journals": len(state.journals),
+        "journal_lines": sum(len(journal.lines) for journal in state.journals.values()),
+        "audit": len(state.audit_events),
+        "outbox": len(state.outbox),
+        "idempotency": len(state.idempotency),
+    }
+
+
+def probe(seed: Seeder, initial: StoreState, dry_run: bool) -> bool:
+    """Return True only for an observed violation. Bad inputs or controls raise."""
+    repo = seed.world.modules["M14"].repository
+    repo.replace_for_test(initial)
+    before = repo.snapshot()
+    require(list(before.service_schedules) == list(initial.service_schedules), "schedule order changed")
+    schedules = list(before.service_schedules.values())
+    expected_ids = [s.id for s in schedules]
+    require(len(set(expected_ids)) == 2, "expected two distinct schedules")
+    currencies = [s.currency for s in schedules]
+    mixed = len(set(currencies)) > 1
+    correlation = str(uuid4())
+    response = seed.call(
+        "finance-operator", "POST", "/finance/revenue-runs", {**PERIOD, "dry_run": dry_run},
+        headers={"X-Correlation-Id": correlation}, expect=(202, 400, 409, 422),
+    )
+    after = repo.snapshot()
+    start, end = counts(before), counts(after)
+    delta = {key: end[key] - start[key] for key in start}
+    body = response.body
+    run = after.revenue_runs.get((seed.world.tenant_id, body.get("id")))
+    audit = after.audit_events[len(before.audit_events):]
+    print(json.dumps({
+        "currencies": currencies, "dry_run": dry_run, "input_ids": expected_ids,
+        "http": response.status, "code": body.get("code"), "run_id": body.get("id"),
+        "state": body.get("state"), "recognized_untaxed_total": body.get("recognized_untaxed_total"),
+        "deferred_remaining": body.get("deferred_remaining"),
+        "entry_count": body.get("entry_count"), "exception_count": body.get("exception_count"),
+        "included_schedule_ids": run.included_schedule_ids if run else None,
+        "before": start, "after": end, "delta": delta, "audit_outcomes": [e.outcome for e in audit],
+    }), flush=True)
+
+    command_audit = (
+        len(audit) == 1 and audit[0].action == "m14.run_revenue_recognition"
+        and audit[0].correlation_id == correlation and audit[0].tenant_id == seed.world.tenant_id
+        and audit[0].actor_id == seed.actor("finance-operator")
+    )
+    if response.status != 202:
+        problem = f"{body.get('code')} {body.get('detail')}".lower().replace("_", " ")
+        require(mixed and body.get("status") == response.status
+                and re.search(r"\bcurrenc(?:y|ies)\b|幣別|混幣", problem) is not None,
+                "unexpected rejection")
+        # _run_command rolls back on DomainError and appends one denial audit separately.
+        atomic = (command_audit and audit[0].outcome == "denied"
+                  and after.audit_events[:-1] == before.audit_events
+                  and replace(after, audit_events=before.audit_events) == before)
+        return not atomic
+
+    require(run is not None and run.dry_run is dry_run
+            and sorted(run.included_schedule_ids) == sorted(expected_ids)
+            and run.entry_count == body["entry_count"] == 2 and not run.exception_schedule_ids
+            and run.exception_count == body["exception_count"] == 0,
+            "both eligible schedules must be included in the returned run")
+    if mixed:
+        return True
+    require(
+        run.status == body["state"] == ("calculated" if dry_run else "review_pending")
+        and run.recognized_untaxed_total == 2000 and run.currency == currencies[0]
+        and body["recognized_untaxed_total"] == money("2000", currencies[0])
+        and body["deferred_remaining"]["currency"] == currencies[0]
+        and delta["revenue_runs"] == delta["run_keys"] == delta["idempotency"] == 1
+        and delta["recognitions"] == delta["journals"] == delta["outbox"] == 0
+        and command_audit and audit[0].outcome == "success",
+        "single-currency control failed",
+    )
+    return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--controls-only", action="store_true", help="run the two single-currency pairs only")
+    args = parser.parse_args()
+    pairs = [("TWD", "TWD"), ("USD", "USD")]
+    if not args.controls_only:
+        pairs.append(("TWD", "USD"))
+    violations = 0
+    for currencies in pairs:
+        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
+        plugin.register(runtime)
+        with TestClient(create_app(runtime)) as client:
+            seed = Seeder(client, existing_world(runtime))
+            original = fixture(seed, currencies)
+            orders = [original]
+            if currencies[0] != currencies[1]:
+                # Keep both real schedule IDs, amounts and every linked record identical.
+                orders.append(replace(original, service_schedules=dict(reversed(original.service_schedules.items()))))
+            for dry_run in (False, True):
+                for order in orders:
+                    violations += probe(seed, order, dry_run)
+    print(json.dumps({"controls_only": args.controls_only, "violations": violations}))
+    return 1 if violations else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        message = str(exc).partition("\n")[0]
+        print(f"INCONCLUSIVE {type(exc).__name__}: {message}", file=sys.stderr)
+        sys.exit(2)
