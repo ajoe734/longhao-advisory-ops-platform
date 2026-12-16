@@ -136,6 +136,20 @@ def test_only_indexed_versions_can_appear_and_missing_source_is_not_empty(m01, o
     assert repo.snapshot() == state
 
 
+def test_mislinked_latest_row_never_returns_another_tenants_receipt(m01, operator):
+    receive(m01, FIRST)
+    receive(m01, FIRST, tenant=OTHER_TENANT, state="sync_failed")
+    repo = m01["repository"]
+    state = repo.snapshot()
+    foreign = state.registrations[OTHER_TENANT, FIRST, 1]
+    state.registrations[TENANT, FIRST, 1] = foreign
+    repo.replace_for_test(state)
+    with pytest.raises(DependencyUnavailableError) as error:
+        m01["service"].list_legendflow_registrations(operator)
+    assert foreign.event_id not in error.value.detail and error.value.current_version is None
+    assert repo.snapshot() == state
+
+
 @pytest.mark.parametrize("principal,role", [
     ("staff", "sales"), ("staff", "service_agent"), ("staff", "contract_operator"),
     ("customer", "cms_operator"), ("service", "cms_operator"), ("service", "legendflow_adapter"),
@@ -273,13 +287,13 @@ def test_cursor_is_bound_to_reader_tenant_filters_and_original_position(m01, ope
     assert m01["repository"].snapshot() == before
 
 
-@pytest.mark.parametrize("changed,version,state", [
-    (FIRST, 2, "submitted"),       # Already displayed, same clock, state and questionnaire label.
-    (SECOND, 2, "submitted"),      # Unread receipt replaced in place.
-    (SECOND, 2, "sync_failed"),    # Leaves the filter.
-    (THIRD, 1, "submitted"),       # New receipt enters the filter.
+@pytest.mark.parametrize("changed,version,state,expected", [
+    (FIRST, 2, "submitted", [(FIRST, 2), (SECOND, 1)]),
+    (SECOND, 2, "submitted", [(FIRST, 1), (SECOND, 2)]),
+    (SECOND, 2, "sync_failed", [(FIRST, 1)]),
+    (THIRD, 1, "submitted", [(FIRST, 1), (SECOND, 1), (THIRD, 1)]),
 ])
-def test_changed_result_requires_restart_even_with_identical_timestamps(m01, operator, changed, version, state):
+def test_changed_result_requires_restart_even_with_identical_timestamps(m01, operator, changed, version, state, expected):
     read = m01["service"].list_legendflow_registrations
     receive(m01, FIRST)
     receive(m01, SECOND)
@@ -289,9 +303,4 @@ def test_changed_result_requires_restart_even_with_identical_timestamps(m01, ope
         read(operator, state_filter="validated", cursor=first["next_cursor"])
     assert error.value.code == "registration_list_changed"
     refreshed = read(operator, state_filter="validated").data
-    expected = [(FIRST, 2 if changed == FIRST else 1)]
-    if state == "submitted":
-        expected.append((SECOND, 2 if changed == SECOND else 1))
-    if changed == THIRD:
-        expected.append((THIRD, 1))
     assert [(item["id"], item["version"]) for item in refreshed["items"]] == expected
