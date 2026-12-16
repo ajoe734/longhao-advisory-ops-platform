@@ -1,5 +1,17 @@
 # UX v5 工程派工與驗收
 
+## 2026-12-16 進度刷新與方向驗證
+
+最新查核與決策依據已移至 [2026-12-16 UX v5 開發進度與方向驗證](reviews/2026-12-16-ux5/README.md)。該報告以 PR #123 原始設計重新核對 dev c80cd53d85c7afd5c504877590446c9b415e410b、最新候選 PR、程式碼與 UAT runner。
+
+重要新增判斷：
+- PR #182 正在修正共用正式研究取用與私人建議 feed 分離；仍為合成候選，尚未合併或完成正式 M09 provider 接線。
+- 原始 UC-11 將 S06 年度回顧定義為契約履約義務；目前 CRM source policy 將 annual_review_due 分類為 renewal，需追查來源生成路徑並修正語意。
+- UAT runner 目前只涵蓋 S00.1 工作清單探測，不能宣稱 89 流程、199 例外、60 畫面與 7 條 E2E 完成。
+- 任務清單仍是版本化定義，runtime_import_status=NOT_IMPORTED；Supervisor 必須先核對 live board，不能將本文件當作已匯入的現場派工卡。
+
+本次刷新是評估與文件更新，不修改產品程式、不啟動 worker、不變更 live task 狀態。舊的 2026-12-15 評估保留為歷史快照，不覆寫其固定 SHA。
+
 ## 2026-12-15 接回入口：以 PR #123 原稿補強現況與執行
 
 原有23項任務保留，新增一項 `UX5-UAT-PREP`，合計24項；唯一清單仍是 `project/ux-v5-tasks.json`。PREP先準備測試工具／同輪資料，最終UX5-UAT依賴原22項加PREP；未縮減89條業務子流程或60畫面。
