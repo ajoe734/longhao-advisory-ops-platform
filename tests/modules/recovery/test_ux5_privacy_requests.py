@@ -560,3 +560,18 @@ def test_opaque_restriction_does_not_change_permitted_customer_results(case):
     assert case.core.case_view(case.service, case.uid)["customer_result"] == {
         "outcome": "processed", "items": [{"category": "contact", "action": "prepare_access", "reason": "permitted"}],
     }
+
+
+def test_correction_payload_needs_its_own_evidence_before_review(case):
+    case.change(kind="correct")
+    case.act("receive")
+    case.reject(case.command("assess"), case.maker, 409, "PRIVACY_CORRECTION_INCOMPLETE")
+
+
+def test_actor_sees_pending_work_instead_of_a_reapproval_prompt(case):
+    case.approve()
+    case.act("process")
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_WORK_PENDING")
+    case.confirm(case.operations()[0])
+    case.act("reply")
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_RECEIPT_PENDING")
