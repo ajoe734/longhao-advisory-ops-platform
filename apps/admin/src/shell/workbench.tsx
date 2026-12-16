@@ -213,6 +213,11 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
   const [snapshot, setSnapshot] = useState<{ at: string; items: WorkItem[] }>();
   const [request, setRequest] = useState(0);
   const restoreConsumed = useRef(false);
+  // Tracks the work-item row the current return/refresh cycle intends to keep focused.
+  // Seeded from the saved return context; updated to whatever row the user focuses next,
+  // and cleared once focus moves outside the list (search, nav, …) so a later disappearance
+  // never steals focus back from somewhere the user chose deliberately.
+  const trackedRowId = useRef<string | null>(initialContext.focusId);
   const reload = () => setRequest(value => value + 1);
   const { decisions } = useCandidateDecisions(reload);
 
@@ -244,8 +249,13 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     if (!initialContext.focusId || restoreConsumed.current) return;
     if (state.kind === "ready") {
       restoreConsumed.current = true;
-      document.getElementById(initialContext.focusId)?.focus({ preventScroll: true });
-      window.scrollTo({ top: initialContext.scrollY, behavior: "auto" });
+      const row = document.getElementById(initialContext.focusId);
+      // Only snap the scroll position back when the saved row still exists; a list that no
+      // longer has it shows different content, so the old coordinates are not meaningful.
+      if (row) {
+        row.focus({ preventScroll: true });
+        window.scrollTo({ top: initialContext.scrollY, behavior: "auto" });
+      }
       return;
     }
 
@@ -266,6 +276,38 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     window.addEventListener("scroll", onScroll, options);
     return () => controller.abort();
   }, [initialContext, state.kind]);
+
+  useLayoutEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      trackedRowId.current = target?.closest<HTMLElement>(".work-item[id]")?.id ?? null;
+    };
+    window.addEventListener("focusin", onFocusIn);
+    return () => window.removeEventListener("focusin", onFocusIn);
+  }, []);
+
+  // Returning to (or refreshing) the worklist can remove the row that currently holds
+  // focus — the saved row never matched after a filter/status change, or a decision that
+  // resolved after the user navigated back excluded it. The browser then drops focus to
+  // <body>. Hand it to the first visible row, or the empty state's control if none remain,
+  // without touching focus the user has already moved elsewhere or the scroll position.
+  useLayoutEffect(() => {
+    if (state.kind !== "ready" || state.refreshing) return;
+    if (document.activeElement !== document.body) return;
+    const lost = trackedRowId.current;
+    if (!lost || document.getElementById(lost)) return;
+    // Stay where the user is reading: take the row that moved into the lost row's place,
+    // not the top of a long list that may be thousands of pixels off screen.
+    const rows = [...document.querySelectorAll<HTMLElement>(".workbench .work-item")];
+    const row = rows.find(item => item.getBoundingClientRect().top >= 0) ?? rows[rows.length - 1];
+    if (row) {
+      trackedRowId.current = row.id;
+      row.focus({ preventScroll: true });
+      return;
+    }
+    trackedRowId.current = null;
+    document.querySelector<HTMLElement>('.workbench [data-state="empty"] button')?.focus({ preventScroll: true });
+  });
 
   const update = (next: Filter, order: Sort, text: string) => {
     setFilter(next);

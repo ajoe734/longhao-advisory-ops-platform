@@ -1417,7 +1417,12 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
       await until(() => !find('.work-layout[aria-busy="true"]'));
       assert.equal(location.hash, "#/work");
       assert.ok(kept, "focus lost during refresh");
-      if (focus !== "row" || outcome === "conflict") assert.ok(document.activeElement === focused);
+      if (focus === "row" && outcome === "success") {
+        // X: the focused row itself is removed by the refresh (list goes truly empty).
+        // Focus must land on the empty state's control, not stay on <body>.
+        assert.ok(find('[data-state="empty"] button'));
+        assert.equal(document.activeElement, find('[data-state="empty"] button'));
+      } else if (focus !== "row" || outcome === "conflict") assert.ok(document.activeElement === focused);
       if (focus === "search") assert.deepEqual([search.value, search.selectionStart, search.selectionEnd], ["Pantheon", 2, 6]);
     }
     if (outcome === "switch") {
@@ -1444,6 +1449,66 @@ for (const outcome of ["success", "conflict", "slow", "switch"]) {
     assert.deepEqual(writes, [["/research-candidates/c1/rejection", "analyst_reviewer", '"1"']]);
   });
 }
+
+test("X worklist return redirects focus to the remaining row when the focused one is excluded by a refresh", async t => {
+  const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };
+  const post = Promise.withResolvers();
+  const writes = [], reads = [];
+  let row = received;
+  await mount(t, ["analyst_reviewer"], "/work", async (url, init) => {
+    if (url === "/work-items") {
+      reads.push(1);
+      const items = row === rejected ? [other]
+        : [{ ...researchItem, reason: row.state, status: "ready_for_decision" }, other];
+      return Response.json({ items });
+    }
+    if (init.method === "POST") {
+      writes.push([url, init.headers.get("If-Match")]);
+      await post.promise;
+      row = rejected;
+    }
+    return Response.json(row);
+  });
+  await until(() => find(".work-item"));
+  change(".worklist-controls select", "ready_for_decision");
+  find(".work-item > button").click();
+  await until(() => button("拒絕"));
+  window.confirm = () => true;
+  button("拒絕").click();
+  await until(() => document.body.textContent.includes("拒絕送出中"));
+  button("返回原工作清單").click();
+  await until(() => reads.length === 2);
+  await until(() => document.activeElement?.id === "research:c1");
+  post.resolve();
+  // c1 unmounts once the decision resolves and the list refreshes; c2 (still visible) must
+  // pick up focus instead of leaving it stranded on <body>.
+  await until(() => document.activeElement?.id === "research:c2");
+  assert.equal(find('[data-state="empty"]'), null);
+  assert.equal(find("#research\\:c1"), null);
+  assert.deepEqual(writes, [["/research-candidates/c1/rejection", '"1"']]);
+});
+
+test("X worklist return focuses the first visible row when the saved row no longer matches the filter", async t => {
+  const other = { ...researchItem, work_item_id: "research:c2", subject: "候選：c2", status: "ready_for_decision" };
+  let excluded = false;
+  await mount(t, ["analyst_reviewer"], "/work", url => {
+    if (url === "/work-items") {
+      const c1 = { ...researchItem, status: excluded ? "waiting_person" : "ready_for_decision" };
+      return Response.json({ items: excluded ? [other] : [c1, other] });
+    }
+    return Response.json({ code: "unavailable" }, { status: 404 });
+  });
+  await until(() => find(".work-item"));
+  change(".worklist-controls select", "ready_for_decision");
+  find(".work-item > button").click();
+  await until(() => button("返回原工作清單"));
+  // Someone else moved the candidate off this filter while the user was away; no command was
+  // sent by this user, so the saved row simply will not be there on return.
+  excluded = true;
+  button("返回原工作清單").click();
+  await until(() => document.activeElement?.id === "research:c2");
+  assert.equal(find('[data-state="empty"]'), null);
+});
 
 for (const timing of ["committed", "late", "queue", "denied", "failed"]) {
   test("R lost rejection response " + timing, async t => {
