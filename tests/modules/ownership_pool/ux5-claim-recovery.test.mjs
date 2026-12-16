@@ -72,6 +72,9 @@ with TestClient(create_app(runtime)) as client:
         if request["restricted"]:
             s.service("M11", "restriction").restrict(tenant, customer)
         path = f"/ownership/pool-entries/{pool}/claim"
+        if request["competing"]:
+            other = {**json.loads(c["body"]), "salesperson_id": s.actor("sales-2")}
+            s.call("sales-2", "POST", path, other, etag=c["ifMatch"], expect=(201,))
         result = s.call("sales", "POST", path, raw=c["body"].encode(), etag=c["ifMatch"],
                         headers={"Idempotency-Key": c["key"]}, expect=(201, 409, 412, 422))
         s.world.relay()
@@ -131,7 +134,7 @@ async function fixture() {
     store, authorize: () => source,
     async send(command) {
       sends.push(command);
-      const response = await request({ action: "claim", command, restricted: ports.restricted });
+      const response = await request({ action: "claim", command, restricted: ports.restricted, competing: ports.competing });
       const { status, body } = response;
       effects.push(response.effects);
       // The synthetic receipt index adds the original wire binding missing
@@ -148,7 +151,7 @@ async function fixture() {
       queries.push(command);
       return structuredClone(receipts.get(command.key) ?? { kind: "unknown" });
     },
-    loseResponse: false, restricted: false,
+    loseResponse: false, restricted: false, competing: false,
   };
   const open = (row = entry, identity = source) => createClaimRecovery(identity, row, ports);
   return { entry, source, ports, open, records, receipts, sends, queries, reads, effects };
@@ -179,4 +182,245 @@ test("accepted then disconnected: editing, retry and reconstruction keep exactly
   assert.deepEqual(await open().submit(later), { kind: "closed" });
   assert.equal(sends.length, 1);
   assert.deepEqual(effects, [onceOnly]);
+});
+
+test("two controllers race, only the persisted command goes to M11 and a 201 closes the entry", async () => {
+  const { ports, open, records, sends, effects, queries } = await fixture();
+  const { send } = ports;
+  let persisted;
+  ports.send = command => {
+    persisted = JSON.parse([...records.values()][0]).record.command;
+    return send(command);
+  };
+  const results = await Promise.all([open().submit(due), open().submit(later)]);
+  assert.deepEqual(results.map(r => r.kind).sort(), ["accepted", "blocked"]);
+  assert.deepEqual(sends, [persisted]);
+  assert.deepEqual(effects, [onceOnly]);
+  assert.deepEqual(await open().recover(), { kind: "closed" });
+  assert.equal(queries.length, 0);
+});
+
+test("only a confirmed rejection permits an explicit correction with a new key", async () => {
+  const { ports, open, sends, receipts, effects } = await fixture();
+  const { send } = ports;
+  // Synthetic validation at the receiver boundary before executing M11.
+  ports.send = async command => {
+    if (command.dueAt !== dueAt) return send(command);
+    sends.push(command);
+    const rejection = { kind: "rejected", command, status: 422, code: "validation_failed" };
+    receipts.set(command.key, rejection);
+    if (ports.loseResponse) throw new TypeError("lost rejection");
+    return rejection;
+  };
+  const rejected = { kind: "rejected", status: 422 };
+  assert.deepEqual(await open().submit(due), rejected);
+  ports.loseResponse = true;
+  assert.equal((await open().submit(due)).kind, "unknown");
+  assert.equal((await open().submit(later)).kind, "unknown");
+  assert.deepEqual(await open().recover(), rejected);
+  assert.deepEqual(await open().inspect(), { kind: "idle" });
+  assert.equal(sends.length, 2);
+  ports.loseResponse = false;
+  assert.equal((await open().submit(later)).kind, "accepted");
+  assert.equal(new Set(sends.map(c => c.key)).size, 3);
+  assert.equal(sends[2].dueAt, later + ":00+08:00");
+  assert.deepEqual(effects, [onceOnly]);
+});
+
+for (const status of [409, 412]) {
+  test(`M11 ${status}: preserve the submitted version and deadline, no automatic retry`, async () => {
+    const { entry, ports, open, sends, effects } = await fixture();
+    ports.restricted = status === 409;
+    ports.competing = status === 412;
+    const conflict = await open().submit(due);
+    assert.equal(conflict.kind, "conflict");
+    assert.equal(conflict.status, status);
+    assert.equal(conflict.version, entry.version);
+    assert.equal(conflict.dueAt, dueAt);
+    if (status === 412) assert.equal(conflict.currentVersion, entry.version + 1);
+    assert.deepEqual(await open().submit(later), conflict);
+    assert.deepEqual(await open().recover(), conflict);
+    assert.equal(sends.length, 1);
+    assert.deepEqual(effects, [status === 412 ? onceOnly : { ...onceOnly, claims: 0, events: 0 }]);
+  });
+}
+
+test("no response, lookup failure, denial, ambiguous rejection and mismatched receipt all retain the original", async () => {
+  const { ports, open, sends, records, effects } = await fixture();
+  ports.loseResponse = true;
+  const unknown = await open().submit(due);
+  assert.equal(unknown.kind, "unknown");
+  const saved = [...records];
+  const { lookup } = ports;
+  const mutations = [
+    () => { throw new Error("lookup offline"); }, () => ({ kind: "unknown" }),
+    r => ({ kind: "rejected", command: r.command, status: 409, code: "idempotency_conflict" }),
+    r => ({ kind: "rejected", command: r.command, status: 503, code: "unavailable" }),
+    r => ({ kind: "rejected", command: { ...r.command, key: "wrong" }, status: 422, code: "validation_failed" }),
+    r => ({ ...r, status: 202 }), r => ({ ...r, command: undefined }),
+    ...["operation", "tenant_id", "actor_id", "identityKey", "pool_entry_id", "customer_id", "version",
+      "dueAt", "ifMatch", "key", "body"].map(field => r => ({
+      ...r, command: { ...r.command, [field]: field === "body" ? r.command.body + " " : crypto.randomUUID() },
+    })),
+    ...["tenant_id", "customer_id", "source_pool_entry_id", "salesperson_id", "reason_code", "state",
+      "commission_entitlement_granted"].map(field => r => ({
+      ...r, assignment: { ...r.assignment, [field]: field === "commission_entitlement_granted" ? true : crypto.randomUUID() },
+    })),
+  ];
+  for (const change of mutations) {
+    ports.lookup = async command => change(await lookup(command));
+    assert.deepEqual(await open().recover(), unknown);
+    assert.deepEqual(await open().submit(later), unknown);
+    assert.deepEqual([...records], saved);
+  }
+  ports.lookup = async () => ({ kind: "denied" });
+  assert.deepEqual(await open().recover(), { kind: "denied" });
+  assert.deepEqual([...records], saved);
+  ports.lookup = lookup;
+  assert.equal((await open().recover()).kind, "accepted");
+  assert.deepEqual(effects, [onceOnly]);
+  assert.equal(sends.length, 1);
+});
+
+test("logout, revoked grant, different identity selector, actor or tenant cannot read or replay another claim", async () => {
+  const { source, entry, ports, open, records, reads, sends, queries } = await fixture();
+  ports.loseResponse = true;
+  const mounted = open();
+  const original = await mounted.submit(due);
+  const saved = [...records], denied = { kind: "denied" };
+  reads.length = 0;
+  const actor = { ...source, actor_id: crypto.randomUUID(), key: "sales-2" };
+  const tenant = { ...source, tenant_id: crypto.randomUUID() };
+  for (const current of [null, { ...source, roles: [] }, { ...source, actor_type: "service" },
+    { ...source, key: "different" }, actor, tenant]) {
+    ports.authorize = () => current;
+    assert.deepEqual(await mounted.inspect(), denied);
+    assert.deepEqual(await mounted.submit(later), denied);
+    assert.deepEqual(await open().recover(), denied);
+  }
+  assert.deepEqual(reads, []);
+  for (const current of [actor, tenant]) {
+    ports.authorize = () => current;
+    const other = open({ ...entry, tenant_id: current.tenant_id }, current);
+    assert.deepEqual(await other.recover(), { kind: "idle" });
+  }
+  assert.ok(!reads.includes(saved[0][0]));
+  assert.equal(queries.length, 0);
+  assert.equal(sends.length, 1);
+  assert.deepEqual([...records], saved);
+  ports.authorize = () => source;
+  assert.deepEqual(await open().inspect(), original);
+  assert.equal((await mounted.recover()).kind, "accepted");
+});
+
+test("a late send and lookup after revocation expose no result or removal", async () => {
+  const { source, ports, open, records, sends, effects } = await fixture();
+  for (const action of ["send", "lookup"]) {
+    const original = ports[action];
+    ports[action] = async command => {
+      const response = await original(command);
+      ports.authorize = () => null;
+      return response;
+    };
+    ports.authorize = () => source;
+    const result = action === "send" ? await open().submit(due) : await open().recover();
+    assert.deepEqual(result, { kind: "denied" });
+    assert.equal(records.size, 1);
+    ports[action] = original;
+  }
+  ports.authorize = () => source;
+  assert.equal((await open().recover()).kind, "accepted");
+  assert.equal(sends.length, 1);
+  assert.deepEqual(effects, [onceOnly]);
+});
+
+test("failed reads, failed reservations and silent non-writes block before send", async () => {
+  const { ports, open, records, sends, queries } = await fixture();
+  const { read, compareAndSet } = ports.store;
+  const fail = () => { throw new Error("storage unavailable"); };
+  for (const store of [
+    { read: fail, compareAndSet },
+    { read, compareAndSet: fail },
+    { read, compareAndSet: () => false },
+    { read, compareAndSet: () => true },
+  ]) {
+    ports.store = store;
+    assert.deepEqual(await open().submit(due), { kind: "blocked" });
+  }
+  assert.equal(sends.length + queries.length + records.size, 0);
+  ports.store = { read, compareAndSet };
+  assert.equal((await open().submit(due)).kind, "accepted");
+});
+
+test("bad bytes, valid-looking changes and another subject never become a fresh slot", async () => {
+  const { ports, open, entry, records, sends, queries } = await fixture();
+  ports.loseResponse = true;
+  await open().submit(due);
+  const [[scope, raw]] = records;
+  const change = fields => {
+    const saved = JSON.parse(raw);
+    Object.assign(saved.record.command, fields);
+    return JSON.stringify(saved);
+  };
+  for (const damaged of [
+    "", "{", "null", "{}", change({ body: sends[0].body + " " }),
+    change({ key: "claim_pool_customer:" + crypto.randomUUID() }), change({ version: 9, ifMatch: '"9"' }),
+    change({ pool_entry_id: crypto.randomUUID() }), change({ customer_id: crypto.randomUUID() }),
+    change({ actor_id: crypto.randomUUID() }), change({ tenant_id: crypto.randomUUID() }),
+    change({ dueAt: later + ":00+08:00", body: sends[0].body.replace(due, later) }),
+  ]) {
+    records.set(scope, damaged);
+    assert.deepEqual(await open().recover(), { kind: "blocked" });
+    assert.deepEqual(await open().submit(later), { kind: "blocked" });
+    assert.equal(records.get(scope), damaged);
+  }
+  records.set(scope, raw);
+  const other = open({ ...entry, customer_id: crypto.randomUUID() });
+  assert.deepEqual(await other.inspect(), { kind: "blocked" });
+  assert.deepEqual(await other.submit(later), { kind: "blocked" });
+  assert.equal(queries.length, 0);
+  assert.equal(sends.length, 1);
+  assert.equal((await open().recover()).kind, "accepted");
+});
+
+test("a failed final write stays recoverable, a late lookup cannot overwrite a newer result", async () => {
+  const { ports, open, sends, effects, records } = await fixture();
+  const { compareAndSet } = ports.store;
+  ports.store.compareAndSet = (scope, before, after) => before === null && compareAndSet(scope, before, after);
+  assert.deepEqual(await open().submit(due), { kind: "blocked" });
+  assert.equal((await open().submit(later)).kind, "unknown");
+  ports.store.compareAndSet = compareAndSet;
+  const { lookup } = ports;
+  const started = Promise.withResolvers(), delayed = Promise.withResolvers();
+  ports.lookup = async command => {
+    started.resolve();
+    await delayed.promise;
+    return lookup(command);
+  };
+  const old = open().recover();
+  await started.promise;
+  ports.lookup = lookup;
+  assert.equal((await open().recover()).kind, "accepted");
+  const closed = [...records];
+  delayed.resolve();
+  assert.deepEqual(await old, { kind: "blocked" });
+  assert.deepEqual([...records], closed);
+  assert.equal(sends.length, 1);
+  assert.deepEqual(effects, [onceOnly]);
+});
+
+test("invalid dates, suppressed rows, stale grants and tenant mismatches cannot start a claim", async () => {
+  const { entry, source, ports, open, sends, records } = await fixture();
+  for (const local of ["", "2027-02-29T12:00", "2027-01-01T24:00", dueAt]) {
+    assert.deepEqual(await open().submit(local), { kind: "invalid" });
+  }
+  for (const change of [
+    { state: "suppressed" }, { state: "claimed" }, { allowed_actions: [] },
+    { version: 0 }, { tenant_id: crypto.randomUUID() },
+  ]) assert.deepEqual(await open({ ...entry, ...change }).submit(due), { kind: "denied" });
+  ports.authorize = (_, access) => access === "read" ? source : null;
+  assert.deepEqual(await open().submit(due), { kind: "denied" });
+  ports.authorize = () => { throw new Error("no active grant"); };
+  assert.deepEqual(await open().submit(due), { kind: "denied" });
+  assert.equal(sends.length + records.size, 0);
 });
