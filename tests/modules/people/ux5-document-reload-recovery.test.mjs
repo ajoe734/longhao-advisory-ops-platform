@@ -320,3 +320,117 @@ test("no POST without durable storage, and corrupt pending bytes never become ed
   assert.equal(broken.button("核准"), undefined);
   assert.equal(posts.length, 1);
 });
+
+for (const phase of ["post", "read", "roster"]) {
+  test("pagehide fences a late " + phase + " before the new document reads the original", async t => {
+    const { model, open, posts, reads, send } = tab(t);
+    const wait = Promise.withResolvers();
+    let snapshot, page;
+    if (phase === "post") {
+      model.post = (_, auth, stored) => {
+        if (auth === operator.authorization) snapshot = stored;
+        return wait.promise;
+      };
+      page = open();
+      await until(() => page.button("送出異動"));
+      page.submit(cases[0]);
+      await until(() => posts.length === 1);
+      assert.ok(JSON.stringify(snapshot).includes(posts[0].key), "envelope already present at fetch");
+    } else {
+      page = await send(cases[0]);
+      snapshot = page.snapshot();
+      const path = phase === "read" ? staffPath : "roster";
+      model[staffPath] = history([initial, proposed]);
+      model[path] = () => wait.promise;
+      reads.length = 0;
+      page.button("查詢原筆").click();
+      await until(() => reads.some(row => row.path === path));
+    }
+    page.window.dispatchEvent(new page.window.Event("pagehide"));
+    wait.resolve(phase === "post" ? Response.json(proposed, { status: 201 }) :
+      Response.json(phase === "read" ? history([initial, proposed]) : roster));
+    await delay(30);
+    assert.deepEqual(page.snapshot(), snapshot);
+    assert.doesNotMatch(page.text(), /異動已送出|查到相符/);
+    model.roster = roster;
+    model[staffPath] = detail;
+    const next = open();
+    await until(() => next.text().includes(posts[0].key));
+    assert.ok(next.button("送出異動").disabled);
+    assert.equal(posts.length, 1);
+  });
+}
+
+test("destroying a document mid-assignment leaves the original locked even after the old POST returns", async t => {
+  const { open, posts, model } = tab(t);
+  const wait = Promise.withResolvers();
+  model.post = () => wait.promise;
+  const page = open();
+  await until(() => page.button("改派"));
+  page.submit(cases[2]);
+  await until(() => posts.length === 1);
+  const snapshot = page.snapshot();
+  const next = open();
+  await until(() => next.text().includes(posts[0].key));
+  wait.resolve(Response.json(workHistory(assigned).items[0]));
+  await delay(30);
+  assert.deepEqual(next.snapshot(), snapshot);
+  assert.ok(next.button("改派").disabled);
+  assert.doesNotMatch(next.text(), /已記錄。|查到相符/);
+  assert.equal(posts.length, 1);
+});
+
+test("a missing report stays pending without revealing its identifier in a new document", async t => {
+  const { open, posts, send, model } = tab(t);
+  const original = (await send(cases[2])).snapshot();
+  model["/work-items"] = { policy, items: [] };
+  const page = open();
+  await until(() => page.text().includes("研究簽署待辦與沿革"));
+  assert.match(page.text(), /仍待查/);
+  assert.ok(!page.text().includes(posts[0].key));
+  assert.ok(!page.text().includes(work.report_version_id));
+  assert.deepEqual(page.snapshot(), original);
+  model["/work-items"] = queue;
+  page.button("查詢原筆").click();
+  await until(() => page.text().includes(posts[0].key));
+  assert.ok(page.button("改派").disabled);
+  assert.equal(posts.length, 1);
+});
+
+test("a missing decision target hides the old ID and blocks another action against that staff member", async t => {
+  const { open, posts, send, model } = tab(t);
+  const original = (await send(cases[1])).snapshot();
+  model[staffPath] = history([{ ...initial, id: id(25) }]);
+  const page = open();
+  await until(() => page.text().includes("仍待查") || page.text().includes("結果未知"));
+  assert.ok(!page.text().includes(posts[0].key));
+  assert.ok(!page.text().includes(initial.id));
+  assert.deepEqual(page.snapshot(), original);
+  for (const label of ["送出異動", "核准", "退回"]) assert.ok(!page.button(label) || page.button(label).disabled);
+  model[staffPath] = detail;
+  page.button("查詢原筆").click();
+  await until(() => page.text().includes(posts[0].key));
+  assert.ok(page.button("核准").disabled);
+  assert.equal(posts.length, 1);
+});
+
+test("staff selection follows a pending subject through missing or reordered directories, never another staff history", async t => {
+  const { open, posts, send, model } = tab(t);
+  const second = { ...person, staff_id: id(33), name: "合成另一人" };
+  const secondPath = "/staff/" + second.staff_id;
+  const original = (await send(cases[0])).snapshot();
+  model["/staff"] = { policy, items: [second] };
+  model[secondPath] = { ...detail, staff: second, history: [] };
+  const page = open();
+  await until(() => page.text().includes("人員 ID " + second.staff_id));
+  assert.match(page.text(), /仍待查/);
+  assert.ok(!page.text().includes(posts[0].key));
+  assert.equal(page.button("送出異動").disabled, false);
+  assert.deepEqual(page.snapshot(), original);
+  model["/staff"] = { policy, items: [second, person] };
+  const next = open();
+  await until(() => next.text().includes(posts[0].key));
+  assert.ok(next.text().includes("人員 ID " + person.staff_id));
+  assert.ok(next.button("送出異動").disabled);
+  assert.equal(posts.length, 1);
+});
