@@ -1,8 +1,13 @@
 """M14 HTTP receipt for one synthetic refund application, before approval or payout."""
 import json
+import sys
+from pathlib import Path
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+
+# An editable API installation can point at a different worktree.
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "apps/api/src"))
 
 from longhao_platform.app import PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
@@ -23,6 +28,7 @@ def test_request_refund_replays_original_and_rejects_changed_body():
         entry = onboard_customer(demo, seed_configuration(demo), "member-a", "合成退款會員", "+886900000191")
         draft = refund_body(demo, entry, 100, unearned=100)
         baseline = repo.snapshot()
+        platform_outbox = runtime.store.outbox()
         assert not baseline.refunds and not provider.submit_calls
 
         preview = demo.call("finance-operator", "POST", "/finance/refunds/preview", draft, expect=(200,))
@@ -41,6 +47,7 @@ def test_request_refund_replays_original_and_rejects_changed_body():
             assert len(state.refunds) == 1
             assert not provider.submit_calls
             assert state.outbox == baseline.outbox
+            assert runtime.store.outbox() == platform_outbox
             assert state.journals == baseline.journals
             return response, state.refunds
 
