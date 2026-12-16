@@ -68,8 +68,74 @@ raise SystemExit(pytest.main([
 PY
 ```
 
+## 第一次續作的定位與驗證
+
+本輪由 Codex 依 §0.7 自測定位，沒有相鄰的獨審候選。接續已推送的 `2be62f846abdd288dd8c122c4267b6e0db45a338`。下列均為工作提交。以 `git fetch origin`、`git rev-parse origin/dev origin/codex/ux5-audit-dev-5 HEAD` 與 `gh pr list --state all --head codex/ux5-audit-dev-5 --json number,state,headRefOid,baseRefName,statusCheckRollup` 核對基準未變、分支同步、無 PR。再次核對前述四個 merge 均為祖先，未改母卡。
+
+| 觸發情境 | 依據、影響及修改 | 舊版重現 → 修後驗證 |
+| --- | --- | --- |
+| M14 第二頁讀取失敗仍帶有效資料 | `finance_control/service.py::ServiceResponse.status` 與 OpenAPI `list_audit_events` 只有 200 可讀。原 `M14AuditEvidence._page` 僅查內容，403、503 都可繼續到鎖定。現先驗狀態，拒絕時不回清單、不取樣、不封包 | I 組六案從全敗轉為全過，核對 403 不重試、503 可重試，計畫全文、稽核、outbox、回執四項均零增量 |
+| 已註冊命令未經 HTTP 欄位檢查 | `AuditService._create/_approve/_sample/_seal` 使用相同的 OpenAPI 契約。核對 `AuditPlanScope`、期間、去重、UUID、工時與理由，避免未列入契約的主體進入計畫。未改共用 schema | J 組九案原為八次接受無效資料、一次 UUID 例外。現在全部拒絕，零業務寫入。錯誤選樣與鎖樣輸入在讀來源前阻擋 |
+| 三個舊 QA 正例與 Windows 離線測資 | `test_ux5_population_lock.py::synthetic_control_population` 只在測試執行期間替換該實例的來源及設定。保留 M14 原成功事件及分頁，在最後一頁加入合成失敗。讀頁前凍結兩筆宣告。使用 `synthetic-risk-1`、容量 1，依排名取對應來源。退出後恢復原裝配 | K 驗證合成封包可重讀，下一個未配置計畫仍拒絕鎖樣。L、M 為未修改 QA 的實跑。N 僅驗接法，三檔仍待 Supervisor 擴充範圍 |
+| 離線準備入口 | `tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_refs` → `run_windows.build_fixture("manual")` → `manual_scenarios.py:84` → `qa/test_ux_v4_uat.py::seal_audit_sample(client)` | M 在同一處封包收到 409。N 保留該單參數介面，原離線測試通過。此入口攔截 `uvicorn.run`，全程行程內執行，未啟動服務或瀏覽器 |
+
+### 續作命令與退出碼
+
+I、J、K 的 pytest 前綴為 `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/modules/audit/test_ux5_population_lock.py`，後接表中參數。D、E、G、H 引用上表命令，D、E 的 `--tb=short` 置於路徑前。各組均零略過，篩選未入組的案例不計入實跑。重跑與子集不相加。
+
+| 編號 | 版本與命令 | 結果 |
+| --- | --- | --- |
+| I | `f75f0a0c4c605d8118e02543485c6cc2f864d4c9` → `5dcffa7e945fdbc344daaaade81d40e6412a0765`，`-k failed_page_with_intact_body` | 0 過 6 敗，退出 1 → 6 過 0 敗，退出 0 |
+| J | `433e55f58801c7651df34deeabec5fda5842afa6` → `de2e8ec87d52d8ec88de1c9a8e0306a673e0a05b`，`-k command_rejects` | 0 過 9 敗，退出 1 → 9 過 0 敗，退出 0 |
+| K | `37eb3929cb66117b7b6bc2d4d7197be7fd24a117`，`-k composed_control` | 1 過 0 敗，退出 0 |
+| L | J 修後版跑 D、E、G 與 `python3 scripts/validate_contracts.py` | D 87 過 1 敗，E 0 過 2 敗，均退出 1。G 98 過 0 敗 0 取消、契約 240 操作 406 schema 64 事件 447 正例 475 負例，均退出 0 |
+| M | J 修後版跑 `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider --tb=short tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_refs`。K 版跑 `npm run build --prefix apps/admin` 後重跑 D、E、G | 離線案例 0 過、1 準備錯誤，退出 1。建置退出 0，有 823.75 kB 主檔警告。D 88 過 1 敗，含新增 80 與原模組 4 全過、QA 4 過 1 敗。E 0 過 2 敗。D、E 退出 1。G 98 過 0 敗 0 取消，退出 0 |
+| N | K 版使用下方行程內探針 | 4 過 0 敗，退出 0。首次缺少下方 PYTHONPATH 的 windows 目錄，找不到 `inspect_receipt`，收集退出 4，不計為產品驗證。補路徑後有 anyio 已載入的 pytest 提示與 TestClient 棄用警告 |
+
+### N 合成測資接法試跑
+
+僅在 Python 行程內為三個正例加入測資上下文，從原模組載入並保留原斷言。稽核第一頁以 `limit=1` 核對原成功事件，另查整份清單核對成功和失敗。使用選中的來源取樣並核對原件。未寫入任何 QA 或 Windows 原檔，正式回歸結果仍以 M 為準。此命令供定位用，擴充範圍後直接修改三個測試的裝配，無須在測試套件內動態改寫程式。
+
+```bash
+PYTHONPATH=.:apps/api/src:tests/e2e/ux4_uat/windows python3 - <<'PY'
+import inspect
+import textwrap
+import pytest
+from qa import test_ux_v4_audit as audit, test_ux_v4_analytics as analytics, test_ux_v4_uat as uat
+from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
+
+def compose(module, fn, plan):
+    code = inspect.getsource(fn)
+    start = code.index("    plan = ")
+    head, body = code[:start], code[start:]
+    if module is audit:
+        body = body.replace('get(client, path + "/source-events"), 200', 'get(client, path + "/source-events", limit=1), 200')
+        body = body.replace("    sample_request = ", """    rows = get(client, path + "/source-events").json()["items"]
+    assert [row["outcome"] for row in rows] == ["success", "failed"]
+    source = chosen
+    sample_request = """)
+    else:
+        head += f"    draft = {plan}\n"
+        body = "    source = chosen\n" + body.replace(plan, "draft")
+    code = head + "    with synthetic_control_population(client, draft, source) as chosen:\n" + textwrap.indent(body, "    ")
+    module.synthetic_control_population = synthetic_control_population
+    exec(compile(code, "<synthetic-probe-" + fn.__name__ + ">", "exec"), vars(module))
+
+compose(audit, audit.test_plan_sample_to_report_and_independent_recheck, "draft")
+compose(analytics, analytics.test_audit_pack_must_be_sealed_and_assigned, "plan_body(client, source)")
+compose(uat, uat.seal_audit_sample, "audit.plan_body(client, source)")
+raise SystemExit(pytest.main([
+    "-q", "-rs", "--tb=short", "-p", "no:cacheprovider", "--import-mode=importlib",
+    "qa/test_ux_v4_audit.py::test_plan_sample_to_report_and_independent_recheck",
+    "qa/test_ux_v4_analytics.py::test_audit_pack_must_be_sealed_and_assigned",
+    "qa/test_ux_v4_uat.py::test_three_contracts_and_scoped_drills",
+    "tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_refs",
+]))
+PY
+```
+
 ## 待處理項
 
 1. 三個正例皆使用 `qa/test_ux_v4_audit.py::source_event` 建立單筆成功事件。M14 既有分頁沒有獨立全狀態證明，HTTP 組裝沒有抽樣參數。原基準僅靠非空即可封包。現在 `qa/test_ux_v4_audit.py:153`、`qa/test_ux_v4_analytics.py:348`、`qa/test_ux_v4_uat.py:151` 都收到 409，原預期 200。三個 QA 檔不在授權六檔內，已請 Supervisor 核對寫入範圍。
-2. 擴充範圍後，僅在正例測試組裝注入獨立台帳、確認失敗與成功都可見、固定方法參數及對應來源。參照 `test_http_projection_and_retries_with_explicit_synthetic_source`。保留既有權限、複查、指標及報告斷言，勿以放寬封包或改成預期失敗處理。重跑 D、E、G 後才準備候選，核對本機、遠端、PR head，交 Claude2 恢復認證後獨審。
+2. 本輪透過狀態 CLI 查在辦卡，並以 `git worktree list --porcelain` 和各工作樹的 `git status --short -- qa/test_ux_v4_audit.py qa/test_ux_v4_analytics.py qa/test_ux_v4_uat.py` 核對，未見在辦卡覆蓋該三檔或未提交修改。依 §0.7 仍由 Supervisor 核定範圍。擴充後參照 N，只在三個正例呼叫端明確注入合成台帳與固定參數，保留原權限、複查、指標及報告斷言。維持 `seal_audit_sample(client)` 介面。重跑 D、E、G 與 M 離線案例後才準備候選，核對本機、遠端、PR head，交 Claude2 恢復認證後獨審。
 3. 本輪沒有啟動伺服器、瀏覽器或 Compose，未驗正式 PG、正式 HTTP 來源接線、S20.1–S20.3、真實外部母體、完整 CI 或合併後 UAT。原卡保留補件與新快照歷史、補樣新版、法定留存、公司政策及 `operational_acceptance_sha`、`ux_v5_acceptance_report`。

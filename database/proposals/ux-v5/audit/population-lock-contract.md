@@ -6,7 +6,7 @@
 
 | 邊界 | 實作與待接線條件 |
 | --- | --- |
-| 既有資料來源 | `FinanceControlService.list_audit_events` 依同租戶、核定時間上限及排他 UUID 游標讀取。每頁依 OpenAPI `AuditEventPage` 檢查，嚴格遞增，續頁游標須是該頁末筆 ID。原始頁含未授權顯示的事件，先檢查進度再過濾。畫面游標只回傳已顯示的 ID。 |
+| 既有資料來源 | `FinanceControlService.list_audit_events` 依同租戶、核定時間上限及排他 UUID 游標讀取。每頁先核對 `ServiceResponse.status` 為 200，再依 OpenAPI `AuditEventPage` 檢查。失敗回應即使帶有相符的頁面和清單摘要也要拒絕。UUID 嚴格遞增，續頁游標須是該頁末筆 ID。原始頁含未授權顯示的事件，先檢查進度再過濾。畫面游標只回傳已顯示的 ID。 |
 | 核定範圍 | 取命令身分與計畫的租戶，內稽目的為 `internal_audit`。重新核對核定範圍摘要，僅取 `internal`、非遮蔽動作、精確主體類型與 ID、UTC 半開期間內的事件。每頁 `as_of` 必須等於核定時點，事件不可晚於該時點。核定後補登、版本與內容漂移仍須比對清單。 |
 | 新增來源 port | `audit_population_manifest(context, *, scope, as_of, correlation_id)`。只傳核定範圍、時點與讀取脈絡。由來源依可稽核的全狀態台帳、水位與版本獨立提供下表宣告。來源端不得接收本地筆數、選中 ID 或摘要再原樣回填。現有 M14 未提供此方法。 |
 | 信任與一致性 | 真實 adapter 須驗證供應方、回執完整性與版本有效性，固定對應租戶、分級、時點、範圍與一致快照。缺資料、結果未涵蓋、延遲入帳未排除時回傳不完整或失敗。頁尾、`total_estimate`、本地樣本與清單雜湊都無法自行證明完整。 |
@@ -24,6 +24,8 @@
 所有摘要皆採有序物件鍵、緊密 JSON、UTF-8、保留非 ASCII 字元與陣列順序，沿用既有 Python `digest`。實際合成向量見[交易測試](../../../../tests/modules/audit/test_ux5_population_lock.py)。授權母體事件 UUID 尾數 1、3、6 各有成功、失敗、拒絕一筆，另三筆範圍外資料排除。清單摘要為 `11bfe192f4250f55afb0adac0129452ccad4879d5cb18be989df0943c0b5ecd5`。
 
 ## 選樣與交易
+
+透過 HTTP 與直接經 `CommandBus.execute` 的計畫建立、核定、選樣及封包均按 `AuditPlanRequest`、`AuditReason`、`AuditSamplingRequest` 核對輸入。主體必須在 `AuditPlanScope` 允許清單內，依主體類型與正規化 UUID 去重。選樣理由和鎖定說明不可空白，單筆工時為 1–1440 分鐘。輸入無效時回 422，選樣與封包不查來源。
 
 1. 服務端在計畫核定時凍結設定。提案方法 `sha256-rank-v1` 以每筆的 `{manifest_sha256, seed, id}` 摘要升序排名，同分按 ID 排序，取前 `size` 筆。參數由服務端注入，不用呼叫者指定的 ID 代替排名。有效容量 1 至 500 沿用 `AuditEvidencePack.sample_ids`，超過母體直接拒絕。合成向量的 `synthetic-risk-1`、2 筆選出 1、6，`synthetic-risk-2`、1 筆選出 3。沒有正式預設種子、樣本數或風險門檻。
 2. 第一筆取樣將 `population`、`sampling` 與原件同時寫入。保存來源宣告、範圍、清單、結果分布、母體摘要、方法及參數、排名選中的來源和 `selection_version`。再次取樣重讀整份母體，僅接受同版的選中項。拒絕以新快照覆寫舊版。
