@@ -2,11 +2,10 @@ import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { attachSyntheticEvidence, type DevIdentity } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import {
-  CHANGE_LABELS, ROLE_LABELS, PeopleError, denied, formatTime, peopleSession, usePeopleCommand, usePeopleQuery,
+  CHANGE_LABELS, ROLE_LABELS, REVIEW_ROLES, PeopleError, denied, formatTime, peopleSession, usePeopleCommand, usePeopleQuery,
   type Attempt, type Change, type ChangeKind, type PeopleSession, type WorkList, type StaffList, type Staff, type StaffView, type Work,
 } from "./api";
 
-const REVIEW_ROLES = ["analyst", "analyst_signer", "research_supervisor"];
 const STAFF_STATES = { active: "在職", departed: "離職", unknown: "未核定任職" };
 const WORK_STATES: Record<Work["state"], string> = {
   draft: "草稿", in_review: "覆核中", changes_requested: "退修", ready_to_sign: "待簽署",
@@ -41,8 +40,8 @@ function CommandFeedback({ command, resource }: { command: Command; resource: st
   return "receipt" in result ? <p role="status">{result.receipt}</p> : <Failure error={result.error} />;
 }
 
-function CommandStatus({ command, attempt, current, before, after, reapply }: {
-  command: Command; attempt: Attempt; current?: number; before: string; after: string; reapply?: () => void;
+function CommandStatus({ command, attempt, current, after, reapply }: {
+  command: Command; attempt: Attempt; current?: number; after: string; reapply?: () => void;
 }) {
   const { intent, state, revision, sent, key, reference } = attempt;
   const subject = intent.type === "work" ? intent.work.report_version_id :
@@ -56,7 +55,7 @@ function CommandStatus({ command, attempt, current, before, after, reapply }: {
   return <StatePanel kind="changed" viewed={String(revision)} current={String(current)}
     differences={<>
       <p>原件 {subject}・{reference}</p>
-      <p>原版 {before}</p><p>新版 {after}</p>
+      <p>原版 {attempt.draft?.before}</p><p>新版 {after}</p>
       {reapply ? <>
         <p>原草稿理由 {intent.body.reason}</p>
         {"evidence_id" in intent.body && <p>原證據 {intent.body.evidence_id}，請重新確認並填入證據。</p>}
@@ -190,10 +189,11 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     event.preventDefault();
     if (attempt) return;
     const fields = new FormData(event.currentTarget);
-    void command.submit({ type: "proposal", staff: view.staff, knownIds: new Set(view.history.map(item => item.id)), body: {
+    const { staff_id, revision } = view.staff;
+    void command.submit({ type: "proposal", staff: { staff_id, revision }, knownIds: view.history.map(item => item.id), body: {
       kind: proposal, effective_at: taipeiDate(String(fields.get("effective_at"))), details: changeDetails(proposal, fields),
       reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
-    } }, fields, "異動已送出，等待獨立覆核。");
+    } }, fields, "異動已送出，等待獨立覆核。", staffSummary(view.staff));
   }
 
   function review(event: FormEvent<HTMLFormElement>, change: Change) {
@@ -201,27 +201,29 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
     if (attempt || (action !== "approve" && action !== "return")) return;
     const fields = new FormData(event.currentTarget);
-    void command.submit({ type: "decision", change, body: { decision: action, reason: String(fields.get("reason")) } },
-      fields, action === "approve" ? "核准已記錄。" : "退回原因已記錄。");
+    const { staff_id, id, revision, kind, maker_id, evidence_id } = change;
+    void command.submit({ type: "decision", change: { staff_id, id, revision, kind, maker_id, evidence_id },
+      staffRevision: view.staff.revision, body: { decision: action, reason: String(fields.get("reason")) } },
+      fields, action === "approve" ? "核准已記錄。" : "退回原因已記錄。", CHANGE_STATES[change.state]);
   }
 
   function status(original: Attempt) {
     const intent = original.intent;
     if (intent.type === "proposal") return <CommandStatus command={command} attempt={original}
-      before={staffSummary(intent.staff)} after={staffSummary(view.staff)} current={view.staff.revision}
+      after={staffSummary(view.staff)} current={view.staff.revision}
       reapply={!view.allowed_changes.includes(intent.body.kind) ? undefined : () => {
         setSelected(intent.body.kind);
         setReviewId("");
-        setDraft(original.fields);
+        setDraft(original.draft?.fields);
         command.release(original);
       }} />;
     if (intent.type !== "decision") return null;
     const row = view.history.find(item => item.id === intent.change.id && item.staff_id === id);
     return <CommandStatus command={command} attempt={original} current={row?.revision}
-      before={CHANGE_STATES[intent.change.state]} after={row ? CHANGE_STATES[row.state] : "無可見紀錄"}
+      after={row ? CHANGE_STATES[row.state] : "無可見紀錄"}
       reapply={!row || !canDecide(view, row, identity) || row.evidence_id !== intent.change.evidence_id ? undefined : () => {
         setReviewId(row.id);
-        setDraft(original.fields);
+        setDraft(original.draft?.fields);
         command.release(original);
       }} />;
   }
@@ -278,7 +280,7 @@ function QueryFailure({ command, error }: { command: Command; error: unknown }) 
   return <>
     <p role="alert">原筆讀取失敗，請重新查詢。</p>
     {[...command.attempts.values()].map(attempt => <CommandStatus key={attempt.key} command={command}
-      attempt={attempt} before="" after="" />)}
+      attempt={attempt} after="" />)}
   </>;
 }
 
@@ -295,19 +297,19 @@ function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fet
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
     if (attempt || (action !== "assign" && action !== "recuse") || !work.allowed_actions.includes(action)) return;
     const fields = new FormData(event.currentTarget);
-    const { tenant_id, report_version_id, assignee_id, state, revision } = work;
-    void command.submit({ type: "work", work: { tenant_id, report_version_id, assignee_id, state, revision }, body: {
+    const { tenant_id, report_version_id, assignee_id, revision } = work;
+    void command.submit({ type: "work", work: { tenant_id, report_version_id, assignee_id, revision }, body: {
       ...(action === "assign" ? { action, assignee_id: String(fields.get("assignee_id")) } : { action }),
       reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
-    } }, fields, action === "assign" ? "改派已記錄。" : "迴避已記錄。");
+    } }, fields, action === "assign" ? "改派已記錄。" : "迴避已記錄。", workSummary(work));
   }
   const eligible = intent?.type === "work" && intent.work.tenant_id === work.tenant_id &&
     work.allowed_actions.includes(intent.body.action) &&
     (intent.body.action === "recuse" || work.eligible_assignees.map(row => row.staff_id).includes(intent.body.assignee_id));
   return <section className="people-work">
     {attempt && intent?.type === "work" && <CommandStatus attempt={attempt} command={command}
-      current={work.revision} before={workSummary(intent.work)} after={workSummary(work)}
-      reapply={!eligible ? undefined : () => { setDraft(attempt.fields); command.release(attempt); }} />}
+      current={work.revision} after={workSummary(work)}
+      reapply={!eligible ? undefined : () => { setDraft(attempt.draft?.fields); command.release(attempt); }} />}
     <h4>{work.title}</h4>
     <CommandFeedback command={command} resource={work.report_version_id} />
     <p>{work.instruments.join("、")}・{WORK_STATES[work.state]}・{formatTime(work.expires_at)}</p>
