@@ -1,6 +1,7 @@
 """UC-08-D / W01: shared reports and the private recommendation feed."""
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -17,7 +18,9 @@ from longhao_platform.synthetic_seed import (
 )
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import utc_now
-from modules.legendflow_delivery.domain import DependencyUnavailableError
+from modules.legendflow_delivery.domain import DependencyUnavailableError, wire_time
+from modules.legendflow_delivery.ports import FakeReportEligibilityPort
+from modules.legendflow_delivery.service import LegendflowDeliveryService
 
 
 def _auth(member):
@@ -170,20 +173,24 @@ def test_a_delivery_never_promotes_private_or_unknown_material(published, monkey
 
 @pytest.mark.parametrize(("module", "table", "changes"), [
     ("M05", "candidates", {"customer_distribution_allowed": False}),
+    ("M05", "candidates", {"license_scope_ref": "unknown"}),
     ("M07", "versions", {"status": "draft"}),
     ("M07", "versions", {"decision_scope": {"portfolio_kind": "member"}}),
     ("M07", "signatures", {"bundle_sha256": "0" * 64}),
     ("M08", "verified_reports", {"revoked": True}),
+    ("M08", "verified_reports", {"revoked": None}),
     ("M08", "verified_reports", {"report_version_id": str(uuid4())}),
     ("M08", "publications", {"signature_id": str(uuid4())}),
     ("M08", "publications", {"state": "withdrawn"}),
     ("M08", "publications", {"state": "corrected"}),
+    ("M08", "publications", {"valid_until": utc_now() - timedelta(days=1)}),
     ("M08", "publications", {"audience": None}),
     ("M08", "snapshots", {"snapshot_sha256": "0" * 64}),
     ("M02", "contracts", {"status": "terminated"}),
     ("M02", "entitlements", {"status": "eligible"}),
     ("M02", "entitlements", {"status": "revoked"}),
     ("M02", "entitlements", {"restriction_codes": ["hold"]}),
+    ("M02", "entitlements", {"restriction_codes": None}),
     ("M02", "entitlements", {"valid_until": utc_now() - timedelta(days=1)}),
     ("M02", "entitlements", {"valid_from": utc_now() + timedelta(days=1)}),
     ("M02", "entitlements", {"last_decision_id": None}),
@@ -219,3 +226,32 @@ def test_report_store_must_match_before_signing(published, monkeypatch):
     seed, research = published
     monkeypatch.setattr(seed.service("M09", "report_access"), "content_sha256", lambda *_: "0" * 64)
     _denied(seed, research["report_version_id"])
+
+
+def test_ticket_and_signer_share_the_earlier_entitlement_deadline(published, monkeypatch):
+    seed, research = published
+    repository = seed.world.modules["M02"].repository
+    snapshot = repository.snapshot()
+    deadline = utc_now() + timedelta(seconds=30)
+    rights = {key: replace(row, valid_until=deadline) for key, row in snapshot.entitlements.items()}
+    monkeypatch.setattr(repository, "read", lambda reader: reader(replace(snapshot, entitlements=rights)))
+    signer = seed.service("M09", "report_access")
+    version = research["report_version_id"]
+    with patch.object(signer, "sign", wraps=signer.sign) as sign:
+        ticket = seed.call("member-a", "GET", f"/member/reports/{version}/access").body
+    assert ticket["expires_at"] == wire_time(deadline)
+    sign.assert_called_once_with(
+        seed.world.tenant_id, version, seed.world.customer_for(seed.actor("member-a")),
+        expected_sha256=ticket["content_sha256"], expires_at=deadline,
+    )
+
+
+def test_production_rejects_a_fake_eligibility_reader_even_if_other_ports_are_real():
+    adapter = SimpleNamespace(is_fake=False)
+    publications = SimpleNamespace(is_fake=False, report_eligibility=FakeReportEligibilityPort())
+    with pytest.raises(RuntimeError, match="fake M09 adapters"):
+        LegendflowDeliveryService(
+            adapter, publications=publications, recipients=adapter, entitlements=adapter, report_access=adapter,
+            channel_proof=adapter, channel_send=adapter, integration_keys=adapter, hmac_key=b"0" * 32,
+            environment="production",
+        )

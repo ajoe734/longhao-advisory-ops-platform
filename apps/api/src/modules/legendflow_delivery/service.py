@@ -238,7 +238,10 @@ class LegendflowDeliveryService:
                              evidence.valid_until, evidence.entitlement.valid_until)
             if expires_at <= self._clock():
                 raise ForbiddenError("report access policy denied the request", code="report_access_not_entitled")
-            grant = self.report_access.sign(context.tenant_id, report_version_id, context.customer_id)
+            grant = self.report_access.sign(
+                context.tenant_id, report_version_id, evidence.entitlement.customer_id,
+                expected_sha256=evidence.content_sha256, expires_at=expires_at,
+            )
             if grant.content_sha256 != evidence.content_sha256:
                 raise DependencyUnavailableError("report store is not available", code="report_store_unavailable")
             audit = _ReportAccessAudit(
@@ -273,7 +276,7 @@ class LegendflowDeliveryService:
             return None
         try:
             evidence = self.publications.report_eligibility.resolve(context, report_version_id, now)
-            if evidence is None:
+            if not isinstance(evidence, ReportEligibility):
                 return None
             right = evidence.entitlement
             if ((evidence.tenant_id, evidence.actor_id, right.customer_id, evidence.report_version_id)
@@ -284,7 +287,8 @@ class LegendflowDeliveryService:
                     return None
             elif evidence.scope not in {"research", "model"} or evidence.owner_customer_id is not None:
                 return None
-            if (not evidence.feature_code or evidence.feature_code not in evidence.service_codes
+            if (not isinstance(evidence.service_codes, tuple) or not evidence.feature_code
+                    or evidence.feature_code not in evidence.service_codes
                     or right.state != "active" or right.valid_until <= now or evidence.valid_until <= now
                     or not right.entitlement_id or not right.decision_id or evidence.entitlement_version < 1
                     or not evidence.contract_id or not evidence.publication_id or not evidence.signature_id
@@ -301,7 +305,7 @@ class LegendflowDeliveryService:
             if self.report_access.content_sha256(tenant, report_version_id) != evidence.content_sha256:
                 return None
             return evidence
-        except (DependencyUnavailableError, LookupError, AttributeError, TypeError, ValueError, OSError):
+        except (DomainError, LookupError, AttributeError, TypeError, ValueError, OSError, RuntimeError):
             # Missing, malformed and unavailable authority data must disclose nothing.
             return None
 

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Protocol
 
-from .domain import ActorContext, DependencyUnavailableError, UnauthorizedError
+from .domain import ActorContext, DependencyUnavailableError, UnauthorizedError, canonical_hash, wire_time
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -47,6 +47,8 @@ class FakeReportEligibilityPort:
         self._readers[tenant_id, report_version_id, customer_id] = read
 
     def resolve(self, context: ActorContext, report_version_id: str, now: datetime) -> ReportEligibility | None:
+        if not context.customer_id:
+            return None
         read = self._readers.get((context.tenant_id, report_version_id, context.customer_id))
         return read() if read else None
 
@@ -171,7 +173,7 @@ class FakeEntitlementPort:
         return status
 
 
-# ---- M07 report signing / revocation (read-only signed evidence) ---------
+# ---- Short-lived access to the verified object (no report signing authority)
 
 @dataclass(frozen=True)
 class ReportAccessGrant:
@@ -184,7 +186,8 @@ class ReportAccessPort(Protocol):
 
     def content_sha256(self, tenant_id: str, report_version_id: str) -> str | None: ...
 
-    def sign(self, tenant_id: str, report_version_id: str, customer_id: str) -> ReportAccessGrant: ...
+    def sign(self, tenant_id: str, report_version_id: str, customer_id: str, *,
+             expected_sha256: str, expires_at: datetime) -> ReportAccessGrant: ...
 
 
 class FakeReportAccessPort:
@@ -199,12 +202,13 @@ class FakeReportAccessPort:
     def content_sha256(self, tenant_id: str, report_version_id: str) -> str | None:
         return self._content.get((tenant_id, report_version_id))
 
-    def sign(self, tenant_id: str, report_version_id: str, customer_id: str) -> ReportAccessGrant:
+    def sign(self, tenant_id: str, report_version_id: str, customer_id: str, *,
+             expected_sha256: str, expires_at: datetime) -> ReportAccessGrant:
         content_sha256 = self.content_sha256(tenant_id, report_version_id)
-        if content_sha256 is None:
+        if content_sha256 is None or content_sha256 != expected_sha256:
             raise DependencyUnavailableError("report store is not available", code="report_store_unavailable")
-        token = f"synthetic-{report_version_id}-{customer_id}"
-        return ReportAccessGrant(f"https://reports.example.invalid/proxy/{token}", content_sha256)
+        token = canonical_hash([tenant_id, report_version_id, customer_id, content_sha256, wire_time(expires_at)])
+        return ReportAccessGrant(f"https://reports.example.invalid/proxy/synthetic-{token}", content_sha256)
 
 
 # ---- member/LINE/SMS/email channel proof and send providers --------------

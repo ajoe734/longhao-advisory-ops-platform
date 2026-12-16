@@ -15,7 +15,7 @@ from hashlib import sha256
 from typing import Any
 
 from longhao_platform.synthetic_world import SyntheticWorld, world_for
-from longhao_platform.types import Principal, Request as PlatformRequest
+from longhao_platform.types import PlatformError, Principal, Request as PlatformRequest
 from modules.compliance.gate import CUSTOMER_DISPLAY, SERVICE_ACTIVATION, capability_for_service_code
 from modules.decision.research import MEMBER_REVIEW_SCOPE
 from modules.publication.audience import availability, resolve_signed_audience
@@ -60,7 +60,7 @@ class SyntheticReportEligibility:
     def _signed_report(state, tenant, version_id, now) -> ReportVersion | None:
         report = state.versions.get((tenant, version_id))
         if (not report or (report.tenant_id, report.id) != (tenant, version_id)
-                or report.status != "signed" or report.research_intake_only
+                or report.status != "signed" or report.research_intake_only is not False
                 or not report.valid_from <= now < report.valid_until
                 or (tenant, report.source_candidate_id) in state.superseded_candidates):
             return None
@@ -82,6 +82,8 @@ class SyntheticReportEligibility:
                 or manifest.get("decision_scope") != report.decision_scope
                 or manifest["audience_policy"] != policy
                 or policy["required_entitlement_state"] != "active"
+                or not isinstance(policy["service_codes"], list)
+                or not all(isinstance(code, str) and code.strip() for code in policy["service_codes"])
                 or policy["audience_policy_sha256"] != canonical_hash(
                     {key: value for key, value in policy.items() if key != "audience_policy_sha256"})):
             return None
@@ -91,7 +93,7 @@ class SyntheticReportEligibility:
     def _published(state, report: ReportVersion, kind: str, ref: str, now: datetime) -> Publication | None:
         tenant = report.tenant_id
         verified = state.verified_reports.get((tenant, report.id))
-        if (not verified or verified.revoked or verified.revocation_id
+        if (not verified or verified.revoked is not False or verified.revocation_id
                 or (tenant, report.signature_id) in state.revoked_signatures
                 or (verified.tenant_id, verified.report_version_id, verified.signature_id)
                 != (tenant, report.id, report.signature_id)
@@ -131,8 +133,8 @@ class SyntheticReportEligibility:
         scope = report.decision_scope
         if scope is None:
             if (report.source_artifact_ref["kind"] == "decision_event"
-                    or not source.customer_distribution_allowed
-                    or source.license_scope_ref in {MEMBER_REVIEW_SCOPE, "decision_model_review"}):
+                    or source.customer_distribution_allowed is not True
+                    or source.license_scope_ref != "customer_distribution_licensed"):
                 return None
             kind = "research"
         else:
@@ -179,7 +181,10 @@ class SyntheticReportEligibility:
         # binding in addition to the signed service codes. Neither uses delivery rows.
         binding = None
         if report.decision_scope:
-            audience = resolve_signed_audience(self.world, report)
+            try:
+                audience = resolve_signed_audience(self.world, report)
+            except PlatformError:
+                return None
             if not audience or (audience.kind, audience.portfolio_ref) != (kind, ref):
                 return None
             binding = next((c for c in audience.candidates if c.eligible and c.customer_id == customer), None)
@@ -194,12 +199,15 @@ class SyntheticReportEligibility:
                 if (owner != tenant or (right.tenant_id, right.id, right.customer_id) != (tenant, key, customer)
                         or right.feature_code not in codes):
                     continue
-                if binding and (right.id, right.version) != (binding.entitlement_id, binding.entitlement_version):
+                if binding and (right.contract_id, right.id, right.version) != (
+                    binding.contract_id, binding.entitlement_id, binding.entitlement_version,
+                ):
                     continue
                 contract = state.contracts.get((tenant, right.contract_id))
                 service = state.contract_services.get((tenant, right.contract_service_id))
                 decision = state.entitlement_decisions.get((tenant, right.last_decision_id))
-                if (availability(right, contract, now) or (contract.tenant_id, contract.id) != (tenant, right.contract_id)
+                if (not isinstance(right.restriction_codes, list) or availability(right, contract, now)
+                        or (contract.tenant_id, contract.id) != (tenant, right.contract_id)
                         or not contract.effective_at or contract.effective_at > now or contract.terminated_at
                         or not service or (service.tenant_id, service.id, service.contract_id, service.service_code)
                         != (tenant, right.contract_service_id, contract.id, right.feature_code)
