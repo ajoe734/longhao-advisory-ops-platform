@@ -1,5 +1,7 @@
 """UC-20-A through the registered commands. Only the M14 reader is synthetic."""
 from copy import deepcopy
+from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -10,6 +12,7 @@ from longhao_platform.contracts import PlatformConfig
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.types import Command, PlatformError
 from modules.audit.evidence import M14AuditEvidence
+from modules.audit.population import select
 from modules.audit.service import APPROVE, CREATE, PLAN, SAMPLE, SEAL, AuditService, digest
 
 LEAD = PERSONAS_BY_KEY["internal-auditor"].principal()
@@ -50,6 +53,7 @@ class Source:
         ]
         self.calls = []
         self.fault = None
+        self.page_size = 2
         self.proof = {
             "source_version": "ledger-7", "tenant_id": TENANT, "scope_sha256": digest(PERIOD),
             "complete": True, "count": 3, "manifest_sha256": digest(MANIFEST),
@@ -64,7 +68,7 @@ class Source:
         assert context.tenant_id == TENANT and context.purpose == "internal_audit"
         self.calls.append((cursor, limit, as_of, correlation_id))
         rows = [dict(row, tenant_id=TENANT, version=1) for row in self.rows if not cursor or row["id"] > cursor]
-        page = rows[:min(2, limit)]
+        page = rows[:min(self.page_size, limit)]
         next_cursor = page[-1]["id"] if len(rows) > len(page) else None
         # Bound even a broken reader's retry loop during the pre-fix probe.
         if limit > 1 and cursor and len(self.calls) <= 10:
@@ -86,8 +90,8 @@ class Plan:
     def __init__(self, policy=POLICY):
         self.runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
         self.source = Source()
-        self.service = AuditService(self.runtime, M14AuditEvidence(SimpleNamespace(service=lambda *args: self.source)))
-        self.service.sampling_policy = deepcopy(policy)
+        world = SimpleNamespace(service=lambda *args: self.source)
+        self.service = AuditService(self.runtime, M14AuditEvidence(world), sampling_policy=deepcopy(policy))
         self.execute(CREATE, 0, {
             **PERIOD, "title": "合成稽核", "kind": "project", "objective": "檢查結果",
             "reviewer_id": str(REVIEWER.actor_id),
@@ -116,7 +120,7 @@ class Plan:
 
 
 def selected(policy=POLICY):
-    # Independent expected order for the published v1 ranking inputs.
+    # Known vector is also checked against fixed UUIDs below.
     return sorted([row["id"] for row in ORIGINALS], key=lambda source_id: digest({
         "manifest_sha256": digest(MANIFEST), "seed": policy["seed"], "id": source_id,
     }))[:policy["size"]]
@@ -179,3 +183,215 @@ def test_seal_rechecks_population_and_keeps_originals(fault):
     with pytest.raises(PlatformError, match="AUDIT_(POPULATION_UNVERIFIED|POPULATION_CHANGED|EVIDENCE_UNAVAILABLE)"):
         plan.seal()
     assert plan.effects() == before
+
+
+def test_reproducible_lock_preserves_originals_and_one_atomic_receipt():
+    plan = Plan()
+    plan.service.sampling_policy["size"] = 1  # a later configuration cannot edit an approved plan
+    assert selected() == [event(1)["id"], event(6)["id"]]
+    sample_key = "select-retry"
+    first = plan.sample(selected()[1], key=sample_key)
+    after_first = plan.effects()
+    calls = len(plan.source.calls)
+    retry = plan.sample(selected()[1], key=sample_key)
+    assert retry.replayed and retry.response == first.response and retry.event_ids == first.event_ids
+    with pytest.raises(PlatformError, match="IDEMPOTENCY_PAYLOAD_CONFLICT"):
+        plan.sample(selected()[0], key=sample_key)
+    with pytest.raises(PlatformError, match="STALE_AGGREGATE_VERSION"):
+        plan.sample(selected()[0], 2)
+    assert plan.effects() == after_first and len(plan.source.calls) == calls
+
+    plan.source.page_size = 1
+    plan.sample(selected()[0], 3)
+    assert SEAL in plan.service.read_plan(LEAD, PLAN_ID)["allowed_actions"]
+    assert SEAL not in plan.service.read_plan(REVIEWER, PLAN_ID)["allowed_actions"]
+    plan.source.page_size = 200
+    before, events, audits, receipts = plan.effects()
+    result = plan.seal(key="seal-retry")
+    state, new_events, new_audits, new_receipts = plan.effects()
+    assert state["state"] == "evidence_ready" and state["version"] == 5 and state["policy_status"] == "TBD"
+    assert state["samples"] == before["samples"] and state["population"] == before["population"]
+    population = state["population"]
+    assert population["scope"] == PERIOD and population["scope_sha256"] == digest(PERIOD)
+    assert population["tenant_id"] == TENANT and population["source_version"] == "ledger-7"
+    assert population["as_of"] == state["approval"]["at"]
+    assert all(call[2] == datetime.fromisoformat(state["approval"]["at"]) for call in plan.source.calls)
+    assert population["manifest"] == MANIFEST and population["count"] == 3
+    assert population["manifest_sha256"] == "11bfe192f4250f55afb0adac0129452ccad4879d5cb18be989df0943c0b5ecd5"
+    assert population["outcome_counts"] == {"success": 1, "failed": 1, "denied": 1}
+    assert state["sample_lock"] == {
+        "selection_version": 3, "lock_version": 5, "population_sha256": digest(population),
+        "source_ids": selected(), "policy": POLICY,
+    }
+    assert select(population, state["sample_lock"]["policy"]) == selected()
+    assert result.response == plan.service.read_plan(LEAD, PLAN_ID)
+    assert not {"sampling", "sampling_policy", "sample_lock", "population"}.intersection(result.response)
+    assert all("snapshot" not in sample for sample in result.response["samples"])
+    pack = dict(state["evidence_pack"])
+    pack_sha = pack.pop("sha256")
+    assert pack_sha == digest({
+        "pack": pack, "sample_lock": state["sample_lock"],
+        "sources": [row["source_sha256"] for row in state["samples"]],
+    })
+    assert len(new_events) - len(events) == len(new_audits) - len(audits) == new_receipts - receipts == 1
+    assert new_events[-1].payload == {"audit_plan_id": str(PLAN_ID), "action": "seal", "focus_id": None}
+    assert new_audits[-1].action == f"m14.{SEAL}" and new_audits[-1].outcome == "success"
+
+    plan.source.rows.clear()
+    locked = plan.effects()
+    calls = len(plan.source.calls)
+    replay = plan.seal(key="seal-retry")
+    assert replay.replayed and replay.response == result.response and replay.event_ids == result.event_ids
+    with pytest.raises(PlatformError, match="STALE_AGGREGATE_VERSION"):
+        plan.seal()
+    with pytest.raises(PlatformError, match="AUDIT_STATE_CONFLICT"):
+        plan.sample(event(3)["id"], 5)
+    for sample in state["samples"]:
+        read = plan.service.read_evidence(REVIEWER, PLAN_ID, UUID(sample["id"]))
+        assert read == {**sample["snapshot"], "captured_at": sample["captured_at"], "source_sha256": sample["source_sha256"]}
+    assert plan.effects() == locked and len(plan.source.calls) == calls
+
+
+def test_second_draft_policy_and_retry_after_interruption():
+    plan = Plan(dict(POLICY, seed="synthetic-risk-2", size=1))
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_SOURCE_NOT_SELECTED"):
+        plan.sample(event(1)["id"])
+    assert plan.effects() == before
+    plan.sample(event(3)["id"])
+    plan.source.fault = "offline"
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_EVIDENCE_UNAVAILABLE"):
+        plan.seal(3, key="seal-after-outage")
+    assert plan.effects() == before
+    plan.source.fault = None
+    assert not plan.seal(3, key="seal-after-outage").replayed
+    assert plan.state()["sample_lock"]["source_ids"] == [event(3)["id"]]
+
+
+@pytest.mark.parametrize("change", [
+    {"tenant_id": str(UUID(int=99))}, {"scope_sha256": "a" * 64}, {"as_of": "2025-01-01T00:00:00Z"},
+    {"count": 2}, {"count": 3.0}, {"complete": 1}, {"complete": False}, {"source_version": ""},
+    {"outcomes": ["success"]}, {"manifest_sha256": "b" * 64},
+])
+def test_matching_rows_alone_do_not_attest_coverage(change):
+    plan = Plan()
+    plan.source.proof.update(change)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_POPULATION_UNVERIFIED"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before
+
+
+@pytest.mark.parametrize("policy", [None, dict(POLICY, size=True), dict(POLICY, size=0), dict(POLICY, size=501),
+                                    dict(POLICY, method="unknown"), dict(POLICY, seed=" ")])
+def test_no_implicit_sampling_standard(policy):
+    plan = Plan(policy)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_SAMPLING_POLICY_REQUIRED"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before
+
+
+def test_refuse_insufficient_population_without_clipping_to_available_count():
+    plan = Plan(dict(POLICY, size=4))
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_POPULATION_INSUFFICIENT"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before
+
+
+@pytest.mark.parametrize("gap", ["outcome", "scope"])
+def test_inadequate_coverage_even_when_provider_confirms_the_manifest(gap):
+    plan = Plan()
+    if gap == "outcome":
+        rows = [event(1), event(3, **OTHER)]
+    else:
+        rows = [event(1), event(3, "failed")]
+    plan.source.rows = rows
+    manifest = [{"id": r["id"], "version": 1, "outcome": r["outcome"], "source_sha256": digest(r)} for r in rows]
+    plan.source.proof.update(count=2, manifest_sha256=digest(manifest))
+    before = plan.effects()
+    with pytest.raises(PlatformError, match=f"AUDIT_POPULATION_{gap.upper()}_GAP"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before
+
+
+def test_unattested_source_cannot_promote_an_original_to_a_lock():
+    plan = Plan()
+    plan.source.audit_population_manifest = None
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_POPULATION_UNVERIFIED"):
+        plan.sample(selected()[0])
+    assert plan.effects() == before
+
+    legacy = Plan(None)
+    legacy.source.audit_population_manifest = None
+    legacy.sample(selected()[0])
+    original = legacy.state()["samples"][0]
+    before = legacy.effects()
+    assert SEAL not in legacy.service.read_plan(LEAD, PLAN_ID)["allowed_actions"]
+    with pytest.raises(PlatformError, match="AUDIT_POPULATION_UNVERIFIED"):
+        legacy.seal(3)
+    assert legacy.service.read_evidence(REVIEWER, PLAN_ID, UUID(original["id"]))["id"] == selected()[0]
+    assert legacy.effects() == before
+
+
+@pytest.mark.parametrize("change", ["version", "late_row", "lost_row", "replaced_row"])
+def test_declared_ledger_revision_cannot_replace_first_selection(change):
+    plan = Plan()
+    plan.sample(selected()[0])
+    before = plan.effects()
+    rows = deepcopy(ORIGINALS)
+    if change == "late_row":
+        rows.append(event(7))
+    if change == "lost_row":
+        rows.pop(1)
+    if change == "replaced_row":
+        rows[1]["evidence_asset_ids"] = [str(UUID(int=11))]
+    plan.source.rows = rows
+    manifest = [{"id": r["id"], "version": 1, "outcome": r["outcome"], "source_sha256": digest(r)} for r in rows]
+    plan.source.proof.update(source_version="ledger-8", count=len(rows), manifest_sha256=digest(manifest))
+    with pytest.raises(PlatformError, match="AUDIT_POPULATION_(CHANGED|SCOPE_GAP)"):
+        plan.sample(selected()[1], 3)
+    assert plan.effects() == before
+
+
+@pytest.mark.parametrize(("actor", "error"), [
+    (REVIEWER, "AUDIT_LEAD_REQUIRED"),
+    (replace(LEAD, actor_id=uuid4()), "AUDIT_PLAN_NOT_FOUND"),
+    (replace(LEAD, tenant_id=uuid4()), "STALE_AGGREGATE_VERSION"),
+    (replace(LEAD, actor_type="service"), "AUDIT_PLAN_NOT_FOUND"),
+    (replace(LEAD, enabled=False), "ACTOR_DISABLED"),
+    (PERSONAS_BY_KEY["audit-finance-owner"].principal(), "AUTHORIZATION_DENIED"),
+])
+def test_only_assigned_human_lead_may_sample_or_lock(actor, error):
+    plan = Plan()
+    for version, source_id in enumerate(selected(), 2):
+        plan.sample(source_id, version)
+    state, events, audits, receipts = plan.effects()
+    calls = len(plan.source.calls)
+    with pytest.raises(PlatformError, match=error):
+        plan.sample(event(3)["id"], 4, actor=actor)
+    with pytest.raises(PlatformError, match=error):
+        plan.seal(actor=actor)
+    after, new_events, new_audits, new_receipts = plan.effects()
+    assert (after, new_events, new_receipts) == (state, events, receipts)
+    assert all(row.outcome == "denied" for row in new_audits[len(audits):])
+    assert len(plan.source.calls) == calls
+
+
+@pytest.mark.parametrize("row", [
+    event(7, classification="aml_restricted"), event(7, action="restricted"), event(7, aggregate_type="refund"),
+    event(7, aggregate_id=str(UUID(int=999))), event(7, occurred_at="2024-12-31T23:59:59Z"),
+    event(7, occurred_at="2025-02-01T00:00:00Z"),
+])
+def test_hidden_original_is_neither_selectable_nor_counted(row):
+    plan = Plan()
+    plan.source.rows.append(row)
+    before = plan.effects()
+    with pytest.raises(PlatformError, match="AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE"):
+        plan.sample(row["id"])
+    assert plan.effects() == before
+    plan.sample(selected()[0])
+    assert plan.state()["population"]["manifest"] == MANIFEST
