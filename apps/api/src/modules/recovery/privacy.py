@@ -186,3 +186,179 @@ def _dispatch(state: dict, original: Original, action: str) -> None:
         for copy_id in item["copy_ids"]:
             operations.append(_operation(plan, "check_copy", item=item, copy_id=copy_id))
     state["status"] = "processing" if operations else "reply_ready"
+
+
+def _observe(operation: dict, original: Original, receipts: PrivacyReceipts, now: str) -> None:
+    key = (original.tenant_id, original.request_id, UUID(operation["operation_id"]))
+    try:
+        receipt = receipts.lookup(*key)
+    except TimeoutError:
+        receipt = None
+    status = "unknown"
+    observation = {"checked_at": now}
+    if receipt is not None:
+        if (receipt.tenant_id, receipt.request_id, receipt.operation_id) != key:
+            raise PlatformError(409, "PRIVACY_RECEIPT_MISMATCH")
+        status = receipt.status
+        terminal = ("sent", "delivered", "returned") if operation["kind"] == "secure_reply" else ("confirmed", "failed")
+        if status not in ("pending", "unknown", *terminal) or (
+                status in terminal and not isinstance(receipt.evidence_id, UUID)):
+            raise PlatformError(409, "PRIVACY_RECEIPT_INVALID")
+        observation.update(observed_at=_time(receipt.observed_at),
+                           evidence_id=str(receipt.evidence_id) if receipt.evidence_id else None)
+        if status == "confirmed" and operation["kind"] == "append_version":
+            if not isinstance(receipt.new_version_id, UUID) or str(receipt.new_version_id) == operation["version_id"]:
+                raise PlatformError(409, "PRIVACY_NEW_VERSION_REQUIRED")
+            observation["new_version_id"] = str(receipt.new_version_id)
+    operation["observations"].append({**observation, "status": status})
+    operation["status"] = status
+
+
+def _lookup(state: dict, original: Original, receipts: PrivacyReceipts, operation_id: str, now: str) -> None:
+    operation = next((op for op in state["operations"] if op["operation_id"] == operation_id), None)
+    if not operation or operation["status"] in ("confirmed", "delivered", "returned"):
+        raise PlatformError(409, "PRIVACY_LOOKUP_UNAVAILABLE")
+    _observe(operation, original, receipts, now)
+    if operation["kind"] == "secure_reply":
+        state["status"] = {"delivered": "responded", "returned": "returned"}.get(operation["status"], "reply_pending")
+    elif all(op["status"] == "confirmed" for op in state["operations"]):
+        state["status"] = "reply_ready"
+
+
+def _transition(state: dict | None, original: Original, command: Command, actor: Principal,
+                receipts: PrivacyReceipts) -> dict:
+    now = _time(utc_now())
+    actor_id = str(actor.actor_id)
+    fields = dict(command.payload)
+    action = fields.pop("action")
+    expected = {"approve": {"revision", "digest"}, "lookup": {"operation_id"}}.get(action, set())
+    if fields.keys() != expected or (action == "approve" and type(fields["revision"]) is not int):
+        raise PlatformError(422, "PRIVACY_INPUT_INVALID")
+    origin = _origin(original)
+    if state is None:
+        if action != "receive":
+            raise PlatformError(404, "PRIVACY_REQUEST_NOT_FOUND")
+        state = {"origin": origin, "plans": [], "operations": [], "processed_revision": None, "history": []}
+    elif state["origin"] != origin:
+        raise PlatformError(412, "PRIVACY_ORIGIN_CHANGED")
+    elif action == "receive":
+        raise PlatformError(409, "PRIVACY_ALREADY_RECEIVED")
+
+    entry = {"action": action, "actor_id": actor_id, "at": now, "correlation_id": str(command.correlation_id)}
+    if action in ("receive", "refresh"):
+        if state["processed_revision"] is not None:
+            raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
+        state["missing"] = _missing(original)
+        state["status"] = "needs_supplement" if state["missing"] else "ready"
+        entry.update(missing=state["missing"], identity_evidence=str(original.identity_evidence)
+                     if original.identity_evidence else None, scope_evidence=str(original.scope_evidence)
+                     if original.scope_evidence else None)
+    elif action == "assess":
+        _assess(state, original, actor_id)
+    elif action == "approve":
+        _approve(state, original, actor_id, fields, now)
+    elif action in ("process", "reply"):
+        _dispatch(state, original, action)
+    elif action == "lookup":
+        _lookup(state, original, receipts, fields["operation_id"], now)
+        entry["operation_id"] = fields["operation_id"]
+    else:
+        raise PlatformError(422, "PRIVACY_ACTION_INVALID")
+    state["history"].append({**entry, "status": state["status"], "version": command.expected_version + 1})
+    return state
+
+
+def _customer_result(state: dict) -> dict:
+    """Closed vocabulary only. No raw source values, links, holds or receipt text."""
+    items = state["plans"][-1]["material"]["items"]
+    return {
+        "outcome": "limited" if any(i["action"] in ("retain", "deletion_preview") for i in items) else "processed",
+        "items": [{"category": i["category"], "action": i["action"], "reason": i["reason"]}
+                  for i in items if i["category"] != "restricted"],
+    }
+
+
+class PrivacyRequests:
+    """The authorized entry point, including reads and same-key receipt recovery."""
+
+    def __init__(self, bus: CommandBus, access: PrivacyAccess, originals: PrivacyOriginals, receipts: PrivacyReceipts):
+        self.bus = bus
+        self.access = access
+        self.originals = originals
+        self.receipts = receipts
+        bus.register(HandlerSpec(COMMAND, AGGREGATE, "M14", frozenset({_SCOPED}), self._handle))
+
+    def _authorize(self, actor: Principal, uid: UUID, action: str) -> None:
+        if (not actor.enabled or actor.actor_type != "human" or actor.roles.isdisjoint(_ROLES[action])
+                or self.access.allowed(actor, uid, action) is not True):
+            raise PlatformError(403, "PRIVACY_ACCESS_DENIED")
+
+    def _original(self, actor: Principal, uid: UUID, action: str) -> Original:
+        self._authorize(actor, uid, action)
+        original = self.originals.read(actor.tenant_id, uid)
+        self._authorize(actor, uid, action)
+        if original is None or (original.tenant_id, original.request_id) != (actor.tenant_id, uid):
+            raise PlatformError(404, "PRIVACY_REQUEST_NOT_FOUND")
+        return original
+
+    @staticmethod
+    def _action(command: Command) -> str:
+        action = command.payload.get("action")
+        if (not isinstance(action, str) or action not in _ROLES or action in ("view", "case_view")
+                or command.name != COMMAND or command.aggregate_type != AGGREGATE
+                or type(command.expected_version) is not int):
+            raise PlatformError(422, "PRIVACY_ACTION_INVALID")
+        return action
+
+    def execute(self, command: Command, actor: Principal) -> CommandResult:
+        action = self._action(command)
+        try:
+            # Replays and CAS failures bypass the handler. Only grant the internal
+            # capability after resolving the current human and original scope.
+            self._original(actor, command.aggregate_id, action)
+            scoped = replace(actor, roles=actor.roles | {_SCOPED})
+            result = self.bus.execute(command, scoped)
+            if result.replayed:
+                self._original(actor, command.aggregate_id, action)
+            return result
+        except PlatformError as exc:
+            if exc.status == 403 and exc.code in ("PRIVACY_ACCESS_DENIED", "PRIVACY_INDEPENDENT_APPROVAL_REQUIRED"):
+                self.bus.store.record_denial(command, actor, exc.code)
+            raise
+
+    def _handle(self, state: dict | None, command: Command, scoped: Principal) -> HandlerResult:
+        actor = replace(scoped, roles=scoped.roles - {_SCOPED})
+        action = self._action(command)
+        original = self._original(actor, command.aggregate_id, action)
+        state = _transition(state, original, command, actor, self.receipts)
+        self._authorize(actor, command.aggregate_id, action)
+        summary = {"action": action, "status": state["status"]}
+        return HandlerResult(state, (PendingEvent(EVENT, summary),), summary,
+                             classification="personal", changed_fields=(action, "status"))
+
+    def _read(self, actor: Principal, uid: UUID, action: str) -> tuple[dict, int]:
+        original = self._original(actor, uid, action)
+        row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+        self._authorize(actor, uid, action)
+        if row is None or row.state["origin"] != _origin(original):
+            raise PlatformError(404, "PRIVACY_REQUEST_NOT_FOUND")
+        return row.state, row.version
+
+    def view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
+        state, version = self._read(actor, uid, "view")
+        plan = state["plans"][-1] if state["plans"] and state["status"] not in ("needs_supplement", "ready") else None
+        return {
+            "request_id": str(uid), "version": version, "status": state["status"], "missing": state["missing"],
+            "received_at": state["origin"]["received_at"], "kind": state["origin"]["kind"],
+            "target": _target(plan) if plan else None,
+            "decisions": [{field: item[field] for field in ("category", "purpose", "action", "reason", "retention")}
+                          for item in plan["material"]["items"]] if plan else [],
+            "operations": state["operations"],
+        }
+
+    def case_view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
+        state, _ = self._read(actor, uid, "case_view")
+        return {
+            "status": state["status"], "received_at": state["origin"]["received_at"],
+            "customer_result": _customer_result(state) if state["status"] == "responded" else None,
+        }
