@@ -403,3 +403,98 @@ def test_events_keep_existing_schema_and_restricted_material_private(flow, offic
     assert result.data["submission_id"] not in exported
     for private in ("合成申報", "合成核決", EVIDENCE_2, "synthetic-proof", "user-key-", body["approval_sha256"]):
         assert private not in exported
+
+
+def test_simultaneous_original_and_lookup_commit_only_one_receipt(flow, officer, monkeypatch):
+    body = submit(flow.approved())
+    submit_once = flow.provider.submit
+    accepted, release = Event(), Event()
+
+    def delayed_response(intent, document):
+        proof = submit_once(intent, document)
+        accepted.set()
+        assert release.wait(5)
+        return proof
+
+    monkeypatch.setattr(flow.provider, "submit", delayed_response)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        initial = pool.submit(flow.command, officer, body, 3, "submit-1")
+        try:
+            assert accepted.wait(5)
+            recovered = flow.command(officer, body, 3, "submit-1")
+        finally:
+            release.set()
+        original = initial.result(timeout=5)
+    assert original.data == recovered.data and original.etag == recovered.etag == '"5"'
+    assert recovered.idempotency_replayed
+    flow.check(["accepted"], 4, 1, receipts=1, lookups=1)
+
+
+def test_no_channel_cannot_submit_or_use_legacy_success(flow, officer):
+    body = submit(flow.approved())
+    flow.service = flow.m04["service"]  # existing composition with no filing adapter
+    flow.deny(503, officer, body, 3, "submit-1")
+    flow.check(["approved"], 2, 0, rejected=1)
+    flow.service.add_aml_case_action(
+        officer, flow.case,
+        {"action": "record_filing_reference", "reason_code": "synthetic", "restricted_note_asset_id": EVIDENCE_1},
+        expected_version=3, idempotency_key="submit-1",
+    )
+    flow.restart()
+    flow.deny(412, officer, body, 3, "submit-1")
+    flow.deny(409, officer, body, 4, "submit-1", code="filing_not_approved")
+    flow.check(["approved"], 3, 0, rejected=3)
+
+
+def test_unknown_before_acceptance_and_changed_channel_do_not_resubmit(flow, officer, monkeypatch):
+    body = submit(flow.approved())
+    attempts = []
+
+    def unavailable(intent, document):
+        attempts.append(intent.submission_id)
+        raise ConnectionError("synthetic outage")
+
+    monkeypatch.setattr(flow.provider, "submit", unavailable)
+    pending = flow.command(officer, body, 3, "submit-1")
+    assert pending.status == 202
+    flow.restart()
+    assert flow.command(officer, body, 3, "submit-1").status == 202
+    flow.provider.name = "other-channel"
+    assert flow.command(officer, body, 3, "submit-1").status == 202
+    assert attempts == [pending.data["submission_id"]]
+    assert flow.provider.lookups == [(TENANT, attempts[0])]
+    flow.check(["pending"], 3, 0, lookups=1)
+
+
+def test_caller_cannot_supply_authority_receipt_or_replacement_text(flow, officer, supervisor):
+    body = submit(flow.approved())
+    before = flow.repo.snapshot()
+    for extra in ({"tenant_id": TENANT}, {"reviewer_id": supervisor.actor_id}, {"content": CONTENT},
+                  {"receipt": "synthetic-proof"}, {"action": "record_filing_reference"}):
+        with pytest.raises(DomainError) as error:
+            flow.command(officer, {**body, **extra}, 3, "submit-1")
+        assert error.value.status == 422
+    assert flow.repo.snapshot() == before
+    flow.check(["approved"], 2, 0)
+
+
+def test_filing_does_not_release_denied_relationship_or_legal_hold(flow, officer, supervisor, company_acceptor):
+    service = flow.service
+    service.apply_legal_hold(supervisor, flow.case, reason_code="synthetic-hold")
+    service.decide_aml_case(
+        supervisor, flow.case,
+        {"decision": "deny", "risk_level": "high", "reason_code": "synthetic",
+         "restricted_evidence_ids": [EVIDENCE_2]},
+        expected_version=1, idempotency_key="deny-001",
+    )
+    before = flow.repo.snapshot()
+    draft = flow.command(officer, DRAFT, 2, "draft-01")
+    approved = flow.command(supervisor, decision(draft), 3, "review-1")
+    assert flow.command(officer, submit(approved), 4, "submit-1").data["state"] == "accepted"
+    now = flow.repo.snapshot()
+    assert now.cases[flow.scope].legal_hold and now.cases[flow.scope].state == "rejected"
+    assert before.clearances == now.clearances
+    assert service.get_business_clearance(company_acceptor, APPLICATION_A).data["decision"] == "denied"
+    assert len(now.audit_events) == len(before.audit_events) + 4
+    assert [e.event_type for e in list(now.outbox.values())[len(before.outbox):]] == ["aml.case_changed"] * 4
+    assert len(flow.provider.submissions) == len(flow.provider.accepted) == len(now.filing_receipts) == 1
