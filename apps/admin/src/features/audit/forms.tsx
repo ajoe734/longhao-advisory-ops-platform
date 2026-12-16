@@ -1,13 +1,22 @@
-import { useRef, useState, type FormEvent, type ReactNode } from "react";
+import { createContext, useContext, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 
 export function field(form: FormData, name: string) {
   return String(form.get(name) ?? "").trim();
 }
 
-export function Action({ label, version, children, submit }: {
-  label: string; version?: number; children?: ReactNode; submit: (data: FormData, key: string) => Promise<void>;
+export const CommandView = createContext("");
+
+export function Action<T>({ label, version, children, submit, onSaved }: {
+  label: string; version?: number; children?: ReactNode;
+  submit: (data: FormData, key: string) => Promise<T>;
+  onSaved: (result: T) => void;
 }) {
+  const view = useContext(CommandView);
+  const form = useRef<HTMLFormElement>(null);
+  const generation = useRef(0);
+  // A form can stay mounted across navigation, even back to the same view.
+  useLayoutEffect(() => { generation.current++; }, [view, version]);
   const attempt = useRef<{ fingerprint: string; key: string } | undefined>(undefined);
   const busy = useRef(false);
   const [pending, setPending] = useState(false);
@@ -16,6 +25,8 @@ export function Action({ label, version, children, submit }: {
     event.preventDefault();
     if (busy.current) return;
     const element = event.currentTarget;
+    const started = generation.current;
+    const current = () => form.current === element && generation.current === started;
     const data = new FormData(element);
     const fingerprint = JSON.stringify([version, [...data.entries()]]);
     if (attempt.current?.fingerprint !== fingerprint) attempt.current = { fingerprint, key: idempotencyKey("uc20") };
@@ -23,17 +34,22 @@ export function Action({ label, version, children, submit }: {
     setPending(true);
     setError("");
     try {
-      await submit(data, attempt.current.key);
+      const result = await submit(data, attempt.current.key);
+      if (!current()) return;
+      onSaved(result);
       attempt.current = undefined;
       element.reset();
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : "作業暫時無法完成，請重讀並核對紀錄。");
+      if (current()) setError(failure instanceof Error ? failure.message : "作業暫時無法完成，請重讀並核對紀錄。");
     } finally {
-      busy.current = false;
-      setPending(false);
+      // Keep a retained form locked until its POST settles, even if the user moved on.
+      if (form.current === element) {
+        busy.current = false;
+        setPending(false);
+      }
     }
   };
-  return <form className="audit-form" onSubmit={run}>
+  return <form ref={form} className="audit-form" onSubmit={run}>
     <fieldset disabled={pending}>{children}<button type="submit">{pending ? "處理中…" : label}</button></fieldset>
     {error && <p role="alert">{error}</p>}
   </form>;
