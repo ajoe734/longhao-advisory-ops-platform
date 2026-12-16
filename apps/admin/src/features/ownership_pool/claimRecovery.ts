@@ -1,5 +1,5 @@
 import { idempotencyKey, type DevIdentity } from "../../shell/runtime";
-import type { MaintenanceAssignment, PoolEntry } from "./types";
+import type { ApiProblem, MaintenanceAssignment, PoolEntry } from "./types";
 import { isAllowed } from "./viewState";
 
 const operation = "claim_pool_customer";
@@ -26,7 +26,7 @@ export type ClaimCommand = Readonly<Target & {
 // missing receipt or denial of access to a receipt is never a rejection of it.
 export type ClaimReply =
   | { kind: "accepted"; command: ClaimCommand; status: 201; assignment: MaintenanceAssignment }
-  | { kind: "rejected"; command: ClaimCommand; status: 400 | 409 | 412 | 422 | 428; code: string; current_version?: number }
+  | ({ kind: "rejected"; command: ClaimCommand } & Pick<ApiProblem, "status" | "code" | "current_version">)
   | { kind: "unknown" | "denied" };
 
 export interface ClaimRecoveryPorts {
@@ -45,12 +45,13 @@ export interface ClaimRecoveryPorts {
 
 type Conflict = { kind: "conflict"; status: 409 | 412; version: number; dueAt: string; currentVersion?: number };
 type Stored = { kind: "unknown"; command: ClaimCommand } | { kind: "closed" } | Conflict;
-export type ClaimResult =
-  | { kind: "idle" | "denied" | "invalid" | "blocked" | "closed" }
+type Settlement =
+  | { kind: "denied" }
   | { kind: "unknown"; version: number; dueAt: string }
   | { kind: "accepted"; assignmentId: string }
   | { kind: "rejected"; status: number }
   | Conflict;
+export type ClaimResult = Settlement | { kind: "idle" | "invalid" | "blocked" | "closed" };
 
 const uuid = (value: string) => typeof value === "string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(value);
 const versioned = (value: number) => Number.isSafeInteger(value) && value > 0;
@@ -86,14 +87,18 @@ async function restore(target: Target, raw: string): Promise<Stored> {
     if (!versioned(version) || !uuid(key.slice(operation.length + 1)) || !key.startsWith(operation + ":")
       || deadline(dueAt.slice(0, -6)) !== dueAt) throw new Error("Invalid claim");
     record.command = commandFor(target, version, dueAt, key);
-  } else if (record.kind !== "closed" && record.kind !== "conflict") {
+  } else if (record.kind === "conflict") {
+    const { status, version, dueAt, currentVersion } = record;
+    if (![409, 412].includes(status) || !versioned(version) || deadline(dueAt.slice(0, -6)) !== dueAt ||
+      (currentVersion !== undefined && !versioned(currentVersion))) throw new Error("Invalid conflict");
+  } else if (record.kind !== "closed") {
     throw new Error("Invalid claim state");
   }
   if (await encode(target, record) !== raw) throw new Error("Claim changed");
   return record;
 }
 
-function resultFor(original: ClaimCommand, reply: ClaimReply): ClaimResult {
+function resultFor(original: ClaimCommand, reply: ClaimReply): Settlement {
   const { version, dueAt } = original;
   const unknown = { kind: "unknown", version, dueAt } as const;
   if (reply?.kind === "denied") return { kind: "denied" };
@@ -109,13 +114,18 @@ function resultFor(original: ClaimCommand, reply: ClaimReply): ClaimResult {
       a.commission_entitlement_granted !== false) return unknown;
     return { kind: "accepted", assignmentId: a.id };
   }
-  if (!reply.code || reply.code === "idempotency_conflict") return unknown;
-  if (reply.status === 409 || reply.status === 412) {
-    const currentVersion = reply.current_version;
+  // Only known M11 rejections are final. In particular, idempotency_conflict
+  // says nothing about whether the request that first used the key committed.
+  const { status, code } = reply;
+  if ((status === 409 && code === "pool_entry_not_available") || (status === 412 && code === "stale_version")) {
+    const currentVersion = reply.current_version ?? undefined;
     if (currentVersion != null && !versioned(currentVersion)) return unknown;
-    return { kind: "conflict", status: reply.status, version, dueAt, currentVersion };
+    return { kind: "conflict", status, version, dueAt, ...(currentVersion === undefined ? {} : { currentVersion }) };
   }
-  return [400, 422, 428].includes(reply.status) ? { kind: "rejected", status: reply.status } : unknown;
+  if ((status === 422 && code === "validation_failed") || (status === 428 && code === "precondition_required")) {
+    return { kind: "rejected", status };
+  }
+  return unknown;
 }
 
 export function createClaimRecovery(source: Source, entry: Entry, ports: ClaimRecoveryPorts) {
@@ -125,17 +135,18 @@ export function createClaimRecovery(source: Source, entry: Entry, ports: ClaimRe
   });
   const { version } = entry;
   const valid = uuid(target.actor_id) && uuid(target.tenant_id) && uuid(target.customer_id) && uuid(target.pool_entry_id)
-    && !!target.identityKey && target.tenant_id === entry.tenant_id && versioned(version);
-  const claimable = entry.state === "available" && isAllowed(entry.allowed_actions, operation);
+    && typeof target.identityKey === "string" && !!target.identityKey.trim()
+    && target.tenant_id === entry.tenant_id && versioned(version);
+  const claimable = entry.state === "available" && Array.isArray(entry.allowed_actions) && isAllowed(entry.allowed_actions, operation);
   // A refreshed row, edited deadline or different route must hit the same slot.
-  const scope = JSON.stringify(["longhao.admin.claim.v1", target.tenant_id, target.actor_id, target.pool_entry_id]);
+  const scope = JSON.stringify(["longhao.admin.claim.v1", target.tenant_id, target.actor_id, target.identityKey, target.pool_entry_id]);
 
   function authorized(access: "read" | "claim" = "read") {
     if (!valid || (access === "claim" && !claimable)) return false;
     try {
       const now = ports.authorize(target, access, version);
       return now?.tenant_id === target.tenant_id && now.actor_id === target.actor_id && now.key === target.identityKey
-        && now.actor_type === "human" && now.roles.includes("sales");
+        && now.actor_type === "human" && Array.isArray(now.roles) && now.roles.includes("sales");
     } catch {
       return false;
     }
