@@ -159,6 +159,7 @@ function matchesWork({ work, body }: Assignment, actor: string, current: Work) {
   const rows = current.history.filter(row => row.revision === revision);
   const row = rows[0];
   return rows.length === 1 && !!row && row.actor_id === actor && row.action === body.action &&
+    (current.revision !== revision || current.assignee_id === row.assignee_id) &&
     row.previous_assignee_id === work.assignee_id && row.assignee_id === (body.action === "assign" ? body.assignee_id : null) &&
     row.evidence_id === body.evidence_id.toLowerCase() && row.reason === body.reason.trim();
 }
@@ -170,9 +171,11 @@ function matchesOriginal({ intent, actor }: Attempt, view: StaffView | WorkList)
     // A proposal has no staff revision on its own history row. Only an isolated
     // insertion immediately following the captured staff snapshot is attributable.
     if (view.staff.revision !== intent.staff.revision + 1 || view.history.length !== intent.knownIds.length + 1) return false;
-    const ids = new Set(view.history.map(row => row.id));
-    for (const id of intent.knownIds) if (!ids.has(id)) return false;
-  } else if (view.staff.revision <= intent.staffRevision) return false;
+    const known = new Set(intent.knownIds);
+    const added = view.history.filter(row => !known.has(row.id));
+    return added.length === 1 && !!added[0] && matchesChange(intent, actor, added[0]);
+  }
+  if (view.staff.revision <= intent.staffRevision) return false;
   return view.history.some(row => matchesChange(intent, actor, row));
 }
 

@@ -434,3 +434,76 @@ test("staff selection follows a pending subject through missing or reordered dir
   assert.ok(next.button("送出異動").disabled);
   assert.equal(posts.length, 1);
 });
+
+test("a mismatched current assignee at the event version cannot prove a handoff", async t => {
+  const { open, posts, send, model } = tab(t);
+  const original = (await send(cases[2])).snapshot();
+  const invalid = workHistory(assigned);
+  invalid.items[0].assignee_id = other.actor_id;
+  model["/work-items"] = invalid;
+  const page = open();
+  await until(() => page.text().includes("研究簽署待辦與沿革"));
+  assert.ok(page.text().includes(posts[0].key));
+  assert.deepEqual(page.snapshot(), original);
+  assert.ok(page.button("改派").disabled);
+  model["/work-items"] = workHistory(assigned);
+  page.button("查詢原筆").click();
+  await until(() => page.text().includes("查到相符"));
+  assert.deepEqual(page.snapshot(), {});
+  assert.equal(posts.length, 1);
+});
+
+test("credential reassignment and cached roles cannot restore the original even under the same menu key", async t => {
+  const { open, send, model, posts } = tab(t);
+  const original = (await send(cases[1])).snapshot();
+  for (const change of [{ actor_id: other.actor_id }, { authorization: other.authorization },
+    { roles: ["hr_operator"] }, { actor_type: "service" }]) {
+    for (const staleShell of [true, false]) {
+      const changed = { ...roster, items: [{ ...operator, ...change }] };
+      model.roster = init => Response.json((init.cache === "no-store") === staleShell ? changed : roster);
+      const page = open();
+      await until(() => page.text().includes("需要授權角色"));
+      assert.ok(!page.text().includes(posts[0].key));
+      assert.equal(page.button("核准"), undefined);
+      assert.deepEqual(page.snapshot(), original);
+    }
+  }
+  assert.equal(posts.length, 1);
+});
+
+test("return and recusal retain their exact action and block opposite intents after reload", async t => {
+  const { open, model, posts } = tab(t);
+  model["/work-items"] = { ...queue, items: [{ ...work, assignee_id: operator.actor_id, allowed_actions: ["recuse", "assign"] }] };
+  const page = open();
+  await until(() => page.button("退回") && page.button("迴避此件"));
+  page.submit({ label: "退回", values: { reason: "  合成退回  " } });
+  page.submit({ label: "迴避此件", values: fields });
+  await until(() => page.window.document.querySelectorAll('[data-state="unknown"]').length === 2);
+  const next = open();
+  await until(() => next.window.document.querySelectorAll('[data-state="unknown"]').length === 2);
+  for (const label of ["核准", "退回", "改派", "迴避此件"]) assert.ok(next.button(label).disabled);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts.map(post => post.body), [
+    JSON.stringify({ decision: "return", reason: "  合成退回  " }),
+    JSON.stringify({ action: "recuse", ...fields }),
+  ]);
+  const saved = Object.values(next.snapshot()).map(value => JSON.parse(value));
+  for (const post of posts) {
+    assert.ok(next.text().includes(post.key));
+    assert.equal(saved.find(entry => entry.key === post.key).body, post.body);
+  }
+});
+
+test("stale directory in either direction cannot independently prove the proposal", async t => {
+  const { open, model, posts, send } = tab(t);
+  const original = (await send(cases[0])).snapshot();
+  for (const [listVersion, detailVersion] of [[4, 3], [3, 4]]) {
+    model["/staff"] = { ...directory, items: [{ ...person, revision: listVersion }] };
+    model[staffPath] = history([initial], detailVersion);
+    const page = open();
+    await until(() => page.text().includes(posts[0].key));
+    assert.deepEqual(page.snapshot(), original);
+    assert.ok(page.button("送出異動").disabled);
+  }
+  assert.equal(posts.length, 1);
+});
