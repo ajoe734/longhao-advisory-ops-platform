@@ -276,6 +276,9 @@ function detailLabel(value: string) {
 }
 
 function QueryFailure({ command, error }: { command: Command; error: unknown }) {
+  if (error instanceof PeopleError && error.code === "PEOPLE_TARGET" && !command.attempts.size) {
+    return <p role="alert">{error.message}<button type="button" onClick={command.refresh}>查詢原筆</button></p>;
+  }
   if (denied(error) || !command.attempts.size) return <Failure error={error} refresh={command.refresh} />;
   return <>
     <p role="alert">原筆讀取失敗，請重新查詢。</p>
@@ -338,11 +341,11 @@ function WorkRow({ work, command, fetcher }: { work: Work; command: Command; fet
 
 function ResearchWork({ session, onDenied }: { session: PeopleSession; onDenied: (error: unknown) => void }) {
   const command = usePeopleCommand<WorkList>(session, "/work-items", onDenied);
-  const { result, attempts } = command;
+  const { result } = command;
   if (result.kind === "loading") return <p role="status">正在載入研究簽署待辦…</p>;
   if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
   const items = result.value.items;
-  const missing = [...attempts.keys()].some(id => !items.some(item => item.report_version_id === id));
+  const missing = [...result.pending].some(id => !items.some(item => item.report_version_id === id));
   return <section className="panel people-stack">
     <h3>研究簽署待辦與沿革</h3>
     {missing && <p role="alert">原待辦目前無法核對，仍待查。
@@ -363,7 +366,13 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
   const [chosen, setChosen] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const list = staff.result.kind === "ready" ? staff.result.value.items : [];
-  const selected = list.some((row) => row.staff_id === chosen) ? chosen : list[0]?.staff_id;
+  const pending = staff.result.kind === "ready" ? staff.result.pending : undefined;
+  const missing = pending && [...pending].some(id => !list.some(row => row.staff_id === id));
+  const preferred = list.find(row => pending?.has(row.staff_id))?.staff_id;
+  const selected = list.some((row) => row.staff_id === chosen) ? chosen : preferred ?? list[0]?.staff_id;
+  useLayoutEffect(() => {
+    if (preferred && selected === preferred) setChosen(preferred);
+  }, [preferred, selected]);
   const restricted = staff.result.kind === "error" && denied(staff.result.error);
   return <section className="people-stack" aria-label="人員資格與權限">
     <h2>人員資格與權限</h2>
@@ -374,6 +383,8 @@ function PeopleContent({ session, identity }: { session: PeopleSession; identity
       <details><summary>待公司核定項目</summary>
         <ul>{staff.result.value.policy.pending_company_decisions.map((item) => <li key={item}>{item}</li>)}</ul>
       </details>
+      {missing && <p role="alert">原人員目前無法核對，仍待查。
+        <button type="button" onClick={staff.refresh}>查詢原筆</button></p>}
       {selected ? <label>選擇人員 <select value={selected} onChange={(event) => setChosen(event.target.value)}>
         {list.map((row) => <option key={row.staff_id} value={row.staff_id}>{row.name}（{STAFF_STATES[row.employment]}）</option>)}
       </select></label> : <p>沒有可檢視的人員。</p>}

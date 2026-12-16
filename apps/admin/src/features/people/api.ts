@@ -133,6 +133,11 @@ function sameDetails(expected: Record<string, unknown>, actual: Change["details"
     });
 }
 
+function sameChange(change: Decision["change"], row: Change) {
+  return row.id === change.id && row.staff_id === change.staff_id && row.maker_id === change.maker_id &&
+    row.kind === change.kind && row.evidence_id === change.evidence_id;
+}
+
 function matchesChange(command: Proposal | Decision, actor: string, row: Change) {
   if (command.type === "proposal") {
     const { staff, body, knownIds } = command;
@@ -142,8 +147,7 @@ function matchesChange(command: Proposal | Decision, actor: string, row: Change)
       Date.parse(row.effective_at) === Date.parse(body.effective_at) && sameDetails(body.details, row.details);
   }
   const { change, body } = command;
-  return row.id === change.id && row.staff_id === change.staff_id && row.revision === change.revision + 1 &&
-    row.maker_id === change.maker_id && row.kind === change.kind && row.evidence_id === change.evidence_id &&
+  return sameChange(change, row) && row.revision === change.revision + 1 &&
     row.checker_id === actor && row.decision_reason === body.reason.trim() && !!row.decided_at &&
     row.state === (body.decision === "approve" ? "approved" : "returned");
 }
@@ -199,7 +203,7 @@ async function peopleRequest<T>(fetcher: typeof fetch, path: string, options: { 
 
 type Load<T> =
   | { kind: "loading" }
-  | { kind: "ready"; value: T }
+  | { kind: "ready"; value: T; pending: Set<string> }
   | { kind: "error"; error: unknown };
 
 type PeopleData = StaffList | StaffView | WorkList;
@@ -240,7 +244,8 @@ export function usePeopleQuery<T extends PeopleData>(session: PeopleSession, pat
         if (!validView(session, path, value)) throw new Error("Invalid People view");
         const work = path === "/work-items" ? value as WorkList : undefined;
         await verifyIdentity(session, controller.signal, work);
-        if (!controller.signal.aborted) setResult({ kind: "ready", value });
+        if (!controller.signal.aborted) setResult({ kind: "ready", value,
+          pending: "items" in value ? pendingResources(session, path) : new Set() });
       })
       .catch((error: unknown) => { if (!controller.signal.aborted) setResult({ kind: "error", error }); });
     const hide = () => controller.abort();
@@ -314,9 +319,23 @@ async function verifyIdentity(session: PeopleSession, signal: AbortSignal, work?
 
 export const REVIEW_ROLES = ["analyst", "analyst_signer", "research_supervisor"];
 
-function storageKey(session: PeopleSession, route: string, resource: string) {
+function storageKey(session: PeopleSession, route: string, resource = "") {
   if (!session.tenant) throw new Error("Missing People tenant");
-  return "longhao.admin.people.v1:" + JSON.stringify([session.tenant, session.actor, route, resource]);
+  const group = route === "/work-items" ? "work" : "staff";
+  return "longhao.admin.people.v1:" + JSON.stringify([session.tenant, session.actor, group]) + ":" + resource;
+}
+
+// An authorized directory may omit a previously visible subject. Count such
+// entries as unresolved without opening the envelope or rendering its ID.
+function pendingResources(session: PeopleSession, route: string) {
+  const prefix = storageKey(session, route);
+  const result = new Set<string>();
+  const storage = window.sessionStorage;
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (key?.startsWith(prefix)) result.add(key.slice(prefix.length));
+  }
+  return result;
 }
 
 // Only the command's wire bytes and comparison identifiers cross documents.
@@ -424,6 +443,12 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
         if (live && live.state !== "unknown") continue;
         const attempt = restore(session, route, resource);
         if (!attempt) continue;
+        const intent = attempt.intent;
+        if (intent.type === "decision" && (!("staff" in result.value) ||
+            !result.value.history.some(row => sameChange(intent.change, row)))) {
+          restrict(new PeopleError(503, "PEOPLE_TARGET", "原異動目前無法核對，仍待查。"));
+          return;
+        }
         if (matchesOriginal(attempt, result.value)) {
           clearOriginal(session, route, resource, attempt);
           slot.attempts.delete(resource);
