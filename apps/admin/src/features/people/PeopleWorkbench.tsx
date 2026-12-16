@@ -2,8 +2,9 @@ import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { attachSyntheticEvidence, type DevIdentity } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import {
-  CHANGE_LABELS, ROLE_LABELS, REVIEW_ROLES, PeopleError, denied, formatTime, peopleSession, usePeopleCommand, usePeopleQuery,
-  type Attempt, type Change, type ChangeKind, type PeopleSession, type WorkList, type StaffList, type Staff, type StaffView, type Work,
+  CHANGE_LABELS, ROLE_LABELS, REVIEW_ROLES, PeopleError, accessRules, denied, formatTime, peopleSession, scoped,
+  usePeopleCommand, usePeopleQuery, type AccessRule, type Attempt, type Change, type ChangeKind, type PeopleSession,
+  type WorkList, type StaffList, type Staff, type StaffView, type Work,
 } from "./api";
 
 const STAFF_STATES = { active: "在職", departed: "離職", unknown: "未核定任職" };
@@ -37,7 +38,8 @@ type Command = ReturnType<typeof usePeopleCommand>;
 function CommandFeedback({ command, resource }: { command: Command; resource: string }) {
   const result = command.feedback.get(resource);
   if (!result) return null;
-  return "receipt" in result ? <p role="status">{result.receipt}</p> : <Failure error={result.error} />;
+  return "receipt" in result ? <p role="status">{result.receipt}</p> : <Failure error={result.error}
+    refresh={result.error instanceof PeopleError && result.error.code === "PEOPLE_POLICY_CHANGED" ? command.refresh : undefined} />;
 }
 
 function CommandStatus({ command, attempt, current, after, reapply }: {
@@ -75,7 +77,7 @@ function useDraftForm() {
     for (const field of form.current.elements) {
       if (field instanceof HTMLInputElement && field.type === "checkbox") field.checked = draft.getAll(field.name).includes(field.value);
       else if ((field instanceof HTMLInputElement || field instanceof HTMLSelectElement) &&
-        field.name !== "evidence_id" && draft.has(field.name)) field.value = String(draft.get(field.name));
+        !["evidence_id", "access_rule", "delegator_id"].includes(field.name) && draft.has(field.name)) field.value = String(draft.get(field.name));
     }
     form.current.closest("details")?.setAttribute("open", "");
     setDraft(undefined);
@@ -108,7 +110,27 @@ function RoleSelect({ name }: { name: string }) {
   return <select name={name} required>{Object.entries(ROLE_LABELS).map(([code, label]) => <option key={code} value={code}>{label}</option>)}</select>;
 }
 
-function ChangeFields({ kind }: { kind: ChangeKind }) {
+function AccessFields({ rules, kind }: { rules: AccessRule[]; kind: ChangeKind }) {
+  const [choice, setChoice] = useState("");
+  const selected = rules.find(rule => JSON.stringify(rule) === choice);
+  return <>
+    <label>職務、用途、資料分類及資源
+      <select name="access_rule" required value={choice} onChange={event => setChoice(event.target.value)}>
+        <option value="">請選擇核定範圍</option>
+        {rules.map(rule => <option key={JSON.stringify(rule)} value={JSON.stringify(rule)}>
+          {ROLE_LABELS[rule.role]}・{rule.purpose}・{rule.classification}・
+          {rule.resource === "tenant" ? "本租戶全部" : rule.resource === "report_version" ? "指定報告版本" : rule.resource}
+        </option>)}
+      </select>
+    </label>
+    {selected && <p role="status">最長授權期間 {selected.max_seconds % 60 === 0
+      ? `${selected.max_seconds / 60} 分鐘` : `${selected.max_seconds} 秒`}</p>}
+    {selected?.resource === "report_version" && <label>限用的報告版本 ID <input required name="resource_id" /></label>}
+    {kind === "delegate" && <label>被代理人 ID <input required name="delegator_id" /></label>}
+  </>;
+}
+
+function ChangeFields({ kind, rules }: { kind: ChangeKind; rules: AccessRule[] }) {
   if (kind === "hire" || kind === "transfer") return <fieldset>
     <legend>生效職務</legend>
     {Object.entries(ROLE_LABELS).map(([code, title]) => <label key={code}><input name="roles" type="checkbox" value={code} /> {title}</label>)}
@@ -124,18 +146,14 @@ function ChangeFields({ kind }: { kind: ChangeKind }) {
   return <>
     {kind === "qualification" && <label>現有簽署憑證 ID <input required name="credential_id" /></label>}
     {kind === "training" && <label>課程代碼 <input required name="course_code" defaultValue="analyst_report" /></label>}
-    {(kind === "grant" || kind === "delegate") && <>
-      <p>用途為研究報告簽署，資料分類為研究機密。</p>
-      {kind === "delegate" && <label>被代理人 ID <input required name="delegator_id" /></label>}
-      <label>限用的報告版本 ID <input name="resource_id" placeholder="留白依本租戶授權" /></label>
-    </>}
+    {scoped(kind) && <AccessFields kind={kind} rules={rules} />}
     <label>有效期限（台北時間）<input required name="valid_until" type="datetime-local" /></label>
   </>;
 }
 
 const taipeiDate = (value: string) => new Date(`${value}+08:00`).toISOString();
 
-function changeDetails(kind: ChangeKind, fields: FormData): Record<string, unknown> {
+function changeDetails(kind: ChangeKind, fields: FormData, rule?: AccessRule): Record<string, unknown> {
   const value = (name: string) => String(fields.get(name) ?? "").trim();
   switch (kind) {
     case "hire":
@@ -152,11 +170,15 @@ function changeDetails(kind: ChangeKind, fields: FormData): Record<string, unkno
       ...(kind === "trade_declaration" ? { period: value("period") } : {}),
     };
     case "delegate":
-    case "grant": return {
-      role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
-      resource_id: value("resource_id") || null, valid_until: taipeiDate(value("valid_until")),
-      ...(kind === "delegate" ? { delegator_id: value("delegator_id") } : {}),
-    };
+    case "grant": {
+      if (!rule) throw new Error("Missing access rule");
+      return {
+        role: rule.role, purpose: rule.purpose, classification: rule.classification,
+        resource_id: rule.resource === "tenant" ? null : rule.resource === "report_version" ? value("resource_id") : rule.resource,
+        valid_until: taipeiDate(value("valid_until")),
+        ...(kind === "delegate" ? { delegator_id: value("delegator_id") } : {}),
+      };
+    }
   }
 }
 
@@ -180,18 +202,32 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
   const [selected, setSelected] = useState<ChangeKind | null>(null);
   const { form, setDraft } = useDraftForm();
   const [reviewId, setReviewId] = useState("");
+  const [invalidScope, setInvalidScope] = useState("");
   if (result.kind === "loading") return <p role="status">正在載入人員資格與職權歷史…</p>;
   if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
   const view = result.value;
-  const kind = selected && view.allowed_changes.includes(selected) ? selected : view.allowed_changes[0];
+  const allowed = view.allowed_changes.filter(item => !scoped(item) || accessRules(view.policy, item).length);
+  const kind = selected && allowed.includes(selected) ? selected : allowed[0];
 
   function propose(event: FormEvent<HTMLFormElement>, proposal: ChangeKind) {
     event.preventDefault();
-    if (attempt) return;
+    if (attempt || !allowed.includes(proposal)) return;
     const fields = new FormData(event.currentTarget);
     const { staff_id, revision } = view.staff;
+    const effective = taipeiDate(String(fields.get("effective_at")));
+    const rule = accessRules(view.policy, proposal).find(item => JSON.stringify(item) === fields.get("access_rule"));
+    if (scoped(proposal)) {
+      const duration = Date.parse(taipeiDate(String(fields.get("valid_until")))) - Date.parse(effective);
+      if (!rule || duration <= 0 || duration > rule.max_seconds * 1000 ||
+          (rule.resource === "report_version" && !String(fields.get("resource_id") ?? "").trim())) {
+        setInvalidScope("請核對授權範圍。有效期限須晚於生效時間且不可超過政策上限。");
+        return;
+      }
+    }
+    setInvalidScope("");
     void command.submit({ type: "proposal", staff: { staff_id, revision }, knownIds: view.history.map(item => item.id), body: {
-      kind: proposal, effective_at: taipeiDate(String(fields.get("effective_at"))), details: changeDetails(proposal, fields),
+      kind: proposal, effective_at: effective, details: changeDetails(proposal, fields, rule),
+      ...(rule ? { policy_version: view.policy.version } : {}),
       reason: String(fields.get("reason")), evidence_id: String(fields.get("evidence_id")),
     } }, fields, "異動已送出，等待獨立覆核。", staffSummary(view.staff));
   }
@@ -199,10 +235,11 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
   function review(event: FormEvent<HTMLFormElement>, change: Change) {
     event.preventDefault();
     const action = (event.nativeEvent as SubmitEvent).submitter?.getAttribute("value");
-    if (attempt || (action !== "approve" && action !== "return")) return;
+    if (attempt || (action !== "approve" && action !== "return") || !canDecide(view, change, identity) ||
+        (action === "approve" && scoped(change.kind) && change.policy_version !== view.policy.version)) return;
     const fields = new FormData(event.currentTarget);
-    const { staff_id, id, revision, kind, maker_id, evidence_id } = change;
-    void command.submit({ type: "decision", change: { staff_id, id, revision, kind, maker_id, evidence_id },
+    const { staff_id, id, revision, kind, maker_id, evidence_id, policy_version } = change;
+    void command.submit({ type: "decision", change: { staff_id, id, revision, kind, maker_id, evidence_id, policy_version },
       staffRevision: view.staff.revision, body: { decision: action, reason: String(fields.get("reason")) } },
       fields, action === "approve" ? "核准已記錄。" : "退回原因已記錄。", CHANGE_STATES[change.state]);
   }
@@ -211,7 +248,8 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     const intent = original.intent;
     if (intent.type === "proposal") return <CommandStatus command={command} attempt={original}
       after={staffSummary(view.staff)} current={view.staff.revision}
-      reapply={!view.allowed_changes.includes(intent.body.kind) ? undefined : () => {
+      reapply={!allowed.includes(intent.body.kind) ||
+        (scoped(intent.body.kind) && intent.body.policy_version !== view.policy.version) ? undefined : () => {
         setSelected(intent.body.kind);
         setReviewId("");
         setDraft(original.draft?.fields);
@@ -234,14 +272,18 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
     <p>有效職務 {view.staff.roles.join("、") || "—"}・複核期限 {formatTime(view.staff.review_due_at)}</p>
     <CommandFeedback command={command} resource={id} />
     {attempt && status(attempt)}
+    {allowed.length !== view.allowed_changes.length && <p role="status">目前無符合政策的授權範圍。</p>}
     {kind && attempt?.state !== "changed" && <details key={view.staff.revision}>
       <summary>提出人員異動或申報</summary>
-      <form className="people-form" ref={!reviewId ? form : undefined} inert={!!attempt} onSubmit={(event) => propose(event, kind)}>
+      <form className="people-form" ref={!reviewId ? form : undefined} inert={!!attempt}
+        onChange={() => setInvalidScope("")} onSubmit={(event) => propose(event, kind)}>
         <label>異動類型 <select value={kind} onChange={(event) => setSelected(event.target.value as ChangeKind)}>
-          {view.allowed_changes.map((item) => <option key={item} value={item}>{CHANGE_LABELS[item]}</option>)}
+          {allowed.map((item) => <option key={item} value={item}>{CHANGE_LABELS[item]}</option>)}
         </select></label>
         <label>預定生效時間（台北時間）<input required name="effective_at" type="datetime-local" /></label>
-        <ChangeFields key={kind} kind={kind} />
+        {scoped(kind) && <p>授權政策 {view.policy.version}，送出後須由他人覆核。</p>}
+        <ChangeFields key={kind} kind={kind} rules={accessRules(view.policy, kind)} />
+        {invalidScope && <p role="alert">{invalidScope}</p>}
         <label>提出原因 <input required name="reason" maxLength={400} /></label>
         <EvidenceField locked={!!attempt} fetcher={session.fetcher} />
         <button type="submit" disabled={!!attempt}>送出異動</button>
@@ -253,13 +295,18 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
       <summary>{CHANGE_LABELS[item.kind]}・{CHANGE_STATES[item.state]}・{formatTime(item.proposed_at)}</summary>
       <p>異動編號 {item.id}・預定生效 {formatTime(item.effective_at)}</p>
       <p>提出人 {item.maker_id}・證據 {item.evidence_id}・{item.reason}</p>
+      {scoped(item.kind) && <p>授權政策 {item.policy_version}・資源 {item.details.resource_id ?? "本租戶全部"}
+        {item.state === "approved" && (view.effective_access?.includes(item.id) ? "・目前生效" : "・目前未生效")}
+        {item.policy_version !== view.policy.version && "・政策已變更，須重新申請"}
+      </p>}
       {item.checker_id && <p>核決人 {item.checker_id}・{formatTime(item.decided_at)}・{item.decision_reason}</p>}
       <dl>{Object.entries(item.details).filter(([, value]) => value !== null).map(([field, value]) =>
         <div key={field}><dt>{detailLabel(field)}</dt><dd>{Array.isArray(value) ? (value.join("、") || "—") : value}</dd></div>)}</dl>
       {attempt?.state !== "changed" && canDecide(view, item, identity) &&
         <form className="people-form" ref={reviewId === item.id ? form : undefined} inert={!!attempt} onSubmit={(event) => review(event, item)}>
           <label>決定原因 <input required name="reason" maxLength={400} /></label>
-          <button type="submit" value="approve" disabled={!!attempt}>核准</button>
+          <button type="submit" value="approve" disabled={!!attempt ||
+            (scoped(item.kind) && item.policy_version !== view.policy.version)}>核准</button>
           <button type="submit" value="return" disabled={!!attempt}>退回</button>
         </form>}
     </details>)}
@@ -268,7 +315,7 @@ function StaffDetail({ id, session, identity, onRefresh, onDenied }: {
 
 function detailLabel(value: string) {
   const labels: Record<string, string> = {
-    roles: "職務", role: "職務", purpose: "用途", classification: "資料分類", resource_id: "報告版本",
+    roles: "職務", role: "職務", purpose: "用途", classification: "資料分類", resource_id: "資源 ID",
     valid_until: "有效期限", credential_id: "憑證", course_code: "課程", delegator_id: "被代理人",
     review_due_at: "下次複核", period: "期間", instruments: "標的", disclosure_id: "原申報",
   };

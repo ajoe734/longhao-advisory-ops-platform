@@ -15,11 +15,36 @@ export const ROLE_LABELS = {
 
 export type ChangeKind = keyof typeof CHANGE_LABELS;
 
+export interface AccessRule {
+  role: keyof typeof ROLE_LABELS;
+  purpose: string;
+  classification: string;
+  resource: string;
+  max_seconds: number;
+  delegable: boolean;
+}
+
 export interface Policy {
   status: "TBD";
   mode: "synthetic";
   version: string;
   pending_company_decisions: string[];
+  access_rules?: AccessRule[];
+}
+
+export function scoped(kind: ChangeKind) {
+  return kind === "grant" || kind === "delegate";
+}
+
+const uuid = /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i;
+export function accessRules(policy: Policy, kind: ChangeKind) {
+  if (!scoped(kind) || !Array.isArray(policy.access_rules) || !policy.version?.trim()) return [];
+  return policy.access_rules.filter(rule => rule && Object.hasOwn(ROLE_LABELS, rule.role) &&
+    typeof rule.purpose === "string" && rule.purpose.trim() &&
+    typeof rule.classification === "string" && rule.classification.trim() &&
+    (rule.resource === "tenant" || rule.resource === "report_version" || uuid.test(rule.resource)) &&
+    Number.isSafeInteger(rule.max_seconds) && rule.max_seconds > 0 &&
+    (kind !== "delegate" || rule.delegable === true));
 }
 
 export interface Staff {
@@ -47,6 +72,7 @@ export interface Change {
   reason: string;
   evidence_id: string;
   decision_reason: string | null;
+  policy_version: string;
 }
 
 export interface StaffView {
@@ -55,6 +81,7 @@ export interface StaffView {
   history: Change[];
   allowed_changes: ChangeKind[];
   can_review: boolean;
+  effective_access?: string[];
 }
 
 export interface Work {
@@ -91,11 +118,12 @@ export type WorkList = { items: Work[]; policy: Policy };
 export type StaffList = { items: Staff[]; policy: Policy };
 type Proposal = {
   type: "proposal"; staff: Pick<Staff, "staff_id" | "revision">; knownIds: string[];
-  body: { kind: ChangeKind; effective_at: string; details: Record<string, unknown>; reason: string; evidence_id: string };
+  body: { kind: ChangeKind; effective_at: string; details: Record<string, unknown>; reason: string; evidence_id: string;
+    policy_version?: string };
 };
 type Decision = {
   type: "decision"; staffRevision: number;
-  change: Pick<Change, "staff_id" | "id" | "revision" | "kind" | "maker_id" | "evidence_id">;
+  change: Pick<Change, "staff_id" | "id" | "revision" | "kind" | "maker_id" | "evidence_id" | "policy_version">;
   body: { decision: "approve" | "return"; reason: string };
 };
 type Assignment = {
@@ -135,6 +163,7 @@ function sameDetails(expected: Record<string, unknown>, actual: Change["details"
 
 function sameChange(change: Decision["change"], row: Change) {
   return row.id === change.id && row.staff_id === change.staff_id && row.maker_id === change.maker_id &&
+    (!scoped(change.kind) || row.policy_version === change.policy_version) &&
     row.kind === change.kind && row.evidence_id === change.evidence_id;
 }
 
@@ -142,6 +171,7 @@ function matchesChange(command: Proposal | Decision, actor: string, row: Change)
   if (command.type === "proposal") {
     const { staff, body, knownIds } = command;
     return row.staff_id === staff.staff_id && !!row.id && !knownIds.includes(row.id) &&
+      (!scoped(body.kind) || row.policy_version === body.policy_version) &&
       row.maker_id === actor && row.state === "requested" && row.revision === 1 && row.kind === body.kind &&
       row.evidence_id === body.evidence_id.toLowerCase() && row.reason === body.reason.trim() &&
       Date.parse(row.effective_at) === Date.parse(body.effective_at) && sameDetails(body.details, row.details);
