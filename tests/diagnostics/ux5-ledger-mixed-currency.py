@@ -188,12 +188,9 @@ def probe(seed: Seeder, initial: StoreState, dry_run: bool) -> bool:
     return False
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--controls-only", action="store_true", help="run the two single-currency pairs only")
-    args = parser.parse_args()
+def run_cases(controls_only: bool) -> int:
     pairs = [("TWD", "TWD"), ("USD", "USD")]
-    if not args.controls_only:
+    if not controls_only:
         pairs.append(("TWD", "USD"))
     violations = 0
     for currencies in pairs:
@@ -209,14 +206,21 @@ def main() -> int:
             for dry_run in (False, True):
                 for order in orders:
                     violations += probe(seed, order, dry_run)
-    print(json.dumps({"controls_only": args.controls_only, "violations": violations}))
+    print(json.dumps({"controls_only": controls_only, "violations": violations}))
     return 1 if violations else 0
 
 
-if __name__ == "__main__":
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--controls-only", action="store_true", help="run the two single-currency pairs only")
+    args = parser.parse_args()
     try:
-        sys.exit(main())
+        return run_cases(args.controls_only)
     except Exception as exc:
         message = str(exc).partition("\n")[0]
         print(f"INCONCLUSIVE {type(exc).__name__}: {message}", file=sys.stderr)
-        sys.exit(2)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
