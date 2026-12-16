@@ -48,7 +48,8 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
           setNotice("案件已更新，請核對新舊版本差異後再送出；原草稿已保留。");
           onChanged();
           reload();
-        }} />
+        }}
+        onRefresh={() => { onChanged(); reload(); }} />
     </>}
   </section>;
 }
@@ -123,6 +124,7 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
           : row.query_state === "confirmed" ? "查詢原事件已確認，待研究主管核對"
           : row.query_state === "not_found" ? "查詢原事件查無，待研究主管核對"
           : "待查，連線逾時不當成不存在"}
+        {!row.resolved_at && row.queried_at && <> · 上次查詢 {timeText(row.queried_at)}</>}
         <br /><code>{row.payload_sha256}</code>
       </li>)}</ul>
     </details>}
@@ -166,9 +168,9 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
   </>;
 }
 
-function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale }: {
+function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale, onRefresh }: {
   api: DecisionApi; snapshot: VersionedCase; draft: Draft; setDraft: (update: (current: Draft) => Draft) => void;
-  onSuccess: (value: DecisionCase) => void; onStale: (seenVersion: number) => void;
+  onSuccess: (value: DecisionCase) => void; onStale: (seenVersion: number) => void; onRefresh: () => void;
 }) {
   const { value, etag } = snapshot;
   const choices = value.allowed_actions.filter((item) =>
@@ -185,6 +187,17 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
   const [pending, setPending] = useState<Attempt | null>(null);
   const [busy, setBusy] = useState(false);
   const pendingConflicts = value.conflicts.filter((row) => !row.resolved_at);
+  // A target pinned against an earlier read of the case (including the one
+  // auto-filled below when only a single version was pending) must still be
+  // one of the CURRENT pending versions after any reload; otherwise the
+  // operator's typed reason would silently resolve a different, unreviewed
+  // version instead of the one they actually looked at.
+  useEffect(() => {
+    if (action === "retain_original" && target && !pendingConflicts.some((row) => row.payload_sha256 === target)) {
+      setDraft((current) => ({ ...current, action: "", target: "" }));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value.version]);
   const needsSelection = (action === "link_research" && !report) || (action === "assign_research" && !analyst)
     || (action === "retain_original" && pendingConflicts.length > 1 && !target);
   const versionChanged = draft.seenVersion !== null && draft.seenVersion !== value.version;
@@ -197,7 +210,12 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
       onSuccess(await api.act(attempt.id, attempt.etag, attempt.key, attempt.body));
       setPending(null);
     } catch (error) {
-      if (error instanceof DecisionProblem && error.status === 412) {
+      if (error instanceof DecisionProblem && (error.status === 412 || error.status === 409)) {
+        // Either the version moved (412) or the case changed under the
+        // request in some other way the server could detect (409, e.g. the
+        // chosen retain_original target no longer exists) -- both need the
+        // same "compare and reconfirm" recovery, not a bare retry.
+        setFailure(errorText(error));
         onStale(value.version);
       } else {
         const retryable = !(error instanceof DecisionProblem) || error.status >= 500;
@@ -224,7 +242,16 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
     <fieldset disabled={busy || pending !== null} className="decision-command">
       <legend>案件 v{value.version} 操作</legend>
       <label>選擇操作
-        <select required value={action} onChange={(event) => setAction(event.target.value as InboxAction | "")}>
+        <select required value={action} onChange={(event) => {
+          const next = event.target.value as InboxAction | "";
+          // Pin the single pending version as the target the moment the
+          // operator chooses this action, even when the selector below is
+          // hidden because there is only one -- later reconfirmation then
+          // has something concrete to re-validate against, instead of a
+          // blank slot the server silently fills with whatever is pending.
+          const pin = next === "retain_original" && pendingConflicts.length === 1 ? pendingConflicts[0]?.payload_sha256 ?? "" : "";
+          setDraft((current) => ({ ...current, action: next, target: pin }));
+        }}>
           <option value="">請選擇</option>
           {choices.map((choice) => <option key={choice} value={choice}>{actionLabels[choice]}</option>)}
         </select>
@@ -256,6 +283,10 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
     </fieldset>
     {busy && <p role="status">處理中…</p>}
     {failure && <p role="alert">{failure}</p>}
-    {pending && <button type="button" disabled={busy} onClick={() => void send(pending)}>重送原操作</button>}
+    {pending && <>
+      <button type="button" disabled={busy} onClick={() => void send(pending)}>重送原操作</button>
+      {" "}
+      <button type="button" disabled={busy} onClick={onRefresh}>查看原筆目前狀態</button>
+    </>}
   </form>;
 }

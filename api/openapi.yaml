@@ -29050,6 +29050,10 @@ components:
           anyOf:
           - *id013
           - type: 'null'
+        queried_at:
+          anyOf:
+          - *id013
+          - type: 'null'
       required:
       - payload_sha256
       - event_version
@@ -29058,7 +29062,8 @@ components:
       - resolution_reason
       - query_state
       - source_time
-      description: query_state 僅在已對此版本執行明示來源核驗後填入；null 代表尚未查核或查核結果未知，不得以人工理由代替。
+      - queried_at
+      description: query_state 僅在已對此版本執行明示來源核驗後填入；null 代表尚未查核或查核結果未知，不得以人工理由代替。queried_at 記錄最近一次實際向來源查核的時間，與 query_state 是否改變無關。
     DecisionTimelineEntry:
       type: object
       additionalProperties: false
@@ -29206,6 +29211,7 @@ components:
           - DECISION_MEMBER_BINDING_MISMATCH
           - DECISION_MEMBER_BINDING_INACTIVE
           - DECISION_MEMBER_BINDING_EXPIRED
+          - DECISION_SOURCE_WITHDRAWN
         received_at: *id013
         resolved_at:
           anyOf:

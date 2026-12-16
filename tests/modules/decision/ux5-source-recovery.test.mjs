@@ -299,3 +299,76 @@ test("a persisted source-authority block renders its reason and source time, and
   await reget.succeed(recovered);
   assert.match(page(), /已恢復/);
 });
+
+// --- Codex second-round reopen finding 5 (candidate_generation 2aaa64d9...) ---
+
+const conflictRow = (overrides = {}) => ({
+  payload_sha256: "a".repeat(64), event_version: 2, received_at: "2026-12-12T10:00:00Z",
+  resolved_at: null, resolution_reason: null, query_state: null, source_time: null, queried_at: null,
+  ...overrides,
+});
+
+test("a retain_original target pinned against a single pending conflict is invalidated once a stale reload changes which version is pending", async (t) => {
+  const { render } = await mount(t);
+  const { api, take } = source();
+  await render(api);
+  const [initial] = take();
+  const v2 = conflictRow();
+  await initial.succeed(baseCase({ allowed_actions: ["retain_original"], conflicts: [v2], conflict_pending: true }));
+  await choose(field("選擇操作"), "retain_original");
+  const draftReason = "只核對 v2";
+  await type(field("操作原因"), draftReason);
+  await click("確認送出");
+  const [attempt] = take();
+  const sentBody = JSON.parse(attempt.options.body);
+  assert.equal(
+    sentBody.target_payload_sha256, v2.payload_sha256,
+    "the single pending conflict must be auto-pinned as the target the moment the action is chosen",
+  );
+  await attempt.problem(412, "DECISION_VERSION_STALE", "案件已更新，請重新載入。");
+  const v3 = conflictRow({ payload_sha256: "b".repeat(64), event_version: 3, received_at: "2026-12-12T10:10:00Z" });
+  const [reget] = take();
+  await reget.succeed(baseCase({
+    version: 4, allowed_actions: ["retain_original"],
+    conflicts: [{ ...v2, resolved_at: "2026-12-12T10:20:00Z", resolution_reason: "他人已處理" }, v3],
+    conflict_pending: true,
+  }));
+  assert.equal(
+    field("選擇操作").value, "",
+    "once v2 is no longer pending, the stale pin on it must force reselection instead of silently resolving v3 with v2's reason",
+  );
+  assert.equal(field("操作原因").value, draftReason, "the typed reason itself is still kept for the operator to reuse");
+});
+
+test("a 409 action-unavailable failure (not just 412) triggers the same reload-and-reconfirm recovery", async (t) => {
+  const { render } = await mount(t);
+  const { api, take } = source();
+  await render(api);
+  const [initial] = take();
+  await initial.succeed(baseCase({ allowed_actions: ["take"] }));
+  await choose(field("選擇操作"), "take");
+  await type(field("操作原因"), "409 重讀測試");
+  await click("確認送出");
+  const [attempt] = take();
+  await attempt.problem(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。");
+  const [reget] = take();
+  await reget.succeed(baseCase({ version: 2, state: "opened", allowed_actions: ["supplement"] }));
+  assert.match(page(), /案件已從 v1 更新到 v2/, "a 409 must reload and show the same compare-versions recovery as a 412");
+});
+
+test("an unknown source-authority 503 also offers a plain refresh that re-reads the case without resending", async (t) => {
+  const { render } = await mount(t);
+  const { api, take } = source();
+  await render(api);
+  const [initial] = take();
+  await initial.succeed(baseCase({ allowed_actions: ["supplement"] }));
+  await choose(field("選擇操作"), "supplement");
+  await type(field("操作原因"), "合成補研理由");
+  await click("確認送出");
+  const [attempt] = take();
+  await attempt.problem(503, "DECISION_SOURCE_QUERY_UNKNOWN", "會員來源目前無法查核，請稍後重試。", { retryable: true });
+  await click("查看原筆目前狀態");
+  const [refresh] = take();
+  assert.equal(refresh.url, `/api/v1/decision-cases/${uid(4)}`);
+  await refresh.succeed(baseCase({ allowed_actions: ["supplement"] }));
+});

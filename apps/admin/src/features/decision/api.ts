@@ -49,9 +49,13 @@ export type CaseSummary = {
 
 type Conflict = {
   payload_sha256: string; received_at: string; resolved_at: string | null; resolution_reason: string | null;
-  query_state: "not_found" | "confirmed" | null; source_time: string | null;
+  query_state: "not_found" | "confirmed" | null; source_time: string | null; queried_at: string | null;
 };
-type SourceQuarantine = Omit<Conflict, "query_state"> & {
+// The backend's source_quarantine rows (intake-time isolation) never carry a
+// resolution_reason or query_state -- those only exist on a case's own
+// conflicts, resolved through retain_original, not through this read-only
+// receipt list.
+type SourceQuarantine = Omit<Conflict, "query_state" | "resolution_reason" | "queried_at"> & {
   event_id: string; reason_code: string; correlation_id: string;
 };
 export type SourceBlock = {

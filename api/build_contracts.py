@@ -1018,10 +1018,12 @@ S['DecisionActionCode'] = enum('take','request_evidence','return_to_source','reo
 S['DecisionDirection'] = enum('entry','increase','decrease','exit','rebalance')
 DECISION_ROLE = enum('pantheon_adapter','analyst','research_supervisor')
 DECISION_CODE = {'type':'string','pattern':r'^[A-Za-z0-9._:-]{1,100}$'}
-# A source-authority condition is always one of these four; EXPIRED/INACTIVE share
-# the member-binding check but are distinct recoverable terminal reasons (UX5-DECISION-DEV).
-DECISION_MEMBER_REASON = enum('DECISION_MEMBER_BINDING_MISSING','DECISION_MEMBER_BINDING_MISMATCH',
-    'DECISION_MEMBER_BINDING_INACTIVE','DECISION_MEMBER_BINDING_EXPIRED')
+# A source-authority condition for an already-received case; EXPIRED/INACTIVE/
+# MISSING share the member-binding check but are distinct recoverable terminal
+# reasons, and WITHDRAWN covers a model/pool removed from the source registry
+# (UX5-DECISION-DEV).
+DECISION_SOURCE_REASON = enum('DECISION_MEMBER_BINDING_MISSING','DECISION_MEMBER_BINDING_MISMATCH',
+    'DECISION_MEMBER_BINDING_INACTIVE','DECISION_MEMBER_BINDING_EXPIRED','DECISION_SOURCE_WITHDRAWN')
 add('DecisionPortfolioRef',{'kind':DECISION_KIND,'portfolio_ref':DECISION_CODE,'agent_ref':DECISION_CODE,
     'owner_ref':DECISION_CODE,'pool_ref':nullable(DECISION_CODE),'agent_ref_version':DECISION_CODE},
     ['kind','portfolio_ref','agent_ref','owner_ref','pool_ref'])
@@ -1042,8 +1044,8 @@ add('DecisionFormalResearch',{'report_id':U,'report_version_id':U,'publication_i
     'version_number':POS,'report_content_sha256':SHA,'signed_at':T,'published_at':T})
 add('DecisionConflict',{'payload_sha256':SHA,'event_version':POS,'received_at':T,'resolved_at':nullable(T),
     'resolution_reason':nullable(string(maxlen=1000)),'query_state':nullable(enum('not_found','confirmed')),
-    'source_time':nullable(T)},
-    d='query_state 僅在已對此版本執行明示來源核驗後填入；null 代表尚未查核或查核結果未知，不得以人工理由代替。')
+    'source_time':nullable(T),'queried_at':nullable(T)},
+    d='query_state 僅在已對此版本執行明示來源核驗後填入；null 代表尚未查核或查核結果未知，不得以人工理由代替。queried_at 記錄最近一次實際向來源查核的時間，與 query_state 是否改變無關。')
 add('DecisionTimelineEntry',{'action':enum('receive','quarantine','take','request_evidence','return_to_source',
     'reopen','retain_original','link_research','supplement','assign_research'),'actor_id':U,'actor_role':DECISION_ROLE,
     'next_role':nullable(DECISION_ROLE),'reason':nullable(string(maxlen=1000)),'recorded_at':T,'correlation_id':U})
@@ -1056,9 +1058,9 @@ add('DecisionCaseSummary',{'id':U,'event_id':U,'portfolio':ref('DecisionPortfoli
     'primary_change':ref('DecisionHoldingChange'),'linked_report_version_id':nullable(U)})
 add('DecisionMemberBinding',{'member_id':U,'customer_id':U,'approved_agent_ref':DECISION_CODE,'approved_agent_version':DECISION_CODE,
     'authorization_id':U,'authorization_version':POS,'profile_id':U,'profile_version':POS,'entitlement_id':U,'entitlement_version':POS})
-add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':DECISION_MEMBER_REASON,
+add('DecisionSourceQuarantine',{'event_id':U,'payload_sha256':SHA,'reason_code':DECISION_SOURCE_REASON,
     'received_at':T,'resolved_at':nullable(T),'correlation_id':U,'source_time':nullable(T)})
-add('DecisionSourceBlock',{'reason_code':DECISION_MEMBER_REASON,'source_time':nullable(T),'blocked_at':T,'resolved_at':nullable(T)},
+add('DecisionSourceBlock',{'reason_code':DECISION_SOURCE_REASON,'source_time':nullable(T),'blocked_at':T,'resolved_at':nullable(T)},
     d='既有案件在接案後才被來源權威判定過期或撤銷時的終態證據，獨立於新事件入件的 source_quarantine。')
 add('DecisionInboxPage',{'items':arr(ref('DecisionCaseSummary'),0,200),'next_after_id':nullable(U),
     'source_quarantine':arr(ref('DecisionSourceQuarantine'),0,50),'counts':obj({state:{'type':'integer','minimum':0} for state in ('pending','needs_evidence','returned','quarantined')})})

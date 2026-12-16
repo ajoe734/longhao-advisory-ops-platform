@@ -71,7 +71,14 @@ def test_bound_intake(tenant, monkeypatch, change):
     assert private.get_binding(s, ref) is None
     rejected("MISSING")
     blocked = action(s.client, opened, "supplement")
-    assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_CHANGED"
+    # UX5-DECISION-DEV (Codex reopen round 2, finding 3): a live re-check that
+    # finds the binding entirely gone, not merely mismatched, is a distinct,
+    # persisted terminal condition -- not the generic CHANGED signal that
+    # left the case looking untouched.
+    assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
+    persisted = s.client.get(path, headers=identity()).json()
+    assert persisted["source_block"]["reason_code"] == "DECISION_MEMBER_BINDING_MISSING"
+    assert persisted["source_block"]["resolved_at"] is None
 
 
 def publish_and_check(s, record, service_code, recipient, other):

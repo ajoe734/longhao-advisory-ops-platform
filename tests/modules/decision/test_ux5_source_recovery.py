@@ -31,6 +31,7 @@ from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 import sys
+from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[3]
 for entry in (str(ROOT / "apps" / "api" / "src"), str(ROOT)):
@@ -218,6 +219,10 @@ def test_existing_case_resend_unknown_query_persists_block_until_explicitly_veri
     blocked = post_event(client, conflicting, key="existing-case-unknown")
     assert blocked.status_code == 503
     assert blocked.json()["code"] == "DECISION_SOURCE_QUERY_UNKNOWN"
+    assert blocked.json()["retryable"] is True, (
+        "Codex reopen finding 1: an existing case's resent-version query-unknown "
+        "must be retryable, not silently default to false"
+    )
 
     after_block = client.get(case_url, headers=identity("research-supervisor")).json()
     assert after_block["conflict_pending"] is True, "a persisted block must survive past the failed request"
@@ -396,3 +401,426 @@ def test_formal_entry_point_denies_wrong_role_and_recovers_after_stale_version_a
     recovered = action(client, refreshed, "supplement", key="recover-unknown-query")
     assert recovered.status_code == 200 and recovered.json()["review_case_id"]
     assert client.get(case_url, headers=identity()).json()["id"] == case_id
+
+
+# --- Codex second-round reopen findings (candidate_generation 2aaa64d9...) ---
+
+
+def test_retain_original_version_bumps_and_audits_each_query_state_change_not_just_resolution(platform, monkeypatch):
+    """Codex reopen round 2, finding 1: a query_state transition (null ->
+    confirmed on a resend, or confirmed -> null on a second timeout) is itself
+    a persisted state change with its own version and audit/outbox/timeline
+    entry -- not an invisible mutation the next GET's ETag never reflects.
+    """
+    client, _world = platform
+    event = event_from(client, "member")
+    accepted = post_event(client, event, key="query-state-version")
+    case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+    conflict = post_event(client, {**event, "event_version": 2, "rationale": "異內容"}, key="query-state-version")
+    assert conflict.status_code == 409
+    baseline = client.get(case_url, headers=identity("research-supervisor")).json()
+
+    # The source can answer again: query_state flips null -> confirmed, which
+    # must itself bump the case version (and be reflected on the next GET).
+    resend = post_event(client, {**event, "event_version": 2, "rationale": "異內容"}, key="query-state-version")
+    assert resend.status_code == 409
+    after_confirm = client.get(case_url, headers=identity("research-supervisor")).json()
+    confirm_row = next(r for r in after_confirm["conflicts"] if r["event_version"] == 2)
+    assert confirm_row["query_state"] == "confirmed"
+    assert after_confirm["version"] > baseline["version"], "a query_state change must itself bump the case version"
+
+    # Resolving it now hits a timeout: query_state flips confirmed -> null,
+    # itself another persisted, retryable change -- not a silent no-op. The
+    # live re-check that gates retain_original itself (check_current_source)
+    # answers normally (1st lookup call); only the conflict's own
+    # re-verification inside retain_original (2nd call) times out.
+    real_lookup = SyntheticMemberPortfolioLookup.lookup
+    calls: list[int] = []
+
+    def fail_second_call(self, tenant_id, portfolio_ref):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("synthetic source authority unavailable (explicit adapter-gap fake)")
+        return real_lookup(self, tenant_id, portfolio_ref)
+
+    monkeypatch.setattr(SyntheticMemberPortfolioLookup, "lookup", fail_second_call)
+    pending = client.get(case_url, headers=identity("research-supervisor"))
+    attempt = action(
+        client, pending, "retain_original", actor="research-supervisor",
+        reason="重新核對時逾時", target_payload_sha256=confirm_row["payload_sha256"],
+    )
+    assert attempt.status_code == 503 and attempt.json()["code"] == "DECISION_SOURCE_QUERY_UNKNOWN"
+    assert attempt.json()["retryable"] is True
+    after_timeout = client.get(case_url, headers=identity("research-supervisor")).json()
+    reset_row = next(r for r in after_timeout["conflicts"] if r["event_version"] == 2)
+    assert reset_row["query_state"] is None
+    assert reset_row["queried_at"], "every real query attempt must record when it happened"
+    assert after_timeout["version"] > after_confirm["version"], "reverting query_state is itself a persisted change"
+
+
+def test_retain_original_ambiguous_target_failure_does_not_incidentally_clear_a_source_block(platform, monkeypatch):
+    """Codex reopen round 2, finding 1: the live source-authority recheck must
+    not resolve case.source_block as a side effect when the requested action
+    then fails its own validation (an ambiguous target among several pending
+    conflicts) -- validate the instruction first; a failure must not
+    incidentally clear an unrelated block.
+    """
+    client, _world = platform
+    event = event_from(client, "member")
+    event["decided_at"] = wire_time(utc_now() - timedelta(minutes=5))
+    accepted = post_event(client, event, key="ambiguous-target-block")
+    case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+    first = post_event(client, {**event, "event_version": 2, "rationale": "第一版異內容"}, key="ambiguous-target-block")
+    assert first.status_code == 409
+    second = post_event(client, {**event, "event_version": 3, "rationale": "第二版異內容"}, key="ambiguous-target-block")
+    assert second.status_code == 409
+
+    real_lookup = SyntheticMemberPortfolioLookup.lookup
+    expiry = utc_now() - timedelta(minutes=1)
+
+    def expired(self, tenant_id, portfolio_ref):
+        binding = real_lookup(self, tenant_id, portfolio_ref)
+        return replace(binding, effective_until=expiry) if binding else None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SyntheticMemberPortfolioLookup, "lookup", expired)
+        blocked = action(
+            client, client.get(case_url, headers=identity("research-supervisor")), "retain_original",
+            actor="research-supervisor", reason="先確認過期",
+        )
+        assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_EXPIRED"
+
+        # The binding answers normally again, so the live recheck would allow
+        # clearing the block -- but the action itself is ambiguous and must
+        # fail first, before that clearing ever happens.
+        patch.setattr(SyntheticMemberPortfolioLookup, "lookup", real_lookup)
+        ambiguous = action(
+            client, client.get(case_url, headers=identity("research-supervisor")), "retain_original",
+            actor="research-supervisor", reason="這個理由不該一次解除兩筆衝突",
+        )
+        assert ambiguous.status_code == 422 and ambiguous.json()["code"] == "DECISION_CONFLICT_TARGET_REQUIRED"
+
+    after = client.get(case_url, headers=identity("research-supervisor")).json()
+    assert after["source_block"]["resolved_at"] is None, "a failed retain_original must not clear an unrelated source_block"
+    assert after["conflict_pending"] is True
+
+
+def test_query_conflict_source_rejects_fabricated_evidence_and_cross_kind_resend(platform):
+    """Codex reopen round 2, finding 2: resolving an isolated conflicting
+    version always re-runs the same source/evidence checks a fresh submission
+    would face; fabricated evidence or a resend that no longer even claims
+    this case's own source identity must never be "confirmed" merely for
+    being syntactically well-formed.
+    """
+    client, _world = platform
+    event = event_from(client, "model")
+    accepted = post_event(client, event, key="fabricated-evidence")
+    case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+
+    fabricated_evidence = [{"asset_id": str(uuid4()), "sha256": "b" * 64}]
+    first = post_event(
+        client, {**event, "event_version": 2, "rationale": "第一版異內容", "evidence": fabricated_evidence},
+        key="fabricated-evidence",
+    )
+    assert first.status_code == 409 and first.json()["code"] == "DECISION_HASH_CONFLICT"
+
+    pending = client.get(case_url, headers=identity("research-supervisor"))
+    by_version = {row["event_version"]: row for row in pending.json()["conflicts"]}
+    resolved = action(
+        client, pending, "retain_original", actor="research-supervisor",
+        reason="證據無法核對，不予採用", target_payload_sha256=by_version[2]["payload_sha256"],
+    )
+    assert resolved.status_code == 200
+    by_version_after = {row["event_version"]: row for row in resolved.json()["conflicts"]}
+    assert by_version_after[2]["query_state"] == "not_found", "fabricated evidence must never be confirmed"
+    assert by_version_after[2]["resolved_at"]
+
+    # A resend that claims a different source kind for the same event_id can
+    # never be the authority's own record of this (model) case either.
+    member_portfolio = event_from(client, "member")["portfolio"]
+    cross_kind = post_event(
+        client, {**event, "event_version": 3, "portfolio": member_portfolio, "rationale": "換成會員來源"},
+        key="fabricated-evidence",
+    )
+    assert cross_kind.status_code == 409
+    pending2 = client.get(case_url, headers=identity("research-supervisor"))
+    by_version2 = {row["event_version"]: row for row in pending2.json()["conflicts"]}
+    resolved2 = action(
+        client, pending2, "retain_original", actor="research-supervisor",
+        reason="來源身分已不符原案", target_payload_sha256=by_version2[3]["payload_sha256"],
+    )
+    assert resolved2.status_code == 200
+    by_version_after2 = {row["event_version"]: row for row in resolved2.json()["conflicts"]}
+    assert by_version_after2[3]["query_state"] == "not_found"
+
+
+def test_query_conflict_source_rejects_a_second_digest_claiming_an_already_confirmed_version(platform):
+    """Codex reopen round 2, finding 2: at most one payload may hold a given
+    event_version; a second, differently-hashed claim for a version the
+    authority already confirmed can never also be confirmed.
+    """
+    client, _world = platform
+    event = event_from(client, "model")
+    accepted = post_event(client, event, key="version-collision")
+    case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+
+    first = post_event(client, {**event, "event_version": 2, "rationale": "v2 第一種內容"}, key="version-collision")
+    assert first.status_code == 409
+    pending = client.get(case_url, headers=identity("research-supervisor"))
+    by_hash = {row["event_version"]: row["payload_sha256"] for row in pending.json()["conflicts"]}
+    resolved = action(
+        client, pending, "retain_original", actor="research-supervisor",
+        reason="已核對，確認此版本", target_payload_sha256=by_hash[2],
+    )
+    assert resolved.status_code == 200
+    confirmed_row = next(r for r in resolved.json()["conflicts"] if r["event_version"] == 2)
+    assert confirmed_row["query_state"] == "confirmed"
+
+    second = post_event(client, {**event, "event_version": 2, "rationale": "v2 第二種不同內容"}, key="version-collision")
+    assert second.status_code == 409
+    pending2 = client.get(case_url, headers=identity("research-supervisor"))
+    second_row = next(r for r in pending2.json()["conflicts"] if r["resolved_at"] is None)
+    attempt = action(
+        client, pending2, "retain_original", actor="research-supervisor",
+        reason="同版次不同內容，不應同時核驗通過", target_payload_sha256=second_row["payload_sha256"],
+    )
+    assert attempt.status_code == 200
+    second_after = next(r for r in attempt.json()["conflicts"] if r["payload_sha256"] == second_row["payload_sha256"])
+    assert second_after["query_state"] == "not_found", (
+        "a second payload claiming an already-confirmed version must not also be confirmed"
+    )
+
+
+def test_member_binding_missing_on_recheck_is_a_persisted_distinct_terminal_state(platform, monkeypatch):
+    """Codex reopen round 2, finding 3: when a live re-check finds the member
+    binding entirely gone (e.g. consent withdrawn, not merely mismatched),
+    that is a distinct, persisted terminal condition -- not a generic
+    DECISION_MEMBER_BINDING_CHANGED that rolls back and leaves the case
+    looking completely untouched.
+    """
+    client, _world = platform
+    event = event_from(client, "member")
+    received = post_event(client, event, key="binding-missing-recheck")
+    assert received.status_code == 202
+    case_url = f"{CASES}/{received.json()['decision_case_id']}"
+    record = client.get(case_url, headers=identity())
+
+    def withdrawn(self, tenant_id, portfolio_ref):
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SyntheticMemberPortfolioLookup, "lookup", withdrawn)
+        blocked = action(client, record, "take")
+        assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
+
+        persisted = client.get(case_url, headers=identity()).json()
+        assert persisted["state"] == "received", "the attempted action itself must not silently succeed"
+        assert persisted["source_block"]["reason_code"] == "DECISION_MEMBER_BINDING_MISSING"
+        assert persisted["source_block"]["resolved_at"] is None
+        assert persisted["version"] > record.json()["version"], "the block itself is a recorded version change"
+
+    recovered = action(client, client.get(case_url, headers=identity()), "take")
+    assert recovered.status_code == 200 and recovered.json()["state"] == "opened"
+    assert recovered.json()["source_block"]["resolved_at"]
+
+
+def test_model_source_withdrawn_from_registry_blocks_existing_case_actions(platform):
+    """Codex reopen round 2, finding 3: a model/pool withdrawn from the source
+    registry must also stop dispatch on an already-received case -- not just
+    reject a brand new event with 403 while existing take/supplement keep
+    succeeding unboundedly.
+    """
+    client, world = platform
+    intake = world.service("M05", "delivery_decisions").intake
+    event = event_from(client, "model")
+    received = post_event(client, event, key="model-withdrawn")
+    assert received.status_code == 202
+    case_url = f"{CASES}/{received.json()['decision_case_id']}"
+    record = client.get(case_url, headers=identity())
+    source_key = (world.tenant_id, event["portfolio"]["portfolio_ref"])
+    removed = intake._sources.pop(source_key)
+    try:
+        new_event = {**event, "event_id": str(uuid4())}
+        assert post_event(client, new_event, key="model-withdrawn-new").status_code == 403
+
+        blocked = action(client, record, "take")
+        assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_SOURCE_WITHDRAWN"
+        persisted = client.get(case_url, headers=identity()).json()
+        assert persisted["state"] == "received"
+        assert persisted["source_block"]["reason_code"] == "DECISION_SOURCE_WITHDRAWN"
+        assert persisted["source_block"]["source_time"] is None, "no authority timestamp exists for a withdrawn registration"
+    finally:
+        intake._sources[source_key] = removed
+
+    recovered = action(client, client.get(case_url, headers=identity()), "take")
+    assert recovered.status_code == 200 and recovered.json()["state"] == "opened"
+
+
+def test_source_block_reason_refreshes_when_the_live_condition_changes(platform, monkeypatch):
+    """Codex reopen round 2, finding 3: a persisted source_block must reflect
+    the most recently confirmed reason, not freeze at whichever reason was
+    first detected, when the authority's own answer changes between checks
+    (expired, then separately deactivated).
+    """
+    client, _world = platform
+    event = event_from(client, "member")
+    event["decided_at"] = wire_time(utc_now() - timedelta(minutes=5))
+    received = post_event(client, event, key="reason-refresh")
+    assert received.status_code == 202
+    case_url = f"{CASES}/{received.json()['decision_case_id']}"
+    record = client.get(case_url, headers=identity())
+
+    real_lookup = SyntheticMemberPortfolioLookup.lookup
+    expiry = utc_now() - timedelta(minutes=1)
+
+    def expired(self, tenant_id, portfolio_ref):
+        binding = real_lookup(self, tenant_id, portfolio_ref)
+        return replace(binding, effective_until=expiry) if binding else None
+
+    def inactive(self, tenant_id, portfolio_ref):
+        binding = real_lookup(self, tenant_id, portfolio_ref)
+        return replace(binding, entitlement_active=False) if binding else None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(SyntheticMemberPortfolioLookup, "lookup", expired)
+        first = action(client, record, "take")
+        assert first.status_code == 409 and first.json()["code"] == "DECISION_MEMBER_BINDING_EXPIRED"
+        first_persisted = client.get(case_url, headers=identity()).json()
+        assert first_persisted["source_block"]["reason_code"] == "DECISION_MEMBER_BINDING_EXPIRED"
+
+        patch.setattr(SyntheticMemberPortfolioLookup, "lookup", inactive)
+        second = action(client, client.get(case_url, headers=identity()), "take")
+        assert second.status_code == 409 and second.json()["code"] == "DECISION_MEMBER_BINDING_INACTIVE"
+        second_persisted = client.get(case_url, headers=identity()).json()
+        assert second_persisted["source_block"]["reason_code"] == "DECISION_MEMBER_BINDING_INACTIVE", (
+            "the persisted block must track the latest confirmed reason, not freeze on the first"
+        )
+        assert second_persisted["version"] > first_persisted["version"]
+
+
+def test_legacy_conflict_row_missing_content_does_not_crash_and_recovers_on_resend(platform):
+    """Codex reopen round 2, finding 4: a conflict row persisted before
+    `event`/`queried_at` existed (the base four columns only) must never
+    crash retain_original with a 500 -- it stays a recoverable pending state,
+    and resending the same digest restores the content needed to resolve it.
+    """
+    client, world = platform
+    event = event_from(client, "model")
+    accepted = post_event(client, event, key="legacy-conflict-row")
+    case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+    conflict = post_event(client, {**event, "event_version": 2, "rationale": "異內容"}, key="legacy-conflict-row")
+    assert conflict.status_code == 409
+    case_id = accepted.json()["decision_case_id"]
+
+    repository = world.service("M05", "delivery_decisions").repository
+
+    def downgrade(store):
+        case = store.cases[case_id]
+        ((digest, row),) = case.conflicts.items()
+        case.conflicts[digest] = {
+            "payload_sha256": row["payload_sha256"], "event_version": row["event_version"],
+            "received_at": row["received_at"], "resolved_at": row["resolved_at"],
+        }
+        return None
+
+    repository.atomic(downgrade)
+
+    pending = client.get(case_url, headers=identity("research-supervisor"))
+    assert pending.status_code == 200
+    (row,) = pending.json()["conflicts"]
+    assert row["resolution_reason"] is None and row["query_state"] is None and row["queried_at"] is None
+
+    stuck = action(client, pending, "retain_original", actor="research-supervisor", reason="理應待查，不應拋 500")
+    assert stuck.status_code == 503 and stuck.json()["code"] == "DECISION_CONFLICT_CONTENT_MISSING"
+    assert stuck.json()["retryable"] is True
+
+    restored = post_event(client, {**event, "event_version": 2, "rationale": "異內容"}, key="legacy-conflict-row")
+    assert restored.status_code == 409
+    recovered_pending = client.get(case_url, headers=identity("research-supervisor"))
+    resolved = action(
+        client, recovered_pending, "retain_original", actor="research-supervisor",
+        reason="內容已補回，核對後維持原版",
+    )
+    assert resolved.status_code == 200 and not resolved.json()["conflict_pending"]
+
+
+def test_replayed_action_receipt_missing_source_block_is_backfilled(platform):
+    """Codex reopen round 2, finding 4: replaying an action receipt persisted
+    before `source_block` existed must still satisfy the current closed
+    response contract -- backfilled, not simply omitted.
+    """
+    client, world = platform
+    event = event_from(client, "model")
+    accepted = post_event(client, event, key="legacy-receipt-replay")
+    case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+    record = client.get(case_url, headers=identity())
+    taken = action(client, record, "take", key="legacy-receipt-take")
+    assert taken.status_code == 200
+
+    repository = world.service("M05", "delivery_decisions").repository
+
+    def downgrade(store):
+        for receipt_key, (fingerprint, value) in list(store.receipts.items()):
+            if receipt_key[2] == "legacy-receipt-take":
+                value.pop("source_block", None)
+                store.receipts[receipt_key] = (fingerprint, value)
+        return None
+
+    repository.atomic(downgrade)
+
+    replayed = action(client, record, "take", key="legacy-receipt-take")
+    assert replayed.status_code == 200
+    assert replayed.json()["source_block"] is None
+
+
+def test_responses_satisfy_the_closed_decision_case_and_page_contracts(platform):
+    """Codex reopen round 2, finding 4: http.py only validates the two
+    REQUEST schemas; this closes the gap experimentally by validating actual
+    GET/act/List responses -- including the new queried_at field and a
+    model-source withdrawal reason -- against the regenerated closed
+    contract (api/openapi.yaml, built from api/build_contracts.py).
+    """
+    import yaml
+    from jsonschema import Draft202012Validator, FormatChecker
+
+    from longhao_platform.contracts import ROOT
+
+    with (ROOT / "api/openapi.yaml").open(encoding="utf-8") as file:
+        schemas = yaml.safe_load(file)["components"]["schemas"]
+    validators = {
+        name: Draft202012Validator(
+            {"$ref": f"#/components/schemas/{name}", "components": {"schemas": schemas}},
+            format_checker=FormatChecker(),
+        )
+        for name in ("DecisionCase", "DecisionInboxPage")
+    }
+
+    client, world = platform
+    event = event_from(client, "model")
+    accepted = post_event(client, event, key="contract-regression")
+    case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
+    conflict = post_event(client, {**event, "event_version": 2, "rationale": "異內容"}, key="contract-regression")
+    assert conflict.status_code == 409
+    detail = client.get(case_url, headers=identity("research-supervisor")).json()
+    assert list(validators["DecisionCase"].iter_errors(detail)) == []
+
+    page = client.get(CASES, params={"portfolio_kind": "model"}, headers=identity("research-supervisor")).json()
+    assert list(validators["DecisionInboxPage"].iter_errors(page)) == []
+
+    # A separate, conflict-free case for the withdrawal reason -- `case_url`
+    # above is permanently conflict_pending and only retain_original stays
+    # available on it, which is not what this withdrawal check exercises.
+    intake = world.service("M05", "delivery_decisions").intake
+    other_event = {**event, "event_id": str(uuid4())}
+    other_accepted = post_event(client, other_event, key="contract-regression-withdrawn")
+    other_case_url = f"{CASES}/{other_accepted.json()['decision_case_id']}"
+    source_key = (world.tenant_id, event["portfolio"]["portfolio_ref"])
+    removed = intake._sources.pop(source_key)
+    try:
+        record = client.get(other_case_url, headers=identity())
+        blocked = action(client, record, "take")
+        assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_SOURCE_WITHDRAWN"
+    finally:
+        intake._sources[source_key] = removed
+    withdrawn_detail = client.get(other_case_url, headers=identity()).json()
+    assert list(validators["DecisionCase"].iter_errors(withdrawn_detail)) == []

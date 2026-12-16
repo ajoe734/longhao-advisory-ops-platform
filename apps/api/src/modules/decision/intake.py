@@ -150,21 +150,35 @@ class DecisionIntake:
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
 
-    # A validity window that has simply elapsed, or an authorization/entitlement
-    # explicitly suspended, are recoverable terminal conditions distinct enough
-    # to persist on an already-received case; custody loss or a scope mismatch
-    # stay collapsed into the existing DECISION_MEMBER_BINDING_CHANGED signal.
-    _DISTINCT_TERMINAL_CODES = frozenset({"DECISION_MEMBER_BINDING_EXPIRED", "DECISION_MEMBER_BINDING_INACTIVE"})
+    # A validity window that has simply elapsed, an authorization/entitlement
+    # explicitly suspended, consent withdrawn entirely (lookup confirms no
+    # binding at all, not merely "cannot answer"), or a model/pool withdrawn
+    # from the registry are recoverable terminal conditions distinct enough to
+    # persist on an already-received case; only an actual custody/version
+    # mismatch stays collapsed into the generic DECISION_MEMBER_BINDING_CHANGED
+    # signal, since that one carries no single authoritative "this is why" code.
+    _DISTINCT_TERMINAL_CODES = frozenset({
+        "DECISION_MEMBER_BINDING_EXPIRED", "DECISION_MEMBER_BINDING_INACTIVE",
+        "DECISION_MEMBER_BINDING_MISSING", "DECISION_SOURCE_WITHDRAWN",
+    })
 
-    def check_current_member(
+    def check_current_source(
         self, source: PortfolioSource, event: dict[str, Any], now: datetime,
     ) -> MemberSourceQuarantined | None:
-        """Like verify_current_member, but for an expiry or explicit deactivation
-        returns the specific source-authority condition instead of collapsing it
-        into DECISION_MEMBER_BINDING_CHANGED, so a caller holding an
-        already-received case can persist the distinct reason and the
-        authority's own timestamp rather than only raising an ephemeral error.
+        """Like verify_current_member, but for an expiry, explicit deactivation,
+        withdrawn consent or a withdrawn model/pool registration, returns the
+        specific source-authority condition instead of collapsing it into
+        DECISION_MEMBER_BINDING_CHANGED (or, for a model source, succeeding
+        unconditionally), so a caller holding an already-received case can
+        persist the distinct reason and the authority's own timestamp rather
+        than only raising an ephemeral error or never re-checking at all.
         """
+        if source.kind == "model":
+            if (source.tenant_id, source.portfolio_ref) not in self._sources:
+                # No authority timestamp exists for a withdrawn registration;
+                # leave source_time unset rather than guessing one.
+                return MemberSourceQuarantined("DECISION_SOURCE_WITHDRAWN", "來源組合已自登錄移除，事件已隔離。")
+            return None
         if source.member_binding is None:
             return None
         try:
@@ -182,20 +196,45 @@ class DecisionIntake:
 
     def query_conflict_source(
         self, source: PortfolioSource, conflicting_event: dict[str, Any], now: datetime,
+        known_versions: list[tuple[int, str]],
     ) -> tuple[str, datetime | None]:
-        """Explicitly re-verify ONE isolated conflicting version's own claim
-        against the source authority (the same fake adapter a real lookup/evidence
-        call would use), distinguishing an authority that still cannot answer from
-        one that has definitively confirmed or rejected this exact version.
+        """Explicitly re-verify ONE isolated conflicting version against the
+        source authority: the same identity check a fresh ingest would run
+        (kind, portfolio/agent/owner reference and, for a member source, the
+        live binding), PLUS the same content checks (time ordering, rationale,
+        holdings direction and evidence existence) that a brand new submission
+        must also pass -- a candidate whose evidence cannot be verified, or
+        whose claimed source identity no longer matches this case's own, is
+        never "confirmed" merely for being internally well-formed.
+
+        `known_versions` are (event_version, payload_sha256) pairs already
+        established for this case (the original event, plus any other
+        conflict already resolved as confirmed); a second, differently-hashed
+        claim for the SAME version the authority already confirmed can never
+        also be confirmed -- at most one payload may hold a given version.
 
         Returns ('unknown' | 'not_found' | 'confirmed', source_time).
         """
+        claimed = conflicting_event["portfolio"]
+        if claimed["kind"] != source.kind or claimed["portfolio_ref"] != source.portfolio_ref:
+            # A resend that no longer even claims this case's own source
+            # identity can never be the authority's record of this case.
+            return "not_found", None
+        version, digest = conflicting_event["event_version"], conflicting_event["payload_sha256"]
+        if any(known_version == version and known_digest != digest for known_version, known_digest in known_versions):
+            return "not_found", None
         try:
-            self.verify_source(source.tenant_id, source.integration_actor_id, conflicting_event, now)
+            verified = self.verify_source(source.tenant_id, source.integration_actor_id, conflicting_event, now)
         except SourceAuthorityUnknown:
             return "unknown", None
         except MemberSourceQuarantined as exc:
             return "not_found", exc.source_time
+        except PlatformError:
+            return "not_found", None
+        try:
+            self.validate_new(verified, conflicting_event, now)
+        except SourceAuthorityUnknown:
+            return "unknown", None
         except PlatformError:
             return "not_found", None
         return "confirmed", None
