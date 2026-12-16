@@ -43,9 +43,9 @@ function tab(t) {
     read(id, actor) {
       if (!actor) return problem(401, "authentication_required");
       return Response.json({
-      id, report_id: report, tenant_id: actor === "other-tenant" ? otherTenant : tenant, version: 4, state: "ready_to_sign",
-      allowed_actions: ["request_analyst_signature"], report_content_sha256: body.report_content_sha256,
-      bundle_manifest_sha256: body.bundle_manifest_sha256, required_review_ids: body.required_review_ids, ...this.row,
+        id, report_id: report, tenant_id: actor === "other-tenant" ? otherTenant : tenant, version: 4, state: "ready_to_sign",
+        allowed_actions: ["request_analyst_signature"], report_content_sha256: body.report_content_sha256,
+        bundle_manifest_sha256: body.bundle_manifest_sha256, required_review_ids: body.required_review_ids, ...this.row,
       }, { headers: { ETag: '"' + (this.row.version ?? 4) + '"' } });
     },
     lookup(path, actor) {
@@ -222,7 +222,7 @@ test("no receipt, unauthorized lookup, ambiguous or mismatched evidence never un
   await assert.rejects(recover(), unknown); // same version cannot prove acceptance
   provider.row = { version: 5, report_content_sha256: "c".repeat(64) };
   await assert.rejects(recover(), unknown);
-  provider.row = { version: 5 };
+  provider.row = { version: 5, state: "signature_pending" };
   const lookup = provider.lookup;
   provider.lookup = () => problem(403, "revoked");
   await assert.rejects(recover(), /合成拒絕/);
@@ -235,7 +235,8 @@ test("no receipt, unauthorized lookup, ambiguous or mismatched evidence never un
   }
   provider.page = {};
   for (const detail of [{ related_id: crypto.randomUUID() }, { correlation_id: crypto.randomUUID() },
-    { state: "failed", domain_state: "pending" }, { version: 2 }]) {
+    { state: "failed", domain_state: "pending" }, { version: 2 },
+    { state: "succeeded", domain_state: "verified" }, { state: "failed", domain_state: "failed" }]) {
     provider.detail = detail;
     await assert.rejects(recover(), unknown);
   }
@@ -283,13 +284,30 @@ test("timeouts, dependency errors and invalid receipts leave the original locked
   for (const response of [problem(503, "unavailable"), problem(408, "timeout"), problem(409, "idempotency_conflict"),
     new Response("not JSON", { status: 422 }), Response.json({}, { status: 202 }),
     accepted({ tenant_id: crypto.randomUUID() }), accepted({ subject_id: crypto.randomUUID() }),
-    accepted({ purpose: "customer_application" }), accepted({}, "missing")]) {
+    accepted({ purpose: "customer_application" }), accepted({}, "missing"),
+    accepted({ provider_session_ref: null }), problem(422, { invalid: true })]) {
     const { provider, reload } = tab(t);
     provider.post = () => response;
     await assert.rejects(send(reload().client()), unknown);
     await assert.rejects(send(reload().client()), unknown);
     assert.equal(provider.posts.length, 1);
   }
+});
+
+test("a delayed completion cannot release a different attempt", async t => {
+  const { provider, reload } = tab(t);
+  const { client, storage } = reload();
+  let replaced;
+  provider.post = () => {
+    const slot = storage.key(0);
+    replaced = JSON.stringify({ ...JSON.parse(storage.getItem(slot)), key: key(), correlation: crypto.randomUUID() });
+    storage.setItem(slot, replaced);
+    return accepted();
+  };
+  await assert.rejects(send(client()), /分頁/);
+  assert.equal(storage.getItem(storage.key(0)), replaced);
+  await assert.rejects(send(client()), unknown);
+  assert.equal(provider.posts.length, 1);
 });
 
 test("storage failures, corrupt envelopes and unauthorized or changed packages fail closed", async t => {
