@@ -60,7 +60,8 @@ function transport() {
     async close() {
       child.stdin.end();
       const code = await closed;
-      if (code) fail("HTTP bridge failed", code === 2 ? 2 : 4);
+      if (code === 2) fail("Python or platform dependency unavailable", 2);
+      if (code) fail("HTTP bridge failed");
     },
   };
 }
@@ -166,7 +167,7 @@ async function diagnose(window, script, http) {
     return step;
   }
 
-  const policies = {};
+  const policies = {}, versions = {};
   for (const side of mode === "--compare" ? ["A", "B"] : ["A"]) {
     const fields = {
       "政策代碼": "synthetic-uc15g", "生效起始": "2026-01-01T00:00", base_pool_rate: "0.10",
@@ -186,6 +187,7 @@ async function diagnose(window, script, http) {
     }, "draft ID on screen");
     aliases.set(id, side);
     policies[side] = id;
+    versions[side] = policy;
     report({ path: policyPath, status: wire.status, id, policy, rate: wire.body.base_pool_rate });
   }
 
@@ -201,7 +203,7 @@ async function diagnose(window, script, http) {
     const { lines, policy_id, live_payable, control_total, code } = body;
     const response = { status, code, policy_id, live_payable, control_total, lines, fields: Object.keys(body) };
     report({ scenario, side, change, path: previewPath, request, response, ...evidence });
-    check(request.policy_id === policies[side] && evidence.policy.mode === modes[side] &&
+    check(request.policy_id === policies[side] && evidence.policy.policy_sha256 === versions[side].policy_sha256 &&
       Object.entries(period).every(([key, value]) => request[key] === value) &&
       request.recognition_ids?.length === 0, "Unexpected preview inputs");
     if (Object.values(evidence.formal_delta).some(Boolean)) findings.add("formal_side_effect");
@@ -217,6 +219,19 @@ async function diagnose(window, script, http) {
       if (live_payable !== false) findings.add("payable_preview");
       check(lines.every(row => row.policy_id === policy_id) &&
         lines[0].rule_trace_codes.includes("decay:" + modes[side]), "Missing policy or intervention evidence");
+      const reads = evidence.provider_reads;
+      check(reads.eligible_recognitions.length === 1 && reads.eligible_recognitions[0].rows.length === lines.length &&
+        reads.cohort.length === lines.length && reads.assisted_conversion.length === lines.length,
+        "Incomplete provider observations");
+      for (const [i, row] of lines.entries()) {
+        const fact = reads.eligible_recognitions[0].rows[i];
+        const cohort = reads.cohort[i].value;
+        const conversion = reads.assisted_conversion[i].value;
+        check(row.recognition_id === fact.recognition_id && row.basis.amount === fact.eligible_untaxed_amount &&
+          row.customer_id === cohort.customer_id && row.marketing_attribution_id === cohort.marketing_attribution_id &&
+          row.salesperson_id === (conversion?.salesperson_id ?? null) &&
+          row.conversion_id === (conversion?.conversion_id ?? null), "Provider and response disagree");
+      }
     }
     return step;
   }
@@ -246,7 +261,72 @@ async function diagnose(window, script, http) {
     panel.querySelector("tbody th")?.textContent === line.recognition_id &&
     panel.querySelector("tbody tr")?.cells[4].textContent === line.sales_award.amount, "Single preview DOM mismatch");
   if (mode !== "--compare") return;
-  fail("Pair observations pending");
+  check(policies.A !== policies.B && versions.A.policy_version !== versions.B.policy_version &&
+    versions.A.policy_sha256 !== versions.B.policy_sha256, "Two distinct policy versions required");
+  if (!compareButton) findings.add("missing_comparison_action");
+
+  // Two separate submissions remain two separate submissions. Observe what the
+  // same mounted panel retains after each response, without changing its state.
+  async function pair(scenario, { first = "A", changes = {}, reverse = false } = {}) {
+    const second = first === "A" ? "B" : "A";
+    const old = await preview(scenario, first, changes[first]);
+    const screens = [];
+    if (!reverse) screens.push(await deliver(old));
+    const latest = await preview(scenario, second, changes[second]);
+    screens.push(await deliver(latest));
+    if (reverse) screens.push(await deliver(old));
+    const delivery = reverse ? [second, first] : [first, second];
+    const final = screens.at(-1);
+    report({ scenario, submitted: [first, second], delivery, screens });
+    check(final.selected === second, "Selected policy changed unexpectedly");
+    const failed = [old, latest].find(step => step.change === "timeout");
+    if (failed) {
+      if (final.shown.length && !final.timeout) findings.add("single_result_after_failure");
+      if (final.shown.length === 2) findings.add("pair_after_failure");
+    } else if (final.shown.length !== 2) {
+      findings.add("missing_side_by_side");
+    }
+    if (reverse && (final.shown.includes(first) || final.timeout !== screens[0].timeout)) {
+      findings.add("late_response_overwrite");
+    }
+    return [old.reply, latest.reply];
+  }
+
+  const [a, b] = await pair("stable");
+  const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+  check(same(a.evidence.provider_reads, b.evidence.provider_reads), "Unstable control inputs");
+  check(a.wire.body.lines[0].sales_award.amount !== b.wire.body.lines[0].sales_award.amount,
+    "Control sample does not distinguish the two policies");
+  // Neither a matching set of observations nor preview_id proves a common
+  // snapshot. Do not infer authority from an unknown future field either.
+  const candidates = [a, b].map(({ wire }) =>
+    [...Object.keys(wire.body), ...Object.keys(wire.headers)].filter(key => /basis|snapshot|comparison/i.test(key)));
+  report({ scenario: "stable", sameObservedInputs: true, productBasisFields: candidates });
+  if (candidates.some(keys => !keys.length)) findings.add("missing_product_basis_evidence");
+  else findings.add("unverified_product_basis_contract");
+
+  for (const side of ["A", "B"]) {
+    await pair("failed-" + side, { changes: { [side]: "timeout" } });
+    await pair("late-" + side, { first: side, reverse: true });
+    await pair("late-failure-" + side, { first: side, reverse: true, changes: { [side]: "timeout" } });
+  }
+
+  const [before, after] = await pair("attribution", { changes: { B: "reattribute" } });
+  const left = before.wire.body.lines[0], right = after.wire.body.lines[0];
+  const attributionChanged = left.marketing_attribution_id !== right.marketing_attribution_id &&
+    left.conversion_id !== right.conversion_id && left.salesperson_id !== right.salesperson_id;
+  check(same(before.evidence.provider_reads.eligible_recognitions, after.evidence.provider_reads.eligible_recognitions) &&
+    attributionChanged, "Isolated attribution change not observed");
+  findings.add("attribution_drift");
+
+  const [one, two] = await pair("revenue", { changes: { A: "restore", B: "add-revenue" } });
+  const original = one.wire.body.lines, expanded = two.wire.body.lines;
+  check(original.length === 1 && expanded.length === 2 &&
+    original[0].recognition_id === expanded[0].recognition_id && expanded[0].recognition_id !== expanded[1].recognition_id &&
+    same(one.evidence.provider_reads.cohort[0], two.evidence.provider_reads.cohort[0]) &&
+    same(one.evidence.provider_reads.assisted_conversion[0], two.evidence.provider_reads.assisted_conversion[0]),
+    "Isolated revenue addition not observed");
+  findings.add("revenue_set_drift");
 }
 
 async function run() {
