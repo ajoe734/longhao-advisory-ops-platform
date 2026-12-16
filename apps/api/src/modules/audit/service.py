@@ -8,7 +8,7 @@ from uuid import UUID, uuid5
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
-from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory, wire_time
+from .evidence import AUDITOR, OWNER, M14AuditEvidence, audit_schema, directory, wire_time
 from .population import CAPACITY, digest, lock_selection, select, selection_complete
 
 PLAN = "audit_plan"
@@ -46,6 +46,15 @@ def _item(records: list[dict], identifier: str, code: str) -> dict:
 
 def _new_id(cmd: Command) -> str:
     return str(uuid5(cmd.aggregate_id, f"{cmd.name}:{cmd.idempotency_key}"))
+
+
+def _validate_request(cmd: Command, schema: str) -> None:
+    # Registered commands also run without the HTTP request parser.
+    body = dict(cmd.payload)
+    if not audit_schema(schema).is_valid(body) or any(
+        isinstance(value, str) and not value.strip() for value in body.values()
+    ):
+        raise PlatformError(422, "AUDIT_INVALID_REQUEST")
 
 
 def _plan_visibility(record: dict, actor: Principal) -> None:
@@ -178,9 +187,12 @@ class AuditService:
     def _create(self, state, cmd: Command, actor: Principal) -> HandlerResult:
         if state is not None:
             raise PlatformError(409, "AUDIT_PLAN_EXISTS")
+        _validate_request(cmd, "AuditPlanRequest")
         body = dict(cmd.payload)
-        if set(body) != {"kind", "title", "objective", "period_start", "period_end", "scopes", "reviewer_id"}:
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        body["reviewer_id"] = str(UUID(body["reviewer_id"]))
+        body["scopes"] = [{**row, "aggregate_id": str(UUID(row["aggregate_id"]))} for row in body["scopes"]]
+        if len(body["scopes"]) != len({(row["aggregate_type"], row["aggregate_id"]) for row in body["scopes"]}):
+            raise PlatformError(422, "AUDIT_DUPLICATE_REFERENCE")
         if body["period_start"] >= body["period_end"]:
             raise PlatformError(422, "AUDIT_PERIOD_INVALID")
         if body["reviewer_id"] not in {row["id"] for row in directory(actor, owners=False)}:
@@ -198,8 +210,7 @@ class AuditService:
         self._reviewer(record, actor)
         if record["state"] != "draft":
             raise PlatformError(409, "AUDIT_STATE_CONFLICT")
-        if set(cmd.payload) != {"note"}:
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        _validate_request(cmd, "AuditReason")
         record.update(state="fieldwork", sampling_policy=deepcopy(self.sampling_policy), approval={
             "actor_id": str(actor.actor_id), "at": wire_time(), "scope_sha256": record["scope_sha256"],
             "note": cmd.payload["note"],
@@ -208,8 +219,7 @@ class AuditService:
 
     def _sample(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"fieldwork"})
-        if set(cmd.payload) != {"source_event_id", "selection_reason", "collection_minutes"}:
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        _validate_request(cmd, "AuditSamplingRequest")
         source_id = UUID(cmd.payload["source_event_id"])
         if any(sample["source"]["id"] == str(source_id) for sample in record["samples"]):
             raise PlatformError(409, "AUDIT_SAMPLE_EXISTS")
@@ -246,8 +256,7 @@ class AuditService:
 
     def _seal(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"fieldwork"})
-        if set(cmd.payload) != {"note"}:
-            raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+        _validate_request(cmd, "AuditReason")
         if not record["samples"]:
             raise PlatformError(409, "AUDIT_SAMPLE_REQUIRED")
         if not record.get("population"):

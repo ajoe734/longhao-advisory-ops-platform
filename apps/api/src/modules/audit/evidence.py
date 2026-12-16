@@ -54,11 +54,14 @@ def _observable(row: dict, record: dict, actor: Principal) -> bool:
 
 
 @lru_cache(maxsize=1)
-def _page_schema() -> Draft202012Validator:
-    # Validate the upstream contract, including fields omitted by the list projection.
-    components = yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
+def _components() -> dict:
+    return yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))["components"]
+
+
+@lru_cache(maxsize=8)
+def audit_schema(name: str) -> Draft202012Validator:
     return Draft202012Validator(
-        {"$ref": "#/components/schemas/AuditEventPage", "components": components},
+        {"$ref": f"#/components/schemas/{name}", "components": _components()},
         format_checker=FormatChecker(),
     )
 
@@ -92,7 +95,7 @@ class M14AuditEvidence:
                     retryable=status == 429 or status >= 500,
                 )
             batch = getattr(result, "data", None)
-            if not _page_schema().is_valid(batch):
+            if not audit_schema("AuditEventPage").is_valid(batch):
                 raise _invalid_page()
             return batch
         except DomainError as error:
