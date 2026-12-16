@@ -110,7 +110,7 @@ test("authorized list supports a copy-only comparison and single snapshot eviden
   assert.ok(table.textContent.includes(base.source_snapshot_sha256));
   assert.ok(table.textContent.includes(revision.source_snapshot_sha256));
   assert.ok(!ui.find(".catalog-actions button"));
-  assert.ok(!ui.find(".catalog-workbench details"));
+  assert.equal(ui.screen().split(base.client_description).length - 1, 1);
   assert.deepEqual(ui.calls, [["GET", list, "synthetic-first"]]);
 });
 
@@ -211,6 +211,7 @@ test("missing or ambiguous revisions and absent evidence fail closed without los
     { snapshot_version: undefined }, { snapshot_version: 0 }, { snapshot_version: base.snapshot_version },
     { version: undefined }, { description_version: " " }, { risk_disclosure_version: null },
     { source_snapshot_sha256: "" }, { portfolio_ref: "" }, { risk_level: undefined }, { client_description: "" },
+    { source_occurred_at: undefined }, { strategy_category: " " }, { risk_as_of: null },
     { source_refs: undefined }, { source_refs: { ...refs, risk_snapshot: null } },
     { source_refs: { ...refs, portfolio: { ...refs.portfolio, system: "other" } } },
   ];
@@ -220,7 +221,7 @@ test("missing or ambiguous revisions and absent evidence fail closed without los
   await ui.compare();
   for (const row of rows) {
     ui.pick("current", row);
-    assert.match(ui.comparison().textContent, /無法比較/);
+    assert.match(ui.comparison().textContent, /無法比較/, row.id);
     assert.ok(ui.action("比較版本").disabled);
     assert.ok(!ui.result());
   }
