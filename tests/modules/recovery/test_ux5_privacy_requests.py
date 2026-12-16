@@ -507,3 +507,56 @@ def test_missing_event_contract_aborts_state_audit_outbox_and_receipt(catalog):
     assert audit.outcome == "success" and audit.classification == "personal"
     assert event.aggregate_version == 1 and event.event_id == result.event_ids[0]
     assert event.payload == {"action": "receive", "status": "ready"}
+
+
+def test_old_receipt_must_still_belong_to_the_current_subject(case):
+    command = case.command("receive")
+    case.core.execute(command, case.owner)
+    case.change(subject_id=uuid4())
+    case.reject(command, case.owner, 404, "PRIVACY_REQUEST_NOT_FOUND")
+
+
+def test_retention_with_an_external_copy_still_needs_confirmation(case):
+    item = replace(case.source.item, retention="retain", copy_ids=(uuid4(),))
+    case.change(kind="delete", scope=(item,))
+    case.approve()
+    assert case.act("process").response["status"] == "processing"
+    check, = case.operations()
+    assert check["kind"] == "check_copy" and check["copy_id"] == str(item.copy_ids[0])
+    case.confirm(check, "unknown")
+    assert case.core.case_view(case.service, case.uid)["customer_result"] is None
+    assert case.confirm(check).response["status"] == "reply_ready"
+
+
+def test_returned_package_requires_a_change_before_reapproval(case):
+    case.approve()
+    case.act("process")
+    case.confirm(case.operations()[0])
+    case.act("reply")
+    case.confirm(case.operations()[-1], "returned")
+    case.reject(case.command("assess"), case.maker, 409, "PRIVACY_REPLY_UNCHANGED")
+
+
+def test_older_observation_cannot_turn_a_sent_reply_into_a_return(case):
+    case.approve()
+    case.act("process")
+    case.confirm(case.operations()[0])
+    case.act("reply")
+    reply = case.operations()[-1]
+    case.confirm(reply, "sent")
+    old = case.observation(reply, "returned", observed_at=case.source.original.received_at)
+    case.reject(old, case.owner, 409, "PRIVACY_RECEIPT_STALE")
+
+
+def test_opaque_restriction_does_not_change_permitted_customer_results(case):
+    restricted = replace(case.source.item, category="restricted", retention="hold", version_id=uuid4())
+    case.change(scope=(case.source.item, restricted))
+    case.approve()
+    case.act("process")
+    work, = case.operations()
+    case.confirm(work)
+    case.act("reply")
+    case.confirm(case.operations()[-1], "delivered")
+    assert case.core.case_view(case.service, case.uid)["customer_result"] == {
+        "outcome": "processed", "items": [{"category": "contact", "action": "prepare_access", "reason": "permitted"}],
+    }
