@@ -24,7 +24,7 @@ export interface M07Api {
   recordReview(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReviewDecision>>;
   freezeReportVersion(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<ReportVersion>>;
   requestSignature(reportVersionId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureSession>>;
-  recoverSignatureRequest(reportVersionId: string): Promise<Summary | null>;
+  recoverSignatureRequest(reportVersionId: string, requestId?: string): Promise<Summary | null>;
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<SignatureRevocation>>;
 }
 
@@ -52,8 +52,8 @@ export class FetchM07Api implements M07Api {
       problem: problem => new M07ApiError(problem),
     }, reportVersionId, etag, body, key);
   }
-  recoverSignatureRequest(reportVersionId: string) {
-    return recoverSignatureRequest(id => this.getReportVersion(id), this.fetcher, reportVersionId);
+  recoverSignatureRequest(reportVersionId: string, requestId?: string) {
+    return recoverSignatureRequest(id => this.getReportVersion(id), this.fetcher, reportVersionId, requestId);
   }
   revokeSignature(signatureId: string, etag: string, body: Record<string, unknown>, key: string) {
     return this.command<SignatureRevocation>("POST", `/signatures/${encodeURIComponent(signatureId)}/revocation`, body, key, etag);

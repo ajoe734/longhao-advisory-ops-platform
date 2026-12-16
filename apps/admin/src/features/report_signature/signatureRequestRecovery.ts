@@ -34,7 +34,9 @@ export class SignatureRequestUnknown extends Error {
 // Never persist extra fields from the generic command interface. Compare the
 // frozen package but keep the caller's exact JSON, including review order.
 function matchesPackage(body: string, row: ReportVersion) {
-  const value = JSON.parse(body);
+  let value;
+  try { value = JSON.parse(body); }
+  catch { return false; }
   const reviews = value?.required_review_ids;
   return value?.signing_intent_confirmed === true && Object.keys(value).length === 5 &&
     isId(value.credential_id) &&
@@ -148,30 +150,46 @@ export async function requestSignature(
   }
 }
 
+function restore(scope: string, raw: string): Original {
+  try {
+    const original: Original = JSON.parse(raw);
+    if (original.scope !== scope || !isId(original.reportVersionId) || !isId(original.correlation) ||
+        !validKey(original.key) || typeof original.etag !== "string" || !/^"[1-9]\d*"$/.test(original.etag) ||
+        !Number.isFinite(Date.parse(original.sent)) || typeof original.body !== "string" ||
+        (original.requestId !== undefined && !isId(original.requestId))) throw new Error();
+    return original;
+  } catch { throw new Error(storageError); }
+}
+
+function terminal(row: ReportVersion, detail: Summary) {
+  if (row.state === "signed" && isId(row.signature_id)) {
+    return detail.domain_state === "verified" && detail.state === "succeeded";
+  }
+  return row.state === "ready_to_sign" && (
+    (detail.domain_state === "failed" && detail.state === "failed") ||
+    (detail.domain_state === "expired" && detail.state === "closed")
+  );
+}
+
 export async function recoverSignatureRequest(
-  read: ReadVersion, fetcher: typeof fetch, reportVersionId: string,
+  read: ReadVersion, fetcher: typeof fetch, reportVersionId: string, knownId?: string,
 ): Promise<Summary | null> {
   const id = reportVersionId.toLowerCase();
   if (sessions.get(fetcher)?.has(id)) throw new SignatureRequestUnknown();
   const { scope, value } = await target(read, id);
   const raw = stored(scope);
   if (raw === null) return null;
-  let original: Original;
-  try {
-    original = JSON.parse(raw);
-    if (original.scope !== scope || !isId(original.reportVersionId) || !isId(original.correlation) ||
-        !validKey(original.key) || !/^"[1-9]\d*"$/.test(original.etag) ||
-        !Number.isFinite(Date.parse(original.sent)) || typeof original.body !== "string" ||
-        (original.requestId !== undefined && !isId(original.requestId))) throw new Error();
-    JSON.parse(original.body);
-  } catch { throw new Error(storageError); }
+  const original = restore(scope, raw);
   if (original.reportVersionId.toLowerCase() !== id || !matchesPackage(original.body, value) ||
       value.version <= Number(original.etag.slice(1, -1))) throw new SignatureRequestUnknown();
 
-  // UC-21 filters by current tenant, role and original ownership. Only send
-  // the freshly authorized version, never the stored key, credential or body.
+  // UC-21 filters by current tenant, role and original ownership. A known
+  // case ID only locates a record. It cannot establish a match by itself.
   const api = new RecoveryApi((path, init) => fetcher(path, { ...init, cache: "no-store", credentials: "same-origin" }));
-  let requestId = original.requestId;
+  if (knownId !== undefined && (!isId(knownId) || (original.requestId && knownId !== original.requestId))) {
+    throw new SignatureRequestUnknown();
+  }
+  let requestId = original.requestId ?? knownId;
   if (!requestId) {
     const page = await api.list(new URLSearchParams({ kind: "signature", q: id }));
     const matches = page.items.filter(row => row.kind === "signature" && row.related_id === id &&
@@ -188,9 +206,7 @@ export async function recoverSignatureRequest(
     // Completed sessions may disappear from the queue. Remember only the
     // verified server ID for subsequent authorized detail reads.
     replace(scope, raw, JSON.stringify({ ...original, requestId }));
-  } else if ((value.state === "ready_to_sign" && ((detail.domain_state === "failed" && detail.state === "failed") ||
-             (detail.domain_state === "expired" && detail.state === "closed"))) ||
-             (value.state === "signed" && isId(value.signature_id) && detail.domain_state === "verified" && detail.state === "succeeded")) {
+  } else if (terminal(value, detail)) {
     replace(scope, raw, null);
   } else throw new SignatureRequestUnknown();
   return detail;
