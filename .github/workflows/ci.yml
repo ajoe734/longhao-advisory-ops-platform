@@ -88,6 +88,13 @@ jobs:
         run: |
           trap 'echo "$?" > "$RUNNER_TEMP/ux5/install.exit"' EXIT
           python3 -m pip install -r requirements-dev.txt -e apps/api
+      - name: Provide Traditional Chinese glyphs for Chrome screenshots
+        run: |
+          set -euo pipefail
+          trap 'echo "$?" > "$RUNNER_TEMP/ux5/fonts.exit"' EXIT
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends fontconfig fonts-noto-cjk
+          fc-list :lang=zh-tw family | grep -F 'Noto Sans CJK TC'
       - name: Run the synthetic Chrome pair (partial Workbench probe only)
         id: pair
         run: |

@@ -67,7 +67,7 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 
 [ci.yml](../../../.github/workflows/ci.yml) 的 `ux5-uat` 對同 repo PR 使用 `pull_request.head.sha`，對既有 main push 和手動執行使用事件 SHA。每個事件只排一次，不依修改路徑分流。外部 fork 在 checkout 前拒絕執行合成服務。原契約與資料庫工作保留既有 checkout 語義。合併後另驗時，須核對該次實際 checkout 與指定 merge SHA。
 
-1. `revision` 寫出預期值與實際 HEAD，不符即停止。`pair` 用同一完整 SHA 呼叫上方雙例程式，run ID 為 `ci-<run_id>-<run_attempt>`。工具內的 `receipt.binding` 另核對來源檔與產品 fixture。雙例退出 0 只表示正例通過且負例確實因 `completed-count` 失敗。
+1. `revision` 寫出預期值與實際 HEAD，不符即停止。Linux runner 安裝並確認繁體中文字型後，`pair` 用同一完整 SHA 呼叫上方雙例程式，run ID 為 `ci-<run_id>-<run_attempt>`。工具內的 `receipt.binding` 另核對來源檔與產品 fixture。雙例退出 0 只表示正例通過且負例確實因 `completed-count` 失敗。
 2. Python 依賴安裝完成後，即使雙例失敗仍執行 `offline` 與 `dom`。兩步分別檢查 pytest JUnit 與 Node TAP 的略過數，非零退出碼會保留。原逐模組 pytest 前先安裝 admin 依賴並確認 jsdom，防止 M01 互動案例被略過。DOM 僅驗元件行為，Chrome 雙例獨立執行。
 3. 在 Actions 下載 `ux5-uat-<run_id>-<run_attempt>`，保留 14 天。`always()` 收集 `revisions.txt`、已執行步驟的 `*.exit`、雙例標準輸出 `pair.log` 與 `pair/{positive,negative}/` 下已有的收據、操作紀錄、截圖和副作用檔。逐例退出碼見收據的 `exit_code`，子命令見 `commands`。用該輪 Actions 紀錄印出的雜湊和 ID 依上節重驗。正例受阻會停止雙例，啟動前失敗可能沒有收據或截圖。保留實際產物，不補造空白證據或上傳原始網路紀錄。
 
@@ -93,6 +93,7 @@ node --test --test-concurrency=2 --test-reporter=tap \
 | Node/DOM | 上方建置及 Node 命令，使用 VM 預載相依套件的隔離副本。另跑 `python3 -m pytest -q tests/modules/customer_identity_application/test_ui_contract.py` | 建置退出 0，有大檔提示。6 個 admin 檔及 23 個模組檔共 822 passed、0 skipped，退出 0。M01 在未裝依賴時 3 passed、17 skipped，安裝後 20 passed。VM 離線重新安裝缺 tldts 快取，退出 1，已驗 `dom.exit` 保留 1 |
 | 逐模組及相容性 | 依 `ci.yml` 原迴圈對 `tests/modules/*/` 分別執行 `python -m pytest -q -p no:cacheprovider "$suite"`。VM 用 Python 3.12.3 提供 `python`，設定上方 PYTHONPATH 與記憶體測試庫 | 23 個目錄合計 854 passed、0 skipped，退出 0，含前述 M01 案例。文件、契約、SQL 語法、公開檔案及 `longhao_platform.main --check` 均退出 0。未在 VM 啟動 PostgreSQL 或服務 |
 | 獨審與完整 CI | 本卡 handoff、PR head、Actions run 及 GitHub bus 分別記錄候選、實測、獨審與合併 SHA | Claude 同候選獨審、全新安裝、Chrome、下載檔與完整 CI 以實際結果為準。無產品、API、事件、DB、migration、權限或外部服務變更 |
+| 繁中截圖可讀性 | [首輪 Chrome 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49782452479/job/153368895819) 驗 `762434a24c23bb50eba7178e60734eb51a2a94cd`。下載 [16992532664](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49782452479/artifacts/16992532664)，校驗 ZIP 與兩份收據，正例、負例、要求全量分別退出 0、1、2 | Chrome 158 三寬度正例都讀到 12 筆，負例命中 `completed-count`，但 1280、1600 截圖中文均呈方框。加入 `fonts-noto-cjk` 與 `fc-list` 檢查，保留 `fonts.exit`。新候選須重新下載並目視核對中文標籤與案件名稱 |
 
 額外核對舊版混合桌面套件。建置完成後執行 `env -u LONGHAO_EDGE_EVIDENCE node --test apps/admin/tests/delivery-monitor-layout.mjs apps/admin/tests/recovery-time.mjs`，1 passed、1 failed、4 個 Windows Edge 案例 skipped，退出 1。`delivery-monitor-layout.mjs:76` 的合成列缺少現行 `validTarget` 所需的 `tenant_id` 和 `content_sha256`，未顯示 `#m09-reason`。已回報 Supervisor 協調該檔。兩檔未納入本次 Linux UX5 套件。正式交付模組的兩個 `ux5-*.test.mjs` 已納入。89 子流程、199 例外、60 畫面、7 條 E2E 及 Windows Edge 完整實測仍由母卡承接。
 
