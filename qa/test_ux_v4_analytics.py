@@ -328,6 +328,7 @@ def test_m10_generation_uses_assigned_cohort_and_maturity_cutoff():
 
 def test_audit_pack_must_be_sealed_and_assigned():
     from qa.test_ux_v4_audit import plan_body, post, source_event
+    from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
 
     class ExtraAuditors(SyntheticAuthenticator):
         lead = PERSONAS_BY_KEY["internal-auditor"].principal()
@@ -337,15 +338,17 @@ def test_audit_pack_must_be_sealed_and_assigned():
 
     client = TestClient(create_app(PlatformRuntime.bootstrap(authenticator=ExtraAuditors())))
     source = source_event(client)
-    plan = post(client, "/plans", plan_body(client, source)).json()
-    path = "/plans/" + plan["id"]
-    assert post(client, path + "/approval", {"note": "核對合成範圍"}, "audit-reviewer", version=1).status_code == 200
-    assert post(client, path + "/samples", {"source_event_id": source["id"], "selection_reason": "合成選樣",
-                                            "collection_minutes": 32}, version=2).status_code == 201
-    route = "/metrics/audit_evidence_time/records"
-    pending = read(client, route, "internal-auditor", **live_period())
-    assert pending["records"][0]["state"] == "pending"
-    assert post(client, path + "/evidence-pack", {"note": "已封存合成證據"}, version=3).status_code == 200
+    draft = plan_body(client, source)
+    with synthetic_control_population(client, draft, source) as chosen:
+        plan = post(client, "/plans", draft).json()
+        path = "/plans/" + plan["id"]
+        assert post(client, path + "/approval", {"note": "核對合成範圍"}, "audit-reviewer", version=1).status_code == 200
+        assert post(client, path + "/samples", {"source_event_id": chosen["id"], "selection_reason": "合成選樣",
+                                                "collection_minutes": 32}, version=2).status_code == 201
+        route = "/metrics/audit_evidence_time/records"
+        pending = read(client, route, "internal-auditor", **live_period())
+        assert pending["records"][0]["state"] == "pending"
+        assert post(client, path + "/evidence-pack", {"note": "已封存合成證據"}, version=3).status_code == 200
     row, = read(client, route, "audit-reviewer", **live_period())["records"]
     assert row["id"] == plan["id"] and row["denominator"] == "1"
     assert [ref["resource"] for ref in row["sources"]] == ["audit_plan", "evidence_pack"]
