@@ -172,6 +172,9 @@ test("重送原請求 replays the original key and evidence; it never re-uploads
   await until(() => text().includes(`案件 ${caseId}`));
   fillReason("合成調查理由");
   button("送出調查作業").click();
+  await until(() => button("查原案件"));
+  assert.ok(!button("重送原請求"));
+  button("查原案件").click();
   await until(() => button("重送原請求"));
 
   const key1 = posts()[0].headers.get("Idempotency-Key");
@@ -447,7 +450,7 @@ for (const [stage, status] of [["read", 401], ["read", 404], ["replay", 401]]) {
   test(`denial at ${stage} ${status} removes restricted case and controls`, async t => {
     let reads = 0, writes = 0;
     const ui = await mount(t, req => {
-      if (req.method === "GET") return ++reads === 1 ? Response.json(baseCase("case-1", {
+      if (req.method === "GET") return ++reads === 1 || stage === "replay" ? Response.json(baseCase("case-1", {
         restricted_evidence_ids: ["ref"], evidence_previews: [{ asset_id: "ref", text: "PRIVATE-PREVIEW" }],
       })) : problem(status);
       if (++writes === 1) throw new TypeError("lost");
@@ -457,7 +460,11 @@ for (const [stage, status] of [["read", 401], ["read", 404], ["replay", 401]]) {
     ui.fillReason("PRIVATE-REASON");
     ui.button("送出調查作業").click();
     await until(() => ui.button("查原案件"));
-    ui.button(stage === "read" ? "查原案件" : "重送原請求").click();
+    ui.button("查原案件").click();
+    if (stage === "replay") {
+      await until(() => ui.button("重送原請求"));
+      ui.button("重送原請求").click();
+    }
     await until(() => ui.text().includes("無權限"));
     assert.doesNotMatch(ui.text(), /PRIVATE|案件 case-1|重送原請求|查原案件|送出調查作業/);
     assert.ok(!ui.find("input"));
@@ -596,6 +603,8 @@ for (const replay of [false, true]) {
       });
       await submitInvestigation(ui);
       if (replay) {
+        await until(() => ui.button("查原案件"));
+        ui.button("查原案件").click();
         await until(() => ui.button("重送原請求"));
         ui.button("重送原請求").click();
       }
@@ -1188,8 +1197,10 @@ for (const review of [false, true]) {
       const ui = await open(t, readCase, n => n === 1
         ? Response.json(bad, { headers: { ETag: '"99"' } }) : replay(receipt()));
       send(ui);
-      await until(() => ui.button("重送原請求") || ui.text().includes("作業已記錄"));
+      await until(() => ui.button("查原案件") || ui.text().includes("作業已記錄"));
       assert.doesNotMatch(ui.text(), /作業已記錄|PRIVATE|操作失敗/);
+      ui.button("查原案件").click();
+      await until(() => ui.button("重送原請求"));
       ui.button("重送原請求").click();
       await until(() => ui.text().includes("版本 6") && ui.find("input") && !ui.find("input").disabled);
       assert.deepEqual(ui.commands, [ui.commands[0], ui.commands[0]]);
@@ -1270,8 +1281,7 @@ for (const review of [false, true]) {
           await until(() => ui.button("確認差異並使用新版"));
           ui.button("確認差異並使用新版").click();
         } else if (route === "success") {
-          send(ui);
-          await until(() => ui.button("重送原請求"));
+          await query(ui);
           ui.button("重送原請求").click();
           await until(() => ui.text().includes("作業已記錄"));
         }
@@ -1367,6 +1377,11 @@ for (const [kind, [expected, wrong, label]] of Object.entries(outcomes)) {
       }
       await until(() => commands.length === (replay ? 2 : 1) && /作業已記錄|結果尚未確認/.test(ui.text()));
       assert.doesNotMatch(ui.text(), /作業已記錄/);
+      if (!replay) {
+        assert.ok(!ui.button("重送原請求"));
+        ui.button("查原案件").click();
+        await until(() => ui.button("重送原請求"));
+      }
       assert.ok(ui.button("重送原請求") && ui.find("input").disabled);
       const [url, body, key, match] = commands[0];
       assert.equal(url, path("case-1") + (label ? "/decision" : "/actions"));
