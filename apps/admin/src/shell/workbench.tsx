@@ -296,7 +296,10 @@ export function Workbench({ fetcher, identity }: { fetcher: typeof fetch; identi
     if (document.activeElement !== document.body) return;
     const lost = trackedRowId.current;
     if (!lost || document.getElementById(lost)) return;
-    const row = document.querySelector<HTMLElement>(".workbench .work-item");
+    // Stay where the user is reading: take the row that moved into the lost row's place,
+    // not the top of a long list that may be thousands of pixels off screen.
+    const rows = [...document.querySelectorAll<HTMLElement>(".workbench .work-item")];
+    const row = rows.find(item => item.getBoundingClientRect().top >= 0) ?? rows[rows.length - 1];
     if (row) {
       trackedRowId.current = row.id;
       row.focus({ preventScroll: true });

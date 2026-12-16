@@ -253,6 +253,74 @@ try {
     await page.goto(origin + "/admin/?as=member-a#/work");
     await page.getByRole("heading", { name: "沒有工作台權限", exact: true }).waitFor();
     assert.deepEqual(errors, []);
+
+    // X: returning to a long list, then having the focused row disappear once a decision
+    // that resolved after the return excludes it, must move focus to a row still inside the
+    // viewport — not snap to the first DOM row while leaving the scroll position far above it.
+    {
+      const candidate = (version, state, allowedActions) => ({
+        id: "c1", version, state, artifact_ref: { system: "synthetic", kind: "report", external_id: "report-c1" },
+        validation_failure_codes: [], evidence_bundle_refs: [{ system: "synthetic", external_id: "source-c1", kind: "report" }],
+        received_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", allowed_actions: allowedActions,
+      });
+      const workItem = (id, status) => ({
+        work_item_id: "research:" + id, work_type: "研究候選", workspace: "研究與決策",
+        title: "確認研究候選與來源版本", source: "Pantheon adapter", subject: "候選：" + id,
+        reason: "候選狀態：received", assignee: "未提供承辦人", assigned_to_other: null, due_at: null,
+        priority: "high", status, next_step: "查看候選證據並決定是否拒絕", open_path: "/research/candidates/" + id,
+        review_case_id: null, correlation_reference: null, safe_recovery: null,
+      });
+      let candidateGone = false;
+      await page.route("**/api/v1/work-items", route => {
+        const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
+        const items = candidateGone ? others : [...others.slice(0, 20), workItem("c1", "ready_for_decision"), ...others.slice(20)];
+        return route.fulfill({ json: { items } });
+      });
+      const hold = Promise.withResolvers();
+      await page.route("**/api/v1/research-candidates/c1", route => {
+        const body = candidateGone ? candidate(2, "rejected", []) : candidate(1, "received", ["reject_research_candidate"]);
+        return route.fulfill({ json: body, headers: { ETag: `"${body.version}"` } });
+      });
+      await page.route("**/api/v1/research-candidates/c1/rejection", async route => {
+        await hold.promise;
+        candidateGone = true;
+        return route.fulfill({ json: candidate(2, "rejected", []), headers: { ETag: '"2"' } });
+      });
+      await page.goto(origin + "/admin/?as=analyst_reviewer#/work");
+      await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
+      const longRow = page.locator('[id="research:c1"]');
+      await longRow.waitFor();
+      await longRow.getByRole("button", { name: "開啟工作" }).click();
+      await page.waitForURL(/candidates\/c1$/);
+      const reject = page.getByRole("button", { name: "拒絕", exact: true });
+      await reject.waitFor();
+      page.once("dialog", dialog => dialog.accept());
+      await reject.click();
+      await page.getByText("拒絕送出中").waitFor();
+      await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+      await page.waitForURL(/#\/work$/);
+      await page.waitForFunction(() => document.activeElement?.id === "research:c1");
+      const savedScroll = await page.evaluate(() => window.scrollY);
+      assert.ok(savedScroll > 1000, "a 31-row list should need real scroll to reach row 21: " + savedScroll);
+      hold.resolve();
+      await longRow.waitFor({ state: "detached" });
+      await page.waitForFunction(() => document.activeElement !== document.body
+        && Boolean(document.activeElement?.closest(".workbench")));
+      const after = await page.evaluate(() => {
+        const node = document.activeElement;
+        const rect = node.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight, scrollY: window.scrollY };
+      });
+      assert.ok(after.bottom > 0 && after.top < after.vh,
+        "the row that receives focus must be visible in the viewport: " + JSON.stringify(after));
+      assert.ok(Math.abs(after.scrollY - savedScroll) < 300,
+        "focus redirect must not jump the scroll position back to the top: " + JSON.stringify(after));
+      await screenshot("long-list-return-focus");
+      await page.unroute("**/api/v1/work-items");
+      await page.unroute("**/api/v1/research-candidates/c1");
+      await page.unroute("**/api/v1/research-candidates/c1/rejection");
+    }
+
     await page.close();
     console.log("Workbench verified", width, evidence);
   }
