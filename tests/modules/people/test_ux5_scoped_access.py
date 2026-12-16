@@ -192,6 +192,8 @@ def test_default_tenant_never_grants_synthetic_business_or_unknown_report(people
     write(seed, HR, path(seed), body, status=422)
     body["details"].update(role="analyst_signer", purpose="analyst_report", classification="research_confidential")
     write(seed, HR, path(seed), body, status=422)
+    del body["details"]["resource_id"]  # Missing input is not explicit tenant scope.
+    write(seed, HR, path(seed), body, status=422)
     assert snapshot(runtime.people, seed)[1] == []
     for invalid in ({"role": "unknown"}, {"purpose": ""}, {"resource": "*"}, {"max_seconds": 0}):
         with pytest.raises(ValueError):
