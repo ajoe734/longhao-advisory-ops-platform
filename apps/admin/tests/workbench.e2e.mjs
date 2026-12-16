@@ -43,6 +43,17 @@ try {
   }
   browser = await chromium.launch({ headless: true, channel: "chrome" });
   const fixture = await stateBundle();
+  // The backend mints "Bearer synthetic-<key>" for every dev identity (synthetic_identities.py);
+  // the bare selector key is never the Authorization value. Read the real marker from the same
+  // dev-identities call the App itself uses, instead of re-guessing the synthetic format.
+  const devIdentities = await fetch(origin + "/internal/platform/dev-identities", { headers: { Accept: "application/json" } })
+    .then(response => response.json());
+  const identityByKey = new Map(devIdentities.items.map(row => [row.key, row]));
+  const requireIdentity = key => {
+    const identity = identityByKey.get(key);
+    assert.ok(identity, `dev-identities must expose ${key}`);
+    return identity;
+  };
   for (const width of [1280, 1440]) {
     const page = await browser.newPage({ locale: "zh-TW", viewport: { width, height: 900 } });
     const screenshot = name => page.screenshot({ path: path.join(evidence, width + "-" + name + ".png"), fullPage: true });
@@ -270,8 +281,10 @@ try {
         priority: "high", status, next_step: "查看候選證據並決定是否拒絕", open_path: "/research/candidates/" + id,
         review_case_id: null, correlation_reference: null, safe_recovery: null,
       });
+      const analystReviewer = requireIdentity("analyst-reviewer");
+      assert.ok(analystReviewer.roles.includes("analyst_reviewer"), "analyst-reviewer must carry the analyst_reviewer role");
       let candidateGone = false;
-      const reads = [], writes = [];
+      const reads = [], candidateReads = [], writes = [];
       await page.route("**/api/v1/work-items", route => {
         reads.push(route.request().headers()["authorization"]);
         const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
@@ -280,13 +293,14 @@ try {
       });
       const hold = Promise.withResolvers();
       await page.route("**/api/v1/research-candidates/c1", route => {
+        candidateReads.push(route.request().headers()["authorization"]);
         const body = candidateGone ? candidate(2, "rejected", []) : candidate(1, "received", ["reject_research_candidate"]);
         return route.fulfill({ json: body, headers: { ETag: `"${body.version}"` } });
       });
       await page.route("**/api/v1/research-candidates/c1/rejection", async route => {
         const request = route.request();
         writes.push({ actor: request.headers()["authorization"], ifMatch: request.headers()["if-match"],
-          idempotency: request.headers()["idempotency-key"] });
+          idempotency: request.headers()["idempotency-key"], reasonCode: request.postDataJSON()?.reason_code });
         await hold.promise;
         candidateGone = true;
         return route.fulfill({ json: candidate(2, "rejected", []), headers: { ETag: '"2"' } });
@@ -296,13 +310,13 @@ try {
       const longRow = page.locator('[id="research:c1"]');
       await longRow.waitFor();
       const opener = longRow.getByRole("button", { name: "開啟工作" });
-      await opener.click();
-      // Captured right after the click: Playwright's actionability check already scrolled
-      // row 21's button into view before dispatching it, and the click handler saves
-      // `window.scrollY` synchronously (before navigating away) — this is the same value
-      // preserveWorkListContext wrote to the return context.
+      // Read the position before the click: the click leaves this page at once, for the
+      // shorter candidate-detail page, so reading window.scrollY after the click can race
+      // and return 0 instead of the list's actual leave-scroll position.
+      await opener.scrollIntoViewIfNeeded();
       const beforeLeaveScroll = await page.evaluate(() => window.scrollY);
       assert.ok(beforeLeaveScroll > 1000, "a 31-row list should need real scroll to reach row 21: " + beforeLeaveScroll);
+      await opener.click();
       await page.waitForURL(/candidates\/c1$/);
       const reject = page.getByRole("button", { name: "拒絕", exact: true });
       await reject.waitFor();
@@ -336,11 +350,15 @@ try {
       await page.waitForFunction(() => document.activeElement !== document.body);
       assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest(".workbench"))),
         "the next Tab after the focus redirect must stay inside the workbench");
-      assert.deepEqual(reads.every(actor => actor === "analyst-reviewer"), true, "every work-items read must carry the analyst-reviewer identity");
+      assert.ok(reads.length > 0, "the work-items route must have been exercised");
+      assert.equal(reads.every(actor => actor === analystReviewer.authorization), true, "every work-items read must carry the analyst-reviewer identity");
+      assert.ok(candidateReads.length > 0, "the research-candidate route must have been exercised");
+      assert.equal(candidateReads.every(actor => actor === analystReviewer.authorization), true, "every research-candidate read must carry the analyst-reviewer identity");
       assert.equal(writes.length, 1, "exactly one rejection POST, never a silent resend");
-      assert.equal(writes[0].actor, "analyst-reviewer");
+      assert.equal(writes[0].actor, analystReviewer.authorization, "the rejection POST must carry the analyst-reviewer identity");
       assert.equal(writes[0].ifMatch, '"1"');
       assert.ok(writes[0].idempotency, "rejection POST must carry an idempotency key");
+      assert.equal(writes[0].reasonCode, "analyst_rejected", "rejection POST must carry the analyst_rejected reason code");
       await screenshot("long-list-return-focus");
       await page.unroute("**/api/v1/work-items");
       await page.unroute("**/api/v1/research-candidates/c1");
@@ -383,6 +401,10 @@ try {
         candidateGone = true;
         return route.fulfill({ json: candidate(2, "rejected", []), headers: { ETag: '"2"' } });
       });
+      // The page may already be sitting on this exact URL (the previous scenario's return
+      // leaves it at "?as=analyst-reviewer#/work"); going there again would only change the
+      // hash and keep the already-mutated list from that scenario, so leave first.
+      await page.goto("about:blank");
       await page.goto(origin + "/admin/?as=analyst-reviewer#/work");
       await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
       const longRow = page.locator('[id="research:c1"]');
@@ -423,14 +445,28 @@ try {
       } else {
         await page.waitForFunction(() => document.activeElement?.id === "research:c1");
       }
+      // Hold this refresh too: answered at once, it can complete before the aria-busy=true
+      // wait below ever observes it, and before the Tab press below is even dispatched — the
+      // exact race the previous round's flake came from. Falling back defers to the
+      // longstanding work-items route above, so candidateGone keeps driving the response.
+      const refreshRead = Promise.withResolvers();
+      await page.route("**/api/v1/work-items", async route => {
+        await refreshRead.promise;
+        return route.fallback();
+      }, { times: 1 });
+      const refreshing = page.waitForRequest("**/api/v1/work-items");
       hold.resolve();
+      await refreshing;
       await page.locator('.work-layout[aria-busy="true"]').waitFor();
       if (scenario === "genuinely-focused-survives-tab") {
         // A Tab keypress while the refresh that will remove this very row is already in
         // flight must not be treated as "give up" now that the row has genuinely been
         // focused — the next visible row must still receive focus once c1 disappears.
         await page.keyboard.press("Tab");
+        assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest('[id="research:c1"]'))),
+          "Tab must land inside the still-present original row before the in-flight refresh removes it");
       }
+      refreshRead.resolve();
       await longRow.waitFor({ state: "detached" });
       if (scenario === "never-focused-cancel") {
         await delay(150);
@@ -439,11 +475,157 @@ try {
       } else {
         await page.waitForFunction(() => document.activeElement !== document.body
           && Boolean(document.activeElement?.closest(".workbench")));
+        const after = await page.evaluate(() => {
+          const node = document.activeElement;
+          const rect = node.getBoundingClientRect();
+          return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
+        });
+        assert.ok(after.bottom > 0 && after.top < after.vh,
+          "the row that receives focus after a Tab-confirmed redirect must be visible in the viewport: " + JSON.stringify(after));
+        await page.keyboard.press("Tab");
+        await page.waitForFunction(() => document.activeElement !== document.body);
+        assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest(".workbench"))),
+          "the next Tab after this redirect must stay inside the workbench");
       }
       await screenshot("return-refresh-" + scenario);
       await page.unroute("**/api/v1/work-items");
       await page.unroute("**/api/v1/research-candidates/c1");
       await page.unroute("**/api/v1/research-candidates/c1/rejection");
+    }
+
+    // #3: when the rejection fully completes (the detail view already shows the terminal
+    // state) before the user clicks "return" at all, there is no race to retime — this is
+    // the ordinary path the two scenarios above are deliberately racing against — and it
+    // must still redirect focus into the viewport once c1 is excluded by the filter.
+    {
+      const candidate = (version, state, allowedActions) => ({
+        id: "c1", version, state, artifact_ref: { system: "synthetic", kind: "report", external_id: "report-c1" },
+        validation_failure_codes: [], evidence_bundle_refs: [{ system: "synthetic", external_id: "source-c1", kind: "report" }],
+        received_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", allowed_actions: allowedActions,
+      });
+      const workItem = (id, status) => ({
+        work_item_id: "research:" + id, work_type: "研究候選", workspace: "研究與決策",
+        title: "確認研究候選與來源版本", source: "Pantheon adapter", subject: "候選：" + id,
+        reason: "候選狀態：received", assignee: "未提供承辦人", assigned_to_other: null, due_at: null,
+        priority: "high", status, next_step: "查看候選證據並決定是否拒絕", open_path: "/research/candidates/" + id,
+        review_case_id: null, correlation_reference: null, safe_recovery: null,
+      });
+      let candidateGone = false;
+      await page.route("**/api/v1/work-items", route => {
+        const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
+        const items = candidateGone ? others : [...others.slice(0, 20), workItem("c1", "ready_for_decision"), ...others.slice(20)];
+        return route.fulfill({ json: { items } });
+      });
+      await page.route("**/api/v1/research-candidates/c1", route => {
+        const body = candidateGone ? candidate(2, "rejected", []) : candidate(1, "received", ["reject_research_candidate"]);
+        return route.fulfill({ json: body, headers: { ETag: `"${body.version}"` } });
+      });
+      await page.route("**/api/v1/research-candidates/c1/rejection", async route => {
+        candidateGone = true;
+        return route.fulfill({ json: candidate(2, "rejected", []), headers: { ETag: '"2"' } });
+      });
+      await page.goto("about:blank");
+      await page.goto(origin + "/admin/?as=analyst-reviewer#/work");
+      await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
+      const longRow = page.locator('[id="research:c1"]');
+      await longRow.waitFor();
+      await longRow.getByRole("button", { name: "開啟工作" }).click();
+      await page.waitForURL(/candidates\/c1$/);
+      const reject = page.getByRole("button", { name: "拒絕", exact: true });
+      await reject.waitFor();
+      page.once("dialog", dialog => dialog.accept());
+      await reject.click();
+      // Let the rejection fully land (the terminal "已拒絕" view renders) before returning.
+      await page.locator('[data-state="terminal"]').waitFor();
+      await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+      await page.waitForURL(/#\/work$/);
+      await page.waitForFunction(() => document.activeElement !== document.body
+        && Boolean(document.activeElement?.closest(".workbench")));
+      const completeThenReturn = await page.evaluate(() => {
+        const node = document.activeElement;
+        const rect = node.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
+      });
+      assert.ok(completeThenReturn.bottom > 0 && completeThenReturn.top < completeThenReturn.vh,
+        "a rejection that completed before the return must still redirect focus into the viewport: " + JSON.stringify(completeThenReturn));
+      await page.keyboard.press("Tab");
+      await page.waitForFunction(() => document.activeElement !== document.body);
+      assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest(".workbench"))),
+        "the next Tab after a pre-completed rejection's focus redirect must stay inside the workbench");
+      await screenshot("return-complete-then-return");
+      await page.unroute("**/api/v1/work-items");
+      await page.unroute("**/api/v1/research-candidates/c1");
+      await page.unroute("**/api/v1/research-candidates/c1/rejection");
+    }
+
+    // #4: a row can also leave the filtered list without the user ever submitting a command
+    // of its own — a maker/checker reassignment elsewhere turns it into "waiting_person" for
+    // this identity, surfaced only by a later background refresh. The same redirect rule must
+    // still apply: hand focus to the row that took its place, not back to <body> nor to the
+    // top of the list.
+    {
+      const candidate = (allowedActions) => ({
+        id: "c1", version: 1, state: "received", artifact_ref: { system: "synthetic", kind: "report", external_id: "report-c1" },
+        validation_failure_codes: [], evidence_bundle_refs: [{ system: "synthetic", external_id: "source-c1", kind: "report" }],
+        received_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", allowed_actions: allowedActions,
+      });
+      const workItem = (id, status) => ({
+        work_item_id: "research:" + id, work_type: "研究候選", workspace: "研究與決策",
+        title: "確認研究候選與來源版本", source: "Pantheon adapter", subject: "候選：" + id,
+        reason: "候選狀態：received", assignee: "未提供承辦人", assigned_to_other: null, due_at: null,
+        priority: "high", status, next_step: "查看候選證據並決定是否拒絕", open_path: "/research/candidates/" + id,
+        review_case_id: null, correlation_reference: null, safe_recovery: null,
+      });
+      let withdrawn = false;
+      await page.route("**/api/v1/work-items", route => {
+        const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
+        const items = [...others.slice(0, 20), workItem("c1", withdrawn ? "waiting_person" : "ready_for_decision"), ...others.slice(20)];
+        return route.fulfill({ json: { items } });
+      });
+      await page.route("**/api/v1/research-candidates/c1", route => {
+        const body = candidate(withdrawn ? [] : ["reject_research_candidate"]);
+        return route.fulfill({ json: body, headers: { ETag: `"${body.version}"` } });
+      });
+      await page.goto("about:blank");
+      await page.goto(origin + "/admin/?as=analyst-reviewer#/work");
+      await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
+      const longRow = page.locator('[id="research:c1"]');
+      await longRow.waitFor();
+      await longRow.getByRole("button", { name: "開啟工作" }).click();
+      await page.waitForURL(/candidates\/c1$/);
+      await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+      await page.waitForURL(/#\/work$/);
+      await page.waitForFunction(() => document.activeElement?.id === "research:c1");
+      // Someone else resolves c1 (outside this identity's own actions) before the next refresh.
+      withdrawn = true;
+      const refreshRelease = Promise.withResolvers();
+      await page.route("**/api/v1/work-items", async route => {
+        await refreshRelease.promise;
+        return route.fallback();
+      }, { times: 1 });
+      // A programmatic click triggers the same reload() a real refresh would, without moving
+      // focus away from the row the way a trusted click would.
+      await page.locator(".worklist-controls button").evaluate(button => button.click());
+      await page.locator('.work-layout[aria-busy="true"]').waitFor();
+      refreshRelease.resolve();
+      await longRow.waitFor({ state: "detached" });
+      await page.waitForFunction(() => document.activeElement !== document.body
+        && Boolean(document.activeElement?.closest(".workbench")));
+      const withoutCommand = await page.evaluate(() => {
+        const node = document.activeElement;
+        const rect = node.getBoundingClientRect();
+        return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
+      });
+      assert.ok(withoutCommand.bottom > 0 && withoutCommand.top < withoutCommand.vh,
+        "a row withdrawn into waiting_person without any command must still redirect focus into the viewport: " + JSON.stringify(withoutCommand));
+      await page.keyboard.press("Tab");
+      await page.waitForFunction(() => document.activeElement !== document.body);
+      assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest(".workbench"))),
+        "the next Tab after this redirect must stay inside the workbench");
+      assert.equal(await page.getByRole("combobox", { name: "顯示狀態" }).inputValue(), "ready_for_decision");
+      await screenshot("return-waiting-person-without-command");
+      await page.unroute("**/api/v1/work-items");
+      await page.unroute("**/api/v1/research-candidates/c1");
     }
 
     await page.close();
