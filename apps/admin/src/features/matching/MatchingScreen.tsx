@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
-import { idempotencyKey } from "../../shell/runtime";
+import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
 
 type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
@@ -91,47 +91,75 @@ const percentage = (value: number | null) => value === null ? "不可計算" : n
 type Action = "evaluate" | "request_clarification";
 type Attempt = {
   kind: "unknown" | "changed";
+  scope: string;
   action: Action;
   key: string;
   sent: string;
   version: number;
   evaluation: number | null;
   reference?: string;
+  minimumVersion?: number;
 };
 type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "loading" | "sending" | "check" }
   | { kind: "denied"; reference: string }
   | { kind: "failed"; reference: string; previous?: { at: string; content: string } }
-  | { kind: "ready"; view: MatchingView; at: string; error?: string }
+  | { kind: "ready"; scope: string; view: MatchingView; at: string; error?: string }
 );
 
-// App memoizes its authorized fetcher per sign-in. Keep only request metadata across
-// customer/history changes and route remounts, never a cached staff response.
-const sessions = new WeakMap<typeof fetch, Map<string, Attempt>>();
-function attemptsFor(fetcher: typeof fetch) {
-  let attempts = sessions.get(fetcher);
-  if (!attempts) {
-    attempts = new Map();
-    sessions.set(fetcher, attempts);
-  }
-  return attempts;
+// Only App knows which identity it used to construct authorizedFetch.
+// A fresh roster can disqualify that identity, never select a replacement.
+async function requestScope(identity: ScreenProps["identity"], endpoint: string, signal: AbortSignal) {
+  const reviewer = "suitability_reviewer";
+  if (!identity?.key || !identity.actor_id || !identity.roles.includes(reviewer)) return null;
+  const matches = (await fetchDevIdentities(signal))?.filter(row => row.key === identity.key);
+  if (matches?.length !== 1) return null;
+  const [actor] = matches;
+  if (!actor || actor.actor_id !== identity.actor_id || actor.actor_type !== identity.actor_type
+    || !actor.roles.includes(reviewer)) return null;
+  return JSON.stringify(["portfolio-matching:v1", identity.actor_id, endpoint]);
+}
+
+// The v1 command contract fixes POST, the /evaluations suffix and the entire
+// single-field JSON body. Never deserialize arbitrary URLs, headers or responses.
+function readAttempt(scope: string): Attempt | undefined {
+  const raw = sessionStorage.getItem(scope);
+  if (raw === null) return;
+  const row: Attempt = JSON.parse(raw);
+  if (row.scope !== scope || !["unknown", "changed"].includes(row.kind)
+    || !["evaluate", "request_clarification"].includes(row.action)
+    || typeof row.key !== "string" || !/^portfolio-matching:[a-f0-9-]{36}$/.test(row.key)
+    || !Number.isSafeInteger(row.version) || row.version < 1
+    || !(row.evaluation === null || Number.isSafeInteger(row.evaluation) && row.evaluation > 0)
+    || typeof row.sent !== "string" || !Number.isFinite(Date.parse(row.sent))
+    || (row.minimumVersion !== undefined && (!Number.isSafeInteger(row.minimumVersion) || row.minimumVersion < row.version))
+    || (row.reference !== undefined && typeof row.reference !== "string")) throw new Error("MATCHING_RECORD");
+  return row;
+}
+
+function replaceAttempt(scope: string, before?: Attempt, after?: Attempt) {
+  if (JSON.stringify(readAttempt(scope)) !== JSON.stringify(before)) throw new Error("MATCHING_CHANGED");
+  if (after) sessionStorage.setItem(scope, JSON.stringify(after));
+  else sessionStorage.removeItem(scope);
+}
+
+function minimumVersion(attempt: Attempt) {
+  return attempt.minimumVersion ?? attempt.version;
+}
+
+// Only authorized current reads advance the floor. Historical views and
+// replay receipts can legitimately be older than the latest workspace.
+function observeCurrent(scope: string, version: number) {
+  const attempt = readAttempt(scope);
+  if (!attempt || version <= minimumVersion(attempt)) return attempt;
+  const updated = { ...attempt, minimumVersion: version };
+  replaceAttempt(scope, attempt, updated);
+  return updated;
 }
 
 function canClarify(view: MatchingView) {
   return !view.stale && view.evaluation_version !== null && !view.clarification_requested
     && (view.state === "needs_review" || view.candidates.some(row => row.state === "needs_review"));
-}
-
-function recovery(attempt: Attempt, view: MatchingView | null) {
-  if (!view || view.version <= attempt.version) return attempt.kind;
-  if (attempt.kind === "changed") return "compare";
-  // Member choices advance the CAS version too. Only reconcile against the
-  // requested effect, without attributing a newer run to the original caller.
-  if ((view.evaluation_version ?? 0) > (attempt.evaluation ?? 0)) {
-    return attempt.action === "evaluate" ? "observed" : "compare";
-  }
-  return attempt.action === "request_clarification" && view.evaluation_version === attempt.evaluation
-    && view.clarification_requested ? "observed" : "unknown";
 }
 
 function reference(response: Response) {
@@ -156,11 +184,13 @@ function summary(view: MatchingView) {
   return `評估 ${view.evaluation_version ?? "尚未建立"} · ${view.rule_version ?? "尚無規則版"}`;
 }
 
-export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
+export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "fetcher"> & {
+  identity?: ScreenProps["identity"];
+}) {
   const [lookup, setLookup] = useState("");
   const [page, setPage] = useState<Page | null>(null);
   const active = useRef<AbortController | null>(null);
-  useEffect(() => () => active.current?.abort(), [fetcher]);
+  useEffect(() => () => active.current?.abort(), [fetcher, identity]);
 
   function begin() {
     active.current?.abort();
@@ -171,22 +201,26 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
   const view = page?.kind === "ready" ? page.view : null;
   const requestedRun = page?.run ?? null;
   const attempt = page?.attempt;
-  const status = attempt && recovery(attempt, view);
-  const editable = view && requestedRun === null && (!attempt || status === "observed");
+  const status = attempt?.kind === "changed" && view && view.version > attempt.version
+    && view.version >= minimumVersion(attempt) ? "compare" : attempt?.kind;
+  const clarified = attempt?.action === "request_clarification" && view && view.version > attempt.version
+    && view.evaluation_version === attempt.evaluation && view.clarification_requested;
+  const editable = view && requestedRun === null && !attempt;
   const allowed = {
-    evaluate: editable && (status !== "observed" || view.stale),
+    evaluate: editable,
     request_clarification: editable && canClarify(view),
   };
 
   async function load(endpoint: string, run: number | null = null) {
     const signal = begin();
-    const target = { endpoint, run, attempt: run === null ? sessions.get(fetcher)?.get(endpoint) : undefined };
+    const target = { endpoint, run,
+      attempt: page?.endpoint === endpoint && page.run === run && attempt?.kind === "changed" ? attempt : undefined };
     const previous = page?.endpoint !== endpoint || page.run !== run ? undefined
       : page.kind === "ready" ? { at: page.at, content: `${summary(page.view)} · 舊結果已過期，不可供新申辦` }
       : page.kind === "failed" ? page.previous : undefined;
     setPage({ endpoint, run, kind: "loading" });
     try {
-      const response = await fetcher(endpoint + (run === null ? "" : `?evaluation_version=${run}`), { signal });
+      const response = await fetcher(endpoint + (run === null ? "" : `?evaluation_version=${run}`), { signal, cache: "no-store" });
       if (signal.aborted) return;
       if (denied(response)) {
         setPage({ endpoint, run, kind: "denied", reference: reference(response) });
@@ -196,7 +230,14 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
         const data = await readView(response);
         if (signal.aborted) return;
         if (run !== null && data.evaluation_version !== run) throw new Error("WRONG_MATCHING_RUN");
-        setPage({ ...target, kind: "ready", view: data, at: new Date().toISOString() });
+        const scope = await requestScope(identity, endpoint, signal);
+        if (signal.aborted) return;
+        if (!scope) {
+          setPage({ endpoint, run, kind: "denied", reference: "MATCHING_IDENTITY" });
+          return;
+        }
+        setPage({ endpoint, run, scope, attempt: run === null ? observeCurrent(scope, data.version) : undefined,
+          kind: "ready", view: data, at: new Date().toISOString() });
       }
     } catch {
       if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_READ", previous });
@@ -209,51 +250,88 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
     if (id) void load(`/api/v1/customers/${encodeURIComponent(id)}/portfolio-matching`);
   }
 
-  async function command(action: Action) {
-    const attempts = attemptsFor(fetcher);
-    if (page?.kind !== "ready" || !allowed[action] || attempts.get(page.endpoint) !== attempt) return;
-    const { endpoint, view } = page;
+  // Ignore a second click from the same render once begin() replaces its signal.
+  const renderedSignal = active.current?.signal;
+  async function command(action: Action, replay?: Attempt) {
+    if (page?.kind !== "ready" || page.run !== null || renderedSignal?.aborted) return;
+    if (replay ? replay !== attempt || replay.kind !== "unknown" : !allowed[action]) return;
+    const { endpoint, view, scope } = page;
     const signal = begin();
-    const request: Attempt = {
-      kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
+    let request: Attempt = replay ?? {
+      scope, kind: "unknown", action, key: idempotencyKey("portfolio-matching"), sent: new Date().toISOString(),
       version: view.version, evaluation: view.evaluation_version,
     };
-    // Switching away can interrupt even a committed POST. Only a definitive response clears it.
-    attempts.set(endpoint, request);
-    setPage({ endpoint, run: null, kind: "sending" });
+    const target = { endpoint, run: null };
+    setPage({ ...target, kind: "sending" });
+    try {
+      if (replay) {
+        // Replay can execute a never-received request. Require explicit intent
+        // and a fresh authorized read of the original target before that POST.
+        const current = await fetcher(endpoint, { signal, cache: "no-store" });
+        if (signal.aborted) return;
+        if (denied(current)) {
+          setPage({ ...target, kind: "denied", reference: reference(current) });
+          return;
+        }
+        const latest = await readView(current);
+        if (latest.version < minimumVersion(replay)) throw new Error("MATCHING_STALE");
+        request = { ...replay, minimumVersion: latest.version };
+      }
+      const verified = await requestScope(identity, endpoint, signal);
+      if (signal.aborted) return;
+      if (verified !== scope) {
+        setPage({ ...target, kind: "denied", reference: "MATCHING_IDENTITY" });
+        return;
+      }
+      replaceAttempt(scope, replay, request);
+    } catch {
+      if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_RECOVERY" });
+      return;
+    }
     try {
       const response = await fetcher(endpoint + "/evaluations", {
         method: "POST", signal,
         headers: { "Content-Type": "application/json", "If-Match": `"${request.version}"`,
           "Idempotency-Key": request.key },
-        body: JSON.stringify({ action }),
+        body: JSON.stringify({ action: request.action }),
       });
       if (signal.aborted) return;
       if (response.status === 412) {
-        attempts.set(endpoint, { ...request, kind: "changed", reference: reference(response) });
-      } else if (denied(response)) {
-        attempts.delete(endpoint);
-        setPage({ endpoint, run: null, kind: "denied", reference: reference(response) });
+        const changed: Attempt = { ...request, kind: "changed", reference: reference(response) };
+        replaceAttempt(scope, request, changed);
+        setPage({ ...target, kind: "check", attempt: changed });
         return;
-      } else if ([400, 409, 422, 428, 429].includes(response.status)) {
+      }
+      if (denied(response)) {
+        if (!replay) {
+          try { replaceAttempt(scope, request); } catch { /* Keep the view denied even if storage is unavailable. */ }
+        }
+        setPage({ ...target, kind: "denied", reference: reference(response) });
+        return;
+      }
+      if (!replay && [400, 409, 422, 428, 429].includes(response.status)) {
         const problem = await response.json().catch(() => null);
         if (signal.aborted) return;
-        if (attempt) attempts.set(endpoint, attempt);
-        else attempts.delete(endpoint);
+        replaceAttempt(scope, request);
         setPage({ ...page, error: problem?.code ? describe({ problem }) : `請核對資料後再操作（${reference(response)}）` });
         return;
-      } else if (response.ok) {
+      }
+      if (response.ok) {
         const data = await readView(response);
         if (signal.aborted) return;
-        attempts.delete(endpoint);
-        setPage({ endpoint, run: null, kind: "ready", view: data, at: new Date().toISOString() });
+        if (data.version < request.version || (replay && !["true", "false"].includes(
+          response.headers.get("Idempotency-Replayed") ?? ""))) throw new Error("MATCHING_RECEIPT");
+        replaceAttempt(scope, request);
+        // A receipt may be older than the currently displayed evaluation.
+        if (replay) await load(endpoint);
+        else setPage({ ...target, scope, kind: "ready", view: data, at: new Date().toISOString() });
         return;
       }
     } catch {
       if (signal.aborted) return;
       // A dropped response, including an unreadable 200, cannot prove the write failed.
     }
-    setPage({ endpoint, run: null, kind: "check", attempt: attempts.get(endpoint) });
+    setPage({ ...target, kind: "check", attempt: request });
   }
 
   const refresh = () => { if (page) void load(page.endpoint, page.run); };
@@ -271,22 +349,33 @@ export function MatchingScreen({ fetcher }: Pick<ScreenProps, "fetcher">) {
     {page?.kind === "failed" && <StatePanel kind="failed" title="暫時無法評估" reference={page.reference}
       previous={page.previous} retry={refresh} />}
     {attempt && status === "unknown" && <StatePanel kind="unknown" request={attempt.key}
-      sent={timestamp(attempt.sent)} owner="適合度授權人員" query={checking ? refresh : undefined}
+      sent={timestamp(attempt.sent)} owner="適合度授權人員" query={checking && !clarified ? refresh : undefined}
       last={page.kind === "ready" ? timestamp(page.at) : page.kind === "failed" ? "查詢失敗" : "尚未查詢"}
       guidance={`${attempt.action === "evaluate" ? "重新評估" : "請求釐清"}送出時為版本 ${attempt.version}，請查詢目前評估。`} />}
     {attempt && status === "changed" && <p role="alert">
       匹配版本衝突（412），送出版本 {attempt.version}。請重新載入並核對新版。參考代碼 {attempt.reference}
     </p>}
-    {checking && status !== "unknown" && <button onClick={refresh}>重新整理</button>}
+    {checking && (status !== "unknown" || clarified) && <button onClick={refresh}>重新整理</button>}
     {page?.kind === "ready" && view && <>
       <ActionError error={page.error ?? null} />
-      {attempt && status === "observed" && <p role="status">{attempt.action === "evaluate" ? "已查到較新的評估" : "本次評估已登記釐清"}，無需重送。</p>}
+      {attempt && status === "unknown" && <>
+        <p role="status">原客戶 {decodeURIComponent(page.endpoint.split("/")[4] ?? "")}。
+          {(view.evaluation_version ?? 0) > (attempt.evaluation ?? 0) && "已查到較新的評估。"}
+          目前資料無法確認原請求結果。若原請求未送達，重播將執行原操作。</p>
+        <button disabled={view.version < minimumVersion(attempt)}
+          onClick={() => void command(attempt.action, attempt)}>以原鍵重播</button>
+      </>}
       {attempt && status === "compare" && <StatePanel kind="changed" viewed={String(attempt.version)} current={String(view.version)}
         differences={<>
-          <p>{attempt.kind === "changed" ? `版本衝突（412）· ${attempt.reference}` : "原請求結果未知，資料版本已變更。"}
+          <p>版本衝突（412）· {attempt.reference}
             原評估 {attempt.evaluation ?? "尚未建立"} → {summary(view)} · {view.clarification_requested ? "已登記釐清" : "未登記釐清"}</p>
           <button onClick={() => {
-            sessions.get(fetcher)?.delete(page.endpoint);
+            try {
+              replaceAttempt(page.scope, attempt);
+            } catch {
+              refresh();
+              return;
+            }
             setPage({ ...page, attempt: undefined });
           }}>已核對最新版本</button>
         </>} />}

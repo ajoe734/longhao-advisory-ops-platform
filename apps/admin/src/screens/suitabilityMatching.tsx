@@ -6,6 +6,6 @@ export function SuitabilityMatchingScreen(props: ScreenProps) {
   const canReview = props.identity?.roles.includes("suitability_reviewer");
   return <>
     <SuitabilityScreen {...props} />
-    {canReview && <MatchingScreen fetcher={props.fetcher} />}
+    {canReview && <MatchingScreen fetcher={props.fetcher} identity={props.identity} />}
   </>;
 }
