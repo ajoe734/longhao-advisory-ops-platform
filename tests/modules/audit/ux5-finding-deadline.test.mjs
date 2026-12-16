@@ -110,13 +110,20 @@ async function mount(t, owner, finding, now = "2028-03-02T00:00:00Z") {
 
 function checkDeadline(details, status) {
   const text = details.textContent;
+  assert.deepEqual(text.match(/未到期|今日到期|已逾期/g) ?? [], status ? [status] : [], text);
   assert.match(text, /原改善期限（UTC）\s*2028-02-29/);
   assert.equal(text.split(due).length, 2);
-  assert.deepEqual(text.match(/未到期|今日到期|已逾期/g) ?? [], status ? [status] : []);
+  assert.equal(details.querySelector("time")?.dateTime, due);
 }
 
 for (const owner of [false, true]) {
   const entry = owner ? "我的缺失改善" : "稽核計畫";
+  test(entry + " already overdue on first read", async t => {
+    const details = await mount(t, owner, open);
+    checkDeadline(details, "已逾期");
+    assert.match(details.textContent, /待改善/);
+    assert.doesNotMatch(details.textContent, /待獨立複查|退回補正|已結案|展延/);
+  });
   for (const zone of ["Asia/Taipei", "America/Los_Angeles"]) {
     test(entry + " uses UTC through midnight in " + zone, async t => {
       const previous = process.env.TZ;
@@ -127,6 +134,7 @@ for (const owner of [false, true]) {
       });
       const details = await mount(t, owner, open, "2028-02-28T23:59:59.999Z");
       assert.equal(new Date().getDate(), zone === "Asia/Taipei" ? 29 : 28);
+      if (owner) details.querySelector('[name="summary"]').value = "改善草稿";
       checkDeadline(details, "未到期");
       await act(async () => t.mock.timers.tick(1));
       checkDeadline(details, "今日到期");
@@ -136,6 +144,7 @@ for (const owner of [false, true]) {
       checkDeadline(details, "已逾期");
       assert.match(details.textContent, /待改善/);
       assert.equal(details.querySelector("button[type=submit]")?.textContent, owner ? "提交改善證據" : undefined);
+      if (owner) assert.equal(details.querySelector('[name="summary"]').value, "改善草稿");
     });
   }
   for (const finding of [submitted, returned, resubmitted]) {
@@ -156,7 +165,7 @@ for (const owner of [false, true]) {
     const details = await mount(t, owner, closed);
     checkDeadline(details, null);
     assert.match(details.textContent, /已結案/);
-    assert.doesNotMatch(details.textContent, /逾期|待改善|待獨立複查|待責任人/);
+    assert.doesNotMatch(details.textContent, /逾期|待改善|待獨立複查|待責任人|未知/);
     assert.equal(details.querySelector("form"), null);
     for (const row of [rejected, accepted]) {
       const paragraph = [...details.querySelectorAll("p")].find(node => node.textContent.includes(row.note));
@@ -165,7 +174,33 @@ for (const owner of [false, true]) {
       }
     }
   });
-  for (const due_on of [undefined, null, "", "2027-02-29", "2028-04-31", "2028-2-9", "2028-02-29T00:00:00Z"]) {
+  test(entry + " a previous return cannot confirm the latest submission", async t => {
+    const details = await mount(t, owner, { ...returned, submissions: [first, second] });
+    checkDeadline(details, "已逾期");
+    assert.match(details.textContent, /退回補正，對應複查紀錄未知/);
+    assert.ok(details.textContent.includes(rejected.note));
+    assert.doesNotMatch(details.textContent, /已結案|複查結案/);
+  });
+  test(entry + " missing evidence never implies a successful review", async t => {
+    const details = await mount(t, owner, { ...submitted, submissions: [] });
+    assert.match(details.textContent, /提交紀錄未知，待獨立複查/);
+    assert.doesNotMatch(details.textContent, /已提交改善證據|已結案|複查結案/);
+  });
+  test(entry + " closed without date or review details", async t => {
+    const details = await mount(t, owner, { ...closed, due_on: null, reviews: [] });
+    assert.match(details.textContent, /原改善期限（UTC）\s*未知/);
+    assert.match(details.textContent, /已結案，對應複查紀錄未知/);
+    assert.doesNotMatch(details.textContent, /逾期|待改善|複查結案/);
+  });
+  test(entry + " unrecognized state and decision cannot imply return or closure", async t => {
+    const details = await mount(t, owner, { ...submitted, state: "other", reviews: [{ ...rejected, decision: "other" }] });
+    checkDeadline(details, null);
+    assert.match(details.textContent, /缺失狀態未知/);
+    assert.match(details.textContent, /複查結果未知/);
+    assert.doesNotMatch(details.textContent, /退回補正|待改善|已結案|複查結案/);
+    assert.equal(details.querySelector("form"), null);
+  });
+  for (const due_on of [undefined, null, "", "2027-02-29", "2028-04-31", "2028-13-01", "2028-2-9", "2028-02-29T00:00:00Z"]) {
     test(entry + " unknown date " + JSON.stringify(due_on), async t => {
       const details = await mount(t, owner, { ...open, due_on });
       assert.match(details.textContent, /原改善期限（UTC）\s*未知/);
