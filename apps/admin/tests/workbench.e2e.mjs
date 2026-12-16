@@ -355,7 +355,7 @@ try {
       assert.ok(candidateReads.length > 0, "the research-candidate route must have been exercised");
       assert.equal(candidateReads.every(actor => actor === analystReviewer.authorization), true, "every research-candidate read must carry the analyst-reviewer identity");
       assert.equal(writes.length, 1, "exactly one rejection POST, never a silent resend");
-      assert.equal(writes[0].actor, analystReviewer.authorization, "the rejection POST must carry the analyst-reviewer identity");
+      assert.equal(writes[0].actor === analystReviewer.authorization, true, "the rejection POST must carry the analyst-reviewer identity");
       assert.equal(writes[0].ifMatch, '"1"');
       assert.ok(writes[0].idempotency, "rejection POST must carry an idempotency key");
       assert.equal(writes[0].reasonCode, "analyst_rejected", "rejection POST must carry the analyst_rejected reason code");
@@ -463,8 +463,12 @@ try {
         // flight must not be treated as "give up" now that the row has genuinely been
         // focused — the next visible row must still receive focus once c1 disappears.
         await page.keyboard.press("Tab");
-        assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest('[id="research:c1"]'))),
-          "Tab must land inside the still-present original row before the in-flight refresh removes it");
+        // closest() matches the row itself (tabIndex=-1), so it would pass even if focus
+        // never actually moved off the article. Require the real Tab destination: the row's
+        // own title button (workbench.tsx:405-408), proving focus genuinely advanced.
+        assert.ok(await page.evaluate(() =>
+          document.activeElement === document.querySelector('[id="research:c1"] h3 button')),
+          "Tab must move focus onto the still-present original row's own title button before the in-flight refresh removes it");
       }
       refreshRead.resolve();
       await longRow.waitFor({ state: "detached" });
@@ -478,14 +482,18 @@ try {
         const after = await page.evaluate(() => {
           const node = document.activeElement;
           const rect = node.getBoundingClientRect();
-          return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
+          return { id: node.closest(".work-item")?.id ?? null, top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
         });
+        assert.ok(after.id, "the row that receives focus after a Tab-confirmed redirect must be a genuine worklist row");
         assert.ok(after.bottom > 0 && after.top < after.vh,
           "the row that receives focus after a Tab-confirmed redirect must be visible in the viewport: " + JSON.stringify(after));
         await page.keyboard.press("Tab");
         await page.waitForFunction(() => document.activeElement !== document.body);
-        assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest(".workbench"))),
-          "the next Tab after this redirect must stay inside the workbench");
+        // ".workbench" also wraps the search/filter/sort controls, so landing there would
+        // satisfy the old assertion without proving the Tab actually entered the row that
+        // just took over focus duty. Require the real destination: that same row's button.
+        assert.ok(await page.evaluate(id => document.activeElement === document.querySelector(`[id="${id}"] h3 button`), after.id),
+          "the next Tab after this redirect must land inside that same redirected row's title button");
       }
       await screenshot("return-refresh-" + scenario);
       await page.unroute("**/api/v1/work-items");
@@ -511,6 +519,7 @@ try {
         review_case_id: null, correlation_reference: null, safe_recovery: null,
       });
       let candidateGone = false;
+      const writes = [];
       await page.route("**/api/v1/work-items", route => {
         const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
         const items = candidateGone ? others : [...others.slice(0, 20), workItem("c1", "ready_for_decision"), ...others.slice(20)];
@@ -521,6 +530,7 @@ try {
         return route.fulfill({ json: body, headers: { ETag: `"${body.version}"` } });
       });
       await page.route("**/api/v1/research-candidates/c1/rejection", async route => {
+        writes.push(true);
         candidateGone = true;
         return route.fulfill({ json: candidate(2, "rejected", []), headers: { ETag: '"2"' } });
       });
@@ -529,7 +539,13 @@ try {
       await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
       const longRow = page.locator('[id="research:c1"]');
       await longRow.waitFor();
-      await longRow.getByRole("button", { name: "開啟工作" }).click();
+      const opener = longRow.getByRole("button", { name: "開啟工作" });
+      // Capture the leave-scroll position the same way the long-list section above does:
+      // reading window.scrollY after the click can race against the navigation itself.
+      await opener.scrollIntoViewIfNeeded();
+      const beforeLeaveScroll = await page.evaluate(() => window.scrollY);
+      assert.ok(beforeLeaveScroll > 1000, "a 31-row list should need real scroll to reach row 21: " + beforeLeaveScroll);
+      await opener.click();
       await page.waitForURL(/candidates\/c1$/);
       const reject = page.getByRole("button", { name: "拒絕", exact: true });
       await reject.waitFor();
@@ -544,14 +560,23 @@ try {
       const completeThenReturn = await page.evaluate(() => {
         const node = document.activeElement;
         const rect = node.getBoundingClientRect();
-        return { top: rect.top, bottom: rect.bottom, vh: window.innerHeight };
+        return { id: node.closest(".work-item")?.id ?? null, top: rect.top, bottom: rect.bottom, vh: window.innerHeight, scrollY: window.scrollY };
       });
+      assert.ok(completeThenReturn.id, "the row that receives focus must be a genuine worklist row");
       assert.ok(completeThenReturn.bottom > 0 && completeThenReturn.top < completeThenReturn.vh,
         "a rejection that completed before the return must still redirect focus into the viewport: " + JSON.stringify(completeThenReturn));
+      // The restored scroll must match where the user actually left, not snap back to the top —
+      // the same Y1 regression the long-list section above guards for the "still there, completes
+      // later" path; this path (already gone by the return's own read) must not regress either.
+      assert.ok(Math.abs(completeThenReturn.scrollY - beforeLeaveScroll) < 2,
+        "return must restore the exact scroll position the user left at: " + JSON.stringify({ beforeLeaveScroll, completeThenReturn }));
+      assert.equal(await page.getByRole("combobox", { name: "顯示狀態" }).inputValue(), "ready_for_decision");
+      assert.equal(await page.locator('[id="research:c1"]').count(), 0, "the rejected row must not be in the restored list at all");
+      assert.equal(writes.length, 1, "exactly one rejection POST, never a silent resend");
       await page.keyboard.press("Tab");
       await page.waitForFunction(() => document.activeElement !== document.body);
-      assert.ok(await page.evaluate(() => Boolean(document.activeElement?.closest(".workbench"))),
-        "the next Tab after a pre-completed rejection's focus redirect must stay inside the workbench");
+      assert.ok(await page.evaluate(id => document.activeElement === document.querySelector(`[id="${id}"] h3 button`), completeThenReturn.id),
+        "the next Tab after a pre-completed rejection's focus redirect must land inside that same redirected row's title button");
       await screenshot("return-complete-then-return");
       await page.unroute("**/api/v1/work-items");
       await page.unroute("**/api/v1/research-candidates/c1");
@@ -626,6 +651,84 @@ try {
       await screenshot("return-waiting-person-without-command");
       await page.unroute("**/api/v1/work-items");
       await page.unroute("**/api/v1/research-candidates/c1");
+    }
+
+    // #5: distinct from #4 above — there, c1 is still present (and still focused) at the
+    // moment of return, and only a *later* background refresh excludes it, so the redirect
+    // runs through the "a row that had focus disappeared" effect (workbench.tsx:314-320). Here
+    // the exclusion happens before the user ever clicks "return" at all, so the very read the
+    // return itself triggers already omits c1 — the initial restore effect never finds it in
+    // the DOM in the first place (workbench.tsx:263-275) and must redirect immediately, with no
+    // command of the user's own sent. Both paths must restore the same leave-scroll position.
+    {
+      const candidate = (allowedActions) => ({
+        id: "c1", version: 1, state: "received", artifact_ref: { system: "synthetic", kind: "report", external_id: "report-c1" },
+        validation_failure_codes: [], evidence_bundle_refs: [{ system: "synthetic", external_id: "source-c1", kind: "report" }],
+        received_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z", allowed_actions: allowedActions,
+      });
+      const workItem = (id, status) => ({
+        work_item_id: "research:" + id, work_type: "研究候選", workspace: "研究與決策",
+        title: "確認研究候選與來源版本", source: "Pantheon adapter", subject: "候選：" + id,
+        reason: "候選狀態：received", assignee: "未提供承辦人", assigned_to_other: null, due_at: null,
+        priority: "high", status, next_step: "查看候選證據並決定是否拒絕", open_path: "/research/candidates/" + id,
+        review_case_id: null, correlation_reference: null, safe_recovery: null,
+      });
+      let withdrawn = false;
+      const writes = [];
+      await page.route("**/api/v1/work-items", route => {
+        const others = Array.from({ length: 30 }, (_, i) => workItem("r" + String(i).padStart(2, "0"), "ready_for_decision"));
+        const items = [...others.slice(0, 20), workItem("c1", withdrawn ? "waiting_person" : "ready_for_decision"), ...others.slice(20)];
+        return route.fulfill({ json: { items } });
+      });
+      await page.route("**/api/v1/research-candidates/c1", route => {
+        const body = candidate(withdrawn ? [] : ["reject_research_candidate"]);
+        return route.fulfill({ json: body, headers: { ETag: `"${body.version}"` } });
+      });
+      await page.route("**/api/v1/research-candidates/c1/rejection", route => {
+        writes.push(true);
+        return route.fulfill({ json: candidate([]), headers: { ETag: '"2"' } });
+      });
+      await page.goto("about:blank");
+      await page.goto(origin + "/admin/?as=analyst-reviewer#/work");
+      await page.getByRole("combobox", { name: "顯示狀態" }).selectOption("ready_for_decision");
+      const longRow = page.locator('[id="research:c1"]');
+      await longRow.waitFor();
+      const opener = longRow.getByRole("button", { name: "開啟工作" });
+      await opener.scrollIntoViewIfNeeded();
+      const beforeLeaveScroll = await page.evaluate(() => window.scrollY);
+      assert.ok(beforeLeaveScroll > 1000, "a 31-row list should need real scroll to reach row 21: " + beforeLeaveScroll);
+      // Someone else resolves c1 (maker/checker elsewhere) before the user even clicks "open",
+      // let alone "return" — the return's own GET will already reflect the exclusion.
+      withdrawn = true;
+      await opener.click();
+      await page.waitForURL(/candidates\/c1$/);
+      await page.getByRole("button", { name: "返回原工作清單", exact: true }).click();
+      await page.waitForURL(/#\/work$/);
+      await page.waitForFunction(() => document.activeElement !== document.body
+        && Boolean(document.activeElement?.closest(".workbench")));
+      const beforeReturn = await page.evaluate(() => {
+        const node = document.activeElement;
+        const rect = node.getBoundingClientRect();
+        return { id: node.closest(".work-item")?.id ?? null, top: rect.top, bottom: rect.bottom, vh: window.innerHeight, scrollY: window.scrollY };
+      });
+      assert.ok(beforeReturn.id && beforeReturn.id !== "research:c1",
+        "a row already excluded by the return's own read must not be the one that receives focus: " + JSON.stringify(beforeReturn));
+      assert.ok(beforeReturn.bottom > 0 && beforeReturn.top < beforeReturn.vh,
+        "a row excluded before the return's own read must still redirect focus into the viewport: " + JSON.stringify(beforeReturn));
+      assert.ok(Math.abs(beforeReturn.scrollY - beforeLeaveScroll) < 2,
+        "return must restore the exact scroll position the user left at, even when the initial restore never finds the saved row at all: "
+        + JSON.stringify({ beforeLeaveScroll, beforeReturn }));
+      assert.equal(await page.getByRole("combobox", { name: "顯示狀態" }).inputValue(), "ready_for_decision");
+      assert.equal(await page.locator('[id="research:c1"]').count(), 0, "the excluded row must not be in the restored list at all");
+      assert.equal(writes.length, 0, "no command was ever sent in this scenario");
+      await page.keyboard.press("Tab");
+      await page.waitForFunction(() => document.activeElement !== document.body);
+      assert.ok(await page.evaluate(id => document.activeElement === document.querySelector(`[id="${id}"] h3 button`), beforeReturn.id),
+        "the next Tab after this redirect must land inside that same redirected row's title button");
+      await screenshot("return-waiting-person-before-return");
+      await page.unroute("**/api/v1/work-items");
+      await page.unroute("**/api/v1/research-candidates/c1");
+      await page.unroute("**/api/v1/research-candidates/c1/rejection");
     }
 
     await page.close();
