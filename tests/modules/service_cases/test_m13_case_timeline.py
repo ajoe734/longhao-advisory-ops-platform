@@ -11,6 +11,7 @@ import yaml
 
 from modules.service_cases.domain import ActorContext, ForbiddenError, NotFoundError, wire_time
 from modules.service_cases.http import M13Controller
+from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender
 
 from tests.modules.service_cases.conftest import (
     CHANNEL_BINDING,
@@ -167,8 +168,16 @@ def test_response_timeline_exposes_internal_workflow_but_only_sent_content_to_ow
     assert service.list_case_responses(customer_context(), case["id"]).data["items"] == []
 
     m13["clock"].advance(10)
+    provider = LocalMessagingProvider()
+    sender = ResponseDispatchSender(m13["repository"], provider, max_attempts=1)
+    worker_result = sender.run_once("timeline-worker-1")
+    assert worker_result.processed == 1
+    attempt = next(
+        a for (tenant, _), a in m13["repository"].snapshot().response_attempts.items()
+        if tenant == TENANT and a.response_id == dispatch["id"]
+    )
     receive_receipt(m13, messaging_adapter, {
-        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": "timeline-sent-001",
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
         "provider_status": "sent", "provider_occurred_at": wire_time(m13["clock"]()),
         "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="timeline-receipt-001")

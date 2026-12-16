@@ -477,6 +477,8 @@ class SlaEvent:
     occurred_at: datetime
     actor_id: str
     reason_code: str
+    note: str | None = None
+    evidence_asset_ids: list[str] = field(default_factory=list)
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)

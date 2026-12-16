@@ -32,6 +32,25 @@ def test_workbench_survives_extra_seeds(desktop):
     s.call("member-a", "GET", "/work-items", expect=(403,))
 
 
+def test_workbench_seeds_resolve_by_citing_a_real_outbound_contact(desktop):
+    """Pins that `apps/admin/tests/serve-workbench.py` logs a genuine
+    outbound interaction citing its ``notice`` asset for each case before
+    resolving it. Citing that asset directly with no case history behind
+    it is exactly the fabricated-evidence shape service.py's
+    ``_notice_evidence_block`` rejects as ``customer_notice_mismatch``
+    (UX5-SERVICE-DEV Codex 五審 #1)."""
+    s, _ = desktop
+    work = s.call("service-agent", "GET", "/work-items").body["items"]
+    seeded = [row for row in work if "合成瀏覽器驗收案件 " in str(row)]
+    assert len(seeded) == 12
+    case_id = seeded[0]["work_item_id"].split(":", 1)[1]
+    case = s.call("service-agent", "GET", f"/service-cases/{case_id}").body
+    assert case["state"] == "resolved"
+    interactions = s.call("service-agent", "GET", f"/service-cases/{case_id}/interactions").body["items"]
+    outbound = [row for row in interactions if row["direction"] == "outbound"]
+    assert len(outbound) == 1
+
+
 def test_revocation_after_lookup(desktop):
     s, plan = desktop
     check_revocation(s, plan)
