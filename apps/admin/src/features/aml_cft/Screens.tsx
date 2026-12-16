@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
-import { attachSyntheticEvidence, idempotencyKey, navigate, routeParam, useViewState } from "../../shell/runtime";
+import { idempotencyKey, navigate, routeParam, useViewState } from "../../shell/runtime";
 import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
 import { CheckStatusPanel } from "./CheckStatusPanel";
 import { FetchM04Api, M04ApiError, type CaseSnapshot, type Versioned } from "./api";
@@ -295,8 +295,12 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
       setPending(false);
     }
   };
-  const act = async (...[scope, kind, reason]: ["investigation", InvestigationAction, string] | ["review", ReviewAction, string]) => {
+  const act = async (...[scope, kind, reason, evidence]:
+    ["investigation", InvestigationAction, string, string] | ["review", ReviewAction, string, string[]]) => {
     if (!id || pending || state.kind !== "ready" || missingSubject || memory.recovery || state.value.version < memory.floor) return;
+    // The officer or supervisor must explicitly designate usable restricted
+    // evidence for this exact command. No evidence selected means no command.
+    if (scope === "investigation" ? !evidence : !evidence.length) return;
     const { tenant_id, application_id, customer_id, version, risk_level, actions } = state.value;
     const original = { id, tenant_id, application_id, customer_id, version, risk_level, actionCount: actions.length };
     const etag = `"${original.version}"`;
@@ -304,18 +308,6 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     setPending(true);
     setMessage("");
     setError(null);
-    let evidence: string;
-    try {
-      evidence = await attachSyntheticEvidence(fetcher, "AML 合成作業證據", "aml_restricted");
-    } catch (failure) {
-      setPending(false);
-      if (failure instanceof Error && /^EVIDENCE_UPLOAD_FAILED_(401|403|404)$/.test(failure.message)) {
-        setState({ kind: "denied" });
-        return;
-      }
-      setError("證據上傳失敗，尚未送出案件作業。請重試。");
-      return;
-    }
     if (scope === "investigation") {
       const body = { action: kind, reason_code: reason, restricted_note_asset_id: evidence };
       const expectedState = kind === "escalate" ? "escalated"
@@ -325,7 +317,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
     } else {
       const body = {
         decision: kind, risk_level: kind === "deny" ? "high" : original.risk_level,
-        reason_code: reason, restricted_evidence_ids: [evidence],
+        reason_code: reason, restricted_evidence_ids: evidence,
       };
       const expectedDecision = { approve: "approved", deny: "denied", request_information: "pending" } as const;
       await submit({ original, operation: "decide_aml_case", expectedDecision: expectedDecision[kind],
@@ -369,7 +361,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         <p>原送出版本 {state.value.version}，{state.message}（目前版本：{state.currentVersion ?? "待重讀"}）</p>
         <button disabled={pending} onClick={() => void reread()}>重載並檢視差異</button>
       </div>
-    </section> : <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery || missingSubject} onInvestigate={(kind, reason) => act("investigation", kind, reason)}
-      onReview={(kind, reason) => act("review", kind, reason)} onReload={reread} />}
+    </section> : <AmlCaseDetail key={state.kind} state={state} busy={pending || !!recovery || missingSubject}
+      onInvestigate={(kind, reason, note) => act("investigation", kind, reason, note)}
+      onReview={(kind, reason, ids) => act("review", kind, reason, ids)} onReload={reread} />}
   </div>;
 }

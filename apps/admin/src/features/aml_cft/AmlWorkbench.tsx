@@ -1,5 +1,6 @@
 import React, { useState } from "react";
-import type { AmlCase, AmlCaseInvestigation, InvestigationAction, Page, ReviewAction, ScreeningState, ViewState } from "./types";
+import { ACTION_LABEL, EvidenceSelection, SCREENING_LABEL, evidenceCandidates } from "./EvidenceSelection";
+import type { AmlCase, AmlCaseInvestigation, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 const CASE_STATE_LABEL: Record<AmlCase["state"], string> = {
@@ -45,17 +46,6 @@ export function AmlCaseList({ state, onSelect, onReload }: { state: ViewState<Pa
   );
 }
 
-const SCREENING_LABEL: Record<ScreeningState, string> = {
-  pending: "待檢核", clear: "已通過", possible_match: "可能命中", confirmed_match: "確認命中",
-  identity_conflict: "資料矛盾", edd_required: "需加強審查", error: "檢核發生異常",
-};
-
-const ACTION_LABEL: Record<string, string> = {
-  request_edd: "要求加強審查", request_information: "要求補件", record_investigation: "記錄調查",
-  escalate: "移交主管", decision_request_information: "主管退回補正", decision_approve: "核定解除",
-  decision_deny: "核定限制", record_filing_reference: "登錄歷史申報引用",
-};
-
 export function AmlCaseDetail({
   state,
   busy,
@@ -65,13 +55,15 @@ export function AmlCaseDetail({
 }: {
   state: ViewState<AmlCaseInvestigation>;
   busy: boolean;
-  onInvestigate: (kind: InvestigationAction, reasonCode: string) => void;
-  onReview: (kind: ReviewAction, reasonCode: string) => void;
+  onInvestigate: (kind: InvestigationAction, reasonCode: string, noteAssetId: string) => void;
+  onReview: (kind: ReviewAction, reasonCode: string, evidenceIds: string[]) => void;
   onReload: () => void;
 }) {
   const [investigation, setInvestigation] = useState<InvestigationAction>("record_investigation");
   const [reason, setReason] = useState("");
   const [decisionReason, setDecisionReason] = useState("");
+  const [noteAssetId, setNoteAssetId] = useState<string[]>([]);
+  const [decisionEvidenceIds, setDecisionEvidenceIds] = useState<string[]>([]);
 
   if (state.kind === "loading") return <p role="status">案件載入中…</p>;
   if (state.kind === "denied") return <p role="alert">無權限檢視此資料，或資料不存在。</p>;
@@ -83,6 +75,7 @@ export function AmlCaseDetail({
   const canDecide = state.kind === "ready" && isAllowed(item.allowed_actions, "decide_aml_case");
   const next = { open: "AML 專責調查", under_review: "AML 專責補正或移交覆核", escalated: "AML 主管覆核",
     cleared: "已恢復一般作業", rejected: "限制已核定", closed: "已結案" }[item.state];
+  const candidates = evidenceCandidates(item);
 
   return (
     <section className="m04-panel m04-stack" aria-labelledby="aml-case-detail-title">
@@ -135,7 +128,8 @@ export function AmlCaseDetail({
       {(canAct || canDecide) && <p className="m04-restricted-banner">不可同一人完成受限例外製作與核定。</p>}
       {canAct && <form className="m04-decision-grid" onSubmit={(event) => {
         event.preventDefault();
-        onInvestigate(investigation, reason.trim());
+        if (!noteAssetId[0]) return;
+        onInvestigate(investigation, reason.trim(), noteAssetId[0]);
       }}>
         <label>調查動作
           <select disabled={busy} value={investigation} onChange={(event) => setInvestigation(event.target.value as InvestigationAction)}>
@@ -145,14 +139,21 @@ export function AmlCaseDetail({
           </select>
         </label>
         <label>調查或處置理由<input disabled={busy} maxLength={80} value={reason} onChange={(event) => setReason(event.target.value)} required /></label>
-        <button type="submit" disabled={busy || !reason.trim()}>送出調查作業</button>
+        <EvidenceSelection legend="本次調查引用的受限筆記" mode="single" disabled={busy}
+          candidates={candidates} selected={noteAssetId} onChange={setNoteAssetId} />
+        <button type="submit" disabled={busy || !reason.trim() || !noteAssetId[0]}>送出調查作業</button>
       </form>}
       {canDecide && <div className="m04-stack">
         <label>核定或退回理由<input disabled={busy} maxLength={80} value={decisionReason} onChange={(event) => setDecisionReason(event.target.value)} /></label>
+        <EvidenceSelection legend="本次核決引用的受限證據" mode="multiple" disabled={busy}
+          candidates={candidates} selected={decisionEvidenceIds} onChange={setDecisionEvidenceIds} />
         <div className="m04-buttons">
-          <button disabled={busy || !decisionReason.trim()} onClick={() => onReview("request_information", decisionReason.trim())}>退回補正</button>
-          <button disabled={busy || !decisionReason.trim()} onClick={() => onReview("approve", decisionReason.trim())}>核定解除</button>
-          <button disabled={busy || !decisionReason.trim()} onClick={() => onReview("deny", decisionReason.trim())}>核定限制</button>
+          <button disabled={busy || !decisionReason.trim() || !decisionEvidenceIds.length}
+            onClick={() => onReview("request_information", decisionReason.trim(), decisionEvidenceIds)}>退回補正</button>
+          <button disabled={busy || !decisionReason.trim() || !decisionEvidenceIds.length}
+            onClick={() => onReview("approve", decisionReason.trim(), decisionEvidenceIds)}>核定解除</button>
+          <button disabled={busy || !decisionReason.trim() || !decisionEvidenceIds.length}
+            onClick={() => onReview("deny", decisionReason.trim(), decisionEvidenceIds)}>核定限制</button>
         </div>
       </div>}
     </section>
