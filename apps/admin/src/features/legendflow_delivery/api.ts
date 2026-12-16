@@ -48,6 +48,12 @@ function sameJob(a: Target, b: Delivery) {
     a.dead_letter?.event_id === b.dead_letter?.event_id;
 }
 
+function validTarget(row: Target | Delivery) {
+  const job = row.dead_letter;
+  return Boolean(row.tenant_id && row.id && row.customer_id && row.publication_id && row.channel && row.content_sha256 &&
+    validVersion(row.version) && (!job || (job.id && job.event_id && validVersion(job.version))));
+}
+
 export function recoveryKey(row: Target | Delivery) {
   return JSON.stringify([row.tenant_id, row.id]);
 }
@@ -76,7 +82,7 @@ export function awaitingOriginal(row: Delivery, attempt: Recovery) {
 }
 
 export function recoveryAction(row: Delivery, actor: string | undefined, attempt?: Recovery): Operation | null {
-  if (!actor || !row.tenant_id || !row.id || !validVersion(row.version) || row.delivered_at || row.read_at) return null;
+  if (!actor || !validTarget(row) || row.delivered_at || row.read_at) return null;
   const canQuery = row.allowed_actions.includes("reconcile_delivery") &&
     ["queued", "unknown", "accepted", "failed"].includes(row.state);
   if (attempt) {
@@ -88,9 +94,7 @@ export function recoveryAction(row: Delivery, actor: string | undefined, attempt
         sameJob(attempt.original, row) && canQuery ? "reconcile_delivery" : null;
     }
   }
-  const job = row.dead_letter;
-  if (row.state === "failed" && job?.id && job.event_id && validVersion(job.version) &&
-      row.allowed_actions.includes("redrive_delivery_event")) {
+  if (row.state === "failed" && row.dead_letter && row.allowed_actions.includes("redrive_delivery_event")) {
     return "redrive_delivery_event";
   }
   return canQuery ? "reconcile_delivery" : null;
@@ -100,7 +104,12 @@ function validVersion(value: number) {
   return Number.isSafeInteger(value) && value > 0;
 }
 
-function commandBody(operation: Operation, original: Target, reason: string, actor: string) {
+function matchesReceipt(original: Target, receipt?: CallbackReceipt) {
+  return receipt?.receipt_id && receipt.event_id === original.dead_letter?.event_id &&
+    ["accepted", "duplicate"].includes(receipt.status);
+}
+
+function commandBody(operation: Operation, original: Target | Delivery, reason: string, actor: string) {
   const body = { reason_code: reason };
   return JSON.stringify(operation === "reconcile_delivery" ? body : {
     ...body, approved_by: actor, expected_event_id: original.dead_letter!.event_id,
@@ -120,12 +129,15 @@ function restore(actor: string, row: Delivery): Recovery | undefined {
   const saved = JSON.parse(raw);
   const attempt: Recovery = saved.attempt;
   const { original, operation, key, reason, body, phase } = attempt;
-  const job = original.dead_letter;
-  if (saved.actor !== actor || !sameLineage(original, row) || !validVersion(original.version) ||
+  if (saved.actor !== actor || !validTarget(original) ||
       !["reconcile_delivery", "redrive_delivery_event"].includes(operation) ||
       !["submitting", "unknown", "conflict", "blocked", "accepted", "queried"].includes(phase) ||
       !key.startsWith(operation + ":") || !reason.trim() || reason.length > 80 ||
-      (operation === "redrive_delivery_event" && (!job?.id || !job.event_id || !validVersion(job.version))) ||
+      (operation === "redrive_delivery_event" && (!original.dead_letter || original.state !== "failed")) ||
+      (phase === "accepted" && (operation !== "redrive_delivery_event" || !matchesReceipt(original, attempt.receipt))) ||
+      (phase !== "accepted" && attempt.receipt !== undefined) ||
+      (phase === "queried" && (operation !== "reconcile_delivery" || !attempt.currentVersion ||
+        !validVersion(attempt.currentVersion) || attempt.currentVersion <= original.version)) ||
       body !== commandBody(operation, original, reason, actor)) throw new Error("invalid_delivery_command");
   return phase === "submitting" ? { ...attempt, phase: "unknown" } : attempt;
 }
@@ -192,7 +204,7 @@ export class FetchM09Api {
   private authorize(row: Delivery): Delivery {
     const id = recoveryKey(row);
     const readOnly = { ...row, allowed_actions: [] };
-    if (!this.actor || !row.tenant_id || !row.id || !validVersion(row.version)) return readOnly;
+    if (!this.actor || !validTarget(row) || !Array.isArray(row.allowed_actions)) return readOnly;
     let prior = this.attempts.get(id);
     if (!prior) {
       try {
@@ -200,12 +212,12 @@ export class FetchM09Api {
       } catch {
         return readOnly;
       }
-      if (prior) this.attempts.set(id, prior);
     }
     if (prior) {
       if (!sameLineage(prior.original, row) || row.version < prior.original.version) return readOnly;
       if ((prior.phase === "unknown" || prior.phase === "submitting") &&
           (!row.allowed_actions.includes(prior.operation) || !sameJob(prior.original, row))) return readOnly;
+      this.attempts.set(id, prior);
     }
     this.listed.set(id, row);
     return row;
@@ -257,12 +269,13 @@ export class FetchM09Api {
     if (!this.actor || this.listed.get(id) !== row) return;
     const prior = this.attempts.get(id);
     const operation = recoveryAction(row, this.actor, prior);
-    if (!operation || !reason.trim() || reason.trim().length > 80) return;
+    const reasonCode = reason.trim();
+    if (!operation || !reasonCode || reasonCode.length > 80) return;
     const now = new Date().toISOString();
-    const request: Recovery = prior?.phase === "unknown" && awaitingOriginal(row, prior)
+    const request: Recovery = prior?.phase === "unknown"
       ? { ...prior, phase: "submitting", lastQuery: now }
-      : { original: target(row), operation, key: idempotencyKey(operation), reason: reason.trim(),
-          body: commandBody(operation, target(row), reason.trim(), this.actor),
+      : { original: target(row), operation, key: idempotencyKey(operation), reason: reasonCode,
+          body: commandBody(operation, row, reasonCode, this.actor),
           sent: now, lastQuery: operation === "reconcile_delivery" ? now : undefined, phase: "submitting" };
     if (!this.update(request)) return;
     const { original } = request;
@@ -273,20 +286,23 @@ export class FetchM09Api {
             (result.entitlement_id !== undefined && !sameLineage(original, result))) throw new Error("delivery_mismatch");
         this.update({ ...request, phase: "queried", currentVersion: result.version }, true);
       } else {
-        const job = original.dead_letter!;
         const receipt = await this.command<CallbackReceipt>(request);
-        if (receipt.event_id !== job.event_id || !receipt.receipt_id ||
-            !["accepted", "duplicate"].includes(receipt.status)) throw new Error("receipt_mismatch");
+        if (!matchesReceipt(original, receipt)) throw new Error("receipt_mismatch");
         const { event_id, receipt_id, status, received_at, correlation_id } = receipt;
         this.update({ ...request, phase: "accepted", receipt: { event_id, receipt_id, status, received_at, correlation_id } }, true);
       }
     } catch (error) {
       const problem = error instanceof M09ApiError ? error.problem : undefined;
       const status = problem?.status;
-      const phase = status === 412 ? "conflict" : !status || status >= 500 || status === 408 ? "unknown" : "blocked";
+      const denied = status === 401 || status === 403;
+      // Authorization is checked before the server looks up an idempotency
+      // receipt. A denied replay says nothing about the first request.
+      const unresolved = !status || status >= 500 || status === 408 || (denied && prior?.phase === "unknown");
+      const phase = status === 412 ? "conflict" : unresolved ? "unknown" : "blocked";
+      if (denied) this.listed.delete(id);
       const issue = problem ? `${problem.code}（${problem.correlation_id}）` : "連線中斷或回應無法核對";
       this.update({ ...request, phase, issue, currentVersion: problem?.current_version ?? undefined },
-        phase === "conflict" || status === 403 || status === 401);
+        phase === "conflict" || denied);
     }
   }
 
