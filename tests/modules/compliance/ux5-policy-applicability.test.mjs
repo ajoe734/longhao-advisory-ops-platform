@@ -26,7 +26,7 @@ function version(revision, state) {
     filing_note: "合成送件", filing_receipt: evidence(revision + 6),
     decision: state === "submitted" ? null : {
       decision: approved ? "approve" : "return", at, actor_id: actor.actor_id,
-      reason: approved ? "已核對合成條文" : "請補舊約過渡安排", evidence: evidence(approved ? "a" : "b"),
+      reason: approved ? "已核對合成條文" : "請補舊約過渡安排", evidence: evidence("abc"[revision - 1]),
     },
   };
 }
@@ -73,13 +73,15 @@ async function mount(t, initial) {
     if (url === "/api/v1/compliance/materials") return Response.json({ items: [], next_cursor: null });
     if (url === "/api/v1/compliance/policies") {
       reads++;
-      return response instanceof Response ? response : Response.json(response);
+      const result = await response;
+      return result instanceof Response ? result : Response.json(result);
     }
     return new Response(null, { status: 404 });
   };
   window.eval(script);
   const find = selector => window.document.querySelector(".compliance-workspace " + selector);
-  const button = label => [...find("nav").parentElement.querySelectorAll("button")].find(b => b.textContent === label);
+  const button = label => [...window.document.querySelectorAll(".compliance-workspace button")]
+    .find(b => b.textContent === label);
   const summary = () => find("details > summary");
   await until(() => find(".panel")?.textContent.includes("尚無素材"));
   button("制度版本").click();
@@ -111,7 +113,119 @@ function checkVersion(text, row, status) {
   assert.ok(text.includes(row.change_summary), text);
   assert.ok(text.includes(row.revision_sha256), text);
   assert.ok(text.includes(row.effective_at ?? "尚未生效"), text);
+  if (!row.effective_at) assert.ok(!text.includes(row.created_at), "建立時間不能當作生效時間");
 }
+
+test("no approval on the baseline, first submission or first return", async t => {
+  const ui = await mount(t, board(1, []));
+  const [empty, none] = summaryRows(ui.summary());
+  assert.match(empty, /尚無核准版本/);
+  assert.match(none, /待提出版本/);
+  for (const [number, state, status] of [[2, "submitted", "待法遵覆核"], [3, "returned", "退回補正"]]) {
+    const row = version(1, state);
+    await ui.reload(board(number, [row], state === "submitted" ? decide : []));
+    const [current, revision] = summaryRows(ui.summary());
+    assert.equal(current, empty);
+    checkVersion(revision, row, status);
+  }
+});
+
+test("server approval moves v2 into the current row and keeps the original v1 evidence", async t => {
+  const ui = await mount(t, board(3, [first]));
+  const [current, none] = summaryRows(ui.summary());
+  checkVersion(current, first, "合成核准");
+  assert.match(none, /無進行中改版/);
+  await ui.reload(board(4, [first, pending], decide));
+  assert.equal(summaryRows(ui.summary())[0], current);
+  assert.ok(ui.button("提交制度覆核"));
+
+  const second = version(2, "approved");
+  await ui.reload(board(5, [{ ...first, state: "superseded" }, second]));
+  const [updated, revision] = summaryRows(ui.summary());
+  checkVersion(updated, second, "合成核准");
+  assert.ok(!updated.includes(first.revision_sha256));
+  assert.equal(revision, none);
+  assert.equal(ui.button("提交制度覆核"), undefined);
+  const summary = ui.summary();
+  summary.click();
+  const [latest, original] = summary.parentElement.querySelectorAll(":scope > details");
+  assert.match(latest.querySelector("summary").textContent, /v2 · 合成核准/);
+  const label = original.querySelector("summary");
+  assert.match(label.textContent, /v1 · 已被新版取代/);
+  label.click();
+  assert.ok(original.open);
+  for (const field of [first.change_summary, first.effective_at, first.revision_sha256,
+    first.document_evidence.asset_id, first.training_evidence.asset_id, first.filing_receipt.asset_id,
+    first.decision.reason, first.decision.evidence.asset_id]) {
+    assert.ok(original.textContent.includes(field), field);
+  }
+  assert.match(ui.find(".panel").textContent, /合成核准僅供演練/);
+  assert.match(ui.find(".panel section p").textContent, /公司核定 TBD · 對客顯示 關閉 · 服務啟用 關閉/);
+});
+
+test("v3 replaces a returned proposal without reviving the v2 task in the summary", async t => {
+  const third = version(3, "submitted");
+  const ui = await mount(t, board(6, [first, returned, third], decide));
+  const [current, revision] = summaryRows(ui.summary());
+  checkVersion(current, first, "合成核准");
+  checkVersion(revision, third, "待法遵覆核");
+  assert.doesNotMatch(ui.summary().textContent, /退回補正/);
+  const approved = version(3, "approved");
+  await ui.reload(board(7, [{ ...first, state: "superseded" }, returned, approved]));
+  const [updated, none] = summaryRows(ui.summary());
+  checkVersion(updated, approved, "合成核准");
+  assert.match(none, /無進行中改版/);
+  assert.doesNotMatch(ui.summary().textContent, /退回補正/);
+  assert.match(ui.find("details").textContent, /v2 · 退回補正.*請補舊約過渡安排/);
+});
+
+test("other documents and services have independent approvals and display permissions", async t => {
+  const data = board(6, [first, pending], decide);
+  const [contract] = data.lines;
+  data.lines.push({ ...contract, document: "disclosure", versions: [] }, {
+    ...contract, service_scope: otherScope, versions: [{
+      ...first, service_scope: otherScope, change_summary: "另一服務的契約", revision_sha256: "e".repeat(64),
+    }],
+  });
+  Object.assign(data.service_gates.items[1], { company_status: "approved", customer_display_allowed: true });
+  const ui = await mount(t, data);
+  const [model, portfolio] = ui.find(".panel").querySelectorAll(":scope > section");
+  const [one, two] = model.querySelectorAll(":scope > details > summary");
+  checkVersion(summaryRows(one)[0], first, "合成核准");
+  assert.match(two.textContent, /對客揭露.*尚無核准版本/);
+  assert.doesNotMatch(model.textContent, /另一服務的契約|已允許/);
+  checkVersion(summaryRows(portfolio.querySelector("summary"))[0], data.lines[2].versions[0], "合成核准");
+  assert.match(portfolio.textContent, /公司核定 已核定 · 對客顯示 已允許 · 服務啟用 關閉/);
+  assert.doesNotMatch(portfolio.textContent, /合成契約修訂/);
+  assert.equal(portfolio.querySelector("form"), null);
+});
+
+test("loading, failed and denied reads clear the old applicability until a fresh GET succeeds", async t => {
+  const ui = await mount(t, board(4, [first, pending], decide));
+  checkVersion(summaryRows(ui.summary())[0], first, "合成核准");
+  const deferred = Promise.withResolvers();
+  const reading = ui.reload(deferred.promise);
+  await until(() => ui.find('[data-state="loading"]'));
+  assert.equal(ui.summary(), null);
+  deferred.resolve(new Response(null, { status: 503, headers: { "X-Correlation-Id": "policy-read" } }));
+  await reading;
+  assert.match(ui.find('[role="alert"]').textContent, /503.*policy-read/);
+  assert.doesNotMatch(ui.find(".panel").textContent, /現行合成適用版|合成契約修訂|尚無核准版本/);
+  assert.equal(ui.find("form"), null);
+  await ui.reload({ ...board(5, []), lines: null });
+  assert.match(ui.find('[role="alert"]').textContent, /無法取得原筆/);
+  assert.equal(ui.summary(), null);
+  await ui.reload(board(5, [first, returned]));
+  const [current, revision] = summaryRows(ui.summary());
+  checkVersion(current, first, "合成核准");
+  checkVersion(revision, returned, "退回補正");
+  await ui.reload(new Response(null, { status: 403 }));
+  assert.ok(ui.find('[data-state="denied"]'));
+  assert.equal(ui.summary(), null);
+  assert.doesNotMatch(ui.find(".panel").textContent, /合成契約修訂|asset-/);
+  await ui.reload(board(5, [first, returned]));
+  assert.equal(summaryRows(ui.summary())[0], current);
+});
 
 for (const [next, status] of [[pending, "待法遵覆核"], [returned, "退回補正"]]) {
   test(`closed contract summary keeps v1 applicable alongside v2 ${next.state}`, async t => {
