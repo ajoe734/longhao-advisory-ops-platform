@@ -46,7 +46,7 @@ def test_admin_dependencies_precede_module_pytest():
 
 
 def shell(step, root, temp, **env):
-    return subprocess.run(["bash", "-eo", "pipefail", "-c", STEPS[step]["run"]], cwd=root,
+    return subprocess.run(["bash", "-e", "-c", STEPS[step]["run"]], cwd=root,
                           env={**os.environ, "RUNNER_TEMP": str(temp), **env},
                           text=True, capture_output=True, timeout=30)
 
@@ -167,20 +167,20 @@ def test_real_pair_requires_the_deliberate_failure(tmp_path, monkeypatch, fault)
     assert uploads(tmp_path) == available
 
 
-@pytest.mark.parametrize("skip", [False, True])
-def test_offline_commands_reject_skips(tmp_path, skip):
+@pytest.mark.parametrize("outcome", ["pass", "skip", "fail"])
+def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome):
     # Exercise the real pytest and node:test reporters on tiny cases. No package install.
     out = tmp_path / "ux5"
     out.mkdir()
     root = tmp_path / "project"
     suite = root / SUITE
     suite.mkdir(parents=True)
-    case = 'pytest.skip("fixture")' if skip else 'pass'
+    case = {"pass": "pass", "skip": 'pytest.skip("fixture")', "fail": 'pytest.fail("fixture")'}[outcome]
     (suite / "test_probe.py").write_text(f"import pytest\ndef test_probe(): {case}\n")
     result = shell("offline", root, tmp_path)
-    assert (result.returncode != 0) == skip, result.stderr
+    assert result.returncode == int(outcome != "pass"), result.stderr
     assert int((out / "pytest.exit").read_text()) == result.returncode
-    assert ("1 skipped" if skip else "1 passed") in result.stdout
+    assert {"pass": "1 passed", "skip": "1 skipped", "fail": "1 failed"}[outcome] in result.stdout
 
     npm = tmp_path / "npm"
     npm.write_text('#!/bin/sh\necho "$*" >> "$RUNNER_TEMP/npm.txt"\n')
@@ -192,13 +192,15 @@ def test_offline_commands_reject_skips(tmp_path, skip):
     for name in paths:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        method = "test.skip" if skip and name == paths[-1] else "test"
-        path.write_text(f'import test from "node:test"; {method}("{name}", () => {{}});')
+        method = "test.skip" if outcome == "skip" and name == paths[-1] else "test"
+        body = 'throw Error("fixture")' if outcome == "fail" and name == paths[0] else ""
+        path.write_text(f'import test from "node:test"; {method}("{name}", () => {{{body}}});')
     result = shell("dom", root, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}")
-    assert (result.returncode != 0) == skip, result.stderr
+    assert result.returncode == int(outcome != "pass"), result.stderr
     assert int((out / "dom.exit").read_text()) == result.returncode
     assert (tmp_path / "npm.txt").read_text().splitlines() == [
         "install --prefix apps/admin --ignore-scripts --no-audit --no-fund", "run build --prefix apps/admin"]
     for name in paths:
         assert result.stdout.count(f"# Subtest: {name}\n") == 1
-    assert f"# skipped {int(skip)}\n" in result.stdout
+    assert f"# skipped {int(outcome == 'skip')}\n" in result.stdout
+    assert f"# fail {int(outcome == 'fail')}\n" in result.stdout
