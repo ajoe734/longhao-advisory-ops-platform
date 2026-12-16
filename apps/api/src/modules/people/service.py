@@ -44,6 +44,19 @@ class PeopleService:
     def _policy(self, tenant: str) -> AccessPolicy:
         return self.access_policies.get(tenant, UNCONFIGURED)
 
+    def has_scoped_grant(
+        self, principal: Principal, *, role: str, purpose: str, classification: str, resource_id: str,
+    ) -> bool:
+        """Check a live temporary grant for a concrete resource, never a global role.
+
+        The owning module still checks object ownership and action prerequisites.
+        M07 uses signing_denial for credential, conflict and assignment checks.
+        """
+        tenant, actor = self._staff_actor(principal)
+        resource = uuid(resource_id, "resource_id")
+        state = self._role_state(self.repository.read(tenant), tenant, actor, self.clock())
+        return any(row.covers(role, purpose, classification, resource) for row in state.effective_access)
+
     def access_principal(self, principal: Principal, *, signing_resource: str | None = None) -> Principal:
         """Resolve current HR roles before shared or module-specific HTTP authorization."""
         if principal.actor_type != "human" or not principal.enabled or self._principal_key(principal) not in self.identities:

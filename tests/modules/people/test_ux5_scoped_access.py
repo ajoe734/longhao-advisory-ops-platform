@@ -112,6 +112,13 @@ def test_exact_grant_independent_decision_receipts_and_expiry(scoped, rule):
     write(seed, CHECKER, decision, DECISION, status=412)
     assert snapshot(service, seed)[1] == [("people.change_requested", row), ("people.change_approved", saved)]
     principal = PERSONAS_BY_KEY[SUBJECT].principal()
+    scope = {"role": rule.role, "purpose": rule.purpose, "classification": rule.classification,
+             "resource_id": rule.resource}
+    assert service.has_scoped_grant(principal, **scope)
+    for mismatch in ({"resource_id": OTHER.resource}, {"purpose": "other"}, {"classification": "aml_restricted"},
+                     {"role": "analyst_signer"}):
+        assert not service.has_scoped_grant(principal, **{**scope, **mismatch})
+    assert not service.has_scoped_grant(replace(principal, tenant_id=OtherTenant.tenant), **scope)
     assert service.access_principal(principal).roles == {"analyst"}
     assert not service.recovery_access(principal).signer_resources
     assert not staff(seed, HR, SUBJECT).body["staff"]["qualification_required"]
@@ -119,6 +126,7 @@ def test_exact_grant_independent_decision_receipts_and_expiry(scoped, rule):
                                   "analyst_report", "research_confidential", seed.now) == "PEOPLE_ROLE_OUT_OF_SCOPE"
     service.clock = lambda: seed.now + timedelta(seconds=rule.max_seconds)
     assert active(seed) == []
+    assert not service.has_scoped_grant(principal, **scope)
 
 
 def test_unconfigured_or_mixed_scope_is_closed_without_writes(scoped):
@@ -216,8 +224,13 @@ def test_delegate_requires_live_matching_direct_scope_and_cannot_revive(scoped):
     valid["details"]["valid_until"] = grant["details"]["valid_until"]
     proxy = approve(seed, valid, PROXY, revision=3)
     assert active(seed) == [source["id"]] and active(seed, PROXY) == [proxy["id"]]
+    issued = PERSONAS_BY_KEY[PROXY].principal()
+    scope = {"role": SALES.role, "purpose": SALES.purpose, "classification": SALES.classification,
+             "resource_id": SALES.resource}
+    assert service.has_scoped_grant(issued, **scope)
     approved(seed, "revoke", {"role": SALES.role}, subject=SUBJECT)
     assert active(seed) == active(seed, PROXY) == []
+    assert not service.has_scoped_grant(issued, **scope)
     renewed = approve(seed, grant, revision=5)
     assert active(seed) == [renewed["id"]] and active(seed, PROXY) == []
     service.clock = lambda: seed.now + timedelta(minutes=30)
