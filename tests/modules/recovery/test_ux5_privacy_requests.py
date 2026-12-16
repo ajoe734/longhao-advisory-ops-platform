@@ -318,3 +318,192 @@ def test_policy_or_identity_lost_after_approval(case):
     case.change(verified_subject_id=uuid4())
     case.reject(case.command("reply"), case.owner, 409, "PRIVACY_SUPPLEMENT_REQUIRED")
     assert len(case.operations()) == 1
+
+
+def test_copy_and_reply_unknown_query_only_committed_operations(case):
+    copy_ids = (uuid4(), uuid4())
+    case.change(kind="delete", scope=(replace(case.source.item, copy_ids=copy_ids),))
+    target = case.approve()
+    process = case.command("process")
+    case.core.execute(process, case.owner)  # lose response, read aggregate independently
+    work, first, second = case.operations()
+    assert {first["copy_id"], second["copy_id"]} == set(map(str, copy_ids))
+    assert all(op["target"] == target for op in (work, first, second))
+    case.confirm(work)
+    case.confirm(first)
+    key = UUID(second["operation_id"])
+    case.source.receipts[key] = TimeoutError()
+    lookup = case.command("lookup", operation_id=str(key))
+    assert case.core.execute(lookup, case.owner).response["status"] == "processing"
+    assert case.operations()[-1]["status"] == "unknown"
+    before = case.effects()
+    assert case.core.execute(lookup, case.owner).replayed
+    assert case.core.execute(process, case.owner).replayed
+    assert case.effects() == before
+    assert case.source.calls.count((case.tenant, case.uid, key)) == 1
+    case.reject(case.command("process"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
+    case.reject(case.command("lookup", operation_id=str(uuid4())), case.owner, 409, "PRIVACY_LOOKUP_UNAVAILABLE")
+    assert case.confirm(second, "failed").response["status"] == "processing"
+    assert case.confirm(second).response["status"] == "reply_ready"
+    assert [o["status"] for o in case.operations()[-1]["observations"]] == ["unknown", "failed", "confirmed"]
+    reply = case.command("reply")
+    case.core.execute(reply, case.owner)
+    original = case.operations()[-1]
+    query = case.command("lookup", operation_id=original["operation_id"])
+    assert case.core.execute(query, case.owner).response["status"] == "reply_pending"
+    assert case.operations()[-1]["status"] == "unknown"
+    assert case.core.case_view(case.service, case.uid)["customer_result"] is None
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
+    case.reject(case.command("assess"), case.maker, 409, "PRIVACY_ASSESSMENT_UNAVAILABLE")
+    assert case.core.execute(reply, case.owner).replayed
+    assert case.confirm(original, "sent").response["status"] == "reply_pending"
+    assert case.confirm(original, "delivered").response["status"] == "responded"
+    case.reject(case.command("lookup", operation_id=original["operation_id"]), case.owner,
+                409, "PRIVACY_LOOKUP_UNAVAILABLE")
+    assert len(case.operations()) == 4
+    assert [op["operation_id"] for op in case.operations()] == [
+        op["operation_id"] for op in (work, first, second, original)
+    ]
+    assert case.source.calls[-3:] == [(case.tenant, case.uid, UUID(original["operation_id"]))] * 3
+
+
+def test_unknown_copy_inventory_is_not_an_empty_list(case):
+    case.change(kind="delete", scope=(replace(case.source.item, copy_ids=None),))
+    case.act("receive")
+    case.reject(case.command("assess"), case.maker, 409, "PRIVACY_COPY_SCOPE_UNKNOWN")
+
+
+def test_returned_reply_reapproval_never_reprocesses_data(case):
+    first = case.approve()
+    case.act("process")
+    work, = case.operations()
+    case.confirm(work)
+    case.act("reply")
+    reply = case.operations()[-1]
+    case.confirm(reply, "returned")
+    assert case.core.view(case.owner, case.uid)["status"] == "returned"
+    assert case.core.case_view(case.service, case.uid)["customer_result"] is None
+    case.change(scope=(replace(case.source.item, category="profile"),))
+    case.reject(case.command("assess"), case.maker, 409, "PRIVACY_PROCESSED_SCOPE_CHANGED")
+    case.change(scope=(case.source.item,), reply_sha256="b" * 64)
+    case.act("assess")
+    case.reject(case.command("approve", **first), case.checker, 409, "PRIVACY_TARGET_MISMATCH")
+    case.reject(case.command("reply"), case.owner, 409, "PRIVACY_APPROVAL_REQUIRED")
+    case.act("approve", **case.target())
+    case.reject(case.command("process"), case.owner, 409, "PRIVACY_ALREADY_PROCESSED")
+    case.act("reply")
+    assert [op["kind"] for op in case.operations()] == ["prepare_access", "secure_reply", "secure_reply"]
+    _, previous, current = case.operations()
+    assert previous["status"] == "returned" and previous["target"] == first
+    assert current["operation_id"] != previous["operation_id"] and current["target"] == case.target()
+    case.confirm(current, "delivered")
+    assert case.core.case_view(case.service, case.uid)["customer_result"]["outcome"] == "processed"
+
+
+def test_unrelated_or_unproven_receipts_cannot_complete_work(case):
+    case.approve()
+    case.act("process")
+    work, = case.operations()
+    for field in ("tenant_id", "request_id", "operation_id"):
+        case.reject(case.observation(work, "confirmed", **{field: uuid4()}), case.owner,
+                    409, "PRIVACY_RECEIPT_MISMATCH")
+    case.reject(case.observation(work, "confirmed", evidence_id=None), case.owner, 409, "PRIVACY_RECEIPT_INVALID")
+    case.reject(case.observation(work, "delivered"), case.owner, 409, "PRIVACY_RECEIPT_INVALID")
+    case.confirm(work)
+    case.act("reply")
+    reply = case.operations()[-1]
+    case.reject(case.observation(reply, "confirmed"), case.owner, 409, "PRIVACY_RECEIPT_INVALID")
+    case.reject(case.observation(reply, "delivered", evidence_id=None), case.owner, 409, "PRIVACY_RECEIPT_INVALID")
+    assert case.core.case_view(case.service, case.uid)["customer_result"] is None
+
+
+def test_same_key_original_receipt_role_revocation_and_stale_cas(case):
+    original = case.command("receive")
+    case.core.execute(original, case.owner)
+    case.act("assess")
+    current = case.core.view(case.owner, case.uid)
+    assert current["version"] == 2 and current["status"] == "review"
+    before = case.effects()
+    replay = case.core.execute(original, case.owner)
+    assert replay.replayed and replay.version == 1 and replay.response == {"action": "receive", "status": "ready"}
+    assert replay.event_ids == (case.store.outbox()[0].event_id,)
+    assert case.effects() == before
+    case.reject(replace(original, payload={"action": "refresh"}), case.owner, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    case.reject(replace(original, idempotency_key="synthetic-stale"), case.owner, 412, "STALE_AGGREGATE_VERSION")
+    case.reject(original, case.actor("cms_operator"), 412, "STALE_AGGREGATE_VERSION")
+    case.reject(original, replace(case.owner, roles=case.service.roles), 403, "PRIVACY_ACCESS_DENIED")
+    case.reject(original, replace(case.owner, enabled=False), 403, "PRIVACY_ACCESS_DENIED")
+    case.reject(original, replace(case.owner, actor_type="service"), 403, "PRIVACY_ACCESS_DENIED")
+    case.source.granted.remove((case.tenant, case.owner.actor_id, case.uid))
+    case.reject(original, case.owner, 403, "PRIVACY_ACCESS_DENIED")
+    with pytest.raises(PlatformError, match="AUTHORIZATION_DENIED"):
+        case.bus.execute(original, case.owner)
+    with pytest.raises(PlatformError, match="PRIVACY_ACCESS_DENIED"):
+        case.core.view(case.owner, case.uid)
+    assert case.effects() == before
+    assert case.store.audits()[-1].outcome == "denied"
+
+
+def test_authorization_checked_after_receipt_read(case, monkeypatch):
+    case.approve()
+    case.act("process")
+    work, = case.operations()
+    command = case.observation(work, "confirmed")
+    lookup = case.source.lookup
+
+    def revoke(*key):
+        receipt = lookup(*key)
+        case.source.granted.clear()
+        return receipt
+
+    monkeypatch.setattr(case.source, "lookup", revoke)
+    case.reject(command, case.owner, 403, "PRIVACY_ACCESS_DENIED")
+    assert case.record().state["operations"][0]["observations"] == []
+
+
+def test_wrong_tenant_original_and_reassignment_do_not_expose_another_request(case):
+    original = case.command("receive")
+    case.core.execute(original, case.owner)
+    outsider = replace(case.owner, tenant_id=uuid4())
+    case.reject(original, outsider, 403, "PRIVACY_ACCESS_DENIED")
+    # Even if the access adapter grants this UUID, reject a mismatched source row.
+    case.source.granted.add((outsider.tenant_id, outsider.actor_id, case.uid))
+    case.reject(original, outsider, 404, "PRIVACY_REQUEST_NOT_FOUND")
+    with pytest.raises(PlatformError, match="PRIVACY_REQUEST_NOT_FOUND"):
+        case.core.view(outsider, case.uid)
+    assert not case.store.aggregate(outsider.tenant_id, AGGREGATE, case.uid)
+    case.change(subject_id=uuid4())
+    case.reject(case.command("refresh"), case.owner, 412, "PRIVACY_ORIGIN_CHANGED")
+    with pytest.raises(PlatformError, match="PRIVACY_REQUEST_NOT_FOUND"):
+        case.core.case_view(case.service, case.uid)
+
+
+def test_maker_cannot_approve_even_with_two_roles(case):
+    dual = case.actor("compliance_reviewer", "compliance_supervisor")
+    case.act("receive")
+    case.core.execute(case.command("assess"), dual)
+    case.reject(case.command("approve", **case.target()), dual, 403, "PRIVACY_INDEPENDENT_APPROVAL_REQUIRED")
+    case.reject(case.command("approve", **case.target()), case.owner, 403, "PRIVACY_ACCESS_DENIED")
+    case.reject(case.command("approve", **{**case.target(), "revision": True}), case.checker, 422, "PRIVACY_INPUT_INVALID")
+    case.reject(case.command("approve", **case.target(), override=True), case.checker, 422, "PRIVACY_INPUT_INVALID")
+    case.act("approve", **case.target())
+    case.reject(case.command("process"), case.service, 403, "PRIVACY_ACCESS_DENIED")
+
+
+def test_missing_event_contract_aborts_state_audit_outbox_and_receipt(catalog):
+    canonical = EventCatalog.load(ROOT / "events/registry.json")
+    case = Scenario(canonical)
+    command = case.command("receive")
+    case.reject(command, case.owner, 500, "EVENT_CONTRACT_NOT_REGISTERED")
+    assert case.effects() == (None, [], ())
+    case.store.catalog = catalog
+    result = case.core.execute(command, case.owner)
+    assert not result.replayed and result.version == 1
+    audit, = case.store.audits()
+    event, = case.store.outbox()
+    assert audit.correlation_id == event.correlation_id == command.correlation_id
+    assert audit.resource_id == event.aggregate_id == case.uid
+    assert audit.outcome == "success" and audit.classification == "personal"
+    assert event.aggregate_version == 1 and event.event_id == result.event_ids[0]
+    assert event.payload == {"action": "receive", "status": "ready"}
