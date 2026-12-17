@@ -90,24 +90,50 @@ async function unpack<T>(response: Response): Promise<T> {
   if (response.ok) return response.json() as Promise<T>;
   const body = await response.json().catch(() => ({})) as { code?: string; detail?: string; correlation_id?: string };
   const code = body.code ?? String(response.status);
-  const reason = samplingProblems[code];
-  const text = response.status === 403 && code === "AUDIT_EVIDENCE_UNAVAILABLE"
-    ? "目前沒有讀取來源證據的權限。請確認授權後再重新載入。"
-    : reason ? `${reason}確認後請按「重新載入」核對計畫。`
-    : problems[code] ?? (typeof body.detail === "string" && body.detail ? body.detail : code);
+  let text = problems[code] ?? (typeof body.detail === "string" && body.detail ? body.detail : code);
+  if (response.status === 403 && code === "AUDIT_EVIDENCE_UNAVAILABLE") {
+    text = "目前沒有讀取來源證據的權限。請確認授權後再重新載入。";
+  } else if (Object.hasOwn(samplingProblems, code)) {
+    text = `${samplingProblems[code]}確認後請按「重新載入」核對計畫。`;
+  }
   throw new Error(body.correlation_id ? `${text}（${body.correlation_id}）` : text);
 }
 
 export class AuditApi {
+  // A workbench GET remounts Action. Keep its last unconfirmed sampling
+  // attempt per command path only for this reader, never in browser storage.
+  private readonly samplingAttempts = new Map<string, { version: number; body: string; key: string }>();
+
   constructor(private readonly fetcher: typeof fetch) {}
 
   get<T>(path: string, signal?: AbortSignal) {
     return this.fetcher(`/api/v1/audit${path}`, { signal }).then(unpack<T>);
   }
 
-  post<T>(path: string, data: object, key: string, version?: number) {
-    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": key };
+  async post<T>(path: string, data: object, key: string, version?: number) {
+    const body = JSON.stringify(data);
+    const previous = this.samplingAttempts.get(path);
+    const requestKey = previous && previous.version === version && previous.body === body ? previous.key : key;
+    const attempt = version !== undefined && (path.endsWith("/samples") || path.endsWith("/evidence-pack"))
+      ? { version, body, key: requestKey } : undefined;
+    if (attempt) this.samplingAttempts.set(path, attempt);
+    const forget = () => {
+      if (attempt && this.samplingAttempts.get(path) === attempt) this.samplingAttempts.delete(path);
+    };
+    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": requestKey };
     if (version !== undefined) headers["If-Match"] = `"${version}"`;
-    return this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body: JSON.stringify(data) }).then(unpack<T>);
+    let response: Response | undefined;
+    try {
+      response = await this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body });
+      const result = await unpack<T>(response);
+      forget();
+      return result;
+    } catch (failure) {
+      if (attempt && (!response || response.ok)) {
+        throw new Error("送出結果未知。請先按「重新載入」核對計畫版本與樣本，避免重複送出。");
+      }
+      if (response && response.status < 500) forget();
+      throw failure;
+    }
   }
 }
