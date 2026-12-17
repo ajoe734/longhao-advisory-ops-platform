@@ -1,7 +1,6 @@
 """Versioned approvals, synthetic use receipts and UC-18 governance commands."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 from functools import partial
@@ -138,7 +137,7 @@ class ComplianceService:
             return unknown
 
         is_policy = op in POLICY_COMMANDS
-        required_roles = POLICY_COMMANDS[op] if is_policy else MATERIAL_COMMANDS[op]
+        required_roles = ALL_COMMANDS[op]
         if op == DECIDE and isinstance(payload, Mapping) and payload.get("decision") == "withdraw":
             required_roles = SUPERVISOR
         self.runtime.require_roles(actor, required_roles)
@@ -180,50 +179,15 @@ class ComplianceService:
             payload=payload_dict,
         )
 
-        def can_read_object(agg: AggregateRecord | None) -> bool:
-            if (
-                agg is None
-                or agg.tenant_id != actor.tenant_id
-                or agg.aggregate_type != aggregate_type
-                or agg.aggregate_id != target_id
-                or type(agg.version) is not int
-                or agg.version < expected_version + 1
-                or not isinstance(agg.state, Mapping)
-            ):
+        def matches_object(state: Mapping[str, Any], version: int) -> bool:
+            # The public policy board starts at 1 before the first command.
+            if type(state.get("version")) is not int or state["version"] != version + int(is_policy):
                 return False
-            if not is_policy:
-                versions = agg.state.get("versions")
-                if (
-                    agg.state.get("id") != str(target_id)
-                    or agg.state.get("tenant_id") != str(actor.tenant_id)
-                    or not isinstance(versions, list)
-                    or len(versions) < 1
-                ):
-                    return False
-                if op in {CREATE, REVISE, SUBMIT} and agg.state.get("created_by") != str(actor.actor_id):
-                    return False
-                if op == DECIDE:
-                    revision = payload_dict.get("revision")
-                    if type(revision) is not int or revision < 1 or revision > len(versions):
-                        return False
-                    row = versions[revision - 1]
-                    if not isinstance(row, Mapping) or row.get("created_by") == str(actor.actor_id):
-                        return False
-                return True
-
-            lines = agg.state.get("lines")
-            if not isinstance(lines, list):
-                return False
-            if op == POLICY_DECIDE:
+            if is_policy:
+                lines = state.get("lines")
                 service_scope = payload_dict.get("service_scope")
                 document = payload_dict.get("document")
-                revision = payload_dict.get("revision")
-                if (
-                    not isinstance(service_scope, str)
-                    or not isinstance(document, str)
-                    or type(revision) is not int
-                    or revision < 1
-                ):
+                if not isinstance(lines, list) or not isinstance(service_scope, str) or not isinstance(document, str):
                     return False
                 line = next(
                     (
@@ -234,38 +198,65 @@ class ComplianceService:
                     ),
                     None,
                 )
-                if line is None or not isinstance(line.get("versions"), list) or revision > len(line["versions"]):
+                versions = line.get("versions") if line is not None else None
+            else:
+                if state.get("id") != str(target_id) or state.get("tenant_id") != str(actor.tenant_id):
                     return False
-                row = line["versions"][revision - 1]
-                if not isinstance(row, Mapping) or row.get("created_by") == str(actor.actor_id):
+                if op in {CREATE, REVISE, SUBMIT} and state.get("created_by") != str(actor.actor_id):
                     return False
+                versions = state.get("versions")
+            if not isinstance(versions, list) or not versions:
+                return False
+            if op in {CREATE, REVISE, PROPOSE}:
+                return any(isinstance(row, Mapping) and row.get("created_by") == str(actor.actor_id) for row in versions)
+
+            # A missing maker cannot establish independence. Match the immutable
+            # target even after later approvals, withdrawals or revisions.
+            revision = payload_dict.get("revision")
+            if type(revision) is not int or not 1 <= revision <= len(versions):
+                return False
+            row = versions[revision - 1]
+            if (
+                not isinstance(row, Mapping)
+                or row.get("revision") != revision
+                or not row.get("revision_sha256")
+                or row["revision_sha256"] != payload_dict.get("revision_sha256")
+                or not isinstance(row.get("created_by"), str)
+            ):
+                return False
+            try:
+                maker = UUID(row["created_by"])
+            except ValueError:
+                return False
+            if op in {DECIDE, POLICY_DECIDE}:
+                return maker != actor.actor_id
+            if op == SUBMIT:
+                return maker == actor.actor_id
             return True
 
+        def can_read_object(agg: AggregateRecord | None) -> bool:
+            return (
+                isinstance(agg, AggregateRecord)
+                and agg.tenant_id == actor.tenant_id
+                and agg.aggregate_type == aggregate_type
+                and agg.aggregate_id == target_id
+                and type(agg.version) is int
+                and agg.version >= expected_version + 1
+                and isinstance(agg.state, Mapping)
+                and matches_object(agg.state, agg.version)
+            )
+
         result = self.store.receipt(lookup_cmd, actor, aggregate_predicate=can_read_object)
+        # Each compliance handler commits exactly one domain event.
         if (
             result is None
-            or result.aggregate_id != target_id
-            or result.version != expected_version + 1
-            or not isinstance(result.response, Mapping)
+            or len(result.event_ids) != 1
+            or not matches_object(result.response, result.version)
         ):
             return unknown
-        if not is_policy:
-            if (
-                result.response.get("id") != str(target_id)
-                or result.response.get("tenant_id") != str(actor.tenant_id)
-                or result.response.get("version") != expected_version + 1
-            ):
-                return unknown
-        else:
-            if (
-                result.response.get("version") != expected_version + 2
-                or not isinstance(result.response.get("lines"), list)
-            ):
-                return unknown
 
-        # Never grant current operation authority from a historical receipt snapshot.
-        sanitized = copy.deepcopy(dict(result.response))
-        sanitized["allowed_actions"] = []
+        # The store already detached the snapshot. It cannot grant current actions.
+        sanitized = {**result.response, "allowed_actions": []}
         return {
             "kind": "accepted",
             "command": {

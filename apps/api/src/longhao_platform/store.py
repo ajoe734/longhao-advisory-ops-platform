@@ -103,9 +103,9 @@ class InMemoryAtomicStore:
         self._inbox: dict[tuple[UUID, str, UUID], str] = {}
 
     def execute(self, command: Command, principal: Principal, *, producer: str, handler: Handler) -> CommandResult:
-        if type(command.expected_version) is not int or command.expected_version < 0:
+        if command.expected_version < 0:
             raise PlatformError(422, "INVALID_EXPECTED_VERSION")
-        if not isinstance(command.idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
+        if not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
             raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
         fingerprint = command_fingerprint(command)
         receipt_key = (principal.tenant_id, principal.actor_id, command.name, command.idempotency_key)
@@ -292,6 +292,7 @@ class InMemoryAtomicStore:
         if (
             not isinstance(command, Command)
             or not isinstance(principal, Principal)
+            or not principal.enabled
             or type(command.expected_version) is not int
             or command.expected_version < 0
             or not isinstance(command.name, str)
@@ -308,11 +309,11 @@ class InMemoryAtomicStore:
             return None
         try:
             fingerprint = command_fingerprint(command)
-        except PlatformError:
+        except (PlatformError, RecursionError):
             return None
         receipt_key = (principal.tenant_id, principal.actor_id, command.name, command.idempotency_key)
         previous = self._receipts.get(receipt_key)
-        if previous is None or previous.fingerprint != fingerprint:
+        if not isinstance(previous, _Receipt) or previous.fingerprint != fingerprint:
             return None
         prior = previous.result
         if (
@@ -322,6 +323,7 @@ class InMemoryAtomicStore:
             or prior.version != command.expected_version + 1
             or not isinstance(prior.response, Mapping)
             or not isinstance(prior.event_ids, tuple)
+            or any(not isinstance(event_id, UUID) for event_id in prior.event_ids)
         ):
             return None
         return CommandResult(
