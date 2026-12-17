@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { addDays, idempotencyKey } from "../../shell/runtime";
+import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
 import { M13ApiError } from "../service_cases/api";
 import type { CaseState, InteractionDirection, ServiceResponse } from "../service_cases/types";
 import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } from "./api";
@@ -8,7 +9,7 @@ import { CHANNELS, SERVICE_ORIGINS } from "./CaseIntake";
 type Command = (key: string) => Promise<unknown>;
 type Execute = (command: Command) => void;
 type Snapshot = {
-  caseRow: Awaited<ReturnType<ServiceWorkspaceApi["get"]>>;
+  caseRow: Awaited<ReturnType<typeof getCaseWithClosure>>;
   contacts: Awaited<ReturnType<ServiceWorkspaceApi["interactions"]>>;
   workflow: Awaited<ReturnType<ServiceWorkspaceApi["workflow"]>>;
   fulfillments: Awaited<ReturnType<ServiceWorkspaceApi["fulfillments"]>>;
@@ -85,7 +86,7 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
     let active = true;
     setLoadError("");
     setSnapshot(null);
-    Promise.all([api.get(caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
+    Promise.all([getCaseWithClosure(fetcher, caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
       .then(([caseRow, contacts, workflow, fulfillments]) => {
         if (active) setSnapshot({ caseRow, contacts, workflow, fulfillments });
       }, (error: unknown) => { if (active) setLoadError(readable(error)); });
@@ -122,7 +123,7 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
   if (loadError) return <p role="alert">{loadError} <button onClick={refresh}>重新整理</button></p>;
   if (!snapshot) return <p role="status">正在載入案件及證據…</p>;
   const { caseRow, contacts, workflow, fulfillments } = snapshot;
-  const item = caseRow.value;
+  const item: ServiceWorkspaceCase = caseRow.value;
 
   return <div className="ux-service-stack">
     <header>
@@ -167,25 +168,8 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
       </section>
       <ResponseFlow api={api} caseId={caseId} item={item} etag={caseRow.etag}
         workflow={workflow} pager={workflowPager} run={run} />
-      {item.allowed_actions.includes("resolve_service_case") && <form className="panel ux-service-form" onSubmit={(event) => {
-        const value = formReader(event);
-        const body = { resolution_code: value("code"), resolution_summary: value("summary"), customer_notice_evidence_id: value("notice") };
-        run((key) => api.cases.resolveCase(caseId, caseRow.etag, body, key));
-      }}>
-        <h3>結案</h3>
-        <label>結案代碼<input name="code" maxLength={80} required /></label>
-        <label>處理結果<textarea name="summary" maxLength={4000} required /></label>
-        <label>客戶通知證據 ID<input name="notice" required /></label>
-        <button type="submit">記錄結案</button>
-      </form>}
-      {item.allowed_actions.includes("reopen_service_case") && <form className="panel ux-service-form" onSubmit={(event) => {
-        const value = formReader(event);
-        const body = { reason_code: value("reason") };
-        run((key) => api.cases.reopenCase(caseId, caseRow.etag, body, key));
-      }}>
-        <label>重開原因<input name="reason" maxLength={80} required /></label>
-        <button type="submit">重開原案件</button>
-      </form>}
+      <CaseDecision key={item.id + item.version} item={item} closure={caseRow.closure}
+        fetcher={fetcher} onReload={refresh} disabled={busy || !!pending} />
     </fieldset>
   </div>;
 }

@@ -1,9 +1,12 @@
-import React, { useEffect, useState } from "react";
-import type { CaseInteraction, CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
+import React, { useState, useSyncExternalStore } from "react";
+import { FetchM13Api, M13ApiError } from "./api";
+import { idempotencyKey } from "../../shell/runtime";
+import type { CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ServiceCase, ViewState } from "./types";
 import { isAllowed } from "./viewState";
 
 export interface CaseDetailModel {
   case: ServiceCase;
+  closure: Closure;
   interactions: Page<CaseInteractionTimelineItem>;
   responses: Page<CaseResponseTimelineItem>;
 }
@@ -28,61 +31,201 @@ const REOPEN_REASON_CODES: { value: string; label: string }[] = [
   { value: "customer_disputes_resolution", label: "客戶不認同處置結果" },
 ];
 
-// S14.3 "仍待退款／技術結果": the operator must be able to tell *which*
-// necessary result is still missing and what to do next, not just a single
-// generic "不可結案" -- refund and technical cases block for different
-// reasons and need different next steps.
-function resolveBlockedReason(model: CaseDetailModel): { reason: string; nextStep: string } {
-  // Report the actual observed condition before falling back to a
-  // category-based guess -- a "billing"/"technical" case can be blocked by
-  // an unconfirmed delivery result that has nothing to do with a refund,
-  // and labelling it "仍待退款結果" regardless would mislead the operator
-  // about what to actually do next.
-  const hasUnknownDeliveryResult = model.responses.items.some(
-    (entry) => "record_type" in entry && entry.response?.state === "unknown",
-  );
-  if (hasUnknownDeliveryResult) {
-    return { reason: "回覆送達結果未知：尚有一筆通路結果未確認", nextStep: "請查原筆發送紀錄，確認供應商實際結果後再結案，勿直接重送" };
-  }
-  const { category, linked_refund_id: linkedRefundId } = model.case;
-  if (category === "refund" || category === "billing") {
-    return linkedRefundId
-      ? { reason: "仍待退款結果：已連結的退款尚未確認終態", nextStep: "請等候財會確認退款結果（成功、拒絕或失敗）後再結案" }
-      : { reason: "仍待退款結果：尚未連結對應的退款紀錄", nextStep: "請先將本案連結至對應退款，待財會確認結果後再結案" };
-  }
-  if (category === "technical" || category === "access") {
-    return { reason: "仍待技術結果：尚未產生已處理的客服回覆", nextStep: "請先完成技術處置並送出回覆，確認送達結果後再結案" };
-  }
-  return { reason: "仍待退款／技術結果確認", nextStep: "請先確認相關必要子任務已有明確結果" };
+type Closure = {
+  block: string | null;
+  notice: { id: string; state: string; at: string } | null;
+};
+
+// Read the limited closure projection from the same authorized detail response as the ETag.
+// Neither the staff nor the specialist timeline is an authority for delivery.
+export async function getCaseWithClosure(fetcher: typeof fetch, id: string) {
+  let closure: Closure = { block: null, notice: null };
+  const api = new FetchM13Api("/api/v1", async (input, init) => {
+    const response = await fetcher(input, init);
+    const headers = response.headers;
+    const asset = headers.get("X-Service-Notice-Id");
+    const state = headers.get("X-Service-Notice-State");
+    const at = headers.get("X-Service-Notice-At");
+    closure = {
+      block: headers.get("X-Service-Closure-Block"),
+      notice: asset && at && state && ["sent", "delivered", "read", "offline"].includes(state)
+        ? { id: asset, state, at } : null,
+    };
+    return response;
+  });
+  const row = await api.getCase(id);
+  if (row.value.id !== id || row.etag !== '"' + row.value.version + '"') throw new Error("案件或版本不符，請重讀原案。");
+  return { ...row, closure };
 }
 
-// UC-14/S14.3 "對客交付與回執...通路證據": resolve must cite a notice that
-// is a real, already-recorded outbound contact with the customer this
-// round -- never one resolve itself conjures from the resolution summary.
-// The only source for that evidence client-side is this case's own
-// currently-loaded outbound interactions (the existing, independent
-// add_case_interaction entry point); the most recent one is this round's
-// own result, matching the server's own "_case_notice_candidates".
-function latestNoticeCandidate(model: CaseDetailModel): { assetId: string; occurredAt: string } | null {
-  const outbound = model.interactions.items.filter(
-    (item): item is CaseInteraction => "direction" in item && item.direction === "outbound",
-  );
-  if (outbound.length === 0) return null;
-  const latest = [...outbound].sort((a, b) => a.occurred_at.localeCompare(b.occurred_at)).pop();
-  return latest ? { assetId: latest.content_asset_id, occurredAt: latest.occurred_at } : null;
+function closureMessage(item: ServiceCase, closure: Closure) {
+  if (item.state === "resolved" || item.state === "closed") return "本案已結案。";
+  switch (closure.block) {
+    case "refund_ownership_mismatch": return "退款歸屬待查，請財會核對原案、客戶、契約與原款。";
+    case "refund_outcome_pending": return item.linked_refund_id
+      ? "仍待退款結果，請財會查明已連結的原退款。"
+      : "仍待退款結果，請財會核對並連結原退款。";
+    case "technical_result_pending": return "仍待技術結果，請資訊人員確認原修復任務。";
+    case "response_outcome_unknown": return "回覆結果未知，請查原筆發送紀錄，勿重送。";
+    case "notice_required": return "尚無本輪通知證據，請查原筆回執或請客服核實電話、現場聯繫。";
+  }
+  if (!isAllowed(item.allowed_actions, "resolve_service_case")) return "目前身分或案件狀態不允許結案。";
+  if (!closure.notice) return "無法核對本輪通知證據，請重讀原案。";
+  return "";
+}
+
+type Attempt = {
+  action: "resolve_service_case" | "reopen_service_case";
+  key: string;
+  started: string;
+  version: number;
+  state: string;
+  body: Record<string, string>;
+  phase: "sending" | "unknown" | "conflict";
+  compared?: Awaited<ReturnType<typeof getCaseWithClosure>>;
+};
+
+// The authorized fetch function belongs to one login. Keep only outstanding commands
+// across the two tabs, never persist customer text or share it across logins.
+const pending = new WeakMap<typeof fetch, Map<string, Attempt>>();
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+function save(fetcher: typeof fetch, id: string, attempt?: Attempt) {
+  const entries = pending.get(fetcher) ?? new Map<string, Attempt>();
+  if (attempt) entries.set(id, attempt);
+  else entries.delete(id);
+  pending.set(fetcher, entries);
+  listeners.forEach(listener => listener());
+}
+
+export function CaseDecision({ item, closure, fetcher, onReload, disabled = false }: {
+  item: ServiceCase; closure: Closure; fetcher: typeof fetch; onReload: () => void; disabled?: boolean;
+}) {
+  const id = item.id;
+  const [resolutionCode, setResolutionCode] = useState("");
+  const [resolutionSummary, setResolutionSummary] = useState("");
+  const [reopenReasonCode, setReopenReasonCode] = useState("");
+  const [reopenNote, setReopenNote] = useState("");
+  const [error, setError] = useState("");
+  const [reading, setReading] = useState(false);
+  const attempt = useSyncExternalStore(subscribe, () => pending.get(fetcher)?.get(id));
+  const message = closureMessage(item, closure);
+  const locked = disabled || !!attempt;
+  const resolveAllowed = !locked && !message && !!closure.notice;
+  const reopenAllowed = !locked && isAllowed(item.allowed_actions, "reopen_service_case");
+  const resolveReady = resolveAllowed && !!resolutionCode && !!resolutionSummary.trim();
+  const reopenReady = reopenAllowed && !!reopenReasonCode && !!reopenNote.trim();
+  const compared = attempt?.compared;
+  const unchanged = attempt && compared && compared.value.version === attempt.version;
+  const replayable = unchanged && attempt.phase === "unknown"
+    && compared.value.allowed_actions.includes(attempt.action)
+    && (attempt.action === "reopen_service_case" || compared.closure.notice?.id === attempt.body.customer_notice_evidence_id);
+
+  async function execute(request: Attempt) {
+    const active = pending.get(fetcher)?.get(id);
+    if (disabled || (active && (active !== request || !replayable))) return;
+    const api = new FetchM13Api("/api/v1", fetcher);
+    const etag = '"' + request.version + '"';
+    const original = { ...request, compared: undefined };
+    save(fetcher, id, { ...original, phase: "sending" });
+    setError("");
+    try {
+      if (request.action === "resolve_service_case") await api.resolveCase(id, etag, request.body, request.key);
+      else await api.reopenCase(id, etag, request.body, request.key);
+      save(fetcher, id);
+      onReload();
+    } catch (failure) {
+      if (failure instanceof M13ApiError && failure.problem.status === 412) {
+        save(fetcher, id, { ...original, phase: "conflict" });
+      } else if (failure instanceof M13ApiError && failure.problem.status < 500 && failure.problem.status !== 408) {
+        save(fetcher, id);
+        if ([401, 403, 404].includes(failure.problem.status)) onReload();
+        else setError(failure.problem.detail);
+      } else {
+        save(fetcher, id, { ...original, phase: "unknown" });
+      }
+    }
+  }
+  function submit(action: Attempt["action"], body: Attempt["body"]) {
+    if (locked || pending.get(fetcher)?.has(id)) return;
+    void execute({ action, key: idempotencyKey(action), body, state: item.state, version: item.version,
+      started: new Date().toISOString(), phase: "sending" });
+  }
+  async function compare(request: Attempt) {
+    setReading(true);
+    setError("");
+    try {
+      const row = await getCaseWithClosure(fetcher, id);
+      if (pending.get(fetcher)?.get(id) === request) save(fetcher, id, { ...request, compared: row });
+    } catch (failure) {
+      if (failure instanceof M13ApiError && [401, 403, 404].includes(failure.problem.status)) onReload();
+      else setError("未能核對原案，請稍後再查。");
+    } finally { setReading(false); }
+  }
+  const notice = closure.notice;
+  const labels: Record<string, string> = { offline: "線下通知已核實", sent: "已送出", delivered: "已送達", read: "已讀" };
+  return <section className="m13-stack" aria-label="結案與重開">
+    <p>案件版本 v{item.version}</p>
+    {message && <p role="status">{message}</p>}
+    {notice && <p>本輪通知・{labels[notice.state]}・{notice.at}・滿意度未知</p>}
+    {error && <p role="alert">{error}</p>}
+    {attempt && <aside role="alert">
+      <strong>{attempt.phase === "sending" ? "送出中" : attempt.phase === "conflict" ? "版本衝突" : "結果未知"}</strong>
+      <p>原請求 {attempt.key}・{attempt.started}・v{attempt.version}</p>
+      {attempt.phase !== "sending" && <button disabled={reading} onClick={() => void compare(attempt)}>查詢原案並比較</button>}
+      {compared && <>
+        <p>原案 v{attempt.version}（{attempt.state}）→ 目前 v{compared.value.version}（{compared.value.state}）</p>
+        {replayable ? <button disabled={reading} onClick={() => void execute(attempt)}>沿用原請求重試</button>
+          : !unchanged && compared.value.version > attempt.version
+            ? <button onClick={() => { save(fetcher, id); onReload(); }}>核對差異，重讀並重新填寫</button>
+            : <p>尚未確認原請求結果，請查原案，勿重送。</p>}
+      </>}
+    </aside>}
+    <fieldset className="m13-resolution" disabled={!resolveAllowed}>
+      <legend>結案類型與處置摘要</legend>
+      <label>結案類型
+        <select aria-label="結案類型" value={resolutionCode} onChange={event => setResolutionCode(event.target.value)}>
+          <option value="">請選擇結案類型</option>
+          {RESOLUTION_CODES.map(row => <option key={row.value} value={row.value}
+            disabled={row.value === "customer_no_response" && !["delivered", "read"].includes(notice?.state ?? "")}>{row.label}</option>)}
+        </select>
+      </label>
+      <label>對客處置摘要<textarea aria-label="對客處置摘要" maxLength={4000} value={resolutionSummary}
+        onChange={event => setResolutionSummary(event.target.value)} /></label>
+      <button disabled={!resolveReady} title={message || "請選擇結案類型並填寫處置摘要"} onClick={() => notice && submit("resolve_service_case", {
+        resolution_code: resolutionCode, resolution_summary: resolutionSummary.trim(), customer_notice_evidence_id: notice.id,
+      })}>結案</button>
+    </fieldset>
+    <fieldset className="m13-reopen" disabled={!reopenAllowed}>
+      <legend>重開原因</legend>
+      <label>重開類別
+        <select aria-label="重開類別" value={reopenReasonCode} onChange={event => setReopenReasonCode(event.target.value)}>
+          <option value="">請選擇重開原因</option>
+          {REOPEN_REASON_CODES.map(row => <option key={row.value} value={row.value}>{row.label}</option>)}
+        </select>
+      </label>
+      <label>原處置不足的具體原因<textarea aria-label="原處置不足的具體原因" maxLength={4000} value={reopenNote}
+        onChange={event => setReopenNote(event.target.value)} /></label>
+      <button disabled={!reopenReady} title="請先選擇重開原因並說明原處置不足之處" onClick={() => submit("reopen_service_case", {
+        reason_code: reopenReasonCode, note: reopenNote.trim(),
+      })}>重開案件</button>
+    </fieldset>
+    {!attempt && <button onClick={onReload}>重讀原案</button>}
+  </section>;
 }
 
 export function CaseDetail({
-  state, onReload, onEscalate, onResolve, onReopen, onDraftResponse, onLogContact,
+  state, fetcher, onReload, onEscalate, onDraftResponse,
   interactionPageNumber, responsePageNumber, onNextInteractionPage, onPreviousInteractionPage, onNextResponsePage, onPreviousResponsePage,
 }: {
   state: ViewState<CaseDetailModel>;
   onReload: () => void;
   onEscalate: () => void;
-  onResolve: (resolutionCode: string, resolutionSummary: string, noticeAssetId: string) => void;
-  onReopen: (reasonCode: string, note: string) => void;
+  fetcher: typeof fetch;
   onDraftResponse: () => void;
-  onLogContact: (summary: string) => void;
   interactionPageNumber: number;
   responsePageNumber: number;
   onNextInteractionPage: (cursor: string, asOf: string) => void;
@@ -90,22 +233,6 @@ export function CaseDetail({
   onNextResponsePage: (cursor: string, asOf: string) => void;
   onPreviousResponsePage: (() => void) | null;
 }) {
-  const [resolutionCode, setResolutionCode] = useState("");
-  const [resolutionSummary, setResolutionSummary] = useState("");
-  const [reopenReasonCode, setReopenReasonCode] = useState("");
-  const [reopenNote, setReopenNote] = useState("");
-  const [contactSummary, setContactSummary] = useState("");
-  // Reset the operator's in-progress selections whenever the case's own
-  // version actually changes on screen -- after a successful resolve/reopen
-  // (so a stale resolution type/summary is not left sitting ready to
-  // resubmit against the case's next round) and after reloading past a 412
-  // (so a decision made against the old version is not silently carried
-  // forward once the newer one is displayed for comparison).
-  const currentVersion = state.kind === "loading" || state.kind === "denied" || state.kind === "error"
-    || state.kind === "empty" || state.kind === "processing" ? null : state.value.case.version;
-  useEffect(() => {
-    setResolutionCode(""); setResolutionSummary(""); setReopenReasonCode(""); setReopenNote(""); setContactSummary("");
-  }, [currentVersion]);
   if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入案件詳情…</p></main>;
   if (state.kind === "denied") return <main><h1>無權限</h1><p>此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。</p></main>;
   if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></main>;
@@ -113,19 +240,7 @@ export function CaseDetail({
   if (state.kind === "processing") return <main><p role="status">背景處理中，收據：{state.receiptId}</p></main>;
   const model = state.value;
   const unverified = model.case.customer_id === null;
-  // A version conflict means what is on screen is not what the server
-  // actually holds -- resolve/reopen must stop for the operator to reload
-  // and compare, not stay enabled against a case that has since moved.
   const isConflicted = state.kind === "conflict";
-  const resolveAllowed = !isConflicted && isAllowed(model.case.allowed_actions, "resolve_service_case");
-  const reopenAllowed = !isConflicted && isAllowed(model.case.allowed_actions, "reopen_service_case");
-  const canLogContact = !isConflicted && isAllowed(model.case.allowed_actions, "add_case_interaction");
-  const noticeCandidate = latestNoticeCandidate(model);
-  const contactReady = canLogContact && contactSummary.trim() !== "";
-  const resolveReady = resolveAllowed && resolutionCode !== "" && resolutionSummary.trim() !== "" && noticeCandidate !== null;
-  const reopenReady = reopenAllowed && reopenReasonCode !== "" && reopenNote.trim() !== "";
-  const resolveBlocked = resolveAllowed || isConflicted ? null : resolveBlockedReason(model);
-  const noticeMissingTitle = "結案需引用本案本輪已記錄的客戶聯繫；請先使用「記錄客戶聯繫」送出聯繫摘要，再回來結案";
   return <main className="m13-stack">
     {isConflicted && <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>}
     {state.kind === "stale" && <aside role="status"><strong>部分資料已過期</strong><p>{state.message}</p></aside>}
@@ -137,50 +252,9 @@ export function CaseDetail({
       <div className="m13-actions">
         <button disabled={!isAllowed(model.case.allowed_actions, "escalate_service_case")} title={!isAllowed(model.case.allowed_actions, "escalate_service_case") ? "目前角色或狀態不允許升級" : undefined} onClick={onEscalate}>升級案件</button>
         <button disabled={!isAllowed(model.case.allowed_actions, "draft_service_response")} title={!isAllowed(model.case.allowed_actions, "draft_service_response") ? "目前角色或狀態不允許起草回覆" : undefined} onClick={onDraftResponse}>起草回覆</button>
-        <button disabled={!resolveReady} title={resolveBlocked ? `${resolveBlocked.reason}；下一步：${resolveBlocked.nextStep}` : (!noticeCandidate && resolveAllowed ? noticeMissingTitle : (resolveReady ? "依選定結案類型送出；伺服器會依案件實際證據核對" : "請先選擇結案類型並填寫處置摘要"))} onClick={() => noticeCandidate && onResolve(resolutionCode, resolutionSummary.trim(), noticeCandidate.assetId)}>結案</button>
-        <button disabled={!reopenReady} title={!reopenAllowed ? "目前角色或狀態不允許重開案件" : (reopenReady ? "同問題重開沿用原案，不另建新案" : "請先選擇重開原因並說明原處置不足之處")} onClick={() => onReopen(reopenReasonCode, reopenNote.trim())}>重開案件</button>
       </div>
-      <fieldset className="m13-contact" disabled={!canLogContact}>
-        <legend>記錄客戶聯繫</legend>
-        <p>結案前須先在此記錄一筆本輪實際對客聯繫，結案時會引用這筆紀錄作為通知證據，不由結案自行推定。</p>
-        {noticeCandidate && <p role="status">本輪最新聯繫紀錄：{noticeCandidate.occurredAt}</p>}
-        <label>聯繫摘要
-          <textarea aria-label="聯繫摘要" value={contactSummary} placeholder="說明實際聯繫內容，例如已以email告知處置結果"
-            onChange={(event) => setContactSummary(event.target.value)} />
-        </label>
-        {/* Mirrors 結案/重開案件: the typed summary is only cleared once the
-            case's own version actually changes (the useEffect above), i.e.
-            once add_case_interaction has really succeeded -- not
-            optimistically on click, which would silently drop a retry of
-            the identical attempt after a transient failure. */}
-        <button disabled={!contactReady} onClick={() => onLogContact(contactSummary.trim())}>送出聯繫紀錄</button>
-      </fieldset>
-      <fieldset className="m13-resolution" disabled={!resolveAllowed}>
-        <legend>結案類型與處置摘要</legend>
-        <label>結案類型
-          <select aria-label="結案類型" value={resolutionCode} onChange={(event) => setResolutionCode(event.target.value)}>
-            <option value="">請選擇結案類型</option>
-            {RESOLUTION_CODES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-          </select>
-        </label>
-        <label>對客處置摘要
-          <textarea aria-label="對客處置摘要" value={resolutionSummary} placeholder="說明實際處置結果，不預設已滿意或已成功"
-            onChange={(event) => setResolutionSummary(event.target.value)} />
-        </label>
-      </fieldset>
-      <fieldset className="m13-reopen" disabled={!reopenAllowed}>
-        <legend>重開原因</legend>
-        <label>重開類別
-          <select aria-label="重開類別" value={reopenReasonCode} onChange={(event) => setReopenReasonCode(event.target.value)}>
-            <option value="">請選擇重開原因</option>
-            {REOPEN_REASON_CODES.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-          </select>
-        </label>
-        <label>原處置不足的具體原因
-          <textarea aria-label="原處置不足的具體原因" value={reopenNote} placeholder="說明同問題再次發生或原處置不足之處"
-            onChange={(event) => setReopenNote(event.target.value)} />
-        </label>
-      </fieldset>
+      <CaseDecision key={model.case.id + model.case.version} item={model.case} closure={model.closure}
+        fetcher={fetcher} onReload={onReload} disabled={state.kind !== "ready"} />
     </header>
     <section aria-labelledby="contract-refs" className="m13-panel">
       <h2 id="contract-refs">關聯契約／研究／退款</h2>
