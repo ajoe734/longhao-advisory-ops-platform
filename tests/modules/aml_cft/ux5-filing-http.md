@@ -46,3 +46,11 @@ python3 scripts/validate_contracts.py && python3 scripts/validate_docs.py && pyt
 | 一般調閱、未發布路由 | `test_default_router_and_time_boxed_audit_grant_do_not_expose_filing` | 預設 M04 router 兩方法皆 404，內稽限時授權可讀一般案件 200，無申報明細，申報 GET 仍 403。4 寫入、1 調閱、1 拒絕、1 提交、0 查原、1 回執 | T 於實跑版。未掛載至共享 App |
 | 入口及相依服務 | `test_authenticator_rejects_untrusted_tenant_and_disabled_identity`、`test_unconfigured_filing_channel_reports_its_own_dependency` | 無身分及未知身分 401、停用 403、偽造租戶標頭 400，均在 resolver 拋 PlatformError，0 寫入。另以原本無申報通路服務呼叫 controller 回 503，只有 filing_provider 計數加一，2 寫入、1 拒絕、0 提交 | 前四項檢查例外狀態，未宣稱共享 App 回應格式 |
 | 公開契約 | `schemas`、`send` 及提案 YAML | Draft 2020-12 驗實際命令及兩種回應，錯誤沿用已發布 Problem。既有 OpenAPI 無提案路徑。無新增事件或共享契約 | 正式發布與共用 middleware 追蹤 ID 一致性待 steward 整合 |
+| 同候選獨審、CI 與合併 | UX5-AML-DEV-4 handoff、PR Checks 及 GitHub bus | 送審時核對本機、遠端分支、PR head、作者與獨立 reviewer 容量。結論以相同 candidate_sha 的 reviewed_sha、完整 CI 及另列的 merge_sha 為準 | 本文件不預填獨審、CI 或合併結果 |
+
+## 回歸結果與未驗項
+
+- `90abedaeef8b82824ff5c683ceb1f2766d885bff` 的 T 11 過，R 99 過（含 T），N 193 過。各 exit 0，0 敗、0 略過。T 與 R 各一則 Starlette TestClient 使用 httpx 的棄用警告。N 為記憶體建置、jsdom 與合成 HTTP 的既有案件操作、證據選擇及中性匯出回歸。
+- 同版 V 的契約檢查通過。當時本紀錄尚未建立，文件連結檢查 exit 1，後兩項未執行。補齊後於 `e74d6f08837bcaab014b2851bf0bcd42698fa120` 重跑 V，四項均 exit 0。240 operations、407 schemas、64 event contracts，文件追溯 224 例、182 列，SQL 語法 7 檔 2600 陳述式，公開倉庫定向檢查 1561 檔。提案的三個 schema 另以 `Draft202012Validator.check_schema` 檢查通過，未納入已發布數量。
+- 既有 `aml.case_file` 採 `(tenant_id, id)` UUID 主鍵及 integer version，見 [0001](../../../database/migrations/0001_domains.sql)、[0002](../../../database/migrations/0002_isolation_indexes.sql) 的租戶隔離與版本 trigger。[申報持久化提案](../../../database/proposals/ux-v5/aml/filing-lifecycle-contract.md) 尚待 steward。此處沒有 PG 申報表、正式 repository、程序重啟或 RLS 驗收。一般資料庫 CI 也不能替代該驗收。
+- 待正式接線的項目包括契約與路由發布、授權資格、可信證據、BIZ-AML-01、通路驗簽及人工證明。現有 `AmlWorkbench`、`EvidenceSelection` 僅處理原案件，S17.3 待核決、退回、待回執、補正、留存及結案畫面待接。VM 未啟動伺服器、瀏覽器或 Compose。本卡無實機畫面、外部申報或母卡驗收，不結束 UX5-AML 或 #4。
