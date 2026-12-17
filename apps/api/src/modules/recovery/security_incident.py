@@ -130,7 +130,8 @@ def _observe(receipt: Receipt | None, facts: Impact, notice: Notice, revision: d
     if receipt is None:
         return {"operation_id": operation, "outcome": "unknown"}
     last = next((x for x in reversed(revision["history"])
-                 if x.get("operation_id") == operation and "observed_at" in x), approval)
+                 if x.get("operation_id") == operation and "observed_at" in x), None)
+    earliest = datetime.fromisoformat((last or approval)["observed_at"])
     if (not isinstance(receipt, Receipt) or receipt.synthetic is not True or receipt.verified is not True
             or (receipt.tenant_id, receipt.incident_id) != (facts.tenant_id, facts.incident_id)
             or receipt.approval_id != UUID(approval["evidence_id"]) or receipt.digest != facts.digest
@@ -138,7 +139,8 @@ def _observe(receipt: Receipt | None, facts: Impact, notice: Notice, revision: d
             != (notice.operation_id, notice.audience_id, notice.content_sha256)
             or receipt.outcome not in ("pending", "unknown", "sent", "failed", "returned", "delivered")
             or not isinstance(receipt.evidence_id, UUID) or not _aware(receipt.observed_at)
-            or not datetime.fromisoformat(last["observed_at"]) <= receipt.observed_at <= utc_now()):
+            or not earliest <= receipt.observed_at <= utc_now()
+            or (last and earliest == receipt.observed_at and last["outcome"] != receipt.outcome)):
         raise PlatformError(409, "INCIDENT_RECEIPT_INVALID")
     return {"operation_id": operation, "outcome": receipt.outcome, "evidence_id": str(receipt.evidence_id),
             "observed_at": receipt.observed_at.astimezone(timezone.utc).isoformat()}
@@ -232,6 +234,18 @@ class SecurityIncidents:
                              revision["history"][0]["at"])
         return all(approval[k] == value for k, value in expected.items())
 
+    def _recheck(self, actor: Principal, action: str, facts: Impact, revision: dict | None) -> bool:
+        """Check material on both sides of the final decision read, including read-only use."""
+        if self._facts(actor, facts.incident_id, action) != facts:
+            raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
+        approval = _last(revision, "approve") if revision else None
+        if not approval:
+            return False
+        live = self._live(facts, revision, approval)
+        if self._facts(actor, facts.incident_id, action) != facts:
+            raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
+        return live
+
     def _record(self, revisions: list[dict], facts: Impact, actor: Principal, command: Command,
                 action: str) -> tuple[dict, dict]:
         if action == "assess":
@@ -286,10 +300,8 @@ class SecurityIncidents:
             **details, "action": action, "actor_id": str(actor.actor_id), "at": utc_now().isoformat(),
             "correlation_id": str(command.correlation_id), "version": command.expected_version + 1,
         })
-        if self._facts(actor, command.aggregate_id, action) != facts:
-            raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
-        approval = _last(revision, "approve")
-        if approval and not self._live(facts, revision, approval):
+        approved = self._recheck(actor, action, facts, revision)
+        if action in ("approve", "verify", "lookup") and not approved:
             raise PlatformError(409, "INCIDENT_APPROVAL_REQUIRED")
         self._authorize(actor, command.aggregate_id, action)
         summary = {"action": action}
@@ -305,11 +317,8 @@ class SecurityIncidents:
         revisions = row.state["revisions"] if row else []
         revision = revisions[-1] if revisions else None
         approval = _last(revision, "approve") if revision and revision["digest"] == facts.digest else None
-        approved = bool(approval and self._live(facts, revision, approval))
-        if self._facts(actor, uid, action) != facts:
-            raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
-        if approved:
-            approved = self._live(facts, revision, approval)
+        live = approval and self._live(facts, revision, approval)
+        approved = self._recheck(actor, action, facts, revision if live else None)
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
         if (latest.version if latest else 0) != version:
