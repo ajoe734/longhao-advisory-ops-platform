@@ -418,3 +418,30 @@ def test_numerically_equivalent_prices_and_reordered_basis_are_replay(service, a
     finance.rates = (replace(RATE, per_minute=Decimal("2.2500")),)
     finance.activities = (replace(pool, amount=Decimal("100.010000"), weights=tuple(reversed(pool.weights))),)
     assert service.get_service_costs(reader, first["case_id"]).data == original
+
+
+def test_identical_work_resubmitted_with_a_new_key_cannot_double_labor(service, agent, reader):
+    first = record(service, agent, at=RATE.valid_from)
+    body = {key: first[key] for key in ("occurred_at", "minutes_spent", "outcome", "outcome_summary")}
+    second = service.record_service_fulfillment(
+        agent, first["case_id"], body, expected_version=2, idempotency_key="another-key",
+    ).data
+    assert first["id"] != second["id"]
+    data = service.get_service_costs(reader, first["case_id"]).data
+    assert data["total"] is None and "ambiguous_work_time" in data["gaps"]
+    assert all(row["labor"] is None for row in data["items"])
+
+
+def test_two_performers_have_separate_time_sources_and_rates(service, agent, agent_two, reader):
+    first = record(service, agent, at=RATE.valid_from)
+    body = {key: first[key] for key in ("occurred_at", "minutes_spent", "outcome", "outcome_summary")}
+    service.record_service_fulfillment(
+        agent_two, first["case_id"], body, expected_version=2, idempotency_key="second-performer",
+    )
+    service.finance_costs.rates += (replace(RATE, actor_id=agent_two.actor_id, source_id="rate-B",
+                                            per_minute=Decimal(1)),)
+    data = service.get_service_costs(reader, first["case_id"]).data
+    assert data["total"] == "113.75"
+    assert {item["performed_by"]: item["labor"] for item in data["items"]} == {
+        AGENT: "78.75", agent_two.actor_id: "35",
+    }
