@@ -23,7 +23,7 @@ BODY = {
 
 @pytest.fixture(autouse=True)
 def repository(monkeypatch):
-    # Keep a handle to the real local store constructed at M05 registration.
+    # Give M05 registration this local repository so we can read its entire state.
     store = CatalogRepository()
     monkeypatch.setattr("modules.catalog.CatalogRepository", lambda: store)
     return store
@@ -164,3 +164,37 @@ def test_review_checks_staff_and_action_permissions(client, path, repository):
                         actor=PERSONAS_BY_KEY["member-a"], denied_action="catalog.review_portfolio_catalog")
     assert_rejected(client, path, repository, ('"1"',), 403, "forbidden",
                     actor=PERSONAS_BY_KEY["research-supervisor"], denied_action="catalog.product_verified")
+
+
+def test_receipt_is_scoped_to_current_staff_actor_and_tenant(client, path, repository):
+    first = review(client, path, '"1"')
+    assert first.status_code == 200
+    record = first.json()
+    # Same tenant and key, different staff: no receipt, so the old version is stale.
+    assert_rejected(client, path, repository, ('"1"',), 412, "stale_version",
+                    actor=PERSONAS_BY_KEY["research-supervisor"])
+
+    # The synthetic HTTP identities are fixed to one tenant. Vary the resolved
+    # context at the controller boundary while keeping the actor and key fixed.
+    controller = CatalogController(PortfolioCatalogService(repository))
+    actor = ActorContext(record["tenant_id"], str(PRODUCT.id), PRODUCT.roles)
+
+    def replay(context):
+        return controller.handle(
+            "review_portfolio_catalog", context, path={"portfolio_id": record["id"]},
+            body=BODY, headers={"Idempotency-Key": KEY, "If-Match": '"1"'},
+        )
+
+    committed = repository.snapshot()
+    other = replay(replace(actor, tenant_id=str(uuid4())))
+    assert other.status == 404 and other.body["code"] == "resource_not_found"
+    assert repository.snapshot() == committed
+    revoked = replay(replace(actor, roles=frozenset()))
+    assert revoked.status == 403 and revoked.body["code"] == "forbidden"
+    after = repository.snapshot()
+    denial = after.audit_events[-1]
+    assert (denial.actor_id, denial.action, denial.result) == (
+        actor.actor_id, "catalog.review_portfolio_catalog", "denied",
+    )
+    assert after == replace(committed, audit_events=[*committed.audit_events, denial])
+    assert read(client, path) == record
