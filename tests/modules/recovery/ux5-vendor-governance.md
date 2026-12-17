@@ -4,9 +4,9 @@
 
 ## 基準及既有路徑
 
-- Supervisor 已建立 `codex/ux5-ops-dev-8`，原指向 `86c3b8b199fa336f9dde632b2fec8b149e41ceaf`。查無本分支遠端、PR、候選或 CI，未找到其他供應商寫入者。執行 `git fetch origin`、`git merge --ff-only origin/dev`，實作 base 為 `3dbc951e4965f99d525264a8f5762ff76420f0aa`。未納入既有未追蹤的 `apps/admin/node_modules` 連結。
+- Supervisor 已建立 `codex/ux5-ops-dev-8`，原指向 `86c3b8b199fa336f9dde632b2fec8b149e41ceaf`。查無本分支遠端、PR、候選或 CI，未找到其他供應商寫入者。執行 `git fetch origin`、`git merge --ff-only origin/dev`，初次實作 base 為 `3dbc951e4965f99d525264a8f5762ff76420f0aa`。未納入既有未追蹤的 `apps/admin/node_modules` 連結。
 - 對上述 base 逐筆 `git merge-base --is-ancestor` 退出 0。DEV、DEV-2、DEV-3 為 [#146](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/146) `884c89b` 原筆恢復、[#154](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/154) `0bd333a` CRM 還原、[#162](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/162) `6915181` 人員還原。DEV-4 至 DEV-7 為 [#175](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/175) `11ea5b3` 個資核心、[#205](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/205) `25935ac` HTTP、[#220](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/220) `84561a0` 工作頁、[#221](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/221) `3dbc951` 可用動作。
-- `show UX5-OPS-DEV-7` 的候選、獨審、CI 與 `gh pr view 221` 的 head 都是 `6ffc8199d220c5ca9429a62916f5e16d4775e6b8`。該 PR 已合併到上述 base，`git diff --exit-code origin/codex/ux5-ops-dev-7 HEAD -- $(git diff --name-only HEAD^ HEAD)` 於快轉後核對五檔，退出 0。驗證期間 dev 前進至 `d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8`，#224 僅更新 S20.1 UAT 與 CI，未改本核心或其依賴。
+- `show UX5-OPS-DEV-7` 的候選、獨審、CI 與 `gh pr view 221` 的 head 都是 `6ffc8199d220c5ca9429a62916f5e16d4775e6b8`。該 PR 已合併到上述 base，`git diff --exit-code origin/codex/ux5-ops-dev-7 HEAD -- $(git diff --name-only HEAD^ HEAD)` 於快轉後核對五檔，退出 0。驗證期間 dev 前進至 `d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8`，#224 僅更新 S20.1 UAT 與 CI，未改供應商程式，但造成下述同版 CI 相依問題。
 - 核對[固定原稿](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/e6860703a5c3fa1743d0031928b95c8d03653df6/docs/ux-v5-originals/package/use_cases/UC-21_Design.md)、[S21.2](../../../docs/ux-v5/text/S21_2.txt)、[kinds](../../../apps/admin/src/features/recovery/api.ts)、[readRoles](../../../apps/admin/src/features/recovery/RecoveryWorkbench.tsx) 和 [RecoveryWorkbench](../../../apps/api/src/modules/recovery/service.py)。原筆只支援 signature、delivery、refund。[PrivacyRequests](../../../apps/api/src/modules/recovery/privacy.py) 處理 UC-21-E。原生角色、API、事件及 migration 查無供應商接入治理。維持既有路徑，未掛新 HTTP 或畫面。
 - 本卡只新增 [vendor.py](../../../apps/api/src/modules/recovery/vendor.py)、[vendor_ports.py](../../../apps/api/src/modules/recovery/vendor_ports.py)、[專項測試](test_ux5_vendor_governance.py)、[契約提案](../../../database/proposals/ux-v5/ops/vendor-governance-contract.md) 與本文。後續由母卡組裝 `VendorGovernance`。原始範圍、條款、回執為唯讀，S21.2 應顯示待補、待核、需重評、已核、退出待查與已退出。實際使用前獨立重查 `eligible`，不得以歷史回執授予取用資格。
 
@@ -28,7 +28,7 @@
 
 ## 版本與執行
 
-Python 3.12.3、pytest 9.2.0。程式與測試 head `b8662ac86c8231638f60e97bb6b0a7130ca8a63e`，之後僅文件。最終完整 HEAD 寫入 PR 本文和本卡 handoff 的 `CANDIDATE_SHA`，以 `git diff --exit-code b8662ac HEAD -- apps/api/src/modules/recovery tests/modules/recovery/test_ux5_vendor_governance.py` 核對程式及專項。回歸包含專項，不重複加總。
+Python 3.12.3、pytest 9.2.0。程式與測試 head `b8662ac86c8231638f60e97bb6b0a7130ca8a63e`，此後本卡只修改文件並同步下述 dev 合併。最終完整 HEAD 寫入 PR 本文和本卡 handoff 的 `CANDIDATE_SHA`，以 `git diff --exit-code b8662ac HEAD -- apps/api/src/modules/recovery tests/modules/recovery/test_ux5_vendor_governance.py` 核對程式及專項。回歸包含專項，不重複加總。
 
 ```bash
 export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=':memory:'
@@ -50,6 +50,19 @@ python3 -m pytest -q tests/modules/recovery qa/test_ux_v4_recovery.py --tb=short
 基準直接呼叫 bus 回 404 `COMMAND_NOT_REGISTERED`，缺模組未當作行為重現。擴充 75 例時，首次 74 通過、1 失敗為測試輔助函式參數同名，退出 1，已修正並重跑。真正的讀取中變更反例為撤回條款仍可核定及取用、撤權後仍查第 2 筆回執。最後回歸僅 1 則既有 Starlette TestClient 的 httpx 棄用警告。
 
 同輪另執行 `python3 scripts/validate_contracts.py`（240 operations、407 schemas、64 events、447 正例、475 反例）、`python3 scripts/validate_docs.py`（14 模組、224 驗收案例、182 筆追蹤）及 `python3 scripts/check_public_repository.py`，均退出 0。契約與文件檢查不計為產品案例。
+
+## PR #225 首輪 CI 失敗與同版同步
+
+- 已推送的 `6e7ccb07d78f524b334b0e67b7fa231cd2f86488` 尚未 handoff。[第一次執行](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50126636316) 的契約與文件、資料庫兩個 job 成功。[UX5 job](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50126636316/job/154562622170) 確認 checkout 為該 SHA，離線 59 例、Node／DOM 1,060 例通過，S20.1 步驟退出 2。以 `gh api repos/{owner}/{repo}/actions/artifacts/17148299936/zip` 讀取 `audit/receipt.json`，SHA-256 為 `eb9584a55be83d080aae6ee6da9cd9fe4f3fb776cdbb38e38c6d0e103b613534`。只選 S20.1，1 BLOCKED、354 NOT_RUN，原因為 `no registered browser test`。
+- [#224](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/224) 的工作流程執行 `--case S20.1`，而首次 PR head 的 `receipt.report` 只登錄 S00.1。等第一輪結束並核對無鎖定候選後，在本工作樹 `git fetch origin`、`git merge origin/dev`，保留原提交。**交審 base** 為 `d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8`。合併提交 `ac8a5775df85f5c6942a87db6dd92f8ff9a5f8cb` 已包含 S20.1 的 `PROBES`、`audit.mjs` 及對應驗證器。未自行改寫共享工具。以下兩個差異檢查均退出 0。
+- 在該合併提交重跑上表專項 79 例、含專項的回歸 235 例，以及下列離線工具驗證 89 例，全部通過、0 失敗、0 略過、退出 0。回歸和離線套件各 1 則相同 TestClient 棄用警告。工具測試無瀏覽器或產品驗收效力。合併提交至交審 head 僅更新本文。新一輪 hosted 結果由同 SHA 的 PR 及 handoff 另記。
+
+```bash
+git diff --exit-code origin/dev ac8a577 -- .github/workflows/ci.yml tests/e2e/ux5_uat
+git diff --exit-code 6e7ccb0 ac8a577 -- apps/api/src/modules/recovery tests/modules/recovery database/proposals/ux-v5/ops
+export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=':memory:'
+python3 -m pytest -q tests/e2e/ux5_uat/test_audit.py tests/e2e/ux5_uat/test_ci_integration.py tests/e2e/ux5_uat/test_receipt.py --tb=short
+```
 
 ## 留給母卡
 
