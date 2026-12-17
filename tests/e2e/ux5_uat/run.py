@@ -172,7 +172,6 @@ def prepare(repo, context, commands, env):
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
     receipt.require(context["channel"] != "msedge" or sys.platform == "win32", "visible Edge requires Windows")
     receipt.require(shutil.which("node") and shutil.which(npm), "Node and npm required")
-    browser = receipt.HERE / receipt.probes(context["selected"])[0].script
 
     def execute(name, *args):
         print("Running", name, flush=True)
@@ -194,7 +193,8 @@ def prepare(repo, context, commands, env):
             "--no-package-lock", "--no-audit", "--no-fund")
     execute("build", npm, "run", "build", "--prefix", "apps/admin")
     receipt.require((repo / "apps/admin/dist/index.html").is_file(), "missing admin build")
-    execute("playwright", "node", browser, "--preflight")
+    for probe in receipt.probes(context["selected"]):
+        execute("playwright", "node", receipt.HERE / probe.script, "--preflight")
 
 
 def capture(repo, folder, context, commands):
