@@ -49,3 +49,13 @@
 | 空白與格式檢查 | `git diff --check 974b5d0a9ef14f78a93cbdb5c241ab75e040931c HEAD` | 無錯誤，exit 0 |
 
 兩組 pytest 均附帶既有 FastAPI OpenTelemetry / Starlette TestClient `httpx` 棄用警告。未執行 `pnpm dev`、`playwright`、`docker compose`、PostgreSQL 或瀏覽器實測。
+
+## PR #214 的接手驗證與基準同步
+
+在 `3525a9231bede6ae908d4823f584f2468d3603da` 重跑上表專項 9 通過，合規與平台合集 41 通過（含專項），均為 0 失敗、0 跳過、退出 0。契約計數與上表相同。`python scripts/validate_docs.py`、`python scripts/check_public_repository.py`、`git diff --check origin/dev...HEAD` 與對 10 筆提交逐筆執行的 `git show --format= --check` 均退出 0。
+
+| 情境 | 版本、來源與實測 | 修正邊界與再驗 |
+| --- | --- | --- |
+| [首次 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50063963240) 的 UX5 Node 測試載入會員投組 App 失敗 | 契約文件與資料庫工作通過。UX5 的 1005 例中 958 通過，47 例因 ESM 無法 `require("react")` 失敗。基準 `1a76a03` 與 `3525a92` 分別執行 `node --test --test-reporter=tap tests/modules/member_portfolio/ux5-authorization-recovery.test.mjs` 都是 38 通過、47 失敗、0 跳過、退出 1。 | 由 [PR #215](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/215) 統一修正 `rolldownOptions.external`。在本分支以 `git merge origin/dev` 納入 `1655fc684ba181d263b225b89002ddeeb2c1ed8e`，合併提交 `946c5d4221a325b1016e58814d81c112697e32dc` 同命令 85 通過、0 跳過、退出 0。 |
+
+同步未改法遵實作及案例。以 [PR #214](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/214) 及 handoff 的最終 SHA 查閱同步後本機重跑、完整 CI 與獨審紀錄。合併後的母卡驗收另計。
