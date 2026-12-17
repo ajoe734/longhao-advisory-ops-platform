@@ -375,3 +375,251 @@ test("exit uses only existing operations, payment stopped and absent revocation 
     ...[3, 4, 5, 5].map(v => ["owner", '"' + v + '"', { action: "check_exit" }]),
   ]);
 });
+
+test("first 503 offers a GET-only retry, invalid ETag never enables commands", async t => {
+  const ui = await scenario(t);
+  let n = 0;
+  ui.transport.after = (_, r) => {
+    n++;
+    if (n === 1) return { ...r, status: 503, data: { detail: "private diagnostic" } };
+    if (n === 2) r.headers.etag = 'W/"0"';
+    return r;
+  };
+  await ui.query();
+  await ui.alert("服務暫時無法使用");
+  assert.doesNotMatch(ui.text(), /private diagnostic|尚未送審/);
+  assert.ok(ui.text().includes(ui.replies[0].headers["x-correlation-id"]));
+  await ui.click("重新載入");
+  await ui.alert("無法核對案件");
+  assert.equal(ui.button("送審供應商方案"), undefined);
+  await ui.click("重新載入");
+  await ui.detail("尚未送審 · v0");
+  assert.ok(ui.button("送審供應商方案"));
+  assert.deepEqual(ui.requests.map(r => r.method), ["GET", "GET", "GET"]);
+});
+
+test("401 on reload and 403 on new actor purge the entire case, no preloaded proof", async t => {
+  const ui = await scenario(t, "exited");
+  await ui.query();
+  await ui.detail("退出完成");
+  const proof = ui.replies[0].data.obligations[0].evidence_id;
+  await fixture({ expire: true });
+  await ui.query();
+  await ui.alert("登入已失效");
+  assert.equal(ui.replies.at(-1).status, 401);
+  assert.equal(ui.find("#vendor-id").value, "");
+  assert.ok(!ui.text().includes(proof) && !ui.text().includes(ui.id));
+  await ui.switchTo("other");
+  await ui.query();
+  await ui.alert("無權");
+  assert.equal(ui.replies.at(-1).status, 403);
+  assert.equal(ui.find("#vendor-detail"), null);
+  assert.equal(ui.posts.length, 0);
+});
+
+test("eligible is separately authorized and its revocation clears previous eligibility and scope", async t => {
+  const ui = await scenario(t, "approved");
+  await ui.query();
+  await ui.click("查核本版取用資格");
+  await until(() => ui.button("啟動退出查證"));
+  await fixture({ revoke: "eligible" });
+  await ui.click("查核本版取用資格");
+  await ui.alert("無權");
+  assert.equal(ui.replies.at(-1).status, 403);
+  assert.doesNotMatch(ui.text(), /fixture_analysis|本次查核符合|啟動退出查證/);
+  assert.equal(ui.posts.length, 0);
+});
+
+test("403 during check hides evidence even with an earlier explicit grant", async t => {
+  const ui = await scenario(t, "exiting");
+  await ui.query();
+  await ui.detail("退出查證中");
+  await fixture({ revoke: "check_exit" });
+  await ui.click("查證未完成項目");
+  await ui.alert("無權");
+  assert.equal(ui.replies.at(-1).status, 403);
+  assert.doesNotMatch(ui.text(), /demo_read|demo_metrics|退出查證中|查證未完成項目/);
+  assert.equal(ui.find("#vendor-id").value, "");
+  assert.deepEqual(await fixture(), { version: 3, events: 3, audits: 4, lookups: [], receipts: 3, external: [] });
+});
+
+test("server rejects same-maker approval even if a broad approval grant was projected", async t => {
+  const ui = await scenario(t, "review");
+  await fixture({ grant: "approve" });
+  await ui.query();
+  await ui.click("核定本版方案");
+  await ui.alert("須由不同人員");
+  assert.equal(ui.replies.at(-1).status, 403);
+  assert.equal(ui.find("#vendor-detail"), null);
+  assert.equal((await fixture()).events, 1);
+});
+
+test("412 on changed source at unchanged v0 compares digests, reload failure never retries POST", async t => {
+  const ui = await scenario(t);
+  await ui.query();
+  await ui.detail("尚未送審");
+  const first = ui.replies[0].data.scope_digest;
+  await fixture({ drift: true });
+  ui.transport.after = (r, response) => r.method === "GET" ? { ...response, status: 503 } : response;
+  await ui.click("送審供應商方案");
+  await ui.alert("服務暫時無法使用");
+  assert.equal(ui.replies[1].status, 412);
+  assert.equal(ui.posts.length, 1);
+  ui.transport.after = (_, r) => r;
+  await ui.click("重新載入");
+  await ui.click("比較差異");
+  await until(() => ui.button("確認目前版本"));
+  const latest = ui.replies.at(-1).data.scope_digest;
+  const diff = ui.find("[data-state=changed]").textContent;
+  assert.ok(first !== latest && diff.includes(first) && diff.includes(latest));
+  assert.equal(ui.button("送審供應商方案"), undefined);
+  await ui.click("確認目前版本");
+  await until(() => ui.button("送審供應商方案"));
+  assert.equal(ui.posts.length, 1);
+  await ui.click("送審供應商方案");
+  await ui.detail("待異人核定 · v1");
+  assert.notEqual(ui.posts[0].key, ui.posts[1].key);
+  assert.deepEqual(ui.writes(), [first, latest].map(scope_digest => ["owner", '"0"', { action: "submit", scope_digest }]));
+});
+
+test("lost exit receipt survives navigation, exact replay cannot repeat a lookup or confirm from GET alone", async t => {
+  const ui = await scenario(t, "exiting");
+  await fixture({ observe: { data: "deleted", access: "revoked" } });
+  await ui.query();
+  await ui.detail("退出查證中");
+  ui.transport.after = (request, r) => {
+    if (request.method === "POST") throw new Error("response lost after commit");
+    return r;
+  };
+  await ui.click("查證未完成項目");
+  await ui.unknown();
+  const key = ui.posts[0].key;
+  assert.ok(ui.text().includes(key));
+  const committed = await fixture();
+  assert.equal(committed.lookups.length, 2);
+  assert.equal(committed.receipts, 4);
+  assert.equal(ui.button("以原鍵核對操作回執"), undefined);
+  await ui.click("返回恢復清單");
+  await ui.enter();
+  await ui.click("帶入待核對案號 1");
+  await ui.click("查詢原筆");
+  await ui.detail("退出結果待核對");
+  assert.doesNotMatch(ui.text(), /退出完成/);
+  assert.equal(ui.button("查證未完成項目"), undefined);
+  assert.equal(ui.posts.length, 1);
+  assert.ok(!JSON.stringify(ui.window.localStorage).includes(key));
+  assert.ok(!JSON.stringify(ui.window.sessionStorage).includes(key));
+  for (const corrupt of [
+    r => { r.headers["idempotency-replayed"] = "false"; },
+    r => { r.data.engagement_id = crypto.randomUUID(); },
+    r => { r.data.action = "begin_exit"; },
+    r => { r.data.status = "approved"; },
+  ]) {
+    ui.transport.after = (request, r) => { if (request.method === "POST") corrupt(r); return r; };
+    await ui.click("以原鍵核對操作回執");
+    await ui.alert("無法核對");
+    await ui.unknown();
+    await ui.click("查詢原筆");
+    await ui.detail("退出結果待核對");
+    assert.ok(ui.text().includes(key));
+  }
+  ui.transport.after = (_, r) => r;
+  await ui.click("以原鍵核對操作回執");
+  await ui.detail("退出完成");
+  assert.equal(ui.posts.length, 6);
+  for (const r of ui.posts.slice(1)) assert.deepEqual(r, ui.posts[0]);
+  assert.deepEqual(await fixture(), committed);
+  assert.equal(ui.find("[data-state=unknown]"), null);
+});
+
+test("unchanged read cannot unlock an unknown request, replay rechecks revoked grant", async t => {
+  const ui = await scenario(t, "exiting");
+  await ui.query();
+  await ui.detail("退出查證中");
+  const original = ui.replies[0];
+  ui.transport.after = (request, r) => request.method === "POST" ? { ...r, status: 503, data: {} } : original;
+  await ui.click("查證未完成項目");
+  await ui.unknown();
+  await ui.click("查詢原筆");
+  await ui.detail("退出查證中 · v3");
+  assert.equal(ui.button("以原鍵核對操作回執"), undefined);
+  assert.equal(ui.button("查證未完成項目"), undefined);
+  ui.transport.after = (_, r) => r;
+  await ui.click("查詢原筆");
+  await ui.detail("退出查證中 · v4");
+  const snapshot = await fixture({ revoke: "check_exit" });
+  await ui.click("以原鍵核對操作回執");
+  await ui.alert("無權");
+  assert.equal(ui.replies.at(-1).status, 403);
+  assert.equal(ui.find("#vendor-detail"), null);
+  assert.ok(!ui.text().includes(ui.posts[0].key));
+  assert.deepEqual(ui.posts[0], ui.posts[1]);
+  assert.deepEqual((await fixture()).lookups, snapshot.lookups);
+});
+
+test("confirmed receipt with failed subsequent read only retries GET", async t => {
+  const ui = await scenario(t);
+  await ui.query();
+  await ui.detail("尚未送審");
+  ui.transport.after = (request, r) => request.method === "GET" ? { ...r, status: 503 } : r;
+  await ui.click("送審供應商方案");
+  await ui.alert("服務暫時無法使用");
+  assert.match(ui.text(), /已收到回執/);
+  assert.equal(ui.find("[data-state=unknown]"), null);
+  ui.transport.after = (_, r) => r;
+  await ui.click("重新載入");
+  await ui.detail("待異人核定 · v1");
+  assert.deepEqual(ui.requests.map(r => r.method), ["GET", "POST", "GET", "GET"]);
+});
+
+test("tampered terminal views never display completion without verified data and revocation per revision", async t => {
+  const ui = await scenario(t, "exited", false);
+  for (const corrupt of [
+    v => { v.obligations.pop(); },
+    v => { v.obligations[1].evidence_id = null; },
+    v => { v.obligations[1].observations[0].outcome = "payment_stopped"; },
+    v => { v.obligations[0].observations[0].outcome = "unknown"; },
+    v => { v.obligations[1].observations = []; },
+    v => { v.obligations[1].revision++; },
+    v => { v.obligations[1].digest = "a".repeat(64); },
+    v => { v.obligations[1].evidence_id = v.obligations[1].observations[0].evidence_id = v.obligations[0].evidence_id; },
+    v => { v.remaining.push(v.obligations[1]); },
+  ]) {
+    ui.transport.after = (_, r) => { corrupt(r.data); return r; };
+    const count = ui.requests.length;
+    await ui.query();
+    await until(() => ui.requests.length === count + 1 && !ui.find("#vendor-id").disabled);
+    await ui.alert("退出證明不完整");
+    assert.doesNotMatch(ui.text(), /退出完成/);
+  }
+  ui.transport.after = (_, r) => r;
+  await ui.query();
+  await ui.detail("退出完成");
+  assert.equal(ui.posts.length, 0);
+});
+
+for (const late of ["GET", "eligible", "POST"]) {
+  test("late " + late + " cannot enter another identity's workspace", async t => {
+    const ui = await scenario(t, late === "eligible" ? "approved" : "new");
+    const hold = Promise.withResolvers(), started = Promise.withResolvers();
+    ui.transport.after = async (request, r) => {
+      if (late === "GET" || (late === "POST" ? request.method === "POST" : request.url.includes("/eligible?"))) {
+        started.resolve();
+        await hold.promise;
+      }
+      return r;
+    };
+    await ui.query();
+    if (late === "eligible") await ui.click("查核本版取用資格");
+    if (late === "POST") await ui.click("送審供應商方案");
+    await started.promise;
+    await ui.switchTo("other");
+    hold.resolve();
+    await delay(50);
+    assert.equal(ui.find("#vendor-id").value, "");
+    assert.doesNotMatch(ui.text(), /fixture_analysis|已核定|取用資格|待核對案號|原命令|操作回執/);
+    assert.equal(ui.find("#vendor-detail"), null);
+    assert.equal(ui.posts.length, late === "POST" ? 1 : 0);
+    assert.ok(ui.requests.every(r => r.actor === "owner"));
+  });
+}
