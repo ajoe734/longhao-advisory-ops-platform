@@ -141,6 +141,17 @@ class M14AuditEvidence:
             "next_cursor": visible[limit - 1]["id"] if len(visible) > limit else None,
         }
 
+    def require_source_access(self, actor: Principal, plan: dict, snapshot: dict, correlation_id: str) -> None:
+        """Recheck visibility of the original event and subject without recapturing its contents."""
+        for row in self._rows(actor, plan, None, correlation_id):
+            if row["id"] < snapshot["id"]:
+                continue
+            if all(row[key] == snapshot[key] for key in ("id", "aggregate_type", "aggregate_id")):
+                return
+            # M14 orders by event UUID. A later event cannot authorize a missing original.
+            break
+        raise PlatformError(404, "AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE")
+
     def capture(self, actor: Principal, plan: dict, source_id: UUID | None, correlation_id: str) -> tuple[dict | None, dict | None]:
         """Scan to the terminal page even if the requested original is on page one."""
         manifest = []

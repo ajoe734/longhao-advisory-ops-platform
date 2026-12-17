@@ -142,7 +142,7 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}/samples/{sample_id}/evidence", operation_id="read_audit_sample_evidence")
     def source_snapshot(request: Request, plan_id: UUID, sample_id: UUID):
-        return audit.read_evidence(actor(request), plan_id, sample_id)
+        return audit.read_evidence(actor(request), plan_id, sample_id, request.state.correlation_id)
 
     @router.post("/plans/{plan_id}/evidence-pack", operation_id=SEAL)
     async def seal(request: Request, plan_id: UUID):
