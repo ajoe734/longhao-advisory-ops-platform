@@ -30,6 +30,10 @@ def matching_command(scenario, request):
 
     view = client.get(path, headers=auth(actor))
     assert view.status_code == 200
+    if actor == REVIEWER:
+        assert view.json()["evaluation_version"] is None
+    else:
+        assert view.json()["state"] == "eligible" and view.json()["handoff_id"] is None
 
     def submit(*versions, key="matching-precondition"):
         # A mapping would collapse repeated fields before the request reached the router.
@@ -47,7 +51,7 @@ def test_rejects_ambiguous_or_missing_version_without_writes(scenario, matching_
     before = repository.snapshot()
     for versions in (
         (), ("",), (f"{current}, {current}",), (f'{current}, "99"',),
-        ("*",), (f"W/{current}",), ('"0"',), ('"01"',),
+        ("*",), (f"W/{current}",), ("1",), ('"0"',), ('"01"',), ('"1234567890123456789"',),
         (current, current), (current, '"99"'), ('"99"', current), ("", current), (current, ""),
     ):
         response = submit(*versions)
@@ -81,6 +85,7 @@ def test_one_version_commits_once_replays_and_rejects_competing_key(scenario, ma
         assert not workspace.handoffs
     else:
         assert workspace.runs == before.matching_workspaces[subject].runs
+        assert len(workspace.handoffs) == 1
         assert workspace.pending_handoff == result.json()["handoff_id"]
         assert workspace.handoffs[workspace.pending_handoff].portfolio_refs == ("model-a",)
 
@@ -89,4 +94,10 @@ def test_one_version_commits_once_replays_and_rejects_competing_key(scenario, ma
     assert replay.json() == result.json() and replay.headers["ETag"] == result.headers["ETag"]
     conflict = submit(current, key="competing-command")
     assert conflict.status_code == 412 and conflict.json()["code"] == "matching_version_conflict"
+    assert repository.snapshot() == committed
+
+    # Even an existing receipt must not be returned for competing preconditions.
+    ambiguous = submit(current, result.headers["ETag"])
+    assert ambiguous.status_code == 422 and ambiguous.json()["code"] == "matching_invalid_version"
+    assert "Idempotency-Replayed" not in ambiguous.headers
     assert repository.snapshot() == committed
