@@ -27,3 +27,45 @@
 | 跨租戶、撤權、來源失聯、原命令重播 | `get_service_costs` 每讀先驗 staff、主管及成本 scope，再走原案讀權。明細與歷史都不交給一般客服、客戶、服務帳號、分析師、財會單一角色或 admin。 | 正反例見 `test_current_and_historical_reads_reauthorize_before_lookup`、`test_tenant_and_target_echo_required_and_foreign_member_cannot_dilute_denominator`、`test_offline_retry_and_authoritative_absence_do_not_fall_back_to_cached_costs`、`test_replay_of_original_command_does_not_add_time_or_cost`。 | `48bdf86d7539958adfb2c56618d118e8ea68031c` 累計 39 passed。無權查詢不觸及財會，503 恢復重查同原件。原鍵同文僅一筆履約與一個事件。讀取只增加查詢稽核，沒有結案或財務命令。 |
 | 同快照漏列共用人工、換費率或只改小數尾零 | `CostEvidence._membership` 與來源摘要核對完整名單及執行人費率。`_canonical_amount` 統一十進位表示。 | `76456cc48ebde715f5d09956aaf450e780a54955` 篩選 `one_finance_revision or numerically`，5 failed。四種不一致未擋，等值金額反而誤擋。 | `0b56dd44da8b01b775274304735d167fcf687e6c` 累計 44 passed。名單真實性仍由財會提供者背書。 |
 | 換鍵重送同時段、兩人同時履約 | `_calculate` 對同案同人同服務列同一時間的多筆原件標記 ambiguous_work_time，保留全部原件。 | `c1c434778e43cdf234c25903e2f466f440a3ddd6` 篩選 `identical_work or two_performers`，1 failed、1 passed。換鍵重送被加至 157.5。 | 程式最終版累計 46 passed。重複疑義不出合計，兩人分別 78.75 與 35 仍得 113.75。自動工時來源與校正命令待原卡。 |
+
+## 回歸與相容性
+
+以下指令在隔離工作樹執行，均為 exit 0。測試以程式最終版啟動，後續錨點只新增兩份文件，沒有更換產品碼或測試。Python 3.12.3、Node v22.23.5。
+
+| 命令 | 實跑結果 |
+| --- | --- |
+| `python3 -B -m pytest -q tests/modules/service_cases/test_ux5_service_costs.py --tb=short` | 46 passed |
+| `python3 -B -m pytest -q tests/modules/service_cases/test_ux5_closure_evidence.py --tb=short` | 66 passed |
+| `PYTHONPATH=.:apps/api/src node --test tests/modules/service_cases/ux5-closure-evidence.test.mjs` | 19 passed，無略過。兩個頁籤的結案、重開、專責投影、失聯恢復與衝突 |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -q tests/modules/service_cases qa/test_ux_v4_service.py qa/test_ui_registry.py tests/e2e/ux4_uat --tb=short` | 218 passed、77 subtests passed，449.47 秒，1 項警告，無略過 |
+| `python3 -B scripts/validate_contracts.py` | 14 modules、240 operations、407 schemas、64 events，正例 447 及反例 475 |
+| `python3 -B scripts/validate_docs.py` | 14 modules、240 operations、224 acceptance cases、182 trace rows |
+| `python3 -B scripts/check_public_repository.py` | 通過既有公開倉庫檢查 |
+| `git diff --check 8c2a9dd..HEAD`、`git diff --exit-code 8c2a9dd..HEAD -- api events database/migrations config/rbac-matrix.csv` | 無空白錯誤，共享契約、RBAC 與核心 migration 均無差異 |
+
+在 `6887cee918ccbb0a36f817640d31c40d39accef4` 額外核對正式分攤函式。下列命令 exit 0，輸出 9513。每組加總守恆、輸入順序無關，每筆分配與理想值相差小於一個最小計算單位。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -B - <<'PY'
+from itertools import product
+from modules.service_cases.costs import _split
+checks = 0
+for n in range(1, 6):
+    for row in product(range(4), repeat=n):
+        d = sum(row)
+        if d:
+            w = {str(i): value for i, value in enumerate(row)}
+            for amount in (0, 1, 2, 3, 7, 10**6, 10**20 - 1):
+                s = _split(amount, w)
+                assert sum(s.values()) == amount and s == _split(amount, dict(reversed(w.items())))
+                assert all(abs(v * d - w[k] * amount) < d for k, v in s.items())
+                checks += 1
+print(checks)
+PY
+```
+
+## 仍待驗收
+
+- 本機僅使用合成身分、合成契約與財會 port、記憶體交易、行程內 TestClient 與 jsdom。TestClient 有既有的 Starlette／httpx 棄用警告。未啟動產品伺服器、瀏覽器或 Docker Compose。
+- HTTP 授權映射、PG 跨行程持久化與復原、財會核定單價、實際出席與分攤來源、LEDGER／KPI 同版串接、工時校正與 S14.1–S14.3 全畫面仍待原卡及 steward 驗證。未切換正式政策，未寫入財會或執行外部操作。
+- 本次交付僅供獨立審查。同一候選的完整 hosted CI、Antigravity 結論與合併狀態以 candidate lifecycle 為準。原卡 UX5-SERVICE 的交付與外部驗收保留。
