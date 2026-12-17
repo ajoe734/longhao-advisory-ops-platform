@@ -57,4 +57,4 @@ UX5-ATTRIBUTION-DEV-3 接回 [UX5-ATTRIBUTION](../../../../project/ux-v5-workpac
 
 ## 退修一補充（DEV-4）
 
-claim POST 在服務前要求 `Idempotency-Key`（缺／空 422）與 `If-Match`（缺 428），媒體型別 charset 僅接受裸 `utf-8` 或成對引號；本文拒絕 `NaN`／`Infinity` 與孤立代理字元跳脫；強 ETag 最多 18 位數。提案 GET 禁止任何本文與 URL query（422，`no-store`）。大小寫變體的重複標頭保留為重複而被拒。
+claim POST 在服務前要求 `Idempotency-Key`（缺／空 422）與 `If-Match`（缺 428），媒體型別 charset 僅接受裸 `utf-8` 或成對引號；本文拒絕 `NaN`／`Infinity` 與孤立代理字元跳脫；強 ETag 不另設位數上限（符合正式 pattern 者可解析即照原語義；超出整數轉換上限的 4301 位回 422）；巢狀超過 32 層回 422；Content-Length 以去前導零後比較，超限 413。提案 GET 禁止任何本文與 URL query（422，`no-store`）。大小寫變體的重複標頭保留為重複而被拒。

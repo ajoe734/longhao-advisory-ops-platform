@@ -37,7 +37,6 @@ _ORIGINAL_KEY = re.compile(r"[A-Za-z0-9._:-]{8,128}", re.ASCII)
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _JSON_MEDIA = re.compile(r'application/json(?:\s*;\s*charset=(?:utf-8|"utf-8"))?', re.IGNORECASE | re.ASCII)
 _CLAIM_OPS = frozenset({"claim_pool_customer", "lookup_claim_receipt"})
-_ETAG_MAX_DIGITS = 18
 LOOKUP_CLAIM_RECEIPT = "lookup_claim_receipt"
 
 
@@ -62,14 +61,26 @@ def _finite_float(text: str) -> float:
     return value
 
 
+_MAX_JSON_DEPTH = 32
+
+
 def _valid_text(value: Any) -> bool:
-    """False when a decoded key/string holds a lone surrogate (not UTF-8 encodable)."""
-    if isinstance(value, str):
-        return not any("\ud800" <= ch <= "\udfff" for ch in value)
-    if isinstance(value, dict):
-        return all(_valid_text(k) and _valid_text(v) for k, v in value.items())
-    if isinstance(value, list):
-        return all(_valid_text(v) for v in value)
+    """False for lone surrogates or nesting beyond the supported depth (iterative, no recursion)."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, str):
+            if any("\ud800" <= ch <= "\udfff" for ch in item):
+                return False
+        elif isinstance(item, (dict, list)):
+            if depth >= _MAX_JSON_DEPTH:
+                return False
+            if isinstance(item, dict):
+                for k, v in item.items():
+                    stack.append((k, depth + 1))
+                    stack.append((v, depth + 1))
+            else:
+                stack.extend((v, depth + 1) for v in item)
     return True
 
 
@@ -284,9 +295,12 @@ class M11Controller:
     def _strong_etag(value: str | None, field_name: str) -> int | None:
         if value is None:
             return None
-        if not _STRONG_ETAG.fullmatch(value) or len(value) - 2 > _ETAG_MAX_DIGITS:
+        if not _STRONG_ETAG.fullmatch(value):
             raise ValidationError(f"{field_name} must be a canonical strong integer ETag", field_name=field_name)
-        return int(value[1:-1])
+        try:
+            return int(value[1:-1])
+        except ValueError:
+            raise ValidationError(f"{field_name} must be a canonical strong integer ETag", field_name=field_name) from None
 
     @staticmethod
     def _if_match(value: str | None) -> int | None:
@@ -354,8 +368,10 @@ async def _reject_get_input(request: Any) -> DomainError | None:
 
 async def _read_limited(request: Any, limit: int) -> bytes:
     declared = request.headers.getlist("content-length")
-    if len(declared) == 1 and declared[0].isascii() and declared[0].isdigit() and int(declared[0]) > limit:
-        raise PayloadTooLargeError("claim body is too large")
+    if len(declared) == 1 and declared[0].isascii() and declared[0].isdigit():
+        digits = declared[0].lstrip("0") or "0"
+        if len(digits) > 12 or int(digits) > limit:
+            raise PayloadTooLargeError("claim body is too large")
     chunks: list[bytes] = []
     size = 0
     async for chunk in request.stream():

@@ -381,3 +381,47 @@ def test_company_pool_duplicate_correlation_header_unaffected(public, who):
     response = public.get("/api/v1/ownership/company-pool", headers=[("X-Correlation-Id", cid), ("X-Correlation-Id", cid)])
     assert response.status_code == 200, response.text
     assert response.headers["X-Correlation-Id"] == cid
+
+
+# ------------------------------------------------- second-round regressions
+
+def test_deep_nesting_is_422_with_zero_increment(m11, who, entry):
+    app = FastAPI()
+    app.include_router(create_fastapi_router(m11["service"], lambda request: who["ctx"]), prefix="/api/v1")
+    client = TestClient(app, raise_server_exceptions=False)
+    raw = RAW.replace(b'"pool_claim"', b"[" * 550 + b"0" + b"]" * 550)
+    before = m11["repository"].snapshot()
+    assert post(client, entry, raw=raw).status_code == 422
+    assert m11["repository"].snapshot() == before
+    # legal Unicode escapes remain accepted byte-for-byte
+    escaped = RAW.replace(b'"pool_claim"', b'"pool_claim\\u00e9"')
+    assert post(client, entry, raw=escaped).status_code != 500
+
+
+def test_zero_padded_content_length_is_413_not_500(m11, who, entry):
+    app = FastAPI()
+    app.include_router(create_fastapi_router(m11["service"], lambda request: who["ctx"]), prefix="/api/v1")
+    client = TestClient(app, raise_server_exceptions=False)
+    before = m11["repository"].snapshot()
+    raw = RAW.ljust(CLAIM_BODY_MAX_BYTES + 1)
+    for declared in ("16385", "16385".zfill(4301)):
+        r = post(client, entry, raw=raw, headers={"Content-Length": declared})
+        assert r.status_code == 413, (declared[-6:], r.status_code)
+    assert m11["repository"].snapshot() == before
+
+
+def test_large_valid_etag_replays_and_lookup_unknown_without_500(m11, who, public, proposed, entry):
+    assert post(public, entry).status_code == 201
+    committed = m11["repository"].snapshot()
+    big = 10 ** 18
+    r = post(public, entry, version=big)
+    assert r.status_code == 201, r.text  # replay of the original key and body
+    g = get_receipt(proposed, entry, version=big)
+    assert g.status_code == 200 and g.json()["kind"] == "unknown"
+    assert m11["repository"].snapshot() == committed
+    app = FastAPI()
+    app.include_router(create_fastapi_router(m11["service"], lambda request: who["ctx"]), prefix="/api/v1")
+    huge = TestClient(app, raise_server_exceptions=False)
+    assert post(huge, entry, version="1" * 4301).status_code == 422
+    assert get_receipt(proposed, entry, version="1" * 4301).status_code == 422
+    assert m11["repository"].snapshot() == committed

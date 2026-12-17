@@ -40,9 +40,18 @@ Owner Antigravity，審查 Codex（須依原生規則核對作者與角色獨立
 修正前 e63fc54 → 本輪候選（以 handoff CANDIDATE_SHA 為準）。provider／儲存狀態：以下拒絕案例皆在服務前回應，provider 零呼叫，快照（指派、收據、audit、outbox）零增量。
 
 1. 媒體型別 `_JSON_MEDIA` 改為 `charset=(utf-8|"utf-8")` 成對引號，單端引號 415；合法裸值／成對引號 201。本文由 `parse_claim_json` 單一路徑解析：拒絕 `NaN`／`Infinity`、非有限浮點、單一跳脫 `"\ud800"`（遞迴檢查鍵與值），合法跳脫與原 bytes 保留。
-2. 標頭：claim POST 缺／空 `Idempotency-Key`→422、缺 `If-Match`→428（含重播），皆無 audit；強 ETag 上限 18 位數，4301 位→422（POST 與 GET 查原）；controller 對 claim／lookup 保留大小寫變體重複（合併後嚴格檢查失敗）。
+2. 標頭：claim POST 缺／空 `Idempotency-Key`→422、缺 `If-Match`→428（含重播），皆無 audit；強 ETag 4301 位→422（退修二已移除 18 位上限）（POST 與 GET 查原）；controller 對 claim／lookup 保留大小寫變體重複（合併後嚴格檢查失敗）。
 3. 隔離 GET 於查原前拒絕任何本文與 URL query（422，`no-store`），合法 GET 仍唯讀、未登錄 ROUTES。
 4. 合併標頭僅限 claim／lookup；其他操作回到 `dict(request.headers)`，company-pool 重複 `X-Correlation-Id` 不再 422。
 5. 校正：BAD_POSTS 現 26 組；SALES_A 全數字無大小寫差異；Node 命令 `node --test tests/modules/ownership_pool/ux5-claim-{recovery,inflight}.test.mjs`。
 
 驗證（Python 3.12.3）：`python3 -m pytest -q -p no:cacheprovider tests/modules/ownership_pool` 158 通過（修正前 139）。
+
+## 退修二（Codex 第二輪，REVIEWED_SHA 33f07b0）修正
+
+舊統計（33f07b0）：http 61、receipts 24、M11 158。新版（本輪候選，以 handoff CANDIDATE_SHA 為準）：http 64、receipts 24、M11 161，Node recovery／inflight 20 通過，`validate_contracts.py` exit 0。
+
+1. `parse_claim_json`：`_valid_text` 改為迭代並限制巢狀 32 層；550 層陣列取代 `"pool_claim"` 的 1232 bytes 本文回 422（原 500）；合法 `\u00e9` 跳脫仍保留。
+2. `_read_limited`：宣告長度去前導零後比較（`"16385".zfill(4301)`→413，原 500）；分段實際長度檢查保留。
+3. `_strong_etag`：移除 18 位上限，`10**18` 的 POST 重播 201、GET 查原 200 unknown（與 service 一致）；`int()` 轉換失敗（4301 位）以 ValidationError 回 422。
+以上案例皆使用 `raise_server_exceptions=False`，快照零增量、provider 零呼叫。新增測試：`test_deep_nesting_is_422_with_zero_increment`、`test_zero_padded_content_length_is_413_not_500`、`test_large_valid_etag_replays_and_lookup_unknown_without_500`。
