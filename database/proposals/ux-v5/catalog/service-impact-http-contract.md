@@ -84,11 +84,12 @@ git diff --check 86c3b8b199fa336f9dde632b2fec8b149e41ceaf HEAD
 | 4 授權 | H `composed_resolver`、`revocation_rechecks`、`cross_tenant` 在 G 通過。合成授權正例，真正組裝的現行權限路徑 403，角色名、header 或 body 不得補 scope | 尚無正式權限映射或 provider |
 | 5 業務零寫入 | H 比對完整 CatalogRepository 快照，拒絕只增加無物件 ID 的稽核。U `recheck removes`、`explicit recheck`、`explicit review` 通過。查詢零 POST，確認成功才有原本一次證據上傳及一次版本化審查。查詢拒絕不自動移除原審查權 | 記憶體 repository 與合成回執 |
 | 2、3、5 不完整或矛盾的回應 | J → L 的 U `incomplete preview` 與 `a repeated digest`。無件數、無引用、無理由輸入、零 POST。L 也重跑上述 1–5 的正反例 | 合成 HTTP 異常回應，未觀察到正式 provider 送出此類回應 |
-| 6 交回母卡 | L 的範圍衝突見下。待同一候選的 Antigravity2 獨審、CI 與正常整合 | 未驗 Windows 1440×900、瀏覽器鍵盤／縮放、外部接線。母卡 `operational_acceptance_sha` 及 `ux_v5_acceptance_report` 均保留 |
+| 2、5 清單無查詢連線 | 下方 M → N 修正獨立確認測試。未知原因可見，無舊提示、假零件數或查詢按鍵。選列零次、確認一次 `onReview` | 只在獨立列缺少 `readServiceImpact` 時適用。正式 App 的 GET 與 POST 次數另由 U 驗證 |
+| 6 交回母卡 | N 重跑 1–5 通過。待同一候選的 Antigravity2 獨審、CI 與正常整合 | 未驗 Windows 1440×900、瀏覽器鍵盤／縮放、外部接線。母卡 `operational_acceptance_sha` 及 `ux_v5_acceptance_report` 均保留 |
 
-### 尚未解決的舊文案斷言
+### 舊文案斷言的定位與修正
 
-[既有確認測試第 90 行](../../../../tests/modules/catalog/ux5-review-confirmation.test.mjs#L90) 的 `a row action only opens review` 使用沒有查詢方法的獨立列，要求確認面板保留「服務影響需另行評估」。本次明確要求移除此提示。G 的實際結果為服務影響未知且提示清單沒有查詢連線。正式 App 另有 U 驗證按鍵與實際送出的參數。既有測試不在本卡 write_scopes，已依協作規範 §0.7 請 Supervisor 擴入同一張卡。修正邊界為該測試的文案期望，應核對無查詢連線時的未知原因、無舊替代提示及無錯誤零件，保留相鄰的版本、選列和確認前零呼叫斷言。需重跑上述回歸後才能鎖定候選。
+[確認測試第 90 行](../../../../tests/modules/catalog/ux5-review-confirmation.test.mjs#L90) 的 `a row action only opens review` 使用沒有查詢方法的獨立列，原本要求確認面板保留「服務影響需另行評估」。G 的實際結果為服務影響未知且提示清單沒有查詢連線。正式 App 另有 U 驗證按鍵與實際送出的參數。當時既有測試不在本卡 write_scopes，依協作規範 §0.7 請 Supervisor 擴入同一張卡。
 
 I 的單例以原檔重現。L 另以標準輸入測試建議的斷言，9／0／0，exit 0。這項探針只定位衝突，未改檔，原始 DOM 回歸仍有一例失敗。
 
@@ -104,3 +105,17 @@ sed '/^  assert.match(panel.textContent, \/服務影響需另行評估\/);$/c\
   assert.equal(ui.button("查詢服務影響"), undefined);' ux5-review-confirmation.test.mjs |
   node --input-type=module --test-reporter=spec
 ```
+
+本次派工已將該測試列入 write_scopes。M 為接回的 `35d3d2b59ef9c1f5e6686774e5ff8332f1b40487`。先以原檔執行上方單例，於第 90 行重現舊提示斷言失敗，0／1／0，exit 1。實際文字為「服務影響未知，這份清單未提供查詢連線」。當時無 PR 或鎖定候選。為納入現行 CI，合併 `origin/dev` 的 `d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8` 得 `184ab54c030b748ae00e8eb8840b8ae8f651b74c`，無衝突，型錄程式與測試未變。
+
+N 為 `094ad67b7aabc8f7fc9be96ca1443efcffd65d8a`。只替換上述獨立列的斷言，另排除「重新查證服務影響」。保留模型甲、審查 v7、快照 v3、來源摘要及確認後以原列送出一次 `compliance_approved`。沿用 `CatalogReviewConfirmation` 既有無連線分支，未新增替代入口、修改授權或恢復舊提示。
+
+| 檢查 | N 實跑結果（通過／失敗／略過） | 退出碼 |
+|---|---|---|
+| 上方單例、`node --test --test-reporter=spec tests/modules/catalog/ux5-review-confirmation.test.mjs` | 1／0／0、9／0／0 | 0、0 |
+| P | 77／0／0，含 H 21 例及完整 resolver 的 403。Starlette 警告同 G | 0 |
+| 上方 typecheck、build | 219 個模組，主檔 898.73 kB，Vite 大小提示同 G | 0、0 |
+| build 結束後的完整 DOM | 179／0／0，含確認 9 例與 U 17 例，不重複計數 | 0 |
+| 上方共享契約、基線祖先、差異檢查及 `git diff --check origin/dev...HEAD` | 契約計數同 F，B 為祖先，無空白錯誤。相對 dev 僅本卡 9 個檔案 | 均為 0 |
+
+以本次 Supervisor release 的 `validate_task_eligibility` 和 `task_is_dispatch_eligible_for_agent` 讀取本卡，Codex（owner）與 Antigravity2（reviewer）均符合指定角色。`git log --format='%h %an %cn' origin/dev..HEAD` 至 N 的 15 筆提交中，13 筆沿用共用 Git 預設 Claude2，2 筆為 Codex。15 筆任務標記均為 `LLM-Agent: codex`，未見 Antigravity2 參與實作。已發布歷史保留。N 後只更新本提案，交審完整 SHA、PR head 及同版重跑結果記於 PR 和本卡 handoff。獨審、同版 CI 及合併結果由原生流程另記。
