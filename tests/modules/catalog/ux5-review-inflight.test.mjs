@@ -74,6 +74,20 @@ function page(t) {
   return { window, actions, button };
 }
 
+async function choose(action) {
+  assert.ok(!action.disabled);
+  action.click();
+  await delay(0);
+  const confirm = action.ownerDocument.querySelector('[aria-labelledby="catalog-review-title"] button.primary');
+  assert.equal(confirm?.textContent, "確認" + action.textContent);
+  return confirm;
+}
+
+async function submit(action) {
+  const confirm = await choose(action);
+  confirm.click();
+}
+
 function mount(t, onReview, records = [model]) {
   const ui = page(t);
   ui.window.eval(component);
@@ -90,8 +104,9 @@ test("same-turn double click calls the real workbench onReview once until settle
     return pending.promise;
   });
   const approve = button("法遵核准上架");
-  approve.click();
-  approve.click();
+  const confirm = await choose(approve);
+  confirm.click();
+  confirm.click();
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0], [model.id, "compliance_approved"]);
   await until(() => approve.disabled);
@@ -113,12 +128,13 @@ test("an immediate conflicting click cannot reenter and a second record can fini
     if (calls.length === 1) button("退回補正").click();
     return record.id === model.id ? first.promise : second.promise;
   }, [model, other]);
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   button("暫停上架").click();
   assert.deepEqual(calls, [[model.id, "compliance_approved"]]);
   await until(() => actions().querySelectorAll("button:disabled").length === 3);
+  assert.ok(!actions().ownerDocument.querySelector("#catalog-review-title"));
   assert.equal(actions(1).querySelectorAll("button:disabled").length, 0);
-  button("退回補正", 1).click();
+  await submit(button("退回補正", 1));
   await until(() => actions(1).querySelectorAll("button:disabled").length === 3);
   render({ kind: "ready", value: [other, { ...model, version: 4 }] });
   second.resolve();
@@ -137,13 +153,13 @@ test("rejected callbacks and synchronous throws release the row without claiming
     if (++calls === 1) return pending.promise;
     throw new Error("synthetic callback failure");
   });
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   await until(() => button("退回補正").disabled);
   pending.reject(new Error("synthetic callback failure"));
   await until(() => actions().querySelector('[role="alert"]'));
   assert.ok(!actions().querySelector("button:disabled"));
   assert.match(actions().textContent, /無法確認/);
-  button("退回補正").click();
+  await submit(button("退回補正"));
   await until(() => actions().querySelector('[role="alert"]'));
   assert.equal(calls, 2);
   assert.ok(!actions().querySelector("button:disabled"));
@@ -162,7 +178,7 @@ test("a reload, revoked actions and denied access take precedence over a late se
   let calls = 0;
   const { button, actions, render, window } = mount(t, () => { calls++; return pending.promise; });
   const old = button("法遵核准上架");
-  old.click();
+  await submit(old);
   render({ kind: "loading" });
   assert.ok(!actions());
   render({ kind: "ready", value: [{ ...model, allowed_actions: ["request_changes"] }] });
@@ -185,12 +201,12 @@ test("unmount isolates a new workbench from the old callback's late rejection", 
   const current = Promise.withResolvers();
   let calls = 0;
   const { button, actions, window, render } = mount(t, () => ++calls === 1 ? old.promise : current.promise);
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   await until(() => button("退回補正").disabled);
   window.unmount();
   window.eval(component);
   render({ kind: "ready", value: [model] });
-  button("退回補正").click();
+  await submit(button("退回補正"));
   await until(() => button("退回補正").disabled);
   old.reject(new Error("old request"));
   await delay(0);
@@ -236,7 +252,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
     assert.fail(url);
   });
   const approve = button("法遵核准上架");
-  approve.click();
+  await submit(approve);
   await until(() => requests.some(r => r.url === assetPath));
   await delay(0);
   const busyDuringUpload = approve.disabled;
@@ -254,7 +270,7 @@ test("App holds the row across evidence upload and HTTP review, then shows the r
   assert.deepEqual(JSON.parse(evidence.body), {
     label: "catalog compliance_approved model-a", classification: "research_confidential",
   });
-  assert.equal(command.headers.get("Authorization"), "synthetic-reviewer");
+  assert.ok(command.headers.get("Authorization") === "synthetic-reviewer");
   assert.equal(command.headers.get("If-Match"), '"3"');
   assert.match(command.headers.get("Idempotency-Key"), /^review_portfolio_catalog:[a-f0-9-]+$/);
   assert.deepEqual(JSON.parse(command.body), {
@@ -286,9 +302,9 @@ test("App can review a second record and reload without unlocking the first or r
     if (url === secondPath) return Response.json(returned, { headers: { ETag: '"4"' } });
     assert.fail(url);
   });
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   await until(() => requests.some(r => r.url === reviewPath));
-  button("退回補正", 1).click();
+  await submit(button("退回補正", 1));
   await until(() => reads === 2 && screen().textContent.includes("已退修"));
   assert.ok(!button("法遵核准上架", 1));
   assert.ok(button("退回補正", 1).disabled);
@@ -312,11 +328,11 @@ test("App cancellation and failed evidence upload never send a review", async t 
   });
   let prompts = 0;
   window.prompt = () => ++prompts === 1 ? null : "check_source";
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   await delay(0);
   await until(() => !button("退回補正").disabled);
   assert.equal(requests.length, 1);
-  button("退回補正").click();
+  await submit(button("退回補正"));
   await until(() => screen().querySelector(".action-error") && !button("法遵核准上架").disabled);
   assert.equal(prompts, 2);
   assert.deepEqual(requests.map(r => r.url), [listPath, assetPath]);
@@ -337,8 +353,9 @@ test("App double click sends one command and waits for the reloaded listing befo
     assert.fail(url);
   });
   const approve = button("法遵核准上架");
-  approve.click();
-  approve.click();
+  const confirm = await choose(approve);
+  confirm.click();
+  confirm.click();
   button("退回補正").click();
   await until(() => approve.disabled);
   button("退回補正").click();
@@ -368,7 +385,7 @@ test("App failed reload after review offers a read retry and never presents appr
       published_listing_version: 2, allowed_actions: ["request_changes", "pause"] });
     assert.fail(url);
   });
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   await until(() => screen().textContent.includes("型錄讀取失敗"));
   assert.ok(!actions());
   assert.doesNotMatch(screen().textContent, /已核准|處理中/);
@@ -393,7 +410,7 @@ test("App keeps a stale review locked during the 412 detail read and reloads wit
     if (url === detailPath) return detail.promise;
     assert.fail(url);
   });
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   await until(() => requests.some(r => r.url === detailPath));
   button("退回補正").click();
   await delay(0);
@@ -424,7 +441,7 @@ test("App manual reload keeps a pending review locked when the same actions retu
     if (url === reviewPath) return review.promise;
     assert.fail(url);
   });
-  button("法遵核准上架").click();
+  await submit(button("法遵核准上架"));
   await until(() => requests.some(r => r.url === reviewPath));
   screen().querySelector(".catalog-header button").click();
   await until(() => reads === 2 && !actions());
