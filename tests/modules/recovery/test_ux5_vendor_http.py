@@ -7,6 +7,7 @@ from fastapi.testclient import TestClient
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
+from modules.recovery.vendor_http import create_vendor_router
 from test_ux5_vendor_governance import Case, catalog  # noqa: F401
 
 
@@ -16,8 +17,10 @@ class Http:
         self.path = f"/api/v1/operations/vendor-engagements/{case.uid}"
         self.auth = SyntheticAuthenticator()
         self.auth._principals = {"owner": case.owner, "checker": case.checker}
-        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=self.auth)
+        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=self.auth,
+                                            discover_modules=False)
         app = create_app(runtime)
+        app.include_router(create_vendor_router(runtime.authenticator, case.core), prefix="/api/v1")
         self.client = TestClient(app)
 
 
