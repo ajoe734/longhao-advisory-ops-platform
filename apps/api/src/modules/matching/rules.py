@@ -45,6 +45,7 @@ class Decision:
     rule_version: str = RULE_VERSION
     valid_evaluation: bool = False
     source_digest: str = ""
+    profile_valid_until: datetime | None = None
 
     @property
     def eligible(self):
@@ -68,7 +69,10 @@ def evaluate(inputs: Inputs, now: datetime) -> Decision:
             )
     canonical = json.dumps(payload, default=_canonical_input, sort_keys=True)
     stamp = sha256(canonical.encode()).hexdigest()
-    return replace(_evaluate(inputs, now), source_digest=stamp)
+    return replace(
+        _evaluate(inputs, now), source_digest=stamp,
+        profile_valid_until=inputs.profile.valid_until if inputs.profile is not None else None,
+    )
 
 
 def _evaluate(inputs: Inputs, now: datetime) -> Decision:
