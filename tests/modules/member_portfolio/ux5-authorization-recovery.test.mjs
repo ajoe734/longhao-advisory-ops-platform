@@ -198,7 +198,7 @@ test.before(async () => {
     build: {
       outDir: screenOutDir,
       lib: { entry: { app: "src/App.tsx", screen: "src/features/member_portfolio/MemberPortfolioScreen.tsx" }, formats: ["es"], fileName: (_, name) => name + ".js" },
-      rolldownOptions: { external: ["react", "react/jsx-runtime"] },
+      rolldownOptions: { external: ["react", "react/jsx-runtime", "react-dom"] },
     },
   });
 });
