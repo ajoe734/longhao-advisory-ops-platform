@@ -249,3 +249,259 @@ def test_exit_checks_only_original_unresolved_operations_until_proved(http):
     assert [[o["outcome"] for o in i["observations"]] for i in result["obligations"]] == [
         ["unknown", "returned"], ["unknown", "payment_stopped", "revoked"]]
     assert case.provider.lookups == [(case.tenant, case.uid, op) for op in ops * 2 + [ops[1]] * 2]
+
+
+def test_authentication_before_parsing_and_no_client_tenant(http):
+    before = http.snapshot()
+    for path in (http.path, http.path + "/eligible"):
+        problem(http.client.get(path), 401, "AUTHENTICATION_REQUIRED")
+        problem(http.client.get(path, headers=[("Authorization", "owner"), ("authorization", "checker")]),
+                401, "AUTHENTICATION_REQUIRED")
+    problem(http.client.post(http.path + "/actions", content=b"{"), 401, "AUTHENTICATION_REQUIRED")
+    http.reject(CHECK, 401, "AUTHENTICATION_REQUIRED", who="unknown")
+    http.reject(CHECK, 400, "UNTRUSTED_TENANT_HEADER", headers={"X-Tenant-Id": str(uuid4())})
+    assert http.snapshot() == before
+
+
+@pytest.mark.parametrize("change", [None, {"roles": frozenset()}, {"enabled": False}, {"actor_type": "service"}])
+def test_native_grant_and_active_human_required(http, change):
+    case = http.case
+    if change is None:
+        case.core.access = None
+    else:
+        actor = replace(case.owner, **change)
+        http.auth._principals["owner"] = actor
+        case.grant(actor, "view", "eligible", "submit")
+    for target in (None, TARGET):
+        http.read(target, error=(403, "VENDOR_ACCESS_DENIED"))
+    http.reject({"action": "submit", "scope_digest": case.provider.source.digest}, 403, "VENDOR_ACCESS_DENIED")
+
+
+def test_read_grants_are_independent_and_scoped_to_case(http):
+    case = http.case
+    target = http.approve()
+    assert http.read(who="checker")["status"] == "approved"
+    http.read(target, who="checker", error=(403, "VENDOR_ACCESS_DENIED"))
+    case.provider.grants.remove((case.owner, case.uid, "view"))
+    http.read(error=(403, "VENDOR_ACCESS_DENIED"))
+    assert http.read(target) is True
+    http.path = http.path.replace(str(case.uid), str(uuid4()))
+    before = http.snapshot()
+    http.read(target, error=(403, "VENDOR_ACCESS_DENIED"))
+    assert http.snapshot() == before
+
+
+def test_replay_rechecks_grant_and_tenant_even_with_same_actor_and_key(http):
+    case = http.case
+    key = str(uuid4())
+    body = {"action": "submit", "scope_digest": case.provider.source.digest}
+    original = http.act(body, "review", key=key)
+    http.replay(original)
+    case.provider.grants.remove((case.owner, case.uid, "submit"))
+    http.reject(body, 403, "VENDOR_ACCESS_DENIED", version=0, key=key)
+    assert http.read()["status"] == "review"
+    outsider = replace(case.owner, tenant_id=uuid4())
+    http.auth._principals["foreign"] = outsider
+    http.reject(body, 403, "VENDOR_ACCESS_DENIED", who="foreign", version=0, key=key)
+    case.grant(outsider, "submit", "view", "eligible")
+    http.reject(body, 404, "VENDOR_NOT_FOUND", who="foreign", version=0, key=key)
+    for target in (None, http.read()["target"]):
+        http.read(target, who="foreign", error=(404, "VENDOR_NOT_FOUND"))
+    assert case.store.aggregate(outsider.tenant_id, AGGREGATE, case.uid) is None
+    case.grant(case.owner, "submit")
+    http.replay(original)
+
+
+def test_same_key_changed_content_or_cas_and_stale_new_key(http):
+    key = "A.z_3:-9"
+    original = http.submit(key=key)
+    body = {"action": "submit", "scope_digest": http.case.provider.source.digest}
+    for other in (BEGIN, {**body, "scope_digest": "0" * 64}):
+        http.reject(other, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT", version=0, key=key)
+    http.reject(body, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT", version=1, key=key)
+    http.reject(body, 412, "STALE_AGGREGATE_VERSION", version=0)
+    http.reject({**body, "scope_digest": "0" * 64}, 412, "VENDOR_SCOPE_CHANGED")
+    http.replay(original)
+
+
+@pytest.mark.parametrize("field", ["operation_id", "tenant_id", "engagement_id"])
+def test_misbound_second_observation_rolls_back_first(http, field):
+    case = http.case
+    http.approve()
+    http.act(BEGIN, "exiting")
+    data, account = http.read()["remaining"]
+    case.observe(data, "deleted")
+    case.observe(account, "revoked", **{field: uuid4()})
+    key = str(uuid4())
+    http.reject(CHECK, 409, "VENDOR_RECEIPT_MISMATCH", key=key)
+    assert http.read()["remaining"] == [data, account]
+    case.observe(account, "revoked")
+    http.act(CHECK, "exited", key=key)
+    assert case.provider.lookups == [
+        (case.tenant, case.uid, UUID(i["operation_id"])) for i in (data, account) * 2]
+
+
+def test_revoked_during_exit_lookup_stops_before_next_and_blocks_replay(http, monkeypatch):
+    case = http.case
+    http.approve()
+    http.act(BEGIN, "exiting")
+    data, account = http.read()["remaining"]
+    case.observe(data, "deleted")
+    case.observe(account, "revoked")
+    source = case.provider
+    lookup = source.lookup
+    key = str(uuid4())
+
+    def revoke(*args):
+        source.grants.remove((case.owner, case.uid, "check_exit"))
+        return lookup(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(source, "lookup", revoke)
+        http.reject(CHECK, 403, "VENDOR_ACCESS_DENIED", key=key)
+    assert source.lookups == [(case.tenant, case.uid, UUID(data["operation_id"]))]
+    assert http.read()["remaining"] == [data, account]
+    case.grant(case.owner, "check_exit")
+    http.act(CHECK, "exited", key=key)
+    source.grants.remove((case.owner, case.uid, "check_exit"))
+    http.reject(CHECK, 403, "VENDOR_ACCESS_DENIED", key=key, version=3)
+    assert len(source.lookups) == 3
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_concurrent_exit_checks_commit_one_version(http, same_key):
+    case = http.case
+    http.approve()
+    http.act(BEGIN, "exiting")
+    items = http.read()["remaining"]
+    barrier = Barrier(2)
+    key = str(uuid4())
+
+    def check(request_key):
+        # Separate ASGI portals share one governance service and atomic store.
+        with TestClient(http.client.app) as client:
+            barrier.wait(timeout=5)
+            return client.post(http.path + "/actions", json=CHECK, headers={
+                "Authorization": "owner", "If-Match": '"3"', "Idempotency-Key": request_key,
+            })
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(check, (key, key if same_key else str(uuid4()))))
+    committed, = [r for r in replies if r.headers.get("idempotency-replayed") == "false"]
+    http.committed(committed, "check_exit", "exiting")
+    other, = [r for r in replies if r is not committed]
+    if same_key:
+        assert other.status_code == 200 and other.json() == committed.json()
+        assert other.headers["idempotency-replayed"] == "true"
+    else:
+        problem(other, 412, "STALE_AGGREGATE_VERSION")
+    assert case.provider.lookups == [(case.tenant, case.uid, UUID(i["operation_id"])) for i in items]
+
+
+@pytest.mark.parametrize("initial", [True, False])
+def test_unregistered_event_rolls_back_and_does_not_consume_key(http, initial):
+    case = http.case
+    if initial:
+        body, status = {"action": "submit", "scope_digest": http.read()["scope_digest"]}, "review"
+    else:
+        http.approve()
+        http.act(BEGIN, "exiting")
+        body, status = CHECK, "exiting"
+    proposal = case.store.catalog
+    case.store.catalog = EventCatalog.load(PlatformConfig().event_registry_path)
+    key = "x" * 128
+    http.reject(body, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key)
+    case.store.catalog = proposal
+    http.act(body, status, key=key)
+
+
+@pytest.mark.parametrize("invalid", ["not-a-uuid", "a" * 32, "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA",
+                                     "{aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa}"])
+def test_canonical_uuid_on_all_routes(http, invalid):
+    http.path = http.path.replace(str(http.case.uid), invalid)
+    for target in (None, TARGET):
+        http.read(target, error=(422, "VENDOR_ID_INVALID"))
+    http.reject(BEGIN, 422, "VENDOR_ID_INVALID")
+
+
+@pytest.mark.parametrize("query", [
+    {}, {"revision": 1}, {"digest": TARGET["digest"]}, {**TARGET, "extra": 1},
+    {**TARGET, "revision": ["1", "1"]}, {**TARGET, "digest": ["0" * 64, "a" * 64]},
+    *[{**TARGET, "revision": value} for value in ("0", "01", "-1", "1.0", " 1", "１", "1" * 19)],
+    *[{**TARGET, "digest": value} for value in ("A" * 64, "a" * 63, "z" * 64, "a" * 64 + "\n")],
+])
+def test_eligible_requires_one_exact_target(http, query):
+    http.read(query, error=(422, "VENDOR_INPUT_INVALID"))
+
+
+@pytest.mark.parametrize("name", ["If-Match", "Idempotency-Key"])
+def test_required_preconditions(http, name):
+    http.reject(CHECK, 428, "VENDOR_PRECONDITION_REQUIRED", headers={name: None})
+
+
+@pytest.mark.parametrize("name,value", [
+    *[("If-Match", value) for value in ('0', '*', 'W/"1"', '""', '"-1"', '"01"', '"1", "2"', '"1" ',
+                                        '"1234567890123456789"')],
+    *[("Idempotency-Key", value) for value in ("", "short", "x" * 129, "bad key!", "a/b12345", "12345678,abcdefgh")],
+])
+def test_strict_preconditions(http, name, value):
+    http.reject(CHECK, 422, "VENDOR_PRECONDITION_INVALID", headers={name: value})
+
+
+@pytest.mark.parametrize("name", ["Authorization", "Idempotency-Key", "If-Match"])
+def test_duplicate_headers_never_choose_a_value(http, name):
+    headers = {"Authorization": "owner", "If-Match": '"0"', "Idempotency-Key": "vendor:1"}
+    pairs = [*headers.items(), (name.lower(), headers[name])]
+    before = http.snapshot()
+    reply = http.client.post(http.path + "/actions", headers=pairs, json={
+        "action": "submit", "scope_digest": http.case.provider.source.digest,
+    })
+    if name == "Authorization":
+        problem(reply, 401, "AUTHENTICATION_REQUIRED")
+    else:
+        problem(reply, 422, "VENDOR_PRECONDITION_INVALID")
+    assert http.snapshot() == before
+
+
+@pytest.mark.parametrize("body", [
+    b"", b"{", b"\xff", b"null", b"[]", b'["action", "submit"]', b'{"action":"check_exit"}' + b" " * 1024,
+    b'{"action":"begin_exit","action":"check_exit"}', br'{"action":"check_exit","\u0061ction":"check_exit"}',
+    b'{"action":"approve","revision":1,"revision":2,"digest":"' + b"a" * 64 + b'"}',
+    {}, {"action": None}, {"action": ["submit"]}, {"action": "revoke"}, {"action": "submit"},
+    {"action": "submit", "scope_digest": None}, {"action": "submit", "scope_digest": "F" * 64},
+    {"action": "approve", "revision": 1}, {"action": "approve", "digest": "a" * 64},
+    {"action": "approve", "revision": 1, "digest": "a" * 63},
+    *[{"action": "approve", **TARGET, "revision": v} for v in (None, True, "1", 1.0, 0, -1, 10**18)],
+    {**BEGIN, "revision": None}, {**CHECK, "operation_id": None},
+])
+def test_exact_command_object_no_coercion_truncation_or_duplicates(http, body):
+    http.reject(body, 422, "VENDOR_INPUT_INVALID")
+    assert not http.case.provider.lookups
+
+
+@pytest.mark.parametrize("field", [
+    "scope", "tenant_id", "actor_id", "roles", "terms", "assessment", "maker", "approval", "status",
+    "eligible", "operation_id", "evidence_id", "observations", "outcome", "revoked", "correlation_id",
+])
+def test_client_cannot_inject_facts_into_valid_commands(http, field):
+    submit = {"action": "submit", "scope_digest": http.read()["scope_digest"]}
+    http.reject({**submit, field: True}, 422, "VENDOR_INPUT_INVALID")
+    http.act(submit, "review")
+    approval = {"action": "approve", **http.read()["target"]}
+    http.reject({**approval, field: True}, 422, "VENDOR_INPUT_INVALID", who="checker")
+    http.act(approval, "approved", who="checker")
+    http.reject({**BEGIN, field: True}, 422, "VENDOR_INPUT_INVALID")
+    http.act(BEGIN, "exiting")
+    http.reject({**CHECK, field: True}, 422, "VENDOR_INPUT_INVALID")
+    assert http.case.provider.lookups == []
+
+
+def test_no_extra_query_parameters_or_alternative_body_format(http):
+    before = http.snapshot()
+    headers = {"Authorization": "owner", "If-Match": '"0"', "Idempotency-Key": str(uuid4())}
+    submit = {"action": "submit", "scope_digest": http.case.provider.source.digest}
+    for reply in (http.client.get(http.path + "?eligible=true", headers=headers),
+                  http.client.post(http.path + "/actions?approved=true", json=submit, headers=headers)):
+        problem(reply, 422, "VENDOR_INPUT_INVALID")
+    http.reject(submit, 422, "VENDOR_INPUT_INVALID", headers={"Content-Type": "text/plain"})
+    assert http.snapshot() == before
