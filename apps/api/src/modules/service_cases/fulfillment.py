@@ -47,6 +47,16 @@ class ServiceEvidencePort(Protocol):
 
 
 @dataclass(frozen=True)
+class FulfillmentRef:
+    """Minimum M13 source identity for a rate and allocation lookup."""
+    fulfillment_id: str
+    version: int
+    contract_service_id: str
+    actor_id: str
+    occurred_at: datetime
+
+
+@dataclass(frozen=True)
 class FulfillmentRecord:
     id: str
     tenant_id: str
@@ -62,6 +72,10 @@ class FulfillmentRecord:
     outcome_summary: str
     publication_id: str | None
     report_version_id: str | None
+    version: int = 1
+
+    def cost_ref(self) -> FulfillmentRef:
+        return FulfillmentRef(self.id, self.version, self.contract_service_id, self.actor_id, self.occurred_at)
 
     def to_api(self) -> dict:
         return {

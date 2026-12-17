@@ -623,13 +623,13 @@ class ServiceCaseService:
             case.updated_at = now
             self._emit(
                 state, event_type="support.service_fulfilled", tenant_id=context.tenant_id, aggregate_type="service_fulfillment",
-                aggregate_id=record.id, aggregate_version=1, correlation_id=correlation_id,
+                aggregate_id=record.id, aggregate_version=record.version, correlation_id=correlation_id,
                 idempotency_key=f"{idempotency_key}:fulfilled", now=now, payload={
                     "fulfillment_id": record.id, "case_id": case.id, "contract_service_id": service.contract_service_id,
                     "minutes_spent": minutes, "outcome": outcome,
                 },
             )
-            return _Outcome(record.to_api(), 201, "service_fulfillment", record.id, 1)
+            return _Outcome(record.to_api(), 201, "service_fulfillment", record.id, record.version)
 
         return self._run_command(context, "record_service_fulfillment", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 

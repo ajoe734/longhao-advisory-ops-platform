@@ -1,9 +1,61 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
 from typing import Protocol
 
 from .domain import ConflictError, DependencyUnavailableError, ServiceCase, new_id
+from .fulfillment import FulfillmentRef
+
+
+@dataclass(frozen=True)
+class LaborRate:
+    source_id: str
+    version: int
+    actor_id: str
+    valid_from: datetime
+    valid_until: datetime
+    per_minute: Decimal | None
+    approved: bool
+
+
+@dataclass(frozen=True)
+class AllocationWeight:
+    fulfillment_id: str
+    version: int
+    weight: int
+
+
+@dataclass(frozen=True)
+class ActivityCost:
+    """One consolidated expense, excluding M13 labor, and its entire allocation basis."""
+    activity_id: str
+    source_id: str
+    version: int
+    policy_version: str
+    amount: Decimal | None
+    weights: tuple[AllocationWeight, ...]
+    share_labor: bool
+    approved: bool
+
+
+@dataclass(frozen=True)
+class FinanceCosts:
+    """One tenant, currency and finance revision for exactly the requested work."""
+    tenant_id: str
+    version: int
+    targets: tuple[FulfillmentRef, ...]
+    currency: str
+    rates: tuple[LaborRate, ...]
+    activities: tuple[ActivityCost, ...]
+    complete: bool
+
+
+class FinanceCostPort(Protocol):
+    is_fake: bool
+
+    def lookup(self, tenant_id: str, targets: tuple[FulfillmentRef, ...]) -> FinanceCosts | None: ...
 
 
 class ObjectAssetPort(Protocol):
