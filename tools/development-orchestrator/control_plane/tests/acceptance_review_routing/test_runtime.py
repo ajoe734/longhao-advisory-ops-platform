@@ -944,7 +944,8 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
 
     def test_history_limit_counts_only_inactive_attempts_without_a_live_wait(self):
         now = datetime(2099, 1, 1, 0, 2, tzinfo=timezone.utc)
-        active = {status: {"status": status} for status in worker_lifecycle.ACTIVE_WORKER_STATUSES}
+        active = {status: {"status": status, "last_event_at": "2098-12-31T23:59:59Z"}
+                  for status in worker_lifecycle.ACTIVE_WORKER_STATUSES}
         state = {"workers": dict(active)}
         for run_id, offset in (("expired", -1), ("due", 0), ("live", 1)):
             worker = dict(run_id=run_id, task_id=run_id, agent_id="codex2")
