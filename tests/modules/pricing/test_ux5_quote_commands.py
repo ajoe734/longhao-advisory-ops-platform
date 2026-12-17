@@ -499,3 +499,29 @@ def test_simultaneous_same_key_replays_original_event_once(path, sources):
         first, second = sorted(pool.map(create, range(2)), key=lambda result: result.replayed)
     assert not first.replayed and second == replace(first, replayed=True)
     assert counts(path) == (1, 1, 1, 1, 1)
+
+
+def test_failed_initial_insert_leaves_no_head_or_key(path, service):
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("CREATE TRIGGER fail AFTER INSERT ON quote_head BEGIN SELECT RAISE(ABORT, 'fault'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="fault"):
+        service.execute(CREATE, SALES)
+    assert counts(path) == (0, 0, 0, 0, 0)
+    denied(404, service.get, SALES, QUOTE)
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP TRIGGER fail")
+    assert not service.execute(CREATE, SALES).replayed
+
+
+def test_revision_maker_is_persisted_across_assignment_change(service, path, sources, draft):
+    new_owner = replace(SALES, actor_id=uuid4(), roles=frozenset({"sales", "sales_supervisor"}))
+    sources.binding = replace(sources.binding, owner_actor_id=new_owner.actor_id)
+    denied(403, service.execute, replace(REVISE, expected_version=1), SALES)
+    result = service.execute(replace(REVISE, expected_version=1), new_owner)
+    sources.binding = replace(sources.binding, owner_actor_id=SALES.actor_id)
+    sources.reviews["review"] = replace(sources.reviews["review"], actor_id=str(new_owner.actor_id),
+                                        quote_digest=result.response["digest"])
+    reopened = open_commands(path, sources)
+    denied(403, reopened.execute, replace(REVIEW, expected_version=2), new_owner)
+    sources.reviews["review"] = replace(sources.reviews["review"], actor_id=str(CHECKER.actor_id))
+    assert reopened.execute(replace(REVIEW, expected_version=2), CHECKER).version == 3
