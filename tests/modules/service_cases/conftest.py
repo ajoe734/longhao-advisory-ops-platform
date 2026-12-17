@@ -22,6 +22,7 @@ from modules.service_cases.ports import (
     FakeKnowledgeBase,
     FakeObjectAssetStore,
     FakeSuppressionRequests,
+    FakeTechnicalResults,
 )
 from modules.service_cases.repository import InMemoryRepository
 from modules.service_cases.service import ServiceCaseService
@@ -76,12 +77,13 @@ def m13():
     channel_bindings = FakeChannelBindings()
     channel_bindings.add(TENANT, CHANNEL_BINDING, CUSTOMER_ID, "email")
     suppression = FakeSuppressionRequests()
+    technical = FakeTechnicalResults()
     assistant = LocalDraftingAssistant()
     integration_keys = FakeIntegrationKeys()
     integration_keys.add(TENANT, WEBHOOK_PROVIDER, WEBHOOK_SECRET)
     clock = FixedClock()
     service = ServiceCaseService(
-        repository, assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys, clock=clock,
+        repository, assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys, clock=clock, technical_results=technical,
     )
     return {
         "service": service,

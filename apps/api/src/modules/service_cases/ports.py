@@ -179,3 +179,23 @@ class FakeIntegrationKeys:
 
     def secret(self, tenant_id: str, key_id: str) -> bytes | None:
         return self._secrets.get((tenant_id, key_id))
+
+
+class TechnicalResultPort(Protocol):
+    """Result of one originating case or technical handoff, scoped to its tenant."""
+    is_fake: bool
+
+    def status(self, tenant_id: str, case_id: str, obligation_id: str) -> str | None: ...
+
+
+class FakeTechnicalResults:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._results: dict[tuple[str, str, str], str] = {}
+
+    def set_result(self, tenant_id: str, case_id: str, obligation_id: str, status: str) -> None:
+        self._results[tenant_id, case_id, obligation_id] = status
+
+    def status(self, tenant_id: str, case_id: str, obligation_id: str) -> str | None:
+        return self._results.get((tenant_id, case_id, obligation_id))

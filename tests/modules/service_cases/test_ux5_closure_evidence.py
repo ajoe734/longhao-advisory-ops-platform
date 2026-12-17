@@ -21,6 +21,7 @@ approve/execute method (see test_m13_security_automation.py).
 """
 from __future__ import annotations
 
+from datetime import timedelta
 from hashlib import sha256
 from uuid import uuid4
 
@@ -282,7 +283,7 @@ def test_resolve_blocked_for_technical_case_with_no_customer_facing_response(m13
     assert failure.value.code == "technical_result_pending"
 
 
-def test_resolve_allowed_for_technical_case_once_a_response_is_processed(m13, agent, agent_two, messaging_adapter):
+def test_resolve_allowed_for_confirmed_technical_case_with_notice(m13, agent, agent_two, messaging_adapter):
     service = m13["service"]
     case = create_case(service, agent, "technical-dispatch-create-001", category="technical").data
     dispatch = _send_response(m13, agent, agent_two, case, "technical-dispatch")
@@ -292,6 +293,8 @@ def test_resolve_allowed_for_technical_case_once_a_response_is_processed(m13, ag
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="technical-dispatch-receipt-001")
 
+    obligation = case["id"]
+    service.technical_results.set_result(TENANT, case["id"], obligation, "completed")
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" in latest["allowed_actions"]
     version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "technical-dispatch")
@@ -420,10 +423,7 @@ def test_resolve_blocked_when_the_only_processed_dispatch_predates_the_technical
     assert failure.value.code == "technical_result_pending"
 
 
-def test_resolve_allowed_for_access_case_once_a_response_is_processed_after_the_escalation(m13, agent, agent_two, messaging_adapter):
-    """Mirrors the pre-escalation case above with the positive outcome: a
-    response processed *after* being handed to the technical queue is that
-    handoff's own result and must unblock resolving."""
+def test_resolve_allowed_after_confirmation_of_the_actual_technical_escalation(m13, agent, agent_two, messaging_adapter):
     service = m13["service"]
     case = create_case(service, agent, "post-escalation-dispatch-create-001", category="access").data
     escalated = service.escalate_service_case(agent, case["id"], {
@@ -437,6 +437,8 @@ def test_resolve_allowed_for_access_case_once_a_response_is_processed_after_the_
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="post-escalation-dispatch-receipt-001")
 
+    obligation = next(e.id for e in m13["repository"].snapshot().sla_events.values() if e.action == "escalated")
+    service.technical_results.set_result(TENANT, case["id"], obligation, "completed")
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" in latest["allowed_actions"]
     version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "post-escalation-dispatch")
@@ -1531,3 +1533,59 @@ def test_sixth_review_shared_payment(m13, agent, entry):
     ).data
     assert resolved["linked_refund_id"] == refund
     assert next(iter(_writes(m13)[1].values())).linked_refund_id == refund
+
+
+def _escalate(m13, agent, case, queue, reason):
+    return m13["service"].escalate_service_case(agent, case["id"], {
+        "target_queue": queue, "reason_code": reason, "due_at": wire_time(m13["clock"]()),
+        "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
+    }, expected_version=case["version"], idempotency_key=f"route-{uuid4()}").data
+
+
+def _blocked(m13, agent, case, code, **changes):
+    before = _writes(m13)
+    with pytest.raises((ValidationError, ConflictError, DependencyUnavailableError)) as error:
+        m13["service"].resolve_service_case(
+            agent, case["id"], _resolve_body(**changes), expected_version=case["version"],
+            idempotency_key=f"refuse-{uuid4()}",
+        )
+    assert error.value.code == code
+    assert _writes(m13) == before
+
+
+def test_sixth_review_technical_handoff(m13, agent, agent_two, messaging_adapter):
+    service = m13["service"]
+    case = create_case(service, agent, "technical-repair-001", category="access").data
+    case = _escalate(m13, agent, case, "technical", "repair_login_required")
+    case = _escalate(m13, agent, case, "service_supervisor", "needs_supervisor")
+    dispatch = _send_response(m13, agent, agent_two, case, "technical-check")
+    _, attempt = _worker_send(m13, dispatch["id"])
+    receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": dispatch["id"], "provider_message_ref": attempt.provider_request_id,
+        "provider_status": "sent", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
+    }, idempotency_key="technical-check-receipt")
+    case = service.get_service_case(agent, case["id"]).data
+    _log_outbound_notice(m13, agent, case["id"], case["version"], "repair-notice")
+    case = service.get_service_case(agent, case["id"]).data
+    _blocked(m13, agent, case, "technical_result_pending")
+    assert "resolve_service_case" not in case["allowed_actions"]
+    events = [e for e in m13["repository"].snapshot().sla_events.values() if e.action == "escalated"]
+    assert events[0].reason_code == "repair_login_required"
+    service.technical_results.set_result(TENANT, case["id"], events[1].id, "completed")
+    _blocked(m13, agent, case, "technical_result_pending")
+    service.technical_results.set_result(TENANT, case["id"], events[0].id, "completed")
+    assert "resolve_service_case" in service.get_service_case(agent, case["id"]).data["allowed_actions"]
+    assert service.resolve_service_case(agent, case["id"], _resolve_body(), expected_version=case["version"],
+                                        idempotency_key="technical-resolve-001").data["state"] == "resolved"
+
+
+def test_sixth_review_invoice_only(m13, agent):
+    service = m13["service"]
+    case = create_case(service, agent, "invoice-only-001").data
+    case = _escalate(m13, agent, case, "finance", "invoice_copy_only")
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "invoice-copy")
+    assert service.resolve_service_case(
+        agent, case["id"], _resolve_body(follow_up_due_at=wire_time(NOW + timedelta(days=1))),
+        expected_version=version, idempotency_key="invoice-resolve-001",
+    ).data["state"] == "resolved"
+    assert next(iter(m13["repository"].snapshot().case_resolutions.values())).follow_up_due_at

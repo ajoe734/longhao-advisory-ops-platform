@@ -51,7 +51,8 @@ from .fulfillment import (
 )
 from .automation import DraftingAssistantPort
 from .ports import (
-    ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort, verified_refund,
+    ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
+    TechnicalResultPort, verified_refund,
 )
 from .repository import InMemoryRepository, StoreState
 
@@ -149,6 +150,8 @@ class ServiceCaseService:
         qualifications: ServiceQualificationPort | None = None,
         service_evidence: ServiceEvidencePort | None = None,
         refund_outcomes: RefundOutcomePort | None = None,
+        technical_results: TechnicalResultPort | None = None,
+        non_refund_reasons: frozenset[str] = frozenset({"invoice_copy_only"}),
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
@@ -156,7 +159,7 @@ class ServiceCaseService:
             getattr(adapter, "is_fake", False)
             for adapter in (
                 repository, object_assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys,
-                qualifications, service_evidence, refund_outcomes,
+                qualifications, service_evidence, refund_outcomes, technical_results,
             )
         ):
             raise RuntimeError("fake M13 adapters are forbidden in production")
@@ -170,6 +173,8 @@ class ServiceCaseService:
         self.qualifications = qualifications
         self.service_evidence = service_evidence
         self.refund_outcomes = refund_outcomes
+        self.technical_results = technical_results
+        self.non_refund_reasons = non_refund_reasons
         self._clock = clock
 
     # ---- case commands ---------------------------------------------------
@@ -712,7 +717,7 @@ class ServiceCaseService:
                 created_at=now, updated_at=now, channel=channel, direction=direction,
                 occurred_at=occurred_at, recorded_by=context.actor_id, content_asset_id=content_asset_id,
                 summary=summary, publication_reference_ids=references, recording_consent_ref=consent_ref,
-                external_message_id=external_message_id,
+                external_message_id=external_message_id, round_id=case.round_id,
             )
             state.interactions[(context.tenant_id, interaction.id)] = interaction
             if message_key:
@@ -819,7 +824,8 @@ class ServiceCaseService:
             sla_event_id = new_id()
             state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="escalated",
-                occurred_at=now, actor_id=context.actor_id, reason_code=target_queue,
+                occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
+                target_queue=target_queue, round_id=case.round_id,
             )
             if case.category == "complaint" and target_queue in {"service_supervisor", "compliance"} and case.customer_id:
                 job_id = new_id()
@@ -1045,8 +1051,9 @@ class ServiceCaseService:
             state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="reopened",
                 occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
-                note=note, evidence_asset_ids=evidence_ids,
+                note=note, evidence_asset_ids=evidence_ids, round_id=sla_event_id,
             )
+            case.round_id = sla_event_id
             return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
@@ -1242,6 +1249,7 @@ class ServiceCaseService:
                 content_sha256=sha, channel_binding_id=channel_binding_id, channel=channel,
                 approval_id=approval_id, approval_mode=approval_mode, idempotency_key=idempotency_key,
                 requested_by=context.actor_id, valid_until=valid_until, publication_reference_ids=references,
+                round_id=case.round_id,
             )
             state.response_dispatches[(context.tenant_id, dispatch.id)] = dispatch
             case.version += 1
@@ -1600,7 +1608,9 @@ class ServiceCaseService:
         refund_id = candidate_refund_id or case.linked_refund_id
         if refund_id:
             return verified_refund(self.refund_outcomes, case, refund_id)
-        if case.category == "refund" or self._case_ever_escalated_to(state, case, "finance"):
+        if case.category == "refund" or any(
+            event.reason_code not in self.non_refund_reasons for event in self._handoffs(state, case, "finance")
+        ):
             raise ConflictError("original refund not yet confirmed", code="refund_outcome_pending")
         return None
 
@@ -1611,73 +1621,32 @@ class ServiceCaseService:
             return False
         return True
 
-    def _case_ever_escalated_to(self, state: StoreState, case: ServiceCase, queue: str) -> bool:
-        """True if this round escalated the case to ``queue`` at least once.
-
-        A case's own necessary-result obligation is created by the handoff to
-        that queue, not by whatever queue it currently sits in -- re-escalating
-        it elsewhere afterward (e.g. to a supervisor for sign-off) must not
-        quietly erase an unmet obligation the first handoff already created.
-        """
-        round_start = self._case_round_start(state, case)
-        return any(
-            event.occurred_at >= round_start
-            for (tenant, _), event in state.sla_events.items()
-            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated" and event.reason_code == queue
-        )
+    @staticmethod
+    def _handoffs(state: StoreState, case: ServiceCase, queue: str) -> list[SlaEvent]:
+        # Before target_queue was stored separately, reason_code carried the queue.
+        return [
+            event for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated"
+            and event.round_id == case.round_id and (event.target_queue or event.reason_code) == queue
+        ]
 
     def _unknown_technical_result_block(self, state: StoreState, case: ServiceCase) -> DomainError | None:
-        """None unless the case's necessary technical/response result is unknown.
-
-        A technical case handed to its queue is not itself a result -- it must
-        have actually produced a processed customer-facing response (UC-14-C:
-        "未解問題不因已轉交即結案"). The same applies to any other category
-        currently escalated to the technical queue (e.g. "access" routed there
-        for a login repair): the queue's own necessary result, not the case's
-        literal category, is what gates resolving. That required response must
-        also have happened *after* the case was actually handed to the
-        technical queue -- an older dispatch sent before the problem was even
-        identified as needing a technical fix is not evidence the fix itself
-        produced any result. Separately, once *any* of the case's dispatches
-        has an unconfirmed provider outcome -- status "unknown", or
-        dead-lettered with last_error_code "provider_unknown" after the
-        worker's retries ran out without ever confirming it -- the case stays
-        blocked even if a newer, unrelated dispatch was queued afterwards;
-        checking only the most recent dispatch let a fresh "queued" row mask
-        an older, still-unconfirmed one. An explicit delivery failure
-        confirmed by a provider receipt (no last_error_code set) is a known
-        outcome and does not block, per UC-14-C "unknown 查原筆；只按安全條件
-        重試".
-        """
         dispatches = self._case_response_dispatches(state, case.tenant_id, case.id)
         if any(row.status == "unknown" or row.last_error_code == "provider_unknown" for row in dispatches):
-            return ConflictError(
-                "a response delivery result is unknown; confirm the technical result before resolving",
-                code="response_outcome_unknown",
-            )
-        if case.category == "technical" or self._case_ever_escalated_to(state, case, "technical"):
-            start = self._case_queue_escalated_at(state, case, "technical")
-            if not any(row.status in _DISPATCH_PROCESSED_STATES and row.created_at >= start for row in dispatches):
-                return ConflictError(
-                    "a technical case requires a processed customer-facing response before resolving",
-                    code="technical_result_pending",
+            return ConflictError("confirm the original response outcome", code="response_outcome_unknown")
+        obligations = [event.id for event in self._handoffs(state, case, "technical")]
+        if case.category == "technical" and not obligations:
+            obligations = [case.round_id or case.id]
+        for obligation_id in obligations:
+            try:
+                result = self.technical_results and self.technical_results.status(
+                    case.tenant_id, case.id, obligation_id,
                 )
+            except (OSError, DependencyUnavailableError):
+                result = None
+            if result != "completed":
+                return ConflictError("technical repair not yet confirmed", code="technical_result_pending")
         return None
-
-    def _case_queue_escalated_at(self, state: StoreState, case: ServiceCase, queue: str) -> datetime:
-        """The start of the window a result handed to ``queue`` must fall in.
-
-        Escalating (or re-escalating, after a reopen) to ``queue`` resets what
-        counts as "this handoff's own" result, the same way reopening resets
-        what counts as "this round's own" notice evidence -- a result that
-        predates the handoff could not possibly be the handoff's own outcome.
-        """
-        round_start = self._case_round_start(state, case)
-        escalated_ats = [
-            event.occurred_at for (tenant, _), event in state.sla_events.items()
-            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated" and event.reason_code == queue
-        ]
-        return max([round_start, *escalated_ats])
 
     def _resolution_claim_block(
         self, state: StoreState, case: ServiceCase, resolution_code: str, refund_status: str | None,
