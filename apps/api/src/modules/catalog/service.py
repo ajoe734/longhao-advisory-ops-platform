@@ -219,7 +219,9 @@ class PortfolioCatalogService:
         """Read the selected revision again on both sides of the service-link lookup."""
         operation = "preview_service_impact"
         self._require_staff(context, operation)
-        if "catalog:service_impact:read" not in context.scopes:
+        # Local port precondition only. Existing catalog roles alone cannot grant
+        # access to service records, and a string is not a set of exact grants.
+        if not isinstance(context.scopes, frozenset) or "catalog:service_impact:read" not in context.scopes:
             self._deny(context, operation)
 
         def current(state: CatalogStore) -> ServiceImpactRequest:
@@ -230,7 +232,8 @@ class PortfolioCatalogService:
             latest = max((row for row in rows if not row.integrity_codes), key=self._source_order)
             if (
                 latest.id != record.id
-                or type(expected_version) is not int or record.version != expected_version
+                or type(expected_version) is not int
+                or record.version != expected_version
                 or record.external_portfolio_id != expected_portfolio_ref
                 or record.source_snapshot_sha256 != expected_source_snapshot_sha256
             ):

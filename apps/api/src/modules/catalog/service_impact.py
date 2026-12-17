@@ -52,15 +52,27 @@ class ServiceLinkPort(Protocol):
         ...
 
 
+def _valid_version(value: int) -> bool:
+    # Python considers True and 1 equal, including inside a dataclass.
+    return type(value) is int and value > 0
+
+
 def _invalid_reason(
     request: ServiceImpactRequest, snapshot: ServiceLinkSnapshot, now: datetime,
 ) -> str | None:
-    if not isinstance(snapshot, ServiceLinkSnapshot) or snapshot.request != request:
+    if not isinstance(snapshot, ServiceLinkSnapshot) or not isinstance(snapshot.request, ServiceImpactRequest):
+        return "unverified"
+    binding = snapshot.request
+    if (
+        binding != request
+        or not _valid_version(binding.version)
+        or not _valid_version(binding.snapshot_version)
+        or (binding.published_listing_version is not None and not _valid_version(binding.published_listing_version))
+        or not _valid_version(snapshot.source_version)
+    ):
         return "unverified"
     if snapshot.complete is not True:
         return "incomplete"
-    if type(snapshot.source_version) is not int or snapshot.source_version < 1:
-        return "unverified"
     if any(not isinstance(t, datetime) or t.utcoffset() is None for t in (snapshot.observed_at, snapshot.valid_until, now)):
         return "unverified"
     if snapshot.observed_at > now:
@@ -71,15 +83,16 @@ def _invalid_reason(
     # A mixed, partial or duplicate result cannot prove even a scoped count.
     if not isinstance(snapshot.links, tuple):
         return "unverified"
-    seen = set()
+    seen: set[tuple[str, UUID]] = set()
     for link in snapshot.links:
         if (
             not isinstance(link, ServiceLink)
             or link.tenant_id != request.context.tenant_id
             or link.portfolio_ref != request.portfolio_ref
             or link.kind not in ("active_service", "pending_signature")
-            or not isinstance(link.reference, UUID) or not link.reference.int
-            or type(link.version) is not int or link.version < 1
+            or not isinstance(link.reference, UUID)
+            or not link.reference.int
+            or not _valid_version(link.version)
             or (link.kind, link.reference) in seen
         ):
             return "unverified"
@@ -93,7 +106,7 @@ def project_service_impact(
     actor = request.context
     reason = "unavailable" if snapshot is None else _invalid_reason(request, snapshot, now)
     decisions = ["change_classification", "new_subscription_handling"]
-    data = {
+    data: dict[str, Any] = {
         "tenant_id": actor.tenant_id, "record_id": request.record_id, "portfolio_ref": request.portfolio_ref,
         "version": request.version, "snapshot_version": request.snapshot_version,
         "source_snapshot_sha256": request.source_snapshot_sha256,
