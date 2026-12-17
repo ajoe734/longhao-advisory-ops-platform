@@ -1,4 +1,38 @@
-import type { ApiProblem, Page, PortfolioCatalogRecord, ReviewAction } from "./types";
+import type { ApiProblem, ImpactGroup, Page, PortfolioCatalogRecord, ReviewAction, ServiceImpact } from "./types";
+
+function validGroup(group: ImpactGroup) {
+  if (!Array.isArray(group?.items) || group.count !== group.items.length) return false;
+  const ids = new Set<string>();
+  for (const item of group.items) {
+    if (typeof item?.id !== "string" || !/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(item.id) ||
+        item.id === "00000000-0000-0000-0000-000000000000" || ids.has(item.id) ||
+        !Number.isSafeInteger(item.version) || item.version < 1) return false;
+    ids.add(item.id);
+  }
+  return true;
+}
+
+// Check the wire evidence before displaying even a zero. The service owns the projection.
+function usableImpact(data: ServiceImpact, row: PortfolioCatalogRecord, previous?: string) {
+  if (data?.tenant_id !== row.tenant_id || data.record_id !== row.id || data.portfolio_ref !== row.portfolio_ref ||
+      data.version !== row.version || data.snapshot_version !== row.snapshot_version ||
+      data.source_snapshot_sha256 !== row.source_snapshot_sha256 ||
+      data.published_listing_version !== row.published_listing_version || !Array.isArray(data.pending_decisions) ||
+      (previous !== undefined && data.preview_sha256 !== previous)) return false;
+  if (data.status === "unknown") {
+    return data.association_snapshot === null && data.active_services === null && data.pending_applications === null &&
+      data.preview_sha256 === null && ["unavailable", "incomplete", "unverified", "expired"].includes(data.reason);
+  }
+  const source = data.association_snapshot;
+  const wireTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+  return data.status === "known" && data.reason === null && typeof data.preview_sha256 === "string" &&
+    /^[a-f0-9]{64}$/.test(data.preview_sha256) && source?.complete === true &&
+    Number.isSafeInteger(source.source_version) && source.source_version > 0 &&
+    typeof source.observed_at === "string" && wireTime.test(source.observed_at) &&
+    typeof source.valid_until === "string" && wireTime.test(source.valid_until) &&
+    Date.parse(source.observed_at) <= Date.now() && Date.now() < Date.parse(source.valid_until) &&
+    validGroup(data.active_services) && validGroup(data.pending_applications);
+}
 
 export class CatalogApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -22,6 +56,22 @@ export class FetchCatalogApi {
   async get(id: string): Promise<Versioned<PortfolioCatalogRecord>> {
     const response = await this.fetcher(`${this.baseUrl}/catalog/portfolios/${encodeURIComponent(id)}`, { credentials: "same-origin" });
     return { value: await this.read<PortfolioCatalogRecord>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
+  }
+
+  async previewServiceImpact(record: PortfolioCatalogRecord, previous?: string, signal?: AbortSignal): Promise<ServiceImpact> {
+    const params = new URLSearchParams({
+      expected_version: String(record.version),
+      expected_portfolio_ref: record.portfolio_ref,
+      expected_source_snapshot_sha256: record.source_snapshot_sha256,
+    });
+    if (previous !== undefined) params.set("expected_preview_sha256", previous);
+    const response = await this.fetcher(
+      `${this.baseUrl}/catalog/portfolios/${encodeURIComponent(record.id)}/service-impact?${params}`,
+      { credentials: "same-origin", cache: "no-store", signal },
+    );
+    const data = await this.read<ServiceImpact>(response);
+    if (!usableImpact(data, record, previous)) throw new Error("Invalid or stale service impact");
+    return data;
   }
 
   async review(id: string, etag: string, action: ReviewAction, reasonCode: string, evidenceRef: string, key: string): Promise<Versioned<PortfolioCatalogRecord>> {

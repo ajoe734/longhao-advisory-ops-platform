@@ -54,6 +54,45 @@ export interface PortfolioCatalogRecord {
   reviews: CatalogReview[];
 }
 
+export type ImpactDecision = "change_classification" | "new_subscription_handling" |
+  "existing_service_handling" | "pending_application_handling";
+
+interface ImpactSource {
+  tenant_id: string;
+  record_id: string;
+  portfolio_ref: string;
+  version: number;
+  snapshot_version: number;
+  source_snapshot_sha256: string;
+  published_listing_version: number | null;
+  pending_decisions: ImpactDecision[];
+}
+
+export interface ImpactGroup {
+  count: number;
+  items: { id: string; version: number }[];
+}
+
+export interface KnownImpact extends ImpactSource {
+  status: "known";
+  reason: null;
+  association_snapshot: { source_version: number; observed_at: string; valid_until: string; complete: true };
+  active_services: ImpactGroup;
+  pending_applications: ImpactGroup;
+  preview_sha256: string;
+}
+
+export interface UnknownImpact extends ImpactSource {
+  status: "unknown";
+  reason: "unavailable" | "expired" | "unverified" | "incomplete";
+  association_snapshot: null;
+  active_services: null;
+  pending_applications: null;
+  preview_sha256: null;
+}
+
+export type ServiceImpact = KnownImpact | UnknownImpact;
+
 export interface Page<T> {
   items: T[];
   next_cursor: string | null;
