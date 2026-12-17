@@ -17,6 +17,9 @@ TENANT = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 SCREEN = "S00.1"
 ENTRY = "/admin/?as=service-agent#/work"
 WIDTHS = [1280, 1440, 1600]
+AUDIT_POLICY = {"method": "sha256-rank-v1", "seed": "synthetic-ux5", "size": 3}
+SOURCE_FIELDS = ("id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome", "classification")
+SNAPSHOT_FIELDS = (*SOURCE_FIELDS, "actor_id", "correlation_id", "evidence_asset_ids", "before_sha256", "after_sha256")
 
 
 def require(condition, message):
