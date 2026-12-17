@@ -50,9 +50,10 @@ from .fulfillment import (
     ServiceEvidencePort, ServiceQualificationPort,
 )
 from .automation import DraftingAssistantPort
+from .costs import service_costs
 from .ports import (
     ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
-    TechnicalResultPort, ContactEvidencePort, verified_refund,
+    TechnicalResultPort, ContactEvidencePort, FinanceCostPort, verified_refund,
 )
 from .repository import InMemoryRepository, StoreState
 
@@ -141,6 +142,7 @@ class ServiceCaseService:
         *,
         qualifications: ServiceQualificationPort | None = None,
         service_evidence: ServiceEvidencePort | None = None,
+        finance_costs: FinanceCostPort | None = None,
         refund_outcomes: RefundOutcomePort | None = None,
         technical_results: TechnicalResultPort | None = None,
         contact_evidence: ContactEvidencePort | None = None,
@@ -153,7 +155,7 @@ class ServiceCaseService:
             getattr(adapter, "is_fake", False)
             for adapter in (
                 repository, object_assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys,
-                qualifications, service_evidence, refund_outcomes, technical_results, contact_evidence,
+                qualifications, service_evidence, finance_costs, refund_outcomes, technical_results, contact_evidence,
             )
         ):
             raise RuntimeError("fake M13 adapters are forbidden in production")
@@ -166,6 +168,7 @@ class ServiceCaseService:
         self.integration_keys = integration_keys
         self.qualifications = qualifications
         self.service_evidence = service_evidence
+        self.finance_costs = finance_costs
         self.refund_outcomes = refund_outcomes
         self.technical_results = technical_results
         self.contact_evidence = contact_evidence
@@ -539,6 +542,43 @@ class ServiceCaseService:
         outcome = self.repository.atomic(query)
         return ServiceResponse(outcome.value, outcome.status)
 
+    def _fulfillment_rows(
+        self, state: StoreState, context: ActorContext, case_id: str, as_of: datetime,
+    ) -> tuple[ServiceCase, list[FulfillmentRecord]]:
+        case = self._stored_case(state, context.tenant_id, case_id)
+        if case.tenant_id != context.tenant_id or case.id != case_id or not self._can_read_case_as_staff(context, case):
+            raise NotFoundError("resource was not found")
+        rows = [
+            row for (tenant, _), row in state.fulfillments.items()
+            if tenant == context.tenant_id == row.tenant_id and row.case_id == case.id and row.recorded_at <= as_of
+        ]
+        return case, rows
+
+    def get_service_costs(
+        self, context: ActorContext, case_id: str, *, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Internal S14.3 query. The public fulfillment page never carries rates."""
+        correlation_id = self._correlation(correlation_id)
+
+        def query(state: StoreState) -> ServiceResponse:
+            case, rows = self._fulfillment_rows(state, context, case_id, self._clock())
+            data = service_costs(
+                case, rows, self.finance_costs, lambda key: state.fulfillments.get((context.tenant_id, key)),
+            )
+            self._audit(state, context, "get_service_costs", "service_case", case.id, case.version, correlation_id, "succeeded")
+            return ServiceResponse(data)
+
+        try:
+            self._authorize_case_staff_principal(context)
+            self._authorize_staff(context, _SERVICE_SUPERVISOR)
+            if "service_cost:read" not in context.scopes:
+                raise ForbiddenError("service cost permission is required")
+            case_id = require_uuid(case_id, "case_id")
+            return self.repository.atomic(query)
+        except DomainError as exc:
+            self._audit_failure(context, "get_service_costs", correlation_id, exc.code)
+            raise
+
     def list_service_fulfillments(
         self, context: ActorContext, case_id: str, *, cursor: str | None = None,
         limit: int = 50, as_of: datetime | None = None, correlation_id: str | None = None,
@@ -550,13 +590,8 @@ class ServiceCaseService:
         correlation_id = self._correlation(correlation_id)
 
         def query(state: StoreState) -> ServiceResponse:
-            case = self._stored_case(state, context.tenant_id, case_id)
-            if not self._can_read_case_as_staff(context, case):
-                raise NotFoundError("resource was not found")
-            rows = sorted((
-                row for (tenant, _), row in state.fulfillments.items()
-                if tenant == context.tenant_id and row.case_id == case.id and row.recorded_at <= as_of
-            ), key=lambda row: (row.occurred_at, row.id))
+            case, rows = self._fulfillment_rows(state, context, case_id, as_of)
+            rows.sort(key=lambda row: (row.occurred_at, row.id))
             self._audit(state, context, "list_service_fulfillments", "service_case", case.id, case.version, correlation_id, "succeeded")
             return ServiceResponse(self._page_value(
                 [row.to_api() for row in rows[offset:offset + limit]], offset, limit, len(rows), as_of,
