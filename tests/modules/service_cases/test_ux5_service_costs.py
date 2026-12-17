@@ -119,3 +119,95 @@ def test_two_customers_never_receive_the_full_activity_or_shared_hour_twice(serv
         assert allocation["activity_id"] == pool.activity_id and allocation["source_id"] == pool.source_id
         assert allocation["version"] == 1 and allocation["policy_version"] == pool.policy_version
         assert other["id"] not in repr(result) and other["contract_id"] not in repr(result)
+
+
+@pytest.mark.parametrize("rates", [
+    (), (replace(RATE, approved=False),), (replace(RATE, per_minute=None),),
+    (replace(RATE, actor_id=str(uuid4())),), (replace(RATE, valid_from=NOW + timedelta(days=1),
+                                                        valid_until=NOW + timedelta(days=2)),),
+])
+def test_missing_or_unapproved_price_is_unknown(service, agent, reader, rates):
+    row = record(service, agent, at=RATE.valid_from)
+    service.finance_costs.rates = rates
+    data = service.get_service_costs(reader, row["case_id"]).data
+    assert data["status"] == "unknown" and "missing_approved_rate" in data["gaps"]
+    assert data["total"] is None and data["items"][0]["labor"] is None
+
+
+def test_half_open_boundary_and_explicit_zero(service, agent, reader):
+    row = record(service, agent, at=RATE.valid_until)
+    finance = service.finance_costs
+    assert service.get_service_costs(reader, row["case_id"]).data["total"] is None
+    finance.version += 1
+    finance.rates += (replace(RATE, source_id="zero", valid_from=NOW, valid_until=NOW + timedelta(days=1),
+                              per_minute=Decimal(0)),)
+    result = service.get_service_costs(reader, row["case_id"]).data
+    assert result["status"] == "actual" and result["total"] == "0"
+
+
+@pytest.mark.parametrize("rates", [
+    (RATE, replace(RATE, version=2)), (RATE, replace(RATE, per_minute=Decimal(10))),
+    (RATE, replace(RATE, source_id="overlap")), (replace(RATE, version=True),),
+    (replace(RATE, per_minute=0.01),), (replace(RATE, per_minute=Decimal("-1")),),
+    (replace(RATE, per_minute=Decimal("0.0000001")),), (replace(RATE, per_minute=Decimal("NaN")),),
+    (replace(RATE, valid_until=NOW.replace(tzinfo=None)),),
+])
+def test_conflicting_or_invalid_rates_cannot_be_selected(service, agent, reader, rates):
+    row = record(service, agent, at=RATE.valid_from)
+    service.finance_costs.rates = rates
+    with pytest.raises(ConflictError) as error:
+        service.get_service_costs(reader, row["case_id"])
+    assert error.value.code == "cost_source_conflict"
+
+
+@pytest.mark.parametrize("problem", ["denominator", "weights", "policy", "approval", "amount", "incomplete"])
+def test_missing_activity_basis_cannot_be_billed_in_full(service, agent, reader, problem):
+    row = record(service, agent, at=RATE.valid_from)
+    pool = activity(row, share_labor=True)
+    finance = service.finance_costs
+    overrides = {
+        "denominator": {"weights": (replace(pool.weights[0], weight=0),)},
+        "weights": {"weights": ()}, "policy": {"policy_version": ""},
+        "approval": {"approved": False}, "amount": {"amount": None}, "incomplete": {},
+    }
+    finance.activities = (replace(pool, **overrides[problem]),)
+    finance.complete = problem != "incomplete"
+    result = service.get_service_costs(reader, row["case_id"]).data
+    assert result["status"] == "unknown" and result["total"] is None
+    if problem in ("denominator", "weights"):
+        assert "zero_denominator" in result["gaps"]
+    if problem != "incomplete":
+        assert "incomplete_allocation" in result["gaps"]
+
+
+def test_distribution_conserves_six_decimal_units_even_with_reordered_duplicate_inputs(service, agent, reader):
+    rows = [record(service, agent, str(uuid4()), at=RATE.valid_from) for _ in range(3)]
+    pool = activity(*rows, amount="2.000001")
+    a, b, c = pool.weights
+    pool = replace(pool, weights=(b, a, replace(c, weight=2), a))
+    finance = service.finance_costs
+    finance.rates = (RATE, RATE)
+    finance.activities = (pool, replace(pool, weights=tuple(reversed(pool.weights))))
+    results = [service.get_service_costs(reader, row["case_id"]).data for row in rows]
+    shares = [Decimal(result["items"][0]["allocations"][0]["share"]) for result in results]
+    assert shares == [Decimal("0.5"), Decimal("0.5"), Decimal("1.000001")]
+    assert sum(Decimal(result["total"]) for result in results) == Decimal("238.250001")
+
+
+@pytest.mark.parametrize("problem", ["version", "work", "duplicate", "expense", "activity", "labor", "negative"])
+def test_conflicting_shared_sources_fail_closed(service, agent, reader, problem):
+    a = record(service, agent, at=RATE.valid_from)
+    b = record(service, agent, CUSTOMER_ID_TWO, at=RATE.valid_from, minutes=17)
+    pool = activity(a, b)
+    x, y = pool.weights
+    service.finance_costs.activities = {
+        "version": (pool, replace(pool, version=2)),
+        "work": (replace(pool, weights=(x, replace(y, version=2))),),
+        "duplicate": (replace(pool, weights=(x, y, replace(y, weight=2))),),
+        "expense": (pool, replace(pool, activity_id="other")),
+        "activity": (pool, replace(pool, source_id="other")),
+        "labor": (replace(pool, share_labor=True),),
+        "negative": (replace(pool, weights=(x, replace(y, weight=-1))),),
+    }[problem]
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, a["case_id"])
