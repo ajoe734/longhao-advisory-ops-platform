@@ -142,6 +142,13 @@ def test_compliance_receipt_lookup_reproduces_read_only_gap(platform):
     assert found["result"]["allowed_actions"] == []
     _assert_zero_delta(runtime.store, before)
 
+    proof = dict(operation=CREATE, aggregate_id=material_id, expected_version=0,
+                 idempotency_key=committed_key, payload=payload)
+    for omitted in proof:
+        partial = {name: value for name, value in proof.items() if name != omitted}
+        assert service.lookup_command_receipt(actor, **partial) == {"kind": "unknown"}
+        _assert_zero_delta(runtime.store, before)
+
     missed_key = f"ux5-red-miss:{uuid4()}"
     missed = service.lookup_command_receipt(
         actor,
@@ -748,6 +755,11 @@ def test_store_receipt_uses_existing_ledger_and_fails_closed_on_corruption():
     got = store.receipt(cmd, actor, aggregate_predicate=mutating_predicate)
     assert got is not None and got.version == committed.version and got.replayed is True
     assert "tampered" not in store.aggregate(tenant, MATERIAL, agg_id).state
+
+    def unexpected_read(record):
+        pytest.fail("a disabled principal reached the object predicate")
+
+    assert store.receipt(cmd, replace(actor, enabled=False), aggregate_predicate=unexpected_read) is None
 
     # Corrupt receipt consistency -> fails closed to None
     receipt_key = (tenant, actor.actor_id, cmd.name, cmd.idempotency_key)
