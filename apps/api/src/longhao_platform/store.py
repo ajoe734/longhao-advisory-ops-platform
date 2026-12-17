@@ -288,7 +288,18 @@ class InMemoryAtomicStore:
         with self._lock:
             return copy.deepcopy(self._aggregates.get((tenant_id, aggregate_type, aggregate_id)))
 
-    def _lookup_receipt_locked(self, command: Command, principal: Principal) -> CommandResult | None:
+    def receipt(
+        self,
+        command: Command,
+        principal: Principal,
+        *,
+        aggregate_predicate: Callable[[AggregateRecord | None], bool] | None = None,
+    ) -> CommandResult | None:
+        """Read a detached, historical command result without dispatching a handler.
+
+        Callers enforce current roles and supply any object-specific read policy.
+        Its input is a detached snapshot from the same lock as the receipt.
+        """
         if (
             not isinstance(command, Command)
             or not isinstance(principal, Principal)
@@ -307,6 +318,14 @@ class InMemoryAtomicStore:
             or not isinstance(principal.actor_id, UUID)
         ):
             return None
+        with self._lock:
+            if aggregate_predicate is not None:
+                key = (principal.tenant_id, command.aggregate_type, command.aggregate_id)
+                if not aggregate_predicate(copy.deepcopy(self._aggregates.get(key))):
+                    return None
+            return self._lookup_receipt_locked(command, principal)
+
+    def _lookup_receipt_locked(self, command: Command, principal: Principal) -> CommandResult | None:
         try:
             fingerprint = command_fingerprint(command)
         except (PlatformError, RecursionError):
@@ -333,35 +352,6 @@ class InMemoryAtomicStore:
             tuple(prior.event_ids),
             True,
         )
-
-    def receipt(
-        self,
-        command: Command,
-        principal: Principal,
-        *,
-        aggregate_predicate: Callable[[AggregateRecord | None], bool] | None = None,
-    ) -> CommandResult | None:
-        """Read-only lookup of a committed idempotency receipt under the store lock.
-
-        Never mutates state, receipts, audits or outbox, and never runs handlers.
-        """
-        with self._lock:
-            if aggregate_predicate is not None:
-                if (
-                    not isinstance(command, Command)
-                    or not isinstance(principal, Principal)
-                    or not isinstance(principal.tenant_id, UUID)
-                    or not isinstance(command.aggregate_type, str)
-                    or not command.aggregate_type
-                    or not isinstance(command.aggregate_id, UUID)
-                ):
-                    return None
-                current = copy.deepcopy(
-                    self._aggregates.get((principal.tenant_id, command.aggregate_type, command.aggregate_id))
-                )
-                if not aggregate_predicate(current):
-                    return None
-            return self._lookup_receipt_locked(command, principal)
 
     def audits(self, tenant_id: UUID | None = None) -> tuple[AuditEvent, ...]:
         with self._lock:

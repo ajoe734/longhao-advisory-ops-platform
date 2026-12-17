@@ -117,11 +117,11 @@ class ComplianceService:
         self,
         actor: Principal | None,
         *,
-        operation: str | None,
-        aggregate_id: UUID | str | None,
-        expected_version: int | None,
-        idempotency_key: str | None,
-        payload: Mapping[str, Any] | None,
+        operation: str | None = None,
+        aggregate_id: UUID | str | None = None,
+        expected_version: int | None = None,
+        idempotency_key: str | None = None,
+        payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read-only lookup of a committed compliance command receipt by original proof.
 
