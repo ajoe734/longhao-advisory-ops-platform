@@ -228,11 +228,12 @@ async function mountApp(t, respond) {
   const { window } = ui;
   const actor = { key: "reviewer", roles: ["compliance_reviewer"], actor_type: "human", actor_id: "reviewer",
     group: "合成", label: "合成法遵", authorization: "synthetic-reviewer" };
+  const alternate = { ...actor, key: "alternate", actor_id: "alternate", label: "合成法遵乙", authorization: "synthetic-alternate" };
   const requests = [];
   window.prompt = () => "  check_source  ";
   window.fetch = async (url, init) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M05", status: "loaded" }] });
-    if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor] });
+    if (url === "/internal/platform/dev-identities") return Response.json({ items: [actor, alternate] });
     const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body };
     requests.push(request);
     return respond(request);
@@ -441,7 +442,8 @@ test("App manual reload keeps a pending review locked when the same actions retu
     if (url === reviewPath) return review.promise;
     assert.fail(url);
   });
-  await submit(button("法遵核准上架"));
+  const confirm = await choose(button("法遵核准上架"));
+  confirm.click();
   await until(() => requests.some(r => r.url === reviewPath));
   screen().querySelector(".catalog-header button").click();
   await until(() => reads === 2 && !actions());
@@ -460,4 +462,84 @@ test("App manual reload keeps a pending review locked when the same actions retu
   assert.deepEqual(requests.map(r => [r.method, r.url]), [
     ["GET", listPath], ["POST", assetPath], ["POST", reviewPath], ["GET", listPath],
   ]);
+  confirm.click();
+  screen().querySelector(".catalog-header button").click();
+  await until(() => reads === 3 && actions()?.querySelector("button"));
+  assert.ok(!screen().querySelector("#catalog-review-title"));
+  assert.deepEqual(requests.slice(4).map(r => [r.method, r.url]), [["GET", listPath]]);
+});
+
+test("App cancels before prompts, attachment or command and preserves the existing pause impact check", async t => {
+  const { button, window, screen, requests } = await mountApp(t, () => listResponse(model));
+  const impacts = [];
+  let prompts = 0;
+  window.prompt = () => { prompts++; return "pause"; };
+  window.confirm = text => { impacts.push(text); return false; };
+  const stale = await choose(button("暫停上架"));
+  screen().querySelector('[aria-labelledby="catalog-review-title"] button:not(.primary)').click();
+  stale.click();
+  await delay(0);
+  assert.equal(impacts.length, 0);
+  assert.equal(prompts, 0);
+  assert.ok(!screen().querySelector("#catalog-review-title"));
+  await submit(button("暫停上架"));
+  assert.equal(impacts.length, 1);
+  assert.match(impacts[0], /model-a[\s\S]*版本：3[\s\S]*暫停此模型上架/);
+  assert.equal(prompts, 0);
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", listPath]]);
+});
+
+test("App isolates confirmation across identity switches, even with identical authorized rows", async t => {
+  const { button, window, screen, requests } = await mountApp(t, ({ url }) => {
+    if (url === listPath) return listResponse(model);
+    if (url === assetPath) return Response.json({ asset_id: "proof-b" });
+    if (url === reviewPath) return Response.json(model);
+    assert.fail(url);
+  });
+  let prompts = 0;
+  window.prompt = () => { prompts++; return "check_source"; };
+  const stale = await choose(button("法遵核准上架"));
+  const identity = window.document.querySelector(".identity select");
+  identity.value = "alternate";
+  identity.dispatchEvent(new window.Event("change", { bubbles: true }));
+  await until(() => requests.length === 2 && screen().querySelector(".catalog-actions button"));
+  assert.ok(!screen().querySelector("#catalog-review-title"));
+  stale.click();
+  const fresh = await choose(button("法遵核准上架"));
+  stale.click();
+  assert.equal(prompts, 0);
+  assert.deepEqual(requests.map(r => [r.method, r.url]), [["GET", listPath], ["GET", listPath]]);
+  fresh.click();
+  await until(() => requests.length === 5 && screen().querySelector(".catalog-actions button"));
+  assert.equal(prompts, 1);
+  assert.ok(requests.slice(1).every(r => r.headers.get("Authorization") === "synthetic-alternate"));
+  assert.deepEqual(requests.slice(2).map(r => [r.method, r.url]), [
+    ["POST", assetPath], ["POST", reviewPath], ["GET", listPath],
+  ]);
+});
+
+test("App reload invalidates a chosen action through stale data, denial and read-only recovery", async t => {
+  const loading = Promise.withResolvers();
+  let reads = 0;
+  const { button, screen, window, requests } = await mountApp(t, ({ url }) => {
+    assert.equal(url, listPath);
+    if (++reads === 2) return loading.promise;
+    return listResponse(reads === 1 ? model : { ...model, allowed_actions: [] });
+  });
+  let prompts = 0;
+  window.prompt = () => { prompts++; return "check_source"; };
+  const stale = await choose(button("法遵核准上架"));
+  screen().querySelector(".catalog-header button").click();
+  stale.click();
+  await until(() => reads === 2 && screen().textContent.includes("載入模型"));
+  assert.ok(!screen().querySelector("#catalog-review-title"));
+  loading.resolve(Response.json({ status: 403, code: "forbidden", correlation_id: "read-403" }, { status: 403 }));
+  await until(() => screen().textContent.includes("read-403"));
+  assert.doesNotMatch(screen().textContent, /合成模型甲|確認法遵核准上架/);
+  screen().querySelector('[role="alert"] a').click();
+  await until(() => reads === 3 && screen().querySelector(".catalog-actions"));
+  stale.click();
+  assert.equal(prompts, 0);
+  assert.ok(!screen().querySelector(".catalog-actions button, #catalog-review-title"));
+  assert.deepEqual(requests.map(r => [r.method, r.url]), Array(3).fill(["GET", listPath]));
 });
