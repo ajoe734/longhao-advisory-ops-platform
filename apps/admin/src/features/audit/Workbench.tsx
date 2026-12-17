@@ -1,16 +1,18 @@
 import { useEffect, useState } from "react";
 import { type Assignment, type AuditApi, type Plan, type Workspace, findingStates, kinds, planStates } from "./api";
-import { Action, CommandView, Note, field } from "./forms";
+import { Action, CommandView, Note, UnknownCommands, field } from "./forms";
 import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
 import "./audit.css";
 
 function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment; onSaved: () => void }) {
+  const path = `/plans/${row.plan_id}/findings/${row.id}/remediation`;
   return <details>
     <summary>{row.title} · {findingStates[row.state]}</summary>
+    <UnknownCommands api={api} path={path} />
     <FindingHistory finding={row} />
     {(row.state === "open" || row.state === "returned") &&
-      <Action label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
-        submit={(data, key) => api.post<{ finding: Assignment }>(`/plans/${row.plan_id}/findings/${row.id}/remediation`, {
+      <Action scope="target" label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
+        submit={(data, key) => api.post<{ finding: Assignment }>(path, {
           summary: field(data, "summary"), evidence_text: field(data, "evidence"),
         }, key, row.version)}
         onSaved={({ finding }) => {
@@ -116,6 +118,7 @@ function AuditSession({ api }: { api: AuditApi }) {
       {notice && <p role="status">{notice}</p>}
       {workspaceError ? <p role="alert">{workspaceError} <button type="button" onClick={() => changePage(cursor)}>重新載入工作區</button></p> :
         !workspace ? <p role="status">載入稽核工作區中…</p> : <>
+        {workspace.reviewers.length > 0 && <UnknownCommands api={api} path="/plans" />}
         {workspace.reviewers.length > 0 &&
           <button type="button" onClick={() => setCreating((show) => !show)}>{creating ? "關閉新增計畫" : "新增稽核計畫"}</button>}
         {creating && workspace.reviewers.length > 0 && <NewPlan api={api} reviewers={workspace.reviewers} onSave={createdPlan} />}

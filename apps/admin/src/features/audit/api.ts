@@ -1,3 +1,5 @@
+import { CommandAttempts, type CommandKey } from "./CommandAttempts";
+
 export const kinds = { annual: "年度", project: "專案" };
 export const planStates = { draft: "待範圍核定", fieldwork: "取證中", evidence_ready: "證據已封存", reported: "報告已留存" };
 export const findingStates = { open: "待改善", submitted: "待獨立複查", returned: "退回補正", closed: "已結案" };
@@ -37,6 +39,7 @@ export type PlanSummary = {
 };
 type Effort = { collection_minutes: number; elapsed_seconds: number };
 export type Plan = PlanSummary & {
+  tenant_id: string;
   objective: string; period_start: string; period_end: string; scopes: Scope[]; scope_sha256: string; created_at: string;
   policy_status: "TBD"; allowed_actions: string[];
   approval: { actor_id: string; at: string; scope_sha256: string; note: string } | null;
@@ -101,9 +104,7 @@ async function unpack<T>(response: Response): Promise<T> {
 }
 
 export class AuditApi {
-  // A workbench GET remounts Action. Keep its last unconfirmed sampling
-  // attempt per command path only for this reader, never in browser storage.
-  private readonly samplingAttempts = new Map<string, { version: number; body: string; key: string }>();
+  readonly attempts = new CommandAttempts();
 
   constructor(private readonly fetcher: typeof fetch) {}
 
@@ -111,30 +112,38 @@ export class AuditApi {
     return this.fetcher(`/api/v1/audit${path}`, { signal }).then(unpack<T>);
   }
 
-  async post<T>(path: string, data: object, key: string, version?: number) {
-    const body = JSON.stringify(data);
-    const previous = this.samplingAttempts.get(path);
-    const requestKey = previous && previous.version === version && previous.body === body ? previous.key : key;
-    const attempt = version !== undefined && (path.endsWith("/samples") || path.endsWith("/evidence-pack"))
-      ? { version, body, key: requestKey } : undefined;
-    if (attempt) this.samplingAttempts.set(path, attempt);
-    const forget = () => {
-      if (attempt && this.samplingAttempts.get(path) === attempt) this.samplingAttempts.delete(path);
-    };
-    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": requestKey };
-    if (version !== undefined) headers["If-Match"] = `"${version}"`;
+  async post<T>(path: string, data: object, command: CommandKey, version?: number) {
+    const attempt = this.attempts.begin(path, data, version, command);
+    const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": attempt.key };
+    if (attempt.version !== undefined) headers["If-Match"] = `"${attempt.version}"`;
     let response: Response | undefined;
     try {
-      response = await this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body });
+      response = await this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body: attempt.body });
       const result = await unpack<T>(response);
-      forget();
+      if (!matchesReceipt(path, result, attempt.version)) throw new Error();
+      attempt.finish("success");
       return result;
     } catch (failure) {
-      if (attempt && (!response || response.ok)) {
-        throw new Error("送出結果未知。請先按「重新載入」核對計畫版本與樣本，避免重複送出。");
+      if (response && response.status >= 400 && response.status < 500 && response.status !== 408) {
+        attempt.finish("rejected");
+        throw failure;
       }
-      if (response && response.status < 500) forget();
-      throw failure;
+      attempt.finish("unknown");
+      throw new Error(command.scope === "target" && !response
+        ? "回應遺失" : "送出結果未知。請先按「重新載入」核對原紀錄，避免重複送出。");
     }
   }
+}
+
+// A successful HTTP status alone does not establish which record was saved.
+function matchesReceipt(path: string, result: unknown, version?: number) {
+  const receipt = result as Plan & { finding?: Assignment };
+  const [, , planId, , findingId, action] = path.split("/");
+  if (action === "remediation") {
+    const row = receipt?.finding;
+    return row?.plan_id === planId && row?.id === findingId && row?.version === (version ?? 0) + 1;
+  }
+  return Boolean(receipt?.id) && (!planId || receipt.id === planId) && receipt.version === (version ?? 0) + 1
+    && Array.isArray(receipt.allowed_actions) && Array.isArray(receipt.samples)
+    && Array.isArray(receipt.workpapers) && Array.isArray(receipt.findings) && Array.isArray(receipt.scopes);
 }
