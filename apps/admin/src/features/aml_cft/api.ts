@@ -1,4 +1,5 @@
-import type { AmlCase, AmlCaseInvestigation, AmlDeclarationReceipt, AmlScreening, ApiProblem, BusinessClearance, CheckStatusList, Page } from "./types";
+import type { AmlCase, AmlCaseInvestigation, AmlDeclarationReceipt, AmlScreening, ApiProblem, BusinessClearance,
+  CheckStatusList, FilingCommand, FilingHistory, FilingRevision, FilingSummary, Page } from "./types";
 
 export class M04ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -20,6 +21,8 @@ export interface M04Api {
   startScreening(body: Record<string, unknown>, key: string): Promise<Versioned<AmlScreening>>;
   listCases(params?: { state?: string; reference?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
   getCase(caseId: string): Promise<Versioned<CaseSnapshot>>;
+  getFiling(item: AmlCase): Promise<Versioned<FilingHistory>>;
+  commandFiling(caseId: string, etag: string, body: FilingCommand, key: string): Promise<Versioned<FilingSummary>>;
   listCheckStatuses(params?: { application_id?: string; cursor?: string; limit?: number }): Promise<CheckStatusList>;
   referThirdPartyPayment(originalPaymentId: string, key: string): Promise<Versioned<{ status: "received" }>>;
   addCaseAction(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<AmlCase>>;
@@ -41,6 +44,29 @@ export class FetchM04Api implements M04Api {
   }
   getCase(caseId: string) {
     return this.versioned<CaseSnapshot>(`/aml/cases/${encodeURIComponent(caseId)}`);
+  }
+  async getFiling(item: AmlCase) {
+    const response = await this.fetcher(`${this.baseUrl}/aml/cases/${encodeURIComponent(item.id)}/filing`,
+      { credentials: "same-origin", cache: "no-store", redirect: "error" });
+    const value = await this.read<FilingHistory>(response);
+    const etag = response.headers.get("ETag");
+    if (response.status !== 200 || !positive(value.version) || etag !== `"${value.version}"`
+      || !Array.isArray(value.revisions)) throw new Error("Invalid filing history");
+    await Promise.all(value.revisions.map((row, index) => verifyRevision(item, value, row, index)));
+    return { value, etag, replayed: false };
+  }
+  async commandFiling(caseId: string, etag: string, body: FilingCommand, key: string) {
+    const response = await this.fetcher(`${this.baseUrl}/aml/cases/${encodeURIComponent(caseId)}/filing`, {
+      method: "POST", credentials: "same-origin", cache: "no-store", redirect: "error",
+      headers: { "Content-Type": "application/json", "If-Match": etag, "Idempotency-Key": key },
+      body: JSON.stringify(body),
+    });
+    const value = await this.read<FilingSummary>(response);
+    const returned = response.headers.get("ETag");
+    const replay = response.headers.get("Idempotency-Replayed");
+    if (response.status !== (value.state === "pending" ? 202 : 200) || returned !== `"${value.version}"`
+      || (replay !== "true" && replay !== "false")) throw new Error("Invalid filing response");
+    return { value, etag: returned, replayed: replay === "true" };
   }
   listCheckStatuses(params: { application_id?: string; cursor?: string; limit?: number } = {}) {
     return this.query<CheckStatusList>("/aml/check-statuses", params);
@@ -66,7 +92,7 @@ export class FetchM04Api implements M04Api {
   }
 
   private async versioned<T>(path: string): Promise<Versioned<T>> {
-    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin" });
+    const response = await this.fetcher(`${this.baseUrl}${path}`, { credentials: "same-origin", cache: "no-store" });
     return { value: await this.read<T>(response), etag: response.headers.get("ETag") ?? "", replayed: false };
   }
 
@@ -102,4 +128,58 @@ export class FetchM04Api implements M04Api {
     if (!response.ok) throw new M04ApiError({ ...body, status: response.status });
     return body as T;
   }
+}
+
+export const filingId = (id: unknown): id is string =>
+  typeof id === "string" && /^[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/.test(id);
+const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
+const sha = (s: unknown) => typeof s === "string" && /^[a-f\d]{64}$/.test(s);
+const text = (s: unknown) => typeof s === "string" && !!s.trim();
+const timestamp = (s: string) => text(s) && Number.isFinite(Date.parse(s)) && s.endsWith("Z");
+
+// domain.canonical_hash uses sorted keys and the exact wire_time strings.
+// Both signed objects are flat, apart from the ordered evidence tuples.
+async function digest(value: object) {
+  const bytes = new TextEncoder().encode(JSON.stringify(value, Object.keys(value).sort()));
+  const hash = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function validSummary(row: FilingSummary, tenant: string) {
+  const { state, approval_sha256, submission_id, receipt } = row;
+  const delivered = state === "accepted" || state === "correction_required";
+  const submitted = delivered || state === "pending";
+  return positive(row.version) && positive(row.revision) && sha(row.document_sha256)
+    && (submitted || state === "approved" || state === "draft" || state === "returned")
+    && (submitted || state === "approved" ? sha(approval_sha256) : approval_sha256 === null)
+    && (submitted ? filingId(submission_id) : submission_id === null)
+    && (delivered ? receipt?.outcome === state && receipt.tenant_id === tenant && receipt.submission_id === submission_id
+      && receipt.approval_sha256 === approval_sha256 && text(receipt.provider) && text(receipt.receipt_id) : receipt === null);
+}
+
+async function verifyRevision(item: AmlCase, history: FilingHistory, row: FilingRevision, index: number) {
+  const { document: doc, decision, intent, receipt } = row;
+  const parent = doc.correction_of;
+  const invalid = () => { throw new Error("Invalid filing revision"); };
+  if (!validSummary(row, item.tenant_id) || row.version > history.version || row.revision !== index + 1
+    || doc.revision !== row.revision || doc.tenant_id !== item.tenant_id || doc.case_id !== item.id
+    || !filingId(doc.maker_id) || !timestamp(doc.created_at) || !text(doc.content)
+    || !Array.isArray(doc.evidence) || !doc.evidence.length
+    || !doc.evidence.every(pair => Array.isArray(pair) && pair.length === 2 && filingId(pair[0]) && sha(pair[1]))
+    || new Set(doc.evidence.map(pair => pair[0])).size !== doc.evidence.length
+    || (parent === null ? doc.original_receipt_id !== null : !positive(parent) || parent >= row.revision
+      || !text(doc.original_receipt_id) || history.revisions[parent - 1]?.receipt?.receipt_id !== doc.original_receipt_id)
+    || await digest(doc) !== row.document_sha256) invalid();
+  if (row.state === "draft" ? decision !== null
+    : !decision || decision.document_sha256 !== row.document_sha256 || !filingId(decision.reviewer_id)
+      || !timestamp(decision.decided_at) || !text(decision.reason) || !positive(decision.case_version)
+      || decision.case_version > row.version || decision.reviewer_id === doc.maker_id
+      || (row.state === "returned" ? decision.decision !== "return"
+        : decision.decision !== "approve" || await digest(decision) !== row.approval_sha256)) invalid();
+  if (row.submission_id === null ? intent !== null
+    : !intent || intent.tenant_id !== item.tenant_id || intent.submission_id !== row.submission_id
+      || intent.approval_sha256 !== row.approval_sha256 || !text(intent.provider)
+      || !filingId(intent.submitted_by) || !timestamp(intent.submitted_at)) invalid();
+  if (receipt ? receipt.provider !== intent?.provider || !row.received_at || !timestamp(row.received_at)
+    : row.received_at !== null) invalid();
 }
