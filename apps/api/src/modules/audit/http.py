@@ -17,7 +17,7 @@ from .evidence import AUDITOR, OWNER, M14AuditEvidence
 from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
-_ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
+_ETAG = re.compile(rb'^"([1-9][0-9]{0,17})"$')
 
 
 @lru_cache(maxsize=1)
@@ -61,10 +61,10 @@ async def _request_body(request: Request, name: str) -> dict:
 
 
 def _expected_version(request: Request) -> int:
-    raw = request.headers.get("if-match")
-    if raw is None:
+    values = [value for name, value in request.headers.raw if name.lower() == b"if-match"]
+    if not values:
         raise PlatformError(428, "AUDIT_IF_MATCH_REQUIRED")
-    match = _ETAG.fullmatch(raw)
+    match = _ETAG.fullmatch(values[0]) if len(values) == 1 else None
     if match is None:
         raise PlatformError(422, "AUDIT_ETAG_INVALID")
     return int(match[1])
