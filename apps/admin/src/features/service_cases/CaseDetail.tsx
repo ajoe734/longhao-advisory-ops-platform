@@ -79,7 +79,8 @@ type Attempt = {
   key: string;
   started: string;
   version: number;
-  state: string;
+  state: ServiceCase["state"];
+  assignee: string | null;
   body: Record<string, string>;
   phase: "sending" | "unknown" | "conflict";
   compared?: Awaited<ReturnType<typeof getCaseWithClosure>>;
@@ -120,9 +121,10 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
   const reopenReady = reopenAllowed && !!reopenReasonCode && !!reopenNote.trim();
   const compared = attempt?.compared;
   const unchanged = attempt && compared && compared.value.version === attempt.version;
-  const replayable = unchanged && attempt.phase === "unknown"
-    && compared.value.allowed_actions.includes(attempt.action)
-    && (attempt.action === "reopen_service_case" || compared.closure.notice?.id === attempt.body.customer_notice_evidence_id);
+  const replayable = unchanged && attempt.phase === "unknown" && item.version === attempt.version
+    && item.allowed_actions.includes(attempt.action) && compared.value.allowed_actions.includes(attempt.action)
+    && (attempt.action === "reopen_service_case" || (compared.closure.notice?.id === attempt.body.customer_notice_evidence_id
+      && closure.notice?.id === attempt.body.customer_notice_evidence_id));
 
   async function execute(request: Attempt) {
     const active = pending.get(fetcher)?.get(id);
@@ -143,7 +145,21 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
       } else if (failure instanceof M13ApiError && failure.problem.status < 500 && failure.problem.status !== 408) {
         save(fetcher, id);
         if ([401, 403, 404].includes(failure.problem.status)) onReload();
-        else setError(failure.problem.detail);
+        else {
+          const guidance: Record<string, string> = {
+            customer_no_response_unsupported: "請核對原筆送達時間、核定觀察期及客戶回覆。",
+            customer_rejected_unsupported: "請核對客戶明確拒絕的原始回覆與確認紀錄。",
+            withdrawn_unsupported: "請核對客戶明確撤回的原始回覆與確認紀錄。",
+            refund_rejected_unsupported: "請核對原退款結果與所選結案類型。",
+            customer_notice_mismatch: "本輪通知證據不符，請重讀原案。",
+            customer_notice_stale: "舊輪通知不能沿用，請取得本輪的通知證據。",
+            technical_result_pending: "請資訊人員核對原修復任務結果後重讀原案。",
+            response_outcome_unknown: "回覆結果未知，請查原筆發送紀錄，勿重送。",
+            refund_outcome_pending: "請財會查明原退款結果後重讀原案。",
+            refund_ownership_mismatch: "請財會核對退款歸屬後重讀原案。",
+          };
+          setError(guidance[failure.problem.code] ?? failure.problem.detail);
+        }
       } else {
         save(fetcher, id, { ...original, phase: "unknown" });
       }
@@ -151,20 +167,26 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
   }
   function submit(action: Attempt["action"], body: Attempt["body"]) {
     if (locked || pending.get(fetcher)?.has(id)) return;
-    void execute({ action, key: idempotencyKey(action), body, state: item.state, version: item.version,
+    void execute({ action, key: idempotencyKey(action), body, state: item.state, version: item.version, assignee: item.assignee_id,
       started: new Date().toISOString(), phase: "sending" });
   }
   async function compare(request: Attempt) {
     setReading(true);
     setError("");
+    const checking = { ...request, compared: undefined };
+    save(fetcher, id, checking);
     try {
       const row = await getCaseWithClosure(fetcher, id);
-      if (pending.get(fetcher)?.get(id) === request) save(fetcher, id, { ...request, compared: row });
+      if (pending.get(fetcher)?.get(id) === checking) save(fetcher, id, { ...request, compared: row });
     } catch (failure) {
       if (failure instanceof M13ApiError && [401, 403, 404].includes(failure.problem.status)) onReload();
       else setError("未能核對原案，請稍後再查。");
     } finally { setReading(false); }
   }
+  const states = {
+    new: "新受理", triaged: "已分流", assigned: "已指派", waiting_customer: "待客戶回覆",
+    waiting_internal: "待內部處理", resolved: "已結案", closed: "已關閉", reopened: "已重開",
+  };
   const notice = closure.notice;
   const labels: Record<string, string> = { offline: "線下通知已核實", sent: "已送出", delivered: "已送達", read: "已讀" };
   return <section className="m13-stack" aria-label="結案與重開">
@@ -177,7 +199,9 @@ export function CaseDecision({ item, closure, fetcher, onReload, disabled = fals
       <p>原請求 {attempt.key}・{attempt.started}・v{attempt.version}</p>
       {attempt.phase !== "sending" && <button disabled={reading} onClick={() => void compare(attempt)}>查詢原案並比較</button>}
       {compared && <>
-        <p>原案 v{attempt.version}（{attempt.state}）→ 目前 v{compared.value.version}（{compared.value.state}）</p>
+        <p>原案 v{attempt.version}（{states[attempt.state]}）→ 目前 v{compared.value.version}（{states[compared.value.state]}）</p>
+        <p>承辦人{attempt.assignee === compared.value.assignee_id ? "未變更" : "已變更"}，
+          {compared.value.allowed_actions.includes(attempt.action) ? "新版仍提供原操作" : "新版已不提供原操作"}。</p>
         {replayable ? <button disabled={reading} onClick={() => void execute(attempt)}>沿用原請求重試</button>
           : !unchanged && compared.value.version > attempt.version
             ? <button onClick={() => { save(fetcher, id); onReload(); }}>核對差異，重讀並重新填寫</button>
@@ -250,8 +274,8 @@ export function CaseDetail({
       <p>{model.case.id} · {model.case.state} · {model.case.priority}</p>
       {unverified && <p role="alert" className="m13-warning">尚未完成客戶身份驗證：契約、付款與研究引用暫不顯示。</p>}
       <div className="m13-actions">
-        <button disabled={!isAllowed(model.case.allowed_actions, "escalate_service_case")} title={!isAllowed(model.case.allowed_actions, "escalate_service_case") ? "目前角色或狀態不允許升級" : undefined} onClick={onEscalate}>升級案件</button>
-        <button disabled={!isAllowed(model.case.allowed_actions, "draft_service_response")} title={!isAllowed(model.case.allowed_actions, "draft_service_response") ? "目前角色或狀態不允許起草回覆" : undefined} onClick={onDraftResponse}>起草回覆</button>
+        <button disabled={state.kind !== "ready" || !isAllowed(model.case.allowed_actions, "escalate_service_case")} title={!isAllowed(model.case.allowed_actions, "escalate_service_case") ? "目前角色或狀態不允許升級" : undefined} onClick={onEscalate}>升級案件</button>
+        <button disabled={state.kind !== "ready" || !isAllowed(model.case.allowed_actions, "draft_service_response")} title={!isAllowed(model.case.allowed_actions, "draft_service_response") ? "目前角色或狀態不允許起草回覆" : undefined} onClick={onDraftResponse}>起草回覆</button>
       </div>
       <CaseDecision key={model.case.id + model.case.version} item={model.case} closure={model.closure}
         fetcher={fetcher} onReload={onReload} disabled={state.kind !== "ready"} />

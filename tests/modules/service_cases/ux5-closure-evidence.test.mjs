@@ -325,3 +325,33 @@ for (const kind of ["resolve", "reopen"]) {
     assert.match(document.body.textContent, /v4/);
   });
 }
+
+test("a failed second lookup invalidates the prior replay decision", async t => {
+  const { state, fetcher, requests } = fakeServer();
+  state.onResolve = () => { throw new TypeError("offline"); };
+  await mountScreen(t, fetcher);
+  await fillResolutionForm("resolved", "核對原案");
+  await click("結案");
+  await click("查詢原案");
+  assert.ok(button("沿用原請求重試"));
+  state.onGet = () => { throw new TypeError("offline"); };
+  await click("查詢原案");
+  assert.equal(button("沿用原請求重試"), undefined);
+  state.onGet = null;
+  state.case.allowed_actions = [];
+  await click("查詢原案");
+  assert.equal(button("沿用原請求重試"), undefined);
+  assert.equal(posts(requests).length, 1);
+});
+
+test("a replacement notice never changes an unknown request", async t => {
+  const { state, fetcher, requests } = fakeServer();
+  state.onResolve = () => { throw new TypeError("response lost"); };
+  await mountScreen(t, fetcher, "work");
+  await fillResolutionForm("resolved", "原通知");
+  await click("結案");
+  state.notice = "another-asset";
+  await click("查詢原案");
+  assert.equal(button("沿用原請求重試"), undefined);
+  assert.equal(posts(requests).length, 1);
+});
