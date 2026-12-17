@@ -350,3 +350,46 @@ test("permission withdrawal aborts the read even when the plan version is unchan
   assert.equal(input("source").value, id(13));
   assert.equal(client.commands.length, 0);
 });
+
+for (const action of ["sample", "seal"]) {
+  const sampling = action === "sample";
+  const current = sampling ? plan : ready;
+  const submit = sampling ? choose : seal;
+  const label = sampling ? selectLabel : sealLabel;
+  const read = async client => {
+    if (sampling) await client.get(sources).reply(page([sample.source]));
+  };
+  for (const recheck of [false, true]) {
+    test(`${action} lost response, explicit unchanged retry ${recheck ? "after GET" : "on the same form"} keeps key and body`, async t => {
+      const client = mount(t);
+      await client.open(current);
+      await read(client);
+      const original = await submit(client);
+      await original.fail();
+      assert.ok(alert());
+      noReceipt();
+      assert.equal(input(sampling ? "reason" : "note").value, sampling ? sample.selection_reason : sealed.evidence_pack.note);
+      client.reads();
+      if (recheck) {
+        await reload(client, current);
+        await read(client);
+      }
+      assert.equal(client.commands.length, 1);
+      if (recheck) {
+        if (sampling) {
+          input("source").value = sample.source.id;
+          input("reason").value = sample.selection_reason;
+          input("minutes").value = String(sample.collection_minutes);
+        } else input("note").value = sealed.evidence_pack.note;
+      }
+      await click(label);
+      const retry = client.post(sampling ? base + "/samples" : base + "/evidence-pack",
+        current.version, JSON.parse(original.init.body));
+      assert.deepEqual(retry.init.headers, original.init.headers);
+      assert.equal(retry.init.body, original.init.body);
+      await retry.reply({ code: "AUDIT_POPULATION_CHANGED" }, 409);
+      assert.equal(client.commands.length, 2);
+      noReceipt();
+    });
+  }
+}
