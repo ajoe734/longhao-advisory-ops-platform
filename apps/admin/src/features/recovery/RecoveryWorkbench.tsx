@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { PrivacyRequestsWorkbench } from "./PrivacyRequestsWorkbench";
+import { VendorGovernanceWorkbench } from "./VendorGovernanceWorkbench";
 import { kinds, states } from "./api";
 import type { CaseDetail, Kind, Reason, RecoveryProblem, State, Summary, Versioned } from "./api";
 import {
@@ -37,15 +38,17 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
 function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: string[]; fetcher: typeof fetch }) {
   const { api } = session;
   const available = kinds.filter((source) => readRoles[source].some((role) => roles.includes(role)));
-  const [privacy, setPrivacy] = useState(false);
-  const opener = useRef<HTMLButtonElement>(null);
-  const restoreOpener = useRef(false);
+  const [mode, setMode] = useState<"privacy" | "vendor" | null>(null);
+  const privacyOpener = useRef<HTMLButtonElement>(null);
+  const vendorOpener = useRef<HTMLButtonElement>(null);
+  const restoreOpener = useRef<typeof mode>(null);
   useLayoutEffect(() => {
-    if (!privacy && restoreOpener.current) {
-      restoreOpener.current = false;
+    if (!mode && restoreOpener.current) {
+      const opener = restoreOpener.current === "privacy" ? privacyOpener : vendorOpener;
+      restoreOpener.current = null;
       opener.current?.focus();
     }
-  }, [privacy]);
+  }, [mode]);
   const [kind, setKind] = useState<Kind | "">("");
   const [state, setState] = useState<State | "">("");
   const [query, setQuery] = useState("");
@@ -70,7 +73,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
     setRevision((current) => current + 1);
   }, []);
   const load = useCallback((signal: AbortSignal) => {
-    if (privacy) return Promise.resolve(null);
+    if (mode) return Promise.resolve(null);
     const params = new URLSearchParams();
     if (kind) params.set("kind", kind);
     if (state) params.set("state", state);
@@ -78,7 +81,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
     const cursor = cursors.at(-1);
     if (cursor) params.set("after", cursor);
     return api.list(params, signal);
-  }, [api, kind, state, search, cursors, revision, privacy]);
+  }, [api, kind, state, search, cursors, revision, mode]);
   const data = useRecoveryData(load);
 
   useLayoutEffect(() => {
@@ -140,21 +143,27 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
     button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [selected, data.kind]);
 
-  if (privacy) return <PrivacyRequestsWorkbench fetcher={fetcher} roles={roles} onBack={() => {
-    restoreOpener.current = true;
-    setPrivacy(false);
-  }} />;
+  function open(next: "privacy" | "vendor") {
+    returnId.current = null;
+    refreshFocus.current = null;
+    setSelected(null);
+    setMode(next);
+  }
+  function back() {
+    restoreOpener.current = mode;
+    setMode(null);
+  }
+  if (mode === "privacy") return <PrivacyRequestsWorkbench fetcher={fetcher} roles={roles} onBack={back} />;
+  if (mode === "vendor") return <VendorGovernanceWorkbench fetcher={fetcher} onBack={back} />;
   const page = data.kind === "ready" ? data.value : null;
   return <div className="provider-recovery">
     <header>
       <h2 ref={title} tabIndex={-1}>系統異常與安全恢復中心</h2>
       <p>依原筆簽章、投遞及退款追蹤供應商結果與待辦。</p>
-      <button type="button" className="worklist-reload" ref={opener} onClick={() => {
-        returnId.current = null;
-        refreshFocus.current = null;
-        setSelected(null);
-        setPrivacy(true);
-      }}>個資請求</button>
+      <div className="recovery-actions">
+        <button type="button" className="worklist-reload" ref={privacyOpener} onClick={() => open("privacy")}>個資請求</button>
+        <button type="button" className="worklist-reload" ref={vendorOpener} onClick={() => open("vendor")}>供應商風險與合約</button>
+      </div>
     </header>
     {page && <dl className="recovery-counts" aria-label="篩選結果統計">
       {countStates.map((status) => <div key={status}><dt>{stateLabel[status]}</dt><dd>{page.counts[status]}</dd></div>)}
