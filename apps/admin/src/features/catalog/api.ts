@@ -1,4 +1,12 @@
 import type { ApiProblem, CatalogListRow, ImpactGroup, Page, PortfolioCatalogRecord, ReviewAction, ServiceImpact } from "./types";
+import { impactDecisions } from "./types";
+
+function wireTime(value: string) {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(value)) return NaN;
+  const date = new Date(value);
+  // Reject normalized dates (e.g. February 30) instead of silently rolling into the next month.
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 19) === value.slice(0, 19) ? date.getTime() : NaN;
+}
 
 function validGroup(group: ImpactGroup) {
   if (!Array.isArray(group?.items) || group.count !== group.items.length) return false;
@@ -17,20 +25,21 @@ function usableImpact(data: ServiceImpact, row: PortfolioCatalogRecord, previous
   if (data?.tenant_id !== row.tenant_id || data.record_id !== row.id || data.portfolio_ref !== row.portfolio_ref ||
       data.version !== row.version || data.snapshot_version !== row.snapshot_version ||
       data.source_snapshot_sha256 !== row.source_snapshot_sha256 ||
-      data.published_listing_version !== row.published_listing_version || !Array.isArray(data.pending_decisions) ||
+      data.published_listing_version !== row.published_listing_version ||
+      (data.published_listing_version !== null && (!Number.isSafeInteger(data.published_listing_version) || data.published_listing_version < 1)) ||
+      !Array.isArray(data.pending_decisions) || !data.pending_decisions.length ||
+      !data.pending_decisions.every(decision => impactDecisions.includes(decision)) ||
       (previous !== undefined && data.preview_sha256 !== previous)) return false;
   if (data.status === "unknown") {
     return data.association_snapshot === null && data.active_services === null && data.pending_applications === null &&
       data.preview_sha256 === null && ["unavailable", "incomplete", "unverified", "expired"].includes(data.reason);
   }
   const source = data.association_snapshot;
-  const wireTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/;
+  const now = Date.now();
   return data.status === "known" && data.reason === null && typeof data.preview_sha256 === "string" &&
     /^[a-f0-9]{64}$/.test(data.preview_sha256) && source?.complete === true &&
     Number.isSafeInteger(source.source_version) && source.source_version > 0 &&
-    typeof source.observed_at === "string" && wireTime.test(source.observed_at) &&
-    typeof source.valid_until === "string" && wireTime.test(source.valid_until) &&
-    Date.parse(source.observed_at) <= Date.now() && Date.now() < Date.parse(source.valid_until) &&
+    wireTime(source.observed_at) <= now && now < wireTime(source.valid_until) &&
     validGroup(data.active_services) && validGroup(data.pending_applications);
 }
 

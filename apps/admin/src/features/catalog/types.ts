@@ -54,8 +54,10 @@ export interface PortfolioCatalogRecord {
   reviews: CatalogReview[];
 }
 
-export type ImpactDecision = "change_classification" | "new_subscription_handling" |
-  "existing_service_handling" | "pending_application_handling";
+export const impactDecisions = [
+  "change_classification", "new_subscription_handling", "existing_service_handling", "pending_application_handling",
+] as const;
+export type ImpactDecision = typeof impactDecisions[number];
 
 interface ImpactSource {
   tenant_id: string;
