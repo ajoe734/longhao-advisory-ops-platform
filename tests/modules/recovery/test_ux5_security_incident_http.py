@@ -3,12 +3,14 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
-from longhao_platform.contracts import PlatformConfig
-from longhao_platform.http import create_app
+from longhao_platform.app import SyntheticAuthenticator
+from longhao_platform.types import PlatformError
 from modules.recovery.security_incident import AGGREGATE
+from modules.recovery.security_incident_http import create_security_incident_router
 from test_ux5_security_incident import Case, catalog  # noqa: F401  (DEV-9 fixture)
 
 
@@ -18,9 +20,22 @@ class Http:
         self.path = f"/api/v1/operations/security-incidents/{case.uid}"
         self.auth = SyntheticAuthenticator()
         self.auth._principals = {"owner": case.owner, "checker": case.checker}
-        # Baseline probe against the platform before the isolated adapter exists.
-        runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=self.auth)
-        self.client = TestClient(create_app(runtime))
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def correlate(request, call_next):
+            request.state.correlation_id = str(uuid4())
+            response = await call_next(request)
+            response.headers["X-Correlation-Id"] = request.state.correlation_id
+            return response
+
+        @app.exception_handler(PlatformError)
+        async def problem(request, exc):
+            return JSONResponse({"title": exc.code, "status": exc.status, "detail": exc.detail},
+                                status_code=exc.status, media_type="application/problem+json")
+
+        app.include_router(create_security_incident_router(self.auth, case.core), prefix="/api/v1")
+        self.client = TestClient(app)
 
     @property
     def operation(self):
