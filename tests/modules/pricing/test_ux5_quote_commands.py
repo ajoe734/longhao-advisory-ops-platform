@@ -141,7 +141,7 @@ def test_two_connections_only_one_decision_wins(path, sources, draft):
     reopened = open_commands(path, sources)
     current = reopened.get(SALES, QUOTE)
     assert current.version == 2 and reopened.get(SALES, QUOTE, version=1) == draft
-    assert current.review == sources.reviews[commands[results.index(None) ^ 1].payload["evidence_id"]]
+    assert current.review == sources.reviews[commands[1 - results.index(None)].payload["evidence_id"]]
     assert counts(path) == (1, 2, 2, 2, 2)
 
 
@@ -175,3 +175,120 @@ def test_each_write_failure_rolls_back_acceptance(table, path, sources, approved
         db.execute("DROP TRIGGER fail")
     assert not open_commands(path, sources).execute(ACCEPT, ADAPTER).replayed
     assert counts(path) == (1, 3, 3, 3, 3)
+
+
+def denied(status, function, *args, **kwargs):
+    with pytest.raises(PlatformError) as error:
+        function(*args, **kwargs)
+    assert error.value.status == status
+
+
+def test_role_assignment_and_revocation_checked_before_replay(service, sources, path, approved):
+    assert service.execute(CREATE, SALES).replayed
+    assert service.execute(REVIEW, CHECKER).replayed
+    for actor in (replace(SALES, enabled=False), replace(SALES, roles=frozenset({"platform_admin"})),
+                  replace(SALES, actor_type="customer"), replace(SALES, actor_id=uuid4())):
+        denied(403, service.execute, CREATE, actor)
+        denied(403, service.get, actor, QUOTE, version=1)
+    denied(403, service.execute, REVIEW, replace(CHECKER, actor_type="service"))
+    denied(403, service.execute, ACCEPT, replace(ADAPTER, actor_type="human"))
+    denied(403, service.execute, ACCEPT, SALES)
+    denied(403, service.get, ADAPTER, QUOTE)
+    denied(403, service.preview, SALES, QUOTE)
+    sources.denied.update(("decide_quote", "read_quote", "preview_quote"))
+    denied(404, service.execute, REVIEW, CHECKER)
+    denied(404, service.get, CHECKER, QUOTE)
+    denied(404, service.preview, OPS, QUOTE)
+    sources.binding = replace(sources.binding, owner_actor_id=uuid4())
+    denied(403, service.execute, CREATE, SALES)
+    assert counts(path) == (1, 2, 2, 2, 2)
+
+
+def test_same_ids_and_key_are_isolated_by_server_tenant(service, sources, path, approved):
+    other = uuid4()
+    sales = replace(SALES, tenant_id=other)
+    denied(404, service.get, sales, QUOTE)
+    denied(404, service.get, sales, QUOTE, version=1)
+    denied(404, service.preview, replace(OPS, tenant_id=other), QUOTE)
+    denied(404, service.execute, ACCEPT, replace(ADAPTER, tenant_id=other))
+    denied(404, service.execute, CREATE, sales)  # upstream still returns the first tenant
+    original = sources.binding
+    sources.binding = replace(original, tenant_id=str(other), customer_id="other", preceding_contract_id="other")
+    sources.policy = replace(sources.policy, tenant_id=str(other))
+    assert not service.execute(CREATE, sales).replayed
+    assert service.get(sales, QUOTE).snapshot.customer_id == "other"
+    denied(404, service.get, SALES, QUOTE)
+    sources.binding = original
+    assert service.get(SALES, QUOTE) == approved
+    assert counts(path) == (2, 3, 3, 3, 3)
+
+
+@pytest.mark.parametrize("field", ["customer_id", "preceding_contract_id", "opportunity_id"])
+def test_ownership_drift_blocks_history_replay_and_application(field, service, sources, approved):
+    service.execute(ACCEPT, ADAPTER)
+    sources.binding = replace(sources.binding, **{field: "different"})
+    denied(404, service.get, SALES, QUOTE, version=1)
+    denied(404, service.execute, ACCEPT, ADAPTER)
+    denied(404, service.execute, REVISE, SALES)
+    denied(404, service.accepted_for_application, OPS, QUOTE, expected_version=3)
+
+
+def test_key_cannot_change_actor_operation_target_content_or_expected_version(service, path, approved):
+    denied(409, service.execute, replace(REVIEW, payload={"evidence_id": "other"}), CHECKER)
+    denied(409, service.execute, replace(REVIEW, expected_version=2), CHECKER)
+    denied(409, service.execute, REVIEW, replace(CHECKER, actor_id=uuid4()))
+    denied(409, service.execute, replace(ACCEPT, idempotency_key=REVIEW.idempotency_key), ADAPTER)
+    denied(409, service.execute, replace(CREATE, aggregate_id=uuid4()), SALES)
+    denied(412, service.execute, replace(CREATE, idempotency_key="fresh-create"), SALES)
+    denied(412, service.execute, replace(REVIEW, idempotency_key="new-review"), CHECKER)
+    assert service.get(SALES, QUOTE) == approved
+    assert counts(path) == (1, 2, 2, 2, 2)
+
+
+@pytest.mark.parametrize("field", [
+    "verified", "policy", "authority_ref", "roles", "tenant_id", "customer_id", "actor_id", "outcome",
+    "action", "occurred_at", "terms", "amount",
+])
+def test_payload_cannot_assert_authority_or_terms(field, service, path, approved):
+    for cmd, actor in ((CREATE, SALES), (REVIEW, CHECKER), (ACCEPT, ADAPTER)):
+        denied(422, service.execute, replace(cmd, payload={**cmd.payload, field: True}), actor)
+    assert counts(path) == (1, 2, 2, 2, 2)
+
+
+def test_invalid_envelope_and_unknown_document_are_not_recorded(path, service):
+    denied(428, service.execute, replace(CREATE, idempotency_key=""), SALES)
+    denied(422, service.execute, replace(CREATE, expected_version=False), SALES)
+    denied(422, service.execute, replace(CREATE, aggregate_type="subscription"), SALES)
+    denied(404, service.execute, replace(CREATE, name="approve_quote"), SALES)
+    denied(422, service.execute, replace(CREATE, payload={**CREATE.payload, "terms_ref": False}), SALES)
+    denied(422, service.execute, replace(CREATE, payload={**CREATE.payload, "terms_ref": "missing"}), SALES)
+    assert counts(path) == (0, 0, 0, 0, 0)
+
+
+def test_checker_must_be_independent_and_bound_to_verified_original(service, sources, draft):
+    original = sources.reviews["review"]
+    maker = replace(SALES, roles=CHECKER.roles)
+    sources.reviews["review"] = replace(original, actor_id=str(maker.actor_id))
+    denied(403, service.execute, REVIEW, maker)
+    denied(403, service.execute, REVIEW, CHECKER)
+    for bad in (None, True, replace(original, evidence_id="other")):
+        sources.reviews["review"] = bad
+        denied(403, service.execute, REVIEW, CHECKER)
+    sources.reviews["review"] = replace(original, quote_digest="other")
+    denied(409, service.execute, REVIEW, CHECKER)
+    assert service.get(CHECKER, QUOTE) == draft
+    sources.reviews["review"] = original
+    assert not service.execute(REVIEW, CHECKER).replayed
+
+
+def test_verified_receipt_requires_original_binding(service, sources, approved):
+    original = sources.receipts["accept"]
+    for bad in (None, True, replace(original, evidence_id="other")):
+        sources.receipts["accept"] = bad
+        denied(403, service.execute, ACCEPT, ADAPTER)
+    for field in ("tenant_id", "customer_id", "quote_digest", "approval_id"):
+        sources.receipts["accept"] = replace(original, **{field: "other"})
+        denied(409, service.execute, ACCEPT, ADAPTER)
+    assert service.get(SALES, QUOTE) == approved
+    sources.receipts["accept"] = original
+    assert not service.execute(ACCEPT, ADAPTER).replayed
