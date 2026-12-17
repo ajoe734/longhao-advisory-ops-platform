@@ -620,3 +620,56 @@ def test_event_failure_leaves_no_business_write_or_receipt(case, missing):
     assert not result.replayed and case.view()["status"] == "approved"
     row, audits, events, external = case.snapshot()
     assert row.version == len(audits) == len(events) == 2 and not external
+
+
+@pytest.mark.parametrize("action", ["approve", "eligible"])
+def test_assessment_replaced_during_read_cannot_authorize_old_terms(case, monkeypatch, action):
+    case.act("submit")
+    target = case.view()["target"]
+    if action == "eligible":
+        case.act("approve", **target)
+    original = case.provider.assessment
+
+    def withdraw(*args):
+        observed = original(*args)
+        if observed.data_use:
+            case.provider.evaluate(data_use=False)
+        return observed
+
+    monkeypatch.setattr(case.provider, "assessment", withdraw)
+    if action == "approve":
+        case.reject(case.command("approve", **target), case.checker, "VENDOR_REVIEW_REQUIRED")
+    else:
+        assert not case.eligible(target)
+    assert case.view()["status"] == "review_required"
+
+
+def test_scope_changes_during_approval(case, monkeypatch):
+    case.act("submit")
+    cmd = case.command("approve", **case.view()["target"])
+    original = case.provider.assessment
+
+    def expand(*args):
+        case.provider.source = replace(case.provider.source, version=2, cost="2000.00")
+        return original(*args)
+
+    monkeypatch.setattr(case.provider, "assessment", expand)
+    case.reject(cmd, case.checker, "VENDOR_SCOPE_CHANGED")
+
+
+def test_revocation_during_exit_stops_remaining_reads_and_rolls_back(case, monkeypatch):
+    case.approve()
+    case.act("begin_exit")
+    data, account = case.view()["remaining"]
+    case.observe(data, "deleted")
+    case.observe(account, "revoked")
+    original = case.provider.lookup
+
+    def revoke(*args):
+        case.provider.grants.discard((case.owner, case.uid, "check_exit"))
+        return original(*args)
+
+    monkeypatch.setattr(case.provider, "lookup", revoke)
+    case.reject(case.command("check_exit"), case.owner, "VENDOR_ACCESS_DENIED")
+    assert len(case.provider.lookups) == 1
+    assert len(case.view()["remaining"]) == 2
