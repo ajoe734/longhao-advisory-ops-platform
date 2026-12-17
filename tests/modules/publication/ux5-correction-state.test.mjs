@@ -183,9 +183,23 @@ test("same-version stale recovery cannot reuse the previous response even after 
   click(lookup());
   assertBlocked(calls);
   render(ready(original), { kind: "loading" });
-  render(ready(original), ready({ ...replacement }));
+  render(ready(original), ready(replacement));
   click(submit());
   assert.deepEqual(calls.submits, [[replacement.id, replacement.report_version_id, "correct"]]);
+});
+
+test("a failed, denied or stale replacement invalidates the old lookup, even if the parent restores its cache", t => {
+  const { render, calls } = mount(t);
+  for (const failed of [failure, { kind: "denied" }, { ...stale, value: replacement }]) {
+    render(ready(original), failed);
+    assertBlocked(calls);
+    render(ready(original));
+    assertBlocked(calls);
+    click(lookup());
+    render(ready(original), { kind: "loading" });
+    render(ready(original), ready({ ...replacement }));
+    assert.equal(submit().disabled, false);
+  }
 });
 
 test("restoring the action or advancing the original version invalidates even a late matching result", t => {

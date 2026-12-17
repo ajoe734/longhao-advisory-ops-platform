@@ -25,16 +25,22 @@ export function CorrectionWorkspace({
   const current = original.kind === "ready" ? original.value : null;
   const observedVersion = original.kind === "conflict" ? original.currentVersion
     : original.kind === "stale" ? original.value.version : current?.version;
-  React.useLayoutEffect(() => {
-    if (observedVersion !== undefined) setMinimumVersion(previous => Math.max(previous, observedVersion));
-  }, [observedVersion]);
-
   const behind = current !== null && current.version < minimumVersion;
   const canCorrect = current !== null && !behind && isAllowed(current.allowed_actions, "link_publication_correction");
-  // Keep the draft, but never transfer a lookup across versions or grants.
   React.useLayoutEffect(() => {
+    if (observedVersion !== undefined) setMinimumVersion(previous => Math.max(previous, observedVersion));
+    // Keep the draft, but never transfer a lookup across versions or grants.
     setLookup(null);
-  }, [canCorrect, current?.tenant_id, current?.id, current?.version]);
+  }, [canCorrect, current?.tenant_id, current?.id, observedVersion]);
+
+  React.useLayoutEffect(() => {
+    if (replacement?.kind === "loading") {
+      // After a new read starts, even an unchanged response can be verified.
+      setLookup(request => request && { id: request.id, previous: null });
+    } else if (replacement?.kind !== "ready") {
+      setLookup(null);
+    }
+  }, [replacement?.kind]);
 
   if (original.kind === "loading") return <main aria-busy="true"><p role="status">正在載入原發布內容…</p></main>;
   if (original.kind === "denied") return <main><h1>無權限</h1><p>此發布不存在或不在你的授權範圍。</p></main>;
@@ -83,7 +89,7 @@ export function CorrectionWorkspace({
               <p>狀態：{replacementPublication.state}</p>
               <p>報告版本：{replacementPublication.report_version_id}</p>
               {!replacementMatchesInput && (
-                <p role="status">輸入的 ID 已變更，請重新查詢後再送出。</p>
+                <p role="status">請核對輸入的 ID，替代內容須為另一筆已發布的版本。</p>
               )}
             </>
           ) : (
