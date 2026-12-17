@@ -1,15 +1,15 @@
 """UC-20 plan lifecycle and transactional audit evidence indexes."""
 from __future__ import annotations
 
-import hashlib
-import json
+from copy import deepcopy
 from datetime import datetime
 from uuid import UUID, uuid5
 
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
-from .evidence import AUDITOR, OWNER, M14AuditEvidence, directory, wire_time
+from .evidence import AUDITOR, OWNER, M14AuditEvidence, audit_schema, directory, wire_time
+from .population import CAPACITY, digest, lock_selection, select, selection_complete
 
 PLAN = "audit_plan"
 CREATE = "create_audit_plan"
@@ -25,13 +25,12 @@ _FINDING_PRIVATE = {"workpaper_id", "created_by", "created_at"}
 _SUMMARY = ("id", "version", "title", "kind", "state", "lead_id", "reviewer_id")
 
 
-def digest(value) -> str:
-    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    return hashlib.sha256(payload).hexdigest()
-
-
 def _assigned(record: dict, actor: Principal) -> bool:
-    return AUDITOR <= actor.roles and str(actor.actor_id) in (record["lead_id"], record["reviewer_id"])
+    return (
+        actor.enabled and actor.actor_type == "human" and AUDITOR <= actor.roles
+        and str(actor.tenant_id) == record["tenant_id"]
+        and str(actor.actor_id) in (record["lead_id"], record["reviewer_id"])
+    )
 
 
 def _owns(finding: dict, actor: Principal) -> bool:
@@ -49,8 +48,17 @@ def _new_id(cmd: Command) -> str:
     return str(uuid5(cmd.aggregate_id, f"{cmd.name}:{cmd.idempotency_key}"))
 
 
+def _validate_request(cmd: Command, schema: str) -> None:
+    # Registered commands also run without the HTTP request parser.
+    body = dict(cmd.payload)
+    if not audit_schema(schema).is_valid(body) or any(
+        isinstance(value, str) and not value.strip() for value in body.values()
+    ):
+        raise PlatformError(422, "AUDIT_INVALID_REQUEST")
+
+
 def _plan_visibility(record: dict, actor: Principal) -> None:
-    if not _assigned(record, actor):
+    if not record or not _assigned(record, actor):
         raise PlatformError(404, "AUDIT_PLAN_NOT_FOUND")
 
 
@@ -62,9 +70,10 @@ def _owner_view(plan: dict, finding: dict) -> dict:
 
 
 class AuditService:
-    def __init__(self, runtime, evidence: M14AuditEvidence):
+    def __init__(self, runtime, evidence: M14AuditEvidence, *, sampling_policy: dict | None = None):
         self.store = runtime.store
         self.evidence = evidence
+        self.sampling_policy = sampling_policy
         self.commands = {
             CREATE: self._create, APPROVE: self._approve, SAMPLE: self._sample, SEAL: self._seal,
             WORKPAPER: self._workpaper, FINDING: self._finding, REMEDIATE: self._remediate,
@@ -138,9 +147,7 @@ class AuditService:
         if status == "draft" and reviewer:
             actions.append(APPROVE)
         if status == "fieldwork" and lead:
-            actions.append(SAMPLE)
-            if record["samples"]:
-                actions.append(SEAL)
+            actions.append(SEAL if selection_complete(record) else SAMPLE)
         if status in {"fieldwork", "evidence_ready"}:
             if lead and record["samples"]:
                 actions.append(WORKPAPER)
@@ -151,7 +158,8 @@ class AuditService:
         if status == "evidence_ready" and lead and self._report_ready(record):
             actions.append(REPORT)
         return {
-            **record,
+            **{key: value for key, value in record.items()
+               if key not in {"population", "sampling_policy", "sampling", "sample_lock"}},
             "samples": [{key: value for key, value in sample.items() if key != "snapshot"} for sample in record["samples"]],
             "allowed_actions": actions,
         }
@@ -177,7 +185,14 @@ class AuditService:
             raise PlatformError(403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
 
     def _create(self, state, cmd: Command, actor: Principal) -> HandlerResult:
+        if state is not None:
+            raise PlatformError(409, "AUDIT_PLAN_EXISTS")
+        _validate_request(cmd, "AuditPlanRequest")
         body = dict(cmd.payload)
+        body["reviewer_id"] = str(UUID(body["reviewer_id"]))
+        body["scopes"] = [{**row, "aggregate_id": str(UUID(row["aggregate_id"]))} for row in body["scopes"]]
+        if len(body["scopes"]) != len({(row["aggregate_type"], row["aggregate_id"]) for row in body["scopes"]}):
+            raise PlatformError(422, "AUDIT_DUPLICATE_REFERENCE")
         if body["period_start"] >= body["period_end"]:
             raise PlatformError(422, "AUDIT_PERIOD_INVALID")
         if body["reviewer_id"] not in {row["id"] for row in directory(actor, owners=False)}:
@@ -195,19 +210,39 @@ class AuditService:
         self._reviewer(record, actor)
         if record["state"] != "draft":
             raise PlatformError(409, "AUDIT_STATE_CONFLICT")
-        record.update(state="fieldwork", approval={
-            "actor_id": str(actor.actor_id), "at": wire_time(), "scope_sha256": record["scope_sha256"], **cmd.payload,
+        _validate_request(cmd, "AuditReason")
+        record.update(state="fieldwork", sampling_policy=deepcopy(self.sampling_policy), approval={
+            "actor_id": str(actor.actor_id), "at": wire_time(), "scope_sha256": record["scope_sha256"],
+            "note": cmd.payload["note"],
         })
         return self._complete(record, cmd, actor, "approve")
 
     def _sample(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"fieldwork"})
-        source_id = cmd.payload["source_event_id"]
-        if any(sample["source"]["id"] == source_id for sample in record["samples"]):
+        _validate_request(cmd, "AuditSamplingRequest")
+        source_id = UUID(cmd.payload["source_event_id"])
+        if any(sample["source"]["id"] == str(source_id) for sample in record["samples"]):
             raise PlatformError(409, "AUDIT_SAMPLE_EXISTS")
-        if len(record["samples"]) >= 500:
+        if len(record["samples"]) >= CAPACITY:
             raise PlatformError(409, "AUDIT_EVIDENCE_PACK_CAPACITY")
-        snapshot = self.evidence.capture(actor, record, UUID(source_id), str(cmd.correlation_id))
+        snapshot, current = self.evidence.capture(actor, record, source_id, str(cmd.correlation_id))
+        if current is not None:
+            if record["samples"] and record.get("population") != current:
+                raise PlatformError(409, "AUDIT_POPULATION_CHANGED")
+            policy = record.get("sampling_policy")
+            selected = select(current, policy)
+            if str(source_id) not in selected:
+                raise PlatformError(409, "AUDIT_SOURCE_NOT_SELECTED")
+            if not record["samples"]:
+                record["population"] = current
+                record["sampling"] = {
+                    "policy": policy, "source_ids": selected, "population_sha256": digest(current),
+                    "selection_version": cmd.expected_version + 1,
+                }
+        elif record.get("sampling_policy") is not None or record.get("population"):
+            raise PlatformError(409, "AUDIT_POPULATION_UNVERIFIED")
+        # Only an unconfigured v4 plan can retain a standalone original.
+        # It has no selection basis, cannot acquire one retroactively and cannot seal.
         sample = {
             "id": _new_id(cmd), "source": {key: snapshot[key] for key in (
                 "id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome", "classification",
@@ -221,8 +256,15 @@ class AuditService:
 
     def _seal(self, record, cmd: Command, actor: Principal) -> HandlerResult:
         self._lead(record, actor, {"fieldwork"})
+        _validate_request(cmd, "AuditReason")
         if not record["samples"]:
             raise PlatformError(409, "AUDIT_SAMPLE_REQUIRED")
+        if not record.get("population"):
+            raise PlatformError(409, "AUDIT_POPULATION_UNVERIFIED")
+        _, current = self.evidence.capture(actor, record, None, str(cmd.correlation_id))
+        if current is None:
+            raise PlatformError(409, "AUDIT_POPULATION_UNVERIFIED")
+        sample_lock = lock_selection(record, current, cmd.expected_version + 1)
         samples = record["samples"]
         ready = utc_now()
         duration = ready - datetime.fromisoformat(record["created_at"])
@@ -230,10 +272,11 @@ class AuditService:
             "scope_sha256": record["scope_sha256"], "sample_ids": [row["id"] for row in samples],
             "ready_at": wire_time(ready), "prepared_by": str(actor.actor_id),
             "collection_minutes": sum(row["collection_minutes"] for row in samples),
-            "elapsed_seconds": max(0, duration.days * 86400 + duration.seconds), **cmd.payload,
+            "elapsed_seconds": max(0, duration.days * 86400 + duration.seconds), "note": cmd.payload["note"],
         }
-        record.update(state="evidence_ready", evidence_pack={
-            **pack, "sha256": digest({"pack": pack, "sources": [row["source_sha256"] for row in samples]}),
+        record.update(state="evidence_ready", sample_lock=sample_lock, evidence_pack={
+            **pack, "sha256": digest({"pack": pack, "sources": [row["source_sha256"] for row in samples],
+                                      "sample_lock": sample_lock}),
         })
         return self._complete(record, cmd, actor, "seal")
 
