@@ -278,8 +278,27 @@ def worker_supports_approval_resume(worker: dict[str, Any]) -> bool:
 
 
 def trim_worker_history(state: dict[str, Any], max_entries: int) -> None:
+    """Limit history without evicting active attempts or live redispatch waits."""
     workers = state.get("workers", {})
     if len(workers) <= max_entries:
         return
-    ordered = sorted(workers.items(), key=lambda item: worker_event_time(item[1]))
-    state["workers"] = dict(ordered[-max_entries:])
+
+    # A newer completion can cancel a wait even if its own record is about
+    # to be evicted. Resolve ownership while both attempts are still present.
+    retire_superseded_redispatches(workers)
+    now = datetime.now(timezone.utc)
+    history = []
+    for run_id, worker in workers.items():
+        if is_active_worker(worker):
+            continue
+        resume_at = parse_iso_utc(worker.get("redispatch_after"))
+        if resume_at is not None and resume_at > now:
+            continue
+        history.append(run_id)
+
+    excess = len(history) - max(0, max_entries)
+    if excess > 0:
+        # Preserve registration order for tied completions across reloads.
+        history.sort(key=lambda run_id: worker_event_time(workers[run_id]))
+        for run_id in history[:excess]:
+            del workers[run_id]
