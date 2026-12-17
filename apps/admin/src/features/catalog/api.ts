@@ -1,4 +1,4 @@
-import type { ApiProblem, ImpactGroup, Page, PortfolioCatalogRecord, ReviewAction, ServiceImpact } from "./types";
+import type { ApiProblem, CatalogListRow, ImpactGroup, Page, PortfolioCatalogRecord, ReviewAction, ServiceImpact } from "./types";
 
 function validGroup(group: ImpactGroup) {
   if (!Array.isArray(group?.items) || group.count !== group.items.length) return false;
@@ -49,8 +49,19 @@ export interface Versioned<T> {
 export class FetchCatalogApi {
   constructor(private readonly baseUrl = "/api/v1", private readonly fetcher: typeof fetch = fetch) {}
 
-  async list(): Promise<Page<PortfolioCatalogRecord>> {
-    return this.read<Page<PortfolioCatalogRecord>>(await this.fetcher(`${this.baseUrl}/catalog/portfolios`, { credentials: "same-origin" }));
+  async list(): Promise<Page<CatalogListRow>> {
+    const page = await this.read<Page<PortfolioCatalogRecord>>(
+      await this.fetcher(`${this.baseUrl}/catalog/portfolios`, { credentials: "same-origin" }),
+    );
+    // Keep the screen's fetcher and the selected revision together, never a global current user.
+    const items = page.items.map(record => {
+      const row: CatalogListRow = {
+        ...record,
+        readServiceImpact: (previous, signal) => this.previewServiceImpact(row, previous, signal),
+      };
+      return row;
+    });
+    return { ...page, items };
   }
 
   async get(id: string): Promise<Versioned<PortfolioCatalogRecord>> {

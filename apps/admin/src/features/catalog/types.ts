@@ -93,6 +93,12 @@ export interface UnknownImpact extends ImpactSource {
 
 export type ServiceImpact = KnownImpact | UnknownImpact;
 
+// A list row can carry a read bound to its screen's authorized client. Plain
+// records (e.g. a history response) do not carry that client or grant access.
+export interface CatalogListRow extends PortfolioCatalogRecord {
+  readonly readServiceImpact?: (previous?: string, signal?: AbortSignal) => Promise<ServiceImpact>;
+}
+
 export interface Page<T> {
   items: T[];
   next_cursor: string | null;

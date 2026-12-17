@@ -2,15 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
 import { formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, reviewLabel } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
-import type { ListingState, PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
+import type { CatalogListRow, ListingState, PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
 
 type ReviewStatus =
   | { kind: "pending" }
   | { kind: "unconfirmed"; version: number; action: ReviewAction };
 
 type ReviewChoice = {
-  records: PortfolioCatalogRecord[];
-  record: PortfolioCatalogRecord;
+  records: CatalogListRow[];
+  record: CatalogListRow;
   binding: string;
   action: ReviewAction;
   trigger: HTMLButtonElement;
@@ -37,7 +37,7 @@ function reviewBinding(row: PortfolioCatalogRecord) {
     row.listing_state, row.published_listing_version, row.allowed_actions]);
 }
 
-function currentReview(state: ViewState<PortfolioCatalogRecord[]>, choice: ReviewChoice) {
+function currentReview(state: ViewState<CatalogListRow[]>, choice: ReviewChoice) {
   if (state.kind !== "ready" || state.value !== choice.records) return;
   const row = state.value.find(item => item.id === choice.record.id && item.tenant_id === choice.record.tenant_id);
   if (row === choice.record && reviewBinding(row) === choice.binding &&
@@ -45,7 +45,7 @@ function currentReview(state: ViewState<PortfolioCatalogRecord[]>, choice: Revie
 }
 
 export function CatalogWorkbench({ state, onReview, onReload }: {
-  state: ViewState<PortfolioCatalogRecord[]>;
+  state: ViewState<CatalogListRow[]>;
   onReview: (record: PortfolioCatalogRecord, action: ReviewAction) => void | Promise<void>;
   onReload: () => void;
 }) {
@@ -90,7 +90,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     }
   }
 
-  function reviewActions(record: PortfolioCatalogRecord, records: PortfolioCatalogRecord[]) {
+  function reviewActions(record: CatalogListRow, records: CatalogListRow[]) {
     const key = `${record.tenant_id}:${record.id}`;
     const status = statuses.get(key);
     const pending = status?.kind === "pending";
@@ -139,6 +139,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     <SourceRevisionComparison records={state.value} />
     {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)} />}
     {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
+      isCurrent={() => sequence.current === choice.sequence && !!currentReview(state, choice)}
       onCancel={() => { dismiss(); choice.trigger.focus(); }} onConfirm={() => confirm(choice)} />}
     <div className="catalog-table-scroll"><table className="data">
       <caption>法人、Pool、Agent、Portfolio、風險／績效及上架狀態</caption>
