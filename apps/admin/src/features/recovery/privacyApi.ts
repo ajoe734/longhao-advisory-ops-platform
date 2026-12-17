@@ -24,6 +24,13 @@ export const stages = {
   processing: "處置回執待查", reply_ready: "待安全回覆", reply_pending: "回覆回執待查",
   returned: "回覆退回，須修正重核", responded: "安全回覆已送達",
 };
+// DEV-4 command receipts are summaries, never evidence of later work. A
+// replay may be older than GET, so checking only the two versions is insufficient.
+const receiptStatuses: Record<Action, readonly (keyof typeof stages)[]> = {
+  receive: ["needs_supplement", "ready"], refresh: ["needs_supplement", "ready"],
+  assess: ["review"], approve: ["approved", "reply_ready"], process: ["processing", "reply_ready"],
+  reply: ["reply_pending"], lookup: ["processing", "reply_ready", "reply_pending", "returned", "responded"],
+};
 export const kinds = { access: "查詢", correct: "更正", stop_use: "停止利用", delete: "刪除" };
 export const missingLabels = { identity: "本人驗證", scope: "請求範圍", secure_channel: "安全通路" };
 export const operations = {
@@ -65,25 +72,27 @@ export type PrivacyView = {
 };
 
 const timestamp = (v: string) => typeof v === "string" && v.endsWith("Z") && Number.isFinite(Date.parse(v));
+const known = (labels: object, code: unknown) => typeof code === "string" && Object.hasOwn(labels, code);
 const digest = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const target = (v: Target | null): v is Target => !!v && Number.isSafeInteger(v.revision) && v.revision > 0 && digest(v.digest);
 const sameTarget = (a: Target, b: Target) => a.revision === b.revision && a.digest === b.digest;
-const validDecision = (item: Decision) => item && Object.hasOwn(categories, item.category)
-  && Object.hasOwn(purposes, item.purpose) && Object.hasOwn(reasons, item.reason) && Object.hasOwn(retention, item.retention)
+const validDecision = (item: Decision) => item && known(categories, item.category)
+  && known(purposes, item.purpose) && known(reasons, item.reason) && known(retention, item.retention)
   && ["retain", "prepare_access", "append_version", "stop_use", "deletion_preview"].includes(item.action)
   && isRequestId(item.basis_id) && isRequestId(item.version_id)
   && Array.isArray(item.copy_ids) && item.copy_ids.every(isRequestId);
 
 function validOperation(op: Operation) {
-  if (!op || !isRequestId(op.operation_id) || !target(op.target) || !Object.hasOwn(operations, op.kind)
+  if (!op || !isRequestId(op.operation_id) || !target(op.target) || !known(operations, op.kind)
     || !Array.isArray(op.observations)) return false;
   const reply = op.kind === "secure_reply";
-  if (reply ? op.category !== null || op.version_id !== null : !Object.hasOwn(categories, op.category ?? "") || !isRequestId(op.version_id)) return false;
+  if (reply ? op.category !== null || op.version_id !== null : !known(categories, op.category) || !isRequestId(op.version_id)) return false;
   if (op.kind === "check_copy" ? !isRequestId(op.copy_id) : op.copy_id !== null) return false;
   const evidenced = reply ? ["sent", "delivered", "returned"] : ["confirmed", "failed"];
   return op.status === (op.observations.at(-1)?.status ?? "pending")
     && op.observations.every(o => o && timestamp(o.checked_at)
       && (!o.observed_at || timestamp(o.observed_at)) && (!o.evidence_id || isRequestId(o.evidence_id))
+      && (o.new_version_id === undefined || isRequestId(o.new_version_id))
       && (["unknown", "pending"].includes(o.status)
         || (evidenced.includes(o.status) && !!o.observed_at && isRequestId(o.evidence_id)))
       && (op.kind !== "append_version" || o.status !== "confirmed"
@@ -91,9 +100,10 @@ function validOperation(op: Operation) {
 }
 
 function validView(v: PrivacyView) {
-  if (!timestamp(v.received_at) || !Object.hasOwn(kinds, v.kind)
-    || !Array.isArray(v.missing) || !v.missing.every(m => Object.hasOwn(missingLabels, m))
+  if (!timestamp(v.received_at) || !known(kinds, v.kind)
+    || !Array.isArray(v.missing) || !v.missing.every(m => known(missingLabels, m))
     || !Array.isArray(v.decisions) || !v.decisions.every(validDecision)
+    || new Set(v.decisions.map(item => item.category)).size !== v.decisions.length
     || !Array.isArray(v.operations) || !v.operations.every(validOperation)
     || new Set(v.operations.map(op => op.operation_id)).size !== v.operations.length
     || (v.allowed_actions !== undefined && !Array.isArray(v.allowed_actions))) return false;
@@ -106,6 +116,10 @@ function validView(v: PrivacyView) {
     || !isRequestId(evidence.identity_evidence) || !isRequestId(evidence.scope_evidence)
     || !isRequestId(evidence.channel_id) || !digest(evidence.reply_sha256)
     || (v.kind === "correct" ? !digest(evidence.correction_sha256) : evidence.correction_sha256 !== null)) return false;
+  // A returned reply can be revised without repeating the confirmed data work.
+  // Unresolved data or copy operations cannot coexist with a reply.
+  const dataWork = v.operations.filter(op => op.kind !== "secure_reply");
+  if (v.status !== "processing" && dataWork.some(op => op.status !== "confirmed")) return false;
   if (v.status === "review") return approval === null;
   if (!target(approval) || !sameTarget(approval, v.target) || !timestamp(approval.at) || !isRequestId(approval.actor_id)) return false;
   if (["reply_pending", "returned", "responded"].includes(v.status)) {
@@ -114,7 +128,7 @@ function validView(v: PrivacyView) {
       && (v.status === "responded" ? reply.status === "delivered"
         : v.status === "returned" ? reply.status === "returned" : ["pending", "unknown", "sent"].includes(reply.status));
   }
-  return true;
+  return v.status !== "processing" || dataWork.some(op => op.status !== "confirmed");
 }
 
 async function read<T extends Pick<PrivacyView, "request_id" | "status" | "version">>(response: Response, id: string): Promise<T> {
@@ -125,7 +139,7 @@ async function read<T extends Pick<PrivacyView, "request_id" | "status" | "versi
   }
   const value = await response.json() as T;
   if (response.status !== 200 || value?.request_id !== id || !Number.isSafeInteger(value.version) || value.version < 1
-    || response.headers.get("ETag") !== '"' + value.version + '"' || !Object.hasOwn(stages, value.status)) {
+    || response.headers.get("ETag") !== '"' + value.version + '"' || !known(stages, value.status)) {
     throw new Error("INVALID_PRIVACY_RESPONSE");
   }
   return value;
@@ -147,7 +161,8 @@ export async function sendPrivacy(fetcher: typeof fetch, original: Command, sign
   });
   const receipt = await read<Pick<PrivacyView, "request_id" | "status" | "version"> & { action: Action }>(response, id);
   const replay = response.headers.get("Idempotency-Replayed");
-  if (receipt.action !== action || receipt.version !== version + 1 || (replay !== "true" && replay !== "false")) {
+  if (receipt.action !== action || receipt.version !== version + 1 || !receiptStatuses[action].includes(receipt.status)
+    || (replay !== "true" && replay !== "false")) {
     throw new Error("INVALID_PRIVACY_RECEIPT");
   }
   return { ...receipt, replayed: replay === "true" };
