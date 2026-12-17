@@ -11,7 +11,7 @@ from modules.catalog.http import CatalogController, create_fastapi_router
 from modules.pantheon_intake.domain import ForbiddenError
 from qa.test_ux_v4_catalog import catalog_snapshot, client as client, ingest as signed_ingest
 from test_ux5_service_impact import (
-    APPLICATION, NOW, OTHER, SERVICE, STAFF, assert_unknown, catalog as catalog, ingest, snapshot,
+    APPLICATION, NOW, OTHER, SERVICE, STAFF, assert_only_denial, assert_unknown, catalog as catalog, ingest, snapshot,
 )
 
 
@@ -99,3 +99,97 @@ def test_composed_resolver_does_not_grant_scope_to_staff(client):
     })
     assert response.status_code == 403
     assert response.json()["code"] == "forbidden"
+
+
+@pytest.mark.parametrize("changes", [
+    {"expected_version": "2"}, {"expected_portfolio_ref": "other-model"},
+    {"expected_source_snapshot_sha256": "0" * 64},
+])
+def test_wrong_binding_never_reads_links(catalog, http, changes):
+    service, links, record = catalog
+    adapter, _ = http
+    before = service.repository.snapshot()
+    result = adapter.get(path(record), params=query(record, **changes))
+    assert result.status_code == 412 and result.json()["current_version"] == record["version"]
+    assert not links.calls
+    assert service.repository.snapshot() == before
+
+
+@pytest.mark.parametrize("changes", [
+    {"expected_version": None}, {"expected_version": "0"}, {"expected_version": "1.0"},
+    {"expected_version": "1" * 5000}, {"expected_portfolio_ref": " "},
+    {"expected_source_snapshot_sha256": ""}, {"expected_preview_sha256": ""},
+    {"expected_preview_sha256": "F" * 64}, {"scopes": "catalog:service_impact:read"},
+    {"expected_version": ["2", "1"]},
+])
+def test_invalid_or_ambiguous_query_is_not_downgraded_to_a_first_read(catalog, http, changes):
+    service, links, record = catalog
+    adapter, _ = http
+    before = service.repository.snapshot()
+    params = {k: v for k, v in query(record, **changes).items() if v is not None}
+    result = adapter.get(path(record), params=params)
+    assert result.status_code == 422
+    assert result.headers["content-type"] == "application/problem+json"
+    assert result.headers["cache-control"] == "no-store"
+    assert not links.calls
+    assert service.repository.snapshot() == before
+
+
+def test_new_catalog_snapshot_invalidates_old_binding_and_digest(catalog, http):
+    service, links, record = catalog
+    adapter, _ = http
+    first = adapter.get(path(record), params=query(record)).json()
+    newer = ingest(service, version=2)
+    before = service.repository.snapshot()
+    for selected in (record, newer):
+        result = adapter.get(path(selected), params=query(selected, expected_preview_sha256=first["preview_sha256"]))
+        assert result.status_code == 412
+    assert [request.record_id for request in links.calls] == [record["id"], newer["id"]]
+    assert service.repository.snapshot() == before
+
+
+def test_cross_tenant_source_and_mixed_evidence_are_not_disclosed(catalog, http):
+    service, links, record = catalog
+    adapter, identity = http
+    ingest(service, tenant=OTHER.tenant_id)
+    before = service.repository.snapshot()
+    identity[0] = OTHER
+    assert adapter.get(path(record), params=query(record)).status_code == 404
+    assert not links.calls
+    identity[0] = STAFF
+    links.result = lambda request: snapshot(replace(request, context=OTHER))
+    result = adapter.get(path(record), params=query(record))
+    assert result.status_code == 200 and result.json()["reason"] == "unverified"
+    assert_unknown(result.json())
+    links.result = lambda request: None
+    missing = adapter.get(path(record), params=query(record))
+    assert missing.status_code == 200 and missing.json()["reason"] == "unavailable"
+    assert_unknown(missing.json())
+    assert service.repository.snapshot() == before
+
+
+@pytest.mark.parametrize("revoked", ["scope", "role", "provider"])
+def test_revocation_rechecks_even_with_digest_and_injected_claims(catalog, http, revoked):
+    service, links, record = catalog
+    adapter, identity = http
+    before = service.repository.snapshot()
+    first = adapter.get(path(record), params=query(record)).json()
+
+    def deny(request):
+        raise ForbiddenError("provider-private denial")
+
+    if revoked == "provider":
+        links.result = deny
+    elif revoked == "scope":
+        identity[0] = replace(STAFF, scopes=frozenset())
+    else:
+        identity[0] = replace(STAFF, roles=frozenset({"admin"}))
+    result = adapter.request(
+        "GET", path(record), params=query(record, expected_preview_sha256=first["preview_sha256"]),
+        headers={"X-Scopes": "catalog:service_impact:read", "X-Roles": "research_supervisor"},
+        json={"scopes": list(STAFF.scopes), "roles": list(STAFF.roles)},
+    )
+    assert result.status_code == 403 and result.json()["code"] == "forbidden"
+    assert "provider-private" not in result.text and str(SERVICE) not in result.text
+    assert len(links.calls) == (2 if revoked == "provider" else 1)
+    assert_only_denial(service, before, identity[0])
