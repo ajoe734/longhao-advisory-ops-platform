@@ -521,3 +521,52 @@ if (process.env.GITHUB_ACTIONS === "true" && process.env.UX5_SHA && process.env.
     await writeFile(join(out, "effects-aml-filing.json"), JSON.stringify({ sha, synthetic: true, effects }, null, 2));
   });
 }
+
+test("loss of the lookup response also keeps a stored receipt unconfirmed until original-key recovery", async t => {
+  const server = await fixture(t);
+  const ui = await approved(t, server);
+  server.channel.lose_response = true;
+  await ui.click("提交核准版本");
+  await ui.shows("等待外部結果");
+  server.after = call => {
+    if (call.method === "POST") {
+      server.after = undefined;
+      throw new TypeError("synthetic receipt response loss");
+    }
+  };
+  await ui.click("查原申報／回存回執");
+  await until(() => ui.text().includes("結果未知"));
+  await ui.click("重讀申報紀錄");
+  await until(() => ui.button("查原申報／回存回執"));
+  assert.equal(ui.text().includes("已取得收件回執"), false);
+  assert.ok(ui.text().includes("結果未知"));
+  await ui.click("查原申報／回存回執");
+  await ui.shows("已取得收件回執");
+  checkReplay(server, [202, 200, 200], [1, 1, 1], [0, 1, 1]);
+});
+
+test("historical reference cannot establish a receipt and a previous maker cannot review their own draft", async t => {
+  const server = await fixture(t);
+  server.identities[1].actor_id = server.identities[0].actor_id;
+  server.after = call => {
+    if (call.path !== server.url) return;
+    const item = call.result.body;
+    item.actions.push({
+      id: server.id, actor_id: server.identities[0].actor_id, action: "record_filing_reference",
+      reason_code: "合成舊引用", occurred_at: item.updated_at, note_asset_id: server.asset,
+    });
+    return Response.json(item, { headers: call.result.headers });
+  };
+  const ui = await mount(t, server);
+  assert.ok(ui.text().includes("登錄歷史申報引用"));
+  await ui.enter();
+  assert.ok(ui.text().includes("尚未建稿"));
+  assert.equal(ui.button("查原申報／回存回執"), undefined);
+  await ui.draft(content);
+  await ui.shows("第 1 版・待核決");
+  await ui.enter("reviewer");
+  assert.equal(ui.button("核准此版本"), undefined);
+  assert.equal(ui.button("退回申報稿"), undefined);
+  assert.equal(server.posts().length, 1);
+  assert.equal(server.calls.at(-1).result.submissions, 0);
+});

@@ -18,7 +18,7 @@ export function filingReader(identity: DevIdentity | null) {
 
 type Request = {
   key: string; version: number; body: FilingCommand; sent: string; actor: string;
-  revision: number; document?: string; submission?: string;
+  revision: number; document?: string; submission?: string; confirmedPending?: boolean;
 };
 
 // Owned by Screens' identity-scoped case memory. Only unresolved commands
@@ -48,7 +48,7 @@ type Read = { kind: "loading" | "denied" | "failed" | "changed" | "unknown" }
 function authority({ item, identity }: Props, history: FilingHistory) {
   const officer = identity.roles.includes("aml_officer") && item.allowed_actions.includes("add_aml_case_action");
   const reviewer = identity.roles.includes("aml_supervisor") && item.allowed_actions.includes("decide_aml_case")
-    && item.assignee_id !== identity.actor_id
+    && (item.assignee_id === null || (filingId(item.assignee_id) && item.assignee_id !== identity.actor_id))
     && history.revisions.every(row => row.document.maker_id !== identity.actor_id);
   return { officer, reviewer };
 }
@@ -159,6 +159,7 @@ export function FilingWorkbench(props: Props) {
       body, revision, document: current?.document_sha256, sent: new Date().toISOString(),
     };
     // Reserve before dispatch: unmount or a lost response must not free a key.
+    request.confirmedPending = false;
     memory.pending = request;
     sending.current = true;
     setBusy(true);
@@ -168,14 +169,16 @@ export function FilingWorkbench(props: Props) {
       if (!active.current) return;
       if (!matches(props, history, request, response, !!original)) throw new Error("Unverified filing response");
       noteVersion(response.value.version);
-      if (response.value.state === "pending") request.submission = response.value.submission_id!;
-      else delete memory.pending;
+      if (response.value.state === "pending" && response.value.submission_id) {
+        request.submission = response.value.submission_id;
+        request.confirmedPending = true;
+      } else delete memory.pending;
       refresh();
     } catch (failure) {
       if (!active.current) return;
       const problem = failure instanceof M04ApiError ? failure.problem : undefined;
       const status = problem?.status;
-      if (status === 412 && Number.isSafeInteger(problem?.current_version)) noteVersion(problem!.current_version!);
+      if (status === 412 && typeof problem?.current_version === "number") noteVersion(problem.current_version);
       if (status === 401 || status === 403 || status === 404) {
         if (!original) delete memory.pending;
         setRead({ kind: "denied" });
@@ -247,9 +250,12 @@ function FilingDetail(props: DetailProps) {
     ? { action: "submit", revision: row.revision, approval_sha256: row.approval_sha256 } : undefined;
   const editable = available && officer && (!latest?.intent || latest.receipt);
   const stale = row && (row.state === "approved" || row.state === "draft") && row.version !== item.version;
-  const hiddenReceipt = pending?.body.action === "submit" && !pending.submission;
+  // An intent ID from an earlier 202 still binds future lookups. It cannot
+  // authenticate the receipt when the lookup response itself was lost.
+  const confirmedPending = pending?.confirmedPending && rows[pending.revision - 1]?.state === "pending";
+  const hiddenReceipt = pending?.body.action === "submit" && !confirmedPending;
   return <>
-    {pending && !busy && <StatePanel kind={pending.submission ? "pending" : "unknown"}
+    {pending && !busy && <StatePanel kind={confirmedPending ? "pending" : "unknown"}
       request={pending.submission ?? `稿版 ${pending.revision}・案件版本 ${pending.version}`}
       owner="原操作人" sent={pending.sent} last="本次讀取僅核對已存紀錄"
       next="請查原申報" guidance="待核對原鍵，歷程不能證明這次請求已完成。" />}
