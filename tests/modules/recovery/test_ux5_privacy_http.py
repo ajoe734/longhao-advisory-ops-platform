@@ -107,7 +107,8 @@ class Http:
     def reject(self, who, body, status, code, **kw):
         before = self.effects()
         response = self.post(who, body, **kw)
-        assert (response.status_code, response.json()["title"]) == (status, code), response.text
+        assert response.status_code == status, response.text
+        assert response.json()["title"] == code, response.text
         assert self.effects() == before
         return response
 
@@ -171,11 +172,20 @@ def test_role_claims_and_capability_in_headers_do_not_grant_authority(http):
 @pytest.mark.parametrize("body", [
     {"action": "view"}, {"action": "case_view"}, {"action": "delete_all"}, {"action": "approve"},
     {"action": "approve", "revision": 1}, {"action": "approve", "revision": "1", "digest": "a"},
-    {"action": "lookup"}, {"action": "refresh", "operation_id": str(uuid4())}, {},
+    {"action": "approve", "revision": 1, "digest": None},
+    {"action": "lookup"}, {"action": "lookup", "operation_id": None},
+    {"action": "refresh", "operation_id": str(uuid4())}, {},
 ])
 def test_action_contract_is_closed(http, body):
     http.act("owner", "receive")
     http.reject("owner", body, 422, "PRIVACY_INPUT_INVALID")
+
+
+@pytest.mark.parametrize("field", ["revision", "digest", "operation_id"])
+def test_explicit_null_is_not_an_omitted_field(http, field):
+    http.act("owner", "receive")
+    http.reject("owner", {"action": "refresh", field: None}, 422, "PRIVACY_INPUT_INVALID")
+    assert http.act("owner", "refresh").json()["version"] == 2
 
 
 def test_preconditions_and_identifiers_are_required(http):
