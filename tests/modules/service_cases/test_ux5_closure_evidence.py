@@ -1589,3 +1589,78 @@ def test_sixth_review_invoice_only(m13, agent):
         expected_version=version, idempotency_key="invoice-resolve-001",
     ).data["state"] == "resolved"
     assert next(iter(m13["repository"].snapshot().case_resolutions.values())).follow_up_due_at
+
+
+def _reported(m13, agent, agent_two, messaging_adapter, case, key, status="delivered",
+              asset=RECEIPT_EVIDENCE, unknown=False, attempts=1):
+    sent = _send_response(m13, agent, agent_two, case, key)
+    _, attempt = _worker_send(m13, sent["id"], failure_mode="unknown" if unknown else None, max_attempts=attempts)
+    if unknown:
+        latest = m13["service"].get_service_case(agent, case["id"]).data
+        _blocked(m13, agent, latest, "response_outcome_unknown", customer_notice_evidence_id=asset)
+    m13["assets"].add(TENANT, asset)
+    assert receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": sent["id"], "provider_message_ref": attempt.provider_request_id,
+        "provider_status": status, "provider_occurred_at": wire_time(m13["clock"]()), "provider_receipt_asset_id": asset,
+    }, idempotency_key=f"receipt-{key}").data["status"] == "accepted"
+    draft = m13["repository"].snapshot().response_drafts[TENANT, sent["draft_id"]]
+    return m13["service"].get_service_case(agent, case["id"]).data, draft.content_asset_id
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_sixth_review_matched_receipt(m13, agent, agent_two, messaging_adapter, attempts):
+    service = m13["service"]
+    case = create_case(service, agent, "original-receipt-case").data
+    case, _ = _reported(m13, agent, agent_two, messaging_adapter, case, "matched", unknown=True, attempts=attempts)
+    assert service.resolve_service_case(
+        agent, case["id"], _resolve_body(customer_notice_evidence_id=RECEIPT_EVIDENCE),
+        expected_version=case["version"], idempotency_key="original-receipt-resolve",
+    ).data["state"] == "resolved"
+
+
+def test_sixth_review_wrong_dispatch(m13, agent, agent_two, messaging_adapter):
+    case = create_case(m13["service"], agent, "wrong-dispatch-case").data
+    case, _ = _reported(m13, agent, agent_two, messaging_adapter, case, "first-delivered")
+    m13["clock"].advance(60)
+    other = str(uuid4())
+    case, draft = _reported(m13, agent, agent_two, messaging_adapter, case, "second-sent", "sent", other)
+    for asset in (draft, other):
+        _blocked(m13, agent, case, "customer_no_response_unsupported",
+                 customer_notice_evidence_id=asset, resolution_code="customer_no_response")
+
+
+@pytest.mark.parametrize("problem", ["blank", "agreement", "old_delivery", "self_report"])
+def test_sixth_review_notice_claim(m13, agent, agent_two, messaging_adapter, problem):
+    service = m13["service"]
+    case = create_case(service, agent, "notice-claim-case").data
+    if problem == "self_report":
+        service.add_case_interaction(agent, case["id"], {
+            "channel": "email", "direction": "outbound", "occurred_at": wire_time(NOW),
+            "content_asset_id": CONTEXT_EVIDENCE, "summary": "尚未聯繫，正在核對",
+        }, expected_version=case["version"], idempotency_key="self-report-001")
+        case = service.get_service_case(agent, case["id"]).data
+        _blocked(m13, agent, case, "customer_notice_mismatch", customer_notice_evidence_id=CONTEXT_EVIDENCE)
+    if problem == "old_delivery":
+        case, _ = _reported(m13, agent, agent_two, messaging_adapter, case, "old-delivered")
+        version = _log_outbound_notice(m13, agent, case["id"], case["version"], "old-notice", asset=REOPEN_EVIDENCE)
+        done = service.resolve_service_case(agent, case["id"], _resolve_body(customer_notice_evidence_id=REOPEN_EVIDENCE),
+                                            expected_version=version, idempotency_key="old-resolution").data
+        case = service.reopen_service_case(agent, case["id"], {"reason_code": "same_problem_recurred"},
+                                           expected_version=done["version"], idempotency_key="same-time-reopen").data
+        m13["clock"].advance(60)
+    _log_outbound_notice(m13, agent, case["id"], case["version"], "claim-notice")
+    case = service.get_service_case(agent, case["id"]).data
+    if problem == "agreement":
+        service.add_case_interaction(agent, case["id"], {
+            "channel": "email", "direction": "inbound", "occurred_at": wire_time(NOW),
+            "content_asset_id": INTERACTION_CONTENT_ASSET, "summary": "我同意這個處置，已恢復登入，謝謝",
+        }, expected_version=case["version"], idempotency_key="agreement-reply")
+        case = service.get_service_case(agent, case["id"]).data
+        _blocked(m13, agent, case, "customer_rejected_unsupported", resolution_code="customer_rejected")
+    if problem == "blank":
+        _blocked(m13, agent, case, "validation_failed", resolution_summary="  \n ")
+    if problem == "old_delivery":
+        _blocked(m13, agent, case, "customer_no_response_unsupported", resolution_code="customer_no_response")
+        _blocked(m13, agent, case, "customer_notice_mismatch", customer_notice_evidence_id=RECEIPT_EVIDENCE)
+    assert service.resolve_service_case(agent, case["id"], _resolve_body(), expected_version=case["version"],
+                                        idempotency_key="confirmed-notice").data["state"] == "resolved"
