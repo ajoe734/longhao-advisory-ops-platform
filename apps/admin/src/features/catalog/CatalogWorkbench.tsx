@@ -1,11 +1,48 @@
 import { useEffect, useRef, useState } from "react";
+import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
 import { formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, reviewLabel } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
-import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
+import type { ListingState, PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
 
 type ReviewStatus =
   | { kind: "pending" }
   | { kind: "unconfirmed"; version: number; action: ReviewAction };
+
+type ReviewChoice = {
+  records: PortfolioCatalogRecord[];
+  record: PortfolioCatalogRecord;
+  binding: string;
+  action: ReviewAction;
+  trigger: HTMLButtonElement;
+  sequence: number;
+};
+
+// Only recognize values in the catalog contract. Eligibility still comes from allowed_actions.
+const listingStates = new Set<ListingState>([
+  "pending_product", "pending_research", "pending_compliance", "approved", "changes_requested", "paused", "quarantined",
+]);
+const supportedActions = new Set<ReviewAction>([
+  "product_verified", "research_verified", "compliance_approved", "request_changes", "pause",
+]);
+
+// Capture values, not just object references. The same row may change before a click.
+function reviewBinding(row: PortfolioCatalogRecord) {
+  if (![row.tenant_id, row.id, row.portfolio_ref, row.portfolio_name, row.description_version,
+      row.risk_disclosure_version].every(value => typeof value === "string" && value.trim()) ||
+      ![row.version, row.snapshot_version].every(value => Number.isSafeInteger(value) && value > 0) ||
+      typeof row.source_snapshot_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.source_snapshot_sha256) ||
+      !listingStates.has(row.listing_state) || !Array.isArray(row.allowed_actions)) return;
+  return JSON.stringify([row.tenant_id, row.id, row.portfolio_ref, row.portfolio_name, row.version,
+    row.snapshot_version, row.source_snapshot_sha256, row.description_version, row.risk_disclosure_version,
+    row.listing_state, row.published_listing_version, row.allowed_actions]);
+}
+
+function currentReview(state: ViewState<PortfolioCatalogRecord[]>, choice: ReviewChoice) {
+  if (state.kind !== "ready" || state.value !== choice.records) return;
+  const row = state.value.find(item => item.id === choice.record.id && item.tenant_id === choice.record.tenant_id);
+  if (row === choice.record && reviewBinding(row) === choice.binding &&
+      supportedActions.has(choice.action) && row.allowed_actions.includes(choice.action)) return row;
+}
 
 export function CatalogWorkbench({ state, onReview, onReload }: {
   state: ViewState<PortfolioCatalogRecord[]>;
@@ -16,40 +53,61 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
   const reviews = useRef(new Map<string, ReviewStatus>());
   const [statuses, setStatuses] = useState<ReadonlyMap<string, ReviewStatus>>(() => new Map());
   const [picked, setPicked] = useState<{ records: PortfolioCatalogRecord[]; id: string } | null>(null);
+  const [choice, setChoice] = useState<ReviewChoice | null>(null);
+  const sequence = useRef(0);
   useEffect(() => {
     const active = reviews.current;
     return () => active.clear();
   }, []);
 
-  function reviewActions(record: PortfolioCatalogRecord) {
+  function dismiss() {
+    // Invalidate the old button synchronously, even before React commits a new view.
+    sequence.current++;
+    setChoice(null);
+  }
+
+  async function confirm(choice: ReviewChoice) {
+    if (sequence.current !== choice.sequence) return;
+    dismiss();
+    const record = currentReview(state, choice);
+    if (!record) return;
+    const key = `${record.tenant_id}:${record.id}`;
+    const active = reviews.current;
+    if (active.get(key)?.kind === "pending") return;
+    active.set(key, { kind: "pending" });
+    setStatuses(new Map(active));
+    let failure: ReviewStatus | undefined;
+    try {
+      await onReview(record, choice.action);
+    } catch {
+      // The screen handles API errors. An unexpected rejection cannot confirm a decision.
+      failure = { kind: "unconfirmed", version: record.version, action: choice.action };
+    } finally {
+      if (active.delete(key)) {
+        if (failure) active.set(key, failure);
+        setStatuses(new Map(active));
+      }
+    }
+  }
+
+  function reviewActions(record: PortfolioCatalogRecord, records: PortfolioCatalogRecord[]) {
     const key = `${record.tenant_id}:${record.id}`;
     const status = statuses.get(key);
     const pending = status?.kind === "pending";
-
-    async function submit(action: ReviewAction) {
-      const active = reviews.current;
-      if (active.get(key)?.kind === "pending" || !record.allowed_actions.includes(action)) return;
-      active.set(key, { kind: "pending" });
-      setStatuses(new Map(active));
-      let failure: ReviewStatus | undefined;
-      try {
-        await onReview(record, action);
-      } catch {
-        // The screen handles API errors. An unexpected rejection cannot confirm a decision.
-        failure = { kind: "unconfirmed", version: record.version, action };
-      } finally {
-        if (active.delete(key)) {
-          if (failure) active.set(key, failure);
-          setStatuses(new Map(active));
-        }
-      }
-    }
+    const actions = Array.isArray(record.allowed_actions) ? record.allowed_actions : [];
+    const binding = actions.length ? reviewBinding(record) : undefined;
 
     return <div className="catalog-actions">
-      {record.allowed_actions.map(action => <button key={action} type="button" disabled={pending}
-        onClick={() => submit(action)}>{reviewLabel(action)}</button>)}
-      {pending && record.allowed_actions.length > 0 && <span role="status">審查處理中…</span>}
-      {status?.kind === "unconfirmed" && status.version === record.version && record.allowed_actions.includes(status.action) &&
+      {actions.map(action => <button key={action} type="button" disabled={pending || !binding || !supportedActions.has(action)}
+        aria-pressed={choice?.record === record && choice.action === action}
+        onClick={event => {
+          if (!binding || reviews.current.get(key)?.kind === "pending") return;
+          if (picked && picked.id !== record.id) setPicked(null);
+          setChoice({ records, record, binding, action, trigger: event.currentTarget, sequence: ++sequence.current });
+        }}>{reviewLabel(action)}</button>)}
+      {!binding && actions.length > 0 && <span role="alert">審查版本資料不完整，請重新載入核對。</span>}
+      {pending && actions.length > 0 && <span role="status">審查處理中…</span>}
+      {status?.kind === "unconfirmed" && status.version === record.version && actions.includes(status.action) &&
         <span role="alert">無法確認審查結果，請重新載入核對。</span>}
     </div>;
   }
@@ -57,6 +115,8 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
   const selected = state.kind === "ready" && picked?.records === state.value
     ? state.value.find(row => row.id === picked.id) : undefined;
   if (picked && !selected) setPicked(null);
+  const reviewing = choice && currentReview(state, choice);
+  if (choice && !reviewing) setChoice(null);
 
   if (state.kind === "loading") return <p role="status">載入模型 Portfolio 型錄中…</p>;
   if (state.kind === "empty") return <section className="panel"><h3>尚無可檢視型錄</h3><p>{state.message}</p><button onClick={onReload}>重新載入</button></section>;
@@ -73,11 +133,13 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
   return <section aria-labelledby="portfolio-catalog-title" className="workbench catalog-workbench">
     <header className="catalog-header">
       <div><p className="eyebrow">UX4-02 · Pantheon adapter</p><h1 id="portfolio-catalog-title">模型 Portfolio Catalog</h1></div>
-      <button onClick={onReload}>重新載入</button>
+      <button onClick={() => { dismiss(); onReload(); }}>重新載入</button>
     </header>
     <p className="catalog-boundary">僅保存 Pantheon 來源快照與上架審查；本系統不能修改交易、不能將投資公司 Pool 視為會員資產，也沒有代客下單按鈕。</p>
     <SourceRevisionComparison records={state.value} />
     {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)} />}
+    {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
+      onCancel={() => { dismiss(); choice.trigger.focus(); }} onConfirm={() => confirm(choice)} />}
     <div className="catalog-table-scroll"><table className="data">
       <caption>法人、Pool、Agent、Portfolio、風險／績效及上架狀態</caption>
       <thead><tr><th scope="col">Portfolio</th><th scope="col">Agent／Pool 法人</th><th scope="col">風險／績效來源時間</th><th scope="col">狀態</th><th scope="col">快照／目前上架版本</th><th scope="col">詳情</th><th scope="col">操作</th></tr></thead>
@@ -90,8 +152,11 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
             : record.integrity_codes.length > 0 && <small className="catalog-danger">{record.integrity_codes.join("、")}</small>}</td>
         <td>{record.snapshot_version ? `v${record.snapshot_version}` : "版本缺漏"}／{publishedVersion(record.published_listing_version)}</td>
         <td><button type="button" aria-pressed={selected?.id === record.id}
-          onClick={() => setPicked(selected?.id === record.id ? null : { records: state.value, id: record.id })}>核對詳情</button></td>
-        <td>{reviewActions(record)}</td>
+          onClick={() => {
+            dismiss();
+            setPicked(selected?.id === record.id ? null : { records: state.value, id: record.id });
+          }}>核對詳情</button></td>
+        <td>{reviewActions(record, state.value)}</td>
       </tr>)}</tbody>
     </table></div>
   </section>;
