@@ -474,3 +474,28 @@ def test_failure_and_replay_leave_existing_application_and_business_records_unto
     assert service.execute(ACCEPT, adapter).response["status"] == "accepted"
     assert service.execute(ACCEPT, adapter).replayed
     assert records() == before
+
+
+@pytest.mark.parametrize("change", [{"correlation_id": "untrusted text"}, {"causation_id": "untrusted text"}])
+def test_only_uuid_trace_references_can_reach_audit_and_outbox(change, service, path):
+    denied(422, service.execute, replace(CREATE, **change), SALES)
+    assert counts(path) == (0, 0, 0, 0, 0)
+
+
+def test_invalid_history_version_is_a_client_error(service, draft):
+    for version in (False, 0, 2**64):
+        denied(422, service.get, SALES, QUOTE, version=version)
+
+
+def test_simultaneous_same_key_replays_original_event_once(path, sources):
+    barrier = Barrier(2)
+
+    def create(_):
+        handler = open_commands(path, sources)
+        barrier.wait(timeout=5)
+        return handler.execute(CREATE, SALES)
+
+    with ThreadPoolExecutor(2) as pool:
+        first, second = sorted(pool.map(create, range(2)), key=lambda result: result.replayed)
+    assert not first.replayed and second == replace(first, replayed=True)
+    assert counts(path) == (1, 1, 1, 1, 1)
