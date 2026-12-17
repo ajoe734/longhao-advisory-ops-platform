@@ -160,6 +160,9 @@ with TemporaryDirectory() as tmp:
                 p.evaluate()
             if args.get("grant"):
                 case.grant(case.owner, args["grant"])
+            if args.get("other_check"):
+                case.grant(h.auth._principals["other"], "check_exit")
+                h.act(CHECK, "exiting", who="other")
             if args.get("revoke"):
                 p.grants.discard((case.owner, case.uid, args["revoke"]))
             if args.get("expire"):
@@ -198,6 +201,7 @@ async function scenario(t, start = "new", project = true) {
   const replies = [], posts = [];
   const app = await mount(t, async request => {
     if (request.method === "POST") posts.push(request);
+    transport.before?.(request);
     const response = await fixture({ request, project: transport.project });
     replies.push(structuredClone(response));
     const result = await transport.after(request, response);
@@ -677,4 +681,46 @@ test("renewal exit verifies both historical revisions and only checks the remain
   assert.equal(new Set(obligations.map(o => o.evidence_id)).size, 4);
   const access = obligations.filter(o => o.kind === "access");
   assert.deepEqual((await fixture()).lookups, [...obligations, ...access].map(o => o.operation_id));
+});
+
+test("uncommitted exit check replay gets 412 after another actor advances the case and requires comparison", async t => {
+  const ui = await scenario(t, "exiting");
+  await ui.query();
+  await ui.detail("退出查證中 · v3");
+  const initial = await fixture();
+  ui.transport.before = request => {
+    if (request.method === "POST") throw new Error("connection lost before delivery");
+  };
+  await ui.click("查證未完成項目");
+  await ui.unknown();
+  ui.transport.before = undefined;
+  assert.deepEqual(await fixture(), initial);
+  assert.equal(ui.button("以原鍵核對操作回執"), undefined);
+
+  const advanced = await fixture({ other_check: true });
+  assert.equal(advanced.version, 4);
+  await ui.click("查詢原筆");
+  await ui.detail("退出查證中 · v4");
+  assert.ok(ui.find("[data-state=unknown]"));
+  assert.equal(ui.button("查證未完成項目"), undefined);
+  await ui.click("以原鍵核對操作回執");
+  await until(() => ui.find("[data-state=changed], [data-state=failed]"));
+  const conflict = ui.replies[2];
+  assert.equal(conflict.status, 412);
+  assert.equal(conflict.data.code, "STALE_AGGREGATE_VERSION");
+  assert.deepEqual(ui.posts, [ui.posts[0], ui.posts[0]]);
+  assert.equal(ui.posts[0].etag, '"3"');
+  assert.deepEqual([...ui.document.querySelectorAll(".workbench [data-state]")].map(el => el.dataset.state), ["changed"]);
+  assert.match(ui.find("[data-state=changed]").textContent, /您看的版本 v3.*目前版本 v4/);
+  assert.equal(ui.button("以原鍵核對操作回執"), undefined);
+  assert.equal(ui.button("確認目前版本"), undefined);
+  await ui.click("比較差異");
+  await until(() => ui.button("確認目前版本"));
+  assert.match(ui.find("[data-state=changed]").textContent, /原操作 · 查證未完成項目.*目前 · 退出查證中/);
+  assert.equal(ui.button("查證未完成項目"), undefined);
+  await ui.click("確認目前版本");
+  await until(() => ui.button("查證未完成項目"));
+  assert.equal(ui.find("[data-state=changed]"), null);
+  assert.deepEqual(ui.requests.map(r => r.method), ["GET", "POST", "GET", "POST", "GET"]);
+  assert.deepEqual(await fixture(), advanced);
 });

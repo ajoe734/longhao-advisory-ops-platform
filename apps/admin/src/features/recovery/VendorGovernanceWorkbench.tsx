@@ -211,7 +211,7 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
       return;
     } catch (error) {
       if (signal.aborted) return;
-      if (!waiting && error instanceof RecoveryProblem && error.status === 412) {
+      if (error instanceof RecoveryProblem && error.status === 412) {
         attempt.conflict = explain(error) + (error.correlation ? " 追蹤碼 " + error.correlation : "");
         await load(signal);
         return;
