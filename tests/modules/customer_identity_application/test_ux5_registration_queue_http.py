@@ -65,7 +65,9 @@ def queue(m01, operator, monkeypatch):
 
     def read(params=None, *, headers=None, problem=None):
         correlation = str(uuid4())
-        request_headers = {"Authorization": SESSION, "X-Correlation-Id": correlation, **(headers or {})}
+        request_headers = {"X-Correlation-Id": correlation, **(headers or {})}
+        if SESSION in sessions:
+            request_headers["Authorization"] = SESSION
         before = repo.snapshot()
         response = client.get(URL, headers=request_headers, params=params)
         after = repo.snapshot()
@@ -166,3 +168,109 @@ def test_only_operator_can_see_or_filter_corrections(m01, operator, queue, role)
     for flag in ("true", "false"):
         read({"has_open_correction": flag}, problem=(403, "forbidden"))
     read({"cursor": cursor}, problem=(422, "validation_failed"))
+
+
+@pytest.mark.parametrize("field,invalid", [
+    ("state", ["", "approved", "submitted", "Validated", " validated"]),
+    ("customer_id", ["", "invalid", FIRST.replace("-", ""), "{" + FIRST + "}"]),
+    ("has_open_correction", ["", "0", "1", "False", "TRUE", " false", "yes", "null"]),
+    ("cursor", ["", "偽造", "x" * 1025]),
+    ("limit", ["", "0", "01", "201", "-1", "+1", " 1", "1.0", "1_0", "１", "9" * 5000]),
+])
+def test_invalid_query_values_do_not_widen_results(m01, queue, field, invalid):
+    read, _ = queue
+    receive(m01, FIRST)
+    for value in invalid:
+        problem = read({field: value}, problem=(422, "validation_failed"))
+        assert [e["field"] for e in problem["field_errors"]] == [field]
+
+
+def test_unknown_or_repeated_parameters_are_not_discarded(m01, queue):
+    read, _ = queue
+    customer = receive(m01, FIRST)["customer_id"]
+    receive(m01, SECOND)
+    for field in ("as_of", "sort", "state_filter", "actor_id", "roles", "tenant_id", "expected_version"):
+        problem = read({field: OTHER_TENANT}, problem=(422, "validation_failed"))
+        assert OTHER_TENANT not in str(problem)
+    cursor = read({"limit": "1"})["next_cursor"]
+    for field, value in [
+        ("state", "validated"), ("customer_id", customer), ("has_open_correction", "false"),
+        ("cursor", cursor), ("limit", "1"),
+    ]:
+        problem = read([(field, "invalid"), (field, value)], problem=(422, "validation_failed"))
+        assert problem["field_errors"][0]["field"] == field
+
+
+def test_controller_rejects_non_wire_values_without_coercion(m01, operator):
+    controller = M01Controller(m01["service"])
+    before = m01["repository"].snapshot()
+    for name, value in [
+        ("limit", True), ("limit", 1.5), ("has_open_correction", 0), ("has_open_correction", False),
+        ("state", None), ("customer_id", uuid4()), ("cursor", None),
+    ]:
+        result = controller.handle(OPERATION, operator, query={name: value})
+        assert result.status == 422 and result.body["field_errors"][0]["field"] == name
+    assert m01["repository"].snapshot() == before
+
+
+def test_signed_pages_bind_filters_and_verified_identity(m01, operator, queue):
+    read, sessions = queue
+    customer = receive(m01, SECOND)["customer_id"]
+    receive(m01, FIRST)
+    receive(m01, THIRD, proof=PROOF_C)
+    filters = {"customer_id": customer, "state": "validated", "has_open_correction": "false"}
+    first = read({**filters, "limit": "1"})
+    assert [row["id"] for row in first["items"]] == [FIRST]
+    cursor = first["next_cursor"]
+    tampered = cursor[:-1] + ("0" if cursor[-1] != "0" else "1")
+    continuation = {**filters, "cursor": cursor}
+    for change in (
+        {"cursor": tampered}, {"state": "sync_failed"}, {"customer_id": str(uuid4())},
+        {"has_open_correction": "true"},
+    ):
+        problem = read({**continuation, **change}, problem=(422, "validation_failed"))
+        assert problem["field_errors"][0]["field"] == "cursor"
+    for actor in (
+        replace(operator, tenant_id=OTHER_TENANT), replace(operator, actor_id=str(uuid4())),
+        replace(operator, purpose="another-purpose"),
+    ):
+        sessions[SESSION] = actor
+        read(continuation, problem=(422, "validation_failed"))
+    sessions[SESSION] = operator
+    m01["clock"].advance(5)
+    last = read({**continuation, "limit": "200"})
+    assert [row["id"] for row in last["items"]] == [SECOND]
+    assert last["as_of"] == first["as_of"] and last["next_cursor"] is None
+
+
+@pytest.mark.parametrize("changed", [FIRST, SECOND])
+def test_same_time_revision_requires_restart_without_new_work(m01, queue, changed):
+    read, _ = queue
+    receive(m01, FIRST)
+    receive(m01, SECOND)
+    first = read({"limit": "1"})
+    updated = receive(m01, changed, 2)
+    assert updated["created_at"] == first["as_of"]
+    read({"cursor": first["next_cursor"]}, problem=(409, "registration_list_changed"))
+    refreshed = read()
+    assert [(r["id"], r["version"]) for r in refreshed["items"]] == [
+        (rid, 2 if rid == changed else 1) for rid in (FIRST, SECOND)
+    ]
+
+
+@pytest.mark.parametrize("corruption", ["dangling", "wrong_tenant"])
+def test_broken_latest_index_never_falls_back_or_returns_empty(m01, queue, corruption):
+    read, _ = queue
+    receive(m01, FIRST)
+    receive(m01, FIRST, 2)
+    foreign = receive(m01, FIRST, 2, tenant=OTHER_TENANT, state="sync_failed")
+    repo = m01["repository"]
+    store = repo.snapshot()
+    if corruption == "dangling":
+        del store.registrations[TENANT, FIRST, 2]
+    else:
+        store.registrations[TENANT, FIRST, 2] = store.registrations[OTHER_TENANT, FIRST, 2]
+    repo.replace_for_test(store)
+    for params in ({}, {"state": "unsubmitted"}):
+        error = read(params, problem=(503, "dependency_unavailable"))
+        assert foreign["event_id"] not in str(error) and foreign["customer_id"] not in str(error)
