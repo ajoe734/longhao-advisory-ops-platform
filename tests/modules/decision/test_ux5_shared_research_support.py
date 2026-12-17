@@ -28,7 +28,7 @@ Scope note:
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -127,7 +127,7 @@ class CustomResearchSeeder(Seeder):
         world,
         *,
         support_payload: dict | str | None = None,
-        extra_support_payload: dict | None = None,
+        extra_support_payload: dict | str | None = None,
         report_type: str = "initial",
         recommendation_action: str = "entry",
         report_valid_until_offset: timedelta = timedelta(days=30),
@@ -150,7 +150,11 @@ class CustomResearchSeeder(Seeder):
             if self.extra_support_payload is not None:
                 extra = super().asset(
                     f"{label} duplicate",
-                    content=json.dumps(self.extra_support_payload, ensure_ascii=False, sort_keys=True),
+                    content=(
+                        self.extra_support_payload
+                        if isinstance(self.extra_support_payload, str)
+                        else json.dumps(self.extra_support_payload, ensure_ascii=False, sort_keys=True)
+                    ),
                 )
                 self._extra_asset_id = extra.asset_id
         return super().asset(label, **kwargs)
@@ -958,3 +962,137 @@ def test_link_research_auth_expected_version_idempotency_and_outbox_rollback(pla
     assert replayed.status_code == 200
     assert replayed.headers["idempotency-replayed"] == "true"
     assert replayed.json() == linked.json()
+
+
+def test_malformed_support_scope_fails_closed_even_with_valid_sibling(platform):
+    client, world = platform
+    now = utc_now()
+    valid_payload = _support_payload(now, direction="long", supported_decision_types=["entry", "increase"])
+    malformed_sibling = '{"kind": "shared_research_support_scope", "instrument": {"market": "TWSE", "instrument_code": "2330"}'
+    report = publish_research(
+        CustomResearchSeeder(client, world, support_payload=valid_payload, extra_support_payload=malformed_sibling),
+        instrument="2330",
+    )
+    opened = _open_decision_case(client, "model", instrument="2330", decision_type="increase")
+    assert opened.json()["formal_research"] == []
+    _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
+
+
+def test_multi_instrument_report_requires_target_recommendation_publication(platform):
+    client, world = platform
+    now = utc_now()
+    support_payload = _support_payload(now, direction="long", supported_decision_types=["entry", "increase"])
+    report = publish_research(CustomResearchSeeder(client, world, support_payload=support_payload), instrument="2330")
+
+    from modules.publication.ports import FrozenAudience
+
+    rec_2330_id = report["recommendation_version_id"]
+    pub_2330_id = report["publication_id"]
+    rec_2317_id = str(uuid4())
+    series_2317_id = str(uuid4())
+    pub_2317_id = str(uuid4())
+    snap_2317_id = str(uuid4())
+    rec_ids = [rec_2317_id, rec_2330_id]
+    sorted_rec_ids = sorted(set(rec_ids))
+
+    def add_other_instrument_in_m07(state):
+        rep = state.reports[(world.tenant_id, report["report_id"])]
+        rep.instrument_refs = [
+            *rep.instrument_refs,
+            {"market": "TWSE", "instrument_code": "2317", "instrument_type": "equity"},
+        ]
+        ver = state.versions[(world.tenant_id, report["report_version_id"])]
+        ver.recommendation_version_ids = rec_ids
+        ver.bundle_manifest["recommendation_version_ids"] = sorted_rec_ids
+        new_manifest_sha = canonical_hash(ver.bundle_manifest)
+        ver.bundle_manifest_sha256 = new_manifest_sha
+        sig = state.signatures[(world.tenant_id, ver.signature_id)]
+        sig.bundle_sha256 = new_manifest_sha
+
+    world.modules["M07"].repository.atomic(add_other_instrument_in_m07)
+    new_manifest_sha = world.modules["M07"].repository.snapshot().versions[
+        (world.tenant_id, report["report_version_id"])
+    ].bundle_manifest_sha256
+
+    saved_pub_2330 = []
+
+    def publish_only_2317_in_m08(state):
+        vr = state.verified_reports[(world.tenant_id, report["report_version_id"])]
+        vr.bundle_manifest_sha256 = new_manifest_sha
+
+        ser_2330 = state.series[(world.tenant_id, report["series_id"])]
+        ser_2317 = replace(
+            ser_2330,
+            id=series_2317_id,
+            instrument_ref={"market": "TWSE", "instrument_code": "2317", "instrument_type": "equity"},
+            series_code=f"TWSE-2317-{series_2317_id[:8]}",
+            latest_version_id=rec_2317_id,
+        )
+        state.series[(world.tenant_id, series_2317_id)] = ser_2317
+        state.series_by_code[(world.tenant_id, ser_2317.series_code)] = series_2317_id
+
+        rec_2330 = state.versions[(world.tenant_id, rec_2330_id)]
+        rec_2317 = replace(rec_2330, id=rec_2317_id, series_id=series_2317_id)
+        state.versions[(world.tenant_id, rec_2317_id)] = rec_2317
+
+        pub_2330 = state.publications.pop((world.tenant_id, pub_2330_id))
+        state.publications_by_version.pop((world.tenant_id, rec_2330_id), None)
+        saved_pub_2330.append(pub_2330)
+
+        snap_2330 = state.snapshots[(world.tenant_id, pub_2330.audience_snapshot_id)]
+        policy_sha = world.modules["M07"].repository.snapshot().versions[
+            (world.tenant_id, report["report_version_id"])
+        ].audience_policy["audience_policy_sha256"]
+        snap_sha = canonical_hash(asdict(FrozenAudience("research", "", policy_sha, snap_2330.candidates)))
+        snap_2317 = replace(
+            snap_2330,
+            id=snap_2317_id,
+            publication_id=pub_2317_id,
+            snapshot_sha256=snap_sha,
+        )
+        state.snapshots[(world.tenant_id, snap_2317_id)] = snap_2317
+
+        pub_2317 = replace(
+            pub_2330,
+            id=pub_2317_id,
+            recommendation_version_id=rec_2317_id,
+            recommendation_version_ids=sorted_rec_ids,
+            bundle_manifest_sha256=new_manifest_sha,
+            audience_snapshot_id=snap_2317_id,
+            published_at=pub_2330.published_at + timedelta(seconds=10),
+            audience={**pub_2330.audience, "snapshot_sha256": snap_sha},
+        )
+        state.publications[(world.tenant_id, pub_2317_id)] = pub_2317
+        state.publications_by_version[(world.tenant_id, rec_2317_id)] = pub_2317_id
+
+    world.modules["M08"].repository.atomic(publish_only_2317_in_m08)
+
+    opened = _open_decision_case(client, "model", instrument="2330", decision_type="increase")
+    assert opened.json()["formal_research"] == []
+    _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
+
+    # Once 2330's own recommendation is also actively published with the updated manifest,
+    # find_shared/link_research binds to 2330's publication rather than 2317's.
+    def restore_2330_pub(state):
+        pub_2330 = saved_pub_2330[0]
+        updated_2330 = replace(
+            pub_2330,
+            recommendation_version_ids=sorted_rec_ids,
+            bundle_manifest_sha256=new_manifest_sha,
+        )
+        state.publications[(world.tenant_id, pub_2330_id)] = updated_2330
+        state.publications_by_version[(world.tenant_id, rec_2330_id)] = pub_2330_id
+
+    world.modules["M08"].repository.atomic(restore_2330_pub)
+    refreshed = client.get(f"{CASES}/{opened.json()['id']}", headers=identity("research-supervisor"))
+    assert len(refreshed.json()["formal_research"]) == 1
+    assert refreshed.json()["formal_research"][0]["publication_id"] == pub_2330_id
+    linked = action(
+        client,
+        refreshed,
+        "link_research",
+        actor="research-supervisor",
+        report_version_id=report["report_version_id"],
+    )
+    assert linked.status_code == 200
+    assert linked.json()["linked_research"]["publication_id"] == pub_2330_id

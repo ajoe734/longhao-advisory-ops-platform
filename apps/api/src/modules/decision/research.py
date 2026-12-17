@@ -134,6 +134,8 @@ def _extract_support_scope(evidence_assets: list[Any], target: dict[str, Any]) -
         try:
             doc = json.loads(text)
         except ValueError:
+            if SUPPORT_SCOPE_KIND in text:
+                return None
             continue
         if not isinstance(doc, dict) or doc.get("kind") != SUPPORT_SCOPE_KIND:
             continue
@@ -432,37 +434,6 @@ class SyntheticResearch:
             ):
                 continue
 
-            active_publication = None
-            for rec_id in version.recommendation_version_ids:
-                pub_id = m08["pubs_by_rec"].get((tenant, rec_id))
-                pub = m08["pubs_by_id"].get(pub_id)
-                if (
-                    pub is None
-                    or pub.state != "published"
-                    or pub.published_at is None
-                    or not (version.signed_at <= verified.verified_at <= pub.published_at <= now < pub.valid_until)
-                    or (pub.tenant_id, pub.id, pub.recommendation_version_id) != (tenant, pub_id, rec_id)
-                    or (pub.report_version_id, pub.signature_id) != (version.id, version.signature_id)
-                    or pub.bundle_manifest_sha256 != version.bundle_manifest_sha256
-                    or rec_id not in pub.recommendation_version_ids
-                    or not isinstance(pub.audience, dict)
-                ):
-                    continue
-                snapshot = m08["snapshots"].get(pub.audience_snapshot_id)
-                if snapshot is None or (snapshot.tenant_id, snapshot.id, snapshot.publication_id) != (tenant, pub.audience_snapshot_id, pub.id):
-                    continue
-                frozen = FrozenAudience(
-                    pub.audience.get("kind", ""),
-                    pub.audience.get("portfolio_ref", ""),
-                    version.audience_policy["audience_policy_sha256"],
-                    snapshot.candidates,
-                )
-                if canonical_hash(asdict(frozen)) == snapshot.snapshot_sha256 == pub.audience.get("snapshot_sha256"):
-                    active_publication = pub
-                    break
-            if active_publication is None:
-                continue
-
             target_recs: list[Any] = []
             recs_ok = True
             for rec_id in version.recommendation_version_ids:
@@ -485,6 +456,41 @@ class SyntheticResearch:
                     target_recs.append(rec)
             if not recs_ok or not target_recs:
                 continue
+
+            target_pubs: list[Any] = []
+            for rec in target_recs:
+                pub_id = m08["pubs_by_rec"].get((tenant, rec.id))
+                pub = m08["pubs_by_id"].get(pub_id)
+                if (
+                    pub is None
+                    or pub.state != "published"
+                    or pub.published_at is None
+                    or not (version.signed_at <= verified.verified_at <= pub.published_at <= now < pub.valid_until)
+                    or (pub.tenant_id, pub.id, pub.recommendation_version_id) != (tenant, pub_id, rec.id)
+                    or (pub.report_version_id, pub.signature_id) != (version.id, version.signature_id)
+                    or pub.bundle_manifest_sha256 != version.bundle_manifest_sha256
+                    or rec.id not in pub.recommendation_version_ids
+                    or not isinstance(pub.audience, dict)
+                ):
+                    target_pubs = []
+                    break
+                snapshot = m08["snapshots"].get(pub.audience_snapshot_id)
+                if snapshot is None or (snapshot.tenant_id, snapshot.id, snapshot.publication_id) != (tenant, pub.audience_snapshot_id, pub.id):
+                    target_pubs = []
+                    break
+                frozen = FrozenAudience(
+                    pub.audience.get("kind", ""),
+                    pub.audience.get("portfolio_ref", ""),
+                    version.audience_policy["audience_policy_sha256"],
+                    snapshot.candidates,
+                )
+                if not (canonical_hash(asdict(frozen)) == snapshot.snapshot_sha256 == pub.audience.get("snapshot_sha256")):
+                    target_pubs = []
+                    break
+                target_pubs.append(pub)
+            if not target_pubs:
+                continue
+            active_publication = max(target_pubs, key=lambda pub: (wire_time(pub.published_at), pub.id))
 
             source = m05_candidates.get(version.source_candidate_id)
             if (
