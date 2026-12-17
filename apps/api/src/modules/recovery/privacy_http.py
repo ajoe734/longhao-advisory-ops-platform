@@ -62,11 +62,11 @@ def _headers(request: Request) -> tuple[int, str]:
 
 def _payload(body: ActionInput) -> dict:
     expected = {"approve": ("revision", "digest"), "lookup": ("operation_id",)}.get(body.action, ())
-    given = {k: v for k, v in body.model_dump().items() if k != "action" and v is not None}
-    # Required fields must be present; the core re-validates types and values.
-    if set(given) != set(expected):
+    # Preserve explicit nulls until validation so they cannot become a different command.
+    payload = body.model_dump(exclude_unset=True)
+    if payload.keys() != {"action", *expected} or None in payload.values():
         raise PlatformError(422, "PRIVACY_INPUT_INVALID", "操作欄位不符合契約。")
-    return {"action": body.action, **given}
+    return payload
 
 
 def create_privacy_router(authenticator: Authenticator, privacy: PrivacyRequests) -> APIRouter:
