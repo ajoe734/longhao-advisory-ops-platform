@@ -158,6 +158,8 @@ test("other tenant, wrong source, partial or expired evidence never discloses re
     { active_services: { count: 0, items: known().active_services.items } },
     { pending_applications: { count: 1, items: [{ id: "not-a-reference", version: 1 }] } },
     { pending_applications: null }, { status: "unknown", reason: "expired" },
+    { pending_decisions: ["unknown_action"] }, { pending_decisions: [] },
+    { association_snapshot: { ...source, observed_at: "2026-02-30T12:00:00.000000Z" } },
   ];
   for (const patch of patches) {
     result = { ...known(), ...patch };
