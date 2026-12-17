@@ -87,7 +87,10 @@ test("a row action only opens review of the selected version, before any onRevie
     "來源快照 SHA-256": selected.source_snapshot_sha256, "說明版本": "copy-21", "風險揭露版本": "risk-12",
     "目前狀態": "待法遵核准", "預定動作": "法遵核准上架",
   });
-  assert.match(panel.textContent, /服務影響需另行評估/);
+  assert.match(panel.textContent, /服務影響未知，這份清單未提供查詢連線/);
+  assert.doesNotMatch(panel.textContent, /服務影響需另行評估|既有服務 0 件|待簽申辦 0 件/);
+  assert.equal(ui.button("查詢服務影響"), undefined);
+  assert.equal(ui.button("重新查證服務影響"), undefined);
   assert.doesNotMatch(panel.textContent, /合成模型乙|服務影響已核定|已恢復服務/);
   ui.button("確認法遵核准上架").click();
   assert.equal(ui.calls.length, 1);
