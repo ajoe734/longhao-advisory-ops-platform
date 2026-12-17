@@ -183,9 +183,11 @@ def test_reject_invalid_observation_before_credit(tmp_path, fault):
 
 def test_all_unmapped_block_even_if_probe_passes(tmp_path):
     binding, rows, commands = sample(tmp_path)
-    selected = [key for key in rows if key != "S20.1"]
+    unmapped = rows.keys() - receipt.PROBES.keys()
+    selected = [receipt.SCREEN, *sorted(unmapped)]
     report = receipt.report(tmp_path, binding, rows, selected, commands)
-    assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 353, "NOT_RUN": 1}
+    assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": len(unmapped),
+                                "NOT_RUN": len(receipt.PROBES) - 1}
     assert report["exit_code"] == 2 and report["result"] == "BLOCKED"
 
 
@@ -194,11 +196,15 @@ def test_registry_and_negative_mode(monkeypatch):
 
     rows = receipt.ledger(receipt.sources())
     assert rows["S20.1"]["owner"] == "UX5-AUDIT"
-    assert [p.test_id for p in receipt.probes(list(rows))] == ["browser.mjs::workbench", "audit.mjs::audit"]
-    assert receipt.probes(["UX5-UC-20-A-N01", "S20.2"]) == []
+    assert rows["S21.4"]["owner"] == "UX5-KPI"
+    assert [p.test_id for p in receipt.probes(list(rows))] == [
+        "browser.mjs::workbench", "audit.mjs::audit", "analytics.mjs::analytics",
+    ]
+    assert receipt.probes(["UX5-UC-20-A-N01", "S20.2", *receipt.select(rows, ["UC-21-H"])]) == []
     head = receipt.git("rev-parse", "HEAD").decode().strip()
     args = ["run.py", "unused", "--product-sha", head, "--tool-sha", head, "--run-id", "negative"]
-    for extra in ([], ["--case", "S00.1"]):
-        monkeypatch.setattr(sys, "argv", [*args, "--negative", "--case", "S20.1", *extra])
-        with pytest.raises(ValueError, match="negative requires S00.1 alone"):
-            receipt.arguments()
+    for key in receipt.PROBES.keys() - {receipt.SCREEN}:
+        for extra in ([], ["--case", "S00.1"]):
+            monkeypatch.setattr(sys, "argv", [*args, "--negative", "--case", key, *extra])
+            with pytest.raises(ValueError, match="negative requires S00.1 alone"):
+                receipt.arguments()
