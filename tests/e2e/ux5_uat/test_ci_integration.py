@@ -29,10 +29,13 @@ def test_one_candidate_job_without_path_routing():
     assert checkout["with"]["ref"] == "${{ env.UX5_SHA }}"
     assert checkout["with"]["persist-credentials"] == "false"
     commands = "\n".join(s.get("run", "") for job in CI["jobs"].values() for s in job["steps"])
-    for entry in (f"pytest -q {SUITE}", f"{SUITE}/test_runner.py", "tests/modules/*/ux5-*.test.mjs"):
+    for entry in (f"pytest -q {SUITE}", f"{SUITE}/test_runner.py", f"{SUITE}/run.py",
+                  f"{SUITE}/receipt.py", "tests/modules/*/ux5-*.test.mjs"):
         assert commands.count(entry) == 1
     assert all("continue-on-error" not in s for s in JOB["steps"])
     assert "if" not in STEPS["pair"]
+    assert STEPS["audit"]["if"] == "${{ !cancelled() && steps.fonts.outcome == 'success' }}"
+    assert list(STEPS).index("fonts") < list(STEPS).index("pair") < list(STEPS).index("audit")
     for step in ("offline", "dom"):
         assert STEPS[step]["if"] == "${{ !cancelled() && steps.dependencies.outcome == 'success' }}"
 
@@ -108,6 +111,18 @@ def test_checkout_and_pair_across_tool_product_and_mixed_commits(tmp_path):
         assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
         assert "BLOCKED" in (out / "pair.log").read_text()
         assert uploads(temp) == {out / "revisions.txt", out / "pair.exit", out / "pair.log", folder / "receipt.json"}
+        result = shell("audit", root, temp, **env)
+        assert result.returncode == 2 and (out / "audit.exit").read_text().strip() == "2"
+        audit = out / "audit"
+        report = receipt.decode((audit / "receipt.json").read_bytes())
+        assert report["selected"] == ["S20.1"] and report["problem"] == "Node and npm required"
+        assert report["binding"]["product_sha"] == report["binding"]["tool_sha"] == head
+        assert report["binding"]["run_id"] == f"ci-123-{attempt}-audit"
+        assert report["binding"]["channel"] == "chrome"
+        row = next(r for r in report["cases"] if r["case_id"] == "S20.1")
+        assert row["test_id"] == "audit.mjs::audit" and row["result"] == "BLOCKED" and not row["executed"]
+        assert "BLOCKED" in (out / "audit.log").read_text()
+        assert {out / "audit.exit", out / "audit.log", audit / "receipt.json"} <= uploads(temp)
     assert shell("revision", root, tmp_path, UX5_SHA=base).returncode != 0
 
 
