@@ -1,22 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { PortfolioSourceDetails } from "./PortfolioSourceDetails";
+import { formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, reviewLabel } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
 import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
-
-const LABEL: Record<string, string> = {
-  pending_product: "待產品核對",
-  pending_research: "待研究核對",
-  pending_compliance: "待法遵核准",
-  approved: "已核准上架",
-  changes_requested: "已退修",
-  paused: "已暫停",
-  quarantined: "來源／績效隔離",
-  product_verified: "產品核對完成",
-  research_verified: "研究核對完成",
-  compliance_approved: "法遵核准上架",
-  request_changes: "退回補正",
-  pause: "暫停上架",
-};
 
 type ReviewStatus =
   | { kind: "pending" }
@@ -62,7 +47,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
 
     return <div className="catalog-actions">
       {record.allowed_actions.map(action => <button key={action} type="button" disabled={pending}
-        onClick={() => submit(action)}>{LABEL[action]}</button>)}
+        onClick={() => submit(action)}>{reviewLabel(action)}</button>)}
       {pending && record.allowed_actions.length > 0 && <span role="status">審查處理中…</span>}
       {status?.kind === "unconfirmed" && status.version === record.version && record.allowed_actions.includes(status.action) &&
         <span role="alert">無法確認審查結果，請重新載入核對。</span>}
@@ -99,19 +84,15 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
       <tbody>{state.value.map((record) => <tr key={record.id}>
         <th scope="row">{record.portfolio_name}<small>{record.strategy_category} · {record.market} · {record.portfolio_ref}</small></th>
         <td>{record.agent_ref}<small>{record.pool_ref} · {record.pool_legal_entity_name}</small></td>
-        <td>{formatTime(record.risk_as_of)}<small>績效至 {formatTime(record.performance_as_of)} · {record.performance_verified ? "已驗證" : "未驗證"}</small></td>
-        <td><strong>{record.listing_state === "approved" && record.published_listing_version !== record.snapshot_version
-          ? "已核准・非現行上架" : LABEL[record.listing_state]}</strong>{record.integrity_codes.length > 0 && <small className="catalog-danger">{record.integrity_codes.join("、")}</small>}</td>
-        <td>{record.snapshot_version ? `v${record.snapshot_version}` : "版本缺漏"}／{record.published_listing_version ? `v${record.published_listing_version}` : "尚未上架"}</td>
+        <td>{formatTime(record.risk_as_of)}<small>績效至 {formatTime(record.performance_as_of)} · {record.performance_verified === true ? "已驗證" : "未驗證"}</small></td>
+        <td><strong>{listingLabel(record)}</strong>
+          {!Array.isArray(record.integrity_codes) ? <small className="catalog-danger">完整性代碼缺漏</small>
+            : record.integrity_codes.length > 0 && <small className="catalog-danger">{record.integrity_codes.join("、")}</small>}</td>
+        <td>{record.snapshot_version ? `v${record.snapshot_version}` : "版本缺漏"}／{publishedVersion(record.published_listing_version)}</td>
         <td><button type="button" aria-pressed={selected?.id === record.id}
           onClick={() => setPicked(selected?.id === record.id ? null : { records: state.value, id: record.id })}>核對詳情</button></td>
         <td>{reviewActions(record)}</td>
       </tr>)}</tbody>
     </table></div>
   </section>;
-}
-
-function formatTime(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
 }

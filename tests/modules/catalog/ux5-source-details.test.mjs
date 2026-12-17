@@ -195,6 +195,43 @@ test("integrity codes raise a quarantine alert and show listing/publish versions
   for (const expected of ["來源／績效隔離", "v7", "v2", "平衡", "TW"]) assert.ok(text.includes(expected), expected);
 });
 
+function field(detail, label) {
+  const row = [...detail.querySelectorAll("tbody tr")].find(tr => tr.cells[0].textContent === label);
+  assert.ok(row, label);
+  return row.cells[1].textContent;
+}
+
+test("approval of a historical snapshot does not label it as the current listing", async t => {
+  const ui = await mount(t, () => page({ ...base, published_listing_version: 2 }));
+  const open = ui.action("核對詳情");
+  assert.match(open.closest("tr").textContent, /已核准・非現行上架/);
+  open.click();
+  await until(() => ui.detail());
+  assert.equal(field(ui.detail(), "上架狀態"), "已核准・非現行上架");
+  assert.equal(field(ui.detail(), "來源快照版本"), "v1");
+  assert.equal(field(ui.detail(), "已發布上架版本"), "v2");
+});
+
+test("an unsupported risk level cannot look like a complete snapshot", async t => {
+  const ui = await mount(t, () => page({ ...base, risk_level: "unrated" }));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail());
+  assert.equal(field(ui.detail(), "風險等級"), "未提供");
+  assert.match(ui.detail().querySelector('[role="alert"]')?.textContent ?? "", /風險等級缺漏或無效/);
+});
+
+test("missing integrity, publication and review fields stay unknown rather than empty", async t => {
+  const ui = await mount(t, () => page({ ...base, integrity_codes: undefined,
+    published_listing_version: undefined, reviews: undefined }));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail());
+  assert.equal(field(ui.detail(), "完整性代碼"), "未提供");
+  assert.equal(field(ui.detail(), "已發布上架版本"), "未提供");
+  assert.match(ui.detail().textContent, /審查紀錄未提供/);
+  assert.match(ui.detail().querySelector('[role="alert"]').textContent, /完整性代碼缺漏/);
+  assert.doesNotMatch(ui.detail().textContent, /尚無審查紀錄|尚未上架/);
+});
+
 test("non-pantheon source refs, invalid versions and blank strings are flagged and shown as 未提供", async t => {
   const bad = { ...base, snapshot_version: 0, pool_ref: "   ", market: "  ", strategy_category: "",
     source_refs: { ...refs, pool: { system: "other", kind: "pool", external_id: "x" } },
