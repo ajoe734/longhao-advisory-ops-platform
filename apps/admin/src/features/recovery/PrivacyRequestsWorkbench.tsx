@@ -20,6 +20,11 @@ const impacts: Record<Action, string> = {
 const missingContract = "個資請求路由尚未接線或契約不符，操作受阻。";
 
 function explain(error: unknown) {
+  const reference = error instanceof RecoveryProblem && error.correlation;
+  return problemText(error) + (reference ? " 追蹤碼 " + reference : "");
+}
+
+function problemText(error: unknown) {
   if (!(error instanceof RecoveryProblem)) return "無法取得有效的原案、版本或回執，請查詢原筆。";
   const { status, message } = error;
   if (message === "EVENT_CONTRACT_NOT_REGISTERED") return "個資事件契約尚未登錄，操作受阻。";
@@ -135,15 +140,18 @@ export function PrivacyRequestsWorkbench({ fetcher, roles, onBack }: {
   async function submit(payload?: Input) {
     if (active.current || !canRead || outstanding.get(id) !== waiting) return;
     if (!isRequestId(id)) { setInvalid(true); field.current?.focus(); return; }
+    let original: Command;
     if (payload) {
       if (waiting || (payload.action === "receive" ? !operator || view || problem : !view?.allowed_actions?.includes(payload.action))) return;
       if (payload.action !== "lookup" && !confirmImpact({
         subject: "個資請求 " + id + (view ? " · " + describe(view) : ""), version: view?.version ?? 0,
         amount: "不適用", effective: "依原案及核定政策", consequence: impacts[payload.action],
       })) return;
-    } else if (!checkable) return;
-
-    const original = waiting?.original ?? command(id, view?.version ?? 0, payload!);
+      original = command(id, view?.version ?? 0, payload);
+    } else {
+      if (!waiting || !checkable) return;
+      original = waiting.original;
+    }
     const attempt = waiting ?? { original, viewed: view ? describe(view) : "受理前" };
     const controller = new AbortController();
     active.current = controller;
@@ -194,7 +202,7 @@ export function PrivacyRequestsWorkbench({ fetcher, roles, onBack }: {
       <div className="work-layout">
         <form className="panel work-items" onSubmit={event => { event.preventDefault(); query(); }}>
           <label htmlFor="privacy-id">原案請求識別碼（UUID）</label>
-          <input id="privacy-id" ref={field} autoComplete="off" maxLength={36} disabled={!!busy} value={input}
+          <input id="privacy-id" ref={field} autoComplete="off" disabled={!!busy} value={input}
             aria-invalid={invalid} aria-describedby={invalid ? "privacy-error" : undefined}
             onChange={event => reset(event.target.value)} />
           {invalid && <p id="privacy-error" role="alert">請輸入原案的完整 UUID。</p>}

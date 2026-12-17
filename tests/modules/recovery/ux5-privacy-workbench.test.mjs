@@ -156,11 +156,11 @@ with TemporaryDirectory() as tmp:
   cwd: fileURLToPath(new URL("../../../", import.meta.url)), stdio: ["pipe", "pipe", "inherit"],
   env: { ...process.env, PYTHONPATH: ".:apps/api/src:tests/modules/recovery", LONGHAO_DECISION_SQLITE_PATH: ":memory:" },
 });
+const bridgeExit = once(bridge, "close");
 const lines = createInterface({ input: bridge.stdout })[Symbol.asyncIterator]();
 test.after(async () => {
-  const exit = once(bridge, "close");
   bridge.stdin.end();
-  assert.equal((await exit)[0], 0);
+  assert.equal((await bridgeExit)[0], 0);
 });
 async function fixture(args = {}) {
   bridge.stdin.write(JSON.stringify(args) + "\n");
@@ -259,7 +259,7 @@ test("proposal capabilities · supplement, same-person rejection, independent ap
   ui.type();
   await ui.click("受理原案");
   await ui.detail("待補正");
-  const received = ui.find(".work-item dd:nth-of-type(1)")?.closest("dl").querySelectorAll("dd")[1].textContent;
+  const received = ui.find(".work-item dl").querySelectorAll("dd")[1].textContent;
   await fixture({ correct: true });
   ui.transport.actions = ["assess"];
   await ui.click("重查補正資料");
@@ -598,4 +598,39 @@ test("a stale reply_ready label cannot re-enable dispatch while the secure reply
   assert.ok(!ui.button("提交安全回覆"), "unknown operation still exists");
   assert.ok(!ui.find("#privacy-detail"));
   assert.equal(ui.posts.length, 2);
+});
+
+test("returned reply can be revised and approved again without repeating data processing", async t => {
+  const ui = await scenario(t, "reply");
+  ui.transport.actions = ["reply"];
+  await ui.query();
+  ui.transport.actions = ["lookup"];
+  await ui.click("提交安全回覆");
+  await ui.detail("回覆回執待查");
+  const returned = await fixture({ observation: "returned" });
+  await ui.click("查原操作回執 · " + returned);
+  await ui.detail("回覆退回");
+  assert.ok(!ui.button("提交安全回覆"));
+  await fixture({ drift: true });
+  await ui.switchTo("maker");
+  ui.transport.actions = ["assess"];
+  await ui.query();
+  await ui.click("送核處置或回覆");
+  await ui.detail("待異人核決");
+  await ui.switchTo("checker");
+  ui.transport.actions = ["approve"];
+  await ui.query();
+  await ui.click("核准本版方案");
+  await ui.detail("待安全回覆");
+  await ui.switchTo("owner");
+  ui.transport.actions = ["reply", "process"];
+  await ui.query();
+  assert.ok(!ui.button("提交核准處置"));
+  await ui.click("提交安全回覆");
+  await ui.detail("回覆回執待查");
+  const { operations } = await fixture();
+  assert.deepEqual(operations.map(o => o.kind), ["prepare_access", "secure_reply", "secure_reply"]);
+  assert.equal(operations[1].operation_id, returned);
+  assert.notEqual(operations[2].operation_id, returned);
+  assert.equal(operations[2].target.revision, 2);
 });

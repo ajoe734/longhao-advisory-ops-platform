@@ -118,17 +118,20 @@ function validView(v: PrivacyView) {
     || (v.kind === "correct" ? !digest(evidence.correction_sha256) : evidence.correction_sha256 !== null)) return false;
   // A returned reply can be revised without repeating the confirmed data work.
   // Unresolved data or copy operations cannot coexist with a reply.
-  const dataWork = v.operations.filter(op => op.kind !== "secure_reply");
-  if (v.status !== "processing" && dataWork.some(op => op.status !== "confirmed")) return false;
+  const unfinished = v.operations.some(op => op.kind !== "secure_reply" && op.status !== "confirmed");
+  if ((v.status === "processing") !== unfinished || (v.status === "approved" && v.operations.length)) return false;
+  const hasReply = ["reply_pending", "returned", "responded"].includes(v.status);
+  const previous = hasReply ? v.operations.slice(0, -1) : v.operations;
+  if (previous.some(op => op.kind === "secure_reply" && (op.status !== "returned" || op.target.revision >= v.target!.revision))) return false;
   if (v.status === "review") return approval === null;
   if (!target(approval) || !sameTarget(approval, v.target) || !timestamp(approval.at) || !isRequestId(approval.actor_id)) return false;
-  if (["reply_pending", "returned", "responded"].includes(v.status)) {
+  if (hasReply) {
     const reply = v.operations.at(-1);
     return reply?.kind === "secure_reply" && sameTarget(reply.target, v.target)
       && (v.status === "responded" ? reply.status === "delivered"
         : v.status === "returned" ? reply.status === "returned" : ["pending", "unknown", "sent"].includes(reply.status));
   }
-  return v.status !== "processing" || dataWork.some(op => op.status !== "confirmed");
+  return true;
 }
 
 async function read<T extends Pick<PrivacyView, "request_id" | "status" | "version">>(response: Response, id: string): Promise<T> {
