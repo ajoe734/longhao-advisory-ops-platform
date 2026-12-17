@@ -17,6 +17,7 @@ from .domain import (
     CaseInteraction,
     CaseResolution,
     ConflictError,
+    DependencyUnavailableError,
     DISPATCH_CHANNELS,
     DomainError,
     ESCALATION_QUEUES,
@@ -49,7 +50,9 @@ from .fulfillment import (
     ServiceEvidencePort, ServiceQualificationPort,
 )
 from .automation import DraftingAssistantPort
-from .ports import ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, SuppressionRequestPort
+from .ports import (
+    ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
+)
 from .repository import InMemoryRepository, StoreState
 
 
@@ -83,6 +86,30 @@ _LOW_RISK_TEMPLATE_APPROVERS = {"service_response_service"}
 # the compliance (AML) queue.
 _LOW_RISK_TEMPLATE_BLOCKED_CATEGORIES = {"complaint", "refund", "research_question"}
 _CUSTOMER_VISIBLE_DISPATCH_STATES = {"sent", "delivered"}
+# finance_control's terminal/known refund outcomes; anything else (still
+# working, or a status string this module does not recognise at all) keeps
+# a case open, per UC-14/S14.3 "仍待退款／技術結果" (docs/ux-v5/text/S14_3.txt).
+# An allow-list of known-terminal states, not a deny-list of known-pending
+# ones, so an unexpected or garbled port response can never be mistaken for
+# a known result.
+_REFUND_OUTCOME_KNOWN_STATES = {"confirmed", "failed", "rejected", "accounting_adjusted", "closed"}
+# A dispatch that actually reached its channel (the provider itself
+# confirmed it left for -- or landed at -- the customer); required as the
+# "必要結果" for a technical case before it may resolve (UC-14-C: transferring
+# the problem to the technical queue is not itself a result). "accepted"
+# (the provider merely queued it, with no confirmation it was sent) and
+# "failed" (a confirmed non-delivery) are each still "沒有處置結果", not a
+# produced customer-facing response -- citing either as this round's own
+# evidence previously let a technical case resolve as "repaired"/"fixed"
+# with nothing actually delivered to the customer.
+_DISPATCH_PROCESSED_STATES = {"sent", "delivered"}
+# resolution_code values that assert a specific, checkable fact rather than
+# a free-text label; resolve_service_case verifies each against the case's
+# own evidence before storing it (UC-14/S14.3 "不同類型有不同品質分母,不能都
+# 算成功").
+_CUSTOMER_NO_RESPONSE_CODES = {"customer_no_response"}
+_CUSTOMER_REJECTED_CODES = {"customer_rejected"}
+_REFUND_REJECTED_CODES = {"refund_rejected"}
 
 
 @dataclass(frozen=True)
@@ -128,6 +155,7 @@ class ServiceCaseService:
         *,
         qualifications: ServiceQualificationPort | None = None,
         service_evidence: ServiceEvidencePort | None = None,
+        refund_outcomes: RefundOutcomePort | None = None,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
@@ -135,7 +163,7 @@ class ServiceCaseService:
             getattr(adapter, "is_fake", False)
             for adapter in (
                 repository, object_assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys,
-                qualifications, service_evidence,
+                qualifications, service_evidence, refund_outcomes,
             )
         ):
             raise RuntimeError("fake M13 adapters are forbidden in production")
@@ -148,6 +176,7 @@ class ServiceCaseService:
         self.integration_keys = integration_keys
         self.qualifications = qualifications
         self.service_evidence = service_evidence
+        self.refund_outcomes = refund_outcomes
         self._clock = clock
 
     # ---- case commands ---------------------------------------------------
@@ -267,7 +296,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "customer_id": customer_id, "category": category, "priority": priority},
                 now=now,
             )
-            return self._case_outcome(case, context, 201)
+            return self._case_outcome(case, context, 201, state)
 
         return self._run_command(context, "create_service_case", idempotency_key, body, correlation_id, mutate)
 
@@ -310,7 +339,7 @@ class ServiceCaseService:
             page = matches[offset:offset + limit]
             next_cursor = str(offset + limit) if offset + limit < len(matches) else None
             value = {
-                "items": [case.to_api(self._case_actions(case, context)) for case in page],
+                "items": [case.to_api(self._case_actions(case, context, state)) for case in page],
                 "next_cursor": next_cursor,
                 "as_of": wire_time(as_of),
                 "total_estimate": len(matches),
@@ -331,7 +360,7 @@ class ServiceCaseService:
             if not self._can_read_case_as_staff(context, case):
                 raise NotFoundError("resource was not found")
             self._audit(state, context, "get_service_case", "service_case", case.id, case.version, correlation_id, "succeeded")
-            outcome = self._case_outcome(case, context, 200)
+            outcome = self._case_outcome(case, context, 200, state)
             capability = self._required_qualification(case)
             if self._is_assigned_specialist(context, case):
                 outcome.value["handoff_context_asset_id"] = case.escalation_evidence_asset_id
@@ -671,7 +700,13 @@ class ServiceCaseService:
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, context.tenant_id, case_id)
-            self._authorize_case_actor(context, case, _SERVICE_AGENT)
+            # The case's own assigned specialist (e.g. the compliance_reviewer
+            # who actually completed an independent review) must be able to
+            # log a real contact with the customer themselves, not only the
+            # generic service_agent role -- resolve must never be the one
+            # action that is also allowed to fabricate that evidence.
+            if not self._is_assigned_specialist(context, case):
+                self._authorize_case_actor(context, case, _SERVICE_AGENT)
             if message_key and (previous := state.inbound_messages.get(message_key)):
                 interaction_id, previous_fingerprint = previous
                 if fingerprint != previous_fingerprint:
@@ -734,7 +769,7 @@ class ServiceCaseService:
                 case.status = "assigned"
             case.version += 1
             case.updated_at = now
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "assign_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -806,7 +841,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "target_queue": target_queue, "due_at": wire_time(due_at)},
                 now=now,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "escalate_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -928,18 +963,36 @@ class ServiceCaseService:
                 raise ConflictError("closed cases must be reopened before resolving again", code="case_closed")
             if case.status == "resolved":
                 raise ConflictError("case is already resolved", code="case_already_resolved")
+            refund_block = self._pending_refund_block(state, case, linked_refund_id)
+            if refund_block is not None:
+                raise refund_block
+            technical_block = self._unknown_technical_result_block(state, case)
+            if technical_block is not None:
+                raise technical_block
+            claim_block = self._resolution_claim_block(state, case, resolution_code, linked_refund_id)
+            if claim_block is not None:
+                raise claim_block
+            notice_block = self._notice_evidence_block(state, case, notice_evidence_id)
+            if notice_block is not None:
+                raise notice_block
+            # A case already linked to its refund (e.g. by the finance.refund_confirmed
+            # consumer) still has that obligation even if this particular resolve
+            # call omits linked_refund_id -- the resolution record must capture
+            # the case's own actual linkage, not silently drop it to null just
+            # because the caller did not repeat it.
+            effective_refund_id = linked_refund_id or case.linked_refund_id
             resolution = CaseResolution(
                 id=new_id(), tenant_id=context.tenant_id, case_id=case_id, resolution_code=resolution_code,
                 resolution_summary=resolution_summary, customer_notice_evidence_id=notice_evidence_id,
-                resolved_by=context.actor_id, resolved_at=now, linked_refund_id=linked_refund_id,
+                resolved_by=context.actor_id, resolved_at=now, linked_refund_id=effective_refund_id,
                 follow_up_due_at=follow_up_due_at,
             )
             state.case_resolutions[(context.tenant_id, resolution.id)] = resolution
             case.status = "resolved"
             case.resolved_at = now
             case.resolution_code = resolution_code
-            if linked_refund_id:
-                case.linked_refund_id = linked_refund_id
+            if effective_refund_id:
+                case.linked_refund_id = effective_refund_id
             case.version += 1
             case.updated_at = now
             breached = bool(case.resolution_due_at and now > case.resolution_due_at)
@@ -956,7 +1009,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "customer_id": case.customer_id, "resolution_record_id": resolution.id},
                 now=now,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -1001,8 +1054,9 @@ class ServiceCaseService:
             state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="reopened",
                 occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
+                note=note, evidence_asset_ids=evidence_ids,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -1305,7 +1359,34 @@ class ServiceCaseService:
                 payload_sha256=payload_sha256,
             )
             state.response_receipts[(context.tenant_id, receipt.id)] = receipt
+            # A provider receipt only proves this dispatch's own delivery
+            # outcome -- and only clears a "provider_unknown" dead letter --
+            # when it genuinely matches one of this dispatch's own recorded
+            # worker send attempts (not just any string the caller supplied).
+            # Every dispatch starts "queued" and only ResponseDispatchSender
+            # ever records a response_attempts row for it (see
+            # send_service_response / workers/tasks/service_cases/tasks.py);
+            # a dispatch with zero attempts has never actually been sent by
+            # this platform, so there is nothing legitimate for an external
+            # receipt to confirm yet. Accepting an unmatched or attempt-less
+            # receipt let a stray/forged "delivered" projection stand in for
+            # a real worker-confirmed send, and let a later *correctly*
+            # matched receipt (e.g. the attempt's real "failed" outcome) get
+            # silently discarded by _apply_receipt's own "never downgrade
+            # from delivered" rule. An unmatched receipt is therefore
+            # quarantined: persisted for audit/idempotency, but it must not
+            # move dispatch.status, bump dispatch.version, clear
+            # last_error_code, or emit a state-change event.
+            case_attempts = [
+                attempt for (tenant, _), attempt in state.response_attempts.items()
+                if tenant == context.tenant_id and attempt.response_id == response_id
+            ]
+            ref_matches_attempt = any(attempt.provider_request_id == provider_message_ref for attempt in case_attempts)
+            if not ref_matches_attempt:
+                self._audit(state, context, "receive_service_response_receipt", "service_response_receipt", receipt.id, None, correlation_id, "quarantined")
+                return self._callback_receipt(receipt.id, event_id, "quarantined", now, correlation_id), 202
             self._apply_receipt(dispatch, provider_status, provider_occurred_at)
+            dispatch.last_error_code = None
             dispatch.version += 1
             dispatch.updated_at = now
             self._emit(
@@ -1522,6 +1603,254 @@ class ServiceCaseService:
             return self._is_assigned_specialist(context, case)
         return self._authorized(context, _SERVICE_AGENT)
 
+    def _pending_refund_block(
+        self, state: StoreState, case: ServiceCase, candidate_refund_id: str | None = None,
+    ) -> DomainError | None:
+        """None once the case's necessary refund result is known.
+
+        A refund still in a finance_control working state (not yet confirmed,
+        rejected, failed or closed) means the case must stay open; per UC-14/
+        S14.3 "仍待退款／技術結果" only a confirmed result may be resolved as
+        done, and explicit rejection/failure still counts as known so it does
+        not block resolution forever. A refund case that was never linked to
+        any refund at all (e.g. handed off to finance but the id was never
+        filled in) is exactly the same "no result yet" case, not an
+        exemption. Once a case is linked to one refund, resolving it against
+        a *different* refund id is refused outright: that would silently
+        discard the first refund's still-open obligation instead of
+        resolving it. A case of any category that was escalated to the
+        finance queue *this round* (UC-14-C step 03 "付款交財會") is handed
+        off for exactly this result; omitting linked_refund_id there is "not
+        yet known", not an exemption just because the case's own category
+        isn't literally "refund" (e.g. "billing" escalated to finance for a
+        requested refund) -- and a later re-escalation to a different queue
+        (e.g. a supervisor sign-off) does not erase that still-open
+        obligation, since checking only the *current* escalated_queue let a
+        second handoff silently clear the first one's unmet requirement.
+        Linking a refund for the first time must also belong to this case's
+        own customer, contract and originating payment, not merely share a
+        status with some other case's refund in the same tenant -- the same
+        ownership test workers/tasks/service_cases/consumer.py's
+        finance.refund_confirmed handler already applies (by contract/
+        payment) before linking automatically. A case missing its own
+        contract_id or payment_id is not an exemption from this check: if
+        the port reports a known owner for the candidate refund at all, a
+        case that cannot show it is that same owner must still be refused,
+        not passed through for lack of something to compare.
+        """
+        if case.linked_refund_id and candidate_refund_id and candidate_refund_id != case.linked_refund_id:
+            return ConflictError(
+                "case is already linked to a different refund; resolve that refund's own result, not a substitute",
+                code="refund_already_linked",
+            )
+        refund_id = candidate_refund_id or case.linked_refund_id
+        if not refund_id:
+            if case.category == "refund" or self._case_ever_escalated_to(state, case, "finance"):
+                return ConflictError(
+                    "a refund case requires its refund linked and confirmed before resolving",
+                    code="refund_outcome_pending",
+                )
+            return None
+        if self.refund_outcomes is None:
+            return DependencyUnavailableError("refund outcome confirmation is unavailable")
+        if case.linked_refund_id is None:
+            owner = self.refund_outcomes.owner(case.tenant_id, refund_id)
+            if owner is not None and owner != (case.customer_id, case.contract_id, case.payment_id):
+                return ConflictError(
+                    "linked refund does not belong to this case's own customer, contract and originating payment",
+                    code="refund_ownership_mismatch",
+                )
+        status = self.refund_outcomes.status(case.tenant_id, refund_id)
+        if status not in _REFUND_OUTCOME_KNOWN_STATES:
+            return ConflictError(
+                "linked refund outcome is not yet confirmed; resolve once the refund result is known",
+                code="refund_outcome_pending",
+            )
+        return None
+
+    def _case_ever_escalated_to(self, state: StoreState, case: ServiceCase, queue: str) -> bool:
+        """True if this round escalated the case to ``queue`` at least once.
+
+        A case's own necessary-result obligation is created by the handoff to
+        that queue, not by whatever queue it currently sits in -- re-escalating
+        it elsewhere afterward (e.g. to a supervisor for sign-off) must not
+        quietly erase an unmet obligation the first handoff already created.
+        """
+        round_start = self._case_round_start(state, case)
+        return any(
+            event.occurred_at >= round_start
+            for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated" and event.reason_code == queue
+        )
+
+    def _unknown_technical_result_block(self, state: StoreState, case: ServiceCase) -> DomainError | None:
+        """None unless the case's necessary technical/response result is unknown.
+
+        A technical case handed to its queue is not itself a result -- it must
+        have actually produced a processed customer-facing response (UC-14-C:
+        "未解問題不因已轉交即結案"). The same applies to any other category
+        currently escalated to the technical queue (e.g. "access" routed there
+        for a login repair): the queue's own necessary result, not the case's
+        literal category, is what gates resolving. That required response must
+        also have happened *after* the case was actually handed to the
+        technical queue -- an older dispatch sent before the problem was even
+        identified as needing a technical fix is not evidence the fix itself
+        produced any result. Separately, once *any* of the case's dispatches
+        has an unconfirmed provider outcome -- status "unknown", or
+        dead-lettered with last_error_code "provider_unknown" after the
+        worker's retries ran out without ever confirming it -- the case stays
+        blocked even if a newer, unrelated dispatch was queued afterwards;
+        checking only the most recent dispatch let a fresh "queued" row mask
+        an older, still-unconfirmed one. An explicit delivery failure
+        confirmed by a provider receipt (no last_error_code set) is a known
+        outcome and does not block, per UC-14-C "unknown 查原筆；只按安全條件
+        重試".
+        """
+        dispatches = self._case_response_dispatches(state, case.tenant_id, case.id)
+        if any(row.status == "unknown" or row.last_error_code == "provider_unknown" for row in dispatches):
+            return ConflictError(
+                "a response delivery result is unknown; confirm the technical result before resolving",
+                code="response_outcome_unknown",
+            )
+        if case.category == "technical" or self._case_ever_escalated_to(state, case, "technical"):
+            start = self._case_queue_escalated_at(state, case, "technical")
+            if not any(row.status in _DISPATCH_PROCESSED_STATES and row.created_at >= start for row in dispatches):
+                return ConflictError(
+                    "a technical case requires a processed customer-facing response before resolving",
+                    code="technical_result_pending",
+                )
+        return None
+
+    def _case_queue_escalated_at(self, state: StoreState, case: ServiceCase, queue: str) -> datetime:
+        """The start of the window a result handed to ``queue`` must fall in.
+
+        Escalating (or re-escalating, after a reopen) to ``queue`` resets what
+        counts as "this handoff's own" result, the same way reopening resets
+        what counts as "this round's own" notice evidence -- a result that
+        predates the handoff could not possibly be the handoff's own outcome.
+        """
+        round_start = self._case_round_start(state, case)
+        escalated_ats = [
+            event.occurred_at for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated" and event.reason_code == queue
+        ]
+        return max([round_start, *escalated_ats])
+
+    def _resolution_claim_block(
+        self, state: StoreState, case: ServiceCase, resolution_code: str, candidate_refund_id: str | None,
+    ) -> DomainError | None:
+        """None unless resolution_code asserts a fact the case's own evidence does not support.
+
+        "customer_no_response", "customer_rejected" and "refund_rejected" each
+        claim a specific, checkable result; UC-14/S14.3 "不同類型有不同品質分母,
+        不能都算成功" means the service must verify the claim instead of
+        trusting the free-text resolution_code outright.
+        """
+        round_start = self._case_round_start(state, case)
+        if resolution_code in _CUSTOMER_NO_RESPONSE_CODES:
+            delivered = [
+                row for row in self._case_response_dispatches(state, case.tenant_id, case.id)
+                if row.status == "delivered" and row.created_at >= round_start
+            ]
+            if not delivered:
+                return ValidationError(
+                    "customer_no_response requires a delivered response with no reply", code="customer_no_response_unsupported", field_name="resolution_code",
+                )
+            last_delivered_at = max(row.delivered_at or row.created_at for row in delivered)
+            replied = any(
+                interaction.direction == "inbound" and interaction.occurred_at >= last_delivered_at
+                for (tenant, _), interaction in state.interactions.items()
+                if tenant == case.tenant_id and interaction.case_id == case.id
+            )
+            if replied:
+                return ValidationError(
+                    "the customer already replied; customer_no_response does not apply", code="customer_no_response_unsupported", field_name="resolution_code",
+                )
+        if resolution_code in _CUSTOMER_REJECTED_CODES:
+            rejected = any(
+                interaction.direction == "inbound" and interaction.occurred_at >= round_start
+                for (tenant, _), interaction in state.interactions.items()
+                if tenant == case.tenant_id and interaction.case_id == case.id
+            )
+            if not rejected:
+                return ValidationError(
+                    "customer_rejected requires the customer's own logged response this round", code="customer_rejected_unsupported", field_name="resolution_code",
+                )
+        if resolution_code in _REFUND_REJECTED_CODES:
+            refund_id = candidate_refund_id or case.linked_refund_id
+            status = self.refund_outcomes.status(case.tenant_id, refund_id) if refund_id and self.refund_outcomes else None
+            if status != "rejected":
+                return ValidationError(
+                    "refund_rejected requires the linked refund's confirmed rejection", code="refund_rejected_unsupported", field_name="resolution_code",
+                )
+        return None
+
+    def _notice_evidence_block(
+        self, state: StoreState, case: ServiceCase, notice_evidence_id: str,
+    ) -> DomainError | None:
+        """None unless customer_notice_evidence_id fails to cite this round's own evidence.
+
+        resolve must cite an actual customer-facing record this round -- a
+        response dispatch that reached its channel (not merely queued), or a
+        staff-logged outbound interaction -- the same "不可置換" principle
+        _pending_refund_block already applies to a linked refund (UC-14/
+        S14.3 "對客交付與回執...通路證據", "後端不能只看 tenant 內資產存在"). A
+        case with *no* such record yet has nothing to cite at all: resolve
+        itself must never manufacture that evidence (no synthesizing an
+        interaction from the resolution summary, and no reusing unrelated
+        handoff/context evidence as if it were a notice), so an empty
+        candidate set blocks resolve rather than silently accepting any
+        tenant asset that happens to exist -- "空證據須禁用並由命令拒絕".
+        Separately, reusing the exact evidence a *previous* resolution on
+        this case already cited is citing a prior round's notice for this
+        round's own result (UC-14 "同問題重開沿用原案" still needs its own
+        result, not the last one's).
+        """
+        prior_notice_ids = {
+            resolution.customer_notice_evidence_id
+            for (tenant, _), resolution in state.case_resolutions.items()
+            if tenant == case.tenant_id and resolution.case_id == case.id
+        }
+        if notice_evidence_id in prior_notice_ids:
+            return ConflictError(
+                "customer_notice_evidence_id reuses a previous round's notice; this round needs its own",
+                code="customer_notice_stale",
+            )
+        candidates = self._case_notice_candidates(state, case)
+        if notice_evidence_id not in candidates:
+            return ConflictError(
+                "customer_notice_evidence_id does not match this case's own delivered response or logged outbound contact this round",
+                code="customer_notice_mismatch",
+            )
+        return None
+
+    def _case_notice_candidates(self, state: StoreState, case: ServiceCase) -> set[str]:
+        round_start = self._case_round_start(state, case)
+        candidates: set[str] = set()
+        for dispatch in self._case_response_dispatches(state, case.tenant_id, case.id):
+            if dispatch.status in _DISPATCH_PROCESSED_STATES and dispatch.created_at >= round_start:
+                draft = state.response_drafts.get((case.tenant_id, dispatch.draft_id))
+                if draft and draft.content_asset_id:
+                    candidates.add(draft.content_asset_id)
+        for (tenant, _), interaction in state.interactions.items():
+            if (
+                tenant == case.tenant_id and interaction.case_id == case.id
+                and interaction.direction == "outbound" and interaction.occurred_at >= round_start
+            ):
+                candidates.add(interaction.content_asset_id)
+        return candidates
+
+    @staticmethod
+    def _case_round_start(state: StoreState, case: ServiceCase) -> datetime:
+        reopened_ats = [
+            event.occurred_at for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "reopened"
+        ]
+        return max(reopened_ats) if reopened_ats else case.created_at
+
+    @staticmethod
+    def _case_response_dispatches(state: StoreState, tenant_id: str, case_id: str) -> list[ResponseDispatch]:
+        return [row for (tenant, _), row in state.response_dispatches.items() if tenant == tenant_id and row.case_id == case_id]
 
     @staticmethod
     def _page_offset(cursor: str | None, limit: int) -> int:
@@ -1657,7 +1986,7 @@ class ServiceCaseService:
             "correlation_id": correlation_id,
         }
 
-    def _case_actions(self, case: ServiceCase, context: ActorContext) -> list[str]:
+    def _case_actions(self, case: ServiceCase, context: ActorContext, state: StoreState) -> list[str]:
         actions: list[str] = []
         is_owner_customer = context.principal_type == "customer" and context.customer_id == case.customer_id and case.customer_id is not None
         if is_owner_customer:
@@ -1665,7 +1994,13 @@ class ServiceCaseService:
         if self._authorized(context, _SERVICE_AGENT):
             if case.status not in {"resolved", "closed"}:
                 actions.extend(["add_case_interaction", "escalate_service_case", "draft_service_response"])
-        if case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case):
+        elif case.status not in {"resolved", "closed"} and self._is_assigned_specialist(context, case):
+            actions.append("add_case_interaction")
+        if (
+            case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case)
+            and self._pending_refund_block(state, case) is None
+            and self._unknown_technical_result_block(state, case) is None
+        ):
             actions.append("resolve_service_case")
         if self._can_record_fulfillment(context, case):
             actions.append("record_service_fulfillment")
@@ -1693,8 +2028,8 @@ class ServiceCaseService:
     def _dispatch_actions(self, dispatch: ResponseDispatch, context: ActorContext) -> list[str]:
         return []
 
-    def _case_outcome(self, case: ServiceCase, context: ActorContext, status: int) -> _Outcome:
-        return _Outcome(case.to_api(self._case_actions(case, context)), status, "service_case", case.id, case.version)
+    def _case_outcome(self, case: ServiceCase, context: ActorContext, status: int, state: StoreState) -> _Outcome:
+        return _Outcome(case.to_api(self._case_actions(case, context, state)), status, "service_case", case.id, case.version)
 
     def _audit(
         self,
