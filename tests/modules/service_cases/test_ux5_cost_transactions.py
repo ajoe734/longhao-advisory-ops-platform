@@ -49,14 +49,52 @@ def test_recreated_service_rebuilds_offline_and_interleaves_revisions(m13, servi
     assert other.get_service_costs(reader, case).data == current
 
     after = service.repository.snapshot()
-    assert after.outbox == before.outbox and after.jobs == before.jobs
-    assert after.fulfillments == before.fulfillments and after.cases == before.cases
-    assert after.idempotency == before.idempotency
+    assert after == replace(
+        before, audit_events=after.audit_events, cost_snapshots=after.cost_snapshots,
+        cost_source_heads=after.cost_source_heads, cost_finance_versions=after.cost_finance_versions,
+        cost_memberships=after.cost_memberships,
+    )
+    assert set(after.cost_snapshots) == {
+        (reader.tenant_id, case, result["revision"]) for result in (old, current)
+    }
     reads = after.audit_events[len(before.audit_events):]
     assert all(event.action == "m13.get_service_costs" for event in reads)
     assert [event.result for event in reads] == [
         "succeeded", "succeeded", "rejected", "succeeded", "succeeded", "succeeded", "rejected", "succeeded",
     ]
+
+
+def test_first_read_cannot_expose_an_unaudited_revision(m13, service, agent, reader, monkeypatch):
+    row = record(service, agent, at=RATE.valid_from)
+    case = row["case_id"]
+    service.finance_costs.activities = (activity(row),)
+    before = service.repository.snapshot()
+    audit = service._audit
+    staged = []
+
+    def abort_after_audit(state, *args):
+        audit(state, *args)
+        assert state.audit_events[-1].result == "succeeded"
+        assert state.cost_source_heads and state.cost_memberships
+        assert state.cost_finance_versions == {reader.tenant_id: 1}
+        staged.extend(state.cost_snapshots)
+        raise RuntimeError("first audit aborted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_audit", abort_after_audit)
+        with pytest.raises(RuntimeError, match="first audit aborted"):
+            service.get_service_costs(reader, case)
+    assert service.repository.snapshot() == before
+    (tenant, target, revision), = staged
+    assert (tenant, target) == (reader.tenant_id, case)
+    other = new_service(m13)
+    for instance in (service, other):
+        with pytest.raises(NotFoundError):
+            instance.get_service_costs(reader, case, revision=revision)
+    committed = service.get_service_costs(reader, case).data
+    assert committed["revision"] == revision
+    assert other.get_service_costs(reader, case, revision=revision).data == committed
+    assert not other.finance_costs.calls
 
 
 def test_audit_exception_rolls_back_cost_sources_and_allows_corrected_retry(service, agent, reader, monkeypatch):
@@ -94,7 +132,7 @@ def test_audit_exception_rolls_back_cost_sources_and_allows_corrected_retry(serv
 
 @pytest.mark.parametrize("change", [
     "rate_content", "expense_content", "rate_rollback", "expense_rollback", "finance_rollback",
-    "roster_omitted", "roster_added",
+    "roster_omitted", "roster_added", "performer_rate", "snapshot_completeness",
 ])
 def test_another_instance_cannot_replace_shared_sources(m13, service, agent, reader, change):
     a = record(service, agent, at=RATE.valid_from)
@@ -108,8 +146,10 @@ def test_another_instance_cannot_replace_shared_sources(m13, service, agent, rea
     service.get_service_costs(reader, a["case_id"])
 
     second = other.finance_costs
-    second.version = 2 if change.startswith("roster") else 3
+    second.version = 2
     second.rates, second.activities = (rate,), (pool,)
+    if change in {"rate_content", "expense_content", "rate_rollback", "expense_rollback"}:
+        second.version = 3
     if change == "rate_content":
         second.rates = (replace(rate, per_minute=Decimal(9)),)
     elif change == "expense_content":
@@ -122,12 +162,22 @@ def test_another_instance_cannot_replace_shared_sources(m13, service, agent, rea
         second.version = 1
     elif change == "roster_omitted":
         second.activities = ()
+    elif change == "performer_rate":
+        second.rates = (replace(rate, source_id="rate-B"),)
+    elif change == "snapshot_completeness":
+        second.complete = False
 
+    case = a["case_id"] if change == "snapshot_completeness" else b["case_id"]
+    before = service.repository.snapshot()
     with pytest.raises(ConflictError) as conflict:
-        other.get_service_costs(reader, b["case_id"])
+        other.get_service_costs(reader, case)
     assert conflict.value.code == "cost_source_conflict"
+    after = service.repository.snapshot()
+    assert after.audit_events[-1].reason_code == "cost_source_conflict"
+    assert replace(after, audit_events=after.audit_events[:-1]) == before
+    second.complete = True
     second.version, second.rates, second.activities = first.version, first.rates, first.activities
-    result = other.get_service_costs(reader, b["case_id"]).data
+    result = other.get_service_costs(reader, case).data
     assert result["total"] == ("78.75" if change == "roster_added" else "89.38")
 
 
