@@ -144,6 +144,8 @@ with TemporaryDirectory() as tmp:
                 s.change(reply_sha256="a"*64)
             if args.get("reassess"):
                 h.act("maker", "assess")
+            if args.get("advance"):
+                h.lookup(h.operations()[-1], "sent")
             if args.get("revoke"):
                 s.source.granted.clear()
             result = {"version": h.version(), "events": len(s.store.outbox()), "audits": len(s.store.audits()),
@@ -405,4 +407,176 @@ test("provider unknown → sent → delivered uses only the original secure repl
   assert.deepEqual(after.lookups, [after.operations[0].operation_id, op, op, op]);
   assert.equal(after.operations.length, 2);
   assert.ok(!ui.button("查原操作回執 · " + op));
+});
+
+test("case-only service identity cannot load the restricted view or submit an intake", async t => {
+  const ui = await mount(t, "service");
+  ui.button("個資請求").click();
+  await until(() => ui.find("[data-state=denied]"));
+  assert.ok(!ui.find("#privacy-id") && !ui.button("受理原案"));
+  assert.equal(ui.requests.length, 0);
+});
+
+for (const method of ["GET", "POST"]) {
+  test("late " + method + " cannot update the new identity or start a follow-up read", async t => {
+    const ui = await scenario(t, "approved");
+    ui.transport.actions = ["process"];
+    if (method === "POST") await ui.query();
+    const arrived = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    ui.transport.after = async (_request, response) => {
+      arrived.resolve();
+      await release.promise;
+      return response;
+    };
+    ui.type();
+    await ui.click(method === "POST" ? "提交核准處置" : "查詢個資原案");
+    await arrived.promise;
+    await ui.switchTo("checker");
+    const count = ui.requests.length;
+    release.resolve();
+    await delay(30);
+    assert.equal(ui.requests.length, count);
+    assert.equal(ui.find("#privacy-id").value, "");
+    assert.ok(!ui.text().includes(ui.id) && !ui.button("查詢待核對原筆 1") && !ui.find("#privacy-detail"));
+    if (method === "POST") assert.ok(!ui.text().includes(ui.posts[0].key));
+    ui.transport.actions = [];
+    await ui.query();
+    assert.ok(!ui.button("以原鍵核對操作回執"));
+    assert.equal(ui.posts.length, method === "POST" ? 1 : 0);
+    assert.equal(ui.requests.at(-1).actor, "checker");
+  });
+}
+
+for (const deniedAt of ["read", "send", "replay"]) {
+  test("revocation during " + deniedAt + " clears evidence, input, key and original action", async t => {
+    const ui = await scenario(t, "approved");
+    ui.transport.actions = ["process"];
+    await ui.query();
+    const digest = ui.find(".work-item details dd").textContent;
+    if (deniedAt === "replay") {
+      ui.transport.after = () => { throw new TypeError("lost"); };
+      await ui.click("提交核准處置");
+      await until(() => ui.find("[data-state=unknown]"));
+      ui.transport.after = (_request, response) => response;
+      ui.transport.actions = ["lookup"];
+      await ui.click("查詢原筆");
+      await until(() => ui.button("以原鍵核對操作回執"));
+    }
+    await fixture({ revoke: true });
+    await ui.click({ read: "查詢個資原案", send: "提交核准處置", replay: "以原鍵核對操作回執" }[deniedAt]);
+    await ui.alert("已無權限");
+    assert.equal(ui.find("#privacy-id").value, "");
+    assert.ok(!ui.text().includes(digest) && !ui.text().includes(ui.id));
+    assert.ok(!ui.find("[data-state=unknown]") && !ui.find("#privacy-detail"));
+    assert.ok(!ui.button("查詢待核對原筆 1") && !ui.button("以原鍵核對操作回執"));
+    await ui.click("返回恢復清單");
+    await ui.enter();
+    assert.ok(!ui.button("查詢待核對原筆 1"));
+    assert.equal((await fixture()).events, deniedAt === "replay" ? 4 : 3);
+  });
+}
+
+test("no receipt recovery with same version, invalid ETag, wrong request or withdrawn actions", async t => {
+  const ui = await scenario(t, "approved");
+  ui.transport.actions = ["process"];
+  let previous;
+  ui.transport.after = async (_request, response) => {
+    previous = await response.clone().json();
+    return response;
+  };
+  await ui.query();
+  ui.transport.after = () => { throw new TypeError("lost"); };
+  await ui.click("提交核准處置");
+  await until(() => ui.find("[data-state=unknown]"));
+  for (const [data, tag] of [[previous, '"3"'], [previous, '"4"'], [{ ...previous, request_id: crypto.randomUUID() }, '"3"']]) {
+    ui.transport.after = () => Response.json(data, { headers: { ETag: tag } });
+    await ui.click("查詢原筆");
+    await until(() => ui.find("[data-state=unknown]"));
+    assert.ok(!ui.button("以原鍵核對操作回執") && !ui.button("提交核准處置"));
+    assert.ok(ui.text().includes(ui.posts[0].key));
+  }
+  ui.transport.after = (_request, response) => response;
+  ui.transport.actions = [];
+  await ui.click("查詢原筆");
+  await ui.detail("處置回執待查");
+  assert.ok(!ui.button("以原鍵核對操作回執"));
+  assert.equal(ui.posts.length, 1);
+});
+
+test("non-replayed or mismatching command receipt cannot clear unknown, old receipt cannot overwrite newer case", async t => {
+  const ui = await scenario(t, "reply");
+  ui.transport.actions = ["reply"];
+  await ui.query();
+  ui.transport.after = () => { throw new TypeError("lost"); };
+  await ui.click("提交安全回覆");
+  await until(() => ui.find("[data-state=unknown]"));
+  ui.transport.actions = ["lookup"];
+  for (const wrong of ["replayed", "action", "status", "version", "request_id"]) {
+    ui.transport.after = async (request, response) => {
+      if (request.method === "GET") return response;
+      const data = await response.json();
+      const headers = new Headers(response.headers);
+      if (wrong === "replayed") headers.set("Idempotency-Replayed", "false");
+      else data[wrong] = { action: "process", status: "responded", version: 9, request_id: crypto.randomUUID() }[wrong];
+      return Response.json(data, { headers });
+    };
+    await ui.click("查詢原筆");
+    await ui.click("以原鍵核對操作回執");
+    await ui.alert("未取得相符的原命令回執");
+    assert.ok(ui.text().includes(ui.posts[0].key));
+    assert.ok(!ui.button("提交安全回覆") && !ui.text().includes("安全回覆已送達"));
+  }
+  ui.transport.after = (_request, response) => response;
+  await fixture({ advance: true });
+  await ui.click("查詢原筆");
+  await ui.click("以原鍵核對操作回執");
+  await until(() => ui.text().includes("已核對原命令回執"));
+  await ui.detail("回覆回執待查 · v7");
+  assert.match(ui.text(), /已寄送，尚未送達/);
+  ui.posts.forEach(p => assert.deepEqual(p, ui.posts[0]));
+  assert.equal((await fixture()).events, 7);
+});
+
+test("a claimed delivery cannot hide unfinished work or lack delivery evidence", async t => {
+  const ui = await scenario(t, "reply");
+  ui.transport.actions = ["reply"];
+  await ui.query();
+  await ui.click("提交安全回覆");
+  await ui.detail("回覆回執待查");
+  await fixture({ advance: true });
+  for (const fault of ["missing proof", "unfinished work"]) {
+    ui.transport.after = async (_request, response) => {
+      const data = await response.json();
+      const [work, reply] = data.operations;
+      data.status = "responded";
+      reply.status = reply.observations[0].status = "delivered";
+      if (fault === "missing proof") reply.observations[0].evidence_id = null;
+      else work.status = work.observations[0].status = "unknown";
+      return Response.json(data, { headers: response.headers });
+    };
+    await ui.query();
+    assert.ok(!ui.text().includes("安全回覆已送達"), fault);
+    assert.ok(!ui.find("#privacy-detail"));
+  }
+  assert.equal(ui.posts.length, 1);
+});
+
+test("an older replay with an impossible reply status does not unlock the current record", async t => {
+  const ui = await scenario(t, "reply");
+  ui.transport.actions = ["reply"];
+  await ui.query();
+  ui.transport.after = () => { throw new TypeError("lost"); };
+  await ui.click("提交安全回覆");
+  await until(() => ui.find("[data-state=unknown]"));
+  await fixture({ advance: true });
+  ui.transport.actions = ["lookup"];
+  ui.transport.after = async (request, response) => request.method === "POST"
+    ? Response.json({ ...await response.json(), status: "responded" }, { headers: response.headers }) : response;
+  await ui.click("查詢原筆");
+  await ui.click("以原鍵核對操作回執");
+  await until(() => !ui.find("#privacy-id").disabled);
+  assert.ok(ui.find("[data-state=unknown]"), "a reply command cannot be its own delivered receipt");
+  assert.ok(ui.text().includes(ui.posts[0].key));
+  assert.equal((await fixture()).events, 7);
 });
