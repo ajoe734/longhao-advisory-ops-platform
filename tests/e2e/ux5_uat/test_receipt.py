@@ -187,3 +187,18 @@ def test_all_unmapped_block_even_if_probe_passes(tmp_path):
     report = receipt.report(tmp_path, binding, rows, selected, commands)
     assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 353, "NOT_RUN": 1}
     assert report["exit_code"] == 2 and report["result"] == "BLOCKED"
+
+
+def test_registry_and_negative_mode(monkeypatch):
+    import sys
+
+    rows = receipt.ledger(receipt.sources())
+    assert rows["S20.1"]["owner"] == "UX5-AUDIT"
+    assert [p.test_id for p in receipt.probes(list(rows))] == ["browser.mjs::workbench", "audit.mjs::audit"]
+    assert receipt.probes(["UX5-UC-20-A-N01", "S20.2"]) == []
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    args = ["run.py", "unused", "--product-sha", head, "--tool-sha", head, "--run-id", "negative"]
+    for extra in ([], ["--case", "S00.1"]):
+        monkeypatch.setattr(sys, "argv", [*args, "--negative", "--case", "S20.1", *extra])
+        with pytest.raises(ValueError, match="negative requires S00.1 alone"):
+            receipt.arguments()

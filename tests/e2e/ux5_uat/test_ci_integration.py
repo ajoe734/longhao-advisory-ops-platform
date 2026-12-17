@@ -219,3 +219,41 @@ def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome)
         assert result.stdout.count(f"# Subtest: {name}\n") == 1
     assert f"# skipped {int(outcome == 'skip')}\n" in result.stdout
     assert f"# fail {int(outcome == 'fail')}\n" in result.stdout
+
+
+@pytest.mark.parametrize("runner,verifier", [(1, 0), (0, 2), (0, 0)])
+def test_audit_step_exit_and_artifact_allowlist(tmp_path, runner, verifier):
+    """Exercise the actual shell with stand-in exit codes and files, without browser credit."""
+    out = tmp_path / "ux5"
+    out.mkdir()
+    python = tmp_path / "python3"
+    python.write_text("""#!/bin/bash
+set -eu
+echo "$*" >> "$RUNNER_TEMP/calls"
+case "$1" in
+  */run.py)
+    mkdir "$2"
+    touch "$2"/{audit.json,audit-world.json,receipt.json,audit-gap-1280.png,audit-locked-1600.png,audit-failure-1440.png}
+    echo "receipt SHA256 $PIN"
+    exit "$RUNNER_CODE"
+    ;;
+  */receipt.py)
+    [[ "${*: -2}" == "--receipt-sha256 $PIN" ]]
+    exit "$VERIFY_CODE"
+    ;;
+  *) exit 3 ;;
+esac
+""")
+    python.chmod(0o755)
+    result = shell("audit", tmp_path, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
+                   GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
+                   VERIFY_CODE=str(verifier), PIN="b" * 64)
+    assert result.returncode == int((out / "audit.exit").read_text()) == (runner or verifier)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert len(calls) == (1 if runner else 2)
+    if not runner:
+        assert calls[1] == calls[0].replace("/run.py", "/receipt.py") + " --receipt-sha256 " + "b" * 64
+    expected = {out / "audit.exit", out / "audit.log", *(out / "audit").iterdir()}
+    (out / "audit/network.json").touch()
+    (out / "audit/raw-headers.log").touch()
+    assert uploads(tmp_path) == expected
