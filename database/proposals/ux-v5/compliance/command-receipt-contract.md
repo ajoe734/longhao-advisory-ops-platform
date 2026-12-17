@@ -1,10 +1,10 @@
 # M14 法遵命令收據唯讀查原契約提案
 
-UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與 S18.1–S18.3）及既有 [UX5-COMPLIANCE-DEV 查原證據](../../../tests/modules/compliance/ux5-command-recovery.md)。本提案供 platform、integration、data 與 UI steward 合作接線。**目前只有記憶體 `InMemoryAtomicStore` 與 `ComplianceService.lookup_command_receipt` 可用；以下 HTTP 路由、共用 OpenAPI／RBAC、PostgreSQL migration 與畫面接線尚未實作。** 實測證據見 [ux5-command-receipts.md](../../../tests/modules/compliance/ux5-command-receipts.md)。
+UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與 S18.1–S18.3）及既有 [UX5-COMPLIANCE-DEV 查原證據](../../../../tests/modules/compliance/ux5-command-recovery.md)。本提案供 platform、integration、data 與 UI steward 合作接線。**目前只有記憶體 `InMemoryAtomicStore` 與 `ComplianceService.lookup_command_receipt` 可用；以下 HTTP 路由、共用 OpenAPI／RBAC、PostgreSQL migration 與畫面接線尚未實作。** 實測證據見 [ux5-command-receipts.md](../../../../tests/modules/compliance/ux5-command-receipts.md)。
 
 ## 1. 現有命令與指紋邊界
 
-沿用 [M14 HTTP 路由](../../../apps/api/src/modules/compliance/http.py)、[CommandBus](../../../apps/api/src/longhao_platform/bus.py) 與 [InMemoryAtomicStore](../../../apps/api/src/longhao_platform/store.py) 既有的七項命令與冪等收據帳本 `_receipts`：
+沿用 [M14 HTTP 路由](../../../../apps/api/src/modules/compliance/http.py)、[CommandBus](../../../../apps/api/src/longhao_platform/bus.py) 與 [InMemoryAtomicStore](../../../../apps/api/src/longhao_platform/store.py) 既有的七項命令與冪等收據帳本 `_receipts`：
 
 | 命令常數 | 註冊命令名稱 | `aggregate_type` | `aggregate_id` 來源 | `expected_version` 與 HTTP `If-Match` 對應 | 現行權限角色 |
 | --- | --- | --- | --- | --- | --- |
@@ -50,7 +50,7 @@ UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與
 
 ## 4. 接回 `apps/admin` S18.1–S18.3 畫面恢復位置
 
-對照 [UX5-COMPLIANCE-DEV](../../../tests/modules/compliance/ux5-command-recovery.md) 與現有前端程式碼：
+對照 [UX5-COMPLIANCE-DEV](../../../../tests/modules/compliance/ux5-command-recovery.md) 與現有前端程式碼：
 
 1. [api.ts](../../../../apps/admin/src/features/compliance/api.ts)：於 `ComplianceApi` 新增 `lookupReceipt(...)` 方法，對接上述 steward 核定後的 HTTP 唯讀端點（帶同一身分授權 `fetcher`）。
 2. [forms.tsx](../../../../apps/admin/src/features/compliance/forms.tsx)：
