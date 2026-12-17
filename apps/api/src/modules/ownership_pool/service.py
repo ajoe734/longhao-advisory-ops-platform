@@ -499,6 +499,15 @@ class OwnershipPoolService:
 
         return self._run_command(context, "assign_maintenance_owner", idempotency_key, {"customer_id": customer_id, **body}, correlation_id, mutate)
 
+    def _claim_fields(self, body: dict[str, Any], actor_id: str) -> tuple[str, datetime, str]:
+        fields = {"salesperson_id", "first_contact_due_at", "reason_code"}
+        self._body(body, fields, fields)
+        salesperson_id = require_uuid(body["salesperson_id"], "salesperson_id")
+        if salesperson_id != actor_id:
+            raise ForbiddenError("sales staff can only claim for themselves", code="claim_requires_self")
+        due = self._parse_time(body["first_contact_due_at"], "first_contact_due_at")
+        return salesperson_id, due, self._reason_code(body["reason_code"])
+
     def claim_pool_customer(
         self,
         context: ActorContext,
@@ -514,12 +523,7 @@ class OwnershipPoolService:
         try:
             pool_entry_id = require_uuid(pool_entry_id, "pool_entry_id")
             self._authorize_staff(context, {"sales"})
-            self._body(body, {"salesperson_id", "first_contact_due_at", "reason_code"}, {"salesperson_id", "first_contact_due_at", "reason_code"})
-            salesperson_id = require_uuid(body["salesperson_id"], "salesperson_id")
-            if salesperson_id != context.actor_id:
-                raise ForbiddenError("sales staff can only claim for themselves", code="claim_requires_self")
-            first_contact_due_at = self._parse_time(body["first_contact_due_at"], "first_contact_due_at")
-            reason_code = self._reason_code(body["reason_code"])
+            salesperson_id, first_contact_due_at, reason_code = self._claim_fields(body, context.actor_id)
             # Only the receiving adapter can supply these bytes. Never recreate
             # them from the parsed payload, even on an idempotent POST replay.
             evidence = ClaimEvidence(pool_entry_id, expected_version, raw_body)
@@ -603,7 +607,7 @@ class OwnershipPoolService:
             if not isinstance(idempotency_key, str) or not _KEY_RE.fullmatch(idempotency_key):
                 return unknown
             receipt = state.claim_receipt(context, idempotency_key)
-            if not receipt or receipt.error or receipt.response_status != 201:
+            if not receipt or not receipt.completed_at or receipt.error or receipt.response_status != 201:
                 return unknown
             evidence = receipt.claim_evidence
             if (
@@ -615,13 +619,21 @@ class OwnershipPoolService:
             ):
                 return unknown
             body = evidence.parsed_body()
-            if (
-                not body or body.get("salesperson_id") != receipt.actor_id
-                or canonical_hash({"pool_entry_id": evidence.pool_entry_id, **body}) != receipt.request_sha256
-            ):
+            if body is None:
+                return unknown
+            try:
+                self._claim_fields(body, receipt.actor_id)
+                fingerprint = canonical_hash({"pool_entry_id": evidence.pool_entry_id, **body})
+            except (DomainError, UnicodeError):
+                return unknown
+            if fingerprint != receipt.request_sha256:
                 return unknown
             assignment = receipt.response_value
-            if not isinstance(assignment, dict) or assignment.get("customer_id") != customer_id:
+            if (
+                not isinstance(assignment, dict) or assignment.get("customer_id") != customer_id
+                or assignment.get("reason_code") != body["reason_code"]
+                or assignment.get("commission_entitlement_granted") is not False
+            ):
                 return unknown
             if not self._can_read_claim(state, context, evidence.pool_entry_id, assignment):
                 return unknown
