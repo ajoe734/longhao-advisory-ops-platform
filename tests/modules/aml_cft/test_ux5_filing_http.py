@@ -217,3 +217,63 @@ def test_return_reapprove_correct_and_read_original(filing):
         assert entry["intent"]["approval_sha256"] == intent.approval_sha256 == summary["approval_sha256"]
         assert entry["receipt"] == summary["receipt"] and entry["received_at"]
     filing.flow.check(["returned", "correction_required", "accepted"], 10, 2, receipts=2, rejected=1, reads=1)
+
+
+def test_lost_response_only_replays_original_lookup(filing):
+    channel = filing.flow.provider
+    channel.lose_response = True
+    body = approved_submission(filing)
+    pending = send(filing, "maker", body, '"3"', "submit-1", status=202, submit=True, writes=("submit_aml_filing",))
+    original = pending["submission_id"]
+    assert pending["state"] == "pending" and pending["receipt"] is None
+    assert (TENANT, original) in channel.accepted
+    stored, = send(filing, "maker")["revisions"]
+    assert stored["intent"]["submission_id"] == original and stored["received_at"] is None
+    send(filing, "maker", body, '"03"', "submit-1", status=422, code="validation_failed")
+    send(filing, "maker", {**body, "approval_sha256": "b" * 64}, '"3"', "submit-1",
+         status=409, code="idempotency_conflict")
+    send(filing, "maker", body, '"4"', "submit-1", status=409, code="idempotency_conflict")
+    send(filing, "maker", body, '"4"', "new-key1", status=409, code="filing_locked")
+    channel.unknown = True
+    assert send(filing, "maker", body, '"3"', "submit-1", status=202, replay=True, lookup=original) == pending
+    filing.flow.check(["pending"], 3, 1, reads=1, rejected=3, lookups=1)
+    channel.unknown = False
+    recovered = send(filing, "maker", body, '"3"', "submit-1", replay=True, lookup=original,
+                     writes=("record_aml_filing_receipt",))
+    assert recovered["receipt"]["submission_id"] == recovered["submission_id"] == original
+    assert recovered["state"] == "accepted" and recovered["version"] == 5
+    assert send(filing, "maker", body, '"3"', "submit-1", replay=True) == recovered
+    assert channel.lookups == [(TENANT, original)] * 2
+    filing.flow.check(["accepted"], 4, 1, reads=1, receipts=1, rejected=3, lookups=2)
+
+
+def test_command_preconditions_and_exact_replay(filing):
+    send(filing, "maker", DRAFT, None, "draft-01", status=428, code="precondition_required")
+    draft = send(filing, "maker", DRAFT, '"1"', "draft-01", writes=("draft_aml_filing",))
+    assert send(filing, "maker", DRAFT, '"1"', "draft-01", replay=True) == draft
+    send(filing, "maker", {**DRAFT, "content": DRAFT["content"].strip()}, '"1"', "draft-01",
+         status=409, code="idempotency_conflict")
+    stale = send(filing, "reviewer", review(draft), '"1"', "review-1", status=412, code="stale_version")
+    assert stale["current_version"] == 2
+    send(filing, "maker", review(draft), '"2"', "review-1", status=403, code="forbidden")
+    maker = filing.identities["maker"]
+    filing.identities["maker"] = replace(maker, roles=maker.roles | {"aml_supervisor"})
+    send(filing, "maker", review(draft), '"2"', "review-1", status=403, code="maker_checker_violation")
+    approved = send(filing, "reviewer", review(draft), '"2"', "review-1", writes=("approve_aml_filing",))
+    body = submission(approved)
+    send(filing, "maker", body, None, "submit-1", status=428, code="precondition_required")
+    send(filing, "maker", body, '"2"', "submit-1", status=412, code="stale_version")
+    filing.flow.check(["approved"], 2, 0, rejected=7)
+
+
+def test_reject_invalid_headers_and_client_authority(filing):
+    for extra in ({"actor_id": SUPERVISOR}, {"tenant_id": OTHER_TENANT}, {"roles": ["aml_supervisor"]},
+                  {"receipt": {"outcome": "accepted"}}, {"action": "resubmit"}):
+        body = {**DRAFT, **extra}
+        assert not filing.schemas["AmlFilingCommand"].is_valid(body)
+        send(filing, "maker", body, '"1"', "draft-01", status=422, code="validation_failed")
+    for key in (None, "short", "bad key value"):
+        send(filing, "maker", DRAFT, '"1"', key, status=422, code="validation_failed")
+    for tag in ('W/"1"', '1', '*', '"0"', '"01"'):
+        send(filing, "maker", DRAFT, tag, "draft-01", status=422, code="validation_failed")
+    filing.flow.check([], 0, 0)
