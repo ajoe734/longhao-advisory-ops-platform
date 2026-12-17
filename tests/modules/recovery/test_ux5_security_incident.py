@@ -684,3 +684,48 @@ def test_handler_failure_does_not_store_partial_state_or_receipt(case):
     case.receipt()
     assert not case.core.execute(cmd, case.owner).replayed
     assert len(case.store.audits()) == len(case.store.outbox()) == case.row().version == 5
+
+
+@pytest.mark.parametrize("action", ["approve", "lookup", "view", "notice"])
+def test_material_drift_during_approval_recheck(case, action):
+    if action == "approve":
+        case.controls()
+        case.stage("approve", "approved")
+    else:
+        case.approve()
+        case.prove("verify", "passed")
+        case.receipt()
+        case.lookup()
+        case.grant(case.owner, "notice")
+    calls = []
+    original = case.source.evidence
+
+    def changed(tenant, uid, kind, version):
+        result = original(tenant, uid, kind, version)
+        calls.append(kind)
+        if calls == ["approve", "approve"]:
+            case.source.facts = replace(case.source.facts, systems=("new-system",))
+        return result
+
+    case.source.evidence = changed
+    before = case.snapshot()
+    if action in ("approve", "lookup"):
+        actor = case.checker if action == "approve" else case.owner
+        case.reject(case.command(action), actor, "INCIDENT_MATERIAL_CHANGED")
+    else:
+        with pytest.raises(PlatformError, match="INCIDENT_MATERIAL_CHANGED"):
+            if action == "view":
+                case.view()
+            else:
+                case.core.approved_notice(case.owner, case.uid, case.source.facts.notices[0].operation_id)
+    assert case.snapshot() == before
+
+
+def test_conflicting_original_receipts_at_same_instant(case):
+    case.approve()
+    case.prove("verify", "passed")
+    failed = case.receipt("failed")
+    case.lookup()
+    case.receipt("delivered", observed_at=failed.observed_at)
+    case.reject(case.command("lookup"), case.owner, "INCIDENT_RECEIPT_INVALID")
+    assert not case.view()["complete"]
