@@ -573,3 +573,27 @@ test("retrying the same reopen attempt after a transient failure replays the sam
   assert.equal(reopenRequests[0].headers["idempotency-key"], reopenRequests[1].headers["idempotency-key"],
     "an unchanged retry of the same attempt must reuse the same Idempotency-Key, not mint a fresh one");
 });
+
+for (const kind of ["resolve", "reopen"]) {
+  test(`lost ${kind} response forces a read before another decision`, async (t) => {
+    const reopens = kind === "reopen";
+    const { state, requests, fetcher } = fakeServer({ state: reopens ? "resolved" : "assigned" });
+    if (!reopens) state.interactions.push(outboundInteraction());
+    state[reopens ? "onReopen" : "onResolve"] = (record, server) => {
+      conflictOrSuccess(record, server, reopens ? "reopened" : "resolved");
+      throw new TypeError("response lost");
+    };
+    await mountScreen(t, fetcher);
+    const edit = (text) => reopens ? fillReopenForm("same_problem_recurred", text) : fillResolutionForm("resolved", text);
+    const label = reopens ? "重開案件" : "結案";
+    await edit("首次說明");
+    await act(async () => button(label).click());
+    await edit("修改說明");
+    await act(async () => button(label).click());
+    assert.equal(requests.filter(row => row.method === "POST").length, 1);
+    await act(async () => button("查詢原案").click());
+    assert.equal(requests.filter(row => row.method === "POST").length, 1);
+    assert.ok(requests.some((row, i) => row.method === "GET" && i > requests.findIndex(r => r.method === "POST")));
+    assert.match(document.body.textContent, /v4/);
+  });
+}
