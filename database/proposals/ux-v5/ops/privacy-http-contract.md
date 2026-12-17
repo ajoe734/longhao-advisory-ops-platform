@@ -1,4 +1,4 @@
-# UX5-OPS-DEV-5 個資權利請求授權 HTTP adapter 契約提案
+# UX5-OPS-DEV-5／DEV-7 個資權利請求授權 HTTP adapter 契約提案
 
 原卡：`UX5-OPS`（保留原交付與外部驗收，本卡不修改）。前置核心：`UX5-OPS-DEV-4`（`privacy.py`、`privacy_ports.py`）。本檔是提案，不是已核准契約。
 
@@ -29,12 +29,31 @@
 | 操作 | 本文與標頭 |
 |---|---|
 | POST | `{request_id, version, action, status}`，`ETag` 為回執版本，`Idempotency-Replayed` 為 `true` 或 `false`。重播可比現況舊。 |
-| GET view | `{request_id, version, status, missing, received_at, kind, target, evidence, approval, decisions, operations}`，`ETag` 為當前版本。無可用方案時 `target`、`evidence`、`approval` 為 null，`decisions` 為空陣列。 |
+| GET view | `{request_id, version, status, missing, received_at, kind, target, evidence, approval, decisions, operations, allowed_actions}`，`ETag` 為當前版本。無可用方案時 `target`、`evidence`、`approval` 為 null，`decisions` 為空陣列。 |
 | GET case | `{status, received_at, customer_result}`。送達前 `customer_result` 為 null。送達後只有 `outcome`（`processed` 或 `limited`）及 `items`（逐項 `category, action, reason`），排除受限類別及原件、證據、回執識別。 |
 
 錯誤經平台 `PlatformError` 處理。401/400 由 authenticator 決定。403 含拒權、同人自核，404 含原案歸屬不符。409 含同鍵異文、核定目標失效、回執不符或不可重做。412 含 CAS、`PRIVACY_SOURCE_CHANGED`、`PRIVACY_ORIGIN_CHANGED`。識別、本文或標頭格式錯誤回 422，缺任一命令前置標頭回 428。
 
+## DEV-7 單案可用動作
+
+成功讀取內部原案時，`PrivacyRequests.view` 固定回傳 `allowed_actions` 字串陣列。沿用 DEV-6 的 [PrivacyView](../../../../apps/admin/src/features/recovery/privacyApi.ts)。空陣列表示本次沒有可執行動作。舊版缺欄時工作頁維持唯讀。客服 `/case` 與命令回執均不含此欄。受理 `receive` 只用於未建案的 v0，已受理原案不再列出。
+
+每次 GET 先核對已認證人員的 `view` 權限、租戶、原案與當事人，再用同一份來源與原案快照逐項檢查現行角色、`PrivacyAccess.allowed` 和命令前置條件。無權讀原案仍回 403，來源歸屬不符仍回 404。下列動作只在各自通過時列入，沒有額外的授權或執行效果。
+
+| 動作 | 必要條件與限制 |
+|---|---|
+| `refresh` | 尚未處置。可重查待補正的原案，原受理時間保留，既有方案須重新評估。 |
+| `assess` | 已可評估、待核、已核、待回覆或退回，且本人、範圍、通路、回覆、更正所需摘要、政策與副本清單齊備。處置後不得改已執行範圍，退回須改通路或回覆。 |
+| `approve` | 待核的最新方案與現行來源及摘要相符，核決人與評估人不同。POST 仍須帶該版 `revision` 和 `digest`。 |
+| `process` | 尚未處置，核定版本與摘要都符合現行方案及來源。刪除仍只許試算。 |
+| `reply` | 已可安全回覆，核定仍符合當前方案與來源。修改退回內容後須重核，不重做已完成的處置。 |
+| `lookup` | 至少一筆已提交的處置或副本待查（`pending`、`unknown`、`failed`），或安全回覆待查（`pending`、`unknown`、`sent`）。只能查原案內相符且尚未終結的 `operation_id`，不能據此重送。 |
+
+GET 不執行命令、不查回執，也不寫入原案、audit 或 outbox。可用動作會隨權限及來源改變，原案版號與 ETag 可能相同。每次操作仍由伺服器重新驗權，新命令另核對版本與業務條件。傳入 `allowed_actions` 一律回 422。重播沿用原鍵、原文與原版，經現行權限和原案歸屬檢查後只回原回執，須重新 GET 取得現況。
+
 ## 邊界
+
+DEV-7 僅擴充本庫隔離契約提案。正式接線尚未核准。[驗證證據](../../../../tests/modules/recovery/ux5-privacy-actions.md) 區分隔離測試、工作頁與正式接線。
 
 - principal 只來自注入的現有 authenticator；adapter 不讀角色或租戶標頭。內部 capability `privacy_request_scoped` 由核心在授權後自配，不經 HTTP。
 - 來源原件、本人驗證、政策、副本與回執全由 server-side ports 提供。
