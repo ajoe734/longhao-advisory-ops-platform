@@ -21,6 +21,7 @@ from .domain import (
     Assignment,
     AuditEvent,
     ActorContext,
+    ClaimEvidence,
     ConflictError,
     DomainError,
     EmployeeDeparture,
@@ -505,6 +506,7 @@ class OwnershipPoolService:
         expected_version: int | None,
         idempotency_key: str,
         correlation_id: str | None = None,
+        raw_body: bytes | None = None,
     ) -> ServiceResponse:
         correlation_id = self._correlation(correlation_id)
         try:
@@ -516,6 +518,11 @@ class OwnershipPoolService:
                 raise ForbiddenError("sales staff can only claim for themselves", code="claim_requires_self")
             first_contact_due_at = self._parse_time(body["first_contact_due_at"], "first_contact_due_at")
             reason_code = self._reason_code(body["reason_code"])
+            # Only the receiving adapter can supply these bytes. Never recreate
+            # them from the parsed payload, even on an idempotent POST replay.
+            evidence = ClaimEvidence(pool_entry_id, expected_version, raw_body)
+            if raw_body is not None and evidence.parsed_body() != body:
+                raise ValidationError("claim bytes do not match the request body")
         except DomainError as exc:
             self._audit_failure(context, "claim_pool_customer", correlation_id, exc.code)
             raise
@@ -564,7 +571,10 @@ class OwnershipPoolService:
             self._emit_assignment_changed(state, context, assignment, correlation_id, now)
             return self._assignment_outcome(assignment, context, 201)
 
-        return self._run_command(context, "claim_pool_customer", idempotency_key, {"pool_entry_id": pool_entry_id, **body}, correlation_id, mutate)
+        return self._run_command(
+            context, "claim_pool_customer", idempotency_key, {"pool_entry_id": pool_entry_id, **body},
+            correlation_id, mutate, claim_evidence=evidence,
+        )
 
     def release_maintenance_owner(
         self,
@@ -952,6 +962,8 @@ class OwnershipPoolService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
+        *,
+        claim_evidence: ClaimEvidence | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             self._audit_failure(context, operation, correlation_id, "validation_failed")
@@ -981,6 +993,7 @@ class OwnershipPoolService:
                 error=outcome.error,
                 completed_at=self._clock(),
                 aggregate_version=outcome.aggregate_version,
+                claim_evidence=claim_evidence,
             )
             return outcome, False
 
