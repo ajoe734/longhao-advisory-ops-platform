@@ -90,19 +90,23 @@ export class PeopleError extends Error {
 export type WorkList = { items: Work[]; policy: Policy };
 export type StaffList = { items: Staff[]; policy: Policy };
 type Proposal = {
-  type: "proposal"; staff: Staff; knownIds: Set<string>;
+  type: "proposal"; staff: Pick<Staff, "staff_id" | "revision">; knownIds: string[];
   body: { kind: ChangeKind; effective_at: string; details: Record<string, unknown>; reason: string; evidence_id: string };
 };
-type Decision = { type: "decision"; change: Change; body: { decision: "approve" | "return"; reason: string } };
+type Decision = {
+  type: "decision"; staffRevision: number;
+  change: Pick<Change, "staff_id" | "id" | "revision" | "kind" | "maker_id" | "evidence_id">;
+  body: { decision: "approve" | "return"; reason: string };
+};
 type Assignment = {
-  type: "work"; work: Pick<Work, "tenant_id" | "report_version_id" | "revision" | "assignee_id" | "state">;
+  type: "work"; work: Pick<Work, "tenant_id" | "report_version_id" | "revision" | "assignee_id">;
   body: { reason: string; evidence_id: string } & ({ action: "recuse" } | { action: "assign"; assignee_id: string });
 };
 type Intent = Proposal | Decision | Assignment;
 export type Attempt = {
   intent: Intent; actor: string; path: string; revision: number; key: string; body: string; sent: string;
   state: "pending" | "unknown" | "changed"; reference?: string; last?: string;
-  fields: FormData;
+  draft?: { fields: FormData; before: string };
 };
 
 function target(intent: Intent) {
@@ -129,17 +133,21 @@ function sameDetails(expected: Record<string, unknown>, actual: Change["details"
     });
 }
 
+function sameChange(change: Decision["change"], row: Change) {
+  return row.id === change.id && row.staff_id === change.staff_id && row.maker_id === change.maker_id &&
+    row.kind === change.kind && row.evidence_id === change.evidence_id;
+}
+
 function matchesChange(command: Proposal | Decision, actor: string, row: Change) {
   if (command.type === "proposal") {
     const { staff, body, knownIds } = command;
-    return row.staff_id === staff.staff_id && !!row.id && !knownIds.has(row.id) &&
+    return row.staff_id === staff.staff_id && !!row.id && !knownIds.includes(row.id) &&
       row.maker_id === actor && row.state === "requested" && row.revision === 1 && row.kind === body.kind &&
       row.evidence_id === body.evidence_id.toLowerCase() && row.reason === body.reason.trim() &&
       Date.parse(row.effective_at) === Date.parse(body.effective_at) && sameDetails(body.details, row.details);
   }
   const { change, body } = command;
-  return row.id === change.id && row.staff_id === change.staff_id && row.revision === change.revision + 1 &&
-    row.maker_id === change.maker_id && row.kind === change.kind && row.evidence_id === change.evidence_id &&
+  return sameChange(change, row) && row.revision === change.revision + 1 &&
     row.checker_id === actor && row.decision_reason === body.reason.trim() && !!row.decided_at &&
     row.state === (body.decision === "approve" ? "approved" : "returned");
 }
@@ -151,6 +159,7 @@ function matchesWork({ work, body }: Assignment, actor: string, current: Work) {
   const rows = current.history.filter(row => row.revision === revision);
   const row = rows[0];
   return rows.length === 1 && !!row && row.actor_id === actor && row.action === body.action &&
+    (current.revision !== revision || current.assignee_id === row.assignee_id) &&
     row.previous_assignee_id === work.assignee_id && row.assignee_id === (body.action === "assign" ? body.assignee_id : null) &&
     row.evidence_id === body.evidence_id.toLowerCase() && row.reason === body.reason.trim();
 }
@@ -161,10 +170,12 @@ function matchesOriginal({ intent, actor }: Attempt, view: StaffView | WorkList)
   if (intent.type === "proposal") {
     // A proposal has no staff revision on its own history row. Only an isolated
     // insertion immediately following the captured staff snapshot is attributable.
-    if (view.staff.revision !== intent.staff.revision + 1 || view.history.length !== intent.knownIds.size + 1) return false;
-    const ids = new Set(view.history.map(row => row.id));
-    for (const id of intent.knownIds) if (!ids.has(id)) return false;
+    if (view.staff.revision !== intent.staff.revision + 1 || view.history.length !== intent.knownIds.length + 1) return false;
+    const known = new Set(intent.knownIds);
+    const added = view.history.filter(row => !known.has(row.id));
+    return added.length === 1 && !!added[0] && matchesChange(intent, actor, added[0]);
   }
+  if (view.staff.revision <= intent.staffRevision) return false;
   return view.history.some(row => matchesChange(intent, actor, row));
 }
 
@@ -195,7 +206,7 @@ async function peopleRequest<T>(fetcher: typeof fetch, path: string, options: { 
 
 type Load<T> =
   | { kind: "loading" }
-  | { kind: "ready"; value: T }
+  | { kind: "ready"; value: T; pending: Set<string> }
   | { kind: "error"; error: unknown };
 
 type PeopleData = StaffList | StaffView | WorkList;
@@ -208,7 +219,8 @@ function validView(session: PeopleSession, path: string, value: PeopleData) {
     const staff = value.staff;
     return !!staff?.staff_id && path === `/staff/${encodeURIComponent(staff.staff_id)}` &&
       Number.isSafeInteger(staff.revision) && Array.isArray(staff.roles) && Array.isArray(value.allowed_changes) &&
-      Array.isArray(value.history) && value.history.every(row => row?.staff_id === staff.staff_id && row.id && row.details);
+      Array.isArray(value.history) && new Set(value.history.map(row => row.id)).size === value.history.length &&
+      value.history.every(row => row?.staff_id === staff.staff_id && row.id && row.details);
   }
   if (!Array.isArray(value.items)) return false;
   if (path === "/staff") return Array.isArray(value.policy.pending_company_decisions) &&
@@ -219,8 +231,7 @@ function validView(session: PeopleSession, path: string, value: PeopleData) {
   if (!items.every(row => row?.tenant_id && row.tenant_id === tenant && row.report_version_id &&
     Number.isSafeInteger(row.revision) && Array.isArray(row.history) && row.history.every(Boolean) &&
     Array.isArray(row.allowed_actions) && Array.isArray(row.eligible_assignees) && Array.isArray(row.instruments))) return false;
-  session.tenant = tenant;
-  return true;
+  return new Set(items.map(row => row.report_version_id)).size === items.length;
 }
 
 export function usePeopleQuery<T extends PeopleData>(session: PeopleSession, path: string) {
@@ -231,13 +242,24 @@ export function usePeopleQuery<T extends PeopleData>(session: PeopleSession, pat
     const controller = new AbortController();
     reader.current = controller;
     peopleRequest<T>(session.fetcher, path, { signal: controller.signal })
-      .then(value => {
+      .then(async value => {
         if (controller.signal.aborted) return;
         if (!validView(session, path, value)) throw new Error("Invalid People view");
-        setResult({ kind: "ready", value });
+        const work = path === "/work-items" ? value as WorkList : undefined;
+        await verifyIdentity(session, controller.signal, work);
+        if (!controller.signal.aborted) setResult({ kind: "ready", value,
+          pending: "items" in value ? pendingResources(session, path) : new Set() });
       })
       .catch((error: unknown) => { if (!controller.signal.aborted) setResult({ kind: "error", error }); });
-    return () => controller.abort();
+    const hide = () => controller.abort();
+    const show = (event: PageTransitionEvent) => { if (event.persisted) refresh(); };
+    window.addEventListener("pagehide", hide);
+    window.addEventListener("pageshow", show);
+    return () => {
+      controller.abort();
+      window.removeEventListener("pagehide", hide);
+      window.removeEventListener("pageshow", show);
+    };
   }, [session, path, tick]);
   function refresh() {
     reader.current?.abort();
@@ -251,21 +273,105 @@ export function usePeopleQuery<T extends PeopleData>(session: PeopleSession, pat
   return { result, refresh, restrict };
 }
 
-// App memoizes authorizedFetch per login. Keep only unresolved commands across
-// route/row remounts in this session, without persisting credentials or drafts.
+// App memoizes authorizedFetch per login. The live slots own the UI and 412
+// drafts only. Every unresolved POST also has a tab-scoped record.
 type Feedback = { receipt: string } | { error: unknown };
 type Slot = { attempts: Map<string, Attempt>; notify?: (resource: string, update?: Feedback | "conflict") => void };
-export type PeopleSession = { id: number; scope: string; actor: string; tenant?: string; fetcher: typeof fetch; slots: Map<string, Slot> };
+export type PeopleSession = { id: number; identity: DevIdentity; actor: string; tenant?: string; fetcher: typeof fetch; slots: Map<string, Slot> };
 const sessions = new WeakMap<typeof fetch, PeopleSession>();
 let sequence = 0;
 export function peopleSession(fetcher: typeof fetch, identity: DevIdentity): PeopleSession {
-  const scope = JSON.stringify([identity.key, identity.actor_type, identity.actor_id, identity.group, identity.roles]);
   let session = sessions.get(fetcher);
-  if (session?.scope !== scope) {
-    session = { id: ++sequence, scope, actor: identity.actor_id, fetcher, slots: new Map() };
+  if (session?.identity !== identity) {
+    session = { id: ++sequence, identity, actor: identity.actor_id, fetcher, slots: new Map() };
     sessions.set(fetcher, session);
   }
   return session;
+}
+
+// The shell retains the selected menu entry, not the roster's tenant. Bind the
+// exact authorization used by authorizedFetch to one current human, both ways.
+// The authenticated People GET still decides visibility of the actual resource.
+async function verifyIdentity(session: PeopleSession, signal: AbortSignal, work?: WorkList) {
+  const { identity, actor, fetcher } = session;
+  const response = await fetcher("/internal/platform/dev-identities", {
+    headers: { Accept: "application/json" }, cache: "no-store", credentials: "same-origin", signal,
+  });
+  const mismatch = new PeopleError(403, "PEOPLE_IDENTITY", "無法核對目前身分，請重新登入。");
+  if (!response.ok) throw mismatch;
+  const roster: { tenant_id?: string; items: DevIdentity[] } = await response.json();
+  const matches = roster.items.filter(row => row.key === identity.key || row.actor_id === actor ||
+    row.authorization === identity.authorization);
+  const current = matches[0];
+  if (!actor || !identity.authorization || identity.actor_type !== "human" || matches.length !== 1 ||
+      current?.actor_type !== "human" || current.key !== identity.key || current.actor_id !== actor || current.authorization !== identity.authorization ||
+      JSON.stringify([...current.roles].sort()) !== JSON.stringify([...identity.roles].sort())) throw mismatch;
+
+  // Older rosters omit tenant_id. Only an authorized, non-empty, single-tenant
+  // research list can supply it in that case. Staff summaries have no tenant.
+  if (roster.tenant_id === undefined && !work && identity.roles.some(role => REVIEW_ROLES.includes(role))) {
+    work = await peopleRequest<WorkList>(fetcher, "/work-items", { signal });
+    if (!validView(session, "/work-items", work)) throw mismatch;
+  }
+  const tenant = roster.tenant_id ?? work?.items[0]?.tenant_id;
+  if (typeof tenant !== "string" || !tenant || (session.tenant && tenant !== session.tenant) ||
+      work?.items.some(row => row.tenant_id !== tenant)) throw mismatch;
+  signal.throwIfAborted();
+  session.tenant = tenant;
+}
+
+export const REVIEW_ROLES = ["analyst", "analyst_signer", "research_supervisor"];
+
+function storageKey(session: PeopleSession, route: string, resource = "") {
+  if (!session.tenant) throw new Error("Missing People tenant");
+  const group = route === "/work-items" ? "work" : "staff";
+  return "longhao.admin.people.v1:" + JSON.stringify([session.tenant, session.actor, group]) + ":" + resource;
+}
+
+// An authorized directory may omit a previously visible subject. Count such
+// entries as unresolved without opening the envelope or rendering its ID.
+function pendingResources(session: PeopleSession, route: string) {
+  const prefix = storageKey(session, route);
+  const result = new Set<string>();
+  const storage = window.sessionStorage;
+  for (let i = 0; i < storage.length; i++) {
+    const key = storage.key(i);
+    if (key?.startsWith(prefix)) result.add(key.slice(prefix.length));
+  }
+  return result;
+}
+
+// Only the command's wire bytes and comparison identifiers cross documents.
+// No drafts, roster, permission flags, response bodies or server error text.
+function envelope(session: PeopleSession, attempt: Attempt) {
+  const { body: _, ...binding } = attempt.intent;
+  const { actor, key, sent, body } = attempt;
+  return JSON.stringify({ tenant: session.tenant, actor, key, sent, body, binding });
+}
+
+function restore(session: PeopleSession, route: string, resource: string): Attempt | undefined {
+  const raw = window.sessionStorage.getItem(storageKey(session, route, resource));
+  if (raw === null) return;
+  const { tenant, actor, key, sent, body, binding } = JSON.parse(raw);
+  const intent: Intent = { ...binding, body: JSON.parse(body) };
+  const { revision, path, resource: subject } = target(intent);
+  if (tenant !== session.tenant || actor !== session.actor || subject !== resource ||
+      (intent.type === "work") !== (route === "/work-items") || !Number.isSafeInteger(revision) || revision < 1 ||
+      typeof key !== "string" || !/^people:[\da-f-]{36}$/i.test(key) || !Number.isFinite(Date.parse(sent)) ||
+      typeof intent.body.reason !== "string" ||
+      (intent.type === "proposal" && (!Array.isArray(intent.knownIds) || !intent.body.details ||
+        !Object.hasOwn(CHANGE_LABELS, intent.body.kind) || typeof intent.body.evidence_id !== "string")) ||
+      (intent.type === "decision" && (!intent.change.id || !Number.isSafeInteger(intent.staffRevision) ||
+        !["approve", "return"].includes(intent.body.decision))) ||
+      (intent.type === "work" && (intent.work.tenant_id !== tenant || typeof intent.body.evidence_id !== "string" ||
+        !["recuse", "assign"].includes(intent.body.action)))) throw new Error("Invalid pending People command");
+  return { intent, actor, key, sent, body, revision, path, state: "unknown" };
+}
+
+function clearOriginal(session: PeopleSession, route: string, resource: string, attempt: Attempt) {
+  const name = storageKey(session, route, resource);
+  if (window.sessionStorage.getItem(name) !== envelope(session, attempt)) throw new Error("People command changed");
+  window.sessionStorage.removeItem(name);
 }
 
 export function usePeopleCommand<T extends StaffView | WorkList>(
@@ -302,49 +408,113 @@ export function usePeopleCommand<T extends StaffView | WorkList>(
     return () => { delete slot.notify; };
   });
 
-  // Reconcile only on a fresh, authorized GET, never on a form edit or POST failure.
+  const lifetime = useRef<AbortController | null>(null);
+  useLayoutEffect(() => {
+    const activate = () => {
+      if (!lifetime.current || lifetime.current.signal.aborted) lifetime.current = new AbortController();
+    };
+    const leave = () => {
+      lifetime.current?.abort();
+      for (const [resource, attempt] of slot.attempts) {
+        if (attempt.state !== "changed") slot.attempts.delete(resource);
+      }
+    };
+    activate();
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("pageshow", activate);
+    return () => {
+      leave();
+      window.removeEventListener("pagehide", leave);
+      window.removeEventListener("pageshow", activate);
+    };
+  }, [slot]);
+
+  function storageFailure() {
+    restrict(new PeopleError(503, "PEOPLE_STORAGE", "無法核對本分頁的原命令，請確認分頁儲存可用後重新查詢。"));
+  }
+
+  // Hydrate only resources present in this authorized read. Re-read the same
+  // envelope on every lookup, including in the document that sent the POST.
   useLayoutEffect(() => {
     if (result.kind === "error" && denied(result.error)) onDenied(result.error);
-    if (result.kind !== "ready") return;
-    for (const [resource, attempt] of slot.attempts) {
-      if (attempt.state !== "unknown" || attempt.actor !== actor) continue;
-      if (matchesOriginal(attempt, result.value)) {
-        slot.attempts.delete(resource);
-        report(resource, { receipt: "已查到相符的原筆紀錄，請核對沿革與證據。" });
-        onSaved?.();
-      } else {
-        slot.attempts.set(resource, { ...attempt, last: new Date().toISOString() });
-        render();
+    if (result.kind !== "ready" || lifetime.current?.signal.aborted) return;
+    const resources = "staff" in result.value ? [result.value.staff.staff_id] :
+      result.value.items.map(row => row.report_version_id);
+    try {
+      for (const resource of resources) {
+        const live = slot.attempts.get(resource);
+        if (live && live.state !== "unknown") continue;
+        const attempt = restore(session, route, resource);
+        if (!attempt) continue;
+        const intent = attempt.intent;
+        if (intent.type === "decision" && (!("staff" in result.value) ||
+            !result.value.history.some(row => sameChange(intent.change, row)))) {
+          restrict(new PeopleError(503, "PEOPLE_TARGET", "原異動目前無法核對，仍待查。"));
+          return;
+        }
+        if (matchesOriginal(attempt, result.value)) {
+          clearOriginal(session, route, resource, attempt);
+          slot.attempts.delete(resource);
+          report(resource, { receipt: "已查到相符的原筆紀錄，請核對沿革與證據。" });
+          onSaved?.();
+        } else {
+          slot.attempts.set(resource, { ...attempt, last: new Date().toISOString() });
+          render();
+        }
       }
-    }
-  }, [result, slot, actor]);
+    } catch { storageFailure(); }
+  }, [result, slot, session, route]);
 
-  async function submit(intent: Intent, fields: FormData, message: string) {
+  async function submit(intent: Intent, fields: FormData, message: string, before: string) {
     const { resource, revision, path } = target(intent);
-    if (slot.attempts.has(resource) || !slot.notify || sessions.get(fetcher) !== session) return;
-    const attempt: Attempt = { intent, fields, actor, revision, path, key: idempotencyKey("people"),
+    const signal = lifetime.current?.signal;
+    if (result.kind !== "ready" || !signal || signal.aborted || slot.attempts.has(resource) ||
+        !slot.notify || sessions.get(fetcher) !== session) return;
+    const attempt: Attempt = { intent, actor, revision, path, key: idempotencyKey("people"),
       body: JSON.stringify(intent.body), sent: new Date().toISOString(), state: "pending" };
     slot.attempts.set(resource, attempt);
     slot.notify(resource);
+    // Keep the authorized form, reservation and dispatch in one turn. A
+    // subsequent identity change detaches the response, never the reservation.
+    try {
+      const name = storageKey(session, route, resource);
+      if (window.sessionStorage.getItem(name) !== null) throw new Error("Unresolved People command");
+      window.sessionStorage.setItem(name, envelope(session, attempt));
+    } catch {
+      slot.attempts.delete(resource);
+      storageFailure();
+      return;
+    }
+
+    let feedback: Feedback | "conflict" = { receipt: message };
     try {
       const saved = await peopleRequest<Work | Change>(fetcher, path, attempt);
       const verified = intent.type === "work"
         ? "report_version_id" in saved && saved.revision === revision + 1 && matchesWork(intent, actor, saved)
         : "staff_id" in saved && matchesChange(intent, actor, saved);
       if (!verified) throw new Error("Unverified People receipt");
-      slot.attempts.delete(resource);
-      slot.notify?.(resource, { receipt: message });
     } catch (failure) {
+      if (signal.aborted) return;
       const http = failure instanceof PeopleError ? failure : null;
-      if (!http || http.status === 408 || http.status >= 500 || http.status === 412) {
-        const conflict = http?.status === 412;
-        slot.attempts.set(resource, { ...attempt, state: conflict ? "changed" : "unknown", reference: http?.reference });
-        slot.notify?.(resource, conflict ? "conflict" : undefined);
-      } else {
-        slot.attempts.delete(resource);
-        slot.notify?.(resource, { error: failure });
+      if (!http || http.status === 408 || http.status >= 500) {
+        slot.attempts.set(resource, { ...attempt, state: "unknown", reference: http?.reference });
+        slot.notify?.(resource);
+        return;
       }
+      feedback = http.status === 412 ? "conflict" : { error: failure };
     }
+    if (signal.aborted) return;
+    try {
+      clearOriginal(session, route, resource, attempt);
+    } catch {
+      slot.attempts.delete(resource);
+      storageFailure();
+      return;
+    }
+    if (feedback === "conflict") {
+      slot.attempts.set(resource, { ...attempt, state: "changed", draft: { fields, before } });
+    } else slot.attempts.delete(resource);
+    slot.notify?.(resource, feedback);
   }
 
   function release(attempt: Attempt) {
