@@ -1,5 +1,7 @@
 """UC-21-D HTTP tests using DEV-9's real core, store, validator and synthetic ports."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Barrier
 from uuid import UUID, uuid4
 
 import pytest
@@ -323,3 +325,166 @@ def test_grant_and_role_headers_cannot_override_principal_checks(http, changes):
                 403, "INCIDENT_ACCESS_DENIED", headers={"X-Roles": "compliance_reviewer"})
     http.reject("checker", {"action": "assess", "digest": http.case.source.facts.digest},
                 403, "INCIDENT_ACCESS_DENIED", headers={"X-Actor-Id": str(http.case.owner.actor_id)})
+
+
+def test_original_timeout_replay_and_revocation(http):
+    case = http.case
+    case.approve()
+    source = case.source
+    operation = UUID(http.operation)
+    body = {"action": "lookup", "operation_id": str(operation)}
+    request = {"key": "original:lost-response", "version": 4}
+    source.receipts[operation] = TimeoutError()
+    first = http.post("owner", body, **request)
+    assert first.status_code == 200 and first.headers["idempotency-replayed"] == "false"
+    assert first.json() == {"action": "lookup", "version": 5, "incident_id": str(case.uid)}
+    assert http.read()["notification"] == "unknown"
+    case.receipt("delivered")
+    http.act("lookup", operation_id=str(operation))
+    before = case.snapshot()
+    retry = http.post("owner", body, **request)
+    assert retry.json() == first.json() and retry.headers["idempotency-replayed"] == "true"
+    assert retry.headers["etag"] == first.headers["etag"] == '"5"'
+    assert http.read()["notification"] == "delivered" and http.read()["version"] == 6
+    assert case.snapshot() == before
+    http.reject("owner", {**body, "operation_id": str(uuid4())}, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT", **request)
+    http.reject("owner", body, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT", key=request["key"], version=6)
+    http.reject("owner", body, 412, "STALE_AGGREGATE_VERSION", version=4)
+    case.grant(case.owner, "notice")
+    assert http.get(suffix=f"/notices/{operation}").status_code == 200
+    source.grants.clear()
+    for suffix in ("", "/investigation", f"/notices/{operation}"):
+        assert http.get(suffix=suffix).status_code == 403
+    http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED", **request)
+    http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED")
+    assert source.lookups == [(case.tenant, case.uid, operation)] * 2
+
+
+def test_only_approved_original_is_read_and_receipt_must_match(http):
+    case = http.case
+    case.approve()
+    case.grant(case.checker, "notice")
+    wrong = str(uuid4())
+    response = http.get("checker", f"/notices/{wrong}")
+    assert response.status_code == 409 and response.json()["title"] == "INCIDENT_OPERATION_MISMATCH"
+    http.reject("owner", {"action": "lookup", "operation_id": wrong}, 409, "INCIDENT_OPERATION_MISMATCH")
+    assert case.source.lookups == []
+    case.receipt(operation_id=UUID(wrong))
+    http.reject("owner", {"action": "lookup", "operation_id": http.operation}, 409, "INCIDENT_RECEIPT_INVALID")
+    assert case.source.lookups == [(case.tenant, case.uid, UUID(http.operation))]
+    assert http.read()["notification"] == "unknown"
+
+
+@pytest.mark.parametrize("drift", ["material", "withdrawn"])
+def test_current_material_and_approval_required_after_success(http, drift):
+    case = http.case
+    source = case.source
+    case.approve()
+    case.grant(case.checker, "notice")
+    case.stage("verify", "passed")
+    http.act("verify")
+    case.receipt()
+    operation = http.operation
+    http.act("lookup", operation_id=operation)
+    assert http.read()["complete"]
+    assert http.get("checker", f"/notices/{operation}").status_code == 200
+    before = case.snapshot()
+    if drift == "material":
+        previous = source.facts.digest
+        source.facts = replace(source.facts, revision=2, policy_version="demo-2")
+        http.reject("owner", {"action": "assess", "digest": previous}, 412, "INCIDENT_MATERIAL_CHANGED")
+        status, code = 412, "INCIDENT_MATERIAL_CHANGED"
+    else:
+        del source.proofs["approve", 3]
+        status, code = 409, "INCIDENT_APPROVAL_REQUIRED"
+    current = http.read()
+    assert current["approval"] == "stale" and not current["complete"]
+    assert current["version"] == 6 and current["notification"] == "pending_approval"
+    assert http.get("checker", f"/notices/{operation}").status_code == 409
+    http.reject("owner", {"action": "lookup", "operation_id": operation}, status, code)
+    http.reject("owner", {"action": "verify"}, status, code)
+    assert case.snapshot() == before
+    assert source.lookups == [(case.tenant, case.uid, UUID(operation))]
+
+
+def test_revocation_during_receipt_read_only_records_denial(http, monkeypatch):
+    case = http.case
+    case.approve()
+    case.receipt()
+    source = case.source
+    lookup = source.lookup
+
+    def revoke(tenant, uid, operation):
+        source.grants.remove((case.owner, uid, "lookup"))
+        return lookup(tenant, uid, operation)
+
+    monkeypatch.setattr(source, "lookup", revoke)
+    http.reject("owner", {"action": "lookup", "operation_id": http.operation}, 403, "INCIDENT_ACCESS_DENIED")
+    assert source.lookups == [(case.tenant, case.uid, UUID(http.operation))]
+    assert http.read()["notification"] == "unknown"
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_racing_http_requests_commit_once(http, same_key):
+    case = http.case
+    case.approve()
+    case.receipt()
+    body = {"action": "lookup", "operation_id": http.operation}
+    start = Barrier(2)
+
+    def submit(key):
+        start.wait(timeout=10)
+        return http.post("owner", body, version=4, key=key)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(submit, ["race:first", "race:first" if same_key else "race:other"]))
+    if same_key:
+        assert {result.status_code for result in results} == {200}
+        assert {result.headers["idempotency-replayed"] for result in results} == {"true", "false"}
+        assert results[0].json() == results[1].json()
+    else:
+        winner, stale = sorted(results, key=lambda r: r.status_code)
+        assert winner.status_code == 200 and stale.status_code == 412
+        assert stale.json()["title"] == "STALE_AGGREGATE_VERSION"
+    assert case.row().version == len(case.history()) == len(case.store.audits()) == len(case.store.outbox()) == 5
+    assert case.source.lookups == [(case.tenant, case.uid, UUID(http.operation))]
+
+
+def test_notice_and_lookup_follow_the_selected_original_only(http):
+    case = http.case
+    source = case.source
+    first, = source.facts.notices
+    second = replace(first, operation_id=uuid4(), audience_id=uuid4(), content_sha256="c" * 64)
+    source.facts = replace(source.facts, notices=(first, second))
+    case.approve()
+    source.grants.remove((case.checker, case.uid, "view"))
+    case.grant(case.checker, "notice")
+    assert http.get("checker").status_code == http.get("checker", "/investigation").status_code == 403
+    assert http.read("checker", f"/notices/{second.operation_id}") == {"content_sha256": second.content_sha256}
+    assert source.lookups == []
+    case.receipt(index=1)
+    http.act("lookup", operation_id=str(second.operation_id))
+    assert source.lookups == [(case.tenant, case.uid, second.operation_id)]
+    assert http.read()["notification"] == "partial"
+    assert case.history()[-1]["operation_id"] == str(second.operation_id)
+
+
+def test_receipt_is_bound_to_tenant_and_actor_even_for_identical_input(http):
+    case = http.case
+    body = {"action": "assess", "digest": case.source.facts.digest}
+    request = {"key": "same-request", "version": 0}
+    assert http.post("owner", body, **request).status_code == 200
+    peer = replace(case.owner, actor_id=uuid4())
+    other = replace(case.owner, tenant_id=uuid4())
+    http.auth._principals.update(peer=peer, other=other)
+    case.grant(peer, "assess")
+    case.grant(other, "assess")
+    http.reject("peer", body, 412, "STALE_AGGREGATE_VERSION", **request)
+    http.reject("other", body, 404, "INCIDENT_NOT_FOUND", **request)
+    case.source.facts = replace(case.source.facts, tenant_id=other.tenant_id)
+    http.reject("other", body, 412, "INCIDENT_MATERIAL_CHANGED", **request)
+    result = http.post("other", {**body, "digest": case.source.facts.digest}, **request)
+    assert result.status_code == 200 and result.headers["idempotency-replayed"] == "false"
+    for tenant in (case.tenant, other.tenant_id):
+        assert case.store.aggregate(tenant, AGGREGATE, case.uid).version == 1
+        assert len(case.store.audits(tenant)) == len(case.store.outbox(tenant)) == 1
