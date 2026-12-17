@@ -22,8 +22,8 @@ from .domain import (
     ServiceCase,
     SlaEvent,
 )
-
 from .fulfillment import FulfillmentRecord
+from .ports import FinanceCosts
 
 
 @dataclass
@@ -33,6 +33,14 @@ class StoreState:
     interactions: dict[tuple[str, str], CaseInteraction] = field(default_factory=dict)
     inbound_messages: dict[tuple[str, str, str], tuple[str, str]] = field(default_factory=dict)
     fulfillments: dict[tuple[str, str], FulfillmentRecord] = field(default_factory=dict)
+    # Cost reads commit the inputs and consistency checks with their audit event.
+    # (tenant, case, revision) -> finance inputs, never computed totals.
+    cost_snapshots: dict[tuple[str, str, str], FinanceCosts] = field(default_factory=dict, repr=False)
+    # (tenant, kind, source) -> (finance version, source version, digest)
+    cost_source_heads: dict[tuple[str, str, str], tuple[int, int, str]] = field(default_factory=dict, repr=False)
+    cost_finance_versions: dict[str, int] = field(default_factory=dict, repr=False)
+    # (tenant, fulfillment) -> (finance version, activity IDs, complete)
+    cost_memberships: dict[tuple[str, str], tuple[int, set[str], bool]] = field(default_factory=dict, repr=False)
     sla_events: dict[tuple[str, str], SlaEvent] = field(default_factory=dict)
     response_drafts: dict[tuple[str, str], ResponseDraft] = field(default_factory=dict)
     response_approvals: dict[tuple[str, str], ResponseApproval] = field(default_factory=dict)
