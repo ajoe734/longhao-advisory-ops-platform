@@ -108,3 +108,137 @@ for (const [label, state] of [["conflict", conflict], ["stale", stale], ["revoke
     }
   });
 }
+
+function assertBlocked(calls) {
+  attemptSubmit();
+  assert.equal(submit().disabled, true);
+  assert.deepEqual(calls.submits, []);
+}
+
+const failure = failedState(new M08ApiError({
+  status: 503, code: "read_failed", detail: "讀取失敗", correlation_id: "synthetic-reload", retryable: true,
+}));
+const updated = ready({ ...original, version: 5, state: "partially_failed" });
+
+for (const state of [conflict, stale]) {
+  test(state.kind + " survives failed and repeated reloads, preserving the draft but requiring a fresh lookup", t => {
+    const { render, calls } = mount(t);
+    render(state);
+    click(find("aside button"));
+    render({ kind: "loading" });
+    assert.equal(find("form"), null);
+    render(failure);
+    assert.equal(find("form"), null);
+    assert.match(find('[role="alert"]').textContent, /read_failed.*synthetic-reload/);
+    const retry = find("button");
+    assert.ok(retry, "a retryable read error must offer reload");
+    click(retry);
+    render(state);
+    assertBlocked(calls);
+    click(find("aside button"));
+    assert.equal(calls.reloads, 3);
+    render(updated);
+    assert.equal(field().value.trim(), replacement.id);
+    assert.equal(reason().value.trim(), "correct");
+    assert.match(document.body.textContent, /狀態：partially_failed/);
+    assert.equal(document.body.textContent.includes(replacement.report_version_id), false);
+    assertBlocked(calls);
+    click(lookup());
+    assert.deepEqual(calls.lookups, [replacement.id, replacement.id]);
+    assertBlocked(calls); // The parent still holds the previous result.
+    render(updated, { kind: "loading" });
+    assertBlocked(calls);
+    render(updated, failure);
+    assertBlocked(calls);
+    click(lookup());
+    const fresh = { ...replacement, report_version_id: crypto.randomUUID() };
+    render(updated, ready(fresh));
+    assert.ok(document.body.textContent.includes(fresh.report_version_id));
+    assert.deepEqual(calls.submits, []);
+    click(submit());
+    assert.deepEqual(calls.submits, [[fresh.id, fresh.report_version_id, "correct"]]);
+  });
+}
+
+test("a second conflict cannot be cleared by a stale snapshot or an older ready response", t => {
+  const { render, calls } = mount(t);
+  render(conflict);
+  render({ ...conflict, currentVersion: 6 });
+  render(stale);
+  render(updated);
+  assertBlocked(calls);
+  assert.equal(lookup().disabled, true);
+  click(find("aside button"));
+  render(ready({ ...original, version: 6 }));
+  assert.equal(lookup().disabled, false);
+  assertBlocked(calls);
+});
+
+test("same-version stale recovery cannot reuse the previous response even after pressing lookup", t => {
+  const { render, calls } = mount(t);
+  render(stale);
+  click(find("aside button"));
+  render(ready(original));
+  assertBlocked(calls);
+  click(lookup());
+  assertBlocked(calls);
+  render(ready(original), { kind: "loading" });
+  render(ready(original), ready({ ...replacement }));
+  click(submit());
+  assert.deepEqual(calls.submits, [[replacement.id, replacement.report_version_id, "correct"]]);
+});
+
+test("restoring the action or advancing the original version invalidates even a late matching result", t => {
+  const { render, calls } = mount(t);
+  render(revoked);
+  render(ready(original), ready({ ...replacement }));
+  assertBlocked(calls);
+  click(lookup());
+  render(ready(original), ready({ ...replacement }));
+  assert.equal(submit().disabled, false);
+  render(updated);
+  assertBlocked(calls);
+  click(lookup());
+  render(updated, { kind: "loading" });
+  render(stale, { kind: "loading" });
+  render(updated, ready({ ...replacement }));
+  assertBlocked(calls);
+});
+
+test("only the requested, published replacement can supply the IDs and the trimmed reason", t => {
+  const { render, calls } = mount(t);
+  enter(reason(), "   ");
+  assertBlocked(calls);
+  enter(reason(), "  revised  ");
+  const next = { ...replacement, id: crypto.randomUUID(), report_version_id: crypto.randomUUID() };
+  enter(field(), next.id);
+  assertBlocked(calls);
+  enter(field(), replacement.id);
+  assert.equal(submit().disabled, false);
+  enter(field(), original.id);
+  click(lookup());
+  render(ready(original), ready(original));
+  assertBlocked(calls);
+  enter(field(), next.id);
+  click(lookup());
+  render(ready(original), ready({ ...next, state: "withdrawn" }));
+  assertBlocked(calls);
+  click(lookup());
+  render(ready(original), ready({ ...next, tenant_id: crypto.randomUUID() }));
+  assertBlocked(calls);
+  click(lookup());
+  render(ready(original), ready(next));
+  click(submit());
+  assert.deepEqual(calls.submits, [[next.id, next.report_version_id, "revised"]]);
+});
+
+test("denied, empty and processing originals have no form or actionable replacement", t => {
+  const { render, calls } = mount(t);
+  for (const state of [{ kind: "processing", receiptId: "reference" }, { kind: "empty", message: "查無發布" }, { kind: "denied" }]) {
+    render(state);
+    assert.equal(find("form"), null);
+    assert.equal(find("button"), null);
+    assert.equal(document.body.textContent.includes(replacement.report_version_id), false);
+  }
+  assert.deepEqual(calls.submits, []);
+});
