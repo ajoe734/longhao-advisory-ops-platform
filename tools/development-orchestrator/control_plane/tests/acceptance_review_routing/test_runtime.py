@@ -672,9 +672,15 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             (3, 839, "note", False),
         ):
             with self.subTest(slots=slots, second=second, change=change):
+                # One more worker than the cap: the acceptance wait plus a full lane.
+                self.config["supervisor"]["max_worker_history"] = slots
                 self.check_full_lane_tick(slots, second, change, preempt)
 
-    def check_full_lane_tick(self, slots, second, change, preempt):
+    def test_full_lane_redispatch_at_default_history_limit(self):
+        # 200 independent waits and a developer must survive the same tick.
+        self.check_full_lane_tick(1, 662, None, False, extra_waits=199)
+
+    def check_full_lane_tick(self, slots, second, change, preempt, *, extra_waits=0):
         config = self.config
         config["ready_dispatcher"]["max_tasks_per_agent"] = slots
         config["branch_strategy"]["worker_worktrees"]["enabled"] = False
@@ -700,7 +706,7 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             load_provider_report=lambda _: {"providers": {}}, run_scan=runtime.run_scan,
             poll_workers=runtime.poll_workers, reconcile_queue_records=runtime.reconcile_queue_records,
             prune_event_queue=runtime.prune_event_queue, dispatch_ready_tasks=runtime.dispatch_ready_tasks,
-            process_queue=runtime.process_queue,
+            process_queue=runtime.process_queue, trim_worker_history=runtime.trim_worker_history,
         )
         runner = runtime.SupervisorTickRunner(ports)
         options = runtime.SupervisorTickOptions(watch=True, manage_pid_file=False)
@@ -719,6 +725,15 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                 runtime_repo.save_runtime_state(config, state)
 
             elapsed = 361
+            if extra_waits:
+                state = runtime_repo.load_runtime_state(config)
+                for i in range(extra_waits):
+                    other = dict(acceptance_task(), id=f"OTHER-{i}")
+                    worker = dict(run_id=other["id"], task_id=other["id"], agent_id="codex2")
+                    state["workers"][worker["run_id"]] = worker
+                    self.assertTrue(runtime.consume_progress_outcome(
+                        config, worker, {"outcome": "progress"}, now=Clock.now(), state=state, task=other))
+                runtime_repo.save_runtime_state(config, state)
             deliver = adapter.return_value.deliver
             deliver.side_effect = lambda request: DeliveryResult(
                 True, "codex", "codex", "codex2", True, False,
@@ -727,6 +742,10 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
             self.assertEqual([call.args[0].task_id for call in deliver.call_args_list], [d["id"] for d in dev])
             stop.assert_not_called()
             deliver.reset_mock()
+            saved = runtime_repo.load_runtime_state(config)
+            self.assertEqual(len(saved["workers"]), slots + 1 + extra_waits)
+            self.assertEqual(runtime.parse_runtime_timestamp(saved["workers"]["360"]["redispatch_after"]),
+                             start + timedelta(seconds=840))
 
             elapsed = second
             if change == "evidence":
