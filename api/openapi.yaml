@@ -29039,12 +29039,40 @@ components:
           - type: string
             maxLength: 1000
           - type: 'null'
+        resolved_by:
+          anyOf:
+          - *id001
+          - type: 'null'
         query_state:
           anyOf:
           - type: string
             enum:
             - not_found
             - confirmed
+            - identity_mismatch
+            - evidence_invalid
+            - content_invalid
+            - digest_mismatch
+          - type: 'null'
+        query_reason:
+          anyOf:
+          - *id118
+          - type: 'null'
+        authority_sha256:
+          anyOf:
+          - *id014
+          - type: 'null'
+        changed_fields:
+          anyOf:
+          - type: array
+            items: *id118
+            minItems: 0
+            maxItems: 20
+          - type: 'null'
+        conflicting_rationale:
+          anyOf:
+          - type: string
+            maxLength: 2000
           - type: 'null'
         source_time:
           anyOf:
@@ -29060,10 +29088,15 @@ components:
       - received_at
       - resolved_at
       - resolution_reason
+      - resolved_by
       - query_state
+      - query_reason
+      - authority_sha256
+      - changed_fields
+      - conflicting_rationale
       - source_time
       - queried_at
-      description: query_state 僅在已對此版本執行明示來源核驗後填入；null 代表尚未查核或查核結果未知，不得以人工理由代替。queried_at 記錄最近一次實際向來源查核的時間，與 query_state 是否改變無關。
+      description: 逐筆保存權威摘要、來源時間、查詢結果與處置人。查詢未知時 query_state 為 null，query_reason 記錄阻擋原因。
     DecisionTimelineEntry:
       type: object
       additionalProperties: false

@@ -1043,9 +1043,12 @@ add('DecisionIntakeReceipt',{'decision_case_id':U,'event_id':U,'payload_sha256':
 add('DecisionFormalResearch',{'report_id':U,'report_version_id':U,'publication_id':U,'title':string(maxlen=300),
     'version_number':POS,'report_content_sha256':SHA,'signed_at':T,'published_at':T})
 add('DecisionConflict',{'payload_sha256':SHA,'event_version':POS,'received_at':T,'resolved_at':nullable(T),
-    'resolution_reason':nullable(string(maxlen=1000)),'query_state':nullable(enum('not_found','confirmed')),
+    'resolution_reason':nullable(string(maxlen=1000)),'resolved_by':nullable(U),
+    'query_state':nullable(enum('not_found','confirmed','identity_mismatch','evidence_invalid','content_invalid','digest_mismatch')),
+    'query_reason':nullable(DECISION_CODE),'authority_sha256':nullable(SHA),
+    'changed_fields':nullable(arr(DECISION_CODE,0,20)),'conflicting_rationale':nullable(string(maxlen=2000)),
     'source_time':nullable(T),'queried_at':nullable(T)},
-    d='query_state 僅在已對此版本執行明示來源核驗後填入；null 代表尚未查核或查核結果未知，不得以人工理由代替。queried_at 記錄最近一次實際向來源查核的時間，與 query_state 是否改變無關。')
+    d='逐筆保存權威摘要、來源時間、查詢結果與處置人。查詢未知時 query_state 為 null，query_reason 記錄阻擋原因。')
 add('DecisionTimelineEntry',{'action':enum('receive','quarantine','take','request_evidence','return_to_source',
     'reopen','retain_original','link_research','supplement','assign_research'),'actor_id':U,'actor_role':DECISION_ROLE,
     'next_role':nullable(DECISION_ROLE),'reason':nullable(string(maxlen=1000)),'recorded_at':T,'correlation_id':U})

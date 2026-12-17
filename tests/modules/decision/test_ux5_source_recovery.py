@@ -40,10 +40,19 @@ for entry in (str(ROOT / "apps" / "api" / "src"), str(ROOT)):
 
 from longhao_platform.types import utc_now  # noqa: E402
 from modules.decision.synthetic import SyntheticMemberPortfolioLookup  # noqa: E402
-from modules.pantheon_intake.domain import wire_time  # noqa: E402
+from modules.decision.source_authority import AuthorityEvent, EventKey
+from modules.pantheon_intake.domain import canonical_hash, wire_time  # noqa: E402
 from qa.test_ux_v4_decision import (  # noqa: E402
     CASES, action, event_from, identity, platform, post_event, sample_case,
 )
+
+
+def authorize_variant(world, event):
+    key = EventKey(world.tenant_id, **event["portfolio"], event_id=event["event_id"],
+                   event_version=event["event_version"])
+    digest = canonical_hash({k: v for k, v in event.items() if k != "payload_sha256"})
+    authority = world.service("M05", "delivery_decisions").intake.source_authority
+    authority.records[key] = AuthorityEvent(key, digest, utc_now() - timedelta(minutes=1))
 
 
 def test_resend_after_handoff_stays_duplicate_without_new_research_work(platform):
@@ -201,6 +210,7 @@ def test_existing_case_resend_unknown_query_persists_block_until_explicitly_veri
     client, _world = platform
     event = event_from(client, "member")
     accepted = post_event(client, event, key="existing-case-unknown")
+    authorize_variant(_world, dict(event, event_version=2, rationale="重送異版本但來源查詢未知"))
     case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
     baseline = client.get(case_url, headers=identity()).json()
     assert baseline["conflict_pending"] is False
@@ -257,6 +267,7 @@ def test_retain_original_requires_target_and_only_resolves_the_verified_version(
     client, _world = platform
     event = event_from(client, "model")
     accepted = post_event(client, event, key="multi-pending")
+    authorize_variant(_world, dict(event, event_version=2, rationale="第一版異內容"))
     case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
 
     first = post_event(client, {**event, "event_version": 2, "rationale": "第一版異內容"}, key="multi-pending")
@@ -415,13 +426,13 @@ def test_retain_original_version_bumps_and_audits_each_query_state_change_not_ju
     client, _world = platform
     event = event_from(client, "member")
     accepted = post_event(client, event, key="query-state-version")
+    authorize_variant(_world, dict(event, event_version=2, rationale="異內容"))
     case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
     conflict = post_event(client, {**event, "event_version": 2, "rationale": "異內容"}, key="query-state-version")
     assert conflict.status_code == 409
     baseline = client.get(case_url, headers=identity("research-supervisor")).json()
 
-    # The source can answer again: query_state flips null -> confirmed, which
-    # must itself bump the case version (and be reflected on the next GET).
+    # A repeat query is versioned even when the authority still confirms it.
     resend = post_event(client, {**event, "event_version": 2, "rationale": "異內容"}, key="query-state-version")
     assert resend.status_code == 409
     after_confirm = client.get(case_url, headers=identity("research-supervisor")).json()
@@ -526,13 +537,14 @@ def test_query_conflict_source_rejects_fabricated_evidence_and_cross_kind_resend
 
     pending = client.get(case_url, headers=identity("research-supervisor"))
     by_version = {row["event_version"]: row for row in pending.json()["conflicts"]}
+    assert by_version[2]["query_state"] == "evidence_invalid"
     resolved = action(
         client, pending, "retain_original", actor="research-supervisor",
         reason="證據無法核對，不予採用", target_payload_sha256=by_version[2]["payload_sha256"],
     )
     assert resolved.status_code == 200
     by_version_after = {row["event_version"]: row for row in resolved.json()["conflicts"]}
-    assert by_version_after[2]["query_state"] == "not_found", "fabricated evidence must never be confirmed"
+    assert by_version_after[2]["query_state"] == "evidence_invalid", "fabricated evidence must never be confirmed"
     assert by_version_after[2]["resolved_at"]
 
     # A resend that claims a different source kind for the same event_id can
@@ -551,7 +563,8 @@ def test_query_conflict_source_rejects_fabricated_evidence_and_cross_kind_resend
     )
     assert resolved2.status_code == 200
     by_version_after2 = {row["event_version"]: row for row in resolved2.json()["conflicts"]}
-    assert by_version_after2[3]["query_state"] == "not_found"
+    assert by_version_after2[3]["query_state"] == "identity_mismatch"
+    assert by_version_after2[3]["conflicting_rationale"] is None
 
 
 def test_query_conflict_source_rejects_a_second_digest_claiming_an_already_confirmed_version(platform):
@@ -562,6 +575,7 @@ def test_query_conflict_source_rejects_a_second_digest_claiming_an_already_confi
     client, _world = platform
     event = event_from(client, "model")
     accepted = post_event(client, event, key="version-collision")
+    authorize_variant(_world, dict(event, event_version=2, rationale="v2 第一種內容"))
     case_url = f"{CASES}/{accepted.json()['decision_case_id']}"
 
     first = post_event(client, {**event, "event_version": 2, "rationale": "v2 第一種內容"}, key="version-collision")
@@ -586,7 +600,7 @@ def test_query_conflict_source_rejects_a_second_digest_claiming_an_already_confi
     )
     assert attempt.status_code == 200
     second_after = next(r for r in attempt.json()["conflicts"] if r["payload_sha256"] == second_row["payload_sha256"])
-    assert second_after["query_state"] == "not_found", (
+    assert second_after["query_state"] == "digest_mismatch", (
         "a second payload claiming an already-confirmed version must not also be confirmed"
     )
 

@@ -4,12 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+import re
 from typing import Any, Callable
 
 from longhao_platform.types import PlatformError, Principal
 from modules.pantheon_intake.domain import canonical_hash
 
 from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
+from .source_authority import AuthorityEvent, EventKey, SourceAuthority, Verification
 
 
 @dataclass(frozen=True)
@@ -66,8 +68,9 @@ class DecisionIntake:
         member_lookup: MemberPortfolioLookup,
         member_integration_actor: str,
         member_research_grants: dict[tuple[str, str], frozenset[str]],
-        *, bound_research_team: frozenset[str] = frozenset(),
+        *, source_authority: SourceAuthority, bound_research_team: frozenset[str] = frozenset(),
     ) -> None:
+        self.source_authority = source_authority
         self._sources = {(source.tenant_id, source.portfolio_ref): source for source in model_sources}
         self._evidence_exists = evidence_exists
         self._member_lookup = member_lookup
@@ -195,49 +198,39 @@ class DecisionIntake:
         return None
 
     def query_conflict_source(
-        self, source: PortfolioSource, conflicting_event: dict[str, Any], now: datetime,
-        known_versions: list[tuple[int, str]],
-    ) -> tuple[str, datetime | None]:
-        """Explicitly re-verify ONE isolated conflicting version against the
-        source authority: the same identity check a fresh ingest would run
-        (kind, portfolio/agent/owner reference and, for a member source, the
-        live binding), PLUS the same content checks (time ordering, rationale,
-        holdings direction and evidence existence) that a brand new submission
-        must also pass -- a candidate whose evidence cannot be verified, or
-        whose claimed source identity no longer matches this case's own, is
-        never "confirmed" merely for being internally well-formed.
-
-        `known_versions` are (event_version, payload_sha256) pairs already
-        established for this case (the original event, plus any other
-        conflict already resolved as confirmed); a second, differently-hashed
-        claim for the SAME version the authority already confirmed can never
-        also be confirmed -- at most one payload may hold a given version.
-
-        Returns ('unknown' | 'not_found' | 'confirmed', source_time).
-        """
-        claimed = conflicting_event["portfolio"]
-        if claimed["kind"] != source.kind or claimed["portfolio_ref"] != source.portfolio_ref:
-            # A resend that no longer even claims this case's own source
-            # identity can never be the authority's record of this case.
-            return "not_found", None
-        version, digest = conflicting_event["event_version"], conflicting_event["payload_sha256"]
-        if any(known_version == version and known_digest != digest for known_version, known_digest in known_versions):
-            return "not_found", None
+        self, source: PortfolioSource, event: dict[str, Any], now: datetime,
+    ) -> Verification:
+        """Query exactly the original source and claimed revision, never a sibling."""
+        if event["portfolio"] != source.reference():
+            return Verification("identity_mismatch", "DECISION_SOURCE_SCOPE")
+        key = EventKey(source.tenant_id, **source.reference(), event_id=event["event_id"],
+                       event_version=event["event_version"])
         try:
-            verified = self.verify_source(source.tenant_id, source.integration_actor_id, conflicting_event, now)
+            verified = self.verify_source(source.tenant_id, source.integration_actor_id, event, now)
+            self.verify_payload_hash(event)
+            self.validate_new(verified, event, now)
         except SourceAuthorityUnknown:
-            return "unknown", None
-        except MemberSourceQuarantined as exc:
-            return "not_found", exc.source_time
-        except PlatformError:
-            return "not_found", None
+            raise
+        except PlatformError as exc:
+            if exc.code == "DECISION_EVIDENCE_INVALID":
+                return Verification("evidence_invalid", exc.code)
+            if exc.status in {403, 409}:
+                return Verification("identity_mismatch", exc.code)
+            return Verification("content_invalid", exc.code)
         try:
-            self.validate_new(verified, conflicting_event, now)
-        except SourceAuthorityUnknown:
-            return "unknown", None
-        except PlatformError:
-            return "not_found", None
-        return "confirmed", None
+            answer = self.source_authority.lookup(key)
+        except Exception as exc:
+            raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "權威事件查詢未完成，請續查原案。") from exc
+        if answer is None:
+            return Verification("not_found", "DECISION_SOURCE_NOT_FOUND")
+        if (not isinstance(answer, AuthorityEvent) or answer.key != key
+                or not isinstance(answer.payload_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", answer.payload_sha256)
+                or not isinstance(answer.source_time, datetime) or answer.source_time.utcoffset() is None
+                or answer.source_time > now):
+            raise SourceAuthorityUnknown("DECISION_SOURCE_RESPONSE_INVALID", "來源回執身分、摘要或時點無法核對。")
+        if answer.payload_sha256 != event["payload_sha256"]:
+            return Verification("digest_mismatch", "DECISION_SOURCE_DIGEST_MISMATCH", answer)
+        return Verification("confirmed", "DECISION_SOURCE_CONFIRMED", answer)
 
     def authorize_research(self, source: PortfolioSource, event: dict, now: datetime,
                            actor_id: str, assignee_id: str) -> None:
