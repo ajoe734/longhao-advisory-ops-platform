@@ -21,6 +21,7 @@ approve/execute method (see test_m13_security_automation.py).
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import timedelta
 from hashlib import sha256
 from uuid import uuid4
@@ -124,7 +125,7 @@ def test_resolve_blocked_while_linked_refund_outcome_is_still_pending(m13, agent
     refund_id = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_id, "approval_pending")
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(linked_refund_id=refund_id),
             expected_version=case["version"], idempotency_key="refund-pending-resolve-001",
@@ -190,7 +191,7 @@ def test_resolve_requires_a_configured_refund_port_when_a_refund_is_linked(m13, 
     assert service.refund_outcomes is None
     case = create_case(service, agent, "refund-no-port-create-001", category="refund").data
 
-    with pytest.raises(DependencyUnavailableError):
+    with _unchanged(m13), pytest.raises(DependencyUnavailableError):
         service.resolve_service_case(
             agent, case["id"], _resolve_body(linked_refund_id=str(uuid4())),
             expected_version=case["version"], idempotency_key="refund-no-port-resolve-001",
@@ -227,7 +228,7 @@ def test_resolve_action_hidden_and_blocked_once_a_reopened_case_refund_goes_pend
 
     current = service.get_service_case(agent, reopened["id"]).data
     assert "resolve_service_case" not in current["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="refund_reconciled"),
             expected_version=current["version"], idempotency_key="refund-relink-resolve-002",
@@ -252,7 +253,7 @@ def test_resolve_blocked_for_refund_case_with_no_refund_ever_linked(m13, agent):
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=latest["version"], idempotency_key="refund-never-linked-resolve-001",
@@ -275,7 +276,7 @@ def test_resolve_blocked_for_technical_case_with_no_customer_facing_response(m13
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=latest["version"], idempotency_key="technical-no-dispatch-resolve-001",
@@ -321,7 +322,7 @@ def test_resolve_blocked_for_technical_case_whose_only_dispatch_was_merely_accep
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
             expected_version=latest["version"], idempotency_key="technical-accepted-only-resolve-001",
@@ -343,7 +344,7 @@ def test_resolve_blocked_for_technical_case_whose_only_dispatch_confirmed_failed
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="repair_confirmed"),
             expected_version=latest["version"], idempotency_key="technical-failed-only-resolve-001",
@@ -368,7 +369,7 @@ def test_resolve_blocked_for_access_case_escalated_to_technical_with_no_dispatch
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=latest["version"], idempotency_key="access-technical-resolve-001",
@@ -390,7 +391,7 @@ def test_resolve_blocked_for_billing_case_escalated_to_finance_with_no_refund_li
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=latest["version"], idempotency_key="billing-finance-resolve-001",
@@ -415,7 +416,7 @@ def test_resolve_blocked_when_the_only_processed_dispatch_predates_the_technical
         "minimum_necessary_context_asset_id": CONTEXT_EVIDENCE,
     }, expected_version=latest["version"], idempotency_key="pre-escalation-dispatch-escalate-001").data
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=escalated["version"], idempotency_key="pre-escalation-dispatch-resolve-001",
@@ -471,7 +472,7 @@ def test_resolve_stays_blocked_after_the_case_is_re_escalated_to_a_different_que
 
     latest2 = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest2["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=re_escalated["version"], idempotency_key="re-escalate-resolve-001",
@@ -507,7 +508,7 @@ def test_resolve_blocked_when_resolve_tries_to_substitute_a_different_refund(m13
     refund_b = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_b, "confirmed")
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(linked_refund_id=refund_b, resolution_code="refund_reconciled"),
             expected_version=reopened["version"], idempotency_key="refund-swap-resolve-002",
@@ -534,7 +535,7 @@ def test_resolve_blocked_when_refund_port_reports_an_unrecognized_status(m13, ag
     refund_id = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_id, "unknown")
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(linked_refund_id=refund_id),
             expected_version=case["version"], idempotency_key="refund-garbage-status-resolve-001",
@@ -571,7 +572,7 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_case(m13, 
     ).data
     assert resolved_a["linked_refund_id"] == refund_a
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case_b["id"], _resolve_body(linked_refund_id=refund_a),
             expected_version=case_b["version"], idempotency_key="refund-owner-b-resolve-001",
@@ -607,7 +608,7 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_customer_d
     refund_outcomes.set_status(TENANT, refund_a, "confirmed")
     refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_id, payment_id, case_id=case_a["id"])
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case_b["id"], _resolve_body(linked_refund_id=refund_a),
             expected_version=case_b["version"], idempotency_key="refund-owner-customer-b-resolve-001",
@@ -637,7 +638,7 @@ def test_resolve_blocked_when_the_case_has_no_contract_or_payment_to_compare_aga
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
     refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, str(uuid4()), str(uuid4()), case_id=case["id"])
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(linked_refund_id=refund_id),
             expected_version=case["version"], idempotency_key="refund-owner-no-contract-resolve-001",
@@ -716,7 +717,7 @@ def test_resolve_blocked_after_worker_dead_letters_an_unknown_provider_result(m1
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=latest["version"], idempotency_key="worker-unknown-resolve-001",
@@ -759,7 +760,7 @@ def test_resolve_stays_blocked_even_after_a_second_dispatch_is_queued(m13, agent
 
     current = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in current["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=current["version"], idempotency_key="worker-unknown-second-resolve-001",
@@ -776,7 +777,7 @@ def test_resolve_rejects_customer_no_response_without_any_delivered_response(m13
     service = m13["service"]
     case = create_case(service, agent, "no-response-claim-create-001").data
 
-    with pytest.raises(ValidationError) as failure:
+    with _unchanged(m13), pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
             expected_version=case["version"], idempotency_key="no-response-claim-resolve-001",
@@ -806,7 +807,7 @@ def test_resolve_rejects_customer_no_response_once_the_customer_actually_replied
     )
     current = service.get_service_case(agent, case["id"]).data
 
-    with pytest.raises(ValidationError) as failure:
+    with _unchanged(m13), pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
             expected_version=current["version"], idempotency_key="no-response-replied-resolve-001",
@@ -828,7 +829,7 @@ def test_resolve_rejects_refund_rejected_when_the_refund_is_actually_confirmed(m
     refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract, payment, case_id=case["id"])
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
 
-    with pytest.raises(ValidationError) as failure:
+    with _unchanged(m13), pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(linked_refund_id=refund_id, resolution_code="refund_rejected"),
             expected_version=case["version"], idempotency_key="refund-rejected-claim-resolve-001",
@@ -858,7 +859,7 @@ def test_resolve_blocked_while_latest_response_delivery_result_is_unknown(m13, a
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=latest["version"], idempotency_key="dispatch-unknown-resolve-001",
@@ -966,7 +967,7 @@ def test_resolve_blocked_when_the_cited_notice_does_not_match_this_round_s_own_l
     case = create_case(service, agent, "notice-mismatch-create-001").data
     version = _log_outbound_notice(m13, agent, case["id"], case["version"], "notice-mismatch")
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(customer_notice_evidence_id=CONTEXT_EVIDENCE),
             expected_version=version, idempotency_key="notice-mismatch-resolve-001",
@@ -1009,7 +1010,7 @@ def test_resolve_blocked_when_resolve_reuses_a_previous_round_s_notice_evidence(
         expected_version=resolved["version"], idempotency_key="notice-stale-reopen-001",
     ).data
 
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=reopened["version"], idempotency_key="notice-stale-resolve-002",
@@ -1242,7 +1243,7 @@ def test_resolve_stays_blocked_when_the_receipt_does_not_match_the_dead_lettered
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
-    with pytest.raises(ConflictError) as failure:
+    with _unchanged(m13), pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(),
             expected_version=latest["version"], idempotency_key="unrelated-receipt-resolve-001",
@@ -1290,7 +1291,7 @@ def test_resolve_does_not_treat_the_dispatch_as_delivered_once_a_later_matching_
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" not in latest["allowed_actions"]
     version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "poisoned-receipt")
-    with pytest.raises(ValidationError) as failure:
+    with _unchanged(m13), pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
             expected_version=version, idempotency_key="poisoned-receipt-resolve-001",
@@ -1328,7 +1329,7 @@ def test_resolve_rejects_customer_no_response_when_the_reply_has_the_same_timest
     )
     current = service.get_service_case(agent, case["id"]).data
 
-    with pytest.raises(ValidationError) as failure:
+    with _unchanged(m13), pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
             expected_version=current["version"], idempotency_key="same-instant-reply-resolve-001",
@@ -1366,7 +1367,7 @@ def test_resolve_rejects_customer_no_response_when_the_delivered_response_predat
     m13["clock"].advance(60)
     version = _log_outbound_notice(m13, agent, case["id"], reopened["version"], "reopened-no-response-round2")
 
-    with pytest.raises(ValidationError) as failure:
+    with _unchanged(m13), pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
             expected_version=version, idempotency_key="reopened-no-response-resolve-002",
@@ -1381,7 +1382,7 @@ def test_resolve_rejects_customer_rejected_without_any_logged_customer_response(
     service = m13["service"]
     case = create_case(service, agent, "customer-rejected-claim-create-001").data
 
-    with pytest.raises(ValidationError) as failure:
+    with _unchanged(m13), pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
             agent, case["id"], _resolve_body(resolution_code="customer_rejected"),
             expected_version=case["version"], idempotency_key="customer-rejected-claim-resolve-001",
@@ -1470,7 +1471,7 @@ def test_fulfillment_recording_reports_a_named_dependency_error_when_evidence_is
         return case
 
     case = m13["repository"].atomic(inject)
-    with pytest.raises(DependencyUnavailableError):
+    with _unchanged(m13), pytest.raises(DependencyUnavailableError):
         service.record_service_fulfillment(
             agent, case.id,
             {"occurred_at": wire_time(NOW), "minutes_spent": 30, "outcome": "review_completed", "outcome_summary": "regression probe"},
@@ -1478,11 +1479,18 @@ def test_fulfillment_recording_reports_a_named_dependency_error_when_evidence_is
         )
 
 
+@contextmanager
+def _unchanged(m13):
+    before = _writes(m13)
+    yield
+    assert _writes(m13) == before
+
+
 def _writes(m13):
     snapshot = m13["repository"].snapshot()
     return (
         {k: (v.version, v.status, v.linked_refund_id) for k, v in snapshot.cases.items()},
-        snapshot.case_resolutions, snapshot.outbox,
+        snapshot.case_resolutions, snapshot.outbox, snapshot.sla_events,
         [e for e in snapshot.audit_events if e.result == "succeeded" and e.action in
          {"m13.resolve_service_case", "m13.reopen_service_case"}],
     )
@@ -1518,7 +1526,7 @@ def test_sixth_review_shared_payment(m13, agent, entry):
         assert consumer.consume(event).status == "retry"
     else:
         body = _resolve_body(linked_refund_id=refund) if entry == "first" else _resolve_body()
-        with pytest.raises(ConflictError, match="refund"):
+        with _unchanged(m13), pytest.raises(ConflictError, match="refund"):
             service.resolve_service_case(agent, b["id"], body, expected_version=version,
                                          idempotency_key="shared-blocked-001")
         assert "resolve_service_case" not in service.get_service_case(agent, b["id"]).data["allowed_actions"]
@@ -1544,14 +1552,12 @@ def _escalate(m13, agent, case, queue, reason):
 
 
 def _blocked(m13, agent, case, code, **changes):
-    before = _writes(m13)
-    with pytest.raises((ValidationError, ConflictError, DependencyUnavailableError)) as error:
+    with _unchanged(m13), pytest.raises((ValidationError, ConflictError, DependencyUnavailableError)) as error:
         m13["service"].resolve_service_case(
             agent, case["id"], _resolve_body(**changes), expected_version=case["version"],
             idempotency_key=f"refuse-{uuid4()}",
         )
     assert error.value.code == code
-    assert _writes(m13) == before
 
 
 def test_sixth_review_technical_handoff(m13, agent, agent_two, messaging_adapter):
@@ -1665,3 +1671,70 @@ def test_sixth_review_notice_claim(m13, agent, agent_two, messaging_adapter, pro
         _blocked(m13, agent, case, "customer_notice_mismatch", customer_notice_evidence_id=RECEIPT_EVIDENCE)
     assert service.resolve_service_case(agent, case["id"], _resolve_body(), expected_version=case["version"],
                                         idempotency_key="confirmed-notice").data["state"] == "resolved"
+
+
+@pytest.mark.parametrize("operation", ["resolve_service_case", "reopen_service_case"])
+def test_closure_controller_contract(m13, agent, supervisor, operation):
+    from modules.service_cases.http import M13Controller
+
+    service = m13["service"]
+    case = create_case(service, agent, "controller-closure").data
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "controller")
+    body = _resolve_body(follow_up_due_at=wire_time(NOW + timedelta(days=2)))
+    if operation == "reopen_service_case":
+        version = service.resolve_service_case(
+            agent, case["id"], body, expected_version=version, idempotency_key="controller-first",
+        ).data["version"]
+        body = {"reason_code": "same_problem_recurred", "note": "修復後仍有同樣問題"}
+    controller = M13Controller(service)
+
+    def call(actor, expected=version, request=body):
+        return controller.handle(operation, actor, path={"case_id": case["id"]}, body=request,
+                                 headers={"If-Match": f'"{expected}"', "Idempotency-Key": "controller-action"})
+
+    with _unchanged(m13):
+        assert call(supervisor).status == 403
+        assert call(agent, version + 1).status == 412
+    success = call(agent)
+    assert success.status == 200 and success.body["id"] == case["id"]
+    assert success.headers["ETag"] == f'"{version + 1}"'
+    with _unchanged(m13):
+        replay = call(agent)
+        assert replay.headers["ETag"] == success.headers["ETag"]
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        assert replay.body == success.body
+        changed = "note" if operation == "reopen_service_case" else "resolution_summary"
+        assert call(agent, request={**body, changed: "不同說明"}).status == 409
+        revoked = ActorContext(TENANT, agent.actor_id, supervisor.roles, principal_type="staff")
+        assert call(revoked).status == 403
+    snapshot = m13["repository"].snapshot()
+    assert len([a for a in snapshot.audit_events if a.result == "succeeded" and a.action == f"m13.{operation}"]) == 1
+    assert len(snapshot.case_resolutions) == 1
+    assert next(iter(snapshot.case_resolutions.values())).follow_up_due_at == NOW + timedelta(days=2)
+    assert len([event for event in snapshot.outbox.values() if event.event_type == "support.case_resolved"]) == 1
+    assert sum(event.action == "reopened" for event in snapshot.sla_events.values()) == (operation == "reopen_service_case")
+
+
+def test_observation_window_and_second_dispatch_recovery(m13, agent, agent_two, messaging_adapter):
+    service = m13["service"]
+    case = create_case(service, agent, "observation-window").data
+    case, _ = _reported(m13, agent, agent_two, messaging_adapter, case, "observation-a")
+    m13["clock"].advance(60)
+    second = str(uuid4())
+    case, _ = _reported(m13, agent, agent_two, messaging_adapter, case, "observation-b", "sent", second)
+    claim = dict(resolution_code="customer_no_response", customer_notice_evidence_id=second)
+    _blocked(m13, agent, case, "customer_no_response_unsupported", **claim)
+    last = list(m13["repository"].snapshot().response_attempts.values())[-1]
+    assert receive_receipt(m13, messaging_adapter, {
+        "event_id": str(uuid4()), "response_id": last.response_id, "provider_message_ref": last.provider_request_id,
+        "provider_status": "delivered", "provider_occurred_at": wire_time(m13["clock"]()),
+        "provider_receipt_asset_id": second,
+    }, idempotency_key="observation-delivery").data["status"] == "accepted"
+    for window in [None, timedelta(minutes=5)]:
+        service.no_response_after = window
+        _blocked(m13, agent, case, "customer_no_response_unsupported", **claim)
+    m13["clock"].advance(300)
+    service.resolve_service_case(agent, case["id"], _resolve_body(**claim),
+                                 expected_version=case["version"], idempotency_key="observation-resolve")
+    stored = next(iter(m13["repository"].snapshot().case_resolutions.values()))
+    assert (stored.resolution_code, stored.customer_notice_evidence_id) == ("customer_no_response", second)
