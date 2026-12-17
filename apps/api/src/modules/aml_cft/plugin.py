@@ -6,6 +6,10 @@ environment guard rejects fake ports outside local/development/test, so in
 production module discovery reports M04 as broken instead of silently
 serving through synthetic adapters.
 
+The module's synthetic filing adapter is injected only when synthetic providers
+are enabled in ``development`` or ``test``, and remains unconfigured otherwise.
+Proposed S17.3 HTTP routes stay unpublished pending shared contract integration.
+
 With synthetic providers the module also joins the development
 ``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
 evidence store learns every registered synthetic asset, and its fakes are
@@ -25,6 +29,7 @@ from .http import create_fastapi_router
 from .ports import FakeApplicationAccess, FakeEvidenceStore, FakeScreeningProvider
 from .repository import InMemoryRepository
 from .service import AmlCftService
+from .synthetic_filing import synthetic_filing_for
 
 MODULE_ID = "M04"
 
@@ -62,6 +67,7 @@ def _context_resolver(runtime: Any):
 
 def register(runtime: Any) -> None:
     env = runtime.config.environment
+    filing_provider = synthetic_filing_for(runtime.config)
     repository = InMemoryRepository()
     screening = FakeScreeningProvider()
     evidence = FakeEvidenceStore()
@@ -70,6 +76,7 @@ def register(runtime: Any) -> None:
     service = AmlCftService(
         repository, screening, evidence, applications, environment=env,
         original_payments=SyntheticOriginalPaymentAccess(world) if world is not None else None,
+        filing_provider=filing_provider,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
@@ -86,6 +93,7 @@ def register(runtime: Any) -> None:
             service=service,
             screening=screening,
             applications=applications,
+            filing_provider=filing_provider,
         )
         from workers.tasks.aml_cft.tasks import ScreeningDispatchWorker
 
