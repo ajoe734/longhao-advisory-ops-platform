@@ -1,10 +1,10 @@
-# UX5-UAT-DEV 工作台探測與逐案收據
+# UX5 工作台探測、逐案收據與候選 CI
 
-接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md) 及 [UX5-UAT W01–W03](../../../project/ux-v5-workpackets/UX5-UAT.md)。只登錄 `browser.mjs::workbench`，範圍是 S00.1 的客服工作清單讀取與篩選。領域案例仍由原 owner 實作。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
+`UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。只登錄 `browser.mjs::workbench`，範圍是 S00.1 的客服工作清單讀取與篩選。領域案例仍由原 owner 實作。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
 ## 離線檢查
 
-在 repo 根目錄使用 Python 3.12、requirements-dev.txt、apps/api 的依賴及 Node ≥22.12。使用正式工具 commit 的乾淨 checkout，Git 必須可讀兩個 commit。以下測試無須瀏覽器或開埠。兩個 UAT 目錄有同名測試檔，分開執行。
+在 repo 根目錄使用 Python 3.12、requirements-dev.txt、apps/api 的依賴及 Node 22.23.5。CI 接線回歸使用 Linux、Bash 和 Git。下列測試無須瀏覽器或開埠。兩個 UAT 目錄有同名測試檔，分開執行。
 
 ```bash
 export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
@@ -20,14 +20,14 @@ node --check tests/e2e/ux5_uat/browser.mjs
 ```bash
 U=tests/e2e/ux5_uat
 TOOL=$(git rev-parse HEAD)
-PRODUCT=884c89bba3253272053f1151df6a1022c8eda8ac
+PRODUCT="$TOOL"
 python3 "$U/run.py" artifacts/ux5-gaps --product-sha "$PRODUCT" --tool-sha "$TOOL" \
   --run-id gaps-01 --case UC-01-A --case UX5-UC-11-C-E01 --case E2E-07
 ```
 
 ## 授權環境的真瀏覽器正負例
 
-**限可啟動工作台服務的隔離環境**。Supervisor VM 不可執行本節。使用上方變數，產品 SHA 換成該輪確認的完整受驗版本。使用該版 Python 依賴、npm 與已安裝的 Google Chrome。工具在暫存目錄執行 git archive、npm install、build 及 Playwright 版本檢查。安裝沿用產品 package.json 並關閉安裝腳本及 lockfile 寫入。只信任經審查的本 repo 版本。
+**限可啟動工作台服務的隔離環境**。Supervisor VM 不可執行本節。以該輪受驗版本的乾淨 checkout 設定上方兩個 SHA。使用該版 Python 依賴、npm 與已安裝的 Google Chrome。工具在暫存目錄執行 git archive、npm install、build 及 Playwright 版本檢查。安裝沿用產品 package.json 並關閉安裝腳本及 lockfile 寫入。只信任經審查的本 repo 版本。
 
 ```bash
 python3 "$U/test_runner.py" artifacts/ux5-pair --product-sha "$PRODUCT" --tool-sha "$TOOL" --run-id pair-01
@@ -37,7 +37,7 @@ Windows 桌面另以可見的 Microsoft Edge stable 執行。PowerShell 範例�
 
 ```powershell
 $Tool = git rev-parse HEAD
-$Product = "884c89bba3253272053f1151df6a1022c8eda8ac"
+$Product = $Tool
 python tests/e2e/ux5_uat/test_runner.py artifacts/ux5-edge --product-sha $Product --tool-sha $Tool --run-id edge-01 --channel msedge
 ```
 
@@ -63,7 +63,41 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 
 `receipt.json` 保存來源與 fixture 雜湊、命令退出碼、逐列 SHA、run/tenant、test ID、入口、實跑與略過數、結果、原因與證據 SHA256。未接線列保留空 test ID 與入口。每個 test 跨寬度只算一次。`browser.json` 是去識別的操作與斷言紀錄，`work-<width>.png` 和 `effects-<width>.json` 是對應的截圖與副作用核對。保留整個輸出目錄和獨立的收據雜湊。校驗器重建每列並比對，不信任傳入總數。雜湊無法證明操作者或業務正確性，須獨審畫面。不得上傳含 headers 或憑證的原始網路紀錄。
 
-## 驗收紀錄與接回位置
+## UX5-UAT-DEV-2 · W03 候選 CI
+
+[ci.yml](../../../.github/workflows/ci.yml) 的 `ux5-uat` 對同 repo PR 使用 `pull_request.head.sha`，對既有 main push 和手動執行使用事件 SHA。每個事件只排一次，不依修改路徑分流。外部 fork 在 checkout 前拒絕執行合成服務。原契約與資料庫工作保留既有 checkout 語義。合併後另驗時，須核對該次實際 checkout 與指定 merge SHA。
+
+1. `revision` 寫出預期值與實際 HEAD，不符即停止。Linux runner 安裝並確認繁體中文字型後，`pair` 用同一完整 SHA 呼叫上方雙例程式，run ID 為 `ci-<run_id>-<run_attempt>`。工具內的 `receipt.binding` 另核對來源檔與產品 fixture。雙例退出 0 只表示正例通過且負例確實因 `completed-count` 失敗。
+2. Python 依賴安裝完成後，即使雙例失敗仍執行 `offline` 與 `dom`。兩步分別檢查 pytest JUnit 與 Node TAP 的略過數，非零退出碼會保留。原逐模組 pytest 前先安裝 admin 依賴並確認 jsdom，防止 M01 互動案例被略過。DOM 僅驗元件行為，Chrome 雙例獨立執行。
+3. 在 Actions 下載 `ux5-uat-<run_id>-<run_attempt>`，保留 14 天。`always()` 收集 `revisions.txt`、已執行步驟的 `*.exit`、雙例標準輸出 `pair.log` 與 `pair/{positive,negative}/` 下已有的收據、操作紀錄、截圖和副作用檔。逐例退出碼見收據的 `exit_code`，子命令見 `commands`。用該輪 Actions 紀錄印出的雜湊和 ID 依上節重驗。正例受阻會停止雙例，啟動前失敗可能沒有收據或截圖。保留實際產物，不補造空白證據或上傳原始網路紀錄。
+
+在已安裝相依套件的乾淨 Linux checkout，以下為 `dom` 的建置與測試命令。涵蓋 admin 的 Node 測試、工作清單與恢復焦點、研究換檔和各模組 UX5 測試。須保留整份 checkout，analytics 會呼叫 Python 的 OpenAPI 校驗。
+
+```bash
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 --test-reporter=tap \
+  apps/admin/tests/*.test.mjs apps/admin/tests/workbench-return-focus.mjs \
+  apps/admin/tests/recovery-return-focus.mjs apps/admin/tests/research-revision-validation.mjs \
+  tests/modules/*/ux5-*.test.mjs
+```
+
+### W03 驗證紀錄
+
+基準 `c80cd53d85c7afd5c504877590446c9b415e410b` 與 [#149](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/149) 的六個工具檔一致。首次開發，無歷次退修。Node 套件驗於 `e1a761b9ae5c73f7bc3f38bb9b85bd884ffe9b79`，安裝順序與逐模組回歸驗於 `ecc03236ec718ada1c75788495cb922b491589c1`，完整 UX5 離線回歸驗於 `7c1ff5be409f1e87c0e6b25c23f98e7a403921bf`。Linux、Python 3.12.3、pytest 9.2.0、Node 22.23.5。
+
+| 情境 | 正式入口與可重跑證據 | 結果與界線 |
+|---|---|---|
+| 純工具、純產品、混合提交 | [test_ci_integration.py](test_ci_integration.py) 的 `test_one_candidate_job_without_path_routing` 和 `test_checkout_and_pair_across_tool_product_and_mixed_commits` 讀取正式 YAML，對暫存 Git 提交執行 `revision`、`pair` | 將新測試放入基準副本，pytest 加 `-k 'one_candidate or dependencies_precede'`，缺 job 及 jsdom 檢查共 2 failed，退出 1。新版接線測試 10 passed，退出 0。三輪收據的雙 SHA 均等於各自 HEAD，錯版拒絕。測試從 PATH 移除 Node 和 npm，正例退出 2、雙例非零，仍保留 BLOCKED 收據、退出碼與紀錄 |
+| 正負例及部分覆蓋 | `test_real_pair_requires_the_deliberate_failure` 執行 `browser_pair`、`run.main` 與實際收據 CLI。隔離子程序呼叫及 `run.capture`，沿用 `test_receipt.sample` 合成檔案 | 正例失敗、負例互動錯誤或啟動錯誤均拒絕。核對上傳樣式包含已有截圖及 JSON，排除 headers 和網路檔。`--require-full` 拒絕部分結果，退出 2。實機及上傳須在 Actions 驗證 |
+| 離線與故障傳遞 | 上方 UX5 pytest，含 `test_offline_commands_propagate_failures_and_reject_skips` 用小型樣本執行工作流原 Bash，僅替換 npm 安裝與建置 | 59 passed、0 skipped，退出 0。測試涵蓋兩套報告的失敗和略過。上方 FOUNDATION 與 UX4 合跑 27 passed、0 skipped，`node --check` 通過。pytest 有 Starlette 棄用警告 |
+| Node/DOM | 上方建置及 Node 命令，使用 VM 預載相依套件的隔離副本。另跑 `python3 -m pytest -q tests/modules/customer_identity_application/test_ui_contract.py` | 建置退出 0，有大檔提示。6 個 admin 檔及 23 個模組檔共 822 passed、0 skipped，退出 0。M01 在未裝依賴時 3 passed、17 skipped，安裝後 20 passed。VM 離線重新安裝缺 tldts 快取，退出 1，已驗 `dom.exit` 保留 1 |
+| 逐模組及相容性 | 依 `ci.yml` 原迴圈對 `tests/modules/*/` 分別執行 `python -m pytest -q -p no:cacheprovider "$suite"`。VM 用 Python 3.12.3 提供 `python`，設定上方 PYTHONPATH 與記憶體測試庫 | 23 個目錄合計 854 passed、0 skipped，退出 0，含前述 M01 案例。文件、契約、SQL 語法、公開檔案及 `longhao_platform.main --check` 均退出 0。未在 VM 啟動 PostgreSQL 或服務 |
+| 獨審與完整 CI | 本卡 handoff、PR head、Actions run 及 GitHub bus 分別記錄候選、實測、獨審與合併 SHA | Claude 同候選獨審、全新安裝、Chrome、下載檔與完整 CI 以實際結果為準。無產品、API、事件、DB、migration、權限或外部服務變更 |
+| 繁中截圖可讀性 | [首輪 Chrome 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49782452479/job/153368895819) 驗 `762434a24c23bb50eba7178e60734eb51a2a94cd`。下載 [16992532664](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49782452479/artifacts/16992532664)，校驗 ZIP 與兩份收據，正例、負例、要求全量分別退出 0、1、2 | Chrome 158 三寬度正例都讀到 12 筆，負例命中 `completed-count`，但 1280、1600 截圖中文均呈方框。加入 `fonts-noto-cjk` 與 `fc-list` 檢查，保留 `fonts.exit`。新候選須重新下載並目視核對中文標籤與案件名稱 |
+
+額外核對舊版混合桌面套件。建置完成後執行 `env -u LONGHAO_EDGE_EVIDENCE node --test apps/admin/tests/delivery-monitor-layout.mjs apps/admin/tests/recovery-time.mjs`，1 passed、1 failed、4 個 Windows Edge 案例 skipped，退出 1。`delivery-monitor-layout.mjs:76` 的合成列缺少現行 `validTarget` 所需的 `tenant_id` 和 `content_sha256`，未顯示 `#m09-reason`。已回報 Supervisor 協調該檔。兩檔未納入本次 Linux UX5 套件。正式交付模組的兩個 `ux5-*.test.mjs` 已納入。89 子流程、199 例外、60 畫面、7 條 E2E 及 Windows Edge 完整實測仍由母卡承接。
+
+## UX5-UAT-DEV 初始驗證紀錄
 
 初始 d195250229c5bb19ce0239b116cdea733fce9624 快轉至開發基準 `884c89bba3253272053f1151df6a1022c8eda8ac`。該基準無此工具。本輪新增功能，無舊退修。下表為程式 checkpoint `01302937d23960718119be35e2374b43b8bc3d46` 的本機紀錄。最終 candidate、重跑、PR 的實際 CI checkout、獨審與 merge SHA 依同卡 handoff、PR 和 GitHub bus 分開追蹤。
 
@@ -73,6 +107,6 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | 正式識別、SHA、空樣本、skip 與缺證 | 上方 UX5 pytest 退出 0，49 passed、0 skipped。含 Chrome／Edge 合成檔案、失敗退出碼、不同輪與副作用反例。上方缺案命令實跑與校驗均退出 2，5 BLOCKED、350 NOT_RUN、0 PASS | 格式測試不給實機信用 |
 | 正負例辨識 | `test_browser_count_assertion_only` 直接執行 JS 斷言，12 與故意要求 13 分別退出 0、1。`node --check` 退出 0 | VM 禁啟服務，真瀏覽器雙例與 Windows Edge 尚待授權環境執行 |
 | 相容性 | 上方 FOUNDATION 與 UX4 pytest 退出 0，27 passed、0 skipped。兩組 pytest 各有 Starlette TestClient 棄用警告。無 API、事件、DB、migration、權限或產品頁面變更 | 不含全量回歸、外部整合或上線核准 |
-| UX5-UAT-PREP W03、同版獨審 | Claude 獨審同一候選。現有 ci.yml 執行舊 UX4 測試與 admin build，ux-v4-audit-browser.yml 固定歷史產品 | CI steward 另接 UX5 pytest、相關 Node 案例與上述雙例，固定 checkout，失敗亦保存退出碼、去識別操作紀錄、截圖及收據。現有 CI 無 UX5 browser job |
+| UX5-UAT-PREP W03、同版獨審 | 初始提交當時 ci.yml 執行 UX4 測試與 admin build，ux-v4-audit-browser.yml 固定歷史產品 | UX5 候選工作及證據保存接回上方 W03。歷史 UX4 工作維持原用途 |
 
 母卡仍保留全部相依、`operational_acceptance_sha` 與 `ux_v5_acceptance_report`。各 owner 後續按原始 case_id 登錄正式入口、具體斷言與原件讀回，擴充 `receipt.report` 對應的證據校驗。合併後在同一產品 SHA 補全流程、例外、畫面、E2E、鍵盤與 11 狀態，另核帳務、audit/outbox、真供應商與政策缺口。
