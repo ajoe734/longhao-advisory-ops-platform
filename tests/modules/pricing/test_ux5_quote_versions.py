@@ -1,6 +1,7 @@
 """UC-13-C/E. All policy, review and receipt evidence here is synthetic."""
 from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -328,3 +329,21 @@ def test_quote_outcomes_leave_active_contract_entitlements_and_original_checkout
         "accepted_quote": {"id": q.quote_id, "version": q.number, "evidence_id": event.evidence_id},
     }, expect=(422,))
     assert records() == before
+
+
+def test_repeated_wall_time_cannot_extend_the_approved_policy():
+    # Same clock label and zone, two different instants at the end of daylight saving time.
+    first = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo("America/New_York"), fold=0)
+    later = first.replace(fold=1)
+    start = first.astimezone(UTC) - timedelta(hours=1)
+    policy = replace(POLICY, effective_from=start, valid_until=first)
+    q = replace(V1, created_at=start, policy=policy, terms=replace(TERMS, valid_from=start))
+    draft = replace(DRAFT, snapshot=q, updated_at=start)
+    offer = draft.decide(replace(APPROVAL, decided_at=start, quote_digest=q.digest),
+                         expected_version=1, policy=policy, now=start)
+    accepted = offer.receive(replace(CONSENT, occurred_at=start, quote_digest=q.digest),
+                             expected_version=2, now=start, policy=policy)
+    after = first.astimezone(UTC) + TICK
+    assert apply(accepted, start, policy) is not None
+    assert apply(accepted, after, policy) is None
+    assert apply(accepted, after, replace(policy, valid_until=later)) is None
