@@ -456,6 +456,8 @@ test("legacy reconciliation route, same-row refresh and switching rows preserve 
 
 async function catalogConflict(t, action, allowed) {
   const before = { id: "model1", portfolio_ref: "p1", portfolio_name: "合成模型", version: 1,
+    tenant_id: "00000000-0000-0000-0000-000000000010", snapshot_version: 3, source_snapshot_sha256: "a".repeat(64),
+    description_version: "copy-1", risk_disclosure_version: "risk-1", published_listing_version: null,
     listing_state: action === "request_changes" ? "pending_product" : "pending_research",
     integrity_codes: [], source_refs: {}, allowed_actions: [action] };
   const now = { ...before, version: 2, listing_state: "pending_research", allowed_actions: allowed };
@@ -474,6 +476,12 @@ async function catalogConflict(t, action, allowed) {
   window.prompt = (_, value) => { defaults.push(value); return defaults.length === 1 ? "check_source" : value; };
   await until(() => find(".catalog-actions button"));
   find(".catalog-actions button").click();
+  const confirm = action === "request_changes" ? "確認退回補正" : "確認研究核對完成";
+  await until(() => button(confirm));
+  assert.equal(commands.length, 0);
+  assert.equal(uploads, 0);
+  assert.equal(defaults.length, 0);
+  button(confirm).click();
   await until(() => button("比較差異"));
   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
   // T: catalog/research screens render this panel outside `.workbench`, so the shared sizing
@@ -493,11 +501,16 @@ test("catalog compares, restores only the reason and requires a fresh explicit r
   const { commands, defaults, uploads } = await catalogConflict(t, "request_changes", ["research_verified", "request_changes"]);
   assert.ok(button("重新套入仍有效內容"));
   button("重新套入仍有效內容").click();
-  await until(() => button("退回補正"));
+  await until(() => button("研究核對完成") && button("退回補正"));
   assert.equal(commands.length, 1);
   assert.equal(uploads(), 1);
   assert.equal(defaults.length, 1);
   button("退回補正").click();
+  await until(() => button("確認退回補正"));
+  assert.equal(commands.length, 1);
+  assert.equal(uploads(), 1);
+  assert.equal(defaults.length, 1);
+  button("確認退回補正").click();
   await until(() => commands.length === 2);
   assert.equal(defaults[1], "check_source");
   assert.deepEqual(commands[1], { etag: '"2"', action: "request_changes", reason_code: "check_source", evidence_ref: "proof2" });
