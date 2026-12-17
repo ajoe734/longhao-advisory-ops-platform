@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 import re
 from typing import Callable, Iterable, TypeVar
@@ -53,6 +53,10 @@ def _money(units: int | None) -> str | None:
     return f"{whole}.{fraction:06d}".rstrip("0").rstrip(".")
 
 
+def _canonical_amount(value: Decimal | None) -> Decimal | None:
+    return None if value is None else Decimal(_money(_units(value)))
+
+
 def _split(units: int, weights: dict[str, int]) -> dict[str, int]:
     denominator = sum(weights.values())
     parts = {key: divmod(units * value, denominator) for key, value in weights.items()}
@@ -78,26 +82,27 @@ def _read(port: FinanceCostPort | None, tenant: str, work: tuple[FulfillmentReco
     if (facts.tenant_id != tenant or facts.targets != targets or not _positive(facts.version)
             or not isinstance(facts.currency, str) or not re.fullmatch("[A-Z]{3}", facts.currency)):
         raise _conflict()
+    rates = []
     for rate in facts.rates:
         if (not _positive(rate.version) or not isinstance(rate.valid_from, datetime)
                 or not isinstance(rate.valid_until, datetime) or rate.valid_from.utcoffset() is None
                 or rate.valid_until.utcoffset() is None or rate.valid_from >= rate.valid_until):
             raise _conflict()
-        if rate.per_minute is not None:
-            _units(rate.per_minute)
+        rates.append(replace(rate, per_minute=_canonical_amount(rate.per_minute),
+                             valid_from=rate.valid_from.astimezone(timezone.utc),
+                             valid_until=rate.valid_until.astimezone(timezone.utc)))
     pools = []
     for pool in facts.activities:
         if not _positive(pool.version) or type(pool.share_labor) is not bool:
             raise _conflict()
-        if pool.amount is not None:
-            _units(pool.amount)
         for entry in pool.weights:
             if not _positive(entry.version) or type(entry.weight) is not int or entry.weight < 0:
                 raise _conflict()
-        pools.append(replace(pool, weights=_unique(pool.weights, lambda entry: entry.fulfillment_id)))
+        pools.append(replace(pool, amount=_canonical_amount(pool.amount),
+                             weights=_unique(pool.weights, lambda entry: entry.fulfillment_id)))
     activities = _unique(pools, lambda pool: pool.activity_id)
     _unique(activities, lambda pool: pool.source_id)
-    return replace(facts, rates=_unique(facts.rates, lambda rate: rate.source_id), activities=activities)
+    return replace(facts, rates=_unique(rates, lambda rate: rate.source_id), activities=activities)
 
 
 def _rate(row: FulfillmentRecord, rates: tuple[LaborRate, ...]) -> LaborRate | None:
@@ -166,7 +171,8 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
         denominator = sum(weights.values())
         if not denominator:
             gaps.add("zero_denominator")
-        allocatable = denominator and pool.approved is True and bool((pool.policy_version or "").strip())
+        allocatable = (denominator > 0 and pool.approved is True
+                       and isinstance(pool.policy_version, str) and bool(pool.policy_version.strip()))
         if not allocatable or pool.amount is None:
             gaps.add("incomplete_allocation")
         amount = _units(pool.amount) if pool.amount is not None and pool.approved is True else None
@@ -208,10 +214,11 @@ class CostEvidence:
 
     def __init__(self) -> None:
         self._snapshots: dict[tuple[str, str, str], FinanceCosts] = {}
-        self._heads: dict[tuple[str, str, str], tuple[int, str]] = {}
+        self._heads: dict[tuple[str, str, str], tuple[int, int, str]] = {}
         self._finance_version: dict[str, int] = {}
+        self._membership: dict[tuple[str, str], tuple[int, set[str], bool]] = {}
 
-    def _remember(self, case: ServiceCase, revision: str, facts: FinanceCosts) -> None:
+    def _remember(self, case: ServiceCase, revision: str, facts: FinanceCosts, items: list[dict]) -> None:
         tenant = case.tenant_id
         if facts.version < self._finance_version.get(tenant, 0):
             raise _conflict()
@@ -219,22 +226,48 @@ class CostEvidence:
         # work set and the common source across otherwise independent lookups.
         pending = {}
 
-        def check(kind: str, source: str, row: LaborRate | ActivityCost | FinanceCosts) -> None:
+        def check(kind: str, source: str, version: int, content: dict | None) -> None:
             key = (tenant, kind, source)
-            digest = canonical_hash([facts.currency, asdict(row)])
+            digest = canonical_hash([facts.currency, content])
             previous = self._heads.get(key)
-            if previous and (row.version < previous[0] or (row.version == previous[0] and digest != previous[1])):
-                raise _conflict()
-            pending[key] = (row.version, digest)
+            if previous:
+                last_snapshot, last_version, last_digest = previous
+                if (version < last_version or (version == last_version and digest != last_digest)
+                        or (facts.version == last_snapshot and version != last_version)):
+                    raise _conflict()
+            pending[key] = (facts.version, version, digest)
 
-        check("snapshot", canonical_hash([case.id, [ref.fulfillment_id for ref in facts.targets]]), facts)
+        requested = {ref.fulfillment_id for ref in facts.targets}
+        check("snapshot", canonical_hash([case.id, sorted(requested)]), facts.version, asdict(facts))
+        for item in items:
+            at = canonical_hash([item["performed_by"], item["occurred_at"]])
+            check("performer_rate", at, facts.version, item["rate"])
         for rate in facts.rates:
-            check("rate", rate.source_id, rate)
+            check("rate", rate.source_id, rate.version, asdict(rate))
+        memberships = {key: set() for key in requested}
         for pool in facts.activities:
-            check("activity", pool.activity_id, pool)
-            check("expense", pool.source_id, pool)
+            check("activity", pool.activity_id, pool.version, asdict(pool))
+            check("expense", pool.source_id, pool.version, asdict(pool))
+            for entry in pool.weights:
+                memberships.setdefault(entry.fulfillment_id, set()).add(pool.activity_id)
+
+        # Other beneficiaries expose only the activities shared with this case.
+        # A complete read for their own case must include every such activity,
+        # regardless of which case was read first.
+        changes = {}
+        for key, activities in memberships.items():
+            complete = key in requested and facts.complete is True
+            prior = self._membership.get((tenant, key))
+            if prior and prior[0] == facts.version:
+                _, known, was_complete = prior
+                if (complete and known - activities) or (was_complete and activities - known):
+                    raise _conflict()
+                activities.update(known)
+                complete = complete or was_complete
+            changes[tenant, key] = (facts.version, activities, complete)
 
         self._heads.update(pending)
+        self._membership.update(changes)
         self._finance_version[tenant] = facts.version
         self._snapshots[tenant, case.id, revision] = facts
 
@@ -260,9 +293,11 @@ class CostEvidence:
         if revision is None:
             facts = _read(port, case.tenant_id, work)
         result = _calculate(case, work, facts, lookup)
-        digest = canonical_hash([asdict(facts), result]) if facts else None
+        if facts is None:
+            return {**result, "revision": None}
+        digest = canonical_hash([asdict(facts), result])
         if revision is not None and revision != digest:
             raise _conflict()
-        if revision is None and facts is not None:
-            self._remember(case, digest, facts)
+        if revision is None:
+            self._remember(case, digest, facts, result["items"])
         return {**result, "revision": digest}
