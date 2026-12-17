@@ -1,8 +1,59 @@
 # UX5-SERVICE-DEV-3 履約成本交易與歷史查核
 
-接回 [UX5-SERVICE W05](../../../project/ux-v5-workpackets/UX5-SERVICE.md) 的 UC-14-A 步驟 4–5、UC-14-E 步驟 4 及 E03，供 S14.3「查看成本明細」使用。延續 [DEV-2 成本證據](ux5-service-costs.md) 及[接回提案](../../../database/proposals/ux-v5/service/cost-evidence-contract.md)。本卡首次送審，以下缺陷由 owner 在開發基準重現。母卡與先前候選均未變更。
+接回 [UX5-SERVICE W05](../../../project/ux-v5-workpackets/UX5-SERVICE.md) 的 UC-14-A 步驟 4–5、UC-14-E 步驟 4 及 E03，供 S14.3「查看成本明細」使用。延續 [DEV-2 成本證據](ux5-service-costs.md) 及[接回提案](../../../database/proposals/ux-v5/service/cost-evidence-contract.md)。本輪沿用原分支與 PR，母卡與外部驗收範圍不變。
 
-## 版本與修改範圍
+## PR #204 同步共同修復後的驗證
+
+- 首輪候選 `04b3c7f53f5372292d52788198bd9898ac3ad0b2` 經 Antigravity 獨審通過。[Run 50055165075](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50055165075) 的契約、資料庫兩個工作成功，`ux5-uat` 的 Node 測試 916 通過、47 失敗、0 略過。失敗均在會員測試載入 App。這次接回 [#215](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/215) 的[共同修復](../../../project/ux-v5-evidence/UX5-MEMBER/dom-build-boundary.md)，保留原審查和失敗紀錄。
+- `git fetch origin` 後確認本機、遠端任務分支和 [PR #204](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/204) 同為首輪候選。五檔未見其他寫入者。原工作樹只有未追蹤的 `apps/admin/node_modules` 連結，本輪沿用預裝相依。以 `git merge origin/dev` 保留兩側歷史。同步 base 為 `1655fc684ba181d263b225b89002ddeeb2c1ed8e`，實跑 head 為 `fed0ba3d65ed2c2d0342ee5c40304a1ff5992889`。
+- 實跑後只更新本文件。完整送審 SHA 見 PR 本文及 handoff 的 `CANDIDATE_SHA`。可用 `git diff --name-only fed0ba3d65ed2c2d0342ee5c40304a1ff5992889 HEAD` 確認差異。新版由 Antigravity 另行獨審，必要 CI 以相同 SHA 的 GitHub 回執為準，舊核准不沿用。
+
+| 核對項目 | 依據與本輪結果 | 證據界線 |
+| --- | --- | --- |
+| 會員測試匯入 | 首輪 head 重現下方單例，`mountApp` 第 1667 行因 ES 模組呼叫 `require("react")` 失敗。同步後第 201 行 `rolldownOptions.external` 包含 `react-dom`，同一案例通過。測試 blob 與 base 相同，為 `64bd04ad48b013e3cebb50b2c5034c4d82865178`。 | 沿用原斷言，jsdom 掛載實際 App，身分及 HTTP 回應為合成資料。 |
+| 成本交易、原分攤與結案 | 重跑下文「重跑修前反例」的相同 13 例，在 `97c6a00` 全部失敗，合併後全部通過。逐案對應見下表，含交錯重建、兩種稽核回滾、九種來源衝突、撤權及跨租戶。整份交易狀態比對確認無新增業務 outbox、應付或出款。 | 兩實例共用同一記憶體 repository。未驗 PG、正式成本 HTTP、真實財會或 S14.3 成本畫面。 |
+
+### 本輪命令與結果
+
+在根目錄用 Python 3.12.3、Node v22.23.5、npm 10.9.9 執行。下列測試均 0 略過，除指定修前反例外均 0 失敗、退出 0。M13 專項與會員 Node 測試各已計入對應的完整回歸，不重複加總。
+
+| 命令 | 實跑結果 |
+| --- | --- |
+| 下文「重跑修前反例」的 `git archive` 程序 | 13 失敗，退出 1 |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -q tests/modules/service_cases/test_ux5_cost_transactions.py --tb=short -p no:cacheprovider` | 13 通過 |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -q tests/modules/service_cases/test_ux5_service_costs.py --tb=short -p no:cacheprovider` | 46 通過 |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -q tests/modules/service_cases/test_ux5_closure_evidence.py --tb=short -p no:cacheprovider` | 66 通過 |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -q tests/modules/service_cases --tb=short -p no:cacheprovider` | 175 通過 |
+| `node --test --test-name-pattern='^PR131 late list resend denial' tests/modules/member_portfolio/ux5-authorization-recovery.test.mjs` | 首輪 head 1 失敗，退出 1。同步後 1 通過 |
+| `node --test tests/modules/member_portfolio/ux5-authorization-recovery.test.mjs` | 85 通過，0 待辦 |
+| `PYTHONPATH=.:apps/api/src python3 -B -m pytest -q tests/modules/member_portfolio --tb=short -p no:cacheprovider` | 23 通過，1 項 Starlette／httpx 棄用警告 |
+| `npm run build --prefix apps/admin` | 建置成功。Vite 提示 JS 區塊壓縮後超過 500 kB |
+| 下方 [ux5-uat 的 Node 與 DOM 命令](../../../.github/workflows/ci.yml#L117-L131) | 1,005 通過，0 取消、0 待辦，三項 TAP 檢查均通過。含 Starlette／httpx 與 MockTimers 警告 |
+
+```bash
+set -euo pipefail
+export LONGHAO_DECISION_SQLITE_PATH=':memory:' UX5_SHA="$(git rev-parse HEAD)" RUNNER_TEMP="$(mktemp -d)"
+node --test --test-concurrency=2 --test-reporter=tap \
+  apps/admin/tests/*.test.mjs apps/admin/tests/workbench-return-focus.mjs \
+  apps/admin/tests/recovery-return-focus.mjs apps/admin/tests/research-revision-validation.mjs \
+  tests/modules/*/ux5-*.test.mjs | tee "$RUNNER_TEMP/ux5.tap"
+grep -Exq '# tests [1-9][0-9]*' "$RUNNER_TEMP/ux5.tap"
+grep -Fxq '# skipped 0' "$RUNNER_TEMP/ux5.tap"
+grep -Fxq '# todo 0' "$RUNNER_TEMP/ux5.tap"
+```
+
+下列檢查均退出 0。另執行 `python3 -B scripts/validate_contracts.py`、`python3 -B scripts/validate_docs.py`、`python3 -B scripts/check_public_repository.py`，依序通過 240 項操作與 64 份事件契約、224 個驗收案例的文件檢查及 1,583 檔公開倉庫檢查。相對同步基準，任務差異只含本文、交易測試及三個 M13 產品檔。瀏覽器與資料庫工作由 hosted CI 執行，母卡保留營運與外部驗收。
+
+```bash
+base=1655fc684ba181d263b225b89002ddeeb2c1ed8e
+git merge-base --is-ancestor "$base" HEAD
+git merge-base --is-ancestor df1652d397051ed001f7c3da324e701fa0c3fecc HEAD
+git diff --exit-code "$base" HEAD -- tests/modules/member_portfolio apps/admin .github/workflows api events database/migrations config/rbac-matrix.csv
+git diff --exit-code 04b3c7f53f5372292d52788198bd9898ac3ad0b2 HEAD -- apps/api/src/modules/service_cases tests/modules/service_cases/test_ux5_cost_transactions.py
+git diff --check "$base"...HEAD
+```
+
+## 首輪版本與修改範圍
 
 - 指定分支 `codex/ux5-service-dev-3`。更新遠端追蹤後，與 `origin/dev` 的共同基準為 `97c6a00a93e119031b54fced6e287d331b38e745`。`git merge-base --is-ancestor df1652d397051ed001f7c3da324e701fa0c3fecc HEAD` exit 0。[PR 199](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/199) head `88117c0b92ae5ec3e5aa8ac373d7203f7b52122c` 與基準的三個產品檔相同。
 - 復用已發布的測試提交 `a8245306c37f8c28c466288419272fbfdbcfdc70`。核對各 worktree 的五個路徑、in_progress、分支歷史和開啟的 PR。#66、#133 為既有工作，未見新增重疊寫入者。本分支當時無 PR 或鎖定候選。
@@ -48,7 +99,7 @@ with tempfile.TemporaryDirectory() as folder:
 PY
 ```
 
-### 修正後回歸
+### 首輪修正後回歸
 
 下列均為 exit 0，測試均 0 skipped。專項已包含在 M13 模組數內。前三項及模組在 `6bdb499` 重跑。QA 與 jsdom 在 `efe95db` 執行，與 `6bdb499` 的產品碼完全相同。Node v22.23.5。
 
