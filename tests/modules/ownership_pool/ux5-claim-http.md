@@ -34,3 +34,15 @@ Owner Antigravity，審查 Codex（須依原生規則核對作者與角色獨立
 ## 尚未涵蓋
 
 正式契約登錄（api/build_contracts.py、OpenAPI、RBAC）、可信 identityKey（不由客戶端補造）、畫面接線、PostgreSQL／持久化、速率限制與去識別安全紀錄、正式 session。提案 GET 未經 steward 發布前，共享 App 不能查原。
+
+## 退修一（Codex 首輪，REVIEWED_SHA e63fc54）修正
+
+修正前 e63fc54 → 本輪候選（以 handoff CANDIDATE_SHA 為準）。provider／儲存狀態：以下拒絕案例皆在服務前回應，provider 零呼叫，快照（指派、收據、audit、outbox）零增量。
+
+1. 媒體型別 `_JSON_MEDIA` 改為 `charset=(utf-8|"utf-8")` 成對引號，單端引號 415；合法裸值／成對引號 201。本文由 `parse_claim_json` 單一路徑解析：拒絕 `NaN`／`Infinity`、非有限浮點、單一跳脫 `"\ud800"`（遞迴檢查鍵與值），合法跳脫與原 bytes 保留。
+2. 標頭：claim POST 缺／空 `Idempotency-Key`→422、缺 `If-Match`→428（含重播），皆無 audit；強 ETag 上限 18 位數，4301 位→422（POST 與 GET 查原）；controller 對 claim／lookup 保留大小寫變體重複（合併後嚴格檢查失敗）。
+3. 隔離 GET 於查原前拒絕任何本文與 URL query（422，`no-store`），合法 GET 仍唯讀、未登錄 ROUTES。
+4. 合併標頭僅限 claim／lookup；其他操作回到 `dict(request.headers)`，company-pool 重複 `X-Correlation-Id` 不再 422。
+5. 校正：BAD_POSTS 現 26 組；SALES_A 全數字無大小寫差異；Node 命令 `node --test tests/modules/ownership_pool/ux5-claim-{recovery,inflight}.test.mjs`。
+
+驗證（Python 3.12.3）：`python3 -m pytest -q -p no:cacheprovider tests/modules/ownership_pool` 158 通過（修正前 139）。

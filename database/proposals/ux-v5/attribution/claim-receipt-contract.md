@@ -54,3 +54,7 @@ UX5-ATTRIBUTION-DEV-3 接回 [UX5-ATTRIBUTION](../../../../project/ux-v5-workpac
 - 已實作：正式 POST 單次原始本文、媒體型別、編碼、大小、重複／非規範標頭檢查，拒絕發生於服務呼叫前（無拒絕稽核，亦無任何狀態變化）。`M11Controller` 的 `lookup_claim_receipt` 薄轉接（強 ETag、小寫 SHA-256、鍵字元集、UUID 檢查，`Cache-Control: no-store`），透過 `create_proposed_claim_receipt_router` 於隔離 router 驗證。
 - 未做：該 GET **不在** `ROUTES`、`create_fastapi_router`、OpenAPI 或 RBAC 目錄，共享 App 無法查原；須契約 steward 發布。
 - 未涵蓋：正式契約登錄、可信 `identityKey`（回應不含此欄，不由客戶端補造）、畫面、PostgreSQL／持久化、速率限制與去識別安全紀錄。
+
+## 退修一補充（DEV-4）
+
+claim POST 在服務前要求 `Idempotency-Key`（缺／空 422）與 `If-Match`（缺 428），媒體型別 charset 僅接受裸 `utf-8` 或成對引號；本文拒絕 `NaN`／`Infinity` 與孤立代理字元跳脫；強 ETag 最多 18 位數。提案 GET 禁止任何本文與 URL query（422，`no-store`）。大小寫變體的重複標頭保留為重複而被拒。

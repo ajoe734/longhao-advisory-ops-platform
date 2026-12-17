@@ -8,7 +8,7 @@ import re
 from time import perf_counter
 from typing import Any, Callable
 
-from .domain import ActorContext, ClaimEvidence, DomainError, UnauthorizedError, ValidationError, new_id, require_uuid
+from .domain import ActorContext, DomainError, PreconditionRequiredError, UnauthorizedError, ValidationError, new_id, require_uuid
 from .service import OwnershipPoolService, ServiceResponse
 from .telemetry import M11Telemetry
 
@@ -35,7 +35,9 @@ CLAIM_BODY_MAX_BYTES = 16 * 1024
 _STRONG_ETAG = re.compile(r'"[1-9][0-9]*"', re.ASCII)
 _ORIGINAL_KEY = re.compile(r"[A-Za-z0-9._:-]{8,128}", re.ASCII)
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_JSON_MEDIA = re.compile(r"application/json(?:\s*;\s*charset=\"?utf-8\"?)?", re.IGNORECASE | re.ASCII)
+_JSON_MEDIA = re.compile(r'application/json(?:\s*;\s*charset=(?:utf-8|"utf-8"))?', re.IGNORECASE | re.ASCII)
+_CLAIM_OPS = frozenset({"claim_pool_customer", "lookup_claim_receipt"})
+_ETAG_MAX_DIGITS = 18
 LOOKUP_CLAIM_RECEIPT = "lookup_claim_receipt"
 
 
@@ -47,6 +49,49 @@ class PayloadTooLargeError(DomainError):
 class UnsupportedMediaTypeError(DomainError):
     status = 415
     code = "unsupported_media_type"
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-JSON constant {name}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if value != value or value in (float("inf"), float("-inf")):
+        raise ValueError("non-finite number")
+    return value
+
+
+def _valid_text(value: Any) -> bool:
+    """False when a decoded key/string holds a lone surrogate (not UTF-8 encodable)."""
+    if isinstance(value, str):
+        return not any("\ud800" <= ch <= "\udfff" for ch in value)
+    if isinstance(value, dict):
+        return all(_valid_text(k) and _valid_text(v) for k, v in value.items())
+    if isinstance(value, list):
+        return all(_valid_text(v) for v in value)
+    return True
+
+
+def parse_claim_json(raw: bytes) -> dict[str, Any] | None:
+    """The single parse of received bytes; None for anything not canonically hashable."""
+
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate field")
+        return result
+
+    try:
+        value = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=unique_fields,
+            parse_constant=_reject_constant, parse_float=_finite_float,
+        )
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(value, dict) or not _valid_text(value):
+        return None
+    return value
 
 
 def join_header_values(values: list[str]) -> str:
@@ -76,7 +121,12 @@ class M11Controller:
         body = body or {}
         path = path or {}
         query = query or {}
-        headers = {key.lower(): value for key, value in (headers or {}).items()}
+        merged: dict[str, str] = {}
+        for key, value in (headers or {}).items():
+            name = key.lower()
+            # Claim operations keep case-variant duplicates visible so strict checks fail.
+            merged[name] = join_header_values([merged[name], value]) if name in merged and operation_id in _CLAIM_OPS else value
+        headers = merged
         correlation_id = headers.get("x-correlation-id") or new_id()
         started = perf_counter()
         try:
@@ -133,9 +183,11 @@ class M11Controller:
         if operation_id == LOOKUP_CLAIM_RECEIPT:
             return self._lookup_claim_receipt(context, path, headers)
         if operation_id == "claim_pool_customer":
+            if not _ORIGINAL_KEY.fullmatch(key):
+                raise ValidationError("Idempotency-Key is required and must be valid", field_name="Idempotency-Key")
             version = self._strong_etag(headers.get("if-match"), "If-Match")
-            if key and not _ORIGINAL_KEY.fullmatch(key):
-                raise ValidationError("Idempotency-Key is invalid or repeated", field_name="Idempotency-Key")
+            if version is None:
+                raise PreconditionRequiredError("If-Match is required", field_name="If-Match")
             if raw_body is not None:
                 body = self._claim_body(headers, raw_body)
         else:
@@ -223,7 +275,7 @@ class M11Controller:
             raise UnsupportedMediaTypeError("compressed claim bodies are not accepted")
         if len(raw) > CLAIM_BODY_MAX_BYTES:
             raise PayloadTooLargeError("claim body is too large")
-        parsed = ClaimEvidence("", None, raw).parsed_body()
+        parsed = parse_claim_json(raw)
         if parsed is None:
             raise ValidationError("claim body must be a UTF-8 JSON object with unique fields")
         return parsed
@@ -232,7 +284,7 @@ class M11Controller:
     def _strong_etag(value: str | None, field_name: str) -> int | None:
         if value is None:
             return None
-        if not _STRONG_ETAG.fullmatch(value):
+        if not _STRONG_ETAG.fullmatch(value) or len(value) - 2 > _ETAG_MAX_DIGITS:
             raise ValidationError(f"{field_name} must be a canonical strong integer ETag", field_name=field_name)
         return int(value[1:-1])
 
@@ -286,6 +338,20 @@ def _request_headers(request: Any) -> dict[str, str]:
     return {name: join_header_values(request.headers.getlist(name)) for name in names}
 
 
+def _plain_headers(request: Any) -> dict[str, str]:
+    return dict(request.headers)
+
+
+async def _reject_get_input(request: Any) -> DomainError | None:
+    """The lookup carries only the four X-Original-* headers: no body, no URL data."""
+    if request.url.query or request.query_params:
+        return ValidationError("claim-receipt lookup accepts no query parameters", field_name="query")
+    async for chunk in request.stream():
+        if chunk:
+            return ValidationError("claim-receipt lookup accepts no body", field_name="body")
+    return None
+
+
 async def _read_limited(request: Any, limit: int) -> bytes:
     declared = request.headers.getlist("content-length")
     if len(declared) == 1 and declared[0].isascii() and declared[0].isdigit() and int(declared[0]) > limit:
@@ -324,9 +390,10 @@ def create_proposed_claim_receipt_router(service: OwnershipPoolService, context_
         context = context_resolver(request)
         if inspect.isawaitable(context):
             context = await context
+        receive_error = await _reject_get_input(request) if context is not None else None
         result = controller.handle(
             LOOKUP_CLAIM_RECEIPT, context, path=dict(request.path_params),
-            query=dict(request.query_params), headers=_request_headers(request),
+            headers=_request_headers(request), receive_error=receive_error,
         )
         return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 
@@ -355,7 +422,7 @@ def create_fastapi_router(service: OwnershipPoolService, context_resolver: Calla
             context = context_resolver(request)
             if inspect.isawaitable(context):
                 context = await context
-            headers = _request_headers(request)
+            headers = _request_headers(request) if operation_id in _CLAIM_OPS else _plain_headers(request)
             request_body: dict[str, Any] = {}
             raw: bytes | None = None
             receive_error: DomainError | None = None

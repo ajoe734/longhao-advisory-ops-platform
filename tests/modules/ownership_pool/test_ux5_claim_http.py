@@ -134,6 +134,15 @@ BAD_POSTS = {
     "duplicate_fields": dict(raw=RAW.replace(b'"reason_code"', b'"reason_code":"x","reason_code"', 1)),
     "array_body": dict(raw=b"[]"),
     "empty_body": dict(raw=b""),
+    "charset_open_quote_only": dict(headers={"Content-Type": 'application/json; charset="utf-8'}),
+    "charset_close_quote_only": dict(headers={"Content-Type": 'application/json; charset=utf-8"'}),
+    "missing_if_match": dict(headers={"If-Match": None}),
+    "missing_idempotency_key": dict(headers={"Idempotency-Key": None}),
+    "empty_idempotency_key": dict(headers={"Idempotency-Key": ""}),
+    "huge_etag": dict(headers={"If-Match": '"' + "1" * 4301 + '"'}),
+    "nan_constant": dict(raw=RAW.replace(b'"pool_claim"', b"NaN")),
+    "infinity_constant": dict(raw=RAW.replace(b'"pool_claim"', b"-Infinity")),
+    "lone_surrogate_escape": dict(raw=RAW.replace(b'"pool_claim"', b'"\\ud800"')),
 }
 
 
@@ -147,7 +156,7 @@ def test_public_post_rejects_before_any_side_effect(m11, public, entry, name):
     response = public.post(
         f"/api/v1/ownership/pool-entries/{entry.id}/claim", content=case.get("raw", RAW), headers=headers,
     )
-    assert response.status_code in {413, 415, 422}, (name, response.status_code, response.text)
+    assert response.status_code in {413, 415, 422, 428}, (name, response.status_code, response.text)
     assert response.headers["content-type"].startswith("application/problem+json")
     assert m11["repository"].snapshot() == before
 
@@ -305,3 +314,70 @@ def test_controller_rejects_unicode_digit_etag_before_service(m11, entry, sales_
     )
     assert result.status == 422
     assert m11["repository"].snapshot() == before
+
+
+@pytest.mark.parametrize("media", [
+    "application/json", 'application/json; charset="utf-8"', "application/json; charset=utf-8",
+    "Application/JSON ; charset=UTF-8",
+])
+def test_public_post_accepts_legal_media_forms(m11, public, entry, media):
+    assert post(public, entry, headers={"Content-Type": media}).status_code == 201
+
+
+def test_public_post_valid_escapes_and_bytes_preserved(m11, public, entry):
+    raw = RAW.replace(b'"pool_claim"', b'"pool_\\u0063laim"')
+    assert post(public, entry, raw=raw).status_code == 201
+    receipt, = [r for r in m11["repository"].snapshot().idempotency.values() if r.operation == "claim_pool_customer"]
+    assert receipt.claim_evidence.raw_body == raw
+
+
+def test_public_missing_if_match_is_428_even_on_replay_and_without_audit(m11, public, entry):
+    before = m11["repository"].snapshot()
+    assert post(public, entry, headers={"If-Match": None}).status_code == 428
+    assert m11["repository"].snapshot() == before
+    assert post(public, entry).status_code == 201
+    committed = m11["repository"].snapshot()
+    assert post(public, entry, headers={"If-Match": None}).status_code == 428
+    assert m11["repository"].snapshot() == committed
+
+
+def test_oversized_etag_is_422_on_post(public, entry):
+    response = post(public, entry, headers={"If-Match": '"' + "1" * 4301 + '"'})
+    assert response.status_code == 422
+
+
+def test_controller_case_variant_duplicate_headers_rejected(m11, entry, sales_a):
+    from modules.ownership_pool.http import M11Controller
+    before = m11["repository"].snapshot()
+    result = M11Controller(m11["service"]).handle(
+        "claim_pool_customer", sales_a, path={"pool_entry_id": entry.id}, raw_body=RAW,
+        headers={"Content-Type": "application/json", "Idempotency-Key": KEY, "If-Match": '"01"', "if-match": '"1"'},
+    )
+    assert result.status == 422
+    assert m11["repository"].snapshot() == before
+
+
+def test_proposed_get_rejects_body_and_url_input(m11, public, proposed, entry):
+    assert post(public, entry).status_code == 201
+    committed = m11["repository"].snapshot()
+    url = f"/api/v1/ownership/pool-entries/{entry.id}/claim-receipt"
+    h = {
+        "X-Original-Customer-Id": entry.customer_id, "X-Original-Idempotency-Key": KEY,
+        "X-Original-If-Match": f'"{entry.version}"', "X-Original-Body-SHA256": sha256(RAW).hexdigest(),
+    }
+    for response in (
+        proposed.request("GET", url, headers=h, content=b"{}"),
+        proposed.get(url + f"?key={KEY}", headers=h),
+        proposed.get(url + "?body=x", headers=h),
+    ):
+        assert response.status_code == 422
+        assert response.headers["Cache-Control"] == "no-store"
+    assert m11["repository"].snapshot() == committed
+    assert get_receipt(proposed, entry).json()["kind"] == "accepted"
+
+
+def test_company_pool_duplicate_correlation_header_unaffected(public, who):
+    cid = str(uuid4())
+    response = public.get("/api/v1/ownership/company-pool", headers=[("X-Correlation-Id", cid), ("X-Correlation-Id", cid)])
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Correlation-Id"] == cid
