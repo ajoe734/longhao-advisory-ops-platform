@@ -123,7 +123,8 @@ def approve_plan(client, scope, actor, schemas):
     return path, approved
 
 
-def test_plan_sample_to_report_and_independent_recheck(platform, schemas):
+@pytest.mark.parametrize("outcome", ["success", "failed"])
+def test_plan_sample_to_report_and_independent_recheck(platform, schemas, outcome):
     from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
 
     client, runtime = platform
@@ -137,7 +138,8 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas):
     assert plan["policy_status"] == "TBD" and plan["state"] == "draft"
     denied(get(client, path + "/source-events"), 409, "AUDIT_SCOPE_APPROVAL_REQUIRED")
     denied(post(client, path + "/approval", {"note": "自行核定"}, version=1), 403, "AUDIT_INDEPENDENT_REVIEW_REQUIRED")
-    with synthetic_control_population(client, draft, source) as chosen:
+    with synthetic_control_population(client, draft, source, selected_outcome=outcome) as chosen:
+        assert chosen["outcome"] == outcome
         approved = checked(post(client, path + "/approval", {"note": "核定財會主體及期間"}, REVIEWER, version=1),
                            200, schemas, "AuditPlanDetail")
         assert approved["approval"]["scope_sha256"] == plan["scope_sha256"]
@@ -211,7 +213,8 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas):
     assert report["sample_ids"] == [sample["id"]] and report["finding_ids"] == [finding_id]
     assert report["workpaper_ids"] == [workpaper["id"]]
     assert get(client, path, REVIEWER).json()["report"] == report
-    assert get(client, path + f"/samples/{sample['id']}/evidence").json() == snapshot
+    reread = checked(get(client, path + f"/samples/{sample['id']}/evidence"), 200, schemas, "AuditSourceSnapshot")
+    assert reread == snapshot
     denied(post(client, path + "/workpapers", paper, version=11), 409, "AUDIT_STATE_CONFLICT")
     events = [row for row in runtime.store.outbox() if row.aggregate_type == "audit_plan"]
     audits = [row for row in runtime.store.audits() if row.resource_type == "audit_plan" and row.outcome == "success"]

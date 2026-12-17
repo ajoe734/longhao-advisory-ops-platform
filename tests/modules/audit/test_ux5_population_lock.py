@@ -274,7 +274,8 @@ def test_reproducible_lock_preserves_originals_and_one_atomic_receipt():
     assert new_events[-1].payload == {"audit_plan_id": str(PLAN_ID), "action": "seal", "focus_id": None}
     assert new_audits[-1].action == f"m14.{SEAL}" and new_audits[-1].outcome == "success"
 
-    plan.source.rows.clear()
+    original_rows = plan.source.rows
+    plan.source.rows = []
     locked = plan.effects()
     calls = len(plan.source.calls)
     replay = plan.seal(key="seal-retry")
@@ -283,10 +284,23 @@ def test_reproducible_lock_preserves_originals_and_one_atomic_receipt():
         plan.seal()
     with pytest.raises(PlatformError, match="AUDIT_STATE_CONFLICT"):
         plan.sample(event(3)["id"], 5)
+    assert plan.effects() == locked and len(plan.source.calls) == calls
+
+    # Each fresh read must recheck access, even after a successful seal replay.
+    for sample in state["samples"]:
+        with pytest.raises(PlatformError, match="AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE") as exc:
+            plan.service.read_evidence(REVIEWER, PLAN_ID, UUID(sample["id"]))
+        assert exc.value.status == 404
+    assert len(plan.source.calls) == calls + len(state["samples"])
+    assert plan.effects() == locked
+
+    plan.source.rows = original_rows
+    calls = len(plan.source.calls)
     for sample in state["samples"]:
         read = plan.service.read_evidence(REVIEWER, PLAN_ID, UUID(sample["id"]))
         assert read == {**sample["snapshot"], "captured_at": sample["captured_at"], "source_sha256": sample["source_sha256"]}
-    assert plan.effects() == locked and len(plan.source.calls) == calls
+    assert len(plan.source.calls) == calls + len(state["samples"])
+    assert plan.effects() == locked
 
 
 def test_second_draft_policy_and_retry_after_interruption():
@@ -540,7 +554,7 @@ def test_command_rejects_blank_lock_reason_before_source_read():
 
 
 @contextmanager
-def synthetic_control_population(client, draft, success):
+def synthetic_control_population(client, draft, success, *, selected_outcome=None):
     """Extend a real QA control event with a synthetic failure on the last page."""
     runtime = client.app.state.runtime
     assert runtime.config.synthetic_providers and runtime.config.environment in {"test", "development"}
@@ -556,6 +570,16 @@ def synthetic_control_population(client, draft, success):
     } for row in ledger]
     policy = dict(POLICY, size=1)
     snapshot = {"manifest": manifest, "manifest_sha256": digest(manifest)}
+    if selected_outcome is not None:
+        # M14 assigns fresh UUIDs. Choose a reproducible test seed for this fixed
+        # manifest before approval, without retrying a command or replacing select.
+        target, = [row["id"] for row in ledger if row["outcome"] == selected_outcome]
+        for index in range(256):
+            policy["seed"] = f"synthetic-control-{index}"
+            if select(snapshot, policy) == [target]:
+                break
+        else:
+            pytest.fail(f"No sampling seed for {selected_outcome}")
     chosen, = select(snapshot, policy)
 
     def declare(context, *, scope, as_of, correlation_id):
@@ -587,7 +611,8 @@ def synthetic_control_population(client, draft, success):
         yield next(row for row in ledger if row["id"] == chosen)
 
 
-def test_composed_control_with_synthetic_failure_and_unconfigured_followup():
+@pytest.mark.parametrize("outcome", ["success", "failed"])
+def test_composed_control_with_synthetic_failure_and_unconfigured_followup(outcome):
     from fastapi.testclient import TestClient
 
     from longhao_platform.http import create_app
@@ -609,7 +634,8 @@ def test_composed_control_with_synthetic_failure_and_unconfigured_followup():
             assert response.status_code == 201, response.text
             return response.json()["samples"][0]
 
-        with synthetic_control_population(client, draft, success) as chosen:
+        with synthetic_control_population(client, draft, success, selected_outcome=outcome) as chosen:
+            assert chosen["outcome"] == outcome
             path = approve()
             rows = get(client, path + "/source-events").json()["items"]
             assert [row["outcome"] for row in rows] == ["success", "failed"]
@@ -618,7 +644,9 @@ def test_composed_control_with_synthetic_failure_and_unconfigured_followup():
             sealed = post(client, path + "/evidence-pack", {"note": "合成鎖樣"}, version=3)
             assert sealed.status_code == 200, sealed.text
             assert sealed.json()["evidence_pack"]["sample_ids"] == [original["id"]]
-        assert get(client, path + f"/samples/{original['id']}/evidence", reviewer).json()["id"] == chosen["id"]
+        response = get(client, path + f"/samples/{original['id']}/evidence", reviewer)
+        assert response.status_code == 200, response.text
+        assert response.json()["id"] == chosen["id"]
         other = approve()
         assert get(client, other + "/source-events").json()["items"] == rows[:1]
         sample(other, success)
