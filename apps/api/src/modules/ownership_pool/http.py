@@ -3,10 +3,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import inspect
+import json
+import re
 from time import perf_counter
 from typing import Any, Callable
 
-from .domain import ActorContext, DomainError, UnauthorizedError, ValidationError, new_id
+from .domain import ActorContext, ClaimEvidence, DomainError, UnauthorizedError, ValidationError, new_id, require_uuid
 from .service import OwnershipPoolService, ServiceResponse
 from .telemetry import M11Telemetry
 
@@ -29,6 +31,29 @@ _IDEMPOTENT_WRITE_OPS = {
 }
 
 
+CLAIM_BODY_MAX_BYTES = 16 * 1024
+_STRONG_ETAG = re.compile(r'"[1-9][0-9]*"', re.ASCII)
+_ORIGINAL_KEY = re.compile(r"[A-Za-z0-9._:-]{8,128}", re.ASCII)
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_JSON_MEDIA = re.compile(r"application/json(?:\s*;\s*charset=\"?utf-8\"?)?", re.IGNORECASE | re.ASCII)
+LOOKUP_CLAIM_RECEIPT = "lookup_claim_receipt"
+
+
+class PayloadTooLargeError(DomainError):
+    status = 413
+    code = "payload_too_large"
+
+
+class UnsupportedMediaTypeError(DomainError):
+    status = 415
+    code = "unsupported_media_type"
+
+
+def join_header_values(values: list[str]) -> str:
+    """Duplicate headers must stay visible; a joined value fails every strict check."""
+    return ", ".join(values)
+
+
 class M11Controller:
     """Framework-neutral HTTP adapter for the published M11 operationIds."""
 
@@ -45,6 +70,8 @@ class M11Controller:
         path: dict[str, str] | None = None,
         query: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
+        raw_body: bytes | None = None,
+        receive_error: DomainError | None = None,
     ) -> ApiResponse:
         body = body or {}
         path = path or {}
@@ -55,10 +82,14 @@ class M11Controller:
         try:
             if context is None:
                 raise UnauthorizedError("an authenticated actor context is required")
-            response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id)
+            if receive_error is not None:
+                raise receive_error  # rejected at the receive boundary, before any service call
+            response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id, raw_body)
             response_headers = {"X-Correlation-Id": correlation_id}
             if response.etag:
                 response_headers["ETag"] = response.etag
+            if operation_id == LOOKUP_CLAIM_RECEIPT:
+                response_headers["Cache-Control"] = "no-store"
             if operation_id in _IDEMPOTENT_WRITE_OPS:
                 response_headers["Idempotency-Replayed"] = str(response.idempotency_replayed).lower()
             self.telemetry.observe_request(operation_id, "success", perf_counter() - started)
@@ -82,9 +113,10 @@ class M11Controller:
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
                 self.telemetry.dependency_failure("ownership_dependency")
-            return ApiResponse(
-                exc.status, problem, {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"}
-            )
+            problem_headers = {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"}
+            if operation_id == LOOKUP_CLAIM_RECEIPT:
+                problem_headers["Cache-Control"] = "no-store"
+            return ApiResponse(exc.status, problem, problem_headers)
 
     def _dispatch(
         self,
@@ -95,9 +127,19 @@ class M11Controller:
         query: dict[str, Any],
         headers: dict[str, str],
         correlation_id: str,
+        raw_body: bytes | None = None,
     ) -> ServiceResponse:
         key = headers.get("idempotency-key", "")
-        version = self._if_match(headers.get("if-match"))
+        if operation_id == LOOKUP_CLAIM_RECEIPT:
+            return self._lookup_claim_receipt(context, path, headers)
+        if operation_id == "claim_pool_customer":
+            version = self._strong_etag(headers.get("if-match"), "If-Match")
+            if key and not _ORIGINAL_KEY.fullmatch(key):
+                raise ValidationError("Idempotency-Key is invalid or repeated", field_name="Idempotency-Key")
+            if raw_body is not None:
+                body = self._claim_body(headers, raw_body)
+        else:
+            version = self._if_match(headers.get("if-match"))
         if operation_id == "create_company_pool_policy":
             return self.service.create_company_pool_policy(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "approve_company_pool_policy":
@@ -126,7 +168,8 @@ class M11Controller:
             )
         if operation_id == "claim_pool_customer":
             return self.service.claim_pool_customer(
-                context, path["pool_entry_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id
+                context, path["pool_entry_id"], body, expected_version=version, idempotency_key=key,
+                correlation_id=correlation_id, raw_body=raw_body,
             )
         if operation_id == "release_maintenance_owner":
             return self.service.release_maintenance_owner(
@@ -147,6 +190,51 @@ class M11Controller:
                 correlation_id=correlation_id,
             )
         raise ValidationError("unknown operation_id", code="operation_not_found")
+
+    def _lookup_claim_receipt(self, context: ActorContext, path: dict[str, str], headers: dict[str, str]) -> ServiceResponse:
+        """Thin read-only adapter: comparison values only, no command dispatch."""
+        pool_entry_id = require_uuid(path.get("pool_entry_id"), "pool_entry_id")
+        customer = headers.get("x-original-customer-id")
+        key = headers.get("x-original-idempotency-key")
+        digest = headers.get("x-original-body-sha256")
+        if customer is None:
+            raise ValidationError("X-Original-Customer-Id is required", field_name="X-Original-Customer-Id")
+        if key is None or not _ORIGINAL_KEY.fullmatch(key):
+            raise ValidationError("X-Original-Idempotency-Key is invalid", field_name="X-Original-Idempotency-Key")
+        if digest is None or not _SHA256_HEX.fullmatch(digest):
+            raise ValidationError("X-Original-Body-SHA256 must be 64 lowercase hex", field_name="X-Original-Body-SHA256")
+        version = self._strong_etag(headers.get("x-original-if-match"), "X-Original-If-Match")
+        if version is None:
+            raise ValidationError("X-Original-If-Match is required", field_name="X-Original-If-Match")
+        return self.service.lookup_claim_receipt(
+            context, pool_entry_id,
+            customer_id=require_uuid(customer, "X-Original-Customer-Id"),
+            idempotency_key=key, expected_version=version, raw_body_sha256=digest,
+        )
+
+    @staticmethod
+    def _claim_body(headers: dict[str, str], raw: bytes) -> dict[str, Any]:
+        """Validate received bytes once; the same bytes are retained as evidence."""
+        if not isinstance(raw, bytes):
+            raise ValidationError("request body must be bytes")
+        if not _JSON_MEDIA.fullmatch(headers.get("content-type", "")):
+            raise UnsupportedMediaTypeError("claim body must be application/json in UTF-8")
+        if headers.get("content-encoding", "identity").strip().lower() != "identity":
+            raise UnsupportedMediaTypeError("compressed claim bodies are not accepted")
+        if len(raw) > CLAIM_BODY_MAX_BYTES:
+            raise PayloadTooLargeError("claim body is too large")
+        parsed = ClaimEvidence("", None, raw).parsed_body()
+        if parsed is None:
+            raise ValidationError("claim body must be a UTF-8 JSON object with unique fields")
+        return parsed
+
+    @staticmethod
+    def _strong_etag(value: str | None, field_name: str) -> int | None:
+        if value is None:
+            return None
+        if not _STRONG_ETAG.fullmatch(value):
+            raise ValidationError(f"{field_name} must be a canonical strong integer ETag", field_name=field_name)
+        return int(value[1:-1])
 
     @staticmethod
     def _if_match(value: str | None) -> int | None:
@@ -190,6 +278,66 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
 )
 
 
+PROPOSED_LOOKUP_ROUTE = ("GET", "/ownership/pool-entries/{pool_entry_id}/claim-receipt")
+
+
+def _request_headers(request: Any) -> dict[str, str]:
+    names = {name.lower() for name in request.headers.keys()}
+    return {name: join_header_values(request.headers.getlist(name)) for name in names}
+
+
+async def _read_limited(request: Any, limit: int) -> bytes:
+    declared = request.headers.getlist("content-length")
+    if len(declared) == 1 and declared[0].isascii() and declared[0].isdigit() and int(declared[0]) > limit:
+        raise PayloadTooLargeError("claim body is too large")
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise PayloadTooLargeError("claim body is too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _fastapi() -> tuple[Any, Any, Any]:
+    try:
+        from fastapi import APIRouter, Request
+        from fastapi.responses import JSONResponse
+    except ImportError as exc:  # pragma: no cover - exercised by integration composition
+        raise RuntimeError("FastAPI must be supplied by the shared application build") from exc
+    return APIRouter, Request, JSONResponse
+
+
+def create_proposed_claim_receipt_router(service: OwnershipPoolService, context_resolver: Callable[[Any], ActorContext]) -> Any:
+    """Isolated, unpublished router for the proposed claim-receipt GET.
+
+    Not part of ROUTES or create_fastapi_router until the contract steward
+    publishes the operation; the shared app cannot reach it.
+    """
+
+    APIRouter, Request, JSONResponse = _fastapi()
+    controller = M11Controller(service)
+    router = APIRouter(tags=["M11-proposed"])
+
+    async def endpoint(request: Request) -> JSONResponse:
+        context = context_resolver(request)
+        if inspect.isawaitable(context):
+            context = await context
+        result = controller.handle(
+            LOOKUP_CLAIM_RECEIPT, context, path=dict(request.path_params),
+            query=dict(request.query_params), headers=_request_headers(request),
+        )
+        return JSONResponse(result.body, status_code=result.status, headers=result.headers)
+
+    endpoint.__name__ = LOOKUP_CLAIM_RECEIPT
+    endpoint.__annotations__ = {"request": Request, "return": JSONResponse}
+    router.add_api_route(
+        PROPOSED_LOOKUP_ROUTE[1], endpoint, methods=[PROPOSED_LOOKUP_ROUTE[0]], operation_id=LOOKUP_CLAIM_RECEIPT,
+    )
+    return router
+
+
 def create_fastapi_router(service: OwnershipPoolService, context_resolver: Callable[[Any], ActorContext]) -> Any:
     """Build the integration router without forcing FastAPI into this module's lockfile.
 
@@ -198,12 +346,7 @@ def create_fastapi_router(service: OwnershipPoolService, context_resolver: Calla
     modules/customer_identity_application/http.py's precedent.
     """
 
-    try:
-        from fastapi import APIRouter, Request
-        from fastapi.responses import JSONResponse
-    except ImportError as exc:  # pragma: no cover - exercised by integration composition
-        raise RuntimeError("FastAPI must be supplied by the shared application build") from exc
-
+    APIRouter, Request, JSONResponse = _fastapi()
     controller = M11Controller(service)
     router = APIRouter(tags=["M11"])
 
@@ -212,8 +355,19 @@ def create_fastapi_router(service: OwnershipPoolService, context_resolver: Calla
             context = context_resolver(request)
             if inspect.isawaitable(context):
                 context = await context
+            headers = _request_headers(request)
             request_body: dict[str, Any] = {}
-            if method not in {"GET", "HEAD"}:
+            raw: bytes | None = None
+            receive_error: DomainError | None = None
+            if operation_id == "claim_pool_customer":
+                # One raw read; the controller validates and parses these bytes
+                # and the service stores the same bytes as original evidence.
+                if context is not None:
+                    try:
+                        raw = await _read_limited(request, CLAIM_BODY_MAX_BYTES)
+                    except DomainError as exc:
+                        receive_error = exc
+            elif method not in {"GET", "HEAD"}:
                 try:
                     request_body = await request.json()
                 except Exception:  # FastAPI/Starlette raises different decode errors by version.
@@ -224,7 +378,9 @@ def create_fastapi_router(service: OwnershipPoolService, context_resolver: Calla
                 body=request_body,
                 path=dict(request.path_params),
                 query=dict(request.query_params),
-                headers=dict(request.headers),
+                headers=headers,
+                raw_body=raw,
+                receive_error=receive_error,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 

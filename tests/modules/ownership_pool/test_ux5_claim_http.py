@@ -1,0 +1,307 @@
+"""UX5-ATTRIBUTION-DEV-4: raw-byte claim POST and read-only receipt lookup over HTTP.
+
+Public router results and isolated proposal-router results are kept in separate
+sections. Synthetic identities only; in-process TestClient, no server started.
+"""
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import timedelta
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from conftest import (
+    HR_EVIDENCE, NOW, SALES_A, TENANT, seed_customer_with_contract, seed_policy,
+)
+from modules.ownership_pool.domain import wire_time
+from modules.ownership_pool.http import (
+    CLAIM_BODY_MAX_BYTES, ROUTES, create_fastapi_router, create_proposed_claim_receipt_router,
+)
+
+KEY = "claim_pool_customer:60000000-0000-0000-0000-000000000001"
+# Deliberately non-canonical: key order, spacing, escapes and trailing newline.
+RAW = (
+    '{ "reason_code" : "pool_claim",\n  "first_contact_due_at":"2027-01-02T10:30:00+08:00",'
+    f'"salesperson_id":"{SALES_A.upper()}" }}\n'
+).encode()
+
+
+@pytest.fixture
+def entry(m11, supervisor):
+    seed_policy(m11["service"], supervisor)
+    seed_customer_with_contract(
+        m11["consumer"], str(uuid4()), str(uuid4()), starts_at=NOW, ends_at=NOW + timedelta(days=365),
+    )
+    m11["clock"].advance(minutes=1)
+    row, = m11["repository"].snapshot().pool_entries.values()
+    return row
+
+
+@pytest.fixture
+def who(sales_a):
+    return {"ctx": sales_a}
+
+
+@pytest.fixture
+def public(m11, who):
+    app = FastAPI()
+    app.include_router(create_fastapi_router(m11["service"], lambda request: who["ctx"]), prefix="/api/v1")
+    return TestClient(app)
+
+
+@pytest.fixture
+def proposed(m11, who):
+    app = FastAPI()
+    app.include_router(create_proposed_claim_receipt_router(m11["service"], lambda request: who["ctx"]), prefix="/api/v1")
+    return TestClient(app)
+
+
+def counts(state):
+    return len(state.assignments), len(state.idempotency), len(state.audit_events), len(state.outbox)
+
+
+def post(client, entry, raw=RAW, headers=None, version=None):
+    h = {"Content-Type": "application/json", "Idempotency-Key": KEY, "If-Match": f'"{version or entry.version}"'}
+    h.update(headers or {})
+    h = {k: v for k, v in h.items() if v is not None}
+    return client.post(f"/api/v1/ownership/pool-entries/{entry.id}/claim", content=raw, headers=h)
+
+
+def get_receipt(client, entry, headers=None, raw=RAW, version=None, entry_id=None):
+    h = {
+        "X-Original-Customer-Id": entry.customer_id, "X-Original-Idempotency-Key": KEY,
+        "X-Original-If-Match": f'"{version or entry.version}"', "X-Original-Body-SHA256": sha256(raw).hexdigest(),
+    }
+    h.update(headers or {})
+    return client.get(f"/api/v1/ownership/pool-entries/{entry_id or entry.id}/claim-receipt", headers=h)
+
+
+# ---------------------------------------------------------------- public router
+
+def test_public_post_stores_exact_received_bytes(m11, public, entry):
+    before = m11["repository"].snapshot()
+    response = post(public, entry)
+    assert response.status_code == 201, response.text
+    after = m11["repository"].snapshot()
+    assert counts(after) == tuple(n + 1 for n in counts(before))
+    receipt, = [r for r in after.idempotency.values() if r.operation == "claim_pool_customer"]
+    assert receipt.claim_evidence.raw_body == RAW  # not json.dumps of the parsed value
+    assert receipt.claim_evidence.raw_body != json.dumps(json.loads(RAW)).encode()
+    assert receipt.claim_evidence.expected_version == entry.version
+
+
+def test_public_post_replay_with_other_bytes_does_not_replace_original(m11, public, entry):
+    assert post(public, entry).status_code == 201
+    reformatted = json.dumps(json.loads(RAW)).encode()
+    replay = post(public, entry, raw=reformatted)
+    assert replay.status_code == 201
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    receipt, = [r for r in m11["repository"].snapshot().idempotency.values() if r.operation == "claim_pool_customer"]
+    assert receipt.claim_evidence.raw_body == RAW
+
+
+def test_public_routes_do_not_publish_proposed_get(public):
+    assert not any(path.endswith("/claim-receipt") for _, path, _ in ROUTES)
+    assert "lookup_claim_receipt" not in {op for _, _, op in ROUTES}
+    assert not any(p.endswith("/claim-receipt") for p in public.app.openapi()["paths"])
+    response = public.get(f"/api/v1/ownership/pool-entries/{uuid4()}/claim-receipt")
+    assert response.status_code in {404, 405}
+
+
+BAD_POSTS = {
+    "duplicate_if_match": dict(headers={"If-Match": None}, extra=[("If-Match", '"1"'), ("If-Match", '"1"')]),
+    "leading_zero_etag": dict(headers={"If-Match": '"01"'}),
+    "weak_etag": dict(headers={"If-Match": 'W/"1"'}),
+    "unquoted_etag": dict(headers={"If-Match": "1"}),
+    "zero_etag": dict(headers={"If-Match": '"0"'}),
+    "duplicate_idempotency_key": dict(headers={"Idempotency-Key": None}, extra=[("Idempotency-Key", KEY), ("Idempotency-Key", KEY)]),
+    "text_plain": dict(headers={"Content-Type": "text/plain"}),
+    "form_encoded": dict(headers={"Content-Type": "application/x-www-form-urlencoded"}),
+    "missing_content_type": dict(headers={"Content-Type": None}),
+    "latin1_charset": dict(headers={"Content-Type": "application/json; charset=latin-1"}),
+    "gzip": dict(headers={"Content-Encoding": "gzip"}),
+    "oversize": dict(raw=b'{"x":"' + b"a" * CLAIM_BODY_MAX_BYTES + b'"}'),
+    "invalid_utf8": dict(raw=b'{"salesperson_id":"\xff"}'),
+    "utf8_bom": dict(raw=b"\xef\xbb\xbf" + RAW),
+    "duplicate_fields": dict(raw=RAW.replace(b'"reason_code"', b'"reason_code":"x","reason_code"', 1)),
+    "array_body": dict(raw=b"[]"),
+    "empty_body": dict(raw=b""),
+}
+
+
+@pytest.mark.parametrize("name", sorted(BAD_POSTS))
+def test_public_post_rejects_before_any_side_effect(m11, public, entry, name):
+    case = BAD_POSTS[name]
+    before = m11["repository"].snapshot()
+    headers = {"Content-Type": "application/json", "Idempotency-Key": KEY, "If-Match": f'"{entry.version}"'}
+    headers.update(case.get("headers", {}))
+    headers = [(k, v) for k, v in headers.items() if v is not None] + case.get("extra", [])
+    response = public.post(
+        f"/api/v1/ownership/pool-entries/{entry.id}/claim", content=case.get("raw", RAW), headers=headers,
+    )
+    assert response.status_code in {413, 415, 422}, (name, response.status_code, response.text)
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert m11["repository"].snapshot() == before
+
+
+def test_public_post_requires_authenticated_actor_before_reading_body(m11, public, who, entry):
+    who["ctx"] = None
+    before = m11["repository"].snapshot()
+    assert post(public, entry).status_code == 401
+    assert m11["repository"].snapshot() == before
+
+
+# ------------------------------------------------- isolated proposal router (GET)
+
+def test_proposed_get_confirms_lost_response_without_any_write(m11, public, proposed, entry):
+    before = m11["repository"].snapshot()
+    miss = get_receipt(proposed, entry)
+    assert miss.status_code == 200 and miss.json() == {"kind": "unknown"}
+    assert miss.headers["Cache-Control"] == "no-store"
+    assert m11["repository"].snapshot() == before
+
+    assert post(public, entry).status_code == 201  # response is then "lost"
+    committed = m11["repository"].snapshot()
+    for _ in range(3):
+        found = get_receipt(proposed, entry)
+        assert found.status_code == 200
+        assert found.headers["Cache-Control"] == "no-store"
+        data = found.json()
+        assert data["kind"] == "accepted" and data["status"] == 201
+        assert data["command"]["body"] == RAW.decode()  # exact original string
+        assert data["command"]["ifMatch"] == f'"{entry.version}"'
+        assert "identityKey" not in data["command"]  # never fabricated
+        assert data["assignment"]["allowed_actions"] == []
+        assert data["assignment"]["commission_entitlement_granted"] is False
+    assert m11["repository"].snapshot() == committed  # no claim, assignment, commission or outbox
+
+
+def test_proposed_router_exposes_only_the_get(proposed):
+    paths = {p: sorted(ops) for p, ops in proposed.app.openapi()["paths"].items()}
+    assert paths == {"/api/v1/ownership/pool-entries/{pool_entry_id}/claim-receipt": ["get"]}
+
+
+@pytest.mark.parametrize("override", [
+    {"X-Original-Body-SHA256": sha256(b"other").hexdigest()},
+    {"X-Original-Customer-Id": str(uuid4())},
+    {"X-Original-Idempotency-Key": "claim_pool_customer:unknown-key"},
+    {"X-Original-If-Match": '"99"'},
+])
+def test_proposed_get_mismatches_stay_unknown(m11, public, proposed, entry, override):
+    assert post(public, entry).status_code == 201
+    before = m11["repository"].snapshot()
+    response = get_receipt(proposed, entry, headers=override)
+    assert response.status_code == 200 and response.json() == {"kind": "unknown"}
+    assert m11["repository"].snapshot() == before
+
+
+@pytest.mark.parametrize("override", [
+    {"X-Original-If-Match": '"01"'}, {"X-Original-If-Match": "7"}, {"X-Original-If-Match": 'W/"7"'},
+    {"X-Original-Body-SHA256": "A" * 64}, {"X-Original-Body-SHA256": "a" * 63},
+    {"X-Original-Idempotency-Key": "short"}, {"X-Original-Customer-Id": "not-a-uuid"},
+    {"X-Original-If-Match": '"7", "7"'},
+])
+def test_proposed_get_invalid_inputs_are_422_without_effect(m11, proposed, entry, override):
+    before = m11["repository"].snapshot()
+    assert get_receipt(proposed, entry, headers=override).status_code == 422
+    assert m11["repository"].snapshot() == before
+
+
+def test_proposed_get_duplicate_original_headers_rejected(m11, public, proposed, entry):
+    assert post(public, entry).status_code == 201
+    before = m11["repository"].snapshot()
+    h = [
+        ("X-Original-Customer-Id", entry.customer_id), ("X-Original-Idempotency-Key", KEY),
+        ("X-Original-Idempotency-Key", KEY), ("X-Original-If-Match", f'"{entry.version}"'),
+        ("X-Original-Body-SHA256", sha256(RAW).hexdigest()),
+    ]
+    response = proposed.get(f"/api/v1/ownership/pool-entries/{entry.id}/claim-receipt", headers=h)
+    assert response.status_code == 422
+    assert m11["repository"].snapshot() == before
+
+
+def test_proposed_get_cross_tenant_and_other_actor_unknown(m11, public, proposed, who, entry, other_tenant_sales, sales_b):
+    assert post(public, entry).status_code == 201
+    before = m11["repository"].snapshot()
+    for other in (other_tenant_sales, sales_b):
+        who["ctx"] = other
+        response = get_receipt(proposed, entry)
+        assert response.status_code == 200 and response.json() == {"kind": "unknown"}
+    assert m11["repository"].snapshot() == before
+
+
+def test_proposed_get_revalidates_identity_each_time(m11, public, proposed, who, entry, sales_a, supervisor):
+    assert post(public, entry).status_code == 201
+    before = m11["repository"].snapshot()
+    who["ctx"] = None
+    assert get_receipt(proposed, entry).status_code == 401
+    who["ctx"] = replace(sales_a, roles=frozenset({"customer"}))  # sales role revoked
+    assert get_receipt(proposed, entry).status_code == 403
+    who["ctx"] = supervisor  # not a sales actor
+    assert get_receipt(proposed, entry).status_code == 403
+    who["ctx"] = sales_a
+    assert get_receipt(proposed, entry).json()["kind"] == "accepted"
+    assert m11["repository"].snapshot() == before
+
+
+def test_proposed_get_after_departure_is_403_with_no_receipt_leak(m11, public, proposed, entry, hr_operator):
+    assert post(public, entry).status_code == 201
+    m11["clock"].advance(minutes=1)
+    m11["service"].record_employee_departure(
+        hr_operator, {"employee_id": SALES_A, "effective_at": wire_time(m11["clock"]()),
+                      "hr_evidence_asset_id": HR_EVIDENCE, "reason_code": "resignation"},
+        idempotency_key="departure:ux5-http",
+    )
+    before = m11["repository"].snapshot()
+    response = get_receipt(proposed, entry)
+    assert response.status_code == 403
+    assert KEY not in response.text and "accepted" not in response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    assert m11["repository"].snapshot() == before
+
+
+def test_proposed_get_after_reassignment_is_unknown(m11, public, proposed, entry, supervisor, sales_b):
+    assert post(public, entry).status_code == 201
+    m11["clock"].advance(minutes=1)
+    m11["service"].assign_maintenance_owner(
+        supervisor, entry.customer_id,
+        {"salesperson_id": sales_b.actor_id, "effective_from": wire_time(m11["clock"]()), "reason_code": "handoff"},
+        expected_version=1, idempotency_key="reassign:ux5-http",
+    )
+    before = m11["repository"].snapshot()
+    response = get_receipt(proposed, entry)
+    assert response.status_code == 200 and response.json() == {"kind": "unknown"}
+    assert m11["repository"].snapshot() == before
+
+
+def test_legacy_receipt_without_bytes_is_never_backfilled(m11, proposed, sales_a, entry):
+    body = json.loads(RAW)
+    m11["service"].claim_pool_customer(  # legacy in-process caller, no raw bytes
+        sales_a, entry.id, body, expected_version=entry.version, idempotency_key=KEY,
+    )
+    committed = m11["repository"].snapshot()
+    response = get_receipt(proposed, entry)
+    assert response.status_code == 200 and response.json() == {"kind": "unknown"}
+    assert m11["repository"].snapshot() == committed
+    receipt, = [r for r in committed.idempotency.values() if r.operation == "claim_pool_customer"]
+    assert receipt.claim_evidence.raw_body is None
+
+
+
+def test_controller_rejects_unicode_digit_etag_before_service(m11, entry, sales_a):
+    from modules.ownership_pool.http import M11Controller
+    before = m11["repository"].snapshot()
+    result = M11Controller(m11["service"]).handle(
+        "claim_pool_customer", sales_a, path={"pool_entry_id": entry.id}, raw_body=RAW,
+        headers={"Content-Type": "application/json", "Idempotency-Key": KEY, "If-Match": '"\u0661"'},
+    )
+    assert result.status == 422
+    assert m11["repository"].snapshot() == before

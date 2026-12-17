@@ -1,12 +1,12 @@
 # M11 認領收據查原契約提案
 
-UX5-ATTRIBUTION-DEV-3 接回 [UX5-ATTRIBUTION](../../../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) W01、UC-12-F 步驟 5、S12.4。供 integration、platform、data、UI steward 合作接線。**目前只有記憶體模組可用，以下 HTTP 與資料庫變更尚未實作。** [執行證據](../../../../tests/modules/ownership_pool/ux5-claim-receipts.md)
+UX5-ATTRIBUTION-DEV-3 接回 [UX5-ATTRIBUTION](../../../../project/ux-v5-workpackets/UX5-ATTRIBUTION.md) W01、UC-12-F 步驟 5、S12.4。供 integration、platform、data、UI steward 合作接線。**目前只有記憶體模組與行程內 HTTP 接收邊界可用（UX5-ATTRIBUTION-DEV-4，[實測紀錄](../../../../tests/modules/ownership_pool/ux5-claim-http.md)）；提案 GET 尚未登錄正式契約或 ROUTES，資料庫變更尚未實作。** [執行證據](../../../../tests/modules/ownership_pool/ux5-claim-receipts.md)
 
 ## 1　原認領的接收邊界
 
 保留 [claim_pool_customer](../../../../api/openapi.yaml) 的 `POST /api/v1/ownership/pool-entries/{pool_entry_id}/claim`、`staffBearer`、sales 本人、`Idempotency-Key`、強 `If-Match` 和 `PoolClaimRequest` 三個欄位。201 仍回 `MaintenanceAssignment` 和指派 ETag。該 ETag 不能代替送出時的名單版本。
 
-- [M11 router](../../../../apps/api/src/modules/ownership_pool/http.py) 的 `endpoint_for` 現在只調 `request.json()`。請限制大小與媒體型別，僅接受未壓縮 UTF-8 JSON，於解析前讀取 `raw = await request.body()`。從同一份 bytes 解碼一次給 controller，將 `raw_body=raw` 沿 `handle → _dispatch → claim_pool_customer` 傳入。其他呼叫端若無原始位元組，保留 `None`。禁止從 JSON、欄位順序、客戶端自報摘要或重播內容重建原證。
+- **DEV-4 已實作**：[M11 router](../../../../apps/api/src/modules/ownership_pool/http.py) 的正式認領 POST 以串流單次讀取（上限 `CLAIM_BODY_MAX_BYTES`＝16 KiB，413）原 bytes，僅接受 `application/json`（可帶 UTF-8 charset，415）且無壓縮編碼（415），再由 controller 對同一份 bytes 解碼一次並傳入 `service.raw_body`；`request.json()` 認領路徑已移除。重複標頭以 `, ` 合併而失敗於嚴格檢查，`If-Match` 須符合 `^"[1-9][0-9]*"$`。以下為原提案敘述：endpoint_for 原只調 `request.json()`。請限制大小與媒體型別，僅接受未壓縮 UTF-8 JSON，於解析前讀取 `raw = await request.body()`。從同一份 bytes 解碼一次給 controller，將 `raw_body=raw` 沿 `handle → _dispatch → claim_pool_customer` 傳入。其他呼叫端若無原始位元組，保留 `None`。禁止從 JSON、欄位順序、客戶端自報摘要或重播內容重建原證。
 - 對照 OpenAPI 要求 `If-Match` 完整符合 `^"[1-9][0-9]*"$`，拒絕重複 header 和非規範數字。現行 `_if_match` 只判正整數並轉 int，無法證明原 header 的字面格式。模組保存的是原 `expected_version`，回傳 `ifMatch` 為其規範強 ETag。
 - [服務](../../../../apps/api/src/modules/ownership_pool/service.py) 對提供的 bytes 重驗 UTF-8、唯一欄名及解析值相符。矛盾或格式無效時拒絕，422 並保留拒絕稽核。無 bytes 的舊呼叫仍可認領，但該收據無法確認精確本文。歷史收據不回填。
 - [既有冪等契約 §5.2](../../../../docs/09-api-events.md) 保持不變。鍵的範圍是 tenant、actor、operation、key。指紋仍為 `canonical_hash({"pool_entry_id": pool_entry_id, **body})`。同鍵同解析值即使換版本或排版仍重播，不能取代首筆證據。不同指紋仍為 409 `idempotency_conflict`。現有 POST 命中時在 `mutate` 的離職、CAS、限制重查前返回，未命中會寫入。禁止以 POST 查原。若要將版本或字節差異改為 409，或改變重播授權順序，須另由 steward 評估既有呼叫者、歷史鍵與雙版本相容性。
@@ -48,3 +48,9 @@ UX5-ATTRIBUTION-DEV-3 接回 [UX5-ATTRIBUTION](../../../../project/ux-v5-workpac
 1. [CompanyPoolContent.claim](../../../../apps/admin/src/screens/operations.tsx) 每次產新鍵且 catch 後返回，[FetchM11Api.claimPoolCustomer](../../../../apps/admin/src/features/ownership_pool/api.ts) 會 JSON.stringify。替換所有 `/ownership/pool`（含 `?customer=`）認領入口，統一經 [createClaimRecovery](../../../../apps/admin/src/features/ownership_pool/claimRecovery.ts) 的 inspect、submit、recover。只在明確 submit 送原鍵、原 ETag 與已保存的字串一次，不再重新序列化。保留 [PoolRow](../../../../apps/admin/src/features/ownership_pool/CompanyPoolWorkbench.tsx) 的送出中鎖和台北時間期限。
 2. 現有 `ClaimCommand.identityKey` 是前端身分選項，M11 ActorContext 並無對應權威欄位。本輪回傳的 command 尚缺此欄，無法直接通過 `resultFor`。平台須由可信工作階段解析穩定選項，在原收據同列保存並於查原時重驗及回傳。無法證明時維持未知，禁止從 lookup 輸入、別名或本機選單貼回。送出前、查詢前後均重驗身分與物件；撤權、切換或晚回時不得揭露或清除他人資料。
 3. 前端保存依租戶、actor、身分選項及 entry 隔離，跨分頁原子 compareAndSet 並寫後讀回。未知時保留原期限和版本、停用另送，名單消失仍可查原。只有 recover 走上述 GET。確認後刷新原案。明確競爭保留草稿、重讀比較並需本人再確認。保存失敗停止操作。正式 session、儲存期限、損毀處理、瀏覽器、稽核及 E2E-03／06 留在母卡。
+
+## 5　DEV-4 接收邊界與隔離 GET 狀態
+
+- 已實作：正式 POST 單次原始本文、媒體型別、編碼、大小、重複／非規範標頭檢查，拒絕發生於服務呼叫前（無拒絕稽核，亦無任何狀態變化）。`M11Controller` 的 `lookup_claim_receipt` 薄轉接（強 ETag、小寫 SHA-256、鍵字元集、UUID 檢查，`Cache-Control: no-store`），透過 `create_proposed_claim_receipt_router` 於隔離 router 驗證。
+- 未做：該 GET **不在** `ROUTES`、`create_fastapi_router`、OpenAPI 或 RBAC 目錄，共享 App 無法查原；須契約 steward 發布。
+- 未涵蓋：正式契約登錄、可信 `identityKey`（回應不含此欄，不由客戶端補造）、畫面、PostgreSQL／持久化、速率限制與去識別安全紀錄。
