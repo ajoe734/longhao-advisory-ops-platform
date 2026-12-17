@@ -106,6 +106,7 @@ async function click(label) {
   await act(async () => target.click());
 }
 async function submit(command, fields = command.fields) {
+  if (command.route === "/plans" && !button(command.label)) await click("新增稽核計畫");
   const form = button(command.label)?.form;
   assert.ok(form, command.label);
   const details = form.closest("details");
@@ -170,8 +171,8 @@ function provider(actor, tenant = plan.tenant_id) {
 
 async function mount(t, command) {
   const app = createRoot(document.querySelector("main"));
-  const owner = Boolean(command.row.plan_id);
-  const client = provider(owner ? assignment.owner_id : command.row === reviewPlan ? plan.reviewer_id : plan.lead_id);
+  const reviewer = command.row.allowed_actions?.some(action => ["review_audit_finding", "approve_audit_plan"].includes(action));
+  const client = provider(command.row.plan_id ? assignment.owner_id : reviewer ? plan.reviewer_id : plan.lead_id);
   const select = async (reader, row) => {
     await click(row.title);
     await reader.read([path(row), row]);
@@ -179,19 +180,23 @@ async function mount(t, command) {
   const open = async (reader, row, list = workspace(row)) => {
     await act(async () => app.render(createElement(AuditWorkbench, { api: reader.api })));
     await reader.read(["/workspace", list]);
-    if (!row.plan_id) await select(reader, row);
+    if (row.id && !row.plan_id) await select(reader, row);
   };
   const reload = async (row, list = workspace(row)) => {
     await click("重新載入");
-    await client.read(["/workspace", list], ...row.plan_id ? [] : [[path(row), row]]);
+    await client.read(["/workspace", list], ...(row.id && !row.plan_id ? [[path(row), row]] : []));
     client.idle();
   };
   t.after(async () => {
     await act(async () => app.unmount());
     client.idle();
   });
-  await open(client, command.row);
-  return { ...client, open, select, reload };
+  await open(client, command.row, command.list);
+  const remount = async () => {
+    await act(async () => app.render(null));
+    await open(client, command.row, command.list);
+  };
+  return { ...client, open, select, reload, remount };
 }
 
 for (const command of cases) {
@@ -213,7 +218,7 @@ for (const command of cases) {
       assert.equal(client.effects.size, 1);
       await retry.receipt(true);
       const saved = command.receipt.finding ?? command.receipt;
-      await client.read(["/workspace", workspace(saved)], ...saved.plan_id ? [] : [[path(saved), saved]]);
+      await client.read(["/workspace", workspace(saved)], ...(saved.plan_id ? [] : [[path(saved), saved]]));
       assert.match(notice(), /已保存|已提交改善證據/);
       assert.doesNotMatch(text(), /結果未知/);
       assert.equal(client.effects.size, 1);
@@ -289,7 +294,7 @@ for (const command of cases) {
     if (!current.plan_id) assert.match(text(), /計畫版本 13/);
     assert.match(notice(), /原請求/);
     assert.doesNotMatch(text(), /結果未知/);
-    await client.read(["/workspace", workspace(current)], ...current.plan_id ? [] : [[path(current), current]]);
+    await client.read(["/workspace", workspace(current)], ...(current.plan_id ? [] : [[path(current), current]]));
     assert.equal(client.effects.size, 1);
   });
 }
@@ -420,4 +425,105 @@ test("definitive first rejection releases the request for correction", async t =
   assert.equal(next.accept(), false);
   await next.lose("transport");
   assert.equal(client.effects.size, 1);
+});
+
+const draft = {
+  ...plan, version: 1, state: "draft", approval: null, samples: [], workpapers: [], evidence_pack: null,
+  allowed_actions: ["approve_audit_plan"],
+};
+const createBody = {
+  kind: draft.kind, title: draft.title, objective: draft.objective, period_start: draft.period_start,
+  period_end: draft.period_end, reviewer_id: draft.reviewer_id, scopes: draft.scopes,
+};
+const paperBody = { title: paper.title, procedure: paper.procedure, conclusion: paper.conclusion, sample_ids: paper.sample_ids };
+const findingBody = {
+  title: assignment.title, description: assignment.description, severity: assignment.severity, due_on: assignment.due_on,
+  workpaper_id: paper.id, owner_id: assignment.owner_id, responsible_unit: assignment.responsible_unit,
+};
+const assignPlan = { ...plan, allowed_actions: ["create_audit_finding"] };
+for (const command of [
+  { label: "建立計畫並送核定", row: {}, route: "/plans", body: createBody, status: 201,
+    list: { ...workspace(), reviewers: [{ id: draft.reviewer_id, label: "合成複查員", responsible_unit: null }] },
+    fields: { title: draft.title, objective: draft.objective, period_start: draft.period_start,
+      period_end: draft.period_end, "id-1": draft.scopes[0].aggregate_id },
+    receipt: { ...draft, allowed_actions: [] } },
+  { label: "核定期間與主體", row: draft, route: path(draft) + "/approval",
+    fields: { note: "核定" }, body: { note: "核定" },
+    receipt: { ...draft, version: 2, state: "fieldwork", approval: plan.approval, allowed_actions: [] } },
+  { label: "新增底稿", row: { ...plan, workpapers: [], allowed_actions: ["create_audit_workpaper"] },
+    route: path(plan) + "/workpapers", status: 201, body: paperBody,
+    fields: { title: paper.title, procedure: paper.procedure, conclusion: paper.conclusion, sample: sample.id },
+    receipt: { ...plan, version: 8 } },
+  { label: "指派分級缺失", row: assignPlan, route: path(plan) + "/findings", status: 201, body: findingBody,
+    fields: { title: finding.title, description: finding.description, severity: finding.severity, due: finding.due_on },
+    list: { ...workspace(assignPlan), owners: [{ id: assignment.owner_id, label: "合成承辦", responsible_unit: "finance" }] },
+    receipt: { ...plan, version: 8, findings: [{ ...finding, state: "open", submissions: [] }], allowed_actions: [] } },
+]) {
+  test(command.label + " protects the same request after unmounting the workbench", async t => {
+    const client = await mount(t, command);
+    await submit(command);
+    const first = client.post(command);
+    first.accept();
+    await first.lose("invalid JSON");
+    await client.remount();
+    assert.match(text(), /結果未知/);
+    assert.equal(notice(), "");
+    const field = command.fields.title ? "title" : "note";
+    await submit(command, { ...command.fields, [field]: "修改過的內容" });
+    client.idle();
+    await submit(command);
+    const retry = client.post(command);
+    assert.deepEqual(retry.wire, first.wire);
+    assert.equal(retry.accept(), true);
+    await retry.receipt(true);
+    await client.read(["/workspace", workspace(command.receipt)], [path(command.receipt), command.receipt]);
+    assert.match(notice(), /已保存/);
+    assert.doesNotMatch(text(), /結果未知/);
+    assert.equal(client.effects.size, 1);
+  });
+}
+
+test("newer plan cannot certify the old report without replay evidence", async t => {
+  const client = await mount(t, board);
+  await submit(board);
+  const first = client.post(board);
+  first.accept();
+  await first.lose("invalid JSON");
+  await client.reload({ ...plan, version: 13 });
+  await submit(board);
+  const retry = client.post(board);
+  assert.deepEqual(retry.wire, first.wire);
+  assert.equal(retry.accept(), true);
+  await retry.reply(Response.json(reported, { status: 201 }));
+  assert.equal(notice(), "");
+  assert.match(text(), /計畫版本 13/);
+  assert.match(text(), /結果未知/);
+  assert.equal(client.effects.size, 1);
+});
+
+test("two assignments in one plan retain distinct requests without exposing evidence on remount", async t => {
+  const command = cases[0];
+  const client = await mount(t, command);
+  await submit(command);
+  const first = client.post(command);
+  first.accept();
+  await first.lose("transport");
+  const other = { ...assignment, id: id(32), title: "另一項缺失", version: 8 };
+  await client.reload(other);
+  assert.doesNotMatch(text(), /結果未知/);
+  assert.equal(button(command.label).form.elements.evidence.value, "");
+  await submit(command);
+  const second = client.post({ ...command, row: other, route: path(plan) + "/findings/" + other.id + "/remediation" });
+  assert.notEqual(second.key, first.key);
+  second.accept();
+  await second.lose("invalid JSON");
+  await client.reload(assignment);
+  assert.match(text(), /結果未知/);
+  assert.equal(button(command.label).form.elements.evidence.value, "");
+  await submit(command);
+  const retry = client.post(command);
+  assert.deepEqual(retry.wire, first.wire);
+  assert.equal(retry.accept(), true);
+  await retry.lose("transport");
+  assert.equal(client.effects.size, 2);
 });
