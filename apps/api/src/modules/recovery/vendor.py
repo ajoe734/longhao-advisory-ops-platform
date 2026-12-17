@@ -9,7 +9,9 @@ from uuid import UUID, uuid4
 from longhao_platform.bus import CommandBus, HandlerSpec
 from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
-from .vendor_ports import Terms, VendorAccess, VendorAssessments, VendorReceipts, VendorScope, VendorScopes, digest
+from .vendor_ports import (
+    ExitReceipt, Terms, VendorAccess, VendorAssessments, VendorReceipts, VendorScope, VendorScopes, digest,
+)
 
 
 AGGREGATE = "vendor_engagement"
@@ -113,42 +115,31 @@ def _begin_exit(state: dict, now: str) -> None:
     state.update(status="exiting", exit_started_at=now, obligations=obligations)
 
 
-def _check_exit(state: dict, scope: VendorScope, receipts: VendorReceipts) -> None:
-    if state["status"] != "exiting":
-        raise PlatformError(409, "VENDOR_EXIT_NOT_PENDING")
-    used = {item["evidence_id"] for item in state["obligations"] if item["evidence_id"]}
-    for item in state["obligations"]:
-        if item["evidence_id"]:
-            continue
-        key = (scope.tenant_id, scope.engagement_id, UUID(item["operation_id"]))
-        try:
-            receipt = receipts.lookup(*key)
-        except TimeoutError:
-            receipt = None
-        now = utc_now()
-        observation = {"checked_at": now.isoformat(), "outcome": "unknown"}
-        history = item["observations"]
-        if receipt is not None:
-            if ((receipt.tenant_id, receipt.engagement_id, receipt.operation_id) != key
-                    or (receipt.digest, receipt.kind, receipt.item) != (item["digest"], item["kind"], item["item"])):
-                raise PlatformError(409, "VENDOR_RECEIPT_MISMATCH")
-            at = receipt.observed_at
-            last = next((o["observed_at"] for o in reversed(history) if "observed_at" in o), state["exit_started_at"])
-            if (not isinstance(at, datetime) or at.utcoffset() is None
-                    or not datetime.fromisoformat(last) <= at <= now):
-                raise PlatformError(409, "VENDOR_RECEIPT_TIME_INVALID")
-            if receipt.outcome in _PROOF[item["kind"]]:
-                if not isinstance(receipt.evidence_id, UUID) or str(receipt.evidence_id) in used:
-                    raise PlatformError(409, "VENDOR_EVIDENCE_INVALID")
-                item["evidence_id"] = str(receipt.evidence_id)
-                used.add(item["evidence_id"])
-            elif receipt.outcome not in ("unknown", "pending", "failed", "payment_stopped"):
-                raise PlatformError(409, "VENDOR_RECEIPT_INVALID")
-            observation.update(outcome=receipt.outcome, observed_at=at.astimezone(timezone.utc).isoformat(),
-                               evidence_id=item["evidence_id"])
-        history.append(observation)
-    if all(item["evidence_id"] for item in state["obligations"]):
-        state["status"] = "exited"
+def _observe(item: dict, receipt: ExitReceipt | None, scope: VendorScope, started: str, used: set[str]) -> None:
+    now = utc_now()
+    history = item["observations"]
+    if receipt is None:
+        history.append({"checked_at": now.isoformat(), "outcome": "unknown"})
+        return
+    if ((receipt.tenant_id, receipt.engagement_id) != (scope.tenant_id, scope.engagement_id)
+            or receipt.operation_id != UUID(item["operation_id"])
+            or (receipt.digest, receipt.kind, receipt.item) != (item["digest"], item["kind"], item["item"])):
+        raise PlatformError(409, "VENDOR_RECEIPT_MISMATCH")
+    at = receipt.observed_at
+    last = next((o["observed_at"] for o in reversed(history) if "observed_at" in o), started)
+    if not isinstance(at, datetime) or at.utcoffset() is None or not datetime.fromisoformat(last) <= at <= now:
+        raise PlatformError(409, "VENDOR_RECEIPT_TIME_INVALID")
+    if receipt.outcome in _PROOF[item["kind"]]:
+        if not isinstance(receipt.evidence_id, UUID) or str(receipt.evidence_id) in used:
+            raise PlatformError(409, "VENDOR_EVIDENCE_INVALID")
+        item["evidence_id"] = str(receipt.evidence_id)
+        used.add(item["evidence_id"])
+    elif receipt.outcome not in ("unknown", "pending", "failed", "payment_stopped"):
+        raise PlatformError(409, "VENDOR_RECEIPT_INVALID")
+    history.append({
+        "checked_at": now.isoformat(), "outcome": receipt.outcome,
+        "observed_at": at.astimezone(timezone.utc).isoformat(), "evidence_id": item["evidence_id"],
+    })
 
 
 class VendorGovernance:
@@ -196,21 +187,39 @@ class VendorGovernance:
         _validate_scope(scope)
         return proposal["scope"] == scope.material() and self._terms(scope) == proposal["assessment"]
 
+    def _check_exit(self, state: dict, scope: VendorScope, actor: Principal) -> None:
+        if state["status"] != "exiting":
+            raise PlatformError(409, "VENDOR_EXIT_NOT_PENDING")
+        used = {item["evidence_id"] for item in state["obligations"] if item["evidence_id"]}
+        for item in state["obligations"]:
+            if item["evidence_id"]:
+                continue
+            try:
+                receipt = self.receipts.lookup(scope.tenant_id, scope.engagement_id, UUID(item["operation_id"]))
+            except TimeoutError:
+                receipt = None
+            self._authorize(actor, scope.engagement_id, "check_exit")
+            _observe(item, receipt, scope, state["exit_started_at"], used)
+        if all(item["evidence_id"] for item in state["obligations"]):
+            state["status"] = "exited"
+
+    def _preflight(self, actor: Principal, uid: UUID, action: str) -> None:
+        scope = self._scope(actor, uid, action)
+        row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+        self._authorize(actor, uid, action)
+        if row:
+            self._identity(scope, row.state)
+
     def execute(self, command: Command, actor: Principal) -> CommandResult:
         command = replace(command, payload=dict(command.payload))
         action = _action(command)
         uid = command.aggregate_id
         try:
-            scope = self._scope(actor, uid, action)
-            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-            if row:
-                self._identity(scope, row.state)
-            self._authorize(actor, uid, action)
+            self._preflight(actor, uid, action)
             result = self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
             if result.replayed:
                 # A receipt only describes the historical command. It cannot grant access.
-                self._identity(self._scope(actor, uid, action), self.bus.store.aggregate(
-                    actor.tenant_id, AGGREGATE, uid).state)
+                self._preflight(actor, uid, action)
             return result
         except PlatformError as exc:
             if exc.status == 403:
@@ -244,10 +253,15 @@ class VendorGovernance:
         elif action == "begin_exit":
             _begin_exit(state, now)
         else:
-            _check_exit(state, scope, self.receipts)
+            self._check_exit(state, scope, actor)
 
         if self._scope(actor, command.aggregate_id, action) != scope:
             raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
+        # Resolve the assessment again after checking the source for drift.
+        if action in ("submit", "approve"):
+            if state["revisions"][-1]["assessment"] != self._terms(scope):
+                raise PlatformError(412, "VENDOR_REVIEW_REQUIRED")
+            self._authorize(actor, command.aggregate_id, action)
         summary = {"action": action, "status": state["status"]}
         state["history"].append({**summary, "actor_id": actor_id, "at": now,
                                  "version": command.expected_version + 1,
@@ -261,12 +275,14 @@ class VendorGovernance:
         if row:
             state, version, status = row.state, row.version, row.state["status"]
             self._identity(scope, state)
-        if status not in ("exiting", "exited"):
+        if not state:
             _validate_scope(scope)
-            if state and not self._current(state["revisions"][-1], scope):
-                status = "review_required"
+        elif status not in ("exiting", "exited") and not self._current(state["revisions"][-1], scope):
+            status = "review_required"
         if self._scope(actor, uid, action) != scope:
             raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
+        if status in ("pending", "review", "approved") and self._terms(scope) != state["revisions"][-1]["assessment"]:
+            status = "review_required"
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
         if (latest.version if latest else 0) != version:
@@ -275,13 +291,13 @@ class VendorGovernance:
 
     def view(self, actor: Principal, uid: UUID) -> dict:
         scope, state, version, status = self._read(actor, uid, "view")
-        proposal = state["revisions"][-1] if state else None
+        proposal = state["revisions"][-1] if status in ("pending", "review", "approved") else None
         obligations = state["obligations"] if state else []
         return {
             "version": version, "status": status,
             "scope": scope.material(), "scope_digest": scope.digest,
-            "target": proposal["target"] if proposal and status in ("pending", "review", "approved") else None,
-            "assessment": proposal["assessment"] if proposal and status != "review_required" else None,
+            "target": proposal["target"] if proposal else None,
+            "assessment": proposal["assessment"] if proposal else None,
             "missing": proposal["missing"] if status == "pending" else [],
             "obligations": obligations, "remaining": [item for item in obligations if not item["evidence_id"]],
         }
