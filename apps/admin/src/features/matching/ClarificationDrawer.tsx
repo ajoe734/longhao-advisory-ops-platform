@@ -1,0 +1,139 @@
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import type { MatchingState, MatchingView } from "./MatchingScreen";
+
+export const labels: Record<MatchingState, string> = {
+  eligible: "符合資格", needs_review: "需釐清", no_match: "無匹配", excluded: "已排除",
+};
+const reasons: Record<string, string> = {
+  evaluation_pending: "尚未評估",
+  evaluation_stale: "來源已更新，請重新評估",
+  profile_incomplete: "適合度尚未確認或缺少授權的屬性",
+  profile_expired_or_incomplete: "投資屬性已到期或資料不足",
+  suitability_denied: "適合度未通過，停止推薦",
+  source_unavailable: "型錄或固定方案來源暫不可用",
+  ambiguous_listing: "型錄存在衝突版本",
+  listing_unavailable: "型錄未開放新訂閱",
+  risk_snapshot_unavailable: "風險資料不足或已到期",
+  market_restricted: "市場受限制",
+  risk_outside_profile: "超出有效風險範圍",
+  fixed_offer_unavailable: "固定方案或上架版本待確認",
+  qualification_required: "尚未具備方案資格",
+  service_not_assessed: "適合度尚未涵蓋該服務",
+  meets_versioned_rules: "符合該次評估規則",
+  eligible_listings: "已有符合資格的既有模型組合",
+  clarification_required: "請釐清缺件，補齊後重新評估",
+  no_eligible_listing: "該次評估沒有符合資格的組合",
+};
+
+export const reasonText = (code: string) => Object.hasOwn(reasons, code) ? reasons[code] : code || "尚未取得";
+const dateTime = new Intl.DateTimeFormat("zh-TW", {
+  timeZone: "Asia/Taipei", dateStyle: "medium", timeStyle: "medium", hour12: false,
+});
+export const timestamp = (value: string) => Number.isFinite(Date.parse(value))
+  ? `${dateTime.format(new Date(value))}（臺北時間）` : "尚未取得";
+
+interface DrawerProps {
+  view: MatchingView;
+  subject: string;
+  historical: boolean;
+  needsReview: boolean;
+  pending?: "unknown" | "changed";
+  children: ReactNode;
+}
+
+// Mounted only for an authorized ready page. Leaving that page discards the
+// open state as well as the evidence. Commands and recovery stay with the page.
+export function ClarificationDrawer({ view, subject, historical, needsReview, pending, children }: DrawerProps) {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const close = useRef<HTMLButtonElement>(null);
+  const readOnly = historical || view.stale;
+  const unavailable = view.reason === "source_unavailable";
+
+  useLayoutEffect(() => {
+    const modal = dialog.current;
+    if (!open || !modal) return;
+    const root = document.getElementById("root");
+    const wasInert = root?.hasAttribute("inert");
+    const scroll = document.documentElement.style;
+    const previousOverflow = scroll.overflow;
+    modal.showModal();
+    root?.setAttribute("inert", "");
+    scroll.overflow = "hidden";
+    close.current?.focus({ preventScroll: true });
+    return () => {
+      if (modal.open) modal.close();
+      if (!wasInert) root?.removeAttribute("inert");
+      scroll.overflow = previousOverflow;
+      trigger.current?.focus({ preventScroll: true });
+    };
+  }, [open]);
+
+  return <div className="lookup">
+    {view.evaluation_version !== null && <button type="button" className="worklist-reload" ref={trigger}
+      aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
+      {needsReview && !readOnly && !unavailable ? "檢視需釐清事項" : "檢視評估依據"}
+    </button>}
+    {!open && children}
+    {open && createPortal(
+      <dialog ref={dialog} aria-labelledby="clarification-title" aria-modal="true" className="work-item matching-clarification"
+        onClose={() => setOpen(false)} onCancel={event => { event.preventDefault(); setOpen(false); }}>
+        {/* The portal is outside .app-shell and its shared focus-ring selector. */}
+        <style>{`
+          .matching-clarification {
+            margin: 0 0 0 auto; width: min(100%, 48rem); max-width: 100%; height: 100%; max-height: 100%;
+            color: var(--text-primary); box-shadow: var(--shadow-overlay); overflow-wrap: anywhere;
+            overscroll-behavior: contain;
+          }
+          .matching-clarification :focus-visible {
+            outline: var(--focus-width) solid var(--focus-color); outline-offset: var(--focus-width);
+          }
+          .matching-clarification > header {
+            position: sticky; top: 0; background: var(--surface); padding-block: var(--space-1);
+          }
+        `}</style>
+        <header>
+          <h3 id="clarification-title">適合度釐清與重大變動處理</h3>
+          <button type="button" className="worklist-reload" ref={close} onClick={() => setOpen(false)}>關閉</button>
+        </header>
+        <p>{historical ? "歷史評估 · 唯讀" : view.stale ? "結果已過期 · 唯讀" : "原評估依據 · 唯讀"}</p>
+        {readOnly && <p>當時結果不可供新申辦。</p>}
+        <dl>
+          <div><dt>客戶 ID</dt><dd>{subject}</dd></div>
+          <div><dt>目前匹配資料版本</dt><dd>{view.version}</dd></div>
+          <div><dt>Profile 版本</dt><dd>{view.profile_version ?? "尚未取得"}</dd></div>
+          <div><dt>適合度評估引用</dt><dd>{view.assessment_ref ?? "尚未取得"}</dd></div>
+          <div><dt>評估版本</dt><dd>{view.evaluation_version}</dd></div>
+          <div><dt>規則版本</dt><dd>{view.rule_version ?? "尚未取得"}</dd></div>
+          <div><dt>評估時點</dt><dd>{view.evaluated_at ? timestamp(view.evaluated_at) : "尚未取得"}</dd></div>
+          <div><dt>Profile 更新時點</dt><dd>尚未取得</dd></div>
+          <div><dt>資料有效期限</dt><dd>尚未取得</dd></div>
+        </dl>
+        <h3>觸發規則與疑點</h3>
+        <p>{unavailable ? "暫時無法評估" : labels[view.state]} · {reasonText(view.reason)}</p>
+        {view.candidates.length > 0 && <table className="data">
+          <caption>逐項評估依據</caption>
+          <thead><tr><th scope="col">模型與來源版本</th><th scope="col">風險資料時點</th><th scope="col">狀態與原因</th></tr></thead>
+          <tbody>{view.candidates.map(row => <tr key={row.portfolio_ref}>
+            <th scope="row">{row.name}<div>{row.portfolio_ref}</div>
+              <div>上架版 {row.listing_version} · 說明版 {row.description_version}</div>
+              {row.offer && <div>方案版 {row.offer.offer_version}</div>}</th>
+            <td>{timestamp(row.risk_as_of)}</td>
+            <td>{labels[row.state]} · {reasonText(row.reason)}</td>
+          </tr>)}</tbody>
+        </table>}
+        <h3>釐清與既有服務</h3>
+        <dl>
+          <div><dt>釐清登記</dt><dd>{view.clarification_requested ? "已登記釐清" : "未登記釐清"}</dd></div>
+          <div><dt>網站更正案與最後回覆</dt><dd>尚未取得</dd></div>
+          <div><dt>專業判斷結論</dt><dd>尚未取得</dd></div>
+          <div><dt>契約與既有服務影響</dt><dd>尚未取得</dd></div>
+        </dl>
+        <p>原答案如有誤，須由客戶在網站更正。取得新版資料或規則後再重新評估。</p>
+        {pending && <p role="status">{pending === "unknown" ? "原請求結果未知" : "版本衝突"}，請關閉後核對原請求。</p>}
+        {!readOnly && <footer className="lookup">{children}</footer>}
+      </dialog>, document.body)}
+  </div>;
+}
