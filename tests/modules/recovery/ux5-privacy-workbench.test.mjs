@@ -580,3 +580,22 @@ test("an older replay with an impossible reply status does not unlock the curren
   assert.ok(ui.text().includes(ui.posts[0].key));
   assert.equal((await fixture()).events, 7);
 });
+
+test("a stale reply_ready label cannot re-enable dispatch while the secure reply is unknown", async t => {
+  const ui = await scenario(t, "reply");
+  ui.transport.actions = ["reply"];
+  await ui.query();
+  ui.transport.actions = ["lookup"];
+  await ui.click("提交安全回覆");
+  await ui.detail("回覆回執待查");
+  const op = (await fixture()).operations.at(-1).operation_id;
+  await ui.click("查原操作回執 · " + op);
+  await until(() => ui.text().includes("安全回覆 · 結果未知"));
+  ui.transport.actions = ["reply"];
+  ui.transport.after = async (_request, response) =>
+    Response.json({ ...await response.json(), status: "reply_ready" }, { headers: response.headers });
+  await ui.query();
+  assert.ok(!ui.button("提交安全回覆"), "unknown operation still exists");
+  assert.ok(!ui.find("#privacy-detail"));
+  assert.equal(ui.posts.length, 2);
+});
