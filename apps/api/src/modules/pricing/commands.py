@@ -1,7 +1,8 @@
 """UC-13 fixed quote command boundary. Only references cross the request boundary."""
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from hashlib import sha256
@@ -78,10 +79,12 @@ def _authorize(actor: Principal, operation: str) -> None:
 
 
 def _validate(cmd: Command) -> Command:
-    if cmd.name not in _FIELDS:
+    if type(cmd.name) is not str or cmd.name not in _FIELDS:
         raise PlatformError(404, "COMMAND_NOT_REGISTERED")
     if (cmd.aggregate_type != "fixed_quote" or not isinstance(cmd.aggregate_id, UUID)
-            or type(cmd.expected_version) is not int or cmd.expected_version < 0
+            or not isinstance(cmd.correlation_id, UUID)
+            or (cmd.causation_id is not None and not isinstance(cmd.causation_id, UUID))
+            or type(cmd.expected_version) is not int or not 0 <= cmd.expected_version < 2**31
             or not isinstance(cmd.payload, Mapping)):
         raise PlatformError(422, "INVALID_QUOTE_COMMAND")
     if type(cmd.idempotency_key) is not str or not IDEMPOTENCY_PATTERN.fullmatch(cmd.idempotency_key):
@@ -105,16 +108,18 @@ class QuoteCommands:
                snapshot: QuoteVersion | None) -> QuoteScope:
         binding = self._authority.scope(actor, operation, quote_id, opportunity_id)
         if (type(binding) is not QuoteScope or binding.tenant_id != str(actor.tenant_id)
-                or binding.opportunity_id != opportunity_id
-                or (snapshot and (snapshot.quote_id != str(quote_id) or snapshot.tenant_id != binding.tenant_id
-                                  or snapshot.opportunity_id != binding.opportunity_id
-                                  or snapshot.customer_id != binding.customer_id
-                                  or snapshot.preceding_contract_id != binding.preceding_contract_id))):
+                or binding.opportunity_id != opportunity_id):
             raise PlatformError(404, "QUOTE_NOT_FOUND")
-        if (operation in ("create_quote", "revise_quote")
-                or (operation == "read_quote" and "sales_supervisor" not in actor.roles)):
-            if actor.actor_id != binding.owner_actor_id:
-                raise PlatformError(403, "QUOTE_ACCESS_DENIED")
+        if snapshot and (snapshot.quote_id != str(quote_id) or snapshot.tenant_id != binding.tenant_id
+                         or snapshot.opportunity_id != binding.opportunity_id
+                         or snapshot.customer_id != binding.customer_id
+                         or snapshot.preceding_contract_id != binding.preceding_contract_id):
+            raise PlatformError(404, "QUOTE_NOT_FOUND")
+        own_only = operation in ("create_quote", "revise_quote") or (
+            operation == "read_quote" and "sales_supervisor" not in actor.roles
+        )
+        if own_only and actor.actor_id != binding.owner_actor_id:
+            raise PlatformError(403, "QUOTE_ACCESS_DENIED")
         return binding
 
     def execute(self, command: Command, principal: Principal) -> CommandResult:
@@ -126,7 +131,7 @@ class QuoteCommands:
             "actor": str(principal.actor_id), "name": cmd.name, "aggregate_type": cmd.aggregate_type,
             "aggregate_id": str(cmd.aggregate_id), "expected_version": cmd.expected_version, "payload": cmd.payload,
         }, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-        with self._repository.transaction(principal, cmd.aggregate_id, write=True) as tx:
+        with self._repository._transaction(principal, cmd.aggregate_id, write=True) as tx:
             row = tx.load()
             if row is None and cmd.name != "create_quote":
                 raise PlatformError(404, "QUOTE_NOT_FOUND")
@@ -186,37 +191,39 @@ class QuoteCommands:
             quote = current.receive(receipt, policy=policy, now=now, expected_version=cmd.expected_version)
         return quote, quote.status(now=now, policy=policy)
 
+    @contextmanager
     def _read(self, principal: Principal, quote_id: UUID, operation: str,
-              version: int | None = None) -> tuple[Quote, QuoteScope]:
+              version: int | None = None) -> Iterator[tuple[Quote, QuoteScope]]:
         _authorize(principal, operation)
-        if not isinstance(quote_id, UUID) or (version is not None and (type(version) is not int or version < 1)):
+        if not isinstance(quote_id, UUID) or (version is not None and (type(version) is not int or not 1 <= version < 2**31)):
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
-        with self._repository.transaction(principal, quote_id) as tx:
+        with self._repository._transaction(principal, quote_id) as tx:
             row = tx.load(version)
             if not row:
                 raise PlatformError(404, "QUOTE_NOT_FOUND")
             quote = row[0]
             scope = self._scope(principal, operation, quote_id, quote.snapshot.opportunity_id, quote.snapshot)
-            return quote, scope
+            yield quote, scope
 
     def get(self, principal: Principal, quote_id: UUID, *, version: int | None = None) -> Quote:
         """Internal history by aggregate version. Never use an archived result as consent."""
-        return self._read(principal, quote_id, "read_quote", version)[0]
+        with self._read(principal, quote_id, "read_quote", version) as (quote, _):
+            return quote
 
     def preview(self, principal: Principal, quote_id: UUID) -> dict:
-        quote, scope = self._read(principal, quote_id, "preview_quote")
-        policy = self._authority.current_policy(scope, quote.snapshot.terms)
-        try:
-            return quote.customer_preview(now=self._clock(), policy=policy)
-        except ValueError as exc:
-            raise PlatformError(409, "QUOTE_PREVIEW_UNAVAILABLE") from exc
+        with self._read(principal, quote_id, "preview_quote") as (quote, scope):
+            policy = self._authority.current_policy(scope, quote.snapshot.terms)
+            try:
+                return quote.customer_preview(now=self._clock(), policy=policy)
+            except ValueError as exc:
+                raise PlatformError(409, "QUOTE_PREVIEW_UNAVAILABLE") from exc
 
     def accepted_for_application(self, principal: Principal, quote_id: UUID,
                                  *, expected_version: int) -> AcceptedQuote | None:
         """Current evidence only. UC-04 must recheck in its eventual consumption transaction."""
-        quote, scope = self._read(principal, quote_id, "check_accepted_quote")
-        policy = self._authority.current_policy(scope, quote.snapshot.terms)
-        try:
-            return quote.accepted_for_application(expected_version=expected_version, now=self._clock(), policy=policy)
-        except ValueError as exc:
-            raise PlatformError(412, "STALE_AGGREGATE_VERSION") from exc
+        with self._read(principal, quote_id, "check_accepted_quote") as (quote, scope):
+            policy = self._authority.current_policy(scope, quote.snapshot.terms)
+            try:
+                return quote.accepted_for_application(expected_version=expected_version, now=self._clock(), policy=policy)
+            except ValueError as exc:
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION") from exc

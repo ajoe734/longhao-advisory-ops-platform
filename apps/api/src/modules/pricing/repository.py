@@ -94,7 +94,7 @@ class SQLiteQuoteRepository:
             """)
 
     @contextmanager
-    def transaction(self, principal: Principal, quote_id: UUID, *, write: bool = False) -> Iterator[_Transaction]:
+    def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool = False) -> Iterator[_Transaction]:
         with closing(sqlite3.connect(self.path, timeout=10)) as db, db:
             db.execute("PRAGMA foreign_keys = ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
