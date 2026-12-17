@@ -1,70 +1,797 @@
-"""Red-phase reproduction and full verification of UX5 compliance read-only receipt lookup."""
+"""Read-only verification of committed M14 compliance command receipts."""
 from __future__ import annotations
 
-from uuid import uuid4, uuid5
+import copy
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from uuid import UUID, uuid4, uuid5
 
+import pytest
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import PlatformRuntime
-from longhao_platform.contracts import PlatformConfig
+from longhao_platform.contracts import EventCatalog, PlatformConfig, ROOT
 from longhao_platform.http import create_app
-from longhao_platform.types import Command
+from longhao_platform.store import InMemoryAtomicStore, command_fingerprint
+from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal
 from modules.compliance.http import SyntheticEvidencePort, _MATERIAL_NAMESPACE
-from modules.compliance.service import CREATE, MATERIAL, ComplianceService
-from qa.test_ux_v4_compliance import MARKETING, TestAuthenticator, draft, write
+from modules.compliance.service import (
+    CREATE,
+    DECIDE,
+    MATERIAL,
+    POLICY,
+    POLICY_DECIDE,
+    PROPOSE,
+    REVISE,
+    SUBMIT,
+    USE,
+    ComplianceService,
+)
+from qa.test_ux_v4_compliance import (
+    AUDITOR,
+    MARKETING,
+    REVIEWER,
+    SUPERVISOR,
+    TestAuthenticator,
+    asset,
+    draft,
+    platform,
+    problem,
+    read,
+    target,
+    use,
+    write,
+)
 
 
-def test_compliance_receipt_lookup_reproduces_read_only_gap():
+def _auth(runtime: PlatformRuntime, marker: str) -> Principal:
+    return runtime.authenticator.authenticate(
+        type(
+            "Req",
+            (),
+            {
+                "method": "GET",
+                "path": "/api/v1/compliance/materials",
+                "headers": {"authorization": f"Bearer synthetic-{marker}"},
+            },
+        )()
+    )
+
+
+def _snapshot(store: InMemoryAtomicStore) -> dict[str, object]:
+    with store._lock:
+        return {
+            "aggregates": copy.deepcopy(store._aggregates),
+            "receipts": copy.deepcopy(store._receipts),
+            "audits": copy.deepcopy(store._audits),
+            "outbox": copy.deepcopy(store._outbox),
+            "inbox": copy.deepcopy(store._inbox),
+        }
+
+
+def _assert_zero_delta(store: InMemoryAtomicStore, before: dict[str, object]) -> None:
+    after = _snapshot(store)
+    assert after == before
+
+
+def _lookup_service(runtime: PlatformRuntime) -> ComplianceService:
+    return ComplianceService(runtime, SyntheticEvidencePort(None), register_handlers=False)
+
+
+class _MultiActorAuth(TestAuthenticator):
+    """Adds second same-role actors in the synthetic tenant and an actor in another tenant."""
+
+    def authenticate(self, request) -> Principal:
+        marker = request.headers.get("authorization")
+        if marker == "Bearer synthetic-marketing-2":
+            return Principal(UUID(int=61), SYNTHETIC_TENANT_ID, "marketing-2", frozenset({"marketing"}))
+        if marker == "Bearer synthetic-reviewer-2":
+            return Principal(UUID(int=62), SYNTHETIC_TENANT_ID, "reviewer-2", frozenset({"compliance_reviewer"}))
+        if marker == "Bearer synthetic-supervisor-2":
+            return Principal(UUID(int=63), SYNTHETIC_TENANT_ID, "supervisor-2", frozenset({"compliance_supervisor"}))
+        if marker == "Bearer synthetic-marketing-other-tenant":
+            return Principal(UUID(int=64), UUID(int=65), "marketing-other", frozenset({"marketing"}))
+        return super().authenticate(request)
+
+
+@pytest.fixture
+def multi_platform():
     runtime = PlatformRuntime.bootstrap(
         PlatformConfig(environment="test"),
-        authenticator=TestAuthenticator(),
+        authenticator=_MultiActorAuth(),
     )
     with TestClient(create_app(runtime)) as client:
-        actor = runtime.authenticator.authenticate(
-            type("Req", (), {"method": "GET", "path": "/api/v1/compliance/materials", "headers": {"authorization": f"Bearer synthetic-{MARKETING}"}})()
-        )
-        payload = draft(client, "合成失聯重現初稿")
-        committed_key = f"ux5-red:{uuid4()}"
-        created = write(client, "/materials", payload, MARKETING, key=committed_key)
-        assert created.status_code == 201
-        material_id = uuid5(_MATERIAL_NAMESPACE, f"{actor.tenant_id}:{actor.actor_id}:{committed_key}")
-        assert created.json()["id"] == str(material_id)
+        yield client, runtime
 
-        # Current state read cannot verify which idempotency key or expected_version succeeded,
-        # and probing via CommandBus.execute mutates store state on a miss.
-        assert hasattr(runtime.store, "receipt"), "InMemoryAtomicStore lacks read-only receipt() lookup"
-        service = ComplianceService(runtime, SyntheticEvidencePort(None), register_handlers=False)
-        found = service.lookup_command_receipt(
-            actor,
-            operation=CREATE,
-            aggregate_id=material_id,
-            expected_version=0,
-            idempotency_key=committed_key,
-            payload=payload,
-        )
-        assert found["kind"] == "accepted"
 
-        # Probing a never-committed key must stay unknown without touching store.
-        missed_key = f"ux5-red-miss:{uuid4()}"
-        missed = service.lookup_command_receipt(
-            actor,
-            operation=CREATE,
-            aggregate_id=uuid5(_MATERIAL_NAMESPACE, f"{actor.tenant_id}:{actor.actor_id}:{missed_key}"),
-            expected_version=0,
-            idempotency_key=missed_key,
-            payload=payload,
+def _commit_http(client, runtime, path, body, marker, *, version=None, key=None):
+    key = key or f"ux5-rcpt:{uuid4()}"
+    before = _snapshot(runtime.store)
+    resp = write(client, path, body, marker, version=version, key=key)
+    assert resp.status_code in (200, 201), resp.text
+    after = _snapshot(runtime.store)
+    assert len(after["audits"]) == len(before["audits"]) + 1
+    assert len(after["outbox"]) == len(before["outbox"]) + 1
+    assert len(after["receipts"]) == len(before["receipts"]) + 1
+    return key, resp.json()
+
+
+def test_compliance_receipt_lookup_reproduces_read_only_gap(platform):
+    client, runtime = platform
+    actor = _auth(runtime, MARKETING)
+    payload = draft(client, "合成失聯重現初稿")
+    committed_key = f"ux5-red:{uuid4()}"
+    created = write(client, "/materials", payload, MARKETING, key=committed_key)
+    assert created.status_code == 201
+    material_id = uuid5(_MATERIAL_NAMESPACE, f"{actor.tenant_id}:{actor.actor_id}:{committed_key}")
+    assert created.json()["id"] == str(material_id)
+
+    service = _lookup_service(runtime)
+    before = _snapshot(runtime.store)
+    found = service.lookup_command_receipt(
+        actor,
+        operation=CREATE,
+        aggregate_id=material_id,
+        expected_version=0,
+        idempotency_key=committed_key,
+        payload=payload,
+    )
+    assert found["kind"] == "accepted"
+    assert found["result"]["id"] == str(material_id)
+    assert found["result"]["allowed_actions"] == []
+    _assert_zero_delta(runtime.store, before)
+
+    missed_key = f"ux5-red-miss:{uuid4()}"
+    missed = service.lookup_command_receipt(
+        actor,
+        operation=CREATE,
+        aggregate_id=uuid5(_MATERIAL_NAMESPACE, f"{actor.tenant_id}:{actor.actor_id}:{missed_key}"),
+        expected_version=0,
+        idempotency_key=missed_key,
+        payload=payload,
+    )
+    assert missed == {"kind": "unknown"}
+    _assert_zero_delta(runtime.store, before)
+
+
+def test_all_seven_compliance_commands_verified_read_only_with_zero_writes(platform):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    marketing = _auth(runtime, MARKETING)
+    reviewer = _auth(runtime, REVIEWER)
+    supervisor = _auth(runtime, SUPERVISOR)
+
+    records: list[tuple[Principal, str, UUID, int, str, dict, dict]] = []
+
+    # 1. CREATE
+    create_payload = draft(client, "合成收據首版")
+    create_key = f"ux5-create:{uuid4()}"
+    create_id = uuid5(_MATERIAL_NAMESPACE, f"{marketing.tenant_id}:{marketing.actor_id}:{create_key}")
+    before = _snapshot(runtime.store)
+    assert service.lookup_command_receipt(
+        marketing, operation=CREATE, aggregate_id=create_id,
+        expected_version=0, idempotency_key=create_key, payload=create_payload,
+    ) == {"kind": "unknown"}
+    _assert_zero_delta(runtime.store, before)
+
+    _, created = _commit_http(client, runtime, "/materials", create_payload, MARKETING, key=create_key)
+    assert created["id"] == str(create_id)
+    records.append((marketing, CREATE, create_id, 0, create_key, create_payload, created))
+    path = f"/materials/{create_id}"
+
+    # 2. REVISE
+    revise_payload = {**draft(client, "合成收據補正版"), "channel": "website"}
+    revise_key, revised = _commit_http(client, runtime, f"{path}/versions", revise_payload, MARKETING, version=1)
+    records.append((marketing, REVISE, create_id, 1, revise_key, revise_payload, revised))
+    row2 = revised["versions"][1]
+
+    # 3. SUBMIT
+    submit_payload = target(row2)
+    submit_key, submitted = _commit_http(client, runtime, f"{path}/submissions", submit_payload, MARKETING, version=2)
+    records.append((marketing, SUBMIT, create_id, 2, submit_key, submit_payload, submitted))
+
+    # 4a. DECIDE (return)
+    return_payload = {
+        **target(row2), "decision": "return", "reason": "合成退修意見",
+        "evidence_asset_id": asset(client, "合成退修證據", REVIEWER)["asset_id"],
+    }
+    return_key, returned = _commit_http(client, runtime, f"{path}/decisions", return_payload, REVIEWER, version=3)
+    records.append((reviewer, DECIDE, create_id, 3, return_key, return_payload, returned))
+
+    # Revise + Submit v3 to approve and use, then withdraw
+    rev3_payload = {**draft(client, "合成核准版"), "channel": "website"}
+    rev3_key, rev3 = _commit_http(client, runtime, f"{path}/versions", rev3_payload, MARKETING, version=4)
+    row3 = rev3["versions"][2]
+    records.append((marketing, REVISE, create_id, 4, rev3_key, rev3_payload, rev3))
+
+    sub3_payload = target(row3)
+    sub3_key, _ = _commit_http(client, runtime, f"{path}/submissions", sub3_payload, MARKETING, version=5)
+    records.append((marketing, SUBMIT, create_id, 5, sub3_key, sub3_payload, read(client, path, MARKETING).json()))
+
+    # 4b. DECIDE (approve)
+    approve_payload = {
+        **target(row3), "decision": "approve", "reason": "合成核准意見",
+        "evidence_asset_id": asset(client, "合成核准證據", REVIEWER)["asset_id"],
+    }
+    approve_key, approved = _commit_http(client, runtime, f"{path}/decisions", approve_payload, REVIEWER, version=6)
+    records.append((reviewer, DECIDE, create_id, 6, approve_key, approve_payload, approved))
+
+    # 5. USE
+    use_payload = use(client, row3)
+    use_key, used = _commit_http(client, runtime, f"{path}/uses", use_payload, MARKETING, version=7)
+    records.append((marketing, USE, create_id, 7, use_key, use_payload, used))
+
+    # 4c. DECIDE (withdraw)
+    withdraw_payload = {
+        **target(row3), "decision": "withdraw", "reason": "合成撤回意見",
+        "evidence_asset_id": asset(client, "合成撤回證據", SUPERVISOR)["asset_id"],
+    }
+    withdraw_key, withdrawn = _commit_http(client, runtime, f"{path}/decisions", withdraw_payload, SUPERVISOR, version=8)
+    records.append((supervisor, DECIDE, create_id, 8, withdraw_key, withdraw_payload, withdrawn))
+
+    # 6. PROPOSE (note public board version=1 -> command expected_version=0)
+    selector = {"service_scope": "model_signal_subscription", "document": "contract"}
+    propose_payload = {
+        **selector,
+        "change_summary": "合成制度提案",
+        "applicability": "合成適用範圍",
+        "system_impact": "合成系統影響",
+        "filing_note": "合成送件紀錄",
+        "document_asset_id": asset(client, "合成制度文件", REVIEWER)["asset_id"],
+        "training_asset_id": asset(client, "合成訓練教材", REVIEWER)["asset_id"],
+        "filing_receipt_asset_id": asset(client, "合成送件回執", REVIEWER)["asset_id"],
+    }
+    propose_key, proposed = _commit_http(client, runtime, "/policies/versions", propose_payload, REVIEWER, version=1)
+    policy_row = next(line["versions"][-1] for line in proposed["lines"] if line["service_scope"] == selector["service_scope"] and line["document"] == selector["document"])
+    records.append((reviewer, PROPOSE, reviewer.tenant_id, 0, propose_key, propose_payload, proposed))
+
+    # 7. POLICY_DECIDE (public board version=2 -> command expected_version=1)
+    policy_decide_payload = {
+        **selector,
+        **target(policy_row),
+        "decision": "approve",
+        "reason": "合成制度核准",
+        "evidence_asset_id": asset(client, "合成制度核准依據", SUPERVISOR)["asset_id"],
+    }
+    policy_decide_key, policy_approved = _commit_http(
+        client, runtime, "/policies/decisions", policy_decide_payload, SUPERVISOR, version=2,
+    )
+    records.append((supervisor, POLICY_DECIDE, supervisor.tenant_id, 1, policy_decide_key, policy_decide_payload, policy_approved))
+
+    # Verify every historical receipt survives later transitions and keeps zero writes.
+    before_lookups = _snapshot(runtime.store)
+    for actor, op, agg_id, expected_ver, key, payload, expected_response in records:
+        # Both bare operation name & m14-prefixed name, UUID & str aggregate_id, and reordered dict keys work.
+        reordered_payload = dict(reversed(list(payload.items())))
+        for op_name, agg_ref in ((op, agg_id), (f"m14.{op}", str(agg_id))):
+            res = service.lookup_command_receipt(
+                actor,
+                operation=op_name,
+                aggregate_id=agg_ref,
+                expected_version=expected_ver,
+                idempotency_key=key,
+                payload=reordered_payload,
+            )
+            assert res["kind"] == "accepted"
+            assert res["command"]["operation"] == op
+            assert res["command"]["name"] == f"m14.{op}"
+            assert res["command"]["expected_version"] == expected_ver
+            assert res["command"]["idempotency_key"] == key
+            assert res["command"]["fingerprint_basis"] == "canonical_command_json"
+            expected_cmd = Command(
+                name=f"m14.{op}",
+                aggregate_type=POLICY if op in {PROPOSE, POLICY_DECIDE} else MATERIAL,
+                aggregate_id=agg_id,
+                expected_version=expected_ver,
+                idempotency_key=key,
+                payload=payload,
+            )
+            assert res["command"]["command_fingerprint"] == command_fingerprint(expected_cmd)
+            assert res["receipt"]["aggregate_version"] == expected_ver + 1
+            assert res["receipt"]["replayed"] is True
+            assert len(res["receipt"]["event_ids"]) == 1
+            assert res["result"] == {**expected_response, "allowed_actions": []}
+    _assert_zero_delta(runtime.store, before_lookups)
+
+    # Canonical replay via HTTP POST still works unchanged after read-only lookups.
+    replay = write(client, "/materials", create_payload, MARKETING, key=create_key)
+    assert replay.status_code == 201 and replay.headers["Idempotency-Replayed"] == "true"
+    assert replay.json() == created
+
+
+def test_wrong_object_operation_version_or_payload_returns_unknown_without_writes(platform):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    marketing = _auth(runtime, MARKETING)
+    reviewer = _auth(runtime, REVIEWER)
+    supervisor = _auth(runtime, SUPERVISOR)
+
+    p1 = draft(client, "合成第一件")
+    k1, m1 = _commit_http(client, runtime, "/materials", p1, MARKETING)
+    m1_id = UUID(m1["id"])
+
+    p2 = draft(client, "合成第二件")
+    _, m2 = _commit_http(client, runtime, "/materials", p2, MARKETING)
+    m2_id = UUID(m2["id"])
+
+    # Revise m1 with same draft keys as CREATE, submit, approve, propose
+    rev_payload = draft(client, "合成補正")
+    rev_key, rev_view = _commit_http(client, runtime, f"/materials/{m1_id}/versions", rev_payload, MARKETING, version=1)
+    row2 = rev_view["versions"][1]
+    sub_payload = target(row2)
+    sub_key, _ = _commit_http(client, runtime, f"/materials/{m1_id}/submissions", sub_payload, MARKETING, version=2)
+
+    selector = {"service_scope": "model_signal_subscription", "document": "contract"}
+    propose_payload = {
+        **selector, "change_summary": "初版", "applicability": "全體", "system_impact": "無", "filing_note": "送件",
+        "document_asset_id": asset(client, "doc", REVIEWER)["asset_id"],
+        "training_asset_id": asset(client, "trn", REVIEWER)["asset_id"],
+        "filing_receipt_asset_id": asset(client, "rcp", REVIEWER)["asset_id"],
+    }
+    propose_key, proposed = _commit_http(client, runtime, "/policies/versions", propose_payload, REVIEWER, version=1)
+    policy_row = next(line["versions"][-1] for line in proposed["lines"] if line["service_scope"] == selector["service_scope"] and line["document"] == selector["document"])
+    policy_dec_payload = {
+        **selector, **target(policy_row), "decision": "approve", "reason": "同意",
+        "evidence_asset_id": asset(client, "ok", SUPERVISOR)["asset_id"],
+    }
+    policy_dec_key, _ = _commit_http(client, runtime, "/policies/decisions", policy_dec_payload, SUPERVISOR, version=2)
+
+    before = _snapshot(runtime.store)
+
+    # Wrong aggregate_id
+    for wrong_id in (m2_id, uuid4(), "not-a-uuid", None):
+        assert service.lookup_command_receipt(
+            marketing, operation=CREATE, aggregate_id=wrong_id,
+            expected_version=0, idempotency_key=k1, payload=p1,
+        ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        reviewer, operation=PROPOSE, aggregate_id=m1_id,
+        expected_version=0, idempotency_key=propose_key, payload=propose_payload,
+    ) == {"kind": "unknown"}
+
+    # Wrong operation (including same payload shape CREATE vs REVISE, unknown op)
+    assert service.lookup_command_receipt(
+        marketing, operation=CREATE, aggregate_id=m1_id,
+        expected_version=1, idempotency_key=rev_key, payload=rev_payload,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        marketing, operation=REVISE, aggregate_id=m1_id,
+        expected_version=0, idempotency_key=k1, payload=p1,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        marketing, operation="unknown_op", aggregate_id=m1_id,
+        expected_version=0, idempotency_key=k1, payload=p1,
+    ) == {"kind": "unknown"}
+
+    # Wrong expected_version (including public policy ETag instead of command expected_version, bool, str, negative)
+    for bad_ver in (1, -1, True, False, "0", None):
+        assert service.lookup_command_receipt(
+            marketing, operation=CREATE, aggregate_id=m1_id,
+            expected_version=bad_ver, idempotency_key=k1, payload=p1,
+        ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        marketing, operation=SUBMIT, aggregate_id=m1_id,
+        expected_version=3, idempotency_key=sub_key, payload=sub_payload,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        reviewer, operation=PROPOSE, aggregate_id=reviewer.tenant_id,
+        expected_version=1, idempotency_key=propose_key, payload=propose_payload,  # public ETag 1 != expected_version 0
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        supervisor, operation=POLICY_DECIDE, aggregate_id=supervisor.tenant_id,
+        expected_version=2, idempotency_key=policy_dec_key, payload=policy_dec_payload,  # public ETag 2 != expected_version 1
+    ) == {"kind": "unknown"}
+
+    # Different payload (field change, extra key, missing key, whitespace inside string, float, non-JSON)
+    for bad_payload in (
+        {**p1, "title": "被改過的標題"},
+        {**p1, "title": p1["title"] + " "},
+        {**p1, "extra": "unexpected"},
+        {k: v for k, v in p1.items() if k != "source_ref"},
+        {**p1, "float_field": 1.5},
+        {**p1, "bad_obj": object()},
+        {},
+        None,
+    ):
+        assert service.lookup_command_receipt(
+            marketing, operation=CREATE, aggregate_id=m1_id,
+            expected_version=0, idempotency_key=k1, payload=bad_payload,
+        ) == {"kind": "unknown"}
+
+    # Missing / invalid idempotency key
+    for bad_key in ("", "bad", "has space!!", None):
+        assert service.lookup_command_receipt(
+            marketing, operation=CREATE, aggregate_id=m1_id,
+            expected_version=0, idempotency_key=bad_key, payload=p1,
+        ) == {"kind": "unknown"}
+
+    _assert_zero_delta(runtime.store, before)
+
+
+def test_failed_commands_remain_unknown_and_never_execute(platform):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    marketing = _auth(runtime, MARKETING)
+
+    k_ok, m1 = _commit_http(client, runtime, "/materials", draft(client, "成功草稿"), MARKETING)
+    m1_id = UUID(m1["id"])
+
+    # Trigger 412 and 409 failures with explicit keys
+    fail_key_412 = f"ux5-fail-412:{uuid4()}"
+    fail_payload_412 = target(m1["versions"][0])
+    problem(write(client, f"/materials/{m1_id}/submissions", fail_payload_412, MARKETING, version=99, key=fail_key_412),
+            412, "STALE_AGGREGATE_VERSION")
+
+    fail_key_409 = k_ok
+    fail_payload_409 = {**draft(client, "衝突草稿"), "title": "衝突"}
+    problem(write(client, "/materials", fail_payload_409, MARKETING, key=fail_key_409),
+            409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+
+    before = _snapshot(runtime.store)
+    assert service.lookup_command_receipt(
+        marketing, operation=SUBMIT, aggregate_id=m1_id,
+        expected_version=99, idempotency_key=fail_key_412, payload=fail_payload_412,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        marketing, operation=CREATE, aggregate_id=m1_id,
+        expected_version=0, idempotency_key=fail_key_409, payload=fail_payload_409,
+    ) == {"kind": "unknown"}
+
+    # Ensure CommandBus.execute was NOT invoked by lookup (spy on execute)
+    calls = []
+    original_execute = runtime.store.execute
+    runtime.store.execute = lambda *args, **kwargs: (calls.append((args, kwargs)), original_execute(*args, **kwargs))[1]
+    try:
+        assert service.lookup_command_receipt(
+            marketing, operation=SUBMIT, aggregate_id=m1_id,
+            expected_version=1, idempotency_key=f"ux5-never:{uuid4()}", payload=fail_payload_412,
+        ) == {"kind": "unknown"}
+    finally:
+        runtime.store.execute = original_execute
+    assert calls == []
+    _assert_zero_delta(runtime.store, before)
+
+
+def test_cross_actor_cross_tenant_and_role_revocation_deny_without_writes(multi_platform):
+    client, runtime = multi_platform
+    service = _lookup_service(runtime)
+
+    marketing = _auth(runtime, MARKETING)
+    marketing_2 = _auth(runtime, "marketing-2")
+    marketing_other = _auth(runtime, "marketing-other-tenant")
+    reviewer = _auth(runtime, REVIEWER)
+    reviewer_2 = _auth(runtime, "reviewer-2")
+    supervisor = _auth(runtime, SUPERVISOR)
+    supervisor_2 = _auth(runtime, "supervisor-2")
+    auditor = _auth(runtime, AUDITOR)
+    other_tenant = _auth(runtime, "other-tenant")
+    nonhuman = _auth(runtime, "nonhuman-reviewer")
+
+    p_create = draft(client, "跨人跨租戶素材")
+    k_create, m1 = _commit_http(client, runtime, "/materials", p_create, MARKETING)
+    m1_id = UUID(m1["id"])
+    row = m1["versions"][0]
+    p_sub = target(row)
+    k_sub, _ = _commit_http(client, runtime, f"/materials/{m1_id}/submissions", p_sub, MARKETING, version=1)
+    p_app = {
+        **target(row), "decision": "approve", "reason": "獨立覆核",
+        "evidence_asset_id": asset(client, "核准證據", REVIEWER)["asset_id"],
+    }
+    k_app, _ = _commit_http(client, runtime, f"/materials/{m1_id}/decisions", p_app, REVIEWER, version=2)
+    p_use = use(client, row)
+    k_use, _ = _commit_http(client, runtime, f"/materials/{m1_id}/uses", p_use, MARKETING, version=3)
+    p_wd = {
+        **target(row), "decision": "withdraw", "reason": "撤回",
+        "evidence_asset_id": asset(client, "撤回證據", SUPERVISOR)["asset_id"],
+    }
+    k_wd, _ = _commit_http(client, runtime, f"/materials/{m1_id}/decisions", p_wd, SUPERVISOR, version=4)
+
+    selector = {"service_scope": "model_signal_subscription", "document": "contract"}
+    p_prop = {
+        **selector, "change_summary": "制度改版", "applicability": "適用", "system_impact": "影響", "filing_note": "送件",
+        "document_asset_id": asset(client, "doc", REVIEWER)["asset_id"],
+        "training_asset_id": asset(client, "trn", REVIEWER)["asset_id"],
+        "filing_receipt_asset_id": asset(client, "rcp", REVIEWER)["asset_id"],
+    }
+    k_prop, prop_board = _commit_http(client, runtime, "/policies/versions", p_prop, REVIEWER, version=1)
+    policy_row = next(line["versions"][-1] for line in prop_board["lines"] if line["service_scope"] == selector["service_scope"] and line["document"] == selector["document"])
+    p_pdec = {
+        **selector, **target(policy_row), "decision": "approve", "reason": "核准",
+        "evidence_asset_id": asset(client, "pdec", SUPERVISOR)["asset_id"],
+    }
+    k_pdec, _ = _commit_http(client, runtime, "/policies/decisions", p_pdec, SUPERVISOR, version=2)
+
+    before = _snapshot(runtime.store)
+
+    # 1. Cross-actor same tenant (with valid same role) -> unknown
+    assert service.lookup_command_receipt(
+        marketing_2, operation=CREATE, aggregate_id=m1_id, expected_version=0, idempotency_key=k_create, payload=p_create,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        marketing_2, operation=SUBMIT, aggregate_id=m1_id, expected_version=1, idempotency_key=k_sub, payload=p_sub,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        marketing_2, operation=USE, aggregate_id=m1_id, expected_version=3, idempotency_key=k_use, payload=p_use,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        reviewer_2, operation=DECIDE, aggregate_id=m1_id, expected_version=2, idempotency_key=k_app, payload=p_app,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        supervisor_2, operation=DECIDE, aggregate_id=m1_id, expected_version=4, idempotency_key=k_wd, payload=p_wd,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        reviewer_2, operation=PROPOSE, aggregate_id=reviewer_2.tenant_id, expected_version=0, idempotency_key=k_prop, payload=p_prop,
+    ) == {"kind": "unknown"}
+    assert service.lookup_command_receipt(
+        supervisor_2, operation=POLICY_DECIDE, aggregate_id=supervisor_2.tenant_id, expected_version=1, idempotency_key=k_pdec, payload=p_pdec,
+    ) == {"kind": "unknown"}
+
+    # 2. Cross-tenant (other actor and same actor_id in another tenant) -> unknown
+    same_actor_other_tenant = replace(marketing, tenant_id=UUID(int=65))
+    for foreign in (other_tenant, marketing_other, same_actor_other_tenant):
+        assert service.lookup_command_receipt(
+            foreign, operation=CREATE, aggregate_id=m1_id, expected_version=0, idempotency_key=k_create, payload=p_create,
+        ) == {"kind": "unknown"}
+    same_sup_other_tenant = replace(supervisor, tenant_id=UUID(int=65))
+    assert service.lookup_command_receipt(
+        same_sup_other_tenant, operation=POLICY_DECIDE, aggregate_id=supervisor.tenant_id,
+        expected_version=1, idempotency_key=k_pdec, payload=p_pdec,
+    ) == {"kind": "unknown"}
+
+    # 3. Unauthenticated / non-human / disabled / wrong-role / demoted principals -> 401/403 with zero audit delta
+    with pytest.raises(PlatformError, match="AUTHENTICATION_REQUIRED") as exc:
+        service.lookup_command_receipt(
+            None, operation=CREATE, aggregate_id=m1_id, expected_version=0, idempotency_key=k_create, payload=p_create,
         )
-        assert missed == {"kind": "unknown"}
-        # Confirm probing via execute would have mutated state if used as lookup.
-        assert len(runtime.store._receipts) == 1
-        assert len(runtime.store.audits()) == 1
-        assert len(runtime.store.outbox()) == 1
-        probe_cmd = Command(
-            name=f"m14.{CREATE}",
-            aggregate_type=MATERIAL,
-            aggregate_id=uuid5(_MATERIAL_NAMESPACE, f"{actor.tenant_id}:{actor.actor_id}:{missed_key}"),
-            expected_version=0,
-            idempotency_key=missed_key,
-            payload=payload,
+    assert exc.value.status == 401
+
+    with pytest.raises(PlatformError, match="COMPLIANCE_PRINCIPAL_TYPE_DENIED") as exc:
+        service.lookup_command_receipt(
+            nonhuman, operation=POLICY_DECIDE, aggregate_id=supervisor.tenant_id,
+            expected_version=1, idempotency_key=k_pdec, payload=p_pdec,
         )
-        assert runtime.store.receipt(probe_cmd, actor) is None
+    assert exc.value.status == 403
+
+    disabled_marketing = replace(marketing, enabled=False)
+    demoted_marketing = replace(marketing, roles=frozenset({"internal_auditor"}))
+    demoted_supervisor = replace(supervisor, roles=frozenset({"compliance_reviewer"}))
+    for denied_actor, op, agg_id, ver, key, payload in (
+        (disabled_marketing, CREATE, m1_id, 0, k_create, p_create),
+        (auditor, CREATE, m1_id, 0, k_create, p_create),
+        (demoted_marketing, CREATE, m1_id, 0, k_create, p_create),
+        (marketing, DECIDE, m1_id, 2, k_app, p_app),
+        (marketing, PROPOSE, marketing.tenant_id, 0, k_prop, p_prop),
+        (reviewer, DECIDE, m1_id, 4, k_wd, p_wd),
+        (demoted_supervisor, DECIDE, m1_id, 4, k_wd, p_wd),
+        (reviewer, POLICY_DECIDE, reviewer.tenant_id, 1, k_pdec, p_pdec),
+        (demoted_supervisor, POLICY_DECIDE, supervisor.tenant_id, 1, k_pdec, p_pdec),
+    ):
+        with pytest.raises(PlatformError, match="AUTHORIZATION_DENIED") as denied_exc:
+            service.lookup_command_receipt(
+                denied_actor, operation=op, aggregate_id=agg_id,
+                expected_version=ver, idempotency_key=key, payload=payload,
+            )
+        assert denied_exc.value.status == 403
+
+    # Reviewer trying to swap withdraw->approve to bypass supervisor gate stays unknown
+    assert service.lookup_command_receipt(
+        demoted_supervisor, operation=DECIDE, aggregate_id=m1_id,
+        expected_version=4, idempotency_key=k_wd, payload={**p_wd, "decision": "approve"},
+    ) == {"kind": "unknown"}
+
+    _assert_zero_delta(runtime.store, before)
+
+    # 4. Live HR departure via runtime.people revokes lookup even with stale pre-departure Principal
+    hr_op = _auth(runtime, "hr-operator")
+    hr_sup = _auth(runtime, "hr-supervisor")
+    assert runtime.people is not None
+    staff_rev = runtime.people.get_staff(hr_op, str(marketing.actor_id)).revision
+    depart_evidence = asset(client, "合成離職證據", "hr-operator")["asset_id"]
+    req = runtime.people.request_change(
+        hr_op,
+        str(marketing.actor_id),
+        {
+            "kind": "departure",
+            "effective_at": "2020-01-01T00:00:00Z",
+            "details": {},
+            "reason": "合成離職撤權驗證",
+            "evidence_id": depart_evidence,
+        },
+        expected=staff_rev,
+        key=f"ux5-depart:{uuid4()}",
+    )
+    change_id = req.body["id"]
+    dec = runtime.people.decide_change(
+        hr_sup,
+        change_id,
+        {"decision": "approve", "reason": "核准離職"},
+        expected=req.revision,
+        key=f"ux5-depart-ok:{uuid4()}",
+    )
+    assert dec.body["state"] == "approved"
+
+    before_revoked = _snapshot(runtime.store)
+    with pytest.raises(PlatformError, match="AUTHORIZATION_DENIED") as revoked_exc:
+        service.lookup_command_receipt(
+            marketing, operation=CREATE, aggregate_id=m1_id,
+            expected_version=0, idempotency_key=k_create, payload=p_create,
+        )
+    assert revoked_exc.value.status == 403
+    _assert_zero_delta(runtime.store, before_revoked)
+
+
+def test_deep_copy_immutability_and_allowed_actions_isolation(platform):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    marketing = _auth(runtime, MARKETING)
+
+    payload = draft(client, "合成複本隔離")
+    key, created = _commit_http(client, runtime, "/materials", payload, MARKETING)
+    assert "revise_compliance_material" in created["allowed_actions"]
+    material_id = UUID(created["id"])
+
+    before = _snapshot(runtime.store)
+    found = service.lookup_command_receipt(
+        marketing, operation=CREATE, aggregate_id=material_id,
+        expected_version=0, idempotency_key=key, payload=payload,
+    )
+    assert found["kind"] == "accepted"
+    assert found["result"]["allowed_actions"] == []
+
+    # Mutate every nested container returned to caller
+    found["command"]["idempotency_key"] = "tampered"
+    found["receipt"]["event_ids"].append("tampered")
+    found["result"]["allowed_actions"].append("withdraw_compliance_material")
+    found["result"]["versions"][0]["title"] = "tampered"
+    found["result"]["versions"][0]["decisions"].append({"tampered": True})
+
+    # Direct store.receipt() return must also be isolated
+    cmd = Command(f"m14.{CREATE}", MATERIAL, material_id, 0, key, payload)
+    raw_receipt = runtime.store.receipt(cmd, marketing)
+    assert raw_receipt is not None
+    assert "revise_compliance_material" in raw_receipt.response["allowed_actions"]
+    raw_receipt.response["allowed_actions"].append("tampered")
+    raw_receipt.response["versions"][0]["title"] = "tampered"
+
+    _assert_zero_delta(runtime.store, before)
+
+    fresh = service.lookup_command_receipt(
+        marketing, operation=CREATE, aggregate_id=material_id,
+        expected_version=0, idempotency_key=key, payload=payload,
+    )
+    assert fresh["result"]["allowed_actions"] == []
+    assert fresh["result"]["versions"][0]["title"] == payload["title"]
+
+
+def test_store_receipt_uses_existing_ledger_and_fails_closed_on_corruption():
+    catalog = EventCatalog.load(ROOT / "events/registry.json")
+    store = InMemoryAtomicStore(catalog)
+    tenant = uuid4()
+    actor = Principal(uuid4(), tenant, "maker@synthetic.invalid", frozenset({"marketing"}))
+    agg_id = uuid4()
+    cmd = Command(
+        name=f"m14.{CREATE}",
+        aggregate_type=MATERIAL,
+        aggregate_id=agg_id,
+        expected_version=0,
+        idempotency_key="ux5-store-0001",
+        payload={"title": "t"},
+    )
+
+    def handler(state, command, principal):
+        return HandlerResult(
+            state={"id": str(agg_id), "tenant_id": str(tenant), "version": 1, "versions": [{"revision": 1}]},
+            events=(PendingEvent("compliance.material_changed", {
+                "compliance_material_id": str(agg_id),
+                "revision": 1,
+                "revision_sha256": "a" * 64,
+                "action": "create",
+                "use_id": None,
+            }),),
+            response={"id": str(agg_id), "version": 1},
+        )
+
+    assert not hasattr(store, "_secondary_receipts")
+    committed = store.execute(cmd, actor, producer="M14", handler=handler)
+    assert len(store._receipts) == 1
+
+    # Aggregate predicate receives a deep copy so mutating it never mutates store state.
+    def mutating_predicate(record):
+        assert record is not None
+        record.state["tampered"] = True
+        return True
+
+    got = store.receipt(cmd, actor, aggregate_predicate=mutating_predicate)
+    assert got is not None and got.version == committed.version and got.replayed is True
+    assert "tampered" not in store.aggregate(tenant, MATERIAL, agg_id).state
+
+    # Corrupt receipt consistency -> fails closed to None
+    receipt_key = (tenant, actor.actor_id, cmd.name, cmd.idempotency_key)
+    store._receipts[receipt_key].result = CommandResult(agg_id, 99, {"id": str(agg_id)}, committed.event_ids)
+    assert store.receipt(cmd, actor) is None
+
+
+def test_concurrent_receipt_reads_and_write_atomicity(platform):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    marketing = _auth(runtime, MARKETING)
+    reviewer = _auth(runtime, REVIEWER)
+
+    p_create = draft(client, "並行測試素材")
+    k_create, created = _commit_http(client, runtime, "/materials", p_create, MARKETING)
+    m_id = UUID(created["id"])
+    row = created["versions"][0]
+    p_sub = target(row)
+    k_sub, _ = _commit_http(client, runtime, f"/materials/{m_id}/submissions", p_sub, MARKETING, version=1)
+
+    before = _snapshot(runtime.store)
+
+    def read_worker(idx: int) -> tuple[int, str]:
+        if idx % 3 == 0:
+            res = service.lookup_command_receipt(
+                marketing, operation=CREATE, aggregate_id=m_id,
+                expected_version=0, idempotency_key=k_create, payload=p_create,
+            )
+            if res["kind"] == "accepted":
+                res["result"]["allowed_actions"].append("mutate-in-thread")
+            return idx, res["kind"]
+        if idx % 3 == 1:
+            res = service.lookup_command_receipt(
+                marketing, operation=SUBMIT, aggregate_id=m_id,
+                expected_version=1, idempotency_key=k_sub, payload=p_sub,
+            )
+            return idx, res["kind"]
+        # Cross-actor / miss lookup
+        res = service.lookup_command_receipt(
+            reviewer, operation=DECIDE, aggregate_id=m_id,
+            expected_version=2, idempotency_key=f"ux5-miss-{idx:04d}",
+            payload={**target(row), "decision": "approve", "reason": "x", "evidence_asset_id": str(uuid4())},
+        )
+        return idx, res["kind"]
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        outcomes = list(pool.map(read_worker, range(48)))
+
+    for idx, kind in outcomes:
+        assert kind == ("unknown" if idx % 3 == 2 else "accepted")
+    _assert_zero_delta(runtime.store, before)
+
+    # Concurrent readers alongside one valid commit and one stale-version failure observe no partial state
+    approve_payload = {
+        **target(row), "decision": "approve", "reason": "並行核准",
+        "evidence_asset_id": asset(client, "並行核准證據", REVIEWER)["asset_id"],
+    }
+    approve_key = f"ux5-conc-approve:{uuid4()}"
+
+    def commit_approve():
+        return write(client, f"/materials/{m_id}/decisions", approve_payload, REVIEWER, version=2, key=approve_key).status_code
+
+    def failing_stale_submit():
+        return write(client, f"/materials/{m_id}/submissions", p_sub, MARKETING, version=99, key=f"ux5-conc-fail:{uuid4()}").status_code
+
+    def poll_approve(_i: int) -> str:
+        res = service.lookup_command_receipt(
+            reviewer, operation=DECIDE, aggregate_id=m_id,
+            expected_version=2, idempotency_key=approve_key, payload=approve_payload,
+        )
+        assert res["kind"] in {"unknown", "accepted"}
+        if res["kind"] == "accepted":
+            assert res["result"]["effective_revision"] == 1
+            assert res["result"]["allowed_actions"] == []
+        return res["kind"]
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        f_commit = pool.submit(commit_approve)
+        f_fail = pool.submit(failing_stale_submit)
+        poll_results = list(pool.map(poll_approve, range(24)))
+        assert f_commit.result() == 200
+        assert f_fail.result() == 412
+
+    assert all(kind in {"unknown", "accepted"} for kind in poll_results)
+    final_check = service.lookup_command_receipt(
+        reviewer, operation=DECIDE, aggregate_id=m_id,
+        expected_version=2, idempotency_key=approve_key, payload=approve_payload,
+    )
+    assert final_check["kind"] == "accepted"
+    assert final_check["result"]["effective_revision"] == 1

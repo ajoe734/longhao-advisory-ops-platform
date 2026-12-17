@@ -63,6 +63,19 @@ def _rfc3339(value: Any) -> str:
     return value.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def command_fingerprint(command: Command) -> str:
+    """Canonical SHA-256 fingerprint matching InMemoryAtomicStore.execute."""
+    return _sha256(
+        {
+            "name": command.name,
+            "aggregate_type": command.aggregate_type,
+            "aggregate_id": str(command.aggregate_id),
+            "expected_version": command.expected_version,
+            "payload": command.payload,
+        }
+    )
+
+
 @dataclass(slots=True)
 class _Receipt:
     fingerprint: str
@@ -90,19 +103,11 @@ class InMemoryAtomicStore:
         self._inbox: dict[tuple[UUID, str, UUID], str] = {}
 
     def execute(self, command: Command, principal: Principal, *, producer: str, handler: Handler) -> CommandResult:
-        if command.expected_version < 0:
+        if type(command.expected_version) is not int or command.expected_version < 0:
             raise PlatformError(422, "INVALID_EXPECTED_VERSION")
-        if not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
+        if not isinstance(command.idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key):
             raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
-        fingerprint = _sha256(
-            {
-                "name": command.name,
-                "aggregate_type": command.aggregate_type,
-                "aggregate_id": str(command.aggregate_id),
-                "expected_version": command.expected_version,
-                "payload": command.payload,
-            }
-        )
+        fingerprint = command_fingerprint(command)
         receipt_key = (principal.tenant_id, principal.actor_id, command.name, command.idempotency_key)
         aggregate_key = (principal.tenant_id, command.aggregate_type, command.aggregate_id)
         with self._lock:
@@ -282,6 +287,79 @@ class InMemoryAtomicStore:
     def aggregate(self, tenant_id: UUID, aggregate_type: str, aggregate_id: UUID) -> AggregateRecord | None:
         with self._lock:
             return copy.deepcopy(self._aggregates.get((tenant_id, aggregate_type, aggregate_id)))
+
+    def _lookup_receipt_locked(self, command: Command, principal: Principal) -> CommandResult | None:
+        if (
+            not isinstance(command, Command)
+            or not isinstance(principal, Principal)
+            or type(command.expected_version) is not int
+            or command.expected_version < 0
+            or not isinstance(command.name, str)
+            or not command.name
+            or not isinstance(command.aggregate_type, str)
+            or not command.aggregate_type
+            or not isinstance(command.aggregate_id, UUID)
+            or not isinstance(command.idempotency_key, str)
+            or not IDEMPOTENCY_PATTERN.fullmatch(command.idempotency_key)
+            or not isinstance(command.payload, Mapping)
+            or not isinstance(principal.tenant_id, UUID)
+            or not isinstance(principal.actor_id, UUID)
+        ):
+            return None
+        try:
+            fingerprint = command_fingerprint(command)
+        except PlatformError:
+            return None
+        receipt_key = (principal.tenant_id, principal.actor_id, command.name, command.idempotency_key)
+        previous = self._receipts.get(receipt_key)
+        if previous is None or previous.fingerprint != fingerprint:
+            return None
+        prior = previous.result
+        if (
+            not isinstance(prior, CommandResult)
+            or prior.aggregate_id != command.aggregate_id
+            or type(prior.version) is not int
+            or prior.version != command.expected_version + 1
+            or not isinstance(prior.response, Mapping)
+            or not isinstance(prior.event_ids, tuple)
+        ):
+            return None
+        return CommandResult(
+            prior.aggregate_id,
+            prior.version,
+            copy.deepcopy(prior.response),
+            tuple(prior.event_ids),
+            True,
+        )
+
+    def receipt(
+        self,
+        command: Command,
+        principal: Principal,
+        *,
+        aggregate_predicate: Callable[[AggregateRecord | None], bool] | None = None,
+    ) -> CommandResult | None:
+        """Read-only lookup of a committed idempotency receipt under the store lock.
+
+        Never mutates state, receipts, audits or outbox, and never runs handlers.
+        """
+        with self._lock:
+            if aggregate_predicate is not None:
+                if (
+                    not isinstance(command, Command)
+                    or not isinstance(principal, Principal)
+                    or not isinstance(principal.tenant_id, UUID)
+                    or not isinstance(command.aggregate_type, str)
+                    or not command.aggregate_type
+                    or not isinstance(command.aggregate_id, UUID)
+                ):
+                    return None
+                current = copy.deepcopy(
+                    self._aggregates.get((principal.tenant_id, command.aggregate_type, command.aggregate_id))
+                )
+                if not aggregate_predicate(current):
+                    return None
+            return self._lookup_receipt_locked(command, principal)
 
     def audits(self, tenant_id: UUID | None = None) -> tuple[AuditEvent, ...]:
         with self._lock:
