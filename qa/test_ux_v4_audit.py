@@ -213,8 +213,10 @@ def test_plan_sample_to_report_and_independent_recheck(platform, schemas, outcom
     assert report["sample_ids"] == [sample["id"]] and report["finding_ids"] == [finding_id]
     assert report["workpaper_ids"] == [workpaper["id"]]
     assert get(client, path, REVIEWER).json()["report"] == report
-    reread = checked(get(client, path + f"/samples/{sample['id']}/evidence"), 200, schemas, "AuditSourceSnapshot")
-    assert reread == snapshot
+    with synthetic_control_population(client, draft, source, selected_outcome=outcome) as restored:
+        assert restored == chosen
+        reread = checked(get(client, path + f"/samples/{sample['id']}/evidence"), 200, schemas, "AuditSourceSnapshot")
+        assert reread == snapshot
     denied(post(client, path + "/workpapers", paper, version=11), 409, "AUDIT_STATE_CONFLICT")
     events = [row for row in runtime.store.outbox() if row.aggregate_type == "audit_plan"]
     audits = [row for row in runtime.store.audits() if row.resource_type == "audit_plan" and row.outcome == "success"]

@@ -644,9 +644,12 @@ def test_composed_control_with_synthetic_failure_and_unconfigured_followup(outco
             sealed = post(client, path + "/evidence-pack", {"note": "合成鎖樣"}, version=3)
             assert sealed.status_code == 200, sealed.text
             assert sealed.json()["evidence_pack"]["sample_ids"] == [original["id"]]
-        response = get(client, path + f"/samples/{original['id']}/evidence", reviewer)
-        assert response.status_code == 200, response.text
-        assert response.json()["id"] == chosen["id"]
+            response = get(client, path + f"/samples/{original['id']}/evidence", reviewer)
+            assert response.status_code == 200, response.text
+            snapshot = response.json()
+            assert snapshot["id"] == chosen["id"] and snapshot["outcome"] == outcome
+            assert snapshot["source_sha256"] == original["source_sha256"]
+
         other = approve()
         assert get(client, other + "/source-events").json()["items"] == rows[:1]
         sample(other, success)
