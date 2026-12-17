@@ -13,6 +13,7 @@ from types import ModuleType
 from typing import Any, Callable, Iterator, Mapping
 
 from control_plane.infra.task_board_repo import task_board_transaction
+from control_plane.domain.dispatch_policy import current_approval_id
 from control_plane.domain.task_records import task_is_dispatch_eligible_for_agent
 
 
@@ -134,9 +135,12 @@ class TaskBoardCommandExecutor:
                             "candidate_sha": task.get("candidate_sha"),
                             "candidate_generation": task.get("candidate_generation"),
                             "summary": str(args[-1]), "at": task.get("last_update")}
-        # Bound task history; one receipt per run, newer entries survive restart.
-        while len(receipts) > 32:
-            receipts.pop(next(iter(receipts)))
+        # A long external wait must not evict the only same-generation
+        # approval needed to verify an integrated development dependency.
+        if len(receipts) > 32:
+            keep = current_approval_id(task) if task.get("status") == "acceptance" else None
+            while len(receipts) > 32:
+                receipts.pop(next(key for key in receipts if key != keep))
 
 
 _MODULE_CACHE: dict[tuple[str, str], ModuleType] = {}

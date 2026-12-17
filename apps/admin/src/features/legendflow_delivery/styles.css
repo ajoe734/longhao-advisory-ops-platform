@@ -63,3 +63,19 @@ button:disabled {
   cursor: not-allowed;
   opacity: 0.6;
 }
+
+.m09-table-scroll {
+  /* Keep the table's minimum width out of the surrounding screen grid. */
+  contain: inline-size;
+  overflow-x: auto;
+}
+
+.m09-table-scroll:focus-visible {
+  outline: var(--focus-width) solid var(--focus-color);
+}
+
+/* Keep both labels intact even when a short reference leaves the table compressible. */
+.m09-table-scroll .m09-state,
+.m09-table-scroll button {
+  white-space: nowrap;
+}

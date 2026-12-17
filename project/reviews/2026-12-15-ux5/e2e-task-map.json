@@ -1,0 +1,105 @@
+{
+  "schema_version": "1.0",
+  "common_support": [
+    "UX5-FOUNDATION",
+    "UX5-UAT-PREP",
+    "UX5-UAT"
+  ],
+  "journeys": {
+    "E2E-01": [
+      "UX5-AML",
+      "UX5-CATALOG",
+      "UX5-FOUNDATION",
+      "UX5-LEDGER",
+      "UX5-MATCH",
+      "UX5-OPS",
+      "UX5-PROFILE",
+      "UX5-SUBSCRIPTION",
+      "UX5-UAT",
+      "UX5-UAT-PREP"
+    ],
+    "E2E-02": [
+      "UX5-CATALOG",
+      "UX5-DECISION",
+      "UX5-DELIVERY",
+      "UX5-FOUNDATION",
+      "UX5-KPI",
+      "UX5-MATCH",
+      "UX5-MEMBER",
+      "UX5-OPS",
+      "UX5-PEOPLE",
+      "UX5-RESEARCH",
+      "UX5-UAT",
+      "UX5-UAT-PREP"
+    ],
+    "E2E-03": [
+      "UX5-ATTRIBUTION",
+      "UX5-BONUS",
+      "UX5-FOUNDATION",
+      "UX5-KPI",
+      "UX5-LEDGER",
+      "UX5-MEMBER",
+      "UX5-OPPORTUNITY",
+      "UX5-PRICING",
+      "UX5-SERVICE",
+      "UX5-SUBSCRIPTION",
+      "UX5-UAT",
+      "UX5-UAT-PREP"
+    ],
+    "E2E-04": [
+      "UX5-DELIVERY",
+      "UX5-FOUNDATION",
+      "UX5-KPI",
+      "UX5-LEDGER",
+      "UX5-OPPORTUNITY",
+      "UX5-REFUND",
+      "UX5-RESEARCH",
+      "UX5-SERVICE",
+      "UX5-UAT",
+      "UX5-UAT-PREP"
+    ],
+    "E2E-05": [
+      "UX5-BONUS",
+      "UX5-FOUNDATION",
+      "UX5-KPI",
+      "UX5-LEDGER",
+      "UX5-OPS",
+      "UX5-REFUND",
+      "UX5-SUBSCRIPTION",
+      "UX5-UAT",
+      "UX5-UAT-PREP"
+    ],
+    "E2E-06": [
+      "UX5-AML",
+      "UX5-ATTRIBUTION",
+      "UX5-AUDIT",
+      "UX5-COMPLIANCE",
+      "UX5-FOUNDATION",
+      "UX5-OPS",
+      "UX5-PEOPLE",
+      "UX5-PROFILE",
+      "UX5-RESEARCH",
+      "UX5-UAT",
+      "UX5-UAT-PREP"
+    ],
+    "E2E-07": [
+      "UX5-AML",
+      "UX5-AUDIT",
+      "UX5-COMPLIANCE",
+      "UX5-DECISION",
+      "UX5-DELIVERY",
+      "UX5-FOUNDATION",
+      "UX5-KPI",
+      "UX5-MATCH",
+      "UX5-MEMBER",
+      "UX5-OPS",
+      "UX5-PEOPLE",
+      "UX5-PROFILE",
+      "UX5-REFUND",
+      "UX5-RESEARCH",
+      "UX5-SUBSCRIPTION",
+      "UX5-UAT",
+      "UX5-UAT-PREP"
+    ]
+  }
+}

@@ -12,11 +12,14 @@ export interface Versioned<T> {
   replayed: boolean;
 }
 
+// The GET schema permits a summary even on the detail route.
+export type CaseSnapshot = AmlCase & Partial<AmlCaseInvestigation>;
+
 export interface M04Api {
   submitDeclaration(applicationId: string, body: Record<string, unknown>, key: string, etag?: string): Promise<Versioned<AmlDeclarationReceipt>>;
   startScreening(body: Record<string, unknown>, key: string): Promise<Versioned<AmlScreening>>;
   listCases(params?: { state?: string; reference?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<AmlCase>>;
-  getCase(caseId: string): Promise<Versioned<AmlCaseInvestigation>>;
+  getCase(caseId: string): Promise<Versioned<CaseSnapshot>>;
   listCheckStatuses(params?: { application_id?: string; cursor?: string; limit?: number }): Promise<CheckStatusList>;
   referThirdPartyPayment(originalPaymentId: string, key: string): Promise<Versioned<{ status: "received" }>>;
   addCaseAction(caseId: string, etag: string, body: Record<string, unknown>, key: string): Promise<Versioned<AmlCase>>;
@@ -37,7 +40,7 @@ export class FetchM04Api implements M04Api {
     return this.query<Page<AmlCase>>("/aml/cases", params);
   }
   getCase(caseId: string) {
-    return this.versioned<AmlCaseInvestigation>(`/aml/cases/${encodeURIComponent(caseId)}`);
+    return this.versioned<CaseSnapshot>(`/aml/cases/${encodeURIComponent(caseId)}`);
   }
   listCheckStatuses(params: { application_id?: string; cursor?: string; limit?: number } = {}) {
     return this.query<CheckStatusList>("/aml/check-statuses", params);
@@ -79,8 +82,24 @@ export class FetchM04Api implements M04Api {
   }
 
   private async read<T>(response: Response): Promise<T> {
+    // A gateway may deny access without returning a problem document.
+    if (!response.ok && [401, 403, 404].includes(response.status)) {
+      const problem = await response.json().catch(() => null);
+      throw new M04ApiError({
+        status: response.status, code: problem?.code ?? "access_denied", detail: "無權限或資料不存在。",
+        correlation_id: problem?.correlation_id ?? "unknown", retryable: false,
+      });
+    }
+    // A missing problem body cannot make a failed precondition safe to replay.
+    if (response.status === 412) {
+      const problem = await response.json().catch(() => null);
+      throw new M04ApiError({
+        status: 412, code: "stale_version", detail: "請重載並檢視差異。",
+        current_version: problem?.current_version, correlation_id: problem?.correlation_id ?? "unknown", retryable: false,
+      });
+    }
     const body = await response.json();
-    if (!response.ok) throw new M04ApiError(body as ApiProblem);
+    if (!response.ok) throw new M04ApiError({ ...body, status: response.status });
     return body as T;
   }
 }

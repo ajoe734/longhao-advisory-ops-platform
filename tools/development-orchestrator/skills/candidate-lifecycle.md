@@ -86,3 +86,26 @@ such held parents visible as `wait_for_parent_resolution`, without repeatedly
 dispatching their owners or creating the same helper. After actually resolving
 the remaining blocker, Supervisor can explicitly resume the parent with the
 new evidence and without claiming the old helper resolved it.
+
+## Development-only dependencies
+
+Normal dependencies retain their terminal meaning. Only when the task specification
+permits development against an integrated interface can the Supervisor explicitly
+bind an existing edge of an unstarted implementation that has its own final gate.
+Leave UAT, release and other acceptance dependencies untouched. Never infer this
+permission from the name of a task, a passing check, or an outstanding external gate.
+
+```sh
+AI_NAME=Supervisor "$STATUS_CLI" dependency-track "$TASK_ID" "$UPSTREAM_ID" development "$MERGE_SHA" "$REASON"
+```
+
+The transaction verifies a reachable merge, the exact handoff and reviewer approval
+generation, green CI on the reviewed candidate, PR and CI references, and recorded
+operational evidence for that merge. It logs the rationale and stores the delivery on
+that edge. It grants no acceptance credit and changes neither owner nor status.
+Reopening or changing the source invalidates the development shortcut. Other edges
+still apply. Final acceptance waits for upstream completion.
+
+Before work starts, restore the ordinary edge by repeating the command with
+`terminal` instead of `development` and the same bound merge SHA. A subsequent
+development binding requires fresh evidence. Dispatched workers cannot set tracks.

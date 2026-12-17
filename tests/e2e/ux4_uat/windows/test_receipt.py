@@ -10,12 +10,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import zlib
+from uuid import uuid4
 
 import inspect_receipt as check
 import run_windows as runner
 
 
 TOOL = "b" * 40
+PRODUCT = "d" * 40
+BOUND = check.Binding(TOOL, PRODUCT, 123)
 ORIGIN = "http://127.0.0.1:49312"
 
 
@@ -52,7 +55,7 @@ class ReceiptTests(unittest.TestCase):
         for key in checks:
             self.add_image(key + ".png")
         coverage = {**dict.fromkeys(checks, "passed"), **dict.fromkeys(self.cases, "not_run")}
-        self.run = dict(schema="UX4-UAT-Edge/1", target=check.TARGET, product_sha=check.TARGET, tool_sha=TOOL,
+        self.run = dict(schema="UX4-UAT-Edge/2", uat_pr=123, target=PRODUCT, product_sha=PRODUCT, tool_sha=TOOL,
                         matrix_sha256=matrix_hash, origin=ORIGIN, mode="smoke", outcome="smoke_only", stage="closed",
                         system="Windows", windows="10.0.26100", node="v22.23.5", python="3.12.3",
                         edge=self.evidence["edge"], started_utc="2026-12-12T10:12:12Z", ended_utc="2026-12-12T10:14:12Z",
@@ -72,10 +75,10 @@ class ReceiptTests(unittest.TestCase):
     def reject(self):
         # Rehash both manifests to exercise semantic checks independently of the outer digest.
         with self.assertRaises(ValueError):
-            check.inspect(self.root, self.seal(), TOOL)
+            check.inspect(self.root, self.seal(), BOUND)
 
     def test_smoke_is_never_acceptance(self):
-        result = check.inspect(self.root, self.seal(), TOOL)
+        result = check.inspect(self.root, self.seal(), BOUND)
         self.assertEqual(result, {"smoke_checks": 4, "manual_captures": 0, "not_run": 390,
                                   "visual_review_required": True, "acceptance": "pending"})
         for key, value in (("acceptance", "passed"), ("visual_review_required", False), ("outcome", "complete"),
@@ -84,10 +87,17 @@ class ReceiptTests(unittest.TestCase):
                 self.reject()
 
     def test_product_tool_and_matrix_are_pinned_independently(self):
-        for key, value in (("target", TOOL), ("product_sha", check.TARGET[:12]),
+        for key, value in (("target", TOOL), ("product_sha", PRODUCT[:12]),
                            ("product_sha", "42e091fb0cf678e94d8e98531d78f3434486ccea"),
-                           ("tool_sha", check.TARGET), ("tool_sha", "c" * 40), ("matrix_sha256", "f" * 64)):
+                           ("tool_sha", PRODUCT), ("tool_sha", "c" * 40), ("matrix_sha256", "f" * 64)):
             with self.subTest(key=key), patch.dict(self.run, {key: value}):
+                self.reject()
+
+    def test_old_or_other_run_cannot_supply_integrated_evidence(self):
+        for change in (dict(schema="UX4-UAT-Edge/1"), dict(uat_pr=124),
+                       dict(target=check.MATRIX_BASE, product_sha=check.MATRIX_BASE),
+                       dict(target="e" * 40, product_sha="e" * 40)):
+            with self.subTest(change=change), patch.dict(self.run, change):
                 self.reject()
 
     def test_platform_and_loopback(self):
@@ -109,11 +119,11 @@ class ReceiptTests(unittest.TestCase):
         expected = self.seal()
         self.receipt.write_bytes(self.receipt.read_bytes() + b" ")
         with self.assertRaisesRegex(ValueError, "receipt digest"):
-            check.inspect(self.root, expected, TOOL)
+            check.inspect(self.root, expected, BOUND)
         expected = self.seal()
         self.browser.write_bytes(b"{}")
         with self.assertRaisesRegex(ValueError, "browser digest"):
-            check.inspect(self.root, expected, TOOL)
+            check.inspect(self.root, expected, BOUND)
         image = self.root / "WB-return.png"
         image.write_bytes(PNG + b"x")
         self.reject()
@@ -131,7 +141,7 @@ class ReceiptTests(unittest.TestCase):
         expected = self.seal()
         self.browser.unlink()
         with self.assertRaises(ValueError):
-            check.inspect(self.root, expected, TOOL)
+            check.inspect(self.root, expected, BOUND)
         with self.assertRaises(ValueError):
             check.decode('{"browser":1,"browser":0}')
 
@@ -154,13 +164,77 @@ class ReceiptTests(unittest.TestCase):
         del self.run["coverage"]["UC-21.nav-10"]
         self.reject()
 
+    def manual_scenarios(self):
+        before, after = "2026-12-09T15:59:59Z", "2026-12-09T16:00:00Z"
+        self.evidence["scenarios"] = {
+            "X6": dict(signature=str(uuid4()), version=str(uuid4())),
+            "midnight": dict(dates=["2026-12-09", "2026-12-10", "2026-12-11"], approved=str(uuid4()),
+                             payments=[dict(id=str(uuid4()), at=t) for t in (before, after, after)],
+                             trials=[dict(id=str(uuid4()), cutoff=before, count=1, total="1142.86"),
+                                     dict(id=str(uuid4()), cutoff=after, count=2, total="35428.57"),
+                                     dict(id=str(uuid4()), cutoff="2026-12-10T00:00:00Z", count=3, total="104000")])}
+
+    def test_replay_requires_same_round_observations_and_images(self):
+        self.manual_scenarios()
+        self.run["mode"] = "replay"
+        plan = check.replay_plan(self.evidence["scenarios"])
+        replay = self.evidence["replay"] = {}
+        for key, observed in plan.items():
+            replay[key] = dict(state="passed", observed=observed)
+            self.add_image(key + ".png")
+        self.reject()  # Missing supplemental finance screenshots.
+        self.add_image("costs-start.png")
+        for period in ("before", "after", "midnight"):
+            self.add_image(period + "-snapshot.png")
+            self.add_image(period + "-total.png")
+        with patch.dict(self.evidence["scenarios"]["X6"], signature=str(uuid4())):
+            self.reject()
+        summary = check.inspect(self.root, self.seal(), BOUND)
+        self.assertEqual((summary["replay_checks"], summary["not_run"], summary["acceptance"]), (16, 390, "pending"))
+        for key, changes in (
+                ("before", dict(total=0)), ("after", dict(start="2026-12-09")),
+                ("midnight", dict(payments=plan["before"]["payments"] * 3)),
+                ("costs", {"AI": 90, "資料": 150}), ("trial-1", dict(id=plan["trial-2"]["id"])),
+                ("trial-2", dict(total="104000")), ("trial-3", dict(state="posted")), ("posted", dict(journals=0)),
+                ("X6-disabled", dict(disabled=1)), ("X6-return", dict(sameRow=False)),
+                ("X6-original", dict(timeout=False)), ("X6-denied", dict(rows=1)), ("X6-version", dict(status=200)),
+                ("X6-compliance", dict(drill=1)), ("X6-reviewer", dict(original=False)),
+                ("X6-history", dict(unchanged=False)), ("X6-history", dict(headers={}))):
+            with self.subTest(key=key), patch.dict(replay[key]["observed"], changes):
+                self.reject()
+        with patch.dict(replay["X6-denied"], state="failed"):
+            self.reject()
+        with patch.dict(self.run, mode="manual"):
+            self.reject()
+        with patch.dict(replay, {}, clear=True):
+            self.reject()
+        (self.root / "posted.png").unlink()
+        self.reject()
+
+    def test_scenarios_cannot_grant_credit_or_mix_boundaries(self):
+        self.manual_scenarios()
+        self.reject()  # Smoke-only runs have no scenario data.
+        self.run["mode"] = "manual"
+        self.assertEqual(check.inspect(self.root, self.seal(), BOUND)["not_run"], 390)
+        data = self.evidence["scenarios"]
+        ledger = data["midnight"]
+        with patch.dict(ledger["payments"][1], at=ledger["payments"][0]["at"]):
+            self.reject()
+        with patch.dict(ledger["trials"][0], count=3):
+            self.reject()
+        with patch.dict(data["X6"], signature=ledger["approved"]):
+            self.reject()
+        del self.evidence["scenarios"]
+        self.reject()
+
     def test_manual_capture_fail_and_skip_are_distinct(self):
+        self.manual_scenarios()
         self.run["mode"] = "manual"
         item = dict(id="X6", state="captured", focus="BUTTON", focusVisible=True, pageY=570, tableXY=[144, 0])
         self.evidence["manual"].append(item)
         self.add_image("manual-1.png")
         self.run["coverage"]["X6"] = "captured"
-        result = check.inspect(self.root, self.seal(), TOOL)
+        result = check.inspect(self.root, self.seal(), BOUND)
         self.assertEqual(result["manual_captures"], 1)
         self.assertEqual(result["acceptance"], "pending")
         for state in ("passed", "failed", "skipped"):
@@ -218,16 +292,16 @@ class RunnerTests(unittest.TestCase):
             with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as path, \
                     patch.object(runner, "preflight", side_effect=exc), redirect_stdout(io.StringIO()):
                 folder = Path(path) / "run"
-                self.assertEqual(runner.collect(folder, "smoke"), code)
+                self.assertEqual(runner.collect(folder, "smoke", BOUND), code)
                 raw = (folder / "receipt.json").read_bytes()
                 report = json.loads(raw)
                 self.assertEqual(report["outcome"], outcome)
                 self.assertIsNone(report["commands"]["browser"])
                 self.assertEqual(set(report["coverage"].values()), {"not_run"})
                 with self.assertRaises(ValueError):
-                    check.inspect(folder, check.digest(raw), TOOL)
+                    check.inspect(folder, check.digest(raw), BOUND)
                 with self.assertRaises(FileExistsError):
-                    runner.collect(folder, "smoke")
+                    runner.collect(folder, "smoke", BOUND)
 
 
 if __name__ == "__main__":

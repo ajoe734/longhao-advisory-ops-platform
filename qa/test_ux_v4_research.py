@@ -301,6 +301,10 @@ def test_frame05_download_edit_compare_and_independent_reviews(platform):
     assert rejected.status_code == 201 and rejected.json()["versions"][0]["reviews"][-1]["decision"] == "reject"
 
     ready = workspace(client, path)
+    unchanged = upload(client, path, ready, text_v1, base=v1["id"], filename="重新選擇.md")
+    assert unchanged.status_code == 409, unchanged.json()
+    assert unchanged.json()["code"] == "RESEARCH_UNCHANGED"
+
     text_v2 = "## 結論\n| 配置 | 8% |\n估值 145，補入流動性風險與證據。"
     uploaded = upload(client, path, ready, text_v2, base=v1["id"])
     assert uploaded.status_code == 201, uploaded.json()
@@ -312,6 +316,8 @@ def test_frame05_download_edit_compare_and_independent_reviews(platform):
     assert client.get(path + f"/research-artifacts/{v2['artifact']['id']}", headers=auth("analyst")).content == text_v2.encode()
     diff = uploaded.json()["comparison"]
     assert diff["before_sha256"] == previous["artifact"]["sha256"]
+    assert previous["artifact"]["sha256"] == v1["artifact"]["sha256"]
+    assert diff["after_sha256"] == v2["artifact"]["sha256"] == sha256(text_v2.encode()).hexdigest()
     assert any(row["changed_numbers"] and row["classification"] == "table" for row in diff["lines"])
     assert upload(client, path, ready, "重送過時版本", base=v1["id"]).status_code == 412
     assert review(client, path, previous, "approve").status_code == 412

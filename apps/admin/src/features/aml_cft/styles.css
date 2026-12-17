@@ -19,3 +19,23 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px s
 .m04-timeline { display: grid; gap: .75rem; padding-inline-start: 1.75rem; }
 .m04-timeline small { overflow-wrap: anywhere; }
 .m04-evidence-preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+.m04-evidence-selection {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-3);
+}
+.m04-evidence-selection .m04-evidence-candidate {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--space-1) var(--space-2);
+}
+.m04-evidence-candidate small { grid-column: 2; overflow-wrap: anywhere; }
+.m04-evidence-selection-empty {
+  border: 2px dashed var(--danger);
+  background: var(--danger-bg);
+  padding: var(--space-2) var(--space-3);
+}

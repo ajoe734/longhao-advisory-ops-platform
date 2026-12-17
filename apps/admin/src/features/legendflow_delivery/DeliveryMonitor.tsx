@@ -1,101 +1,124 @@
+import { StatePanel } from "../../shell/states";
+import { awaitingOriginal, hasConflict, recoveryKey, type Recovery } from "./api";
 import type { Delivery, Page, ViewState } from "./types";
 
-
-const STATE_LABELS: Record<Delivery["state"], string> = {
+export const STATE_LABELS: Record<Delivery["state"], string> = {
   queued: "已排隊",
   accepted: "供應商已受理",
   sent: "已送出",
   delivered: "已送達",
-  failed: "失敗（可重試）",
+  failed: "明確失敗",
   expired: "已過期（不可重送）",
-  suppressed: "已抑制（權限/偏好）",
+  suppressed: "已停止",
   unknown: "結果未知（待對帳）",
 };
 
-function formatTime(value: string | null): string {
+const RECOVERY_LABELS: Record<Recovery["phase"], string> = {
+  submitting: "處理中",
+  unknown: "原請求待查",
+  accepted: "重試已受理，等待回執",
+  blocked: "操作已停止",
+  conflict: "版本已變更",
+  queried: "等待更新回執",
+};
+
+export function formatTime(value?: string | null): string {
   if (!value) return "未提供";
-  return new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" });
+  return new Date(value).toLocaleString("zh-TW", { timeZone: "Asia/Taipei", timeZoneName: "short" });
 }
 
 export function DeliveryMonitor({
   state,
+  attempts,
+  selected,
+  onClear,
   onReload,
   onSelect,
 }: {
   state: ViewState<Page<Delivery>>;
+  attempts: ReadonlyMap<string, Recovery>;
+  selected?: Delivery;
+  onClear: () => void;
   onReload: () => void;
   onSelect: (delivery: Delivery) => void;
 }) {
-  if (state.kind === "loading") return <main aria-busy="true"><p role="status">正在載入投遞監控表…</p></main>;
-  if (state.kind === "denied") return <main><h1>無權限</h1><p>此資源不存在或不在你的授權範圍。</p></main>;
-  if (state.kind === "error") return <main><h1>資料載入失敗</h1><p role="alert">{state.problem.code}（{state.problem.correlation_id}）</p><button onClick={onReload}>重試</button></main>;
-  if (state.kind === "empty") return <main><p>{state.message}</p></main>;
-  if (state.kind === "processing") return <main><p role="status">背景處理中，收據：{state.receiptId}</p></main>;
+  if (state.kind === "loading") return <StatePanel kind="loading" title="逐會員交付" />;
+  if (state.kind === "denied") return <StatePanel kind="denied" reference={state.correlationId ?? "未提供"} />;
+  if (state.kind === "error") return <StatePanel kind="failed" title="交付清單載入失敗"
+    reference={`${state.problem.code}（${state.problem.correlation_id}）`} retry={onReload} />;
+  if (state.kind === "empty") return <p role="status">{state.message}<button onClick={onReload}>更新回執</button></p>;
+  if (state.kind === "processing") return <p role="status">背景處理中，收據 {state.receiptId}</p>;
 
   const page = state.value;
   return (
-    <main className="m09-stack">
-      {state.kind === "conflict" && (
-        <aside role="alert"><strong>版本衝突</strong><p>{state.message} 伺服器版本：{state.currentVersion}</p><button onClick={onReload}>重載並比較</button></aside>
-      )}
-      {state.kind === "stale" && <aside role="status"><strong>資料可能已過期</strong><p>{state.message}</p></aside>}
+    <section className="m09-stack">
+      {state.kind === "stale" && <StatePanel kind="failed" title="更新失敗，以下為上次載入的交付紀錄"
+        reference={state.message} retry={onReload} />}
       <header className="m09-panel">
-        <button onClick={onReload}>更新回執</button><p className="m09-eyebrow">投遞監控表</p>
-        <h1>通路交付</h1>
-        <p>快照時間：{new Date(page.as_of).toLocaleString("zh-TW", { timeZone: "Asia/Taipei" })}・共 {page.total_estimate ?? page.items.length} 筆</p>
+        <button onClick={onReload}>更新回執</button><p className="m09-eyebrow">S08.1</p>
+        <h1>發布詳情與逐會員交付工作台</h1>
+        <p>快照時間：{formatTime(page.as_of)}・共 {page.total_estimate ?? page.items.length} 筆</p>
       </header>
-      <section aria-labelledby="delivery-table" className="m09-panel">
-        <h2 id="delivery-table">逐客戶、逐渠道投遞狀態</h2>
+      <div className="m09-panel">
+        <h2 id="delivery-table">逐會員交付與回執</h2>
         {page.items.length === 0 ? (
-          <p>目前沒有符合條件的投遞紀錄。</p>
+          <StatePanel kind="empty" scope="目前交付篩選" updated={formatTime(page.as_of)} clear={onClear} />
         ) : (
-          <table>
-            <thead>
-              <tr>
-                <th scope="col">Publication</th>
-                <th scope="col">客戶（遮罩）</th>
-                <th scope="col">渠道</th>
-                <th scope="col">狀態</th>
-                <th scope="col">accepted_at</th>
-                <th scope="col">sent_at</th>
-                <th scope="col">delivered_at</th>
-                <th scope="col">read_at</th>
-                <th scope="col">Provider ref</th>
-                <th scope="col">失敗/重試原因</th>
-                <th scope="col">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {page.items.map((delivery) => (
-                <tr key={delivery.id}>
-                  <td>{delivery.publication_id}<br />交付 {delivery.id}</td>
-                  <td>{delivery.customer_id.slice(0, 8)}…</td>
-                  <td>{delivery.channel}</td>
-                  <td>
-                    <span className={`m09-state m09-state-${delivery.state}`} role="status">
-                      {STATE_LABELS[delivery.state]}
-                    </span>
-                  </td>
-                  <td>{formatTime(delivery.accepted_at)}</td>
-                  <td>{formatTime(delivery.sent_at)}</td>
-                  <td>{formatTime(delivery.delivered_at)}</td>
-                  <td>
-                    {delivery.read_capability === "unsupported"
-                      ? "此渠道不支援已讀回報"
-                      : formatTime(delivery.read_at)}
-                  </td>
-                  <td>{delivery.provider_message_ref ?? "未提供"}</td>
-                  <td>{delivery.last_error_code ?? "—"}</td>
-                  <td>
-                    <button title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
-                    </button>
-                  </td>
+          <div className="m09-table-scroll" role="region" aria-labelledby="delivery-table" tabIndex={0}>
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">發布與原交付</th>
+                  <th scope="col">會員（遮罩）</th>
+                  <th scope="col">渠道</th>
+                  <th scope="col">狀態</th>
+                  <th scope="col">受理</th>
+                  <th scope="col">送出</th>
+                  <th scope="col">送達</th>
+                  <th scope="col">已讀</th>
+                  <th scope="col">供應商識別碼</th>
+                  <th scope="col">停止、失敗或未知原因</th>
+                  <th scope="col">操作</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {page.items.map((delivery) => {
+                  const attempt = attempts.get(recoveryKey(delivery));
+                  return (
+                    <tr key={recoveryKey(delivery)} aria-selected={selected === delivery}>
+                      <td>{delivery.publication_id}<br />交付 {delivery.id} · v{delivery.version}</td>
+                      <td>{delivery.customer_id.slice(0, 8)}…{delivery.customer_id.slice(-4)}</td>
+                      <td>{delivery.channel}</td>
+                      <td>
+                        <span className={`m09-state m09-state-${delivery.state}`} role="status">
+                          {STATE_LABELS[delivery.state]}
+                        </span>
+                        {attempt && (hasConflict(delivery, attempt) || awaitingOriginal(delivery, attempt)) &&
+                          <p>{RECOVERY_LABELS[attempt.phase]}</p>}
+                      </td>
+                      <td>{formatTime(delivery.accepted_at)}</td>
+                      <td>{formatTime(delivery.sent_at)}</td>
+                      <td>{formatTime(delivery.delivered_at)}</td>
+                      <td>
+                        {delivery.read_capability === "unsupported"
+                          ? "此渠道不支援已讀回報"
+                          : formatTime(delivery.read_at)}
+                      </td>
+                      <td>{delivery.provider_message_ref ?? "未提供"}</td>
+                      <td>{delivery.last_error_code ?? "—"}</td>
+                      <td>
+                        <button disabled={state.kind !== "ready"}
+                          title={delivery.allowed_actions.includes("reconcile_delivery") ? "可查詢原交付" : "查看交付證據"} onClick={() => onSelect(delivery)}>查看原始回執與對帳
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         )}
-      </section>
-    </main>
+      </div>
+    </section>
   );
 }

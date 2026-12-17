@@ -100,9 +100,21 @@ export interface LegendFlowRegistration {
   consents: Array<{ purpose: string; document_version: string; granted: boolean }>;
   inconsistency_codes: string[];
   duplicate_review_case_ids: string[];
+  open_corrections?: OpenCorrection[];
+}
+
+export interface OpenCorrection {
+  request: RegistrationCorrectionRequest;
+  job_id: string | null;
+  original_registration_version: number | null;
 }
 
 export interface RegistrationCorrectionRequest {
+  version: number;
+  updated_at: string;
+  allowed_actions: string[];
+  tenant_id: string;
+  created_at: string;
   id: string;
   registration_id: string;
   customer_id: string;
