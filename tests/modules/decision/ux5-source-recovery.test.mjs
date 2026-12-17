@@ -470,3 +470,58 @@ test("Inbox separates verification, field differences and the supervisor's dispo
   assert.match(page(), /來源已撤銷/);
   assert.doesNotMatch(page(), /選擇操作|已確認原件/);
 });
+
+test("denial on recheck hides the original command and a later authorized GET retains its identity", async (t) => {
+  const original = baseCase({ allowed_actions: ["take"] });
+  const { take, readPair } = await openInbox(t, original);
+  await choose(field("選擇操作"), "take");
+  await type(field("操作原因"), "待查草稿");
+  await click("確認送出");
+  const [post] = take();
+  await post.fail("offline");
+  await click("查看原筆目前狀態");
+  const check = await readPair();
+  await check.problem(403, "DECISION_ACCESS_DENIED", "已無權限");
+  assert.doesNotMatch(page(), /合成理由|待查草稿|重送原操作|事件 SHA-256/);
+  assert.ok(!page().includes(post.options.headers["Idempotency-Key"]));
+  await click("重新載入案件");
+  const [recover] = take();
+  await recover.succeed(original);
+  await click("重送原操作");
+  const [replay] = take();
+  assert.deepEqual(replay.options, post.options);
+  await replay.problem(403, "DECISION_ACCESS_DENIED", "操作被拒");
+  assert.match(alertText(), /操作被拒/);
+  assert.doesNotMatch(page(), /合成理由|選擇操作|事件 SHA-256/);
+});
+
+test("returning from the list to the same case keeps the unknown operation in this Inbox session", async (t) => {
+  const original = baseCase({ allowed_actions: ["take"] });
+  const { fetcher, take } = source();
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => act(async () => root.unmount()));
+  await act(async () => root.render(createElement(DecisionInbox, { fetcher, canReadCandidates: false })));
+  const [list] = take();
+  await list.succeed({
+    items: [{ ...original, ...original.event, id: original.id, primary_change: original.changes[0] }],
+    counts: {}, next_after_id: null, source_quarantine: [],
+  });
+  await click(original.event.event_id);
+  const [initial] = take();
+  await initial.succeed(original);
+  await choose(field("選擇操作"), "take");
+  await type(field("操作原因"), "查原筆");
+  await click("確認送出");
+  const [post] = take();
+  await post.fail("response lost");
+  await click("返回佇列");
+  await click(original.event.event_id);
+  const [reopened] = take();
+  await reopened.succeed(original);
+  assert.match(page(), /結果未知/);
+  assert.equal(field("操作原因").value, "查原筆");
+  assert.ok(field("選擇操作").matches(":disabled"));
+  await click("重送原操作");
+  const [replay] = take();
+  assert.deepEqual(replay.options, post.options);
+});

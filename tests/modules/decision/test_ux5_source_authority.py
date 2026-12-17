@@ -218,3 +218,34 @@ def test_legacy_receipt_and_quarantine_match_closed_schemas_after_sqlite_restart
             {"$ref": "#/components/schemas/" + name, "components": {"schemas": schemas}},
             format_checker=FormatChecker(),
         ).validate(response.json())
+
+
+def test_outbox_write_failure_rolls_back_the_entire_verification(platform):
+    import sqlite3
+    from uuid import uuid4
+
+    client, world = platform
+    inbox = world.service("M05", "delivery_decisions")
+    original = sample_case(client, "model").json()
+    event = dict(original["event"], event_version=2, rationale="異稿")
+    answer = authority_record(world, event)
+    event["payload_sha256"] = answer.payload_sha256
+    inbox.intake.source_authority.records[answer.key] = answer
+    before = inbox.repository.snapshot()
+    source = before.cases[original["id"]].source
+
+    def refuse_outbox_insert(operation, table, column, database, trigger):
+        if operation == sqlite3.SQLITE_INSERT and table == "m05_decision_outbox":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    connection = inbox.repository._connection
+    connection.set_authorizer(refuse_outbox_insert)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            inbox.ingest(world.tenant_id, source.integration_actor_id, event, "rollback-key", str(uuid4()))
+    finally:
+        connection.set_authorizer(None)
+    assert inbox.repository.snapshot() == before
+    assert post_event(client, event, key="rollback-key").status_code == 409
+    assert sample_case(client, "model").json()["conflicts"][0]["query_state"] == "confirmed"

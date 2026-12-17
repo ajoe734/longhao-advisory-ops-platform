@@ -55,8 +55,8 @@ class SourceAuthorityUnknown(PlatformError):
     """No real Pantheon/M02 source-authority query exists yet (adapter gap).
 
     Any lookup or evidence adapter may raise an arbitrary exception to mean
-    "cannot currently confirm"; this turns that into an explicit, retryable,
-    non-mutating signal instead of quarantining or guessing an answer.
+    "cannot currently confirm". An existing case records that retryable
+    result without losing the original receipt.
     """
 
     def __init__(self, code: str, detail: str) -> None:

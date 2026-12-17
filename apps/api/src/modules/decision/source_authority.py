@@ -39,7 +39,6 @@ class SourceAuthority(Protocol):
         """An explicit source notice for this event, independent of active bindings."""
         ...
 
-
     def lookup(self, key: EventKey) -> AuthorityEvent | None:
         """None is an explicit negative answer. Raise on indeterminate results."""
         ...

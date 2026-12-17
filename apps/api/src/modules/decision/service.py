@@ -35,7 +35,6 @@ def _block_view(block: dict[str, Any] | None) -> dict[str, Any] | None:
     )}
 
 
-
 def _conflict_view(row: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
     # Do not expose another portfolio's content, even when its event ID collides.
     event = row.get("event")
@@ -90,7 +89,6 @@ class DecisionCase:
         # Older cases retained their dispatch stage even after a confirmed loss.
         if self.source_blocked:
             self.state = TERMINAL_STATES.get(self.source_block["reason_code"], self.state)
-
 
     @property
     def conflict_pending(self) -> bool:
@@ -236,9 +234,7 @@ class DecisionInbox:
         case.version += 1
         case.updated_at = now
         self._record_change(store, case, "quarantine", actor, role, "research_supervisor",
-                            row["query_reason"], now, correlation_id)
-        store.audit_events[-1].update(target_payload_sha256=row["payload_sha256"],
-                                      reason_code=row["query_reason"], version=case.version)
+                            row["query_reason"], now, correlation_id, conflict=row)
 
     def list_cases(
         self, principal: Principal, kind: str | None, search: str, review_id: str | None, after: str | None, limit: int,
@@ -320,19 +316,19 @@ class DecisionInbox:
                 raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離或指派研究。")
             if case.owner_actor_id not in (None, actor) and role != "research_supervisor":
                 raise PlatformError(403, "DECISION_CASE_OWNER_REQUIRED", "請由案件負責人或研究主管接續。")
+            now = self._clock()
             # A later notice can supersede the reason for closure. A new registration
             # or a successful lookup never reopens a terminal event.
             if case.terminal:
                 if action in SOURCE_CHECKS:
-                    condition = self.intake.check_current_source(case.source, case.event, self._clock())
+                    condition = self.intake.check_current_source(case.source, case.event, now)
                     if condition and condition.code in TERMINAL_STATES:
-                        self._block_source(store, case, condition, actor, role, self._clock(), correlation_id)
+                        self._block_source(store, case, condition, actor, role, now, correlation_id)
                         return None, False, (409, condition.code, condition.detail, False)
                 raise PlatformError(409, "DECISION_SOURCE_CLOSED", "原事件已失效，請由來源建立新事件。")
             if action not in self._actions(case, principal):
                 raise PlatformError(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。")
 
-            now = self._clock()
             row = None
             if action == "retain_original":
                 pending = [sha for sha, row in case.conflicts.items() if row["resolved_at"] is None]
@@ -395,7 +391,7 @@ class DecisionInbox:
             case.version += 1
             case.updated_at = now
             next_role = "pantheon_adapter" if action in {"request_evidence", "return_to_source"} else "analyst"
-            self._record_change(store, case, action, actor, role, next_role, reason, now, correlation_id)
+            self._record_change(store, case, action, actor, role, next_role, reason, now, correlation_id, conflict=row)
             # Read dependencies before the handoff or on the next GET, so a read failure
             # cannot turn a committed staff action into an ambiguous HTTP response.
             value = self._view(case, principal, research=research if research is not None else [])
@@ -452,7 +448,7 @@ class DecisionInbox:
 
     def _record_change(
         self, store: DecisionStore, case: DecisionCase, action: str, actor: str, role: str, next_role: str | None,
-        reason: str | None, when: datetime, correlation_id: str,
+        reason: str | None, when: datetime, correlation_id: str, *, conflict: dict[str, Any] | None = None,
     ) -> None:
         case.record(action, actor, role, next_role, reason, when, correlation_id)
         audit_id, outbox_id = str(uuid4()), str(uuid4())
@@ -460,7 +456,9 @@ class DecisionInbox:
         store.audit_events.append({
             "id": audit_id, "tenant_id": case.source.tenant_id, "decision_case_id": case.id, "event_id": case.event["event_id"],
             "action": action, "actor_id": actor, "actor_role": role, "correlation_id": correlation_id,
-            "recorded_at": recorded_at,
+            "recorded_at": recorded_at, "version": case.version,
+            "reason_code": conflict["query_reason"] if conflict else reason if action == "quarantine" else None,
+            "target_payload_sha256": conflict["payload_sha256"] if conflict else None,
         })
         payload = {
             "decision_case_id": case.id, "action": action, "state": case.state, "actor_role": role,

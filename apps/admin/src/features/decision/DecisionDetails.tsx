@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { FormEvent } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { DecisionApi, DecisionProblem } from "./api";
@@ -18,7 +18,38 @@ const fieldLabels: Record<string, string> = {
   research_at: "研究時點", before: "原持倉", after: "新持倉", evidence: "證據",
 };
 type Attempt = { id: string; etag: string; key: string; body: ActionRequest; version: number };
-type Unknown = { attempt: Attempt; checked: boolean; error: string };
+type Pending = { attempt: Attempt; checked: boolean; error: string | null };
+
+// DecisionInbox owns one API instance per signed-in identity. Navigating to
+// another row must not drop an in-flight command or permit a second issue.
+class CommandSlot {
+  private current: Pending | null = null;
+  private readonly listeners = new Set<() => void>();
+  read = () => this.current;
+  subscribe = (notify: () => void) => {
+    this.listeners.add(notify);
+    return () => { this.listeners.delete(notify); };
+  };
+  write = (next: Pending | null) => {
+    this.current = next;
+    this.listeners.forEach((notify) => notify());
+  };
+}
+
+const sessions = new WeakMap<DecisionApi, Map<string, CommandSlot>>();
+function commandSlot(api: DecisionApi, id: string) {
+  let cases = sessions.get(api);
+  if (!cases) {
+    cases = new Map();
+    sessions.set(api, cases);
+  }
+  let slot = cases.get(id);
+  if (!slot) {
+    slot = new CommandSlot();
+    cases.set(id, slot);
+  }
+  return slot;
+}
 
 export function DecisionDetails({ api, id, onChanged, onClose }: {
   api: DecisionApi; id: string; onChanged: () => void; onClose: () => void;
@@ -27,7 +58,8 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
   const [notice, setNotice] = useState("");
   const [failure, setFailure] = useState("");
   const [denied, setDenied] = useState(false);
-  const [pending, setPending] = useState<Unknown | null>(null);
+  const slot = commandSlot(api, id);
+  const pending = useSyncExternalStore(slot.subscribe, slot.read);
   const title = useRef<HTMLHeadingElement>(null);
   const reload = () => setRevision((number) => number + 1);
   const load = useCallback((signal: AbortSignal) => api.get(id, signal), [api, id, revision]);
@@ -39,24 +71,30 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
 
   useEffect(() => {
     title.current?.focus();
-    setDraft(EMPTY_DRAFT);
+    const saved = slot.read();
+    const body = saved?.attempt.body;
+    setDraft(body ? {
+      action: body.action, reason: body.reason, target: body.target_payload_sha256 ?? "",
+      report: body.report_version_id ?? "", analyst: body.analyst_id ?? "", seenVersion: null,
+    } : EMPTY_DRAFT);
+    // Opening a row always triggers an authorized GET. No controls render until it succeeds.
+    if (saved?.error) slot.write({ ...saved, checked: true });
     setNotice("");
     setFailure("");
-    setPending(null);
     setDenied(false);
-  }, [api, id]);
+  }, [slot]);
 
   const current = result.kind === "ready" ? result.value : null;
   useEffect(() => {
-    if (!pending?.checked || !current || current.value.id !== pending.attempt.id ||
+    if (!pending?.checked || !pending.error || !current || current.value.id !== pending.attempt.id ||
         current.value.version <= pending.attempt.version || !current.etag) return;
     // A new CAS version prevents the old command from executing again.
     // It does not prove who changed the case or that our request succeeded.
     setDraft((draft) => ({ ...draft, seenVersion: pending.attempt.version }));
     setFailure(pending.error);
     setNotice("已查得更新版本，請核對處理紀錄與目前可用操作。");
-    setPending(null);
-  }, [current, pending]);
+    slot.write(null);
+  }, [current, pending, slot]);
 
   return <section className="panel decision-detail" aria-labelledby="decision-detail-title">
     <div className="decision-heading">
@@ -76,10 +114,10 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
       {notice && <p role="status">{notice}</p>}
       {failure && <p role="alert">{failure}</p>}
       <DecisionFacts detail={result.value.value} />
-      {pending && <p role="alert">結果未知 · {pending.error} · 原操作 {actionLabels[pending.attempt.body.action]}
+      {pending?.error && <p role="alert">結果未知 · {pending.error} · 原操作 {actionLabels[pending.attempt.body.action]}
         {" · "}v{pending.attempt.version} · <code>{pending.attempt.key}</code>。請先查詢原案與處理紀錄。</p>}
       <DecisionActionForm api={api} snapshot={result.value} draft={draft} setDraft={setDraft}
-        pending={pending} setPending={setPending}
+        pending={pending} setPending={slot.write}
         onFailure={(message, forbidden) => {
           setFailure(message);
           setNotice("");
@@ -98,7 +136,7 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
           reload();
         }}
         onRefresh={() => {
-          setPending((previous) => previous && { ...previous, checked: true });
+          if (pending) slot.write({ ...pending, checked: true });
           onChanged();
           reload();
         }} />
@@ -234,7 +272,7 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
 
 function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPending, onFailure, onSuccess, onStale, onRefresh }: {
   api: DecisionApi; snapshot: VersionedCase; draft: Draft; setDraft: (update: (current: Draft) => Draft) => void;
-  pending: Unknown | null; setPending: (value: Unknown | null) => void;
+  pending: Pending | null; setPending: (value: Pending | null) => void;
   onFailure: (message: string, forbidden?: boolean) => void;
   onSuccess: (value: DecisionCase) => void; onStale: (seenVersion: number) => void; onRefresh: () => void;
 }) {
@@ -248,7 +286,7 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
   const setReport = (next: string) => setDraft((current) => ({ ...current, report: next }));
   const setAnalyst = (next: string) => setDraft((current) => ({ ...current, analyst: next }));
   const setTarget = (next: string) => setDraft((current) => ({ ...current, target: next }));
-  const [busy, setBusy] = useState(false);
+  const busy = pending?.error === null;
   const pendingConflicts = value.conflicts.filter((row) => !row.resolved_at);
   // A target pinned against an earlier read of the case (including the one
   // auto-filled below when only a single version was pending) must still be
@@ -271,7 +309,7 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
     && etag === pending.attempt.etag && !needsSelection && action === pending.attempt.body.action;
 
   async function send(attempt: Attempt) {
-    setBusy(true);
+    setPending({ attempt, checked: false, error: null });
     onFailure("");
     try {
       onSuccess(await api.act(attempt.id, attempt.etag, attempt.key, attempt.body));
@@ -294,8 +332,6 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
           onFailure(errorText(error), [401, 403, 404].includes(error.status));
         }
       }
-    } finally {
-      setBusy(false);
     }
   }
 
@@ -311,7 +347,7 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
 
   return <form onSubmit={submit}>
     {versionChanged && <p role="status">案件已從 v{draft.seenVersion} 更新到 v{value.version}，請核對差異後再送出；原草稿未清除。</p>}
-    <fieldset disabled={busy || pending !== null} className="decision-command">
+    {choices.length > 0 && <fieldset disabled={pending !== null} className="decision-command">
       <legend>案件 v{value.version} 操作</legend>
       <label>選擇操作
         <select required value={action} onChange={(event) => {
@@ -352,9 +388,9 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPendin
       </label>}
       <label>操作原因<textarea required value={reason} maxLength={1000} rows={3} onChange={(event) => setReason(event.target.value)} /></label>
       <button type="submit" disabled={!action || !reason.trim() || !etag || needsSelection}>確認送出</button>
-    </fieldset>
+    </fieldset>}
     {busy && <p role="status">處理中…</p>}
-    {pending && <>
+    {pending?.error && <>
       {canReplay && <button type="button" disabled={busy} onClick={() => void send(pending.attempt)}>重送原操作</button>}
       {" "}
       <button type="button" disabled={busy} onClick={onRefresh}>查看原筆目前狀態</button>
