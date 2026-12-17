@@ -8,7 +8,7 @@ from uuid import UUID
 
 from longhao_platform.types import PlatformError
 
-from .policy import CLASSIFICATION, MANAGED_ROLES, PURPOSE, SIGNING_ROLE, wire
+from .policy import ACCESS_KINDS, MANAGED_ROLES, AccessPolicy, wire
 
 SYMBOL = re.compile(r"^[A-Z0-9_]{1,16}:[A-Z0-9._-]{1,40}$")
 MONTH = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
@@ -71,8 +71,8 @@ def cas(value: int, expected: int | None):
         raise PlatformError(412, "PEOPLE_VERSION_STALE", f"請重新讀取，目前版本為 {value}。")
 
 
-def parse_details(kind: str, body, at: datetime) -> dict:
-    details = object_fields(body, FIELDS[kind], {"resource_id"} if kind in {"grant", "delegate"} else set()).copy()
+def parse_details(kind: str, body, at: datetime, policy: AccessPolicy) -> dict:
+    details = object_fields(body, FIELDS[kind]).copy()
     if kind in {"hire", "transfer"}:
         roles = details["roles"]
         if not isinstance(roles, list) or any(not isinstance(role, str) or role not in MANAGED_ROLES for role in roles):
@@ -80,11 +80,8 @@ def parse_details(kind: str, body, at: datetime) -> dict:
         details["roles"] = sorted(set(roles))
     if "role" in details and (not isinstance(details["role"], str) or details["role"] not in MANAGED_ROLES):
         raise invalid("職務超出可管理範圍")
-    if kind in {"grant", "delegate"}:
-        if details["role"] != SIGNING_ROLE or details["purpose"] != PURPOSE or details["classification"] != CLASSIFICATION:
-            raise invalid("此工作區僅核發分析師簽署用途與研究機密範圍的權限")
-        if details.get("resource_id") is not None:
-            details["resource_id"] = uuid(details["resource_id"], "resource_id")
+    if kind in ACCESS_KINDS and details["resource_id"] is not None:
+        details["resource_id"] = uuid(details["resource_id"], "resource_id")
     if "course_code" in details:
         details["course_code"] = text(details["course_code"], "course_code", 80)
     for name in ("credential_id", "delegator_id", "disclosure_id"):
@@ -95,6 +92,8 @@ def parse_details(kind: str, body, at: datetime) -> dict:
             expiry = timestamp(details[name], name)
             if expiry <= at:
                 raise invalid(f"{name} 必須晚於生效時間")
+            if kind in ACCESS_KINDS and not policy.allows(kind, details, at, expiry):
+                raise invalid("職務、用途、資料分類、資源或期限不符合目前授權政策。")
             details[name] = wire(expiry)
     if "instruments" in details:
         symbols = details["instruments"]
