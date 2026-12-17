@@ -1,6 +1,6 @@
-# UX5 工作台探測、逐案收據與候選 CI
+# UX5 工作台與稽核探測、逐案收據與候選 CI
 
-`UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。只登錄 `browser.mjs::workbench`，範圍是 S00.1 的客服工作清單讀取與篩選。領域案例仍由原 owner 實作。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
+`UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。`UX5-UAT-DEV-3` 接回 UX5-UAT W01、W03 與 [UX5-AUDIT W01、W05](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4。`receipt.PROBES` 登錄 S00.1 的客服清單篩選及 S20.1 的母體與鎖樣兩個局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
 ## 離線檢查
 
@@ -11,6 +11,7 @@ export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
 python3 -m pytest -q tests/e2e/ux5_uat --tb=short
 python3 -m pytest -q qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py --tb=short
 node --check tests/e2e/ux5_uat/browser.mjs
+node --check tests/e2e/ux5_uat/audit.mjs
 ```
 
 [選案資料](../../../project/reviews/2026-12-15-ux5/) 由工具 SHA 固定。`receipt.ledger` 讀取 `flow-acceptance.json` 的 89 個 normal_case 和 199 個 exception_cases、`screen-acceptance.json` 的 60 個 screen_id，並用 `e2e-acceptance-plan.md` 標題與責任任務核對 `e2e-task-map.json` 的 7 組 journeys。每份收據保留全部 355 列。流程 ID 會展開正常與全部例外。重複、未知、空選案與來源漂移均拒絕。
@@ -41,10 +42,29 @@ $Product = $Tool
 python tests/e2e/ux5_uat/test_runner.py artifacts/ux5-edge --product-sha $Product --tool-sha $Tool --run-id edge-01 --channel msedge
 ```
 
-- `test_runner.py` 作為程式執行才會跑兩次 `run.py`。各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--all` 包含 S00.1，亦需授權環境。
+- `test_runner.py` 作為程式執行才會跑兩次 `run.py`。各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--negative` 只允許單選 S00.1。`--all` 在同一合成世界執行兩項探測，另 353 案仍會受阻。
 - `run.fixture` 載入產品版 UX4 `build_fixture("smoke")` 與 `apps/admin/tests/serve-workbench.py`。服務只監聽本輪的 127.0.0.1 動態埠。核對 test、synthetic、14 個模組、`/internal/platform/dev-identities`、`/internal/platform/world` 與 `synthetic_identities.SYNTHETIC_TENANT_ID`。合成 tenant 固定，每輪以 run ID 和程序隔離。無自訂產品 URL。
 - 以 `/admin/?as=service-agent#/work` 進入 `App.tsx` 的 Workbench。在 1280、1440、1600 × 900、zh-TW、Asia/Taipei 選「近期完成」並搜尋合成案件。比對畫面與客服身分 `GET /api/v1/work-items` 讀到的 12 個 support 原件。平台管理員只讀事件轉送數與 outbox 筆數，核對前後一致及頁面寫請求為零。未驗任何業務命令、真 provider 呼叫或持久化。
 - 正例必須退出 0 且三個寬度一致。負例在首個寬度取得同樣 12 筆後故意期待 13，必須退出 1、留下 FAIL 與 `completed-count`。雙例程式核對兩次收據、校驗器及 runner 退出碼，其他失敗原因均不能通過。缺瀏覽器或依賴會中止，沒有 DOM 替代。
+
+### S20.1 年度稽核計畫與抽樣
+
+限上述授權環境。單獨執行時用新的輸出目錄，同一完整提交為產品與工具版本。Windows 可見 Edge 留在原授權環境，另給唯一 run ID 和 `--channel msedge`。
+
+```bash
+python3 "$U/run.py" artifacts/ux5-audit --case S20.1 --channel chrome \
+  --product-sha "$TOOL" --tool-sha "$TOOL" --run-id audit-01
+```
+
+1. `run.AuditWorld` 沿用同輪工作台、`qa.test_ux_v4_audit.source_event` 建立的 M14 內控例外、合成 tenant 與授權讀頁。在測試實例替換上游來源，提供凍結的失敗與拒絕事件、來源證明和草案規則 `sha256-rank-v1`（種子 `synthetic-ux5`，取 3 筆）。只有可讀來源從 2 筆增到 3 筆。這是測試設定，正式 M14 證明介面和公司抽樣政策仍待接回。
+2. `audit.mjs::audit` 在 1280、1440、1600 × 900 各建立一份計畫，使用同一組來源。從 `/admin/?as=internal-auditor#/audit/evidence` 進「稽核計畫與改善」，主辦建立、`audit-reviewer` 核定、主辦選樣。核對 `POST /api/v1/audit/plans/{id}/samples` 的 409、`AUDIT_POPULATION_INSUFFICIENT`、可見補正提示與重讀版本 2 無樣本／封包。來源補齊後按「重新載入」，依序選成功、失敗、拒絕事件，核對版本 3–5，封存至版本 6。重讀計畫及每筆唯讀證據。所有計畫命令都由正式表單送出。
+3. `audit.json` 留存身分、步驟、HTTP 結果與原件讀回。`AuditService._view` 刻意隱藏鎖樣細節，結束時由同一測試程序從記憶體取出已提交的 `population`、`sample_lock`、樣本與封包，和獨立來源證明一起寫入 `audit-world.json`。不新增產品端點。`receipt.audit_plan` 逐寬核對範圍、核定時點、來源 v1／v2、清單雜湊、排名、快照、鎖樣版本及封包摘要。保留 `audit-gap-<width>.png`、`audit-locked-<width>.png`。操作失敗記錄階段並嘗試截取 `audit-failure-<width>.png`，繼續其餘寬度。缺證據、版本不符或未完成必要斷言均無法通過。
+4. 同 repo 的候選 CI 在 `ux5-uat` 使用同一 checkout，字型步驟成功後，即使 `pair` 失敗也會獨立執行 `audit`。run ID 為 `ci-<run_id>-<run_attempt>-audit`。執行器退出 0 後再以印出的雜湊執行校驗器。任一步非零都傳回 job。下方同一 Actions artifact 另收 `audit.exit`、`audit.log` 與 `audit/` 中已有的 JSON 和截圖。缺服務或啟動失敗可無截圖。下載後以 Actions 中的 SHA、run ID、收據雜湊及實際目錄重驗。
+
+```bash
+python3 "$U/receipt.py" artifacts/ux5-audit --case S20.1 --channel chrome \
+  --product-sha "$TOOL" --tool-sha "$TOOL" --run-id audit-01 --receipt-sha256 "$RECEIPT_SHA256"
+```
 
 ## 離線驗收據
 
@@ -57,11 +77,24 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 
 | 退出碼 | 意義 |
 |---|---|
-| 0 | 僅選定的工作台探測成功，結果 PARTIAL。加 `--require-full` 會拒絕局部結果並退出 2 |
+| 0 | 僅選定的局部探測成功，結果 PARTIAL。加 `--require-full` 會拒絕局部結果並退出 2 |
 | 1 | 瀏覽器已實跑且斷言或操作失敗，結果 FAIL |
 | 2 | 有 BLOCKED、缺依賴、無效證據或參數錯誤。無可信版本、選案或可用輸出目錄時直接拒絕，不寫收據 |
 
 `receipt.json` 保存來源與 fixture 雜湊、命令退出碼、逐列 SHA、run/tenant、test ID、入口、實跑與略過數、結果、原因與證據 SHA256。未接線列保留空 test ID 與入口。每個 test 跨寬度只算一次。`browser.json` 是去識別的操作與斷言紀錄，`work-<width>.png` 和 `effects-<width>.json` 是對應的截圖與副作用核對。保留整個輸出目錄和獨立的收據雜湊。校驗器重建每列並比對，不信任傳入總數。雜湊無法證明操作者或業務正確性，須獨審畫面。不得上傳含 headers 或憑證的原始網路紀錄。
+
+## UX5-UAT-DEV-3 驗證紀錄
+
+首次交付。開工基準 `84561a0df8bc2d6a5db201770eaf2c070e7fd797` 已用 `git merge-base --is-ancestor` 確認包含 #202 `1a76a03465e084ac821163e8a2211bd7ff3fa3ee` 及 #181 `d61a77fa3b96dbd8454e89f43dcf4987b7b55501`，均退出 0。下表 A 為 `ca452370ce2a0dafd1cdea1927492ea4477a7ee3` 啟動的產品相容性檢查，B 為 `432e0eacb98515210bcab3b2d4385e1bb17186f6` 工具檢查。Python 3.12.3、pytest 9.2.0、Node 22.23.5。pytest 均用上方環境、`python3 -m pytest -q -rs -p no:cacheprovider --tb=short`。各組零略過，有 Starlette TestClient 棄用提示。
+
+| 觸發情境／驗收 | 正式入口及實跑證據 | 結果與界線 |
+|---|---|---|
+| S20.1 選案 | 上方單案命令以基準為雙 SHA，run ID `supervisor-audit-map` | 修前重跑退出 2，`test_id=null`、0 執行，收據 SHA256 `996cf75382cfd960bc5c78eb8503b182d9d44f7fcc3b5336c0738751e159ad01`。B 限制 PATH 只供 Git，以 Python 絕對路徑重跑，已解析 `audit.mjs::audit` 和正式路由，因缺 Node 受阻，執行與驗證均退出 2，收據 SHA256 `ba827c64162aeb1e1c067125031b6520d28dee9dbde94bfde63b2d8e902e96c4` |
+| 母體拒絕、補來源與原件 | B `tests/e2e/ux5_uat`，含 [test_audit.py](test_audit.py) 的 `exercise`、`test_same_fixture_gap_recovery_and_stored_lock` | 98 passed，退出 0。禁 bind 的 TestClient 經正式 HTTP 命令驗 409、原版本未變、核定範圍及三筆原件封存。合成 UI 紀錄與 PNG 僅驗格式 |
+| 三寬、選案、略過與缺證 | B 同組 `test_refuse_invalid_audit_evidence`、`test_audit_cli_dispatch_and_recheck`、`test_all_requires_both_probes_bound_to_same_selection` | 跨 SHA、來源換版、混輪、缺斷言、錯樣、缺圖、跳過都拒絕。局部、失敗、受阻各退出 0、1、2。兩探測均成功的格式案例仍有 353 BLOCKED，全量拒絕 |
+| CI 與工作台相容 | B 同組 [test_ci_integration.py](test_ci_integration.py) 讀正式 YAML，執行 Bash、正負例驅動及缺 Node 的實際 CLI。上方兩個 Node 語法檢查 | 非零退出碼及上傳清單回歸通過，排除 headers 和網路原檔。JS 語法均退出 0。實機、實際上傳和截圖可讀性另由當輪 Actions 與獨審核對 |
+| 領域及共用回歸 | A `npm run build --prefix apps/admin`、`node --test --test-concurrency=2 --test-reporter=tap tests/modules/audit/*.test.mjs`、pytest `tests/modules/audit qa/test_ux_v4_audit.py` 和上方 FOUNDATION／UX4 組 | 建置退出 0，有大檔提示。DOM 179、Python 89、28 passed，各退出 0。B `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_public_repository.py`、`git diff --check origin/dev...HEAD` 各退出 0 |
+| 原卡與獨審 | 本卡 handoff、PR head、同版 Actions 與 GitHub bus 保留候選 SHA、Antigravity2 獨審與實際 merge SHA | VM 未啟服務、Chrome、Edge、PG 或外部 provider。無產品、API、事件、權限或 migration 變更。合併後兩張母卡仍須在整合 SHA 重驗全部範圍，含完整 S20.1、UC-20、Windows Edge 與外部驗收 |
 
 ## UX5-UAT-DEV-2 · W03 候選 CI
 

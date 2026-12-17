@@ -89,6 +89,7 @@ jobs:
           trap 'echo "$?" > "$RUNNER_TEMP/ux5/install.exit"' EXIT
           python3 -m pip install -r requirements-dev.txt -e apps/api
       - name: Provide Traditional Chinese glyphs for Chrome screenshots
+        id: fonts
         run: |
           set -euo pipefail
           trap 'echo "$?" > "$RUNNER_TEMP/ux5/fonts.exit"' EXIT
@@ -104,6 +105,18 @@ jobs:
           python3 tests/e2e/ux5_uat/test_runner.py "$out/pair" \
             --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA" --channel chrome \
             --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" | tee "$out/pair.log"
+      - name: Run and verify the S20.1 Chrome population and sample lock probe
+        id: audit
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/audit.exit"' EXIT
+          args=("$out/audit" --case S20.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-audit")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/audit.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/audit.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
       - name: Check UX5 runner and receipts offline
         id: offline
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -143,6 +156,11 @@ jobs:
             ${{ runner.temp }}/ux5/pair/*/browser.json
             ${{ runner.temp }}/ux5/pair/*/work-*.png
             ${{ runner.temp }}/ux5/pair/*/effects-*.json
+            ${{ runner.temp }}/ux5/audit.log
+            ${{ runner.temp }}/ux5/audit/receipt.json
+            ${{ runner.temp }}/ux5/audit/audit.json
+            ${{ runner.temp }}/ux5/audit/audit-world.json
+            ${{ runner.temp }}/ux5/audit/audit-*.png
   database-runtime-and-isolation:
     runs-on: ubuntu-latest
     services:
