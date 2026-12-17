@@ -91,23 +91,8 @@ def test_one_pending_sample_marks_only_its_own_group_partial_not_a_sibling_group
     assert (s04["observations"], s04["pending"]) == (1, 0)
 
 
-def test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_customer_groups():
-    """Pins a real backend-contract asymmetry: the economics() endpoint treats a missing cost
-    category as a global gap (state "unavailable", which AnalyticsWorkbench.tsx already hides
-    contribution/total/chain cost for), but the "service_cost_per_customer" metric's own per-chain
-    Sample rows (MockFacts.metric()) are built straight from whatever cost pieces currently exist
-    and never check category completeness, so its groups keep reporting state "complete" with a
-    lower, not a flagged-incomplete, number -- this asymmetry is unchanged here and would need
-    mock_facts.py/service.py to fix at the source.
-
-    AnalyticsWorkbench.tsx now resolves the user-visible symptom without touching the backend: it
-    cross-checks this same-snapshot economics() response's `allocations` list (which this test
-    confirms omits "labor") against the metric's TWD-unit groups, and masks a "complete" group's
-    number whenever a required cost category never got allocated (see `groupCompleteness()` and
-    the two "...masks those groups' numbers too" / "...does not mask..." cases in
-    ux5-snapshot-consistency.test.mjs). This test documents why that cross-check is necessary --
-    the metric()-level state alone cannot catch it -- not that the asymmetry itself is fixed.
-    """
+def test_missing_labor_cost_category_makes_service_cost_per_customer_unavailable():
+    """A summary-only reader must see the gap even without access to the financial statement."""
     from modules.analytics.mock_facts import START, MockFacts
     from modules.analytics.service import AnalyticsService
 
@@ -123,11 +108,14 @@ def test_missing_labor_cost_category_is_invisible_to_the_service_cost_per_custom
     economics = service.economics(principal, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
     assert economics["state"] == "unavailable" and "五類必要成本尚未完整歸集。" in economics["gaps"]
 
-    overview = service.view(principal, QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
+    agent = PERSONAS_BY_KEY["service-agent"].principal()
+    overview = service.view(agent, QUERY["period_start"], QUERY["period_end"], QUERY["mode"],
+                            economics["period"]["as_of"])
     metric = index(overview)["service_cost_per_customer"]
-    assert metric["state"] == "segmented", "the metric view has no gap of its own, so it still segments cleanly"
-    assert metric["groups"], "every chain must still report its own (silently lower) cost group"
-    assert all(group["state"] == "complete" for group in metric["groups"])
+    assert not overview["can_view_economics"] and not metric["can_drill"]
+    assert metric["state"] == "unavailable"
+    assert metric["gaps"] == economics["gaps"]
+    assert metric["value"] is None and metric["groups"] == []
 
 
 def workbench_fixtures():
