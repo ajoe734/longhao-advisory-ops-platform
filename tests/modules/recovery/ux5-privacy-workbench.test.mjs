@@ -1,5 +1,9 @@
 // Build apps/admin first. Run the shipped App and its actual identity switcher.
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
@@ -76,4 +80,329 @@ test("UI-34 opens S21.3 and returns to the filtered three-domain queue without p
   assert.equal(find(".recovery-filters select").value, "delivery");
   assert.equal(window.document.activeElement, button("個資請求"));
   assert.deepEqual(requests, []);
+});
+
+// Reuse DEV-4 synthetic ports and DEV-5 TestClient without opening a socket.
+// Each scenario gets a new store. "shared" uses the untouched shared App instead.
+const bridge = spawn("python3", ["-u", "-c", String.raw`
+import json, sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import UUID, uuid4
+from fastapi.testclient import TestClient
+from longhao_platform.app import PlatformRuntime
+from longhao_platform.contracts import EventCatalog, PlatformConfig
+from longhao_platform.http import create_app
+from test_ux5_privacy_http import Http, Scenario, catalog
+
+config = PlatformConfig(environment="test")
+with TemporaryDirectory() as tmp:
+    proposed = catalog.__wrapped__(Path(tmp))
+    for line in sys.stdin:
+        args = json.loads(line)
+        if "start" in args:
+            kind = args["start"]
+            if kind == "shared":
+                client = TestClient(create_app(PlatformRuntime.bootstrap(config)))
+                uid = uuid4()
+            else:
+                s = Scenario(EventCatalog.load(config.event_registry_path) if kind == "official" else proposed)
+                h = Http(s)
+                h.auth._principals["token-both"] = s.actor("compliance_reviewer", "compliance_supervisor")
+                client, uid = h.client, s.uid
+                if kind == "incomplete":
+                    s.change(verified_subject_id=None, scope_evidence=None)
+                if kind == "review":
+                    h.act("owner", "receive")
+                    h.act("maker", "assess")
+                if kind in ("approved", "reply"):
+                    h.approve()
+                if kind == "reply":
+                    h.act("owner", "process")
+                    h.lookup(h.operations()[0])
+            result = str(uid)
+        elif "request" in args:
+            r = args["request"]
+            headers = {"Authorization": "token-" + r["actor"]}
+            if r["method"] == "POST":
+                headers.update({"Content-Type": "application/json", "If-Match": r["etag"], "Idempotency-Key": r["key"]})
+            response = client.request(r["method"], r["url"], content=r.get("body"), headers=headers)
+            result = {"status": response.status_code, "data": response.json(), "headers": dict(response.headers)}
+        elif "observation" in args:
+            op = h.operations()[-1]
+            status = args["observation"]
+            s.observation(op, "confirmed" if status == "mismatch" else status)
+            if status == "mismatch":
+                from dataclasses import replace
+                key = UUID(op["operation_id"])
+                s.source.receipts[key] = replace(s.source.receipts[key], operation_id=uuid4())
+            result = op["operation_id"]
+        else:
+            if args.get("correct"):
+                s.change(verified_subject_id=s.source.original.subject_id, scope_evidence=uuid4())
+            if args.get("drift"):
+                s.change(reply_sha256="a"*64)
+            if args.get("reassess"):
+                h.act("maker", "assess")
+            if args.get("revoke"):
+                s.source.granted.clear()
+            result = {"version": h.version(), "events": len(s.store.outbox()), "audits": len(s.store.audits()),
+                      "operations": s.record().state["operations"] if s.record() else [],
+                      "lookups": [str(call[-1]) for call in s.source.calls]}
+        print(json.dumps(result))
+`], {
+  cwd: fileURLToPath(new URL("../../../", import.meta.url)), stdio: ["pipe", "pipe", "inherit"],
+  env: { ...process.env, PYTHONPATH: ".:apps/api/src:tests/modules/recovery", LONGHAO_DECISION_SQLITE_PATH: ":memory:" },
+});
+const lines = createInterface({ input: bridge.stdout })[Symbol.asyncIterator]();
+test.after(async () => {
+  const exit = once(bridge, "close");
+  bridge.stdin.end();
+  assert.equal((await exit)[0], 0);
+});
+async function fixture(args = {}) {
+  bridge.stdin.write(JSON.stringify(args) + "\n");
+  const { value, done } = await lines.next();
+  assert.ok(!done, "TestClient ended unexpectedly");
+  return JSON.parse(value);
+}
+
+async function scenario(t, start, who = "owner") {
+  const id = await fixture({ start });
+  const posts = [];
+  const transport = {
+    // This one optional capability projection is synthetic. Neither the real
+    // shared App nor the unmodified DEV-5 GET currently supplies it.
+    actions: undefined,
+    after: (_request, response) => response,
+  };
+  const app = await mount(t, who, async request => {
+    if (request.method === "POST") posts.push(request);
+    const { status, data, headers } = await fixture({ request });
+    if (status === 200 && request.method === "GET" && transport.actions) data.allowed_actions = transport.actions;
+    return transport.after(request, Response.json(data, { status, headers }));
+  });
+  const { find, button, text } = app;
+  const enter = async () => {
+    await until(() => button("個資請求"));
+    button("個資請求").click();
+    await until(() => find("#privacy-id"));
+  };
+  await enter();
+  const type = (value = id) => change(find("#privacy-id"), value);
+  const click = async name => {
+    await until(() => button(name) && !button(name).disabled);
+    button(name).click();
+  };
+  const query = async () => {
+    type();
+    await click("查詢個資原案");
+    await until(() => !find("#privacy-id")?.disabled && find("#privacy-detail, .workbench [role=alert]"));
+  };
+  const switchTo = async key => {
+    change(find(".identity select"), key);
+    await until(() => find("#recovery-queue"));
+    await enter();
+  };
+  const detail = async title => until(() => find("#privacy-detail")?.textContent.includes(title));
+  const alert = async message => until(() => text().includes(message) && find(".workbench [role=alert]"));
+  return { ...app, id, type, enter, click, query, switchTo, detail, alert, posts, transport };
+}
+
+test("shared App has no privacy route, shows blocked instead of an empty or successful case", async t => {
+  const ui = await scenario(t, "shared");
+  ui.type("invalid");
+  await ui.click("查詢個資原案");
+  await ui.alert("請輸入原案的完整 UUID");
+  assert.equal(ui.requests.length, 0);
+  await ui.query();
+  await ui.alert("路由尚未接線");
+  assert.equal(ui.requests[0].url, prefix + ui.id);
+  assert.equal(ui.posts.length, 0);
+  assert.ok(!ui.button("受理原案") && !ui.find("#privacy-detail"));
+});
+
+test("DEV-5 + official registry rejects receive and rolls back with no success or retry", async t => {
+  const ui = await scenario(t, "official");
+  ui.type();
+  await ui.click("受理原案");
+  await ui.alert("事件契約尚未登錄");
+  assert.equal(ui.posts.length, 1);
+  assert.ok(!ui.find("#privacy-detail") && !ui.find("[data-state=unknown]"));
+  assert.deepEqual(await fixture(), { version: 0, audits: 0, events: 0, operations: [], lookups: [] });
+});
+
+test("raw DEV-5 intake preserves received time and blocks action without scoped server capabilities", async t => {
+  const ui = await scenario(t, "incomplete");
+  ui.type();
+  ui.window.confirm = () => false;
+  await ui.click("受理原案");
+  assert.equal(ui.requests.length, 0);
+  ui.window.confirm = () => true;
+  await ui.click("受理原案");
+  await ui.detail("待補正");
+  await ui.alert("伺服器未提供個案操作權限");
+  assert.match(ui.text(), /本人驗證、請求範圍/);
+  assert.ok(!ui.button("重查補正資料") && !ui.button("提交安全回覆"));
+  assert.equal(ui.posts[0].url, prefix + ui.id + "/actions");
+  assert.equal(ui.posts[0].etag, '"0"');
+  assert.deepEqual(JSON.parse(ui.posts[0].body), { action: "receive" });
+  assert.match(ui.posts[0].key, /^[A-Za-z0-9._:-]{8,128}$/);
+  assert.equal((await fixture()).version, 1);
+});
+
+test("proposal capabilities · supplement, same-person rejection, independent approval and original receipt mismatch", async t => {
+  const ui = await scenario(t, "incomplete");
+  ui.transport.actions = ["refresh"];
+  ui.type();
+  await ui.click("受理原案");
+  await ui.detail("待補正");
+  const received = ui.find(".work-item dd:nth-of-type(1)")?.closest("dl").querySelectorAll("dd")[1].textContent;
+  await fixture({ correct: true });
+  ui.transport.actions = ["assess"];
+  await ui.click("重查補正資料");
+  await ui.detail("待評估");
+  assert.ok(ui.text().includes(received));
+  assert.ok(!ui.button("送核處置或回覆"), "operator must not acquire reviewer capability");
+  await ui.switchTo("both");
+  await ui.query();
+  ui.transport.actions = ["approve"];
+  await ui.click("送核處置或回覆");
+  await ui.detail("待異人核決");
+  const digest = ui.find(".work-item details dd").textContent;
+  await ui.click("核准本版方案");
+  await ui.alert("不得核准自己的方案");
+  assert.ok(!ui.text().includes(digest) && !ui.text().includes(ui.id));
+  assert.equal(ui.find("#privacy-id").value, "");
+  assert.equal((await fixture()).version, 3);
+  await ui.switchTo("checker");
+  await ui.query();
+  await ui.click("核准本版方案");
+  await ui.detail("已核准");
+  assert.deepEqual(JSON.parse(ui.posts.at(-1).body), { action: "approve", revision: 1, digest });
+  assert.equal(ui.posts.at(-1).etag, '"3"');
+  assert.deepEqual(ui.posts.map(p => p.actor), ["owner", "owner", "both", "both", "checker"]);
+  await ui.switchTo("owner");
+  ui.transport.actions = ["process"];
+  await ui.query();
+  ui.transport.actions = ["lookup"];
+  await ui.click("提交核准處置");
+  await ui.detail("處置回執待查");
+  const op = await fixture({ observation: "mismatch" });
+  await ui.click("查原操作回執 · " + op);
+  await ui.alert("回執不符");
+  assert.ok(!ui.button("提交安全回覆"));
+  const effects = await fixture();
+  assert.equal(effects.version, 5);
+  assert.deepEqual(effects.lookups, [op]);
+  assert.deepEqual(effects.operations[0].observations, []);
+  await fixture({ observation: "confirmed" });
+  await ui.query();
+  ui.transport.actions = ["reply"];
+  await ui.click("查原操作回執 · " + op);
+  await ui.detail("待安全回覆");
+  assert.deepEqual(JSON.parse(ui.posts.at(-1).body), { action: "lookup", operation_id: op });
+  assert.equal((await fixture()).events, 6);
+});
+
+for (const change of ["drift", "reassess"]) {
+  test("proposal capabilities · 412 " + change + " requires comparison and a fresh target", async t => {
+    const ui = await scenario(t, "review", "checker");
+    ui.transport.actions = ["approve"];
+    await ui.query();
+    const before = ui.find(".work-item details dd").textContent;
+    await fixture({ [change]: true });
+    await ui.click("核准本版方案");
+    await ui.click("比較差異");
+    assert.ok(!ui.button("核准本版方案"));
+    if (change === "drift") {
+      await ui.alert("來源已變更");
+      assert.ok(!ui.button("確認使用新版"));
+      await fixture({ reassess: true });
+      await ui.query();
+      await ui.click("比較差異");
+    }
+    await until(() => ui.find("[data-state=changed]")?.textContent.includes(before));
+    const current = ui.find(".work-item details dd").textContent;
+    assert.notEqual(current, before);
+    assert.ok(ui.find("[data-state=changed]").textContent.includes(current));
+    await ui.click("確認使用新版");
+    assert.equal(ui.posts.length, 1);
+    await ui.click("核准本版方案");
+    await ui.detail("已核准");
+    assert.equal(ui.posts[1].etag, '"3"');
+    assert.notEqual(ui.posts[1].key, ui.posts[0].key);
+    assert.deepEqual(JSON.parse(ui.posts[1].body), { action: "approve", revision: 2, digest: current });
+  });
+}
+
+for (const [start, action, label] of [["approved", "process", "提交核准處置"], ["reply", "reply", "提交安全回覆"]]) {
+  test("dropped " + action + " · explicit same-key replay after newer GET, no duplicate work", async t => {
+    const ui = await scenario(t, start);
+    ui.transport.actions = [action];
+    await ui.query();
+    const posted = Promise.withResolvers();
+    ui.transport.after = async (_request, response) => {
+      assert.equal(response.status, 200);
+      await posted.promise;
+      throw new TypeError("lost response");
+    };
+    const send = ui.button(label);
+    send.click();
+    send.click();
+    await until(() => ui.find("[data-state=pending]"));
+    assert.equal(ui.posts.length, 1);
+    posted.resolve();
+    await until(() => ui.find("[data-state=unknown]"));
+    const original = ui.posts[0];
+    assert.equal(original.etag, action === "reply" ? '"5"' : '"3"');
+    assert.deepEqual(JSON.parse(original.body), { action });
+    const before = await fixture();
+    ui.transport.after = (_request, response) => response;
+    ui.transport.actions = ["lookup"];
+    await ui.click("返回恢復清單");
+    await ui.enter();
+    await ui.click("查詢待核對原筆 1");
+    await until(() => ui.button("以原鍵核對操作回執"));
+    assert.ok(ui.text().includes(original.key));
+    assert.ok(!ui.button(label));
+    assert.equal(ui.posts.length, 1);
+    const replay = ui.button("以原鍵核對操作回執");
+    replay.click();
+    replay.click();
+    await until(() => ui.text().includes("已核對原命令回執"));
+    assert.deepEqual(ui.posts, [original, original]);
+    assert.deepEqual(await fixture(), before);
+    assert.equal(before.operations.filter(o => o.kind === (action === "reply" ? "secure_reply" : "prepare_access")).length, 1);
+    assert.ok(!ui.find("[data-state=unknown]"));
+    assert.ok(!ui.window.localStorage.getItem(original.key));
+    assert.equal(ui.window.sessionStorage.length, 0);
+  });
+}
+
+test("provider unknown → sent → delivered uses only the original secure reply, never dispatches another", async t => {
+  const ui = await scenario(t, "reply");
+  ui.transport.actions = ["reply"];
+  await ui.query();
+  ui.transport.actions = ["lookup", "reply", "process"];
+  await ui.click("提交安全回覆");
+  await ui.detail("回覆回執待查");
+  const op = (await fixture()).operations.at(-1).operation_id;
+  await ui.click("查原操作回執 · " + op);
+  await until(() => ui.text().includes("安全回覆 · 結果未知"));
+  assert.ok(!ui.button("提交安全回覆") && !ui.button("提交核准處置"));
+  await fixture({ observation: "sent" });
+  await ui.click("查原操作回執 · " + op);
+  await until(() => ui.text().includes("已寄送，尚未送達"));
+  assert.ok(!ui.text().includes("安全回覆已送達"));
+  await fixture({ observation: "delivered" });
+  await ui.click("查原操作回執 · " + op);
+  await ui.detail("安全回覆已送達");
+  assert.deepEqual(ui.posts.map(p => JSON.parse(p.body)), [
+    { action: "reply" }, ...Array(3).fill({ action: "lookup", operation_id: op }),
+  ]);
+  const after = await fixture();
+  assert.deepEqual(after.lookups, [after.operations[0].operation_id, op, op, op]);
+  assert.equal(after.operations.length, 2);
+  assert.ok(!ui.button("查原操作回執 · " + op));
 });
