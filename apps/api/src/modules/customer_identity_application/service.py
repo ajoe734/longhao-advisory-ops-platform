@@ -47,6 +47,7 @@ _SHA_RE = re.compile(r"^[a-f0-9]{64}$")
 _PROVIDERS = {"legendflow", "line", "email", "phone"}
 _INTENTS = {"new", "renewal", "upgrade", "reactivation"}
 _REGISTRATION_SUBMISSION_STATES = {"unsubmitted", "submitted", "sync_failed"}
+_REGISTRATION_STATES = {"unsubmitted", "sync_failed", "attachment_unreadable", "data_inconsistent", "validated"}
 _REGISTRATION_ATTACHMENT_MEDIA_TYPES = {"application/pdf", "application/json", "text/plain", "image/jpeg", "image/png"}
 _REGISTRATION_CONSENT_PURPOSES = {"privacy", "electronic_signing", "suitability_declaration"}
 _CUSTOMER_360_SOURCE_ROLES = {
@@ -885,6 +886,101 @@ class CustomerIdentityApplicationService:
 
         return self._run_command(context, "receive_legendflow_registration", idempotency_key, body, correlation_id, mutate)
 
+    def list_legendflow_registrations(
+        self,
+        context: ActorContext,
+        *,
+        state_filter: str | None = None,
+        customer_id: str | None = None,
+        has_open_correction: bool | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+        correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """List latest source receipts. No source state implies a human review.
+
+        A continuation must see the same ordered versions and visible correction
+        flags as page one. On conflict discard the earlier pages and start over.
+        """
+        self._authorize_registration_reader(context)
+        operator = self._staff(context, {"cms_operator"})
+        if has_open_correction is not None and not operator:
+            raise ForbiddenError("only registration operators can filter on corrections")
+        if has_open_correction is not None and not isinstance(has_open_correction, bool):
+            raise ValidationError("expected a boolean", field_name="has_open_correction")
+        if state_filter is not None and (not isinstance(state_filter, str) or state_filter not in _REGISTRATION_STATES):
+            raise ValidationError("state filter is not supported", field_name="state")
+        if customer_id is not None:
+            customer_id = require_uuid(customer_id, "customer_id")
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValidationError("limit must be between 1 and 200", field_name="limit")
+        correlation_id = self._correlation(correlation_id)
+
+        scope = (
+            context.tenant_id, context.actor_id, context.purpose, operator,
+            state_filter, customer_id, has_open_correction, "created_at,id",
+        )
+
+        def sign(part: str, value: Any) -> str:
+            return self._hmac(f"m01.registration-list.v1:{part}:" + canonical_hash((scope, value)))
+
+        offset = 0
+        as_of = None
+        expected_snapshot = None
+        if cursor is not None:
+            if not isinstance(cursor, str) or len(cursor) > 1024 or not cursor.isascii():
+                raise ValidationError("invalid registration cursor", field_name="cursor")
+            position, _, signature = cursor.rpartition("~")
+            if not hmac.compare_digest(signature, sign("cursor", position)):
+                raise ValidationError("invalid registration cursor", field_name="cursor")
+            as_of, start, expected_snapshot = position.split("~")
+            offset = int(start)
+
+        def query(store: StoreState) -> ServiceResponse:
+            snapshot_at = as_of or wire_time(self._clock())
+            rows: list[tuple[LegendFlowRegistration, bool | None]] = []
+            for (tenant, registration_id), version in store.registration_latest_versions.items():
+                if tenant != context.tenant_id:
+                    continue
+                row = store.registrations.get((tenant, registration_id, version))
+                if (
+                    row is None or row.tenant_id != tenant or row.id != registration_id
+                    or row.event_version != version or row.version != version
+                ):
+                    raise DependencyUnavailableError("latest registration version is unavailable")
+                if state_filter is not None and row.status != state_filter:
+                    continue
+                if customer_id is not None and row.customer_id != customer_id:
+                    continue
+                pending = bool(store.open_corrections(row)) if operator else None
+                if has_open_correction is None or pending == has_open_correction:
+                    rows.append((row, pending))
+
+            rows.sort(key=lambda pair: (pair[0].created_at, pair[0].id))
+            end = offset + limit
+            next_cursor = None
+            if expected_snapshot is not None or end < len(rows):
+                # Receipts are append-only. An open correction can change the
+                # operator's view even when the receipt version hasn't changed.
+                versions = [(row.id, row.version, pending) for row, pending in rows]
+                snapshot = sign("snapshot", versions)
+                if expected_snapshot is not None and not hmac.compare_digest(snapshot, expected_snapshot):
+                    raise ConflictError(
+                        "registration list changed, restart from the first page", code="registration_list_changed",
+                    )
+                if end < len(rows):
+                    position = f"{snapshot_at}~{end}~{snapshot}"
+                    next_cursor = f"{position}~{sign('cursor', position)}"
+
+            items = [self._registration_summary(row, pending) for row, pending in rows[offset:end]]
+            self._audit(
+                store, context, "list_legendflow_registrations", "legendflow_registration",
+                None, None, correlation_id, "succeeded",
+            )
+            return ServiceResponse({"items": items, "next_cursor": next_cursor, "as_of": snapshot_at})
+
+        return self.repository.atomic(query)
+
     def get_legendflow_registration(
         self, context: ActorContext, registration_id: str, *,
         correlation_id: str | None = None, include_open_corrections: bool = False,
@@ -1692,6 +1788,18 @@ class CustomerIdentityApplicationService:
         if case.status == "proposed" and self._staff(context, {"cms_supervisor"}) and case.proposer_id != context.actor_id:
             return ["decide_customer_merge"]
         return []
+
+    @staticmethod
+    def _registration_summary(row: LegendFlowRegistration, has_open_correction: bool | None) -> dict[str, Any]:
+        item = {
+            "id": row.id, "customer_id": row.customer_id, "version": row.version,
+            "event_id": row.event_id, "event_version": row.event_version, "answers_version": row.answers_version,
+            "submission_state": row.submission_state, "state": row.status,
+            "occurred_at": wire_time(row.occurred_at), "created_at": wire_time(row.created_at),
+        }
+        if has_open_correction is not None:
+            item["has_open_correction"] = has_open_correction
+        return item
 
     def _registration_actions(self, registration: LegendFlowRegistration, context: ActorContext) -> list[str]:
         if registration.status != "unsubmitted" and self._staff(context, {"cms_operator"}):
