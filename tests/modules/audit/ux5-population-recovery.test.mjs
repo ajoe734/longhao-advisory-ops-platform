@@ -90,7 +90,7 @@ function mount(t) {
   const app = createRoot(document.querySelector("main"));
   const calls = [];
   const commands = [];
-  const api = new AuditApi((url, init) => {
+  const transport = (url, init) => {
     if (init.method === "POST") commands.push([url, init.headers["If-Match"], JSON.parse(init.body)]);
     const { promise, resolve, reject } = Promise.withResolvers();
     calls.push({
@@ -99,7 +99,8 @@ function mount(t) {
       fail: () => act(async () => reject(new Error("回應遺失"))),
     });
     return promise;
-  });
+  };
+  const api = new AuditApi(transport);
   const take = (method, ...paths) => {
     assert.deepEqual(calls.map(({ url, init }) => [init.method ?? "GET", url]),
       paths.map(path => [method, "/api/v1/audit" + path]));
@@ -121,13 +122,14 @@ function mount(t) {
   const detail = current => act(async () => app.render(createElement(PlanDetail, {
     api, plan: current, owners: [], onSave: () => assert.fail("unexpected save"),
   })));
-  const open = async (current = plan) => {
-    await act(async () => app.render(createElement(AuditWorkbench, { api })));
+  const open = async (current = plan, reader = api) => {
+    await act(async () => app.render(createElement(AuditWorkbench, { api: reader })));
     await get("/workspace").reply(workspace(current));
     await click(current.title + " · 專案 · 取證中");
-    await get(base).reply(current);
+    await get("/plans/" + current.id).reply(current);
   };
-  return { get, post, detail, open, commands, reads: (...paths) => take("GET", ...paths) };
+  const switchReader = current => open(current, new AuditApi(transport));
+  return { get, post, detail, open, switchReader, commands, reads: (...paths) => take("GET", ...paths) };
 }
 
 async function choose(client) {
@@ -140,11 +142,10 @@ async function choose(client) {
   });
 }
 
-async function seal(client) {
-  const note = sealed.evidence_pack.note;
+async function seal(client, target = ready, note = sealed.evidence_pack.note) {
   input("note").value = note;
   await click(sealLabel);
-  return client.post(base + "/evidence-pack", ready.version, { note });
+  return client.post("/plans/" + target.id + "/evidence-pack", target.version, { note });
 }
 
 async function reload(client, current) {
@@ -227,6 +228,8 @@ for (const [code, reason, action = "sample", status = 409] of [
   ["AUDIT_EVIDENCE_PACK_CAPACITY", /樣本上限/],
   ["AUDIT_SAMPLE_EXISTS", /已選樣/],
   ["AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE", /核定範圍/, "sample", 404],
+  ["AUDIT_SCOPE_APPROVAL_REQUIRED", /指定複查員核定範圍/],
+  ["AUDIT_STATE_CONFLICT", /狀態不允許/],
   ["AUDIT_POPULATION_UNVERIFIED", /母體尚未核實/, "seal"],
   ["AUDIT_POPULATION_CHANGED", /母體來源.*變更/, "seal"],
   ["AUDIT_SAMPLE_CHANGED", /樣本.*原始證據不符/, "seal"],
@@ -292,6 +295,7 @@ for (const [status, code, message] of [
   [403, "AUTHORIZATION_DENIED", /權限/],
   [409, "AUDIT_POPULATION_INVALID_PAGE", /來源頁/],
   [503, "AUDIT_EVIDENCE_UNAVAILABLE", /暫時無法/],
+  [503, "AUDIT_PROVIDER_UNAVAILABLE", /稽核服務暫時無法/],
 ]) {
   test(`source page ${status} ${code} removes choices and retries only the failed GET`, async t => {
     const client = mount(t);
@@ -366,7 +370,7 @@ for (const action of ["sample", "seal"]) {
       await read(client);
       const original = await submit(client);
       await original.fail();
-      assert.ok(alert());
+      assert.match(alert(), /結果未知.*重新載入/);
       noReceipt();
       assert.equal(input(sampling ? "reason" : "note").value, sampling ? sample.selection_reason : sealed.evidence_pack.note);
       client.reads();
@@ -375,16 +379,13 @@ for (const action of ["sample", "seal"]) {
         await read(client);
       }
       assert.equal(client.commands.length, 1);
-      if (recheck) {
-        if (sampling) {
-          input("source").value = sample.source.id;
-          input("reason").value = sample.selection_reason;
-          input("minutes").value = String(sample.collection_minutes);
-        } else input("note").value = sealed.evidence_pack.note;
+      let retry;
+      if (recheck) retry = await submit(client);
+      else {
+        await click(label);
+        retry = client.post(sampling ? base + "/samples" : base + "/evidence-pack",
+          current.version, JSON.parse(original.init.body));
       }
-      await click(label);
-      const retry = client.post(sampling ? base + "/samples" : base + "/evidence-pack",
-        current.version, JSON.parse(original.init.body));
       assert.deepEqual(retry.init.headers, original.init.headers);
       assert.equal(retry.init.body, original.init.body);
       await retry.reply({ code: "AUDIT_POPULATION_CHANGED" }, 409);
@@ -393,3 +394,65 @@ for (const action of ["sample", "seal"]) {
     });
   }
 }
+
+for (const change of ["reader", "plan", "version", "body", "confirmed rejection"]) {
+  test(`a new seal attempt does not inherit the old key after a change of ${change}`, async t => {
+    const client = mount(t);
+    await client.open(ready);
+    const first = await seal(client);
+    if (change === "confirmed rejection") await first.reply({ code: "AUDIT_SELECTION_INCOMPLETE" }, 409);
+    else await first.fail();
+    const target = change === "version" ? { ...ready, version: 4 } :
+      change === "plan" ? { ...ready, id: id(6), title: "合成乙案" } : ready;
+    if (change === "reader") await client.switchReader(target);
+    else if (change === "plan") {
+      await click("重新載入");
+      const [list, detail] = client.reads("/workspace", base);
+      await list.reply(workspace(target));
+      await detail.reply(ready);
+      await click(target.title + " · 專案 · 取證中");
+      await client.get("/plans/" + target.id).reply(target);
+    } else await reload(client, target);
+    assert.equal(input("note").value, "");
+    const next = await seal(client, target, change === "body" ? "調整證據說明" : sealed.evidence_pack.note);
+    assert.notEqual(next.init.headers["Idempotency-Key"], first.init.headers["Idempotency-Key"]);
+    await next.reply({ code: "AUDIT_SAMPLE_CHANGED" }, 409);
+    assert.equal(client.commands.length, 2);
+    noReceipt();
+  });
+}
+
+test("a late seal response cannot clear the current unconfirmed attempt or announce success", async t => {
+  const client = mount(t);
+  await client.open(ready);
+  const old = await seal(client);
+  await reload(client, ready);
+  const note = "重新核對";
+  const current = await seal(client, ready, note);
+  await current.fail();
+  await old.reply(sealed);
+  assert.match(alert(), /結果未知/);
+  assert.equal(input("note").value, note);
+  noReceipt();
+  await reload(client, ready);
+  const retry = await seal(client, ready, note);
+  assert.deepEqual(retry.init.headers, current.init.headers);
+  assert.equal(retry.init.body, current.init.body);
+  await retry.reply({ code: "STALE_AGGREGATE_VERSION" }, 412);
+  await reload(client, sealed);
+  assert.ok(text().includes(sealed.evidence_pack.sha256));
+  assert.equal(client.commands.length, 3);
+});
+
+test("a lost sample response followed by a confirmed new version only reads the original", async t => {
+  const client = mount(t);
+  await client.open();
+  await client.get(sources).reply(page([sample.source]));
+  await (await choose(client)).fail();
+  await reload(client, ready);
+  assert.match(text(), /計畫版本 3/);
+  assert.ok(text().includes(sample.source_sha256));
+  assert.equal(input("source"), null);
+  assert.equal(client.commands.length, 1);
+  noReceipt();
+});
