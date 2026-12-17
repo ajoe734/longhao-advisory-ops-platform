@@ -278,3 +278,113 @@ def test_rebuild_original_evidence_after_repricing_and_added_fulfillment(service
     finance.version = 1
     with pytest.raises(ConflictError):
         service.get_service_costs(reader, case_id)
+
+
+def test_replay_of_original_command_does_not_add_time_or_cost(service, agent, reader):
+    work = record(service, agent, at=RATE.valid_from)
+    original = service.get_service_costs(reader, work["case_id"]).data
+    body = {key: work[key] for key in ("occurred_at", "minutes_spent", "outcome", "outcome_summary")}
+    key = f"work-{work['contract_service_id']}"
+    replay = service.record_service_fulfillment(
+        agent, work["case_id"], body, expected_version=1, idempotency_key=key,
+    )
+    assert replay.idempotency_replayed and replay.data == work
+    with pytest.raises(ConflictError):
+        service.record_service_fulfillment(
+            agent, work["case_id"], {**body, "minutes_spent": 70}, expected_version=1, idempotency_key=key,
+        )
+    assert service.get_service_costs(reader, work["case_id"]).data == original
+    state = service.repository.snapshot()
+    events = [event for event in state.outbox.values() if event.event_type == "support.service_fulfilled"]
+    assert len(state.fulfillments) == len(events) == 1
+    assert events[0].aggregate_version == original["items"][0]["version"]
+    assert set(events[0].payload) == {"fulfillment_id", "case_id", "contract_service_id", "minutes_spent", "outcome"}
+    assert service.list_service_fulfillments(agent, work["case_id"]).data["items"] == [work]
+    assert "version" not in work and "rate" not in work and "cost" not in work
+
+
+def test_current_and_historical_reads_reauthorize_before_lookup(service, agent, supervisor, reader):
+    row = record(service, agent, at=RATE.valid_from)
+    case_id = row["case_id"]
+    other = record(service, agent, CUSTOMER_ID_TWO, at=RATE.valid_from)
+    revision = service.get_service_costs(reader, case_id).data["revision"]
+    for denied in (
+        supervisor, replace(agent, scopes=reader.scopes), replace(reader, roles=frozenset({"finance_operator"})),
+        replace(reader, roles=frozenset({"platform_admin"})), replace(reader, roles=frozenset({"analyst"})),
+        replace(reader, principal_type="service"), replace(reader, principal_type="customer", customer_id=CUSTOMER_ID),
+    ):
+        for requested in (None, revision):
+            with pytest.raises(ForbiddenError):
+                service.get_service_costs(denied, case_id, revision=requested)
+    for requested in (None, revision):
+        with pytest.raises(NotFoundError):
+            service.get_service_costs(replace(reader, tenant_id=OTHER_TENANT), case_id, revision=requested)
+    with pytest.raises(NotFoundError):
+        service.get_service_costs(reader, other["case_id"], revision=revision)
+    with pytest.raises(NotFoundError):
+        service.get_service_costs(reader, case_id, revision="0" * 64)
+    assert len(service.finance_costs.calls) == 1
+    audit = service.repository.snapshot().audit_events
+    assert audit[-1].result == "rejected" and audit[-1].aggregate_id is None
+    assert "78.75" not in repr(audit)
+
+
+def test_tenant_and_target_echo_required_and_foreign_member_cannot_dilute_denominator(service, reader, agent):
+    local = record(service, agent, at=RATE.valid_from)
+    foreign = record(service, replace(agent, tenant_id=OTHER_TENANT), at=RATE.valid_from)
+    finance = service.finance_costs
+    finance.activities = (activity(local, foreign),)
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, local["case_id"])
+    finance.activities = ()
+    lookup = finance.lookup
+    finance.lookup = lambda *args: replace(lookup(*args), tenant_id=OTHER_TENANT)
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, local["case_id"])
+    finance.lookup = lambda tenant, refs: replace(lookup(tenant, refs), targets=(replace(refs[0], version=2),))
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, local["case_id"])
+    finance.lookup = lookup
+    assert service.get_service_costs(reader, local["case_id"]).data["total"] == "78.75"
+    finance.rates = (replace(RATE, per_minute=Decimal(1)),)
+    assert service.get_service_costs(replace(reader, tenant_id=OTHER_TENANT), foreign["case_id"]).data["total"] == "35"
+
+
+def test_offline_retry_and_authoritative_absence_do_not_fall_back_to_cached_costs(service, reader, agent):
+    row = record(service, agent, at=RATE.valid_from)
+    finance = service.finance_costs
+    case_id = row["case_id"]
+    service.finance_costs = None
+    with pytest.raises(DependencyUnavailableError):
+        service.get_service_costs(reader, case_id)
+    service.finance_costs = finance
+    finance.offline = True
+    with pytest.raises(DependencyUnavailableError) as outage:
+        service.get_service_costs(reader, case_id)
+    assert outage.value.status == 503 and outage.value.retryable
+    finance.offline = False
+    result = service.get_service_costs(reader, case_id).data
+    assert result["total"] == "78.75" and finance.calls[0] == finance.calls[1]
+    lookup = finance.lookup
+    finance.lookup = lambda *args: None
+    missing = service.get_service_costs(reader, case_id).data
+    assert missing["total"] is None and missing["status"] == "unknown"
+    finance.lookup = lookup
+    assert service.get_service_costs(reader, case_id).data == result
+    assert len(service.repository.snapshot().fulfillments) == 1
+
+
+def test_no_work_or_partial_evidence_never_returns_a_zero_total(service, reader, agent):
+    empty = create_case(service, agent, "empty-work-list").data
+    result = service.get_service_costs(reader, empty["id"]).data
+    assert result["total"] is None and result["gaps"] == ["no_fulfillment"]
+    assert not service.finance_costs.calls
+    row = record(service, agent, at=RATE.valid_from)
+    service.record_service_fulfillment(
+        agent, row["case_id"], {"occurred_at": wire_time(NOW), "minutes_spent": 13,
+                              "outcome": "review_completed", "outcome_summary": "uncosted work"},
+        expected_version=2, idempotency_key="partial-rate",
+    )
+    data = service.get_service_costs(reader, row["case_id"]).data
+    assert data["total"] is None and data["status"] == "unknown"
+    assert {item["labor"] for item in data["items"]} == {"78.75", None}
