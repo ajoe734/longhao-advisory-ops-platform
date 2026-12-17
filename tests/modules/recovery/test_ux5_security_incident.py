@@ -428,3 +428,259 @@ def test_original_lookup_rejects_rewritten_or_older_observations(case):
     case.source.receipts[older.operation_id] = older
     case.reject(case.command("lookup"), case.owner, "INCIDENT_RECEIPT_INVALID")
     assert case.view()["notification"] == "sent"
+
+
+def test_restricted_information_never_leaves_investigation(case):
+    viewer = Principal(uuid4(), case.tenant, "fixture-service", frozenset({"service_agent"}))
+    case.grant(viewer, "view", "notice")
+    case.source.facts = replace(case.source.facts, systems=("fixture-restricted",))
+    notice, = case.source.facts.notices
+    with pytest.raises(PlatformError, match="INCIDENT_APPROVAL_REQUIRED"):
+        case.core.approved_notice(viewer, case.uid, notice.operation_id)
+    case.approve()
+    case.receipt()
+    cmd = case.lookup()
+    before = case.snapshot()
+    detail = case.core.investigation(case.owner, case.uid)
+    assert detail["material"]["systems"] == ["fixture-restricted"]
+    with pytest.raises(PlatformError, match="INCIDENT_ACCESS_DENIED"):
+        case.core.investigation(viewer, case.uid)
+    with pytest.raises(PlatformError, match="INCIDENT_OPERATION_MISMATCH"):
+        case.core.approved_notice(viewer, case.uid, uuid4())
+    projected = case.core.view(viewer, case.uid)
+    assert projected == {
+        "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
+        "repair": "unverified", "deadline": "specified", "notification": "delivered", "complete": False,
+    }
+    package = case.core.approved_notice(viewer, case.uid, notice.operation_id)
+    assert package == {"content_sha256": notice.content_sha256}
+    replay = case.core.execute(cmd, case.owner)
+    assert replay.replayed and replay.response == {"action": "lookup"}
+    for forbidden in ("fixture-restricted", str(case.source.facts.investigation_id), str(notice.audience_id),
+                      str(case.approval.evidence_id), case.source.facts.digest, "fixture-class"):
+        assert forbidden not in str((replay, projected, package, case.store.audits(), case.store.outbox()))
+    case.source.facts = replace(case.source.facts, policy_version="new")
+    with pytest.raises(PlatformError, match="INCIDENT_APPROVAL_REQUIRED"):
+        case.core.approved_notice(viewer, case.uid, notice.operation_id)
+    assert case.snapshot() == before
+
+
+@pytest.mark.parametrize("changes", [
+    {"enabled": False}, {"roles": frozenset()}, {"actor_type": "service"}, {"actor_type": "llm"},
+])
+def test_disabled_or_non_human_denied_even_with_grant(case, changes):
+    actor = replace(case.owner, **changes)
+    case.grant(actor, "assess", "view")
+    case.reject(case.command("assess"), actor, "INCIDENT_ACCESS_DENIED")
+    with pytest.raises(PlatformError, match="INCIDENT_ACCESS_DENIED"):
+        case.core.view(actor, case.uid)
+
+
+def test_default_deny_object_scope_replay_and_raw_bus(case, catalog):
+    other = replace(case.owner, actor_id=uuid4())
+    case.reject(case.command("assess"), other, "INCIDENT_ACCESS_DENIED")
+    case.reject(replace(case.command("assess"), aggregate_id=uuid4()), case.owner, "INCIDENT_ACCESS_DENIED")
+    without_access = SecurityIncidents(CommandBus(InMemoryAtomicStore(catalog)), case.source, case.source)
+    with pytest.raises(PlatformError, match="INCIDENT_ACCESS_DENIED"):
+        without_access.execute(case.command("assess"), case.owner)
+    cmd = case.act("assess")
+    case.source.grants.clear()
+    case.reject(cmd, case.owner, "INCIDENT_ACCESS_DENIED")
+    with pytest.raises(PlatformError, match="AUTHORIZATION_DENIED"):
+        case.bus.execute(cmd, case.owner)
+    assert [audit.outcome for audit in case.store.audits()[-3:]] == ["success", "denied", "denied"]
+    assert len(case.store.outbox()) == case.row().version == 1
+
+
+def test_same_actor_incident_and_key_isolated_by_tenant(case):
+    original = case.act("assess")
+    other = replace(case.owner, tenant_id=uuid4())
+    case.grant(other, "assess", "view")
+    case.reject(original, other, "INCIDENT_NOT_FOUND")
+    with pytest.raises(PlatformError, match="INCIDENT_NOT_FOUND"):
+        case.core.view(other, case.uid)
+    case.source.facts = replace(case.source.facts, tenant_id=other.tenant_id, systems=("other-system",))
+    result = case.core.execute(replace(original, payload={"action": "assess", "digest": case.source.facts.digest}),
+                               other)
+    assert not result.replayed and result.version == 1
+    case.reject(original, case.owner, "INCIDENT_NOT_FOUND")
+    for tenant, systems in ((other.tenant_id, ["other-system"]), (case.tenant, ["fixture-1"])):
+        row = case.store.aggregate(tenant, AGGREGATE, case.uid)
+        assert row.state["revisions"][0]["material"]["systems"] == systems
+        assert len(case.store.audits(tenant)) == len(case.store.outbox(tenant)) == row.version == 1
+
+
+@pytest.mark.parametrize("changes,code", [
+    ({"incident_id": uuid4()}, "INCIDENT_NOT_FOUND"), ({"origin": "vendor"}, "INCIDENT_NOT_FOUND"),
+    ({"detected_at": utc_now() - timedelta(days=1)}, "INCIDENT_NOT_FOUND"),
+    ({"synthetic": False}, "INCIDENT_SYNTHETIC_ONLY"),
+])
+def test_cannot_rebind_original_even_on_replay(case, changes, code):
+    command = case.act("assess")
+    case.source.facts = replace(case.source.facts, **changes)
+    case.reject(command, case.owner, code)
+    with pytest.raises(PlatformError, match=code):
+        case.view()
+
+
+@pytest.mark.parametrize("changes", [
+    {"unresolved": None}, {"unresolved": ("invalid",)}, {"revision": True}, {"systems": None},
+    {"groups": ("one", "one")}, {"repair_sha256": ""}, {"policy_version": " "},
+    {"owner_id": None}, {"investigation_id": None}, {"detected_at": datetime(2025, 1, 1)},
+])
+def test_invalid_impact_cannot_be_treated_as_known(case, changes):
+    cmd = case.command("assess")
+    case.source.facts = replace(case.source.facts, **changes)
+    case.reject(cmd, case.owner, "INCIDENT_MATERIAL_INVALID")
+
+
+def test_duplicate_operations_cannot_satisfy_two_audiences(case):
+    notice, = case.source.facts.notices
+    case.source.facts = replace(case.source.facts, notices=(notice, replace(notice, audience_id=uuid4())))
+    case.reject(case.command("assess"), case.owner, "INCIDENT_NOTICES_INVALID")
+
+
+@pytest.mark.parametrize("action", ["contain", "preserve", "approve", "verify", "lookup"])
+def test_revoked_at_evidence_read_rolls_back(case, action):
+    if action in ("verify", "lookup"):
+        case.approve()
+    elif action == "approve":
+        case.controls()
+    else:
+        case.act("assess")
+    actor = case.checker if action == "approve" else case.owner
+    if action == "lookup":
+        case.receipt()
+    else:
+        case.stage(action, {"contain": "contained", "preserve": "preserved", "approve": "approved",
+                            "verify": "passed"}[action])
+    lookup, evidence = case.source.lookup, case.source.evidence
+
+    def revoke_after_read(*args):
+        proof = lookup(*args) if action == "lookup" else evidence(*args)
+        case.source.grants.discard((actor, case.uid, action))
+        return proof
+
+    if action == "lookup":
+        case.source.lookup = revoke_after_read
+    else:
+        case.source.evidence = revoke_after_read
+    case.reject(case.command(action), actor, "INCIDENT_ACCESS_DENIED")
+
+
+def test_replay_and_read_recheck_authority_after_source(case):
+    cmd = case.act("assess")
+    calls = []
+
+    def revoke_on_second(tenant, uid):
+        calls.append(uid)
+        if len(calls) == 2:
+            case.source.grants.clear()
+        return case.source.facts
+
+    case.source.impact = revoke_on_second
+    case.reject(cmd, case.owner, "INCIDENT_ACCESS_DENIED")
+    calls.clear()
+    case.grant(case.owner, "investigation")
+    with pytest.raises(PlatformError, match="INCIDENT_ACCESS_DENIED"):
+        case.core.investigation(case.owner, case.uid)
+
+
+def test_withdrawn_decision_stops_use_but_keeps_prior_observations(case):
+    case.approve()
+    case.prove("verify", "passed")
+    case.receipt()
+    cmd = case.lookup()
+    assert case.view()["complete"]
+    before = case.snapshot()
+    del case.source.proofs["approve", 3]
+    assert case.view()["approval"] == "stale" and not case.view()["complete"]
+    case.reject(case.command("verify"), case.owner, "INCIDENT_APPROVAL_REQUIRED")
+    case.reject(case.command("lookup"), case.owner, "INCIDENT_APPROVAL_REQUIRED")
+    replay = case.core.execute(cmd, case.owner)
+    assert replay.replayed and replay.response == {"action": "lookup"}
+    assert len(case.source.lookups) == 1 and case.snapshot() == before
+
+
+@pytest.mark.parametrize("change", ["approval", "facts"])
+def test_withdrawal_during_receipt_read_rolls_back(case, change):
+    case.approve()
+    observation = case.receipt()
+
+    def drift(*args):
+        if change == "approval":
+            del case.source.proofs["approve", 3]
+        else:
+            case.source.facts = replace(case.source.facts, groups=("expanded",))
+        return observation
+
+    case.source.lookup = drift
+    code = "INCIDENT_APPROVAL_REQUIRED" if change == "approval" else "INCIDENT_MATERIAL_CHANGED"
+    case.reject(case.command("lookup"), case.owner, code)
+
+
+@pytest.mark.parametrize("same_key", [True, False])
+def test_racing_verifications_commit_once(case, same_key):
+    case.approve()
+    case.stage("verify", "passed")
+    first = case.command("verify")
+    barrier = Barrier(2)
+
+    def race(command):
+        barrier.wait(timeout=5)
+        try:
+            result = case.core.execute(command, case.owner)
+        except PlatformError as error:
+            return error.code
+        assert result.event_ids == (case.store.outbox()[-1].event_id,)
+        return "replayed" if result.replayed else "committed"
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(race, [first, first if same_key else case.command("verify")]))
+    assert set(results) == {"committed", "replayed" if same_key else "STALE_AGGREGATE_VERSION"}
+    assert case.row().version == len(case.store.audits()) == len(case.store.outbox()) == 5
+    assert case.view()["repair"] == "passed" and not case.view()["complete"]
+
+
+def test_replay_conflict_and_stale_version(case):
+    cmd = case.act("assess")
+    before = case.snapshot()
+    replay = case.core.execute(cmd, case.owner)
+    assert replay.replayed and replay.version == 1 and replay.event_ids == (before[2][0].event_id,)
+    case.reject(replace(cmd, payload={"action": "contain"}), case.owner, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+    case.reject(replace(cmd, idempotency_key="fixture:other"), case.owner, "STALE_AGGREGATE_VERSION")
+    assert case.snapshot() == before
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_event_contract_rollback_and_retry_same_key(case, catalog, missing):
+    case.approve()
+    case.receipt()
+    cmd = case.command("lookup")
+    if missing:
+        case.store.catalog = EventCatalog.load(ROOT / "events/registry.json")
+        error = "EVENT_CONTRACT_NOT_REGISTERED"
+    else:
+        definition = catalog.get(EVENT)
+        wrong = ROOT / "events/schemas/operations.recovery_recorded.v1.schema.json"
+        case.store.catalog = EventCatalog([replace(definition, schema_path=wrong)])
+        error = "EVENT_SCHEMA_VALIDATION_FAILED"
+    case.reject(cmd, case.owner, error)
+    case.store.catalog = catalog
+    result = case.core.execute(cmd, case.owner)
+    assert not result.replayed and result.version == 5
+    assert len(case.store.audits()) == len(case.store.outbox()) == 5
+    assert case.view()["notification"] == "delivered"
+
+
+def test_handler_failure_does_not_store_partial_state_or_receipt(case):
+    case.approve()
+    cmd = case.command("lookup")
+    before = case.snapshot()
+    case.source.receipts[case.source.facts.notices[0].operation_id] = RuntimeError("fixture-read")
+    with pytest.raises(RuntimeError, match="fixture-read"):
+        case.core.execute(cmd, case.owner)
+    assert before == case.snapshot()
+    case.receipt()
+    assert not case.core.execute(cmd, case.owner).replayed
+    assert len(case.store.audits()) == len(case.store.outbox()) == case.row().version == 5
