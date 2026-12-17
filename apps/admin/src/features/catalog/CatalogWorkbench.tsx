@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { CatalogReviewConfirmation } from "./CatalogReviewConfirmation";
 import { formatTime, listingLabel, PortfolioSourceDetails, publishedVersion, reviewLabel } from "./PortfolioSourceDetails";
 import { SourceRevisionComparison } from "./SourceRevisionComparison";
-import type { PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
+import type { ListingState, PortfolioCatalogRecord, ReviewAction, ViewState } from "./types";
 
 type ReviewStatus =
   | { kind: "pending" }
@@ -17,12 +17,21 @@ type ReviewChoice = {
   sequence: number;
 };
 
+// Only recognize values in the catalog contract. Eligibility still comes from allowed_actions.
+const listingStates = new Set<ListingState>([
+  "pending_product", "pending_research", "pending_compliance", "approved", "changes_requested", "paused", "quarantined",
+]);
+const supportedActions = new Set<ReviewAction>([
+  "product_verified", "research_verified", "compliance_approved", "request_changes", "pause",
+]);
+
 // Capture values, not just object references. The same row may change before a click.
 function reviewBinding(row: PortfolioCatalogRecord) {
   if (![row.tenant_id, row.id, row.portfolio_ref, row.portfolio_name, row.description_version,
       row.risk_disclosure_version].every(value => typeof value === "string" && value.trim()) ||
       ![row.version, row.snapshot_version].every(value => Number.isSafeInteger(value) && value > 0) ||
-      !/^[a-f0-9]{64}$/.test(row.source_snapshot_sha256) || listingLabel(row) === "未提供") return;
+      typeof row.source_snapshot_sha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.source_snapshot_sha256) ||
+      !listingStates.has(row.listing_state) || !Array.isArray(row.allowed_actions)) return;
   return JSON.stringify([row.tenant_id, row.id, row.portfolio_ref, row.portfolio_name, row.version,
     row.snapshot_version, row.source_snapshot_sha256, row.description_version, row.risk_disclosure_version,
     row.listing_state, row.published_listing_version, row.allowed_actions]);
@@ -32,7 +41,7 @@ function currentReview(state: ViewState<PortfolioCatalogRecord[]>, choice: Revie
   if (state.kind !== "ready" || state.value !== choice.records) return;
   const row = state.value.find(item => item.id === choice.record.id && item.tenant_id === choice.record.tenant_id);
   if (row === choice.record && reviewBinding(row) === choice.binding &&
-      row.allowed_actions.includes(choice.action)) return row;
+      supportedActions.has(choice.action) && row.allowed_actions.includes(choice.action)) return row;
 }
 
 export function CatalogWorkbench({ state, onReview, onReload }: {
@@ -85,11 +94,11 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     const key = `${record.tenant_id}:${record.id}`;
     const status = statuses.get(key);
     const pending = status?.kind === "pending";
-    const binding = reviewBinding(record);
     const actions = Array.isArray(record.allowed_actions) ? record.allowed_actions : [];
+    const binding = actions.length ? reviewBinding(record) : undefined;
 
     return <div className="catalog-actions">
-      {actions.map(action => <button key={action} type="button" disabled={pending || !binding || reviewLabel(action) === "未提供"}
+      {actions.map(action => <button key={action} type="button" disabled={pending || !binding || !supportedActions.has(action)}
         aria-pressed={choice?.record === record && choice.action === action}
         onClick={event => {
           if (!binding || reviews.current.get(key)?.kind === "pending") return;

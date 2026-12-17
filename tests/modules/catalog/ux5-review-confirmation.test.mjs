@@ -237,11 +237,12 @@ test("incomplete version evidence or an unsupported action cannot be confirmed",
   const ui = mount(t);
   for (const patch of [
     { tenant_id: "" }, { version: 0 }, { snapshot_version: -1 }, { description_version: " " },
-    { risk_disclosure_version: undefined }, { source_snapshot_sha256: "bad" }, { allowed_actions: ["unknown"] },
+    { risk_disclosure_version: undefined }, { source_snapshot_sha256: "bad" }, { source_snapshot_sha256: ["a".repeat(64)] },
+    { listing_state: "unknown" }, { allowed_actions: ["unknown"] },
   ]) {
     ui.render({ kind: "ready", value: [{ ...model(), ...patch }] });
     const actions = ui.window.document.querySelectorAll(".catalog-actions button");
-    assert.ok([...actions].every(button => button.disabled));
+    assert.ok(actions.length > 0 && [...actions].every(button => button.disabled));
     for (const button of actions) button.click();
     await delay(0);
     assert.ok(!ui.panel());
