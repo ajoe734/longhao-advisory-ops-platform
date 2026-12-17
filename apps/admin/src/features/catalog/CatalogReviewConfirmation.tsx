@@ -126,7 +126,9 @@ export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel,
     </dl>
     <section aria-labelledby="catalog-impact-title">
       <h4 id="catalog-impact-title">服務影響預覽</h4>
-      <div aria-live="polite"><ImpactSummary preview={preview} /></div>
+      <div aria-live="polite">{record.readServiceImpact
+        ? <ImpactSummary preview={preview} />
+        : <p>服務影響未知，這份清單未提供查詢連線。請重新載入型錄。</p>}</div>
       <p className="catalog-boundary">本次只審查此型錄版本。預覽不代表核定，也不會變更會員權益。</p>
     </section>
     <footer className="worklist-controls">

@@ -66,6 +66,14 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     setChoice(null);
   }
 
+  function checkSelection(choice: ReviewChoice) {
+    if (sequence.current !== choice.sequence) return false;
+    if (currentReview(state, choice)) return true;
+    // An in-place permission or revision change may precede the next parent render.
+    dismiss();
+    return false;
+  }
+
   async function confirm(choice: ReviewChoice) {
     if (sequence.current !== choice.sequence) return;
     dismiss();
@@ -139,7 +147,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     <SourceRevisionComparison records={state.value} />
     {selected && <PortfolioSourceDetails record={selected} onClose={() => setPicked(null)} />}
     {choice && reviewing && <CatalogReviewConfirmation key={choice.sequence} record={reviewing} action={choice.action}
-      isCurrent={() => sequence.current === choice.sequence && !!currentReview(state, choice)}
+      isCurrent={() => checkSelection(choice)}
       onCancel={() => { dismiss(); choice.trigger.focus(); }} onConfirm={() => confirm(choice)} />}
     <div className="catalog-table-scroll"><table className="data">
       <caption>法人、Pool、Agent、Portfolio、風險／績效及上架狀態</caption>

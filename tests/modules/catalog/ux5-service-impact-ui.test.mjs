@@ -49,7 +49,7 @@ async function until(check) {
 }
 
 // Exercise App → PortfolioCatalogScreen → CatalogWorkbench → FetchCatalogApi. Only HTTP is stubbed.
-async function mount(t, respond, rows = () => [row]) {
+async function mount(t, respond, listResponse = () => Response.json({ items: [row] })) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/?as=first#/catalog", runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -64,7 +64,7 @@ async function mount(t, respond, rows = () => [row]) {
     if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
     const call = { url: new URL(url, window.location.href), ...init, method: init.method ?? "GET" };
     calls.push(call);
-    if (url === list) return Response.json({ items: rows() });
+    if (url === list) return listResponse();
     return respond(call);
   };
   const find = selector => window.document.querySelector(selector);
@@ -233,6 +233,21 @@ test("the explicit recheck sends the previous digest, then a new query starts wi
   assert.ok(ui.calls.every(c => c.method === "GET"));
 });
 
+test("revoked actions during a read invalidate the entire selection before a list rerender", async t => {
+  const pending = Promise.withResolvers();
+  const selected = { ...row, allowed_actions: [...row.allowed_actions] };
+  const ui = await mount(t, () => pending.promise, () => ({
+    ok: true, json: async () => ({ items: [selected] }),
+  }));
+  await ui.open();
+  await until(() => ui.calls.length === 2);
+  selected.allowed_actions.length = 0;
+  pending.resolve(Response.json(known()));
+  await until(() => !ui.panel());
+  assert.ok(!ui.button("法遵核准上架"));
+  assert.deepEqual(ui.calls.map(c => c.method), ["GET", "GET"]);
+});
+
 for (const change of ["identity", "revision", "cancel"]) {
   test(`late successful verification cannot submit or replace the next preview after ${change} change`, async t => {
     let selected = row;
@@ -243,7 +258,7 @@ for (const change of ["identity", "revision", "cancel"]) {
       if (reads === 1) return Response.json(known());
       if (reads === 2) return pending.promise; // The provider ignores abort.
       return Response.json(noLinks(selected));
-    }, () => [selected]);
+    }, () => Response.json({ items: [selected] }));
     let prompts = 0;
     ui.window.prompt = () => { prompts++; return "test"; };
     await ui.open();
