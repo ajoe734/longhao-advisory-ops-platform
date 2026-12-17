@@ -19,7 +19,7 @@
 Python 3.12.3（repo `.venv`）、pytest 9.2.0、FastAPI 0.165.0，於工作樹根目錄執行。
 
 ```bash
-VENV_PY=/home/hsinping_hung_cctech_support_com/workspace/longhao-advisory-ops-platform/.venv/bin/python
+VENV_PY="${VENV_PY:-.venv/bin/python}"
 
 # P: 基準 215caafcb94f0ddf4f4a8d95e3335b7362685ed96d67fc 原生模組註冊缺口探針
 PYTHONPATH=.:apps/api/src $VENV_PY -c '...'  # PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=True))
