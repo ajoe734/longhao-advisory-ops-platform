@@ -4,12 +4,14 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+import re
 from typing import Any, Callable
 
 from longhao_platform.types import PlatformError, Principal
 from modules.pantheon_intake.domain import canonical_hash
 
 from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
+from .source_authority import AuthorityEvent, EventKey, SourceAuthority, SourceCondition, Verification
 
 
 @dataclass(frozen=True)
@@ -40,8 +42,25 @@ class PortfolioSource:
 
 
 class MemberSourceQuarantined(PlatformError):
-    def __init__(self, code: str, detail: str) -> None:
+    def __init__(self, code: str, detail: str, *, source_time: datetime | None = None,
+                 source_version: int | None = None) -> None:
         super().__init__(409, code, detail)
+        # The authority's own timestamp for the condition (e.g. when a
+        # binding's validity window actually ended), not the receive time.
+        self.source_time = source_time
+        self.source_version = source_version
+
+
+class SourceAuthorityUnknown(PlatformError):
+    """No real Pantheon/M02 source-authority query exists yet (adapter gap).
+
+    Any lookup or evidence adapter may raise an arbitrary exception to mean
+    "cannot currently confirm". An existing case records that retryable
+    result without losing the original receipt.
+    """
+
+    def __init__(self, code: str, detail: str) -> None:
+        super().__init__(503, code, detail, retryable=True)
 
 
 class DecisionIntake:
@@ -51,8 +70,9 @@ class DecisionIntake:
         member_lookup: MemberPortfolioLookup,
         member_integration_actor: str,
         member_research_grants: dict[tuple[str, str], frozenset[str]],
-        *, bound_research_team: frozenset[str] = frozenset(),
+        *, source_authority: SourceAuthority, bound_research_team: frozenset[str] = frozenset(),
     ) -> None:
+        self.source_authority = source_authority
         self._sources = {(source.tenant_id, source.portfolio_ref): source for source in model_sources}
         self._evidence_exists = evidence_exists
         self._member_lookup = member_lookup
@@ -79,7 +99,12 @@ class DecisionIntake:
         self, tenant: str, actor: str, claimed: dict[str, Any], decided_at: datetime, now: datetime,
     ) -> PortfolioSource:
         portfolio_ref = claimed["portfolio_ref"]
-        binding = self._member_lookup.lookup(tenant, portfolio_ref)
+        try:
+            binding = self._member_lookup.lookup(tenant, portfolio_ref)
+        except Exception as exc:
+            # The authority adapter could not answer at all (e.g. a timeout);
+            # that is a different, retryable condition from a confirmed answer.
+            raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "會員來源目前無法查核，請稍後重試。") from exc
         if binding is None:
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISSING", "查無會員投組的可信歸屬，事件已隔離。")
         if (
@@ -90,7 +115,27 @@ class DecisionIntake:
         ):
             raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_MISMATCH", "會員／Agent 歸屬或版本不符，事件已隔離。")
         if not binding.usable_at(decided_at, now):
-            raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。")
+            # A validity window that has simply elapsed since it was granted
+            # is a distinct terminal condition from one explicitly suspended
+            # or revoked (still DECISION_MEMBER_BINDING_INACTIVE), and keeps
+            # the authority's own effective_until as the real source time.
+            if (
+                binding.authorization_active and binding.entitlement_active
+                and min(binding.authorization_version, binding.profile_version, binding.entitlement_version) > 0
+                and binding.effective_from <= decided_at
+                and binding.effective_until is not None and now >= binding.effective_until
+            ):
+                raise MemberSourceQuarantined(
+                    "DECISION_MEMBER_BINDING_EXPIRED", "會員授權或投組權益已逾有效期間，事件已隔離。",
+                    source_time=binding.effective_until, source_version=binding.entitlement_version,
+                )
+            raise MemberSourceQuarantined(
+                "DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。",
+                source_time=binding.revoked_at, source_version=(
+                    binding.authorization_version if binding.revoked_at or not binding.authorization_active
+                    else binding.entitlement_version
+                ),
+            )
         return PortfolioSource(
             tenant, actor, "member", portfolio_ref, binding.approved_agent_ref, binding.customer_id, None,
             self._grants(binding), binding,
@@ -116,6 +161,86 @@ class DecisionIntake:
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
 
+    def check_current_source(
+        self, source: PortfolioSource, event: dict[str, Any], now: datetime,
+    ) -> MemberSourceQuarantined | None:
+        """An empty active-binding response cannot identify the cause of loss."""
+        key = EventKey(source.tenant_id, **source.reference(), event_id=event["event_id"],
+                       event_version=event["event_version"])
+        try:
+            notice = self.source_authority.condition(key)
+        except Exception as exc:
+            raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "無法查核來源狀態，請續查原案。") from exc
+        if notice is not None:
+            if (not isinstance(notice, SourceCondition) or notice.key != key
+                    or notice.state not in {"expired", "withdrawn"} or type(notice.version) is not int or notice.version < 1
+                    or not isinstance(notice.source_time, datetime) or notice.source_time.utcoffset() is None
+                    or notice.source_time > now):
+                raise SourceAuthorityUnknown("DECISION_SOURCE_RESPONSE_INVALID", "無法核對來源狀態回執。")
+            expired = notice.state == "expired"
+            return MemberSourceQuarantined(
+                "DECISION_SOURCE_EXPIRED" if expired else "DECISION_SOURCE_WITHDRAWN",
+                "決策來源已過期。" if expired else "決策來源已撤銷。",
+                source_time=notice.source_time, source_version=notice.version,
+            )
+        if source.kind == "model":
+            current = self._sources.get((source.tenant_id, source.portfolio_ref))
+            if current != source:
+                return MemberSourceQuarantined("DECISION_SOURCE_WITHDRAWN", "原始來源登錄已移除或變更。")
+            return None
+        try:
+            current = self._verify_member(
+                source.tenant_id, source.integration_actor_id, event["portfolio"],
+                datetime.fromisoformat(event["decided_at"]), now,
+            )
+        except MemberSourceQuarantined as exc:
+            binding = source.member_binding
+            if (exc.code == "DECISION_MEMBER_BINDING_MISSING" and binding
+                    and binding.effective_until and binding.effective_until <= now):
+                return MemberSourceQuarantined(
+                    "DECISION_MEMBER_BINDING_EXPIRED", "原會員來源已過期。", source_time=binding.effective_until,
+                    source_version=binding.entitlement_version,
+                )
+            return exc
+        if current.member_binding != source.member_binding:
+            return MemberSourceQuarantined("DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
+        return None
+
+    def query_conflict_source(
+        self, source: PortfolioSource, event: dict[str, Any], now: datetime,
+    ) -> Verification:
+        """Query exactly the original source and claimed revision, never a sibling."""
+        if event["portfolio"] != source.reference():
+            return Verification("identity_mismatch", "DECISION_SOURCE_SCOPE")
+        key = EventKey(source.tenant_id, **source.reference(), event_id=event["event_id"],
+                       event_version=event["event_version"])
+        try:
+            verified = self.verify_source(source.tenant_id, source.integration_actor_id, event, now)
+            self.verify_payload_hash(event)
+            self.validate_new(verified, event, now)
+        except SourceAuthorityUnknown:
+            raise
+        except PlatformError as exc:
+            if exc.code == "DECISION_EVIDENCE_INVALID":
+                return Verification("evidence_invalid", exc.code)
+            if exc.status in {403, 409}:
+                return Verification("identity_mismatch", exc.code)
+            return Verification("content_invalid", exc.code)
+        try:
+            answer = self.source_authority.lookup(key)
+        except Exception as exc:
+            raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "權威事件查詢未完成，請續查原案。") from exc
+        if answer is None:
+            return Verification("not_found", "DECISION_SOURCE_NOT_FOUND")
+        if (not isinstance(answer, AuthorityEvent) or answer.key != key
+                or not isinstance(answer.payload_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", answer.payload_sha256)
+                or not isinstance(answer.source_time, datetime) or answer.source_time.utcoffset() is None
+                or answer.source_time > now):
+            raise SourceAuthorityUnknown("DECISION_SOURCE_RESPONSE_INVALID", "來源回執身分、摘要或時點無法核對。")
+        if answer.payload_sha256 != event["payload_sha256"]:
+            return Verification("digest_mismatch", "DECISION_SOURCE_DIGEST_MISMATCH", answer)
+        return Verification("confirmed", "DECISION_SOURCE_CONFIRMED", answer)
+
     def authorize_research(self, source: PortfolioSource, event: dict, now: datetime,
                            actor_id: str, assignee_id: str) -> None:
         grants = self._grants(source.member_binding)
@@ -129,11 +254,15 @@ class DecisionIntake:
 
     def verify_evidence(self, source: PortfolioSource, event: dict[str, Any]) -> None:
         refs = event["evidence"]
-        if (
-            len({ref["asset_id"] for ref in refs}) != len(refs)
-            or not all(self._evidence_exists(source, ref) for ref in refs)
-        ):
+        if len({ref["asset_id"] for ref in refs}) != len(refs):
             raise PlatformError(422, "DECISION_EVIDENCE_INVALID", "證據重複、不存在、雜湊不符或超出 Portfolio 範圍。")
+        for ref in refs:
+            try:
+                exists = self._evidence_exists(source, ref)
+            except Exception as exc:
+                raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "證據來源目前無法查核，請稍後重試。") from exc
+            if not exists:
+                raise PlatformError(422, "DECISION_EVIDENCE_INVALID", "證據重複、不存在、雜湊不符或超出 Portfolio 範圍。")
 
     def validate_new(
         self, source: PortfolioSource, event: dict[str, Any], received_at: datetime,

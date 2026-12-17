@@ -21,6 +21,7 @@ from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
 from .repository import SQLiteDecisionRepository
 from .research import SyntheticResearch
 from .service import DecisionInbox
+from .source_authority import AuthorityEvent, EventKey, SourceAuthority, SourceCondition
 
 
 # This is deliberately repository-relative for the synthetic adapter: an
@@ -39,6 +40,20 @@ def decision_repository_path() -> str | Path:
 # M02 approves the Agent reference. Its synthetic source has no separate
 # Agent version field, so pin known revisions locally, never from the event.
 SYNTHETIC_AGENT_VERSIONS = {"synthetic-member-agent-01": "1"}
+
+
+class SyntheticSourceAuthority:
+    """Independent synthetic catalogue. Only a fixture may populate the catalogue."""
+
+    def __init__(self, records: tuple[AuthorityEvent, ...] = ()) -> None:
+        self.records = {row.key: row for row in records}
+        self.conditions: dict[EventKey, SourceCondition] = {}
+
+    def condition(self, key: EventKey) -> SourceCondition | None:
+        return self.conditions.get(key)
+
+    def lookup(self, key: EventKey) -> AuthorityEvent | None:
+        return self.records.get(key)
 
 
 class SyntheticMemberPortfolioLookup:
@@ -81,7 +96,7 @@ class SyntheticMemberPortfolioLookup:
 
 def register(
     runtime: PlatformRuntime, world: SyntheticWorld, verifier: WebhookSignaturePort, key_id: str,
-    *, member_lookup: MemberPortfolioLookup | None = None, repository: SQLiteDecisionRepository | None = None,
+    *, source_authority: SourceAuthority | None = None, member_lookup: MemberPortfolioLookup | None = None, repository: SQLiteDecisionRepository | None = None,
 ) -> None:
     actor_id = str(uuid5(NAMESPACE_URL, f"longhao:pantheon-adapter:{key_id}"))
     research_team = frozenset(str(persona.id) for persona in PERSONAS if persona.key in {
@@ -119,6 +134,7 @@ def register(
     research = SyntheticResearch(world)
     intake = DecisionIntake(
         [model], evidence_exists, lookup, actor_id, {(world.tenant_id, member_ref): research_team},
+        source_authority=source_authority if source_authority is not None else SyntheticSourceAuthority(),
         bound_research_team=research_team if member_lookup is None else frozenset(),
     )
     repository = repository or SQLiteDecisionRepository(decision_repository_path())
