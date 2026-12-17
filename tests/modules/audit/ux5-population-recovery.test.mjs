@@ -63,10 +63,19 @@ const sample = {
 const updated = {
   ...plan, version: 3, samples: [sample], allowed_actions: ["sample_audit_evidence", "create_audit_workpaper"],
 };
+const ready = { ...updated, allowed_actions: ["seal_audit_evidence_pack", "create_audit_workpaper"] };
+const sealed = {
+  ...ready, version: 4, state: "evidence_ready", allowed_actions: ["create_audit_workpaper"],
+  evidence_pack: {
+    collection_minutes: 12, elapsed_seconds: 60, sample_ids: [sample.id], ready_at: time, prepared_by: plan.lead_id,
+    sha256: "e".repeat(64), note: "核對證據",
+  },
+};
 const base = "/plans/" + plan.id;
 const sources = base + "/source-events";
 const second = sources + "?cursor=" + id(10);
 const selectLabel = "選樣並保存取證工時";
+const sealLabel = "封存證據包";
 const input = name => document.querySelector(`[name="${name}"]`);
 const alert = () => document.querySelector('[role="alert"]')?.textContent ?? "";
 const text = () => document.body.textContent;
@@ -131,6 +140,27 @@ async function choose(client) {
   });
 }
 
+async function seal(client) {
+  const note = sealed.evidence_pack.note;
+  input("note").value = note;
+  await click(sealLabel);
+  return client.post(base + "/evidence-pack", ready.version, { note });
+}
+
+async function reload(client, current) {
+  await click("重新載入");
+  const [list, detail] = client.reads("/workspace", base);
+  assert.equal(input("source"), null);
+  assert.equal(alert(), "");
+  await list.reply(workspace(current));
+  await detail.reply(current);
+}
+
+function noReceipt() {
+  assert.doesNotMatch(text(), /已保存 合成專案|證據已封存|證據包封存|母體已完整|已鎖定樣本/);
+  assert.equal(document.querySelector('[role="status"]'), null);
+}
+
 test("409 unverified population explains the block and retains the correlation ID", async t => {
   const client = mount(t);
   await client.open();
@@ -141,6 +171,12 @@ test("409 unverified population explains the block and retains the correlation I
   assert.doesNotMatch(alert(), /AUDIT_/);
   assert.ok(alert().includes(id(99)));
   assert.doesNotMatch(text(), /已保存|已封存/);
+  assert.match(alert(), /重新載入/);
+  await reload(client, plan);
+  await client.get(sources).reply(page([row(13)]));
+  assert.equal(input("source").value, id(13));
+  assert.equal(client.commands.length, 1);
+  noReceipt();
 });
 
 test("a saved sample advances the version without carrying a second-page choice into the new command", async t => {
@@ -179,4 +215,138 @@ test("same plan and scope, newer version aborts a pending cursor and ignores lat
   await old.reply(page([row(12)]));
   assert.equal(input("source").value, id(13));
   assert.doesNotMatch(text(), /合成事件 12/);
+});
+
+for (const [code, reason, action = "sample", status = 409] of [
+  ["AUDIT_POPULATION_SCOPE_GAP", /核定主體.*範圍.*期間/],
+  ["AUDIT_POPULATION_OUTCOME_GAP", /成功或失敗.*補足/],
+  ["AUDIT_POPULATION_INVALID_PAGE", /來源頁.*分頁/],
+  ["AUDIT_SAMPLING_POLICY_REQUIRED", /抽樣政策.*設定/],
+  ["AUDIT_POPULATION_INSUFFICIENT", /母體筆數不足/],
+  ["AUDIT_SOURCE_NOT_SELECTED", /不在抽樣規則/],
+  ["AUDIT_EVIDENCE_PACK_CAPACITY", /樣本上限/],
+  ["AUDIT_SAMPLE_EXISTS", /已選樣/],
+  ["AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE", /核定範圍/, "sample", 404],
+  ["AUDIT_POPULATION_UNVERIFIED", /母體尚未核實/, "seal"],
+  ["AUDIT_POPULATION_CHANGED", /母體來源.*變更/, "seal"],
+  ["AUDIT_SAMPLE_CHANGED", /樣本.*原始證據不符/, "seal"],
+  ["AUDIT_SAMPLE_REQUIRED", /尚無樣本/, "seal"],
+  ["AUDIT_SELECTION_INCOMPLETE", /選樣未齊/, "seal"],
+  ["AUDIT_LEAD_REQUIRED", /主辦.*權限/, "seal", 403],
+]) {
+  test(`${action} ${status} ${code} explains the block and reloads permissions by GET only`, async t => {
+    const client = mount(t);
+    const sampling = action === "sample";
+    const current = sampling ? plan : ready;
+    await client.open(current);
+    if (sampling) await client.get(sources).reply(page([sample.source]));
+    const command = await (sampling ? choose(client) : seal(client));
+    await command.reply({ code, detail: code, correlation_id: id(99) }, status);
+    assert.match(alert(), reason);
+    assert.match(alert(), /重新載入/);
+    assert.ok(alert().includes(id(99)));
+    assert.doesNotMatch(alert(), /AUDIT_/);
+    noReceipt();
+    client.reads();
+    await reload(client, { ...current, allowed_actions: [] });
+    assert.equal(input("source"), null);
+    assert.doesNotMatch(text(), /選樣並保存取證工時|封存證據包/);
+    noReceipt();
+    assert.equal(client.commands.length, 1);
+  });
+}
+
+test("outcomes stay attached to their event IDs and only the server can offer or confirm sealing", async t => {
+  const client = mount(t);
+  await client.open();
+  await client.get(sources).reply(page([row(10), sample.source, row(12, "denied")]));
+  const options = [...input("source").options];
+  assert.deepEqual(options.map(option => option.value), [id(10), id(11), id(12)]);
+  for (const [i, label] of ["成功", "失敗", "拒絕"].entries()) {
+    assert.ok(options[i].textContent.includes(label));
+  }
+  assert.match(text(), /按頁.*核對來源證明/);
+  assert.doesNotMatch(text(), /封存證據包|母體完整|母體已核實/);
+  noReceipt();
+  await (await choose(client)).reply(ready, 201);
+  const [list, current] = client.reads("/workspace", base);
+  await list.reply(workspace(ready));
+  await current.reply(ready);
+  assert.equal(input("source"), null);
+  assert.match(text(), /計畫版本 3/);
+  assert.doesNotMatch(text(), /證據已封存|證據包封存/);
+  const command = await seal(client);
+  assert.doesNotMatch(text(), /證據已封存|證據包封存/);
+  await command.reply(sealed);
+  const [finalList, finalPlan] = client.reads("/workspace", base);
+  await finalList.reply(workspace(sealed));
+  await finalPlan.reply(sealed);
+  assert.match(text(), /計畫版本 4 · 證據已封存/);
+  assert.ok(text().includes(sealed.evidence_pack.sha256));
+  assert.doesNotMatch(text(), /選樣並保存取證工時|封存證據包/);
+  assert.equal(client.commands.length, 2);
+});
+
+for (const [status, code, message] of [
+  [403, "AUDIT_EVIDENCE_UNAVAILABLE", /權限/],
+  [403, "AUTHORIZATION_DENIED", /權限/],
+  [409, "AUDIT_POPULATION_INVALID_PAGE", /來源頁/],
+  [503, "AUDIT_EVIDENCE_UNAVAILABLE", /暫時無法/],
+]) {
+  test(`source page ${status} ${code} removes choices and retries only the failed GET`, async t => {
+    const client = mount(t);
+    await client.open();
+    await client.get(sources).reply(page([row(10)], id(10)));
+    input("reason").value = "舊頁草稿";
+    await click("下一頁來源");
+    await client.get(second).reply({ code, correlation_id: id(99) }, status);
+    assert.equal(input("source"), null);
+    assert.match(alert(), message);
+    assert.ok(alert().includes(id(99)));
+    assert.doesNotMatch(text(), /AUDIT_|合成事件 10|此頁沒有/);
+    await click("重新載入來源");
+    assert.equal(alert(), "");
+    await client.get(second).reply(page([]));
+    assert.match(text(), /此頁沒有尚未選取的事件/);
+    assert.doesNotMatch(text(), /母體完整|已核實|封存證據包/);
+    assert.equal(client.commands.length, 0);
+  });
+}
+
+test("an old cursor failure cannot hide the new version or change its submitted event", async t => {
+  const client = mount(t);
+  await client.detail(plan);
+  await client.get(sources).reply(page([row(10)], id(10)));
+  await click("下一頁來源");
+  const old = client.get(second);
+  await client.detail(updated);
+  await client.get(sources).reply(page([sample.source, row(13)]));
+  assert.ok(old.init.signal.aborted);
+  input("reason").value = "核對新版";
+  input("minutes").value = "18";
+  await old.reply({ code: "AUDIT_POPULATION_INVALID_PAGE" }, 409);
+  assert.equal(alert(), "");
+  await click(selectLabel);
+  const request = client.post(base + "/samples", updated.version, {
+    source_event_id: id(13), selection_reason: "核對新版", collection_minutes: 18,
+  });
+  await request.reply({ code: "STALE_AGGREGATE_VERSION" }, 412);
+  assert.match(alert(), /資料已更新/);
+  assert.equal(input("reason").value, "核對新版");
+  assert.equal(client.commands.length, 1);
+});
+
+test("permission withdrawal aborts the read even when the plan version is unchanged", async t => {
+  const client = mount(t);
+  await client.detail(plan);
+  const old = client.get(sources);
+  await client.detail({ ...plan, allowed_actions: [] });
+  assert.ok(old.init.signal.aborted);
+  await old.reply(page([row(10)], id(10)));
+  assert.doesNotMatch(text(), /合成事件|來源事件|下一頁來源/);
+  assert.equal(input("source"), null);
+  await client.detail(plan);
+  await client.get(sources).reply(page([row(13)]));
+  assert.equal(input("source").value, id(13));
+  assert.equal(client.commands.length, 0);
 });
