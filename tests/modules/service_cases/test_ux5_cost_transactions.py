@@ -5,6 +5,7 @@ from decimal import Decimal
 import pytest
 
 from modules.service_cases.domain import ConflictError, DependencyUnavailableError, ForbiddenError, NotFoundError
+from modules.service_cases.repository import InMemoryRepository
 from modules.service_cases.service import ServiceCaseService
 from tests.modules.service_cases.conftest import CUSTOMER_ID_TWO, OTHER_TENANT
 from tests.modules.service_cases.test_ux5_service_costs import Finance, RATE, activity, reader, record, service
@@ -57,6 +58,8 @@ def test_recreated_service_rebuilds_offline_and_interleaves_revisions(m13, servi
     assert set(after.cost_snapshots) == {
         (reader.tenant_id, case, result["revision"]) for result in (old, current)
     }
+    assert after.cost_source_heads and after.cost_memberships
+    assert after.cost_finance_versions == {reader.tenant_id: 2}
     reads = after.audit_events[len(before.audit_events):]
     assert all(event.action == "m13.get_service_costs" for event in reads)
     assert [event.result for event in reads] == [
@@ -64,36 +67,42 @@ def test_recreated_service_rebuilds_offline_and_interleaves_revisions(m13, servi
     ]
 
 
+def abort_cost_read(service, reader, case, monkeypatch):
+    before = service.repository.snapshot()
+    audit = service._audit
+
+    def abort_after_audit(state, *args):
+        audit(state, *args)
+        assert state.audit_events[-1].action == "m13.get_service_costs"
+        assert state.audit_events[-1].result == "succeeded"
+        raise RuntimeError("audit write aborted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_audit", abort_after_audit)
+        with pytest.raises(RuntimeError, match="audit write aborted"):
+            service.get_service_costs(reader, case)
+    assert service.repository.snapshot() == before
+
+
 def test_first_read_cannot_expose_an_unaudited_revision(m13, service, agent, reader, monkeypatch):
     row = record(service, agent, at=RATE.valid_from)
     case = row["case_id"]
     service.finance_costs.activities = (activity(row),)
-    before = service.repository.snapshot()
-    audit = service._audit
-    staged = []
+    # Obtain the exact digest through a successful read of the same inputs in
+    # an isolated repository. The repository under test has no committed read.
+    reference = new_service({**m13, "repository": InMemoryRepository()})
+    reference.repository.replace_for_test(service.repository.snapshot())
+    reference.finance_costs.activities = service.finance_costs.activities
+    expected = reference.get_service_costs(reader, case).data
+    revision = expected["revision"]
 
-    def abort_after_audit(state, *args):
-        audit(state, *args)
-        assert state.audit_events[-1].result == "succeeded"
-        assert state.cost_source_heads and state.cost_memberships
-        assert state.cost_finance_versions == {reader.tenant_id: 1}
-        staged.extend(state.cost_snapshots)
-        raise RuntimeError("first audit aborted")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(service, "_audit", abort_after_audit)
-        with pytest.raises(RuntimeError, match="first audit aborted"):
-            service.get_service_costs(reader, case)
-    assert service.repository.snapshot() == before
-    (tenant, target, revision), = staged
-    assert (tenant, target) == (reader.tenant_id, case)
+    abort_cost_read(service, reader, case, monkeypatch)
     other = new_service(m13)
     for instance in (service, other):
         with pytest.raises(NotFoundError):
             instance.get_service_costs(reader, case, revision=revision)
-    committed = service.get_service_costs(reader, case).data
-    assert committed["revision"] == revision
-    assert other.get_service_costs(reader, case, revision=revision).data == committed
+    assert service.get_service_costs(reader, case).data == expected
+    assert other.get_service_costs(reader, case, revision=revision).data == expected
     assert not other.finance_costs.calls
 
 
@@ -104,22 +113,11 @@ def test_audit_exception_rolls_back_cost_sources_and_allows_corrected_retry(serv
     pool = activity(row)
     finance.activities = (pool,)
     old = service.get_service_costs(reader, case).data
-    before = service.repository.snapshot()
     finance.version = 2
     finance.activities = (replace(pool, version=2, amount=Decimal(50)),)
     finance.rates = (replace(RATE, version=2, per_minute=Decimal(3)),)
-    audit = service._audit
+    abort_cost_read(service, reader, case, monkeypatch)
 
-    def abort_after_audit(state, *args):
-        audit(state, *args)
-        assert state.audit_events[-1].action == "m13.get_service_costs"
-        raise RuntimeError("audit write aborted")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(service, "_audit", abort_after_audit)
-        with pytest.raises(RuntimeError, match="audit write aborted"):
-            service.get_service_costs(reader, case)
-    assert service.repository.snapshot() == before
     # A failed read cannot advance the tenant version or pin a price for the retry.
     finance.version = 1
     finance.activities, finance.rates = (pool,), (RATE,)
