@@ -7,7 +7,7 @@ module:
 - resolve_service_case must not fake a closure while a linked refund's
   finance_control outcome is still pending, or while the latest customer
   response delivery result is unknown (S14.3 "仍待退款／技術結果").
-- An explicit refund rejection/failure or a delivered-but-unanswered
+- An explicit refund rejection or a delivered-but-unanswered
   response is a *known* result and must remain resolvable, so rejection and
   customer-no-response keep their own distinct outcomes instead of being
   blocked alongside genuinely unknown results (S14.3 "客戶無回覆").
@@ -1689,16 +1689,20 @@ def test_closure_controller_contract(m13, agent, supervisor, operation):
     controller = M13Controller(service)
 
     def call(actor, expected=version, request=body):
-        return controller.handle(operation, actor, path={"case_id": case["id"]}, body=request,
-                                 headers={"If-Match": f'"{expected}"', "Idempotency-Key": "controller-action"})
+        headers = {"Idempotency-Key": "controller-action"}
+        if expected is not None:
+            headers["If-Match"] = f'"{expected}"'
+        return controller.handle(operation, actor, path={"case_id": case["id"]}, body=request, headers=headers)
 
     with _unchanged(m13):
         assert call(supervisor).status == 403
+        assert call(agent, None).status == 428
         assert call(agent, version + 1).status == 412
     success = call(agent)
     assert success.status == 200 and success.body["id"] == case["id"]
     assert success.headers["ETag"] == f'"{version + 1}"'
     with _unchanged(m13):
+        assert call(agent, None).status == 428
         replay = call(agent)
         assert replay.headers["ETag"] == success.headers["ETag"]
         assert replay.headers["Idempotency-Replayed"] == "true"

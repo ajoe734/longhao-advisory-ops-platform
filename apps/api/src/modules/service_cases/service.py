@@ -87,6 +87,8 @@ _LOW_RISK_TEMPLATE_APPROVERS = {"service_response_service"}
 # the compliance (AML) queue.
 _LOW_RISK_TEMPLATE_BLOCKED_CATEGORIES = {"complaint", "refund", "research_question"}
 _CUSTOMER_VISIBLE_DISPATCH_STATES = {"sent", "delivered"}
+
+
 @dataclass(frozen=True)
 class Notice:
     asset_id: str
@@ -934,21 +936,26 @@ class ServiceCaseService:
             raise ValidationError("resolution_code must be 1 to 80 characters", field_name="resolution_code")
         resolution_code = resolution_code.strip()
         resolution_summary = body["resolution_summary"]
-        if not isinstance(resolution_summary, str) or not resolution_summary.strip() or len(resolution_summary) > 4000:
-            raise ValidationError("resolution_summary must be 1 to 4000 characters", field_name="resolution_summary")
         notice_evidence_id = require_uuid(body["customer_notice_evidence_id"], "customer_notice_evidence_id")
-        if not self.object_assets.exists(context.tenant_id, notice_evidence_id):
-            raise ValidationError("customer_notice_evidence_id does not exist", code="evidence_not_found", field_name="customer_notice_evidence_id")
         linked_refund_id = require_uuid(body["linked_refund_id"], "linked_refund_id") if body.get("linked_refund_id") else None
         follow_up_due_at = self._parse_time(body["follow_up_due_at"], "follow_up_due_at") if body.get("follow_up_due_at") else None
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
-        def mutate(state: StoreState) -> _Outcome:
+        def authorize(state: StoreState) -> None:
             case = self._stored_case(state, context.tenant_id, case_id)
             if not self._can_resolve_case(context, case):
                 raise ForbiddenError("case requires its assigned specialist or authorized service agent", code="case_resolution_not_authorized")
+            if expected_version is None:
+                raise PreconditionRequiredError("If-Match is required")
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
+            if not isinstance(resolution_summary, str) or not resolution_summary.strip() or len(resolution_summary) > 4000:
+                raise ValidationError("resolution_summary must be 1 to 4000 characters", field_name="resolution_summary")
+            if not self.object_assets.exists(context.tenant_id, notice_evidence_id):
+                raise ValidationError("customer_notice_evidence_id does not exist", code="evidence_not_found", field_name="customer_notice_evidence_id")
             if case.status == "closed":
                 raise ConflictError("closed cases must be reopened before resolving again", code="case_closed")
             if case.status == "resolved":
@@ -995,7 +1002,7 @@ class ServiceCaseService:
             )
             return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
 
     def reopen_service_case(
         self,
@@ -1019,16 +1026,21 @@ class ServiceCaseService:
         if not isinstance(evidence_ids, list) or len(evidence_ids) > 30:
             raise ValidationError("evidence_asset_ids must contain at most 30 items", field_name="evidence_asset_ids")
         evidence_ids = [require_uuid(value, "evidence_asset_ids") for value in evidence_ids]
-        for asset_id in evidence_ids:
-            if not self.object_assets.exists(context.tenant_id, asset_id):
-                raise ValidationError("evidence_asset_ids references an asset that does not exist", code="evidence_not_found", field_name="evidence_asset_ids")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
-        def mutate(state: StoreState) -> _Outcome:
+        def authorize(state: StoreState) -> None:
             case = self._stored_case(state, context.tenant_id, case_id)
             self._authorize_case_actor(context, case, _SERVICE_AGENT)
+            if expected_version is None:
+                raise PreconditionRequiredError("If-Match is required")
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
+            for asset_id in evidence_ids:
+                if not self.object_assets.exists(context.tenant_id, asset_id):
+                    raise ValidationError("evidence_asset_ids references an asset that does not exist", code="evidence_not_found", field_name="evidence_asset_ids")
             if case.status not in {"resolved", "closed"}:
                 raise ConflictError("only resolved or closed cases can be reopened", code="case_not_resolved_or_closed")
             case.status = "reopened"
@@ -1043,7 +1055,7 @@ class ServiceCaseService:
             case.round_id = sla_event_id
             return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
 
     # ---- response draft / dispatch commands ------------------------------
 
@@ -1383,6 +1395,7 @@ class ServiceCaseService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
+        *, authorize: Callable[[StoreState], None] | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
@@ -1390,6 +1403,8 @@ class ServiceCaseService:
         receipt_key = (context.tenant_id, context.actor_id, operation, key)
 
         def transaction(state: StoreState) -> tuple[_Outcome, bool]:
+            if authorize is not None:
+                authorize(state)
             receipt = state.idempotency.get(receipt_key)
             if receipt:
                 if receipt.request_sha256 != fingerprint:
