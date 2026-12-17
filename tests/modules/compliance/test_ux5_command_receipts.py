@@ -621,6 +621,49 @@ def test_cross_actor_cross_tenant_and_role_revocation_deny_without_writes(multi_
     _assert_zero_delta(runtime.store, before_revoked)
 
 
+def test_missing_decision_evidence_stays_unknown_without_writes(platform, monkeypatch):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    reviewer = _auth(runtime, REVIEWER)
+    _, material = _commit_http(client, runtime, "/materials", draft(client), MARKETING)
+    material_id = UUID(material["id"])
+    path = f"/materials/{material_id}"
+    revision = target(material["versions"][0])
+    _commit_http(client, runtime, f"{path}/submissions", revision, MARKETING, version=1)
+    payload = {
+        **revision, "decision": "approve", "reason": "合成核准",
+        "evidence_asset_id": asset(client, "合成核准依據", REVIEWER)["asset_id"],
+    }
+    key, _ = _commit_http(client, runtime, f"{path}/decisions", payload, REVIEWER, version=2)
+
+    def lookup():
+        before = _snapshot(runtime.store)
+        result = service.lookup_command_receipt(
+            reviewer, operation=DECIDE, aggregate_id=material_id, expected_version=2,
+            idempotency_key=key, payload=payload,
+        )
+        _assert_zero_delta(runtime.store, before)
+        return result
+
+    assert lookup()["kind"] == "accepted"
+    # Remove one piece of proof at a time from the real, committed records.
+    aggregate = runtime.store._aggregates[reviewer.tenant_id, MATERIAL, material_id]
+    receipt = runtime.store._receipts[reviewer.tenant_id, reviewer.actor_id, f"m14.{DECIDE}", key]
+    incomplete = {}
+    for field in ("created_by", "revision_sha256"):
+        with monkeypatch.context() as patch:
+            patch.delitem(aggregate.state["versions"][0], field)
+            incomplete[field] = lookup()
+    with monkeypatch.context() as patch:
+        patch.setattr(receipt, "result", replace(receipt.result, event_ids=()))
+        incomplete["event_ids"] = lookup()
+    assert {field: result["kind"] for field, result in incomplete.items()} == {
+        "created_by": "unknown", "revision_sha256": "unknown", "event_ids": "unknown",
+    }
+    assert all(result == {"kind": "unknown"} for result in incomplete.values())
+    assert lookup()["kind"] == "accepted"
+
+
 def test_deep_copy_immutability_and_allowed_actions_isolation(platform):
     client, runtime = platform
     service = _lookup_service(runtime)
