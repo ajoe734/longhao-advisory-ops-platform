@@ -1117,7 +1117,7 @@ def test_consumer_holds_back_a_refund_link_when_a_wired_port_reports_a_different
     Omitting customer_id from the event must not be read as "cannot
     conflict, link it" -- once a RefundOutcomePort is wired, the consumer
     must use its owner() query the same way the manual resolve path's
-    _pending_refund_block already does, and hold back (not link) any
+    verified_refund already does, and hold back (not link) any
     candidate whose own customer does not match the refund's actual
     owner."""
     service = m13["service"]
@@ -1742,3 +1742,56 @@ def test_observation_window_and_second_dispatch_recovery(m13, agent, agent_two, 
                                  expected_version=case["version"], idempotency_key="observation-resolve")
     stored = next(iter(m13["repository"].snapshot().case_resolutions.values()))
     assert (stored.resolution_code, stored.customer_notice_evidence_id) == ("customer_no_response", second)
+
+
+def test_reopened_repair_requires_fresh_result_even_at_same_time(m13, agent):
+    service = m13["service"]
+    case = create_case(service, agent, "reopened-repair-case", category="access").data
+    case = _escalate(m13, agent, case, "technical", "repair_login_required")
+    task = next(e for e in m13["repository"].snapshot().sla_events.values() if e.action == "escalated")
+    service.technical_results.set_result(TENANT, case["id"], task.id, "completed")
+    version = _log_outbound_notice(m13, agent, case["id"], case["version"], "original-repair")
+    done = service.resolve_service_case(agent, case["id"], _resolve_body(), expected_version=version,
+                                        idempotency_key="repair-first-resolution").data
+    service.reopen_service_case(agent, case["id"], {"reason_code": "same_problem_recurred", "note": "登入問題復發"},
+                                expected_version=done["version"], idempotency_key="repair-reopen")
+    new_asset = m13["assets"].store(TENANT, "second call")
+    _log_outbound_notice(m13, agent, case["id"], done["version"] + 1, "repair-again", asset=new_asset)
+    case = service.get_service_case(agent, case["id"]).data
+    _blocked(m13, agent, case, "technical_result_pending", customer_notice_evidence_id=new_asset)
+    reopened = next(e for e in m13["repository"].snapshot().sla_events.values() if e.action == "reopened")
+    service.technical_results.set_result(TENANT, case["id"], reopened.id, "completed")
+    assert service.resolve_service_case(
+        agent, case["id"], _resolve_body(customer_notice_evidence_id=new_asset), expected_version=case["version"],
+        idempotency_key="repair-second-resolution",
+    ).data["state"] == "resolved"
+
+
+@pytest.mark.parametrize("status", ["unknown", "failed", "reconciliation_required", "rejected"])
+def test_finance_claims_require_a_consistent_authoritative_result(m13, agent, status):
+    from tests.modules.service_cases.test_m13_contract_worker_http import incoming
+
+    service = m13["service"]
+    feed = service.refund_outcomes = FakeRefundOutcomes()
+    consumer = M13EventConsumer(m13["repository"], feed)
+    contract, payment, refund = (str(uuid4()) for _ in range(3))
+    case = create_case(service, agent, "consistent-refund", category="refund", contract_id=contract,
+                       payment_id=payment).data
+    _log_outbound_notice(m13, agent, case["id"], case["version"], "consistent-refund")
+    case = service.get_service_case(agent, case["id"]).data
+    event = incoming("finance.refund_confirmed", "M14", "refund", refund, 1, {
+        "refund_id": refund, "contract_id": contract, "original_payment_id": payment,
+        "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
+    })
+    feed.link(TENANT, refund, CUSTOMER_ID, contract, payment, case_id=case["id"])
+    feed.set_status(TENANT, refund, status)
+    with _unchanged(m13):
+        assert consumer.consume(event).status == "retry"
+    _blocked(m13, agent, case, "refund_rejected_unsupported" if status == "rejected" else "refund_outcome_pending",
+             linked_refund_id=refund)
+    feed.set_status(TENANT, refund, "confirmed")
+    assert consumer.consume(event).result_code == "refund_link_confirmed:1"
+    case = service.get_service_case(agent, case["id"]).data
+    assert "resolve_service_case" in case["allowed_actions"]
+    assert service.resolve_service_case(agent, case["id"], _resolve_body(), expected_version=case["version"],
+                                        idempotency_key="consistent-resolve").data["linked_refund_id"] == refund

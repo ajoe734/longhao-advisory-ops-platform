@@ -737,7 +737,7 @@ class ServiceCaseService:
         self._body(body, {"assignee_id", "reason_code", "effective_at"}, {"assignee_id", "reason_code"})
         assignee_id = require_uuid(body["assignee_id"], "assignee_id")
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
+        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         if body.get("effective_at") is not None:
             self._parse_time(body["effective_at"], "effective_at")
@@ -1105,7 +1105,7 @@ class ServiceCaseService:
         if not isinstance(policy_version, str) or not 1 <= len(policy_version) <= 80:
             raise ValidationError("policy_version must be 1 to 80 characters", field_name="policy_version")
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
+        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         references = body["publication_reference_ids"]
         if not isinstance(references, list) or len(references) > 20:
@@ -1364,7 +1364,8 @@ class ServiceCaseService:
                 if tenant == context.tenant_id and row.response_id == response_id
                 and row.provider_request_id == provider_message_ref and row.outcome in {"accepted", "unknown"}
             ), None)
-            if attempt is None or (dispatch.provider_message_ref and dispatch.provider_message_ref != provider_message_ref):
+            if (attempt is None or provider_occurred_at < dispatch.created_at or provider_occurred_at > now
+                    or (dispatch.provider_message_ref and dispatch.provider_message_ref != provider_message_ref)):
                 self._audit(state, context, "receive_service_response_receipt", "service_response_receipt", receipt.id, None, correlation_id, "quarantined")
                 return self._callback_receipt(receipt.id, event_id, "quarantined", now, correlation_id), 202
             receipt.matched_attempt_id = attempt.id
@@ -1596,7 +1597,8 @@ class ServiceCaseService:
         if refund_id:
             return verified_refund(self.refund_outcomes, case, refund_id)
         if case.category == "refund" or any(
-            event.reason_code not in self.non_refund_reasons for event in self._handoffs(state, case, "finance")
+            event.round_id == case.round_id and event.reason_code not in self.non_refund_reasons
+            for event in self._handoffs(state, case, "finance")
         ):
             raise ConflictError("original refund not yet confirmed", code="refund_outcome_pending")
         return None
@@ -1622,15 +1624,18 @@ class ServiceCaseService:
         return [
             event for (tenant, _), event in state.sla_events.items()
             if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated"
-            and event.round_id == case.round_id and (event.target_queue or event.reason_code) == queue
+            and (event.target_queue or event.reason_code) == queue
         ]
 
     def _unknown_technical_result_block(self, state: StoreState, case: ServiceCase) -> DomainError | None:
         dispatches = self._case_response_dispatches(state, case.tenant_id, case.id)
         if any(row.status == "unknown" or row.last_error_code == "provider_unknown" for row in dispatches):
             return ConflictError("confirm the original response outcome", code="response_outcome_unknown")
-        obligations = [event.id for event in self._handoffs(state, case, "technical")]
-        if case.category == "technical" and not obligations:
+        technical = self._handoffs(state, case, "technical")
+        obligations = [event.id for event in technical if event.round_id == case.round_id]
+        # A recurrence goes back to the technical owner even when the original
+        # category was access. The prior repair cannot confirm the new round.
+        if not obligations and (case.category == "technical" or technical):
             obligations = [case.round_id or case.id]
         for obligation_id in obligations:
             try:

@@ -33,12 +33,7 @@ def test_workbench_survives_extra_seeds(desktop):
 
 
 def test_workbench_seeds_resolve_by_citing_a_real_outbound_contact(desktop):
-    """Pins that `apps/admin/tests/serve-workbench.py` logs a genuine
-    outbound interaction citing its ``notice`` asset for each case before
-    resolving it. Citing that asset directly with no case history behind
-    it is exactly the fabricated-evidence shape service.py's
-    ``_notice_evidence_block`` rejects as ``customer_notice_mismatch``
-    (UX5-SERVICE-DEV Codex 五審 #1)."""
+    """Each synthetic closure must reference its own independently attested call."""
     s, _ = desktop
     work = s.call("service-agent", "GET", "/work-items").body["items"]
     seeded = [row for row in work if "合成瀏覽器驗收案件 " in str(row)]
@@ -48,7 +43,14 @@ def test_workbench_seeds_resolve_by_citing_a_real_outbound_contact(desktop):
     assert case["state"] == "resolved"
     interactions = s.call("service-agent", "GET", f"/service-cases/{case_id}/interactions").body["items"]
     outbound = [row for row in interactions if row["direction"] == "outbound"]
-    assert len(outbound) == 1
+    assert len(outbound) == 1 and outbound[0]["channel"] == "phone"
+    assert s.service("M13", "contact_evidence").result(
+        s.world.tenant_id, case_id, outbound[0]["id"], outbound[0]["content_asset_id"],
+    ) == "notified"
+    records = s.world.modules["M13"].repository.snapshot().case_resolutions.values()
+    notices = {row.case_id: row.customer_notice_evidence_id for row in records}
+    assert notices[case_id] == outbound[0]["content_asset_id"]
+    assert len({notices[row["work_item_id"].split(":", 1)[1]] for row in seeded}) == 12
 
 
 def test_revocation_after_lookup(desktop):
