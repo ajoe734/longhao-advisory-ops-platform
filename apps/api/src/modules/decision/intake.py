@@ -11,7 +11,7 @@ from longhao_platform.types import PlatformError, Principal
 from modules.pantheon_intake.domain import canonical_hash
 
 from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
-from .source_authority import AuthorityEvent, EventKey, SourceAuthority, Verification
+from .source_authority import AuthorityEvent, EventKey, SourceAuthority, SourceCondition, Verification
 
 
 @dataclass(frozen=True)
@@ -42,11 +42,13 @@ class PortfolioSource:
 
 
 class MemberSourceQuarantined(PlatformError):
-    def __init__(self, code: str, detail: str, *, source_time: datetime | None = None) -> None:
+    def __init__(self, code: str, detail: str, *, source_time: datetime | None = None,
+                 source_version: int | None = None) -> None:
         super().__init__(409, code, detail)
         # The authority's own timestamp for the condition (e.g. when a
         # binding's validity window actually ended), not the receive time.
         self.source_time = source_time
+        self.source_version = source_version
 
 
 class SourceAuthorityUnknown(PlatformError):
@@ -125,9 +127,15 @@ class DecisionIntake:
             ):
                 raise MemberSourceQuarantined(
                     "DECISION_MEMBER_BINDING_EXPIRED", "會員授權或投組權益已逾有效期間，事件已隔離。",
-                    source_time=binding.effective_until,
+                    source_time=binding.effective_until, source_version=binding.entitlement_version,
                 )
-            raise MemberSourceQuarantined("DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。")
+            raise MemberSourceQuarantined(
+                "DECISION_MEMBER_BINDING_INACTIVE", "會員授權或權益在所需時點無效，事件已隔離。",
+                source_time=binding.revoked_at, source_version=(
+                    binding.authorization_version if binding.revoked_at or not binding.authorization_active
+                    else binding.entitlement_version
+                ),
+            )
         return PortfolioSource(
             tenant, actor, "member", portfolio_ref, binding.approved_agent_ref, binding.customer_id, None,
             self._grants(binding), binding,
@@ -153,36 +161,32 @@ class DecisionIntake:
         if current.member_binding != source.member_binding:
             raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
 
-    # A validity window that has simply elapsed, an authorization/entitlement
-    # explicitly suspended, consent withdrawn entirely (lookup confirms no
-    # binding at all, not merely "cannot answer"), or a model/pool withdrawn
-    # from the registry are recoverable terminal conditions distinct enough to
-    # persist on an already-received case; only an actual custody/version
-    # mismatch stays collapsed into the generic DECISION_MEMBER_BINDING_CHANGED
-    # signal, since that one carries no single authoritative "this is why" code.
-    _DISTINCT_TERMINAL_CODES = frozenset({
-        "DECISION_MEMBER_BINDING_EXPIRED", "DECISION_MEMBER_BINDING_INACTIVE",
-        "DECISION_MEMBER_BINDING_MISSING", "DECISION_SOURCE_WITHDRAWN",
-    })
-
     def check_current_source(
         self, source: PortfolioSource, event: dict[str, Any], now: datetime,
     ) -> MemberSourceQuarantined | None:
-        """Like verify_current_member, but for an expiry, explicit deactivation,
-        withdrawn consent or a withdrawn model/pool registration, returns the
-        specific source-authority condition instead of collapsing it into
-        DECISION_MEMBER_BINDING_CHANGED (or, for a model source, succeeding
-        unconditionally), so a caller holding an already-received case can
-        persist the distinct reason and the authority's own timestamp rather
-        than only raising an ephemeral error or never re-checking at all.
-        """
+        """An empty active-binding response cannot identify the cause of loss."""
+        key = EventKey(source.tenant_id, **source.reference(), event_id=event["event_id"],
+                       event_version=event["event_version"])
+        try:
+            notice = self.source_authority.condition(key)
+        except Exception as exc:
+            raise SourceAuthorityUnknown("DECISION_SOURCE_QUERY_UNKNOWN", "無法查核來源狀態，請續查原案。") from exc
+        if notice is not None:
+            if (not isinstance(notice, SourceCondition) or notice.key != key
+                    or notice.state not in {"expired", "withdrawn"} or type(notice.version) is not int or notice.version < 1
+                    or not isinstance(notice.source_time, datetime) or notice.source_time.utcoffset() is None
+                    or notice.source_time > now):
+                raise SourceAuthorityUnknown("DECISION_SOURCE_RESPONSE_INVALID", "無法核對來源狀態回執。")
+            expired = notice.state == "expired"
+            return MemberSourceQuarantined(
+                "DECISION_SOURCE_EXPIRED" if expired else "DECISION_SOURCE_WITHDRAWN",
+                "決策來源已過期。" if expired else "決策來源已撤銷。",
+                source_time=notice.source_time, source_version=notice.version,
+            )
         if source.kind == "model":
-            if (source.tenant_id, source.portfolio_ref) not in self._sources:
-                # No authority timestamp exists for a withdrawn registration;
-                # leave source_time unset rather than guessing one.
-                return MemberSourceQuarantined("DECISION_SOURCE_WITHDRAWN", "來源組合已自登錄移除，事件已隔離。")
-            return None
-        if source.member_binding is None:
+            current = self._sources.get((source.tenant_id, source.portfolio_ref))
+            if current != source:
+                return MemberSourceQuarantined("DECISION_SOURCE_WITHDRAWN", "原始來源登錄已移除或變更。")
             return None
         try:
             current = self._verify_member(
@@ -190,11 +194,16 @@ class DecisionIntake:
                 datetime.fromisoformat(event["decided_at"]), now,
             )
         except MemberSourceQuarantined as exc:
-            if exc.code in self._DISTINCT_TERMINAL_CODES:
-                return exc
-            raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "目前會員來源綁定無法驗證，交接暫停。") from exc
+            binding = source.member_binding
+            if (exc.code == "DECISION_MEMBER_BINDING_MISSING" and binding
+                    and binding.effective_until and binding.effective_until <= now):
+                return MemberSourceQuarantined(
+                    "DECISION_MEMBER_BINDING_EXPIRED", "原會員來源已過期。", source_time=binding.effective_until,
+                    source_version=binding.entitlement_version,
+                )
+            return exc
         if current.member_binding != source.member_binding:
-            raise PlatformError(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
+            return MemberSourceQuarantined("DECISION_MEMBER_BINDING_CHANGED", "會員授權、Profile 或權益版本已變更，請重新確認來源。")
         return None
 
     def query_conflict_source(

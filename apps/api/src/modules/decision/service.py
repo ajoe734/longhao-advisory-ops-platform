@@ -20,6 +20,20 @@ STAGES = {
     "reopen": "opened", "link_research": "handed_off", "supplement": "handed_off",
 }
 HANDOFF_ACTIONS = frozenset({"link_research", "supplement"})
+SOURCE_CHECKS = frozenset({"take", "reopen", "retain_original", "assign_research", *HANDOFF_ACTIONS})
+TERMINAL_STATES = {
+    "DECISION_SOURCE_EXPIRED": "source_expired", "DECISION_MEMBER_BINDING_EXPIRED": "source_expired",
+    "DECISION_SOURCE_WITHDRAWN": "source_withdrawn", "DECISION_MEMBER_BINDING_INACTIVE": "source_withdrawn",
+}
+
+
+def _block_view(block: dict[str, Any] | None) -> dict[str, Any] | None:
+    if block is None:
+        return None
+    return {key: block.get(key) for key in (
+        "reason_code", "source_time", "source_version", "event_version", "blocked_at", "resolved_at",
+    )}
+
 
 
 def _conflict_view(row: dict[str, Any], original: dict[str, Any]) -> dict[str, Any]:
@@ -62,6 +76,21 @@ class DecisionCase:
     # or been deactivated); distinct from `conflicts`, which only covers a
     # differently-hashed resend of the same event_id.
     source_block: dict[str, Any] | None = None
+    source_history: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def source_blocked(self) -> bool:
+        return self.source_block is not None and self.source_block.get("resolved_at") is None
+
+    @property
+    def terminal(self) -> bool:
+        return self.state in TERMINAL_STATES.values()
+
+    def __post_init__(self) -> None:
+        # Older cases retained their dispatch stage even after a confirmed loss.
+        if self.source_blocked:
+            self.state = TERMINAL_STATES.get(self.source_block["reason_code"], self.state)
+
 
     @property
     def conflict_pending(self) -> bool:
@@ -69,6 +98,7 @@ class DecisionCase:
 
     def summary(self) -> dict[str, Any]:
         return {
+            "source_block": _block_view(self.source_block),
             "id": self.id, "event_id": self.event["event_id"], "portfolio": self.source.reference(),
             "instrument": self.event["instrument"], "state": self.state,
             "decided_at": self.event["decided_at"], "received_at": wire_time(self.received_at),
@@ -222,15 +252,16 @@ class DecisionInbox:
                 and self._matches_search(case, search.casefold())
             ]
             source_quarantine = [
-                row for (tenant, event_id, _), row in reversed(store.source_quarantine.items())
+                {**row, "source_time": row.get("source_time")}
+                for (tenant, event_id, _), row in reversed(store.source_quarantine.items())
                 if tenant == str(principal.tenant_id) and "research_supervisor" in principal.roles
                 and kind != "model" and review_id is None and search.casefold() in event_id
             ]
             counts = {
-                "pending": sum(case.state in {"received", "opened"} and not case.conflict_pending for case in matches),
-                "needs_evidence": sum(case.state == "needs_evidence" and not case.conflict_pending for case in matches),
-                "returned": sum(case.state == "returned" and not case.conflict_pending for case in matches),
-                "quarantined": sum(case.conflict_pending for case in matches)
+                "pending": sum(case.state in {"received", "opened"} and not case.conflict_pending and not case.source_blocked for case in matches),
+                "needs_evidence": sum(case.state == "needs_evidence" and not case.conflict_pending and not case.source_blocked for case in matches),
+                "returned": sum(case.state == "returned" and not case.conflict_pending and not case.source_blocked for case in matches),
+                "quarantined": sum((case.conflict_pending or case.source_blocked) and not case.terminal for case in matches)
                 + sum(row["resolved_at"] is None for row in source_quarantine),
             }
             if after is not None:
@@ -289,6 +320,15 @@ class DecisionInbox:
                 raise PlatformError(403, "DECISION_SUPERVISOR_REQUIRED", "需由研究主管處理隔離或指派研究。")
             if case.owner_actor_id not in (None, actor) and role != "research_supervisor":
                 raise PlatformError(403, "DECISION_CASE_OWNER_REQUIRED", "請由案件負責人或研究主管接續。")
+            # A later notice can supersede the reason for closure. A new registration
+            # or a successful lookup never reopens a terminal event.
+            if case.terminal:
+                if action in SOURCE_CHECKS:
+                    condition = self.intake.check_current_source(case.source, case.event, self._clock())
+                    if condition and condition.code in TERMINAL_STATES:
+                        self._block_source(store, case, condition, actor, role, self._clock(), correlation_id)
+                        return None, False, (409, condition.code, condition.detail, False)
+                raise PlatformError(409, "DECISION_SOURCE_CLOSED", "原事件已失效，請由來源建立新事件。")
             if action not in self._actions(case, principal):
                 raise PlatformError(409, "DECISION_ACTION_UNAVAILABLE", "案件目前狀態無法執行此操作。")
 
@@ -307,42 +347,21 @@ class DecisionInbox:
                 else:
                     return None, False, (409, "DECISION_CONFLICT_TARGET_UNAVAILABLE", "指定的衝突版本不存在或已處理。", False)
                 row = case.conflicts[target]
-            checked = action in {"take", "reopen", "retain_original", "assign_research", *HANDOFF_ACTIONS}
+            checked = action in SOURCE_CHECKS
             if checked:
-                # A live re-check against the source authority, not just the hash
-                # recorded at intake; a binding that has since expired, been
-                # deactivated, had its consent withdrawn, or a model/pool
-                # withdrawn from the registry must be a distinct, persisted
-                # terminal condition instead of only an ephemeral error that
-                # leaves the case looking untouched on the next read.
                 try:
                     quarantine = self.intake.check_current_source(case.source, case.event, now)
                     if quarantine is None:
                         self.intake.verify_evidence(case.source, case.event)
                 except SourceAuthorityUnknown as exc:
-                    if row is None:
-                        raise
-                    self._pending_query(row, now, exc.code)
-                    self._record_query(store, case, row, actor, role, now, correlation_id)
+                    if row is not None:
+                        self._pending_query(row, now, exc.code)
+                        self._record_query(store, case, row, actor, role, now, correlation_id)
+                    else:
+                        self._block_source(store, case, exc, actor, role, now, correlation_id)
                     return None, False, (exc.status, exc.code, exc.detail, exc.retryable)
                 if quarantine is not None:
-                    if (
-                        case.source_block is None or case.source_block["resolved_at"] is not None
-                        or case.source_block["reason_code"] != quarantine.code
-                    ):
-                        # Refresh to the latest confirmed reason even when a block
-                        # is already in place -- the condition can itself change
-                        # (e.g. expired, then separately deactivated) and the
-                        # persisted state must reflect what was most recently
-                        # confirmed, not freeze at the first-ever reason.
-                        case.source_block = {
-                            "reason_code": quarantine.code,
-                            "source_time": wire_time(quarantine.source_time) if quarantine.source_time else None,
-                            "blocked_at": wire_time(now), "resolved_at": None,
-                        }
-                        case.version += 1
-                        case.updated_at = now
-                        self._record_change(store, case, "quarantine", actor, "pantheon_adapter", "research_supervisor", quarantine.code, now, correlation_id)
+                    self._block_source(store, case, quarantine, actor, role, now, correlation_id)
                     return None, False, (409, quarantine.code, quarantine.detail, False)
             research = self._find_research(case, now) if action == "link_research" else None
             if research is not None:
@@ -390,14 +409,39 @@ class DecisionInbox:
         assert value is not None
         return value, replayed
 
+    def _block_source(
+        self, store: DecisionStore, case: DecisionCase, error: MemberSourceQuarantined | SourceAuthorityUnknown,
+        actor: str, role: str, now: datetime, correlation_id: str,
+    ) -> None:
+        condition = error if isinstance(error, MemberSourceQuarantined) else None
+        block = {
+            "reason_code": error.code, "event_version": case.event["event_version"],
+            "source_time": wire_time(condition.source_time) if condition and condition.source_time else None,
+            "source_version": condition.source_version if condition else None,
+            "blocked_at": wire_time(now), "resolved_at": None,
+        }
+        if case.source_block:
+            if case.terminal and case.source_block["reason_code"] == error.code:
+                # Preserve the authority timestamp even if a later registry read
+                # only reports absence, with no dated notice.
+                if not block["source_time"] or case.source_block.get("source_time") == block["source_time"]:
+                    return
+            case.source_history.append(case.source_block)
+        case.source_block = block
+        case.state = TERMINAL_STATES.get(error.code, case.state)
+        case.version += 1
+        case.updated_at = now
+        self._record_change(store, case, "quarantine", actor, role, None if case.terminal else "research_supervisor",
+                            error.code, now, correlation_id)
+
     @staticmethod
     def _backfill_legacy_view(value: dict[str, Any]) -> dict[str, Any]:
         # A replayed action receipt persisted before `source_block`/`queried_at`
         # existed would otherwise violate the current closed response contract
         # on an idempotent resend; backfill rather than guess their content.
-        value.setdefault("source_block", None)
-        for row in value.get("conflicts", []):
-            row.setdefault("queried_at", None)
+        value["source_block"] = _block_view(value.get("source_block"))
+        value["source_history"] = [_block_view(entry) for entry in value.get("source_history", [])]
+        value["conflicts"] = [_conflict_view(row, value["event"]) for row in value.get("conflicts", [])]
         return value
 
     def _stored_case(self, store: DecisionStore, principal: Principal, case_id: str) -> DecisionCase:
@@ -446,7 +490,7 @@ class DecisionInbox:
         self, case: DecisionCase, principal: Principal, *, research: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if research is None:
-            research = self._find_research(case, self._clock()) if case.state == "opened" and not case.conflict_pending else []
+            research = self._find_research(case, self._clock()) if case.state == "opened" and not case.conflict_pending and not case.source_blocked else []
         actions = self._actions(case, principal)
         return deepcopy({
             "id": case.id, "tenant_id": case.source.tenant_id, "version": case.version,
@@ -460,7 +504,8 @@ class DecisionInbox:
             "formal_research": research, "conflicts": [_conflict_view(row, case.event) for row in case.conflicts.values()],
             "conflict_pending": case.conflict_pending, "timeline": case.timeline,
             "member_binding": case.source.member_binding.versions() if case.source.member_binding else None,
-            "source_block": case.source_block,
+            "source_block": _block_view(case.source_block),
+            "source_history": [_block_view(entry) for entry in case.source_history],
         })
 
     @staticmethod
@@ -471,7 +516,7 @@ class DecisionInbox:
     @staticmethod
     def _actions(case: DecisionCase, principal: Principal) -> list[str]:
         supervisor = "research_supervisor" in principal.roles
-        if principal.roles.isdisjoint(WRITE_ROLES):
+        if case.terminal or principal.roles.isdisjoint(WRITE_ROLES):
             return []
         if case.conflict_pending:
             return ["retain_original"] if supervisor else []

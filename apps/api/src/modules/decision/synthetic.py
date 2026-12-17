@@ -21,7 +21,7 @@ from .member_portfolio import MemberPortfolioBinding, MemberPortfolioLookup
 from .repository import SQLiteDecisionRepository
 from .research import SyntheticResearch
 from .service import DecisionInbox
-from .source_authority import AuthorityEvent, EventKey, SourceAuthority
+from .source_authority import AuthorityEvent, EventKey, SourceAuthority, SourceCondition
 
 
 # This is deliberately repository-relative for the synthetic adapter: an
@@ -47,6 +47,10 @@ class SyntheticSourceAuthority:
 
     def __init__(self, records: tuple[AuthorityEvent, ...] = ()) -> None:
         self.records = {row.key: row for row in records}
+        self.conditions: dict[EventKey, SourceCondition] = {}
+
+    def condition(self, key: EventKey) -> SourceCondition | None:
+        return self.conditions.get(key)
 
     def lookup(self, key: EventKey) -> AuthorityEvent | None:
         return self.records.get(key)

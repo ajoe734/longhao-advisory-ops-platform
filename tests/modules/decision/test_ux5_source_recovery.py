@@ -13,17 +13,9 @@ implementation already covered by qa/test_ux_v4_decision.py:
      fake standing in for the real Pantheon/M02 integration -- there is no
      such adapter in this repository) blocks without quarantining and
      recovers by reusing the same case/event, not a new one;
-  4. a validity window that has merely elapsed is a distinct, recoverable
-     terminal condition from one explicitly deactivated, and keeps the
-     authority's own timestamp instead of only the receive time;
-  5. the formal case-detail entry point denies a role with no research
-     scope and recovers cleanly after a stale version and an unknown query.
-
-No new wire action or state is introduced: api/openapi.yaml's closed
-DecisionActionCode/DecisionCaseSummary.state enums are out of this task's
-write_scopes, so every behaviour below is reached through the existing
-eight actions and five states, distinguished by new, free-form Problem
-`code` values and additive (not breaking) response fields.
+  4. expired and withdrawn cases are distinct terminal states. Ambiguous
+     loss of a live binding stays blocked pending positive re-verification;
+  5. the formal case-detail entry point enforces roles and version recovery.
 """
 from __future__ import annotations
 
@@ -197,6 +189,9 @@ def test_expired_member_binding_is_a_distinct_terminal_state_with_source_time_an
     resolved_queue = client.get(CASES, headers=identity("research-supervisor")).json()
     resolved_row = next(r for r in resolved_queue["source_quarantine"] if r["event_id"] == event["event_id"])
     assert resolved_row["resolved_at"]
+    assert post_event(client, event, key="expired-recovery").json()["status"] == "duplicate"
+    page = client.get(CASES, headers=identity("research-supervisor")).json()
+    assert next(r for r in page["source_quarantine"] if r["event_id"] == event["event_id"]) == resolved_row
 
 
 def test_existing_case_resend_unknown_query_persists_block_until_explicitly_verified(platform, monkeypatch):
@@ -333,12 +328,11 @@ def test_retain_original_cannot_substitute_a_reason_for_an_unavailable_source_ch
     assert all(row["resolved_at"] is None for row in still_pending["conflicts"])
 
 
-def test_act_time_member_binding_expiry_is_a_persisted_distinct_terminal_state_and_recovers(platform, monkeypatch):
+def test_act_time_expiry_closes_the_case_and_reactivation_requires_a_new_event(platform, monkeypatch):
     """Codex reopen finding 3: an already-received case whose member source is
     found expired only when an action is attempted (not at intake) must get a
     distinct, persisted terminal reason/source-time -- not a generic, ephemeral
-    409 that leaves the case looking completely untouched -- and must recover
-    through the same case once the authority genuinely confirms validity again.
+    409 that leaves the case looking completely untouched -- and must never silently re-open.
     """
     client, _world = platform
     event = event_from(client, "member")
@@ -362,15 +356,14 @@ def test_act_time_member_binding_expiry_is_a_persisted_distinct_terminal_state_a
         assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_EXPIRED"
 
         persisted = client.get(case_url, headers=identity()).json()
-        assert persisted["state"] == "received", "the attempted action itself must not silently succeed"
+        assert persisted["state"] == "source_expired" and persisted["allowed_actions"] == []
         assert persisted["source_block"]["reason_code"] == "DECISION_MEMBER_BINDING_EXPIRED"
         assert persisted["source_block"]["source_time"] == wire_time(expiry)
         assert persisted["source_block"]["resolved_at"] is None
         assert persisted["version"] > record.json()["version"], "the block itself is a recorded version change"
 
-    recovered = action(client, client.get(case_url, headers=identity()), "take")
-    assert recovered.status_code == 200 and recovered.json()["state"] == "opened"
-    assert recovered.json()["source_block"]["resolved_at"]
+    assert action(client, client.get(case_url, headers=identity()), "take").status_code == 409
+    assert post_event(client, dict(event, event_id=str(uuid4()))).status_code == 202
 
 
 def test_formal_entry_point_denies_wrong_role_and_recovers_after_stale_version_and_unknown_query(platform, monkeypatch):
@@ -406,10 +399,12 @@ def test_formal_entry_point_denies_wrong_role_and_recovers_after_stale_version_a
     assert blocked.status_code == 503
     assert blocked.json()["code"] == "DECISION_SOURCE_QUERY_UNKNOWN"
     assert blocked.json()["retryable"] is True
-    unchanged = client.get(case_url, headers=identity())
-    assert unchanged.json()["version"] == refreshed.json()["version"]
+    blocked_case = client.get(case_url, headers=identity())
+    assert blocked_case.json()["version"] == refreshed.json()["version"] + 1
+    assert blocked_case.json()["source_block"]["reason_code"] == "DECISION_SOURCE_QUERY_UNKNOWN"
+    assert action(client, refreshed, "supplement", key="recover-unknown-query").status_code == 412
 
-    recovered = action(client, refreshed, "supplement", key="recover-unknown-query")
+    recovered = action(client, blocked_case, "supplement", key="recover-unknown-query")
     assert recovered.status_code == 200 and recovered.json()["review_case_id"]
     assert client.get(case_url, headers=identity()).json()["id"] == case_id
 
@@ -487,19 +482,14 @@ def test_retain_original_ambiguous_target_failure_does_not_incidentally_clear_a_
     assert second.status_code == 409
 
     real_lookup = SyntheticMemberPortfolioLookup.lookup
-    expiry = utc_now() - timedelta(minutes=1)
-
-    def expired(self, tenant_id, portfolio_ref):
-        binding = real_lookup(self, tenant_id, portfolio_ref)
-        return replace(binding, effective_until=expiry) if binding else None
-
     with monkeypatch.context() as patch:
-        patch.setattr(SyntheticMemberPortfolioLookup, "lookup", expired)
+        patch.setattr(SyntheticMemberPortfolioLookup, "lookup", lambda *args: None)
+        current = client.get(case_url, headers=identity("research-supervisor"))
         blocked = action(
-            client, client.get(case_url, headers=identity("research-supervisor")), "retain_original",
-            actor="research-supervisor", reason="先確認過期",
+            client, current, "retain_original", actor="research-supervisor",
+            reason="確認來源狀態", target_payload_sha256=current.json()["conflicts"][0]["payload_sha256"],
         )
-        assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_EXPIRED"
+        assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
 
         # The binding answers normally again, so the live recheck would allow
         # clearing the block -- but the action itself is ambiguous and must
@@ -605,13 +595,7 @@ def test_query_conflict_source_rejects_a_second_digest_claiming_an_already_confi
     )
 
 
-def test_member_binding_missing_on_recheck_is_a_persisted_distinct_terminal_state(platform, monkeypatch):
-    """Codex reopen round 2, finding 3: when a live re-check finds the member
-    binding entirely gone (e.g. consent withdrawn, not merely mismatched),
-    that is a distinct, persisted terminal condition -- not a generic
-    DECISION_MEMBER_BINDING_CHANGED that rolls back and leaves the case
-    looking completely untouched.
-    """
+def test_member_binding_missing_is_persisted_but_does_not_imply_revocation(platform, monkeypatch):
     client, _world = platform
     event = event_from(client, "member")
     received = post_event(client, event, key="binding-missing-recheck")
@@ -628,7 +612,7 @@ def test_member_binding_missing_on_recheck_is_a_persisted_distinct_terminal_stat
         assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
 
         persisted = client.get(case_url, headers=identity()).json()
-        assert persisted["state"] == "received", "the attempted action itself must not silently succeed"
+        assert persisted["state"] == "received"  # No dated withdrawal or expiry notice.
         assert persisted["source_block"]["reason_code"] == "DECISION_MEMBER_BINDING_MISSING"
         assert persisted["source_block"]["resolved_at"] is None
         assert persisted["version"] > record.json()["version"], "the block itself is a recorded version change"
@@ -660,14 +644,19 @@ def test_model_source_withdrawn_from_registry_blocks_existing_case_actions(platf
         blocked = action(client, record, "take")
         assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_SOURCE_WITHDRAWN"
         persisted = client.get(case_url, headers=identity()).json()
-        assert persisted["state"] == "received"
+        assert persisted["state"] == "source_withdrawn" and persisted["allowed_actions"] == []
         assert persisted["source_block"]["reason_code"] == "DECISION_SOURCE_WITHDRAWN"
-        assert persisted["source_block"]["source_time"] is None, "no authority timestamp exists for a withdrawn registration"
+        assert persisted["source_block"]["source_time"] is None  # Registry absence supplies no source clock.
+        page = client.get(CASES, params={"q": event["event_id"]}, headers=identity()).json()
+        assert page["counts"]["pending"] == 0
+        assert page["items"][0]["state"] == "source_withdrawn"
+        intake._sources[source_key] = replace(removed, owner_ref="SYN-NEW-OWNER", agent_ref="SYN-NEW-AGENT")
+        assert action(client, client.get(case_url, headers=identity()), "take").status_code == 409
+        assert action(client, client.get(case_url, headers=identity()), "supplement").status_code == 409
+        assert not world.modules["M06"].repository.snapshot().cases
     finally:
         intake._sources[source_key] = removed
-
-    recovered = action(client, client.get(case_url, headers=identity()), "take")
-    assert recovered.status_code == 200 and recovered.json()["state"] == "opened"
+    assert action(client, client.get(case_url, headers=identity()), "take").status_code == 409
 
 
 def test_source_block_reason_refreshes_when_the_live_condition_changes(platform, monkeypatch):
@@ -691,9 +680,11 @@ def test_source_block_reason_refreshes_when_the_live_condition_changes(platform,
         binding = real_lookup(self, tenant_id, portfolio_ref)
         return replace(binding, effective_until=expiry) if binding else None
 
+    withdrawn_at = utc_now() - timedelta(seconds=20)
+
     def inactive(self, tenant_id, portfolio_ref):
         binding = real_lookup(self, tenant_id, portfolio_ref)
-        return replace(binding, entitlement_active=False) if binding else None
+        return replace(binding, authorization_active=False, authorization_version=2, revoked_at=withdrawn_at)
 
     with monkeypatch.context() as patch:
         patch.setattr(SyntheticMemberPortfolioLookup, "lookup", expired)
@@ -710,6 +701,11 @@ def test_source_block_reason_refreshes_when_the_live_condition_changes(platform,
             "the persisted block must track the latest confirmed reason, not freeze on the first"
         )
         assert second_persisted["version"] > first_persisted["version"]
+        assert second_persisted["state"] == "source_withdrawn"
+        assert second_persisted["source_block"]["source_version"] == 2
+        assert second_persisted["source_block"]["source_time"] == wire_time(withdrawn_at)
+        assert second_persisted["source_history"] == [first_persisted["source_block"]]
+        assert second_persisted["source_history"][0]["source_time"] == wire_time(expiry)
 
 
 def test_legacy_conflict_row_missing_content_does_not_crash_and_recovers_on_resend(platform):

@@ -6402,7 +6402,8 @@
       "member_binding": null,
       "conflict_pending": false,
       "timeline": [],
-      "source_block": null
+      "source_block": null,
+      "source_history": []
     }
   },
   "act_on_decision_case": {
@@ -6474,7 +6475,8 @@
       "member_binding": null,
       "conflict_pending": false,
       "timeline": [],
-      "source_block": null
+      "source_block": null,
+      "source_history": []
     }
   },
   "get_research_case_workbench": {

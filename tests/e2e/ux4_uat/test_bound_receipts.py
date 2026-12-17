@@ -1,11 +1,12 @@
 """Exercise the real synthetic M02 read port, without substituting M05 bindings."""
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 import pytest
 
 from longhao_platform.types import utc_now
+from modules.decision.source_authority import EventKey, SourceCondition
 from modules.pantheon_intake.domain import wire_time
 from qa import test_ux_v4_member_portfolio as private
 from qa.test_ux_v4_decision import CASES, action, event_from, identity, post_event
@@ -71,14 +72,49 @@ def test_bound_intake(tenant, monkeypatch, change):
     assert private.get_binding(s, ref) is None
     rejected("MISSING")
     blocked = action(s.client, opened, "supplement")
-    # UX5-DECISION-DEV (Codex reopen round 2, finding 3): a live re-check that
-    # finds the binding entirely gone, not merely mismatched, is a distinct,
-    # persisted terminal condition -- not the generic CHANGED signal that
-    # left the case looking untouched.
+    # The active-only port cannot distinguish suspension from a profile edit.
     assert blocked.status_code == 409 and blocked.json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
     persisted = s.client.get(path, headers=identity()).json()
     assert persisted["source_block"]["reason_code"] == "DECISION_MEMBER_BINDING_MISSING"
     assert persisted["source_block"]["resolved_at"] is None
+
+
+def test_bound_withdrawal_needs_a_dated_authority_notice(tenant, monkeypatch):
+    """The synthetic notice uses M02's receipt. Its active-only port supplies no cause."""
+    (s, authority, _, _), _ = tenant
+    for capability in subscription.CAPABILITIES:
+        authority.approve(capability, subscription.CUSTOMER_DISPLAY, subscription.SERVICE_ACTIVATION)
+    route, binding, event = bound_event(s, monkeypatch)
+    accepted = post_event(s.client, event)
+    path = f"{CASES}/{accepted.json()['decision_case_id']}"
+    current = s.call("member-b", "GET", route)
+    with monkeypatch.context() as patch:
+        patch.setattr(private, "MEMBER", "member-b")
+        private.consent(s, route, current.etag, scopes=())
+    assert private.get_binding(s, str(binding.member_portfolio_ref)) is None
+    record = s.client.get(path, headers=identity())
+    assert action(s.client, record, "take").json()["code"] == "DECISION_MEMBER_BINDING_MISSING"
+    pending = s.client.get(path, headers=identity())
+    assert pending.json()["source_block"]["source_time"] is None
+
+    # Explicit fixture for the unavailable M02 -> M05 status feed. Only use
+    # the member-authorized response. No M02 storage access from the consumer.
+    workspace = s.call("member-b", "GET", route).body
+    withdrawal = workspace["authorization_history"][-1]
+    assert withdrawal["scopes"] == [] and withdrawal["version"] > binding.authorization_version
+    assert withdrawal["member_id"] == str(binding.member_id)
+    assert workspace["member_portfolio_ref"] == event["portfolio"]["portfolio_ref"]
+    key = EventKey(s.world.tenant_id, **event["portfolio"], event_id=event["event_id"],
+                   event_version=event["event_version"])
+    at = datetime.fromisoformat(withdrawal["recorded_at"])
+    provider = s.service("M05", "delivery_decisions").intake.source_authority
+    provider.conditions[key] = SourceCondition(key, "withdrawn", withdrawal["version"], at)
+    assert action(s.client, pending, "take").json()["code"] == "DECISION_SOURCE_WITHDRAWN"
+    closed = s.client.get(path, headers=identity()).json()
+    assert closed["state"] == "source_withdrawn" and not closed["allowed_actions"]
+    assert closed["source_block"]["source_time"] == wire_time(at)
+    assert closed["source_block"]["source_version"] == withdrawal["version"]
+    assert closed["source_history"] == [pending.json()["source_block"]]
 
 
 def publish_and_check(s, record, service_code, recipient, other):

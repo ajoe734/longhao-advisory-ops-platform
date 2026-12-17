@@ -29164,6 +29164,10 @@ components:
       type: object
       additionalProperties: false
       properties:
+        source_block:
+          anyOf:
+          - $ref: '#/components/schemas/DecisionSourceBlock'
+          - type: 'null'
         id: *id001
         event_id: *id001
         portfolio:
@@ -29178,6 +29182,8 @@ components:
           - needs_evidence
           - returned
           - handed_off
+          - source_expired
+          - source_withdrawn
         decided_at: *id013
         received_at: *id013
         review_case_id:
@@ -29194,6 +29200,7 @@ components:
           - *id001
           - type: 'null'
       required:
+      - source_block
       - id
       - event_id
       - portfolio
@@ -29245,6 +29252,10 @@ components:
           - DECISION_MEMBER_BINDING_INACTIVE
           - DECISION_MEMBER_BINDING_EXPIRED
           - DECISION_SOURCE_WITHDRAWN
+          - DECISION_SOURCE_EXPIRED
+          - DECISION_SOURCE_QUERY_UNKNOWN
+          - DECISION_SOURCE_RESPONSE_INVALID
+          - DECISION_MEMBER_BINDING_CHANGED
         received_at: *id013
         resolved_at:
           anyOf:
@@ -29268,6 +29279,14 @@ components:
       additionalProperties: false
       properties:
         reason_code: *id120
+        event_version:
+          anyOf:
+          - *id015
+          - type: 'null'
+        source_version:
+          anyOf:
+          - *id015
+          - type: 'null'
         source_time:
           anyOf:
           - *id013
@@ -29279,6 +29298,8 @@ components:
           - type: 'null'
       required:
       - reason_code
+      - event_version
+      - source_version
       - source_time
       - blocked_at
       - resolved_at
@@ -29412,6 +29433,10 @@ components:
           anyOf:
           - $ref: '#/components/schemas/DecisionSourceBlock'
           - type: 'null'
+        source_history:
+          type: array
+          items:
+            $ref: '#/components/schemas/DecisionSourceBlock'
       required:
       - id
       - tenant_id
@@ -29435,6 +29460,7 @@ components:
       - conflict_pending
       - timeline
       - source_block
+      - source_history
     ResearchArtifact:
       type: object
       additionalProperties: false

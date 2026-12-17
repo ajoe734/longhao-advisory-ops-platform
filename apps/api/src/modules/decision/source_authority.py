@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Protocol
+from typing import Literal, Protocol
 
 
 @dataclass(frozen=True)
@@ -26,7 +26,20 @@ class AuthorityEvent:
     source_time: datetime
 
 
+@dataclass(frozen=True)
+class SourceCondition:
+    key: EventKey
+    state: Literal["expired", "withdrawn"]
+    version: int
+    source_time: datetime
+
+
 class SourceAuthority(Protocol):
+    def condition(self, key: EventKey) -> SourceCondition | None:
+        """An explicit source notice for this event, independent of active bindings."""
+        ...
+
+
     def lookup(self, key: EventKey) -> AuthorityEvent | None:
         """None is an explicit negative answer. Raise on indeterminate results."""
         ...

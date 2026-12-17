@@ -263,6 +263,7 @@ def _case_to_json(case: Any) -> dict[str, Any]:
         "conflicts": case.conflicts,
         "timeline": case.timeline,
         "source_block": case.source_block,
+        "source_history": case.source_history,
     }
 
 
@@ -280,12 +281,13 @@ def _case_from_json(value: dict[str, Any], case_type: type[Any]) -> Any:
         candidate_id=value["candidate_id"], review_case_id=value["review_case_id"],
         assigned_analyst_id=value["assigned_analyst_id"], linked_research=value["linked_research"],
         conflicts=value["conflicts"], timeline=value["timeline"],
-        source_block=value.get("source_block"),
+        source_block=value.get("source_block"), source_history=value.get("source_history", []),
     )
 
 
 def _binding_to_json(binding: MemberPortfolioBinding) -> dict[str, Any]:
     result = asdict(binding)
+    result["revoked_at"] = wire_time(binding.revoked_at) if binding.revoked_at else None
     result["effective_from"] = wire_time(binding.effective_from)
     result["effective_until"] = wire_time(binding.effective_until) if binding.effective_until else None
     return result
@@ -295,7 +297,8 @@ def _binding_from_json(value: dict[str, Any] | None) -> MemberPortfolioBinding |
     if value is None:
         return None
     return MemberPortfolioBinding(
-        **{**value, "effective_from": _parse_time(value["effective_from"]),
+        **{**value, "revoked_at": _parse_time(value["revoked_at"]) if value.get("revoked_at") else None,
+           "effective_from": _parse_time(value["effective_from"]),
            "effective_until": _parse_time(value["effective_until"]) if value["effective_until"] else None}
     )
 

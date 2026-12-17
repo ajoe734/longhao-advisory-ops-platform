@@ -143,3 +143,78 @@ def test_every_timeout_is_atomic_and_resolved_replay_keeps_conclusion(platform, 
         patch.setattr(SyntheticMemberPortfolioLookup, "lookup", lambda *args: pytest.fail("re-queried resolved row"))
         assert post_event(client, event).status_code == 409
         assert sample_case(client, "member").json() == resolved.json()
+
+
+@pytest.mark.parametrize("condition", ["expired", "withdrawn"])
+def test_dated_authority_notice_stops_dispatch_after_reregistration(platform, condition):
+    from modules.decision.source_authority import SourceCondition
+
+    client, world = platform
+    inbox = world.service("M05", "delivery_decisions")
+    record = sample_case(client, "model")
+    key = authority_record(world, record.json()["event"]).key
+    at = utc_now() - timedelta(minutes=3)
+    notice = SourceCondition(key, condition, 7, at)
+    inbox.intake.source_authority.conditions[key] = notice
+    assert action(client, record, "take").status_code == 409
+    closed = sample_case(client, "model")
+    assert closed.json()["state"] == "source_" + condition
+    block = closed.json()["source_block"]
+    assert block["source_time"] == wire_time(at) and block["source_version"] == 7
+    assert block["event_version"] == key.event_version
+    assert closed.json()["allowed_actions"] == []
+    page = client.get(CASES, params={"q": key.event_id}, headers=identity()).json()
+    assert page["counts"]["pending"] == 0 and page["items"][0]["source_block"] == block
+    del inbox.intake.source_authority.conditions[key]
+    assert action(client, closed, "take").status_code == 409
+    assert sample_case(client, "model").json() == closed.json()
+
+
+def test_legacy_receipt_and_quarantine_match_closed_schemas_after_sqlite_restart(platform):
+    import yaml
+    from jsonschema import Draft202012Validator, FormatChecker
+    from modules.decision.repository import SQLiteDecisionRepository
+
+    client, world = platform
+    inbox = world.service("M05", "delivery_decisions")
+    event = dict(sample_case(client, "model").json()["event"], event_version=2, rationale="異稿")
+    assert post_event(client, event).status_code == 409
+    pending = sample_case(client, "model")
+
+    def resolve():
+        return action(client, pending, "retain_original", actor="research-supervisor", key="original-key")
+
+    assert resolve().status_code == 200
+    bad = event_from(client, "member")
+    bad["portfolio"]["portfolio_ref"] = "missing"
+    assert post_event(client, bad).status_code == 409
+
+    def legacy(store):
+        for (_, _, key), (_, receipt) in store.receipts.items():
+            if key == "original-key":
+                receipt.pop("source_block")
+                receipt.pop("source_history")
+                receipt["conflicts"] = [{k: row[k] for k in (
+                    "payload_sha256", "event_version", "received_at", "resolved_at",
+                )} for row in receipt["conflicts"]]
+        for row in store.source_quarantine.values():
+            row.pop("source_time")
+
+    inbox.repository.atomic(legacy)
+    restored = SQLiteDecisionRepository(":memory:")
+    inbox.repository._connection.backup(restored._connection)
+    inbox.repository = restored
+    replay = resolve()
+    assert replay.headers["idempotency-replayed"] == "true"
+    assert replay.json()["conflicts"][0]["query_state"] is None
+    assert replay.json()["conflicts"][0]["resolved_by"] is None
+    page = client.get(CASES, headers=identity("research-supervisor"))
+    assert page.json()["source_quarantine"][0]["source_time"] is None
+    schemas = yaml.safe_load((ROOT / "api/openapi.yaml").read_text())["components"]["schemas"]
+    for name, response in (("DecisionCase", sample_case(client, "model")), ("DecisionCase", replay),
+                           ("DecisionInboxPage", page)):
+        assert response.status_code == 200
+        Draft202012Validator(
+            {"$ref": "#/components/schemas/" + name, "components": {"schemas": schemas}},
+            format_checker=FormatChecker(),
+        ).validate(response.json())
