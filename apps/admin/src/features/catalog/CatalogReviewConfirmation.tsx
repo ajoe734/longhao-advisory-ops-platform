@@ -31,7 +31,10 @@ function sameEvidence(before: KnownImpact, after: ServiceImpact) {
   const source = before.association_snapshot;
   const latest = after.association_snapshot;
   const sameGroup = (a: ImpactGroup, b: ImpactGroup) => a.count === b.count &&
-    a.items.every(({ id, version }, i) => id === b.items[i].id && version === b.items[i].version);
+    a.items.every(({ id, version }, i) => {
+      const item = b.items[i];
+      return item?.id === id && item.version === version;
+    });
   return source.source_version === latest.source_version && source.observed_at === latest.observed_at &&
     source.valid_until === latest.valid_until && sameGroup(before.active_services, after.active_services) &&
     sameGroup(before.pending_applications, after.pending_applications);
