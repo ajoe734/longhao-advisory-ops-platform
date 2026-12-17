@@ -47,9 +47,11 @@ def _version(value: str) -> int:
 
 def _expected(request: Request, *, create: bool = False) -> int:
     tag = _required(request, "if-match")
-    if create and tag == '"0"':
+    if create:
+        if tag != '"0"':
+            raise PlatformError(422, "INVALID_QUOTE_VERSION")
         return 0
-    if create or not re.fullmatch(r'"[0-9]+"', tag):
+    if not re.fullmatch(r'"[0-9]{1,10}"', tag):
         raise PlatformError(422, "INVALID_QUOTE_VERSION")
     return _version(tag[1:-1])
 
@@ -93,20 +95,26 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
     """Pass None when server authorities cannot be composed. Never substitute synthetic approvals."""
     router = APIRouter(prefix="/pricing/quotes", tags=["M02"])
 
-    def principal(request: Request) -> Principal:
+    async def authorize(request: Request) -> tuple[QuoteCommands, Principal]:
         if len(request.headers.getlist("authorization")) > 1:
             raise PlatformError(401, "AUTHENTICATION_REQUIRED")
-        actor = authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
+        identity = PlatformRequest(request.method, request.url.path, dict(request.headers))
+        actor = await run_in_threadpool(authenticator.authenticate, identity)
         if commands is None:
             raise PlatformError(503, "QUOTE_AUTHORITY_UNAVAILABLE")
-        return actor
+        if request.method == "GET":
+            async for chunk in request.stream():
+                if chunk:
+                    raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
+        return commands, actor
 
     def write(suffix: str, operation: str, fields: set[str]) -> None:
         create = operation == "create_quote"
         status = 201 if create else 200
 
         @router.post("/{quote_id}" + suffix, operation_id=operation, status_code=status)
-        async def submit(request: Request, quote_id: str, actor: Principal = Depends(principal)):
+        async def submit(request: Request, quote_id: str, access=Depends(authorize)):
+            service, actor = access
             uid = _quote_id(quote_id)
             version = _expected(request, create=create)
             key = _required(request, "idempotency-key")
@@ -118,7 +126,7 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
             correlation = getattr(request.state, "correlation_id", None)
             command = Command(operation, "fixed_quote", uid, version, key, payload,
                               correlation_id=UUID(str(correlation)) if correlation else uuid4())
-            result = await run_in_threadpool(commands.execute, command, actor)
+            result = await run_in_threadpool(service.execute, command, actor)
             return _response({"quote_id": str(result.aggregate_id), "version": result.version,
                               **result.response}, status=status, replayed=result.replayed)
 
@@ -128,12 +136,13 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
     write("/receipts", "receive_quote_receipt", {"evidence_id"})
 
     @router.get("/{quote_id}", operation_id="read_quote")
-    def read(request: Request, quote_id: str, actor: Principal = Depends(principal)):
+    def read(request: Request, quote_id: str, access=Depends(authorize)):
+        service, actor = access
         versions = request.query_params.getlist("version")
         if len(versions) > 1 or request.query_params.keys() - {"version"}:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
         version = _version(versions[0]) if versions else None
-        quote = commands.get(actor, _quote_id(quote_id), version=version)
+        quote = service.get(actor, _quote_id(quote_id), version=version)
         snapshot = quote.snapshot
         return _response({
             "quote_id": snapshot.quote_id, "version": quote.version, "number": snapshot.number,
@@ -144,18 +153,20 @@ def create_quote_router(authenticator: Authenticator, commands: QuoteCommands | 
         })
 
     @router.get("/{quote_id}/preview", operation_id="preview_quote")
-    def preview(request: Request, quote_id: str, actor: Principal = Depends(principal)):
+    def preview(request: Request, quote_id: str, access=Depends(authorize)):
+        service, actor = access
         if request.query_params:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
         # Preview.version is a terms number, never the aggregate ETag.
-        return JSONResponse(commands.preview(actor, _quote_id(quote_id)), headers={"Cache-Control": "no-store"})
+        return JSONResponse(service.preview(actor, _quote_id(quote_id)), headers={"Cache-Control": "no-store"})
 
     @router.get("/{quote_id}/acceptance", operation_id="check_accepted_quote")
-    def acceptance(request: Request, quote_id: str, actor: Principal = Depends(principal)):
+    def acceptance(request: Request, quote_id: str, access=Depends(authorize)):
+        service, actor = access
         if request.query_params:
             raise PlatformError(422, "INVALID_QUOTE_REFERENCE")
         uid, version = _quote_id(quote_id), _expected(request)
-        accepted = commands.accepted_for_application(actor, uid, expected_version=version)
+        accepted = service.accepted_for_application(actor, uid, expected_version=version)
         return _response({"quote_id": str(uid), "version": version, "accepted": accepted is not None})
 
     return router
