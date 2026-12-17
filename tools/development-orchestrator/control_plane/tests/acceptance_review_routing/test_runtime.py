@@ -858,6 +858,18 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
         self.assertEqual({key for key, value in workers.items() if "redispatch_after" in value},
                          {"peer", "other", "a-second"})
 
+        # A late event must not reorder tied completions during trimming.
+        workers["z-first"]["last_event_at"] = (now + timedelta(seconds=1)).isoformat()
+        workers["expired"] = {"status": "failed", "last_event_at": now.isoformat()}
+        runtime.trim_worker_history(state, 1)
+        self.assertIn("z-first", state["workers"])
+        self.assertNotIn("expired", state["workers"])
+        runtime_repo.save_runtime_state(self.config, state)
+        restored = runtime_repo.load_runtime_state(self.config)["workers"]
+        self.assertEqual(set(restored), {"peer", "other", "a-second"})
+        self.assertTrue(runtime.redispatch_is_deferred(
+            restored, task["id"], "Codex2", now=now, current_fingerprint=lambda: worker["progress_fingerprint"]))
+
     def test_redispatch_committed_advance_or_block_retires_progress_before_reload(self):
         self.git(self.root, "init", "-b", "dev")
         self.git(self.root, "commit", "--allow-empty", "-m", "candidate")
@@ -890,12 +902,12 @@ class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.Test
                     expected_completion_statuses=set(), now=now + timedelta(seconds=1)))
                 live = runtime.load_status(self.config)["tasks"][0]
                 self.assertEqual(live["worker_outcomes"]["dev"]["command"], command)
+                self.assertNotIn("redispatch_after", old)
+                self.assertEqual(new["terminal_outcome"], outcome)
                 runtime.trim_worker_history(state, 1)
                 self.assertEqual(list(state["workers"]), ["dev"])
                 runtime_repo.save_runtime_state(self.config, state)
                 self.assertFalse(runtime_repo.load_runtime_state(self.config)["workers"])
-                self.assertNotIn("redispatch_after", old)
-                self.assertEqual(new["terminal_outcome"], outcome)
 
     def test_redispatch_legacy_snapshots_choose_latest_before_pruning(self):
         old = {"task_id": "T", "agent_id": "Codex2", "run_id": "z-old", "status": "completed",
