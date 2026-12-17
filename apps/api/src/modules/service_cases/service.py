@@ -52,7 +52,7 @@ from .fulfillment import (
 from .automation import DraftingAssistantPort
 from .ports import (
     ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
-    TechnicalResultPort, verified_refund,
+    TechnicalResultPort, ContactEvidencePort, verified_refund,
 )
 from .repository import InMemoryRepository, StoreState
 
@@ -87,23 +87,11 @@ _LOW_RISK_TEMPLATE_APPROVERS = {"service_response_service"}
 # the compliance (AML) queue.
 _LOW_RISK_TEMPLATE_BLOCKED_CATEGORIES = {"complaint", "refund", "research_question"}
 _CUSTOMER_VISIBLE_DISPATCH_STATES = {"sent", "delivered"}
-# A dispatch that actually reached its channel (the provider itself
-# confirmed it left for -- or landed at -- the customer); required as the
-# "必要結果" for a technical case before it may resolve (UC-14-C: transferring
-# the problem to the technical queue is not itself a result). "accepted"
-# (the provider merely queued it, with no confirmation it was sent) and
-# "failed" (a confirmed non-delivery) are each still "沒有處置結果", not a
-# produced customer-facing response -- citing either as this round's own
-# evidence previously let a technical case resolve as "repaired"/"fixed"
-# with nothing actually delivered to the customer.
-_DISPATCH_PROCESSED_STATES = {"sent", "delivered"}
-# resolution_code values that assert a specific, checkable fact rather than
-# a free-text label; resolve_service_case verifies each against the case's
-# own evidence before storing it (UC-14/S14.3 "不同類型有不同品質分母,不能都
-# 算成功").
-_CUSTOMER_NO_RESPONSE_CODES = {"customer_no_response"}
-_CUSTOMER_REJECTED_CODES = {"customer_rejected"}
-_REFUND_REJECTED_CODES = {"refund_rejected"}
+@dataclass(frozen=True)
+class Notice:
+    asset_id: str
+    state: str
+    occurred_at: datetime
 
 
 @dataclass(frozen=True)
@@ -112,6 +100,8 @@ class ServiceResponse:
     status: int = 200
     etag: str | None = None
     idempotency_replayed: bool = False
+    closure_block: str | None = None
+    notice: Notice | None = None
 
 
 @dataclass
@@ -151,6 +141,8 @@ class ServiceCaseService:
         service_evidence: ServiceEvidencePort | None = None,
         refund_outcomes: RefundOutcomePort | None = None,
         technical_results: TechnicalResultPort | None = None,
+        contact_evidence: ContactEvidencePort | None = None,
+        no_response_after: timedelta | None = None,
         non_refund_reasons: frozenset[str] = frozenset({"invoice_copy_only"}),
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
@@ -159,7 +151,7 @@ class ServiceCaseService:
             getattr(adapter, "is_fake", False)
             for adapter in (
                 repository, object_assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys,
-                qualifications, service_evidence, refund_outcomes, technical_results,
+                qualifications, service_evidence, refund_outcomes, technical_results, contact_evidence,
             )
         ):
             raise RuntimeError("fake M13 adapters are forbidden in production")
@@ -174,6 +166,10 @@ class ServiceCaseService:
         self.service_evidence = service_evidence
         self.refund_outcomes = refund_outcomes
         self.technical_results = technical_results
+        self.contact_evidence = contact_evidence
+        if no_response_after is not None and no_response_after < timedelta(0):
+            raise ValueError("negative observation window")
+        self.no_response_after = no_response_after
         self.non_refund_reasons = non_refund_reasons
         self._clock = clock
 
@@ -353,24 +349,24 @@ class ServiceCaseService:
         self._authorize_case_staff_principal(context)
         correlation_id = self._correlation(correlation_id)
 
-        def query(state: StoreState) -> _Outcome:
+        def query(state: StoreState) -> ServiceResponse:
             case = self._stored_case(state, context.tenant_id, case_id)
             if not self._can_read_case_as_staff(context, case):
                 raise NotFoundError("resource was not found")
             self._audit(state, context, "get_service_case", "service_case", case.id, case.version, correlation_id, "succeeded")
-            outcome = self._case_outcome(case, context, 200, state)
+            block, notice = self._closure_state(state, case, context)
+            value = case.to_api(self._case_actions(case, context, state, (block, notice)))
             capability = self._required_qualification(case)
             if self._is_assigned_specialist(context, case):
-                outcome.value["handoff_context_asset_id"] = case.escalation_evidence_asset_id
+                value["handoff_context_asset_id"] = case.escalation_evidence_asset_id
             if capability and self._authorized(context, _SERVICE_STAFF) and case.status not in {"resolved", "closed"}:
-                outcome.value["eligible_handlers"] = [
+                value["eligible_handlers"] = [
                     {"actor_id": handler.actor_id, "label": handler.label}
                     for handler in self._qualified_options(case, capability, state, initiating_actor=context.actor_id)
                 ]
-            return outcome
+            return ServiceResponse(value, 200, self._etag(case.version), closure_block=block, notice=notice)
 
-        outcome = self.repository.atomic(query)
-        return ServiceResponse(outcome.value, outcome.status, self._etag(outcome.aggregate_version))
+        return self.repository.atomic(query)
 
     def list_case_interactions(
         self,
@@ -698,13 +694,7 @@ class ServiceCaseService:
 
         def mutate(state: StoreState) -> _Outcome:
             case = self._stored_case(state, context.tenant_id, case_id)
-            # The case's own assigned specialist (e.g. the compliance_reviewer
-            # who actually completed an independent review) must be able to
-            # log a real contact with the customer themselves, not only the
-            # generic service_agent role -- resolve must never be the one
-            # action that is also allowed to fabricate that evidence.
-            if not self._is_assigned_specialist(context, case):
-                self._authorize_case_actor(context, case, _SERVICE_AGENT)
+            self._authorize_case_actor(context, case, _SERVICE_AGENT)
             if message_key and (previous := state.inbound_messages.get(message_key)):
                 interaction_id, previous_fingerprint = previous
                 if fingerprint != previous_fingerprint:
@@ -745,7 +735,7 @@ class ServiceCaseService:
         self._body(body, {"assignee_id", "reason_code", "effective_at"}, {"assignee_id", "reason_code"})
         assignee_id = require_uuid(body["assignee_id"], "assignee_id")
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         if body.get("effective_at") is not None:
             self._parse_time(body["effective_at"], "effective_at")
@@ -790,7 +780,7 @@ class ServiceCaseService:
         if target_queue not in ESCALATION_QUEUES:
             raise ValidationError("target_queue is not supported", field_name="target_queue")
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         due_at = self._parse_time(body["due_at"], "due_at")
         context_asset_id = require_uuid(body["minimum_necessary_context_asset_id"], "minimum_necessary_context_asset_id")
@@ -940,10 +930,11 @@ class ServiceCaseService:
         self._body(body, {"resolution_code", "resolution_summary", "customer_notice_evidence_id", "linked_refund_id", "follow_up_due_at"},
                    {"resolution_code", "resolution_summary", "customer_notice_evidence_id"})
         resolution_code = body["resolution_code"]
-        if not isinstance(resolution_code, str) or not 1 <= len(resolution_code) <= 80:
+        if not isinstance(resolution_code, str) or not resolution_code.strip() or len(resolution_code) > 80:
             raise ValidationError("resolution_code must be 1 to 80 characters", field_name="resolution_code")
+        resolution_code = resolution_code.strip()
         resolution_summary = body["resolution_summary"]
-        if not isinstance(resolution_summary, str) or not 1 <= len(resolution_summary) <= 4000:
+        if not isinstance(resolution_summary, str) or not resolution_summary.strip() or len(resolution_summary) > 4000:
             raise ValidationError("resolution_summary must be 1 to 4000 characters", field_name="resolution_summary")
         notice_evidence_id = require_uuid(body["customer_notice_evidence_id"], "customer_notice_evidence_id")
         if not self.object_assets.exists(context.tenant_id, notice_evidence_id):
@@ -966,21 +957,17 @@ class ServiceCaseService:
             technical_block = self._unknown_technical_result_block(state, case)
             if technical_block is not None:
                 raise technical_block
-            claim_block = self._resolution_claim_block(state, case, resolution_code, refund_status)
-            if claim_block is not None:
-                raise claim_block
-            notice_block = self._notice_evidence_block(state, case, notice_evidence_id)
-            if notice_block is not None:
-                raise notice_block
-            # A case already linked to its refund (e.g. by the finance.refund_confirmed
-            # consumer) still has that obligation even if this particular resolve
-            # call omits linked_refund_id -- the resolution record must capture
-            # the case's own actual linkage, not silently drop it to null just
-            # because the caller did not repeat it.
+            notices = self._case_notices(state, case)
+            notice = next((row for row in notices if row.asset_id == notice_evidence_id), None)
+            self._validate_claim(state, case, resolution_code, refund_status, notice, now)
+            if notice is None:
+                if notice_evidence_id in self._used_notices(state, case):
+                    raise ConflictError("previous round notice", code="customer_notice_stale")
+                raise ConflictError("no verified current notice", code="customer_notice_mismatch")
             effective_refund_id = linked_refund_id or case.linked_refund_id
             resolution = CaseResolution(
                 id=new_id(), tenant_id=context.tenant_id, case_id=case_id, resolution_code=resolution_code,
-                resolution_summary=resolution_summary, customer_notice_evidence_id=notice_evidence_id,
+                resolution_summary=resolution_summary.strip(), customer_notice_evidence_id=notice_evidence_id,
                 resolved_by=context.actor_id, resolved_at=now, linked_refund_id=effective_refund_id,
                 follow_up_due_at=follow_up_due_at,
             )
@@ -1023,7 +1010,7 @@ class ServiceCaseService:
         case_id = require_uuid(case_id, "case_id")
         self._body(body, {"reason_code", "note", "evidence_asset_ids"}, {"reason_code"})
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         note = body.get("note")
         if note is not None and (not isinstance(note, str) or len(note) > 4000):
@@ -1106,7 +1093,7 @@ class ServiceCaseService:
         if not isinstance(policy_version, str) or not 1 <= len(policy_version) <= 80:
             raise ValidationError("policy_version must be 1 to 80 characters", field_name="policy_version")
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         references = body["publication_reference_ids"]
         if not isinstance(references, list) or len(references) > 20:
@@ -1330,6 +1317,7 @@ class ServiceCaseService:
         payload_sha256 = canonical_hash({
             "event_id": event_id, "response_id": response_id, "provider_message_ref": provider_message_ref,
             "provider_status": provider_status, "provider_occurred_at": wire_time(provider_occurred_at),
+            "provider_receipt_asset_id": receipt_asset_id,
         })
 
         def mutate(state: StoreState) -> tuple[dict[str, Any], int]:
@@ -1358,32 +1346,16 @@ class ServiceCaseService:
                 payload_sha256=payload_sha256,
             )
             state.response_receipts[(context.tenant_id, receipt.id)] = receipt
-            # A provider receipt only proves this dispatch's own delivery
-            # outcome -- and only clears a "provider_unknown" dead letter --
-            # when it genuinely matches one of this dispatch's own recorded
-            # worker send attempts (not just any string the caller supplied).
-            # Every dispatch starts "queued" and only ResponseDispatchSender
-            # ever records a response_attempts row for it (see
-            # send_service_response / workers/tasks/service_cases/tasks.py);
-            # a dispatch with zero attempts has never actually been sent by
-            # this platform, so there is nothing legitimate for an external
-            # receipt to confirm yet. Accepting an unmatched or attempt-less
-            # receipt let a stray/forged "delivered" projection stand in for
-            # a real worker-confirmed send, and let a later *correctly*
-            # matched receipt (e.g. the attempt's real "failed" outcome) get
-            # silently discarded by _apply_receipt's own "never downgrade
-            # from delivered" rule. An unmatched receipt is therefore
-            # quarantined: persisted for audit/idempotency, but it must not
-            # move dispatch.status, bump dispatch.version, clear
-            # last_error_code, or emit a state-change event.
-            case_attempts = [
-                attempt for (tenant, _), attempt in state.response_attempts.items()
-                if tenant == context.tenant_id and attempt.response_id == response_id
-            ]
-            ref_matches_attempt = any(attempt.provider_request_id == provider_message_ref for attempt in case_attempts)
-            if not ref_matches_attempt:
+            # Keep quarantined receipts immutable. A future attempt cannot validate them retroactively.
+            attempt = next((
+                row for (tenant, _), row in state.response_attempts.items()
+                if tenant == context.tenant_id and row.response_id == response_id
+                and row.provider_request_id == provider_message_ref and row.outcome in {"accepted", "unknown"}
+            ), None)
+            if attempt is None or (dispatch.provider_message_ref and dispatch.provider_message_ref != provider_message_ref):
                 self._audit(state, context, "receive_service_response_receipt", "service_response_receipt", receipt.id, None, correlation_id, "quarantined")
                 return self._callback_receipt(receipt.id, event_id, "quarantined", now, correlation_id), 202
+            receipt.matched_attempt_id = attempt.id
             self._apply_receipt(dispatch, provider_status, provider_occurred_at)
             dispatch.last_error_code = None
             dispatch.version += 1
@@ -1422,7 +1394,7 @@ class ServiceCaseService:
             if receipt:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-                return _Outcome(receipt.response_value, receipt.response_status, "replay", None, None, receipt.error), True
+                return _Outcome(receipt.response_value, receipt.response_status, "replay", None, receipt.response_value.get("version"), receipt.error), True
             outcome = mutate(state)
             self._audit(
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
@@ -1614,12 +1586,20 @@ class ServiceCaseService:
             raise ConflictError("original refund not yet confirmed", code="refund_outcome_pending")
         return None
 
-    def _refund_ready(self, state: StoreState, case: ServiceCase) -> bool:
+    def _closure_state(
+        self, state: StoreState, case: ServiceCase, context: ActorContext,
+    ) -> tuple[str | None, Notice | None]:
+        if case.status in {"resolved", "closed"} or not self._can_resolve_case(context, case):
+            return None, None
         try:
             self._refund_result(state, case)
-        except DomainError:
-            return False
-        return True
+        except DomainError as error:
+            return error.code if error.code.startswith("refund_") else "refund_outcome_pending", None
+        pending = self._unknown_technical_result_block(state, case)
+        if pending:
+            return pending.code, None
+        notices = self._case_notices(state, case)
+        return (None, notices[0]) if notices else ("notice_required", None)
 
     @staticmethod
     def _handoffs(state: StoreState, case: ServiceCase, queue: str) -> list[SlaEvent]:
@@ -1648,115 +1628,83 @@ class ServiceCaseService:
                 return ConflictError("technical repair not yet confirmed", code="technical_result_pending")
         return None
 
-    def _resolution_claim_block(
-        self, state: StoreState, case: ServiceCase, resolution_code: str, refund_status: str | None,
-    ) -> DomainError | None:
-        """None unless resolution_code asserts a fact the case's own evidence does not support.
-
-        "customer_no_response", "customer_rejected" and "refund_rejected" each
-        claim a specific, checkable result; UC-14/S14.3 "不同類型有不同品質分母,
-        不能都算成功" means the service must verify the claim instead of
-        trusting the free-text resolution_code outright.
-        """
-        round_start = self._case_round_start(state, case)
-        if resolution_code in _CUSTOMER_NO_RESPONSE_CODES:
-            delivered = [
-                row for row in self._case_response_dispatches(state, case.tenant_id, case.id)
-                if row.status == "delivered" and row.created_at >= round_start
-            ]
-            if not delivered:
-                return ValidationError(
-                    "customer_no_response requires a delivered response with no reply", code="customer_no_response_unsupported", field_name="resolution_code",
-                )
-            last_delivered_at = max(row.delivered_at or row.created_at for row in delivered)
-            replied = any(
-                interaction.direction == "inbound" and interaction.occurred_at >= last_delivered_at
-                for (tenant, _), interaction in state.interactions.items()
-                if tenant == case.tenant_id and interaction.case_id == case.id
+    def _contact_result(self, interaction: CaseInteraction) -> str | None:
+        if self.contact_evidence is None:
+            return None
+        try:
+            return self.contact_evidence.result(
+                interaction.tenant_id, interaction.case_id, interaction.id, interaction.content_asset_id,
             )
-            if replied:
-                return ValidationError(
-                    "the customer already replied; customer_no_response does not apply", code="customer_no_response_unsupported", field_name="resolution_code",
-                )
-        if resolution_code in _CUSTOMER_REJECTED_CODES:
-            rejected = any(
-                interaction.direction == "inbound" and interaction.occurred_at >= round_start
-                for (tenant, _), interaction in state.interactions.items()
-                if tenant == case.tenant_id and interaction.case_id == case.id
-            )
-            if not rejected:
-                return ValidationError(
-                    "customer_rejected requires the customer's own logged response this round", code="customer_rejected_unsupported", field_name="resolution_code",
-                )
-        if resolution_code in _REFUND_REJECTED_CODES:
-            if refund_status != "rejected":
-                return ValidationError(
-                    "refund_rejected requires the linked refund's confirmed rejection", code="refund_rejected_unsupported", field_name="resolution_code",
-                )
-        return None
-
-    def _notice_evidence_block(
-        self, state: StoreState, case: ServiceCase, notice_evidence_id: str,
-    ) -> DomainError | None:
-        """None unless customer_notice_evidence_id fails to cite this round's own evidence.
-
-        resolve must cite an actual customer-facing record this round -- a
-        response dispatch that reached its channel (not merely queued), or a
-        staff-logged outbound interaction -- the same "不可置換" principle
-        _pending_refund_block already applies to a linked refund (UC-14/
-        S14.3 "對客交付與回執...通路證據", "後端不能只看 tenant 內資產存在"). A
-        case with *no* such record yet has nothing to cite at all: resolve
-        itself must never manufacture that evidence (no synthesizing an
-        interaction from the resolution summary, and no reusing unrelated
-        handoff/context evidence as if it were a notice), so an empty
-        candidate set blocks resolve rather than silently accepting any
-        tenant asset that happens to exist -- "空證據須禁用並由命令拒絕".
-        Separately, reusing the exact evidence a *previous* resolution on
-        this case already cited is citing a prior round's notice for this
-        round's own result (UC-14 "同問題重開沿用原案" still needs its own
-        result, not the last one's).
-        """
-        prior_notice_ids = {
-            resolution.customer_notice_evidence_id
-            for (tenant, _), resolution in state.case_resolutions.items()
-            if tenant == case.tenant_id and resolution.case_id == case.id
-        }
-        if notice_evidence_id in prior_notice_ids:
-            return ConflictError(
-                "customer_notice_evidence_id reuses a previous round's notice; this round needs its own",
-                code="customer_notice_stale",
-            )
-        candidates = self._case_notice_candidates(state, case)
-        if notice_evidence_id not in candidates:
-            return ConflictError(
-                "customer_notice_evidence_id does not match this case's own delivered response or logged outbound contact this round",
-                code="customer_notice_mismatch",
-            )
-        return None
-
-    def _case_notice_candidates(self, state: StoreState, case: ServiceCase) -> set[str]:
-        round_start = self._case_round_start(state, case)
-        candidates: set[str] = set()
-        for dispatch in self._case_response_dispatches(state, case.tenant_id, case.id):
-            if dispatch.status in _DISPATCH_PROCESSED_STATES and dispatch.created_at >= round_start:
-                draft = state.response_drafts.get((case.tenant_id, dispatch.draft_id))
-                if draft and draft.content_asset_id:
-                    candidates.add(draft.content_asset_id)
-        for (tenant, _), interaction in state.interactions.items():
-            if (
-                tenant == case.tenant_id and interaction.case_id == case.id
-                and interaction.direction == "outbound" and interaction.occurred_at >= round_start
-            ):
-                candidates.add(interaction.content_asset_id)
-        return candidates
+        except (DependencyUnavailableError, OSError):
+            return None
 
     @staticmethod
-    def _case_round_start(state: StoreState, case: ServiceCase) -> datetime:
-        reopened_ats = [
-            event.occurred_at for (tenant, _), event in state.sla_events.items()
-            if tenant == case.tenant_id and event.case_id == case.id and event.action == "reopened"
+    def _used_notices(state: StoreState, case: ServiceCase) -> set[str]:
+        return {
+            row.customer_notice_evidence_id for (tenant, _), row in state.case_resolutions.items()
+            if tenant == case.tenant_id and row.case_id == case.id
+        }
+
+    def _case_notices(self, state: StoreState, case: ServiceCase) -> list[Notice]:
+        """Only matched channel receipts or independently verified offline contacts."""
+        used = self._used_notices(state, case)
+        notices = []
+        now = self._clock()
+        start = state.sla_events[case.tenant_id, case.round_id].occurred_at if case.round_id else case.created_at
+        for (tenant, _), row in state.interactions.items():
+            if tenant != case.tenant_id or row.case_id != case.id or row.direction != "outbound":
+                continue
+            if row.round_id != case.round_id:
+                used.add(row.content_asset_id)
+            elif (row.channel in {"phone", "onsite"} and row.recording_consent_ref and not row.ai_draft
+                  and start <= row.occurred_at <= now and self._contact_result(row) == "notified"):
+                notices.append(Notice(row.content_asset_id, "offline", row.occurred_at))
+        for (tenant, _), receipt in state.response_receipts.items():
+            if tenant != case.tenant_id or not receipt.matched_attempt_id:
+                continue
+            dispatch = state.response_dispatches.get((tenant, receipt.response_id))
+            if not dispatch or dispatch.case_id != case.id or dispatch.customer_id != case.customer_id:
+                continue
+            if dispatch.round_id != case.round_id:
+                used.add(receipt.provider_receipt_asset_id)
+                continue
+            if not dispatch.created_at <= receipt.provider_occurred_at <= now:
+                continue
+            if dispatch.status not in {"sent", "delivered"} or receipt.provider_status not in {"sent", "delivered", "read"}:
+                continue
+            notices.append(Notice(receipt.provider_receipt_asset_id, receipt.provider_status, receipt.provider_occurred_at))
+        return sorted(
+            (row for row in notices if row.asset_id not in used and self.object_assets.exists(case.tenant_id, row.asset_id)),
+            key=lambda row: (row.occurred_at, row.state in {"delivered", "read"}), reverse=True,
+        )
+
+    def _validate_claim(
+        self, state: StoreState, case: ServiceCase, code: str, refund_status: str | None,
+        notice: Notice | None, now: datetime,
+    ) -> None:
+        if (code == "refund_rejected") != (refund_status == "rejected"):
+            raise ValidationError("refund rejection does not match finance", code="refund_rejected_unsupported",
+                                  field_name="resolution_code")
+        if code not in {"customer_no_response", "customer_rejected", "withdrawn"}:
+            return
+        replies = [
+            row for (tenant, _), row in state.interactions.items()
+            if tenant == case.tenant_id and row.case_id == case.id and row.round_id == case.round_id
+            and row.direction == "inbound"
         ]
-        return max(reopened_ats) if reopened_ats else case.created_at
+        if code == "customer_no_response":
+            if (notice is None or notice.state not in {"delivered", "read"} or self.no_response_after is None
+                    or now - notice.occurred_at < self.no_response_after
+                    or any(row.occurred_at >= notice.occurred_at for row in replies)):
+                raise ValidationError("delivery and unanswered observation window required",
+                                      code="customer_no_response_unsupported", field_name="resolution_code")
+            return
+        latest = max((row.occurred_at for row in replies), default=None)
+        if (latest is None or latest > now or any(
+            self._contact_result(row) != code for row in replies if row.occurred_at == latest
+        )):
+            raise ValidationError("explicit customer decision required", code=f"{code}_unsupported",
+                                  field_name="resolution_code")
 
     @staticmethod
     def _case_response_dispatches(state: StoreState, tenant_id: str, case_id: str) -> list[ResponseDispatch]:
@@ -1896,7 +1844,10 @@ class ServiceCaseService:
             "correlation_id": correlation_id,
         }
 
-    def _case_actions(self, case: ServiceCase, context: ActorContext, state: StoreState) -> list[str]:
+    def _case_actions(
+        self, case: ServiceCase, context: ActorContext, state: StoreState,
+        closure: tuple[str | None, Notice | None] | None = None,
+    ) -> list[str]:
         actions: list[str] = []
         is_owner_customer = context.principal_type == "customer" and context.customer_id == case.customer_id and case.customer_id is not None
         if is_owner_customer:
@@ -1904,13 +1855,8 @@ class ServiceCaseService:
         if self._authorized(context, _SERVICE_AGENT):
             if case.status not in {"resolved", "closed"}:
                 actions.extend(["add_case_interaction", "escalate_service_case", "draft_service_response"])
-        elif case.status not in {"resolved", "closed"} and self._is_assigned_specialist(context, case):
-            actions.append("add_case_interaction")
-        if (
-            case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case)
-            and self._refund_ready(state, case)
-            and self._unknown_technical_result_block(state, case) is None
-        ):
+        _, notice = closure or self._closure_state(state, case, context)
+        if notice is not None:
             actions.append("resolve_service_case")
         if self._can_record_fulfillment(context, case):
             actions.append("record_service_fulfillment")

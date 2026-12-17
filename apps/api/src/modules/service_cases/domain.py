@@ -449,6 +449,7 @@ class ResponseReceipt:
     received_at: datetime
     provider_receipt_asset_id: str
     payload_sha256: str
+    matched_attempt_id: str | None = None
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)

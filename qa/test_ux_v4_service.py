@@ -209,17 +209,32 @@ def test_complaint_opener_cannot_assign_self_or_close_before_independent_review(
     }, etag=pending.etag)
     assert assigned.body["assignee_id"] == s.actor(REVIEWER)
     assert assigned.body["resolution_due_at"] == case.body["resolution_due_at"]
-    # The assigned independent reviewer -- the one who actually completed the
-    # review -- logs the real outbound contact themselves via the existing,
-    # independent add_case_interaction entry point; resolve must cite *that*
-    # evidence rather than being trusted to manufacture its own notice.
-    s.call(REVIEWER, "POST", f"/service-cases/{case_id}/interactions", {
+    route = f"/service-cases/{case_id}"
+    self_report = {
         "channel": "email", "direction": "outbound", "occurred_at": iso(datetime.now(timezone.utc)),
-        "content_asset_id": evidence, "summary": "合成獨立複查結果已以email告知客戶",
-    }, etag=assigned.etag)
+        "content_asset_id": evidence, "summary": "尚未聯繫，正在核對",
+    }
+    assert "add_case_interaction" not in detail(s, case_id, REVIEWER).body["allowed_actions"]
+    s.call(REVIEWER, "POST", route + "/interactions", self_report, etag=assigned.etag, expect=(403,))
+    s.call(AGENT, "POST", route + "/interactions", self_report, etag=assigned.etag)
     current = detail(s, case_id, REVIEWER)
+    assert "resolve_service_case" not in current.body["allowed_actions"]
     resolution = {"resolution_code": "independent_review_done", "resolution_summary": "合成申訴已獨立複查並告知",
                   "customer_notice_evidence_id": evidence}
+    repo = s.world.modules["M13"].repository
+    before = repo.snapshot()
+    s.call(REVIEWER, "POST", route + "/resolution", resolution, etag=current.etag, expect=(409,))
+    after = repo.snapshot()
+    assert (before.cases, before.case_resolutions, before.outbox) == (after.cases, after.case_resolutions, after.outbox)
+    notice = verified_call(s, case_id, current.etag)
+    current = detail(s, case_id, REVIEWER)
+    assert "resolve_service_case" in current.body["allowed_actions"]
+    assert "content_asset_id" not in str(s.call(REVIEWER, "GET", route + "/interactions").body)
+    projected = s.client.get("/api/v1" + route, headers=auth(REVIEWER))
+    assert projected.headers["X-Service-Notice-Id"] == notice
+    for persona in (AGENT, SUPERVISOR, MEMBER, ANALYST):
+        assert "X-Service-Notice-Id" not in s.client.get("/api/v1" + route, headers=auth(persona)).headers
+    resolution["customer_notice_evidence_id"] = notice
     for actor in (AGENT, SUPERVISOR):
         s.call(actor, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=current.etag, expect=(403,))
     resolved = s.call(REVIEWER, "POST", f"/service-cases/{case_id}/resolution", resolution, etag=current.etag)
@@ -337,3 +352,32 @@ def test_refund_projection_and_resolution_share_one_authority(scenario):
     feed = s.service("M13", "refund_outcomes")
     assert feed is not None and feed is s.service("M13", "service").refund_outcomes
     assert feed is s.world.modules["M13"].consumer.refund_outcomes
+
+def verified_call(s, case_id, etag):
+    notice = s.asset("synthetic independent phone notice").asset_id
+    contact = s.call(AGENT, "POST", f"/service-cases/{case_id}/interactions", {
+        "channel": "phone", "direction": "outbound", "occurred_at": iso(datetime.now(timezone.utc)),
+        "content_asset_id": notice, "summary": "已致電告知客戶處置結果",
+        "recording_consent_evidence_id": s.asset("synthetic consent").asset_id,
+    }, etag=etag)
+    s.service("M13", "contact_evidence").attest(s.world.tenant_id, case_id, contact.body["id"], notice, "notified")
+    return notice
+
+
+def specialist_projection():
+    """Build the jsdom input from the actual authorized HTTP routes, without a server."""
+    from contextlib import contextmanager
+
+    with contextmanager(scenario.__wrapped__)() as (s, profile):
+        opened = open_case(s, profile["customer_id"], "complaint")
+        case_id = opened.body["id"]
+        assigned = handoff(s, case_id, opened.etag, "compliance", s.asset("synthetic handoff").asset_id,
+                           target=s.actor(REVIEWER))
+        notice = verified_call(s, case_id, assigned.etag)
+        path = f"/api/v1/service-cases/{case_id}"
+        response = s.client.get(path, headers=auth(REVIEWER))
+        return {
+            "case": response.json(), "headers": dict(response.headers), "expected": notice,
+            "interactions": s.client.get(path + "/interactions", headers=auth(REVIEWER)).json(),
+            "responses": s.client.get(path + "/responses", headers=auth(REVIEWER)).json(),
+        }

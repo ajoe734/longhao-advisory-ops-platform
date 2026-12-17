@@ -32,6 +32,7 @@ from .ports import (
     FakeObjectAssetStore,
     FakeSuppressionRequests,
     FakeTechnicalResults,
+    FakeContactEvidence,
     FakeRefundOutcomes,
 )
 from .repository import InMemoryRepository
@@ -86,6 +87,7 @@ def register(runtime: Any) -> None:
     integration_keys = FakeIntegrationKeys()
     suppression = FakeSuppressionRequests()
     technical = FakeTechnicalResults()
+    contacts = FakeContactEvidence()
     refunds = FakeRefundOutcomes()
     world = world_for(runtime)
     qualifications = FakeServiceQualifications()
@@ -101,7 +103,8 @@ def register(runtime: Any) -> None:
     service = ServiceCaseService(
         repository, assets, knowledge_base, channel_bindings, suppression,
         LocalDraftingAssistant(), integration_keys, environment=env,
-        refund_outcomes=refunds, technical_results=technical,
+        refund_outcomes=refunds, technical_results=technical, contact_evidence=contacts,
+        no_response_after=timedelta(days=1) if world is not None else None,
         qualifications=qualifications if world is not None else None,
         service_evidence=SyntheticServiceEvidence(world) if world is not None else None,
     )
@@ -114,7 +117,7 @@ def register(runtime: Any) -> None:
             MODULE_ID,
             repository,
             consumer=M13EventConsumer(repository, refunds),
-            refund_outcomes=refunds, technical_results=technical,
+            refund_outcomes=refunds, technical_results=technical, contact_evidence=contacts,
             evidence_sink=lambda tenant, asset_id, record: assets.add(
                 tenant, asset_id, record.content,
             ) if record.classification != "aml_restricted" else None,

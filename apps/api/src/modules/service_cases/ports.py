@@ -199,3 +199,23 @@ class FakeTechnicalResults:
 
     def status(self, tenant_id: str, case_id: str, obligation_id: str) -> str | None:
         return self._results.get((tenant_id, case_id, obligation_id))
+
+
+class ContactEvidencePort(Protocol):
+    """Independently attested contact or explicit decision for an immutable interaction."""
+    is_fake: bool
+
+    def result(self, tenant_id: str, case_id: str, interaction_id: str, asset_id: str) -> str | None: ...
+
+
+class FakeContactEvidence:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._records: dict[tuple[str, str, str, str], str] = {}
+
+    def attest(self, tenant_id: str, case_id: str, interaction_id: str, asset_id: str, result: str) -> None:
+        self._records[tenant_id, case_id, interaction_id, asset_id] = result
+
+    def result(self, tenant_id: str, case_id: str, interaction_id: str, asset_id: str) -> str | None:
+        return self._records.get((tenant_id, case_id, interaction_id, asset_id))

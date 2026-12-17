@@ -885,9 +885,9 @@ def test_resolve_allowed_once_response_was_delivered_with_no_customer_reply(m13,
 
     latest = service.get_service_case(agent, case["id"]).data
     assert "resolve_service_case" in latest["allowed_actions"]
-    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "dispatch-delivered")
+    version = latest["version"]
     resolved = service.resolve_service_case(
-        agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+        agent, case["id"], _resolve_body(resolution_code="customer_no_response", customer_notice_evidence_id=RECEIPT_EVIDENCE),
         expected_version=version, idempotency_key="dispatch-delivered-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
@@ -1288,7 +1288,7 @@ def test_resolve_does_not_treat_the_dispatch_as_delivered_once_a_later_matching_
     assert final_snapshot.response_dispatches[(TENANT, dispatch["id"])].status == "failed"
 
     latest = service.get_service_case(agent, case["id"]).data
-    assert "resolve_service_case" in latest["allowed_actions"]
+    assert "resolve_service_case" not in latest["allowed_actions"]
     version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "poisoned-receipt")
     with pytest.raises(ValidationError) as failure:
         service.resolve_service_case(
@@ -1350,9 +1350,9 @@ def test_resolve_rejects_customer_no_response_when_the_delivered_response_predat
         "provider_status": "delivered", "provider_occurred_at": wire_time(NOW), "provider_receipt_asset_id": RECEIPT_EVIDENCE,
     }, idempotency_key="reopened-no-response-receipt-001")
     latest = service.get_service_case(agent, case["id"]).data
-    version = _log_outbound_notice(m13, agent, case["id"], latest["version"], "reopened-no-response")
+    version = latest["version"]
     resolved = service.resolve_service_case(
-        agent, case["id"], _resolve_body(resolution_code="customer_no_response"),
+        agent, case["id"], _resolve_body(resolution_code="customer_no_response", customer_notice_evidence_id=RECEIPT_EVIDENCE),
         expected_version=version, idempotency_key="reopened-no-response-resolve-001",
     ).data
     assert resolved["state"] == "resolved"
@@ -1392,12 +1392,13 @@ def test_resolve_rejects_customer_rejected_without_any_logged_customer_response(
 def test_resolve_allowed_for_customer_rejected_once_the_customer_actually_responded(m13, agent):
     service = m13["service"]
     case = create_case(service, agent, "customer-rejected-real-create-001").data
-    service.add_case_interaction(
+    reply = service.add_case_interaction(
         agent, case["id"], {
             "channel": "email", "direction": "inbound", "occurred_at": wire_time(NOW),
             "content_asset_id": INTERACTION_CONTENT_ASSET, "summary": "客戶明確表示不接受處置方案",
         }, expected_version=case["version"], idempotency_key="customer-rejected-real-interaction-001",
     )
+    service.contact_evidence.attest(TENANT, case["id"], reply.data["id"], INTERACTION_CONTENT_ASSET, "customer_rejected")
     current = service.get_service_case(agent, case["id"]).data
     version = _log_outbound_notice(m13, agent, case["id"], current["version"], "customer-rejected-real")
     resolved = service.resolve_service_case(
@@ -1483,7 +1484,7 @@ def _writes(m13):
         {k: (v.version, v.status, v.linked_refund_id) for k, v in snapshot.cases.items()},
         snapshot.case_resolutions, snapshot.outbox,
         [e for e in snapshot.audit_events if e.result == "succeeded" and e.action in
-         {"resolve_service_case", "reopen_service_case"}],
+         {"m13.resolve_service_case", "m13.reopen_service_case"}],
     )
 
 
