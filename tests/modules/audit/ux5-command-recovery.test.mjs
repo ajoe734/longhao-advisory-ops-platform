@@ -1,0 +1,221 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const require = createRequire(new URL("package.json", admin));
+const { JSDOM } = require("jsdom");
+const { build } = require("vite");
+const { window } = new JSDOM("<main></main>");
+const { document } = window;
+Object.assign(globalThis, { window, document, FormData: window.FormData, IS_REACT_ACT_ENVIRONMENT: true });
+after(() => window.close());
+const React = require("react");
+const { act, createElement } = React;
+const { createRoot } = require("react-dom/client");
+
+const root = fileURLToPath(admin);
+const outDir = await mkdtemp(join(root, "node_modules/.audit-recovery-"));
+after(() => rm(outDir, { recursive: true, force: true }));
+await build({
+  root, configFile: false, logLevel: "error",
+  build: {
+    outDir,
+    lib: {
+      entry: { workbench: "src/features/audit/Workbench.tsx", api: "src/features/audit/api.ts" },
+      formats: ["cjs"], fileName: (_, name) => name + ".cjs",
+    },
+    rolldownOptions: { external: ["react", "react/jsx-runtime"] },
+  },
+});
+const { AuditWorkbench } = require(join(outDir, "workbench.cjs"));
+const { AuditApi } = require(join(outDir, "api.cjs"));
+
+const id = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const time = "2026-12-01T00:00:00Z";
+const hash = "a".repeat(64);
+const sample = {
+  id: id(9), source: { id: id(10), action: "合成事件", occurred_at: time }, source_sha256: hash,
+  selection_reason: "合成選樣", captured_by: id(2), captured_at: time, collection_minutes: 5,
+};
+const paper = {
+  id: id(11), sample_ids: [sample.id], title: "合成底稿", procedure: "核對原件", conclusion: "通過",
+  created_at: time, created_by: id(2),
+};
+const plan = {
+  id: id(1), tenant_id: id(4), version: 7, title: "甲計畫", kind: "annual", state: "evidence_ready",
+  lead_id: id(2), reviewer_id: id(3), objective: "核對原件", policy_status: "TBD",
+  period_start: "2026-11-01", period_end: "2026-12-01", created_at: time, updated_at: time,
+  scopes: [{ aggregate_type: "invoice", aggregate_id: id(6) }], scope_sha256: hash,
+  approval: { actor_id: id(3), at: time, scope_sha256: hash, note: "核定" },
+  samples: [sample], workpapers: [paper], findings: [], report: null,
+  evidence_pack: { sample_ids: [sample.id], collection_minutes: 5, elapsed_seconds: 60, ready_at: time,
+    prepared_by: id(2), sha256: hash, scope_sha256: hash, note: "封存" },
+  allowed_actions: ["issue_audit_report"],
+};
+const assignment = {
+  id: id(7), plan_id: plan.id, version: plan.version, title: "合成缺失", description: "補齊原件",
+  severity: "medium", due_on: "2028-03-01", owner_id: id(5), responsible_unit: "finance",
+  state: "open", submissions: [], reviews: [],
+};
+const remediation = { summary: "合成改善", evidence_text: "合成證據\n第二行" };
+const submission = { ...remediation, id: id(8), actor_id: assignment.owner_id, at: time, sha256: hash };
+const submitted = { ...assignment, version: 8, state: "submitted", submissions: [submission] };
+const finding = {
+  id: assignment.id, title: assignment.title, description: assignment.description, severity: assignment.severity,
+  due_on: assignment.due_on, owner_id: assignment.owner_id, responsible_unit: "finance", workpaper_id: paper.id,
+  created_by: plan.lead_id, created_at: time, state: "submitted", submissions: [submission], reviews: [],
+};
+const review = { decision: "close", submission_sha256: hash, note: "已獨立查核" };
+const reviewPlan = { ...plan, version: 8, findings: [finding], allowed_actions: ["review_audit_finding"] };
+const reviewed = {
+  ...reviewPlan, version: 9, allowed_actions: [],
+  findings: [{ ...finding, state: "closed", reviews: [{ ...review, at: time, actor_id: plan.reviewer_id }] }],
+};
+const report = { note: "董事會查核摘要" };
+const reported = {
+  ...plan, version: 8, state: "reported", allowed_actions: [],
+  report: { ...report, id: id(12), issued_at: time, issued_by: plan.lead_id, sample_ids: [sample.id],
+    workpaper_ids: [paper.id], finding_ids: [], scope_sha256: hash, evidence_pack_sha256: hash,
+    report_sha256: "b".repeat(64), collection_minutes: 5, elapsed_seconds: 60, audience: "board" },
+};
+const path = row => "/plans/" + row.id;
+const cases = [
+  { label: "提交改善證據", row: assignment, route: path(plan) + "/findings/" + assignment.id + "/remediation",
+    fields: { summary: remediation.summary, evidence: remediation.evidence_text }, body: remediation,
+    receipt: { finding: submitted } },
+  { label: "提交獨立複查", row: reviewPlan, route: path(plan) + "/findings/" + finding.id + "/review",
+    fields: { decision: review.decision, note: review.note }, body: review, receipt: reviewed },
+  { label: "留存董事會報告", row: plan, route: path(plan) + "/reports",
+    fields: report, body: report, receipt: reported, status: 201 },
+];
+const workspace = (...rows) => ({
+  plans: rows.filter(row => !row.plan_id).map(({ id, title, kind, state, version, lead_id, reviewer_id }) =>
+    ({ id, title, kind, state, version, lead_id, reviewer_id })),
+  assignments: rows.filter(row => row.plan_id), reviewers: [], owners: [], next_cursor: null,
+});
+const text = () => document.body.textContent;
+const button = label => [...document.querySelectorAll("button")].find(node => node.textContent.startsWith(label));
+async function click(label) {
+  const target = button(label);
+  assert.ok(target && !target.matches(":disabled"), label);
+  await act(async () => target.click());
+}
+async function submit(command, fields = command.fields) {
+  const form = button(command.label)?.form;
+  assert.ok(form, command.label);
+  const details = form.closest("details");
+  if (details && !details.open) await act(async () => details.querySelector("summary").click());
+  for (const [name, value] of Object.entries(fields)) form.elements.namedItem(name).value = value;
+  await click(command.label);
+  return form;
+}
+
+// Only the HTTP boundary is controlled. Accept first, then choose whether to
+// deliver the receipt. Count effects independently from requests and UI notices.
+function provider(actor, tenant = plan.tenant_id) {
+  const calls = [];
+  const effects = new Map();
+  const api = new AuditApi((url, init) => {
+    const { promise, resolve, reject } = Promise.withResolvers();
+    calls.push({ method: init.method ?? "GET", url, init, resolve, reject });
+    return promise;
+  });
+  function take(method, ...routes) {
+    assert.deepEqual(calls.map(c => [c.method, c.url]), routes.map(route => [method, "/api/v1/audit" + route]));
+    return calls.splice(0);
+  }
+  async function read(...pairs) {
+    const batch = take("GET", ...pairs.map(([route]) => route));
+    await act(async () => batch.forEach(({ init, resolve }, index) => {
+      assert.equal(init.body, undefined);
+      assert.equal(init.headers, undefined);
+      resolve(Response.json(pairs[index][1]));
+    }));
+  }
+  function post(command) {
+    const [call] = take("POST", command.route);
+    const { body, headers } = call.init;
+    const key = headers["Idempotency-Key"];
+    assert.match(key, /^uc20:[\da-f-]{36}$/);
+    assert.equal(headers["Content-Type"], "application/json");
+    assert.equal(headers["If-Match"], command.row.version === undefined ? undefined : '"' + command.row.version + '"');
+    assert.equal(body, JSON.stringify(command.body));
+    const wire = { body, headers, url: call.url };
+    function accept() {
+      const scope = JSON.stringify([tenant, actor, command.route, key]);
+      const prior = effects.get(scope);
+      if (prior) assert.deepEqual(wire, prior);
+      else effects.set(scope, wire);
+      return Boolean(prior);
+    }
+    const reply = response => act(async () => call.resolve(response));
+    return {
+      wire, key, accept,
+      lose: failure => failure === "transport"
+        ? act(async () => call.reject(new TypeError("synthetic transport detail")))
+        : reply(new Response("{", { status: command.status ?? 200 })),
+      receipt: replayed => reply(Response.json(command.receipt, {
+        status: command.status ?? 200, headers: { "Idempotency-Replayed": String(replayed) },
+      })),
+      reply,
+    };
+  }
+  return { api, post, read, effects, idle: () => take("GET") };
+}
+
+async function mount(t, command) {
+  const app = createRoot(document.querySelector("main"));
+  const owner = Boolean(command.row.plan_id);
+  const client = provider(owner ? assignment.owner_id : command.row === reviewPlan ? plan.reviewer_id : plan.lead_id);
+  const select = async (reader, row) => {
+    await click(row.title);
+    await reader.read([path(row), row]);
+  };
+  const open = async (reader, row, list = workspace(row)) => {
+    await act(async () => app.render(createElement(AuditWorkbench, { api: reader.api })));
+    await reader.read(["/workspace", list]);
+    if (!row.plan_id) await select(reader, row);
+  };
+  const reload = async (row, list = workspace(row)) => {
+    await click("重新載入");
+    await client.read(["/workspace", list], ...row.plan_id ? [] : [[path(row), row]]);
+    client.idle();
+  };
+  t.after(async () => {
+    await act(async () => app.unmount());
+    client.idle();
+  });
+  await open(client, command.row);
+  return { ...client, open, select, reload };
+}
+
+for (const command of cases) {
+  for (const failure of ["transport", "invalid JSON"]) {
+    test(command.label + " accepted before lost " + failure + " retains exact request across GET", async t => {
+      const client = await mount(t, command);
+      const form = await submit(command);
+      const first = client.post(command);
+      assert.equal(first.accept(), false);
+      await first.lose(failure);
+      client.idle();
+      await client.reload(command.row);
+      assert.notEqual(button(command.label).form, form);
+      assert.doesNotMatch(text(), /已保存|已提交改善證據/);
+      await submit(command);
+      const retry = client.post(command);
+      assert.deepEqual(retry.wire, first.wire);
+      assert.equal(retry.accept(), true);
+      assert.equal(client.effects.size, 1);
+      await retry.receipt(true);
+      const saved = command.receipt.finding ?? command.receipt;
+      await client.read(["/workspace", workspace(saved)], ...saved.plan_id ? [] : [[path(saved), saved]]);
+      assert.match(text(), /已保存|已提交改善證據/);
+      assert.doesNotMatch(text(), /結果未知/);
+      assert.equal(client.effects.size, 1);
+    });
+  }
+}
