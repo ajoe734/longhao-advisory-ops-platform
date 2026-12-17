@@ -173,6 +173,41 @@ test("other tenant, wrong source, partial or expired evidence never discloses re
   assert.ok(ui.calls.every(c => c.method === "GET"));
 });
 
+for (const [condition, response] of [
+  ["partial HTTP response", () => Response.json(noLinks(), { status: 206 })],
+  ["missing new subscription decision", () => Response.json({ ...noLinks(), pending_decisions: ["change_classification"] })],
+  ["duplicate decision", () => Response.json({ ...known(), pending_decisions: [...known().pending_decisions, "change_classification"] })],
+  ["missing decision for active services", () => Response.json({
+    ...known(), pending_decisions: ["change_classification", "new_subscription_handling", "pending_application_handling"],
+  })],
+]) {
+  test(`incomplete preview with ${condition} cannot prove counts`, async t => {
+    const ui = await mount(t, response);
+    await ui.open();
+    await until(() => ui.panel().querySelector("time, [role=alert]"));
+    assertNoEvidence(ui);
+    assert.match(ui.panel().textContent, /服務影響未知/);
+    assert.deepEqual(ui.calls.map(c => c.method), ["GET", "GET"]);
+  });
+}
+
+test("a repeated digest with changed references cannot confirm the displayed preview", async t => {
+  const initial = known();
+  const changed = structuredClone(initial);
+  changed.active_services.items[0].version++;
+  const ui = await mount(t, call => Response.json(call.url.searchParams.has("expected_preview_sha256") ? changed : initial));
+  let prompts = 0;
+  ui.window.prompt = () => { prompts++; return null; };
+  await ui.open();
+  await until(() => ui.panel().textContent.includes(service));
+  ui.button("確認法遵核准上架").click();
+  await until(() => prompts || ui.panel()?.querySelector("[role=alert]"));
+  assert.equal(prompts, 0);
+  assertNoEvidence(ui);
+  assert.match(ui.panel().textContent, /服務影響未知/);
+  assert.deepEqual(ui.calls.map(c => c.method), ["GET", "GET", "GET"]);
+});
+
 test("a visible snapshot expires without a new read or any business command", async t => {
   const ui = await mount(t, () => {
     const value = known();
