@@ -13,6 +13,7 @@ from .domain import (
     AmlScreening,
     AuditEvent,
     BusinessClearance,
+    FilingRevision,
     IdempotencyReceipt,
     InboxReceipt,
     Job,
@@ -27,6 +28,8 @@ class StoreState:
     cases: dict[tuple[str, str], AmlCaseFile] = field(default_factory=dict)
     case_id_by_payment: dict[tuple[str, str], str] = field(default_factory=dict)
     case_actions: dict[tuple[str, str], AmlCaseAction] = field(default_factory=dict)
+    filings: dict[tuple[str, str], list[FilingRevision]] = field(default_factory=dict)
+    filing_receipts: dict[tuple[str, str, str], str] = field(default_factory=dict)
     declarations: dict[tuple[str, str], AmlDeclaration] = field(default_factory=dict)
     declaration_by_application: dict[tuple[str, str], str] = field(default_factory=dict)
     clearances: dict[tuple[str, str], BusinessClearance] = field(default_factory=dict)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from copy import deepcopy
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 import re
 from typing import Any, Callable
 
+from . import filing
 from .domain import (
     ActorContext,
     AmlCaseAction,
@@ -15,7 +17,9 @@ from .domain import (
     AuditEvent,
     BusinessClearance,
     ConflictError,
+    DependencyUnavailableError,
     DomainError,
+    FilingRevision,
     ForbiddenError,
     IdempotencyReceipt,
     Job,
@@ -33,7 +37,7 @@ from .domain import (
     utc_now,
     wire_time,
 )
-from .ports import ApplicationAccessPort, EvidencePort, OriginalPaymentPort, ScreeningProviderPort
+from .ports import ApplicationAccessPort, EvidencePort, FilingProviderPort, OriginalPaymentPort, ScreeningProviderPort
 from .repository import InMemoryRepository, StoreState
 
 
@@ -94,6 +98,7 @@ class _Outcome:
     # primary aggregate (e.g. a business_clearance.changed event emitted from a
     # screening or case command carries the clearance's own version).
     events: tuple[tuple[str, str, int, dict[str, Any]], ...] = ()
+    audit_action: str | None = None
 
 
 class AmlCftService:
@@ -113,18 +118,23 @@ class AmlCftService:
         application_access: ApplicationAccessPort,
         *,
         original_payments: OriginalPaymentPort | None = None,
+        filing_provider: FilingProviderPort | None = None,
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
         if environment == "production" and any(
-            getattr(adapter, "is_fake", False) for adapter in (repository, screening_provider, evidence, application_access, original_payments)
+            getattr(adapter, "is_fake", False)
+            for adapter in (repository, screening_provider, evidence, application_access, original_payments, filing_provider)
         ):
             raise RuntimeError("fake M04 adapters are forbidden in production")
+        if filing_provider is not None and (environment == "production" or not filing_provider.is_fake):
+            raise RuntimeError("M04 filing channel pending policy and provider approval")
         self.repository = repository
         self.screening_provider = screening_provider
         self.evidence = evidence
         self.application_access = application_access
         self.original_payments = original_payments
+        self.filing_provider = filing_provider
         self._clock = clock
 
     # ---- commands ---------------------------------------------------------
@@ -462,6 +472,107 @@ class AmlCftService:
             return _Outcome(case.to_api(self._case_actions(case, context)), 200, "aml_case", case.id, case.version, events=tuple(events))
 
         return self._run_command(context, "add_aml_case_action", idempotency_key, {"aml_case_id": aml_case_id, **body}, correlation_id, mutate)
+
+    def command_aml_filing(
+        self, context: ActorContext, aml_case_id: str, body: dict[str, Any], *,
+        expected_version: int | None, idempotency_key: str, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Internal S17.3 command. Replaying the original submit is the only recovery path."""
+        operation = "command_aml_filing"
+        correlation_id = self._correlation(correlation_id)
+        self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
+        body = deepcopy(body)
+        action = filing.action_for(body)
+        roles = {"aml_supervisor"} if action in {"approve", "return"} else {"aml_officer"}
+        self._authorize_staff(context, roles, action=operation, correlation_id=correlation_id)
+        context = replace(context, actor_id=require_uuid(context.actor_id, "actor_id"))
+        case_id = require_uuid(aml_case_id, "aml_case_id")
+        if expected_version is not None and type(expected_version) is not int:
+            raise ValidationError("invalid expected version")
+        if not isinstance(idempotency_key, str) or not _KEY_RE.fullmatch(idempotency_key):
+            raise ValidationError("invalid Idempotency-Key")
+        # Scope the key across all filing actions. Only an opaque value reaches the case event.
+        key = canonical_hash([operation, context.tenant_id, context.actor_id, idempotency_key])
+        request = {"case_id": case_id, "expected_version": expected_version, "body": body}
+        scope = (context.tenant_id, case_id)
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, *scope)
+            self._cas(case.version, expected_version)
+            revision = filing.advance(
+                state.filings.setdefault(scope, []), case, context.actor_id, body,
+                self._clock(), self.evidence, self.filing_provider,
+            )
+            return self._filing_outcome(case, revision, f"{action}_aml_filing")
+
+        # Commit the immutable intent, audit, outbox and command receipt before any remote call.
+        result = self._run_command(context, operation, key, request, correlation_id, mutate)
+        if action != "submit":
+            return replace(result, etag=self._etag(result.data["version"]))
+
+        # Never resolve a historical replay against a newer correction.
+        index = result.data["revision"] - 1
+        original = self.repository.read(lambda state: state.filings[scope][index])
+        if original.receipt:
+            return ServiceResponse(filing.summary(original), 200, self._etag(original.case_version), True)
+        receipt = filing.contact_provider(self.filing_provider, original, lookup_only=result.idempotency_replayed)
+        if receipt is None:
+            return replace(result, etag=self._etag(result.data["version"]))
+
+        def record(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, *scope)
+            history = state.filings[scope]
+            if history[-1] != original:
+                raise ConflictError("filing intent changed", code="filing_intent_changed")
+            receipt_key = (context.tenant_id, receipt.provider, receipt.receipt_id)
+            if receipt_key in state.filing_receipts:
+                raise ConflictError("receipt already recorded", code="duplicate_filing_receipt")
+            state.filing_receipts[receipt_key] = receipt.submission_id
+            history[index] = replace(original, case_version=case.version + 1, receipt=receipt, received_at=self._clock())
+            return self._filing_outcome(case, history[index], "record_aml_filing_receipt")
+
+        # Race-safe even when lookup and the original response arrive simultaneously.
+        record_key = canonical_hash(["record_aml_filing_receipt", context.tenant_id, receipt.submission_id])
+        confirmed = self._run_command(
+            context, "record_aml_filing_receipt", record_key, asdict(receipt), correlation_id, record,
+        )
+        return replace(
+            confirmed, etag=self._etag(confirmed.data["version"]),
+            idempotency_replayed=result.idempotency_replayed or confirmed.idempotency_replayed,
+        )
+
+    def _filing_outcome(self, case: AmlCaseFile, row: FilingRevision, action: str) -> _Outcome:
+        case.version = row.case_version
+        case.updated_at = self._clock()
+        return _Outcome(
+            filing.summary(row), 202 if row.state == "pending" else 200, "aml_case", case.id, case.version,
+            events=(("aml.case_changed", case.id, case.version, case_changed_payload(case)),),
+            audit_action=action,
+        )
+
+    def get_aml_filing(
+        self, context: ActorContext, aml_case_id: str, *, correlation_id: str | None = None,
+    ) -> ServiceResponse:
+        """Dedicated restricted read. Do not expand generic case, audit-grant or clearance views."""
+        operation = "get_aml_filing"
+        correlation_id = self._correlation(correlation_id)
+        self._authorize_staff(context, _AML_ROLES, action=operation, correlation_id=correlation_id)
+        case_id = require_uuid(aml_case_id, "aml_case_id")
+
+        def query(state: StoreState) -> ServiceResponse:
+            case = self._stored_case(state, context.tenant_id, case_id)
+            history = state.filings.get((context.tenant_id, case_id), [])
+            self._audit(state, context, operation, "aml_case", case_id, case.version, correlation_id, "succeeded")
+            return ServiceResponse(
+                {"version": case.version, "revisions": [filing.detail(row) for row in history]},
+                etag=self._etag(case.version),
+            )
+
+        try:
+            return self.repository.atomic(query)
+        except DomainError as exc:
+            self._audit_failure(context, operation, correlation_id, exc.code)
+            raise
 
     def decide_aml_case(
         self,
@@ -846,7 +957,7 @@ class AmlCftService:
                 return _Outcome(receipt.response_value, receipt.response_status, "replay", None, None, receipt.error), True
             outcome = mutate(state)
             self._audit(
-                state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
+                state, context, outcome.audit_action or operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
                 correlation_id, outcome.error.code if outcome.error else "succeeded", outcome.error.code if outcome.error else None,
             )
             if not outcome.error:
