@@ -162,6 +162,7 @@ async function verifyRevision(item: AmlCase, history: FilingHistory, row: Filing
   const parent = doc.correction_of;
   const invalid = () => { throw new Error("Invalid filing revision"); };
   if (!validSummary(row, item.tenant_id) || row.version > history.version || row.revision !== index + 1
+    || row.version <= (history.revisions[index - 1]?.version ?? 0)
     || doc.revision !== row.revision || doc.tenant_id !== item.tenant_id || doc.case_id !== item.id
     || !filingId(doc.maker_id) || !timestamp(doc.created_at) || !text(doc.content)
     || !Array.isArray(doc.evidence) || !doc.evidence.length
@@ -173,7 +174,8 @@ async function verifyRevision(item: AmlCase, history: FilingHistory, row: Filing
   if (row.state === "draft" ? decision !== null
     : !decision || decision.document_sha256 !== row.document_sha256 || !filingId(decision.reviewer_id)
       || !timestamp(decision.decided_at) || !text(decision.reason) || !positive(decision.case_version)
-      || decision.case_version > row.version || decision.reviewer_id === doc.maker_id
+      || (intent ? decision.case_version >= row.version : decision.case_version !== row.version)
+      || decision.reviewer_id === doc.maker_id
       || (row.state === "returned" ? decision.decision !== "return"
         : decision.decision !== "approve" || await digest(decision) !== row.approval_sha256)) invalid();
   if (row.submission_id === null ? intent !== null

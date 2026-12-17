@@ -69,6 +69,8 @@ async function fixture(t) {
       if (path === "/internal/platform/dev-identities") return Response.json({ items: identities });
       const method = init.method ?? "GET";
       const call = { path, method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body, cache: init.cache };
+      // Readiness may resolve before the identity list on a real network.
+      if (!actors[call.headers.authorization]) return new Response(null, { status: 401 });
       calls.push(call);
       const response = await backend.intercept?.(call);
       if (response) return response;
@@ -452,6 +454,114 @@ for (const change of ["case", "identity"]) {
   });
 }
 
+test("loss of the lookup response also keeps a stored receipt unconfirmed until original-key recovery", async t => {
+  const server = await fixture(t);
+  const ui = await approved(t, server);
+  server.channel.lose_response = true;
+  await ui.click("提交核准版本");
+  await ui.shows("等待外部結果");
+  server.after = call => {
+    if (call.method === "POST") {
+      server.after = undefined;
+      throw new TypeError("synthetic receipt response loss");
+    }
+  };
+  await ui.click("查原申報／回存回執");
+  await until(() => ui.text().includes("結果未知"));
+  await ui.click("重讀申報紀錄");
+  await until(() => ui.button("查原申報／回存回執"));
+  assert.equal(ui.text().includes("已取得收件回執"), false);
+  assert.ok(ui.text().includes("結果未知"));
+  await ui.click("查原申報／回存回執");
+  await ui.shows("已取得收件回執");
+  checkReplay(server, [202, 200, 200], [1, 1, 1], [0, 1, 1]);
+});
+
+test("historical reference cannot establish a receipt and a previous maker cannot review their own draft", async t => {
+  const server = await fixture(t);
+  server.identities[1].actor_id = server.identities[0].actor_id;
+  server.after = call => {
+    if (call.path !== server.url) return;
+    const item = call.result.body;
+    item.actions.push({
+      id: server.id, actor_id: server.identities[0].actor_id, action: "record_filing_reference",
+      reason_code: "合成舊引用", occurred_at: item.updated_at, note_asset_id: server.asset,
+    });
+    return Response.json(item, { headers: call.result.headers });
+  };
+  const ui = await mount(t, server);
+  assert.ok(ui.text().includes("登錄歷史申報引用"));
+  await ui.enter();
+  assert.ok(ui.text().includes("尚未建稿"));
+  assert.equal(ui.button("查原申報／回存回執"), undefined);
+  await ui.draft(content);
+  await ui.shows("第 1 版・待核決");
+  await ui.enter("reviewer");
+  assert.equal(ui.button("核准此版本"), undefined);
+  assert.equal(ui.button("退回申報稿"), undefined);
+  assert.equal(server.posts().length, 1);
+  assert.equal(server.calls.at(-1).result.submissions, 0);
+});
+
+test("a late restricted history cannot cross identity and an unrelated intent cannot authorize recovery", async t => {
+  const server = await fixture(t);
+  const ui = await approved(t, server);
+  const late = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  server.after = call => {
+    if (call.path.endsWith("/filing")) {
+      started.resolve();
+      return late.promise;
+    }
+  };
+  await ui.click("重讀申報紀錄");
+  await started.promise;
+  await ui.switchTo("other");
+  late.resolve();
+  await delay(30);
+  assert.doesNotMatch(ui.text(), /合成查核|核決依據|已核准，待申報/);
+  server.after = undefined;
+  await ui.enter("officer");
+  server.channel.lose_response = true;
+  await ui.click("提交核准版本");
+  await ui.shows("等待外部結果");
+  server.after = call => {
+    if (call.path === server.url) return;
+    call.result.body.revisions[0].intent.submitted_by = server.identities[2].actor_id;
+    return Response.json(call.result.body, { headers: call.result.headers });
+  };
+  await ui.click("重讀申報紀錄");
+  await ui.shows("無法核對原意圖或操作權限");
+  assert.equal(ui.button("查原申報／回存回執"), undefined);
+  checkReplay(server, [202], [1], [0]);
+});
+
+test("a mismatched receipt is not success and recovery requires the original replay header", async t => {
+  const server = await fixture(t);
+  const ui = await approved(t, server);
+  server.after = call => {
+    if (call.method !== "POST") return;
+    const { body, headers } = call.result;
+    if (server.posts().length === 3) body.receipt.submission_id = server.asset;
+    else headers["Idempotency-Replayed"] = "false";
+    return Response.json(body, { headers });
+  };
+  await ui.click("提交核准版本");
+  for (const count of [3, 4]) {
+    await until(() => ui.text().includes("結果未知") && !ui.find(".m04-filing-layout"));
+    assert.equal(server.posts().length, count);
+    await ui.click("重讀申報紀錄");
+    await ui.shows("原請求待查");
+    assert.doesNotMatch(ui.text(), /已取得收件回執|synthetic-proof/);
+    if (count === 4) server.after = undefined;
+    await ui.click("查原申報／回存回執");
+  }
+  await ui.shows("已取得收件回執");
+  const posts = server.posts().slice(2);
+  assert.equal(new Set(posts.map(c => c.headers["idempotency-key"])).size, 1);
+  assert.deepEqual(posts.map(c => c.result.submissions), [1, 1, 1]);
+});
+
 // The existing ux5-uat job pins the checkout, builds dist and installs CJK
 // glyphs. Keep this evidence separate from the S00.1 pair and its receipts.
 // No server, live account, provider, or VM browser is used.
@@ -521,52 +631,3 @@ if (process.env.GITHUB_ACTIONS === "true" && process.env.UX5_SHA && process.env.
     await writeFile(join(out, "effects-aml-filing.json"), JSON.stringify({ sha, synthetic: true, effects }, null, 2));
   });
 }
-
-test("loss of the lookup response also keeps a stored receipt unconfirmed until original-key recovery", async t => {
-  const server = await fixture(t);
-  const ui = await approved(t, server);
-  server.channel.lose_response = true;
-  await ui.click("提交核准版本");
-  await ui.shows("等待外部結果");
-  server.after = call => {
-    if (call.method === "POST") {
-      server.after = undefined;
-      throw new TypeError("synthetic receipt response loss");
-    }
-  };
-  await ui.click("查原申報／回存回執");
-  await until(() => ui.text().includes("結果未知"));
-  await ui.click("重讀申報紀錄");
-  await until(() => ui.button("查原申報／回存回執"));
-  assert.equal(ui.text().includes("已取得收件回執"), false);
-  assert.ok(ui.text().includes("結果未知"));
-  await ui.click("查原申報／回存回執");
-  await ui.shows("已取得收件回執");
-  checkReplay(server, [202, 200, 200], [1, 1, 1], [0, 1, 1]);
-});
-
-test("historical reference cannot establish a receipt and a previous maker cannot review their own draft", async t => {
-  const server = await fixture(t);
-  server.identities[1].actor_id = server.identities[0].actor_id;
-  server.after = call => {
-    if (call.path !== server.url) return;
-    const item = call.result.body;
-    item.actions.push({
-      id: server.id, actor_id: server.identities[0].actor_id, action: "record_filing_reference",
-      reason_code: "合成舊引用", occurred_at: item.updated_at, note_asset_id: server.asset,
-    });
-    return Response.json(item, { headers: call.result.headers });
-  };
-  const ui = await mount(t, server);
-  assert.ok(ui.text().includes("登錄歷史申報引用"));
-  await ui.enter();
-  assert.ok(ui.text().includes("尚未建稿"));
-  assert.equal(ui.button("查原申報／回存回執"), undefined);
-  await ui.draft(content);
-  await ui.shows("第 1 版・待核決");
-  await ui.enter("reviewer");
-  assert.equal(ui.button("核准此版本"), undefined);
-  assert.equal(ui.button("退回申報稿"), undefined);
-  assert.equal(server.posts().length, 1);
-  assert.equal(server.calls.at(-1).result.submissions, 0);
-});
