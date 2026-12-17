@@ -111,8 +111,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
   const samples = Object.fromEntries(plan.samples.map((row) => [row.id, row.source.action + " · " + row.source.occurred_at]));
   const papers = Object.fromEntries(plan.workpapers.map((row) => [row.id, row.title]));
   const findings = Object.fromEntries(plan.findings.map((row) => [row.id, row.title]));
-  return <PlanTenant.Provider value={plan.tenant_id}>
-    <section className="panel" key={`${session.key}:${plan.tenant_id}:${plan.id}:${plan.scope_sha256}`}>
+  const detail = <section className="panel" key={`${session.key}:${plan.tenant_id}:${plan.id}:${plan.scope_sha256}`}>
     <h3>{plan.title}</h3>
     <UnknownCommands api={api} path={base} nested />
     <p>{kinds[plan.kind]} · 計畫版本 {plan.version} · {planStates[plan.state]} · 制度狀態 {plan.policy_status} · {plan.objective}</p>
@@ -197,6 +196,6 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
       <Action scope="target" label="留存董事會報告" version={plan.version} onSaved={saveMatchingPlan}
         submit={(form, intent) => post("reports", { note: field(form, "note") }, intent)}><Note label="查核摘要" /></Action> :
       <p>證據封存、各樣本完成底稿且缺失皆經獨立結案後，由主辦留存報告。</p>}
-    </section>
-  </PlanTenant.Provider>;
+  </section>;
+  return <PlanTenant.Provider value={plan.tenant_id}>{detail}</PlanTenant.Provider>;
 }

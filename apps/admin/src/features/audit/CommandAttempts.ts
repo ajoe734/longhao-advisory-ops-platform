@@ -53,7 +53,7 @@ export class CommandAttempts {
     this.entries.set(identity, attempt);
     this.notify();
     return {
-      body: attempt.body, version: attempt.version, key: attempt.key,
+      body: attempt.body, version: attempt.version, key: attempt.key, retry: Boolean(previous),
       finish: (outcome: "success" | "rejected" | "unknown") => {
         if (this.entries.get(identity) !== attempt) return;
         // A refusal to replay (e.g. lost access) cannot settle a prior unknown.

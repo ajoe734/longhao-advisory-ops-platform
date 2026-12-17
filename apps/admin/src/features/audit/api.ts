@@ -121,7 +121,10 @@ export class AuditApi {
       response = await this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body: attempt.body });
       const result = await unpack<T>(response);
       const replayed = response.headers.get("Idempotency-Replayed");
-      if ((attempt.version !== version && replayed !== "true")
+      // A retry can commit for the first time only at the original version.
+      // Across versions, only the command store's replay proves the result.
+      const confirmed = replayed === "true" || (replayed === "false" && attempt.version === version);
+      if ((attempt.retry && !confirmed) || ![200, 201].includes(response.status)
         || !matchesReceipt(path, result, attempt.version, command.tenantId, data)) throw new Error();
       attempt.finish("success");
       return result;
@@ -153,7 +156,18 @@ function matchesReceipt(path: string, result: unknown, version: number | undefin
     || (tenantId && saved.tenant_id !== tenantId) || !Array.isArray(saved.allowed_actions)
     || !Array.isArray(saved.samples) || !Array.isArray(saved.workpapers)
     || !Array.isArray(saved.findings) || !Array.isArray(saved.scopes)) return false;
+  if (!segment) return saved.state === "draft" && saved.title === data.title && saved.reviewer_id === data.reviewer_id;
+  if (segment === "approval") return saved.approval?.note === data.note;
   if (segment === "reports") return saved.state === "reported" && saved.report?.note === data.note;
+  if (segment === "workpapers") {
+    const paper = saved.workpapers.at(-1);
+    return paper?.title === data.title && paper?.procedure === data.procedure && paper?.conclusion === data.conclusion
+      && JSON.stringify(paper?.sample_ids) === JSON.stringify(data.sample_ids);
+  }
+  if (segment === "findings" && !findingId) {
+    const row = saved.findings.at(-1);
+    return row?.owner_id === data.owner_id && row?.workpaper_id === data.workpaper_id && row?.title === data.title;
+  }
   if (action === "review") {
     const review = saved.findings.find(row => row.id === findingId)?.reviews.at(-1);
     return review?.submission_sha256 === data.submission_sha256 && review?.decision === data.decision && review?.note === data.note;

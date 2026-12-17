@@ -527,3 +527,39 @@ test("two assignments in one plan retain distinct requests without exposing evid
   await retry.lose("transport");
   assert.equal(client.effects.size, 2);
 });
+
+test("a buffered response without replay metadata cannot confirm a retry even on the same version", async t => {
+  const client = await mount(t, board);
+  await submit(board);
+  const first = client.post(board);
+  first.accept();
+  await first.lose("transport");
+  await client.reload(plan);
+  await submit(board);
+  const retry = client.post(board);
+  assert.deepEqual(retry.wire, first.wire);
+  assert.equal(retry.accept(), true);
+  await retry.reply(Response.json(reported, { status: 201 }));
+  client.idle();
+  assert.match(text(), /結果未知/);
+  assert.equal(notice(), "");
+  assert.equal(client.effects.size, 1);
+});
+
+test("an explicit retry can be the first accepted request after transport failed before commit", async t => {
+  const client = await mount(t, board);
+  await submit(board);
+  const first = client.post(board);
+  await first.lose("transport");
+  await client.reload(plan);
+  assert.equal(client.effects.size, 0);
+  await submit(board);
+  const retry = client.post(board);
+  assert.deepEqual(retry.wire, first.wire);
+  assert.equal(retry.accept(), false);
+  await retry.receipt(false);
+  await client.read(["/workspace", workspace(reported)], [path(plan), reported]);
+  assert.match(notice(), /已保存/);
+  assert.doesNotMatch(text(), /結果未知/);
+  assert.equal(client.effects.size, 1);
+});
