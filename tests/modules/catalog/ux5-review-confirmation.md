@@ -5,8 +5,8 @@
 ## 版本與範圍
 
 - 專用分支 `codex/ux5-catalog-dev-4`。起點 B 為 `git fetch origin` 後的 `origin/dev`，完整 SHA 為 `8cfff916caca9a332b9e5ccb2a53ab4546bb99fe`。`git merge-base --is-ancestor 8908fc66ada69c349f7e9f17da5798a92b2c0c0b HEAD` 退出 0，包含 DEV-3 的 #216。後續 #205 僅改 recovery 與個資 HTTP 提案，未改寫已推送歷史。
-- 修前探針 `1d54244030e250a2560d8c384d178176fbe8fdaa`。初修 `99bce796f052e524cd53eb54b30ba84c77a3695e`。確認與防重入回歸整合至 `95b10069fdfb3da9cf21391ea5755d943325d7ac`。本輪程式與測試受驗版 H 為 `e050f4518f679ee3ad2d1e6c99a381ab2db9aeab`。
-- 僅變更 [CatalogWorkbench](../../../apps/admin/src/features/catalog/CatalogWorkbench.tsx)、[CatalogReviewConfirmation](../../../apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx)、[確認測試](ux5-review-confirmation.test.mjs)、[防重入及 App 測試](ux5-review-inflight.test.mjs) 和本檔。共用 foundation 測例的提案留在下方，尚待 Supervisor 依協作規範 §0.7 核對範圍。尚未鎖定候選。交審時完整 SHA、分支和 PR 須以同一 handoff 登記。
+- 修前探針 `1d54244030e250a2560d8c384d178176fbe8fdaa`。初修 `99bce796f052e524cd53eb54b30ba84c77a3695e`。確認與防重入回歸整合至 `95b10069fdfb3da9cf21391ea5755d943325d7ac`。首輪程式與測試受驗版 H 為 `e050f4518f679ee3ad2d1e6c99a381ab2db9aeab`。
+- 僅變更 [CatalogWorkbench](../../../apps/admin/src/features/catalog/CatalogWorkbench.tsx)、[CatalogReviewConfirmation](../../../apps/admin/src/features/catalog/CatalogReviewConfirmation.tsx)、[確認測試](ux5-review-confirmation.test.mjs)、[防重入及 App 測試](ux5-review-inflight.test.mjs)、[foundation 的型錄測例](../../../apps/admin/tests/foundation.test.mjs#L457) 和本檔。
 - 沿用 [設計 token](../../../design/tokens.json)、[元件契約](../../../design/component-contracts.md) 與 [UI 規格 §2、§6](../../../docs/10-ui-ux.md)。同頁使用共用面板、明細和操作鍵樣式，未改 CSS 或共用元件。
 
 ## 呼叫端與資料權責
@@ -26,9 +26,10 @@
 | 3 連點、互斥與取消 | 先消耗確認，再以租戶和 ID 持有原鎖。保留獨立列並行、卸載清理和失敗提示 | H 同回合雙擊確認只執行一次，證據上傳及 412 查原期間同列仍鎖。確認前取消連原因提示都不開，既有暫停影響確認或原因提示取消皆零寫入 | N 的防重入 16 例含原 12 例。P 以正式 API 檢查舊版 412 和原鍵回放 |
 | 3 未知、重讀與衝突 | 沿用 `ActionError`、`failedState` 和比較流程 | H 斷線後舊鍵失效，重查只增加 GET。409、上傳 503、重讀 503／403 均無假成功。412 只套回仍可用的理由，重選後顯示審查 v4 與快照 v2，確認才帶新鍵、新證據與 v4 | N 的 `App manual reload`、`App 412` 等。回呼型別為 void 或 Promise<void>，畫面捕捉的失聯不提供受理證明。未驗跨分頁去重或外部回執 |
 | 4 詳情、比較、控制項 | 沿用 `PortfolioSourceDetails` 和 `SourceRevisionComparison`，確認面板聚焦標題，取消回到入口 | H 既有詳情 19 例、比較 11 例皆通過。從建置 CSS 核對兩鍵高度與圓角對應 token | N 在 JSDOM 檢查 DOM 和焦點，未驗實機排版、縮放、Tab 順序或讀屏 |
-| 4 獨審與 CI | 由 Antigravity2 對新候選核對作者獨立性並唯讀審查，GitHub bus 對齊同 SHA 必要 CI 與合併 | 本輪僅 Codex 寫入。正式 foundation 測例仍待調整 | F、S。未交審，未執行同版 hosted CI，也未合併或取得外部驗收 |
+| 3、4 共用型錄衝突流程 | `catalogConflict` 與理由重套測例補版本資料，兩次都按下確認才進入既有流程 | H 的 F 為 104／3／0。原分支接回後先重現三例逾時，修正後 F 為 107／0／0 | 下方 T、F。JSDOM 掛載正式建置的 App，HTTP、身分與原因提示使用替身 |
+| 4 獨審與 CI | Antigravity2 核對作者獨立性並唯讀審查，GitHub bus 對齊同 SHA 必要 CI 與合併 | 交審前的角色和提交核對見下方 | 獨審、必要 CI 與合併結果以本次候選紀錄為準，未取得外部驗收 |
 
-## 可重現檢查
+## 首輪可重現檢查
 
 2026-12-18（台北），Node 22.23.5、npm 10.9.9、TypeScript 7.0.2、Vite 8.3.8、React 19.3.1、JSDOM 26.1.0、Python 3.12.3、pytest 9.2.0。Vite 記憶體建置正式元件與 App，替換父層回呼或 HTTP、合成身分與輸入提示。Python 經合成簽名、TestClient、正式路由與記憶體 repository。未啟動產品服務、瀏覽器、Docker 或外部系統。
 
@@ -58,70 +59,33 @@ node --test --test-reporter=spec --test-name-pattern='^a row action|^incomplete 
 | N | `node --test --test-reporter=spec tests/modules/catalog/*.test.mjs` | 55／0／0，含 9 例確認、16 例防重入及 App、19 例詳情、11 例比較 | 0 |
 | P | `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q -ra -p no:cacheprovider tests/modules/catalog/ qa/test_ux_v4_catalog.py qa/test_ux_v5_foundation.py` | 31／0／0，Starlette TestClient 的 httpx 棄用警告 1 則 | 0 |
 | F | `node --test --test-reporter=spec apps/admin/tests/foundation.test.mjs` | **104／3／0**，三例均在 `catalogConflict` 第 477 行等待「比較差異」逾時 | 1 |
-| S | 下方提案在 H 的隔離副本執行完整 foundation | 107／0／0，僅驗證提案，未計入 F | 0 |
+| S | [原提案](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/974786bb48ac38c76fd10a76fbbb675ee825de0e/tests/modules/catalog/ux5-review-confirmation.md) 在 H 的隔離副本執行完整 foundation | 107／0／0，僅驗證提案，未計入 F | 0 |
 
-## 共用測例待協調
+## 正式分支的共用測例修復與回歸
 
-[foundation.test.mjs](../../../apps/admin/tests/foundation.test.mjs#L457) 的 `catalogConflict` 缺租戶、快照與揭露等欄位，直接按列後等待 412。重新套入理由的案例也少了第二次確認。這使「比較與重新套入理由」、「撤權不套回」、「核對不沿用」都無法進入待測流程。[必要 CI](../../../.github/workflows/ci.yml) 會執行此檔。下列提案補合成欄位、明確確認及零副作用斷言，重新套回後等待新版欄位可操作，保留原有比較、拒絕與命令驗證。未設任何可跳過確認的產品路徑。
+2026-12-18（台北）由 Codex 接回已推送的 `974786bb48ac38c76fd10a76fbbb675ee825de0e`。接手時無追蹤檔修改，既有 `apps/admin/node_modules` 連結留在 Git 外。已讀回新增的 foundation 寫入範圍、`in_progress`、原分支工作樹與 owner 接手回執。當時無此分支的 PR 或鎖定候選。
 
-僅供 Supervisor 核對 `write_scopes`。提案以 B 與 H 皆未變動的共用測例為基礎，尚未套入任務分支。
+- `git fetch origin` 後的 base 為 `25935ac0972df5abb41a4a05fb4514b514a3db3f`。以 `git merge origin/dev` 同步得 `ad57725b4fa26ee1e53ff316ab72d3d09272ea2e`，無衝突。接回點與 base 的共用測例 blob 均為 `c18ee8af77d385a30a4c4fef8619aadc3e77add8`。
+- 修後受驗 HEAD 為 `59c1fbb7a7e04412e4bbc4265e51e8833f274280`。原提案 SHA-256 為 `c227f8792557b571836460c427e9d8bac806b2a755244bd6297090392925b7a3`。核對摘要後直接套用至本分支，僅改共用檔兩處邏輯，保留其他測例。相對接回點，產品碼與型錄專屬測試均無變更。
+- 原因為 `catalogConflict` 缺少租戶、快照版與摘要、說明及揭露版本，導致 `reviewBinding` 停用按鈕。舊流程也未按確認鍵就等待 412。補齊資料與未上架的 `null` 後，依動作選「確認退回補正」或「確認研究核對完成」。確認前審查命令、證據上傳、原因提示各 **0** 次。仍驗證 v1 → v2 比較、重載鍵樣式、撤權後不能套回及核對結果不可沿用。
+- `catalog compares, restores only the reason and requires a fresh explicit review` 在套回後等新版特有的「研究核對完成」和「退回補正」同時出現，避免點到短暫重掛的舊列。重選退回補正後到再次確認前，三項計數各維持 **1**。確認後僅沿用 `check_source` 理由，第二筆帶 `If-Match: "2"` 和新證據 `proof2`。
 
-```diff
---- a/apps/admin/tests/foundation.test.mjs
-+++ b/apps/admin/tests/foundation.test.mjs
-@@ -457,4 +457,6 @@
- async function catalogConflict(t, action, allowed) {
-   const before = { id: "model1", portfolio_ref: "p1", portfolio_name: "合成模型", version: 1,
-+    tenant_id: "00000000-0000-0000-0000-000000000010", snapshot_version: 3, source_snapshot_sha256: "a".repeat(64),
-+    description_version: "copy-1", risk_disclosure_version: "risk-1", published_listing_version: null,
-     listing_state: action === "request_changes" ? "pending_product" : "pending_research",
-     integrity_codes: [], source_refs: {}, allowed_actions: [action] };
-@@ -475,4 +477,10 @@
-   await until(() => find(".catalog-actions button"));
-   find(".catalog-actions button").click();
-+  const confirm = action === "request_changes" ? "確認退回補正" : "確認研究核對完成";
-+  await until(() => button(confirm));
-+  assert.equal(commands.length, 0);
-+  assert.equal(uploads, 0);
-+  assert.equal(defaults.length, 0);
-+  button(confirm).click();
-   await until(() => button("比較差異"));
-   assert.match(find('[data-state="changed"]').textContent, /v1.*v2/);
-@@ -494,9 +502,14 @@
-   assert.ok(button("重新套入仍有效內容"));
-   button("重新套入仍有效內容").click();
--  await until(() => button("退回補正"));
-+  await until(() => button("研究核對完成") && button("退回補正"));
-   assert.equal(commands.length, 1);
-   assert.equal(uploads(), 1);
-   assert.equal(defaults.length, 1);
-   button("退回補正").click();
-+  await until(() => button("確認退回補正"));
-+  assert.equal(commands.length, 1);
-+  assert.equal(uploads(), 1);
-+  assert.equal(defaults.length, 1);
-+  button("確認退回補正").click();
-   await until(() => commands.length === 2);
-   assert.equal(defaults[1], "check_source");
-```
+| 檢查 | 正式工作樹命令 | 通過／失敗／略過 | 退出碼 |
+| --- | --- | --- | --- |
+| 修前重現 | 接回點先跑 `npm run build --prefix apps/admin` 再跑下列 T | 建置成功。三例均在原第 477 行等待「比較差異」逾時，0／3／0 | 0、1 |
+| T | `node --test --test-reporter=spec --test-name-pattern='^catalog ' apps/admin/tests/foundation.test.mjs` | 補入兩處修改後 3／0／0 | 0 |
+| 建置 | `npm run build --prefix apps/admin` | 216 模組，主檔 873.28 kB，Vite 提示超過 500 kB | 0 |
+| N | `node --test --test-reporter=spec tests/modules/catalog/*.test.mjs` | 55／0／0，含確認 9、防重入與 App 16、詳情 19、比較 11 | 0 |
+| P | `PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q -ra -p no:cacheprovider tests/modules/catalog/ qa/test_ux_v4_catalog.py qa/test_ux_v5_foundation.py` | 31／0／0，Starlette TestClient 的 httpx 棄用警告 1 則 | 0 |
+| F | `node --test --test-reporter=spec apps/admin/tests/foundation.test.mjs` | 107／0／0，含 T 三例，全檔未套篩選 | 0 |
+| 差異 | `git diff --check origin/dev...HEAD` | 無空白錯誤 | 0 |
 
-S 在 H 建置後從工作樹根目錄執行。差異檔的 SHA-256 為 `c227f8792557b571836460c427e9d8bac806b2a755244bd6297090392925b7a3`。只在暫存副本套用，引用原建置輸出。
+T 為 F 的子集。N、P、F 合計 193 例。額外盤點 `npm list --prefix apps/admin --depth=0` 時預置連結環境回報 `ELSPROBLEMS`，含額外套件及缺少 Playwright。已直接核對 TypeScript、Vite、React、JSDOM 的版本與 manifest 一致。本機未啟動瀏覽器，未更動共用依賴。
 
-```bash
-scratch=$(mktemp -d)
-git archive "$H" apps/admin | tar -xf - -C "$scratch"
-ln -s "$(realpath apps/admin/node_modules)" "$scratch/apps/admin/node_modules"
-ln -s "$(realpath apps/admin/dist)" "$scratch/apps/admin/dist"
-patch="$scratch/foundation.patch"
-sed -n '/^```diff$/,/^```$/{/^```/d;p;}' tests/modules/catalog/ux5-review-confirmation.md > "$patch"
-sha256sum "$patch"
-git apply --check "$patch"
-(cd "$scratch" && git apply "$patch")
-node --test --test-reporter=spec "$scratch/apps/admin/tests/foundation.test.mjs"
-```
+## 獨立審查與接回
 
-## 接回與未驗項
+以本次 Supervisor release 的 `validate_task_eligibility` 與 `task_is_dispatch_eligible_for_agent` 核對 Codex 與 Antigravity2 的指定角色，均符合資格。`git log --format='%H %an %cn' origin/dev..HEAD` 顯示各非合併提交的作者與提交者均為 Codex。同步提交 `ad57725` 沿用共用 Git 預設 Claude2，任務標記為 `LLM-Agent: codex`，`git show --cc --format= ad57725` 無合併解衝突內容。保留該歷史。未見 Antigravity2 參與本卡實作。
 
-取得共用測例寫入範圍後，僅更新上述型錄測例，重跑建置、N、P、F。普通推送後核對完整 HEAD、遠端和 PR head，再交 Antigravity2 獨審。以同一候選的必要 CI 和合併證據接回母卡。此處未代行獨審、CI、整合或驗收。
+交審版僅再更新本驗收文件。完整候選 SHA、遠端分支、PR head 和同版重跑結果記於 PR 與原任務 handoff。由 Antigravity2 重新核對該版並獨審，必要 CI 依 [ci.yml](../../../.github/workflows/ci.yml) 的 `contracts-and-documentation`、`ux5-uat`、`database-runtime-and-isolation` 實際結果收錄。合併 SHA 另計。
 
 UX5-CATALOG 保留 S02.2 完整服務影響預覽、重大風險重評、新售與既有服務的限制及恢復、對外同步回執和實機驗收。未修改或連線至 Pantheon、LegendFlow、Agora／Servant，未推定對客展示或服務影響已核定。
