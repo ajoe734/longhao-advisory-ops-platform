@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from modules.legendflow_delivery.domain import ChannelBinding, CommunicationPreference, ForbiddenError, UnauthorizedError, resolve_delivery_permission
-from modules.legendflow_delivery.ports import SendOutcome
+from modules.legendflow_delivery.ports import ReportEligibility, SendOutcome
 
 from conftest import (
     ENTITLEMENT_A1,
@@ -12,6 +12,7 @@ from conftest import (
     NOW,
     PUBLICATION_X,
     REPORT_VERSION_X,
+    SIGNATURE_X,
     TENANT,
     CHANNEL_PROOF_FORGED,
     CHANNEL_PROOF_LINE_OK,
@@ -29,6 +30,23 @@ def _only_message(env, publication_id: str = PUBLICATION_X, channel: str = "lege
     )
     assert len(rows) == 1
     return rows[0]
+
+
+def _track_report(env, *, exclusive=False):
+    def read():
+        right = env["entitlements"].current(TENANT, ENTITLEMENT_A1)
+        if exclusive and not env["publications"].permits(TENANT, PUBLICATION_X, MEMBER_A, ENTITLEMENT_A1):
+            return None
+        return ReportEligibility(
+            tenant_id=TENANT, actor_id=MEMBER_A, report_version_id=REPORT_VERSION_X,
+            publication_id=PUBLICATION_X, signature_id=SIGNATURE_X, content_sha256="a" * 64,
+            policy_sha256="b" * 64, scope="member" if exclusive else "research",
+            owner_customer_id=MEMBER_A if exclusive else None, service_codes=("RESEARCH_ACCESS",),
+            feature_code="RESEARCH_ACCESS", contract_id="f0000000-0000-0000-0000-000000000001",
+            entitlement=right, entitlement_version=1, valid_until=env["publications"].get(TENANT, PUBLICATION_X).valid_until,
+        )
+
+    env["publications"].report_eligibility.track(TENANT, REPORT_VERSION_X, MEMBER_A, read)
 
 
 def test_uat_m09_001_feed_shows_only_entitled_publication(m09, member_a):
@@ -49,8 +67,8 @@ def test_uat_m09_001_feed_shows_only_entitled_publication(m09, member_a):
     ids = {item["publication_id"] for item in page.data["items"]}
     assert ids == {PUBLICATION_X}
     assert publication_y not in ids
-    # Y cannot be read directly either: no eligible delivery/entitlement backs it for member A,
-    # even though A can correctly guess Y's report_version_id.
+    # A has no signed report authorization for Y, even if A knows its version ID.
+    _track_report(env)
     with pytest.raises(ForbiddenError):
         env["service"].request_member_report_access(member_a, report_version_y)
 
@@ -59,13 +77,12 @@ def test_uat_m09_002_report_access_requires_current_entitlement(m09, member_a):
     env = m09
     set_entitlement(env, state="active")
     seed_publication(env)
-    dispatch(env)
+    _track_report(env)
 
     granted = env["service"].request_member_report_access(member_a, REPORT_VERSION_X)
     assert granted.data["content_sha256"] == "a" * 64
 
-    # Entitlement is revoked after the earlier grant; a new request must be denied,
-    # and the earlier short-lived ticket is not reusable through this API either.
+    # A new request must observe revocation even within the previous ticket's TTL.
     set_entitlement(env, state="revoked")
     with pytest.raises(ForbiddenError):
         env["service"].request_member_report_access(member_a, REPORT_VERSION_X)
@@ -644,6 +661,8 @@ def test_changed_exclusive_binding_blocks_queued_send_and_access(m09, member_a):
     set_entitlement(m09)
     seed_publication(m09)
     dispatch(m09)
+    _track_report(m09, exclusive=True)
+    assert m09["service"].request_member_report_access(member_a, REPORT_VERSION_X).status == 200
     m09["publications"].guard(TENANT, PUBLICATION_X, lambda customer, entitlement: False)
     job, = m09["service"].lease_jobs("worker", TENANT)
     assert m09["service"].process_job("worker", TENANT, job.id).result == "suppressed"
