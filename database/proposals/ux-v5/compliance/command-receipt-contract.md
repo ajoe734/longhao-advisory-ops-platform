@@ -18,7 +18,8 @@ UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與
 
 - **既有指紋真實語意**：`InMemoryAtomicStore` 的 `command_fingerprint(command)` 計算 `sha256`（正規化緊湊 JSON、鍵排序、拒絕 binary float）於 `{name, aggregate_type, aggregate_id, expected_version, payload}`，收據鍵為 `(tenant_id, actor_id, command.name, command.idempotency_key)`。
 - **不虛構原始位元組**：現有 `_receipts` 與 `core.idempotency_record` 並未保存 HTTP 原始 request bytes；本交付回傳 `fingerprint_basis: "canonical_command_json"`，不可宣稱驗證了 HTTP 空白或鍵排序層級的原始 bytes。若未來需要 byte-exact HTTP 驗證，須另於接收 adapter 擷取 `raw_body` 並在交易內原子寫入。
-- **不改 canonical replay**：`store.execute(...)` 的重播路徑、409 `IDEMPOTENCY_PAYLOAD_CONFLICT`、412 `STALE_AGGREGATE_VERSION`、稽核與 outbox 維持原樣。禁止以重送 `POST` / `execute()` 查原。
+- 指紋的 `payload` 是 [http.py](../../../../apps/api/src/modules/compliance/http.py) 的 `_body` 驗證並對頂層字串執行 `strip()` 後交給 `Command` 的物件。日後 HTTP 查核 adapter 須套用相同規則。直接呼叫服務時須提供該命令物件的本文，服務不再修剪或補值。
+- **不改 canonical replay**：`store.execute(...)` 的重播路徑、409 `IDEMPOTENCY_PAYLOAD_CONFLICT`、412 `STALE_AGGREGATE_VERSION`、稽核與 outbox 維持原樣。禁止以重送業務 `POST` / `execute()` 查原。
 
 ## 2. 建議新增 HTTP 唯讀查原端點
 
@@ -31,7 +32,7 @@ UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與
   1. 由可信 `runtime.authenticator`（含 `PeopleService.access_principal` 當下 HR 狀態）驗證身分，禁止採信呼叫端自報 `tenant_id`、`actor_id`、`roles`。
   2. 驗證 `actor_type == "human"`、帳號啟用中、當下角色涵蓋該命令（`withdraw` 須具備 `compliance_supervisor`）。未登入回 `401`；撤權／離職／非 human／僅 `internal_auditor` 回 `403`。
   3. 驗證輸入欄位與 `expected_version` 範圍，接著在同一個 store read lock 內核對租戶、聚合存在、版本 `>= expected_version + 1`、以及當下物件讀取／操作資格（`CREATE`/`REVISE`/`SUBMIT` 須仍為素材建立者；`DECIDE` 與 `POLICY_DECIDE` 須非目標版次建立者）。
-  4. 最後依 `(tenant_id, actor_id, m14.<op>, idempotency_key)` 核對 `command_fingerprint(command)` 與結果一致性。
+  4. 最後依 `(tenant_id, actor_id, m14.<op>, idempotency_key)` 核對 `command_fingerprint(command)` 與結果一致性。每個法遵命令產生一個事件。收據缺少有效事件 ID、指定版次缺少建立者或摘要、制度文件無對應版本時均維持未知。
 - **回應契約（`Cache-Control: no-store`）**：
   - `200 {"kind": "accepted", "command": {...}, "receipt": {...}, "result": {...}}`：
     - `command` 含 `name`、`operation`、`aggregate_type`、`aggregate_id`、`tenant_id`、`actor_id`、`idempotency_key`、`expected_version`、`command_fingerprint`、`fingerprint_basis: "canonical_command_json"`。
@@ -56,7 +57,7 @@ UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與
 2. [forms.tsx](../../../../apps/admin/src/features/compliance/forms.tsx)：
    - `Attempt` 已保存 `key`、`version`（送出時對應 `If-Match`）與 `request.body`。
    - 於 `useCommands` 的 `reload()`／unknown 恢復路徑中，優先以保存的 `operation`、`aggregate_id`（`CREATE` 可依既有 `uuid5` 規則或後端回傳對照）、`expected_version`（制度指令注意 `version - 1`）、`idempotency_key` 與送出 JSON 物件呼叫唯讀查原：
-     - 收到 `kind === "accepted"` 才結束未知狀態並顯示「原命令已確認提交」，**不得使用 `receipt.result.allowed_actions`**，必須再經正常 `GET /materials/{id}` 或 `GET /policies` 取得當下 `allowed_actions` 與最新狀態。
+     - 收到 `kind === "accepted"` 才結束未知狀態並顯示「原命令已確認提交」。歷史 `result.allowed_actions` 固定為空，`result.service_gates` 也只反映當時狀態。必須再經正常 `GET /materials/{id}` 或 `GET /policies` 取得當下動作權限與最新狀態。
      - 收到 `kind === "unknown"` 時保留原鍵與未確認提示，不以聚合版本上升推定原鍵成功。
      - 收到 `401` / `403` 時執行既有 `restrict()`，立即清除暫存狀態並隱藏內容。
 3. [Materials.tsx](../../../../apps/admin/src/features/compliance/Materials.tsx) 與 [Policies.tsx](../../../../apps/admin/src/features/compliance/Policies.tsx)：補齊「整頁重載／跨分頁後的原鍵持久草稿來源」屬母卡 **UX5-COMPLIANCE** 範圍（含安全清理與登出／換人清除）。
