@@ -10,7 +10,7 @@ from longhao_platform.types import PlatformError
 from modules.audit.service import APPROVE, PLAN
 from modules.finance_control.domain import ActorContext, ForbiddenError
 from qa.test_ux_v4_audit import (
-    LEAD, REVIEWER, approve_plan, checked, denied, get, platform, post, schemas,
+    LEAD, REVIEWER, approve_plan, checked, denied, get, plan_body, platform, post, schemas, source_event,
 )
 from tests.modules.audit.test_ux5_population_lock import (
     ORIGINALS, OTHER, PERIOD, PLAN_ID, POLICY, TENANT, LEAD as LEAD_USER, REVIEWER as REVIEWER_USER,
@@ -28,6 +28,12 @@ def failed_reader(monkeypatch, source, status):
     monkeypatch.setattr(source, "list_audit_events", fail)
 
 
+def effects(runtime, plan_id):
+    store = runtime.store
+    plan = store.aggregate(LEAD_USER.tenant_id, PLAN, UUID(plan_id))
+    return plan, store.outbox(), store.audits(), len(store._receipts)
+
+
 @pytest.fixture
 def sampled(platform, schemas, monkeypatch):
     client, runtime = platform
@@ -42,16 +48,10 @@ def sampled(platform, schemas, monkeypatch):
     body = {"source_event_id": selected()[0], "selection_reason": "核對原件", "collection_minutes": 5}
     detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")
     sample, = detail["samples"]
-    store = runtime.store
-
-    def effects():
-        plan = store.aggregate(LEAD_USER.tenant_id, PLAN, UUID(detail["id"]))
-        return plan, store.outbox(), store.audits(), len(store._receipts)
-
-    before = effects()
+    before = effects(runtime, detail["id"])
     source.calls.clear()
     yield client, source, path, sample
-    assert effects() == before
+    assert effects(runtime, detail["id"]) == before
 
 
 def assert_private(response, sample):
@@ -91,6 +91,26 @@ def test_http_current_reader_and_trace_get_only_the_original_version(sampled, sc
         assert reader.call_args.args == (ActorContext(TENANT, str(user.actor_id), user.roles, purpose="internal_audit"),)
         assert reader.call_args.kwargs["correlation_id"] == response.headers["X-Correlation-Id"]
         assert snapshot["correlation_id"] != response.headers["X-Correlation-Id"]
+
+
+def test_http_composed_m14_records_access_separately_from_the_archived_event(platform, schemas):
+    client, runtime = platform
+    event = source_event(client)
+    path, _ = approve_plan(client, plan_body(client, event), LEAD, schemas)
+    body = {"source_event_id": event["id"], "selection_reason": "合成調閱", "collection_minutes": 1}
+    detail = checked(post(client, path + "/samples", body, version=2), 201, schemas, "AuditPlanDetail")
+    sample, = detail["samples"]
+    before = effects(runtime, detail["id"])
+    response = get(client, f"{path}/samples/{sample['id']}/evidence", REVIEWER)
+    snapshot = checked(response, 200, schemas, "AuditSourceSnapshot")
+    assert snapshot["correlation_id"] == event["correlation_id"]
+    assert snapshot["source_sha256"] == sample["source_sha256"]
+    assert snapshot["evidence_asset_ids"] == event["evidence_asset_ids"]
+    events = get(client, "/events", REVIEWER, limit=200).json()["items"]
+    access, = [row for row in events if row["correlation_id"] == response.headers["X-Correlation-Id"]]
+    assert access["actor_id"] == str(REVIEWER_USER.actor_id)
+    assert access["action"] == "m14.list_audit_events" and access["outcome"] == "success"
+    assert effects(runtime, detail["id"]) == before
 
 
 @pytest.mark.parametrize("actor", ["platform-admin", "outside-tenant"])
