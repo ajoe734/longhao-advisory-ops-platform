@@ -1,15 +1,31 @@
-import { ComplianceApi, documents, services, states, target, type PolicyBoard, type PolicyLine } from "./api";
+import { ComplianceApi, documents, services, states, target, type PolicyBoard, type PolicyLine, type PolicyVersion } from "./api";
 import { ActionForm, Asset, Choices, DecisionRecord, Notes, sameEvidence, useCommands, value, type Commands } from "./forms";
 
 const roleNames: Record<string, string> = {
   compliance_supervisor: "法遵主管", compliance_reviewer: "法遵審查員", contract_supervisor: "契約主管",
 };
 
+function VersionSummary({ row }: { row: PolicyVersion }) {
+  return <>
+    v{row.revision} · {states[row.state]} · {row.state === "approved"
+      ? `合成生效時間 ${row.effective_at ?? "未提供"}` : "尚未生效"}
+    {" · "}{row.change_summary} · SHA-256 <code>{row.revision_sha256}</code>
+  </>;
+}
+
 function DocumentLine({ commands, board, line, actorId }: {
   commands: Commands<PolicyBoard>; board: PolicyBoard; line: PolicyLine; actorId?: string;
 }) {
   const { api } = commands;
+  const approved = Array.isArray(line.versions) && line.versions.filter(row => row?.state === "approved");
+  if (!approved || approved.length > 1 || line.versions.some(row =>
+    row?.service_scope !== line.service_scope || row.document !== line.document)) {
+    return <p role="alert">{documents[line.document]}的版本資料不完整或不一致，請重新載入。</p>;
+  }
+  const [current] = approved;
+  // Returned revisions stay in history. Only the latest can still need attention.
   const latest = line.versions.at(-1);
+  const revision = latest?.state === "submitted" || latest?.state === "returned" ? latest : undefined;
   const subject = `${services[line.service_scope]}／${documents[line.document]}`;
   const versions = (view: PolicyBoard) => view.lines.find(item =>
     item.service_scope === line.service_scope && item.document === line.document)?.versions;
@@ -31,7 +47,11 @@ function DocumentLine({ commands, board, line, actorId }: {
     return row?.revision === latest?.revision && row?.revision_sha256 === latest?.revision_sha256;
   };
   return <details>
-    <summary>{documents[line.document]} · {latest ? `v${latest.revision} ${states[latest.state]}` : "待提出版本"} · 公司核定 {line.company_status}</summary>
+    <summary style={{ overflowWrap: "anywhere" }}>
+      {documents[line.document]} · 公司核定 {line.company_status}
+      <br /><span><strong>現行合成適用版</strong> · {current ? <VersionSummary row={current} /> : "尚無核准版本"}</span>
+      <br /><span><strong>最新改版</strong> · {revision ? <VersionSummary row={revision} /> : latest ? "無進行中改版" : "待提出版本"}</span>
+    </summary>
     <dl><dt>基準</dt><dd>{line.baseline_source}</dd><dt>待核定差異</dt><dd>{line.gap}</dd>
       <dt>責任職務</dt><dd>{roleNames[line.responsible_role] ?? line.responsible_role}</dd></dl>
     {line.versions.slice().reverse().map((row) => <details key={row.revision} open={row === latest || undefined}>
@@ -108,6 +128,7 @@ export function Policies({ api, actorId }: { api: ComplianceApi; actorId?: strin
   const { commands, current: board, panel, reload } = useCommands<PolicyBoard>(api, "/policies");
   return <section className="panel">
     <h3>制度版本與公司核定</h3>
+    <p>合成核准僅供演練。正式對客顯示與服務啟用須分別核對公司核定結果。</p>
     <button type="button" onClick={reload}>重新載入</button>
     {panel}
     {board && board.service_gates.items.map(gate => <section key={`${gate.service_scope}:${board.version}`}>
