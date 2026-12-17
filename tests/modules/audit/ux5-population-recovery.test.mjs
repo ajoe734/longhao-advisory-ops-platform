@@ -80,7 +80,9 @@ async function click(label) {
 function mount(t) {
   const app = createRoot(document.querySelector("main"));
   const calls = [];
+  const commands = [];
   const api = new AuditApi((url, init) => {
+    if (init.method === "POST") commands.push([url, init.headers["If-Match"], JSON.parse(init.body)]);
     const { promise, resolve, reject } = Promise.withResolvers();
     calls.push({
       url, init,
@@ -116,7 +118,7 @@ function mount(t) {
     await click(current.title + " · 專案 · 取證中");
     await get(base).reply(current);
   };
-  return { get, post, detail, open, reads: (...paths) => take("GET", ...paths) };
+  return { get, post, detail, open, commands, reads: (...paths) => take("GET", ...paths) };
 }
 
 async function choose(client) {
@@ -153,6 +155,7 @@ test("a saved sample advances the version without carrying a second-page choice 
     input("minutes").value = "15";
     await click(selectLabel);
   }
+  assert.deepEqual(client.commands.slice(1), [], "no submission from the old page");
   assert.equal(input("source")?.value, undefined, "stale option after successful POST");
   assert.doesNotMatch(text(), /回第一頁來源|合成事件 12/);
   const [first, list, current] = client.reads(sources, "/workspace", base);

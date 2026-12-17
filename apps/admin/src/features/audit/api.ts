@@ -3,13 +3,14 @@ export const planStates = { draft: "待範圍核定", fieldwork: "取證中", ev
 export const findingStates = { open: "待改善", submitted: "待獨立複查", returned: "退回補正", closed: "已結案" };
 export const severities = { low: "低", medium: "中", high: "高", critical: "重大" };
 export const units = { finance: "財會", customer_service: "客服" };
+export const outcomes = { success: "成功", failed: "失敗", denied: "拒絕" };
 export const sources = {
   invoice: "應收", payment: "收款", settlement_import: "結算匯入", reconciliation_item: "對帳項目",
   revenue_run: "收入認列", refund: "退款", accounting_export: "會計匯出", control_exception: "內控例外",
   evidence_export: "證據匯出",
 };
 export type Scope = { aggregate_type: keyof typeof sources; aggregate_id: string };
-export type Source = Scope & { id: string; occurred_at: string; action: string; outcome: string; classification: "internal" };
+export type Source = Scope & { id: string; occurred_at: string; action: string; outcome: keyof typeof outcomes; classification: "internal" };
 export type SourcePage = { items: Source[]; next_cursor: string | null };
 export type Snapshot = Source & {
   actor_id: string | null; correlation_id: string; evidence_asset_ids: string[];
