@@ -3,10 +3,12 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from jsonschema import Draft202012Validator, FormatChecker
 
-from conftest import NOW, PROOF_C, TENANT
+from conftest import NOW, PROOF_C, ROOT, TENANT
 from test_ux5_registration_queue import FIRST, SECOND, THIRD, OTHER_TENANT, correct, receive
 from modules.customer_identity_application import http
 from modules.customer_identity_application.domain import wire_time
@@ -47,8 +49,25 @@ def test_normal_router_does_not_mount_proposed_get(m01, operator):
         assert client.get(f"{URL}/{FIRST}").status_code == 200
 
 
+@pytest.fixture(scope="module")
+def response_schemas():
+    # Validate real wire bodies against the proposal without generating or publishing routes.
+    path = ROOT / "database/proposals/ux-v5/profile/registration-queue-http-contract.md"
+    proposal = yaml.safe_load(path.read_text(encoding="utf-8").split("```yaml\n", 1)[1].split("```", 1)[0])
+    success = proposal["paths"][PATH]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    shared = yaml.safe_load((ROOT / "api/openapi.yaml").read_text(encoding="utf-8"))
+    return {
+        "application/json": Draft202012Validator(
+            {**success, "components": proposal["components"]}, format_checker=FormatChecker(),
+        ),
+        "application/problem+json": Draft202012Validator(
+            {"$ref": "#/components/schemas/Problem", "components": shared["components"]}, format_checker=FormatChecker(),
+        ),
+    }
+
+
 @pytest.fixture
-def queue(m01, operator, monkeypatch):
+def queue(m01, operator, monkeypatch, response_schemas):
     # Test-only mount. Simulate the verified session result, never roles or
     # tenant claims from the wire. Restore the route table before any request.
     sessions = {SESSION: operator}
@@ -74,6 +93,7 @@ def queue(m01, operator, monkeypatch):
         body = response.json()
         assert response.headers["x-correlation-id"] == correlation
         assert "etag" not in response.headers and "idempotency-replayed" not in response.headers
+        response_schemas[response.headers["content-type"]].validate(body)
         if problem:
             assert (response.status_code, body["code"]) == problem
             assert response.headers["content-type"] == "application/problem+json"
@@ -258,8 +278,23 @@ def test_same_time_revision_requires_restart_without_new_work(m01, queue, change
     ]
 
 
+def test_correction_change_invalidates_only_visible_snapshot(m01, operator, supervisor, queue):
+    read, sessions = queue
+    receive(m01, FIRST)
+    receive(m01, SECOND)
+    operator_cursor = read({"limit": "1"})["next_cursor"]
+    sessions[SESSION] = supervisor
+    supervisor_cursor = read({"limit": "1"})["next_cursor"]
+    correct(m01["service"], operator, FIRST)
+    [row] = read({"cursor": supervisor_cursor})["items"]
+    assert row["id"] == SECOND and "has_open_correction" not in row
+    sessions[SESSION] = operator
+    read({"cursor": operator_cursor}, problem=(409, "registration_list_changed"))
+    assert read()["items"][0]["has_open_correction"] is True
+
+
 @pytest.mark.parametrize("corruption", ["dangling", "wrong_tenant"])
-def test_broken_latest_index_never_falls_back_or_returns_empty(m01, queue, corruption):
+def test_broken_latest_index_never_falls_back_or_returns_empty(m01, operator, queue, corruption):
     read, _ = queue
     receive(m01, FIRST)
     receive(m01, FIRST, 2)
@@ -274,3 +309,7 @@ def test_broken_latest_index_never_falls_back_or_returns_empty(m01, queue, corru
     for params in ({}, {"state": "unsubmitted"}):
         error = read(params, problem=(503, "dependency_unavailable"))
         assert foreign["event_id"] not in str(error) and foreign["customer_id"] not in str(error)
+    controller = M01Controller(m01["service"])
+    assert controller.handle(OPERATION, operator).status == 503
+    assert controller.telemetry.snapshot().dependency_failures == {"registration_source": 1}
+    assert repo.snapshot() == store
