@@ -98,6 +98,7 @@ const workspace = (...rows) => ({
   assignments: rows.filter(row => row.plan_id), reviewers: [], owners: [], next_cursor: null,
 });
 const text = () => document.body.textContent;
+const notice = () => document.querySelector(".audit-workspace > section > [role=status]")?.textContent ?? "";
 const button = label => [...document.querySelectorAll("button")].find(node => node.textContent.startsWith(label));
 async function click(label) {
   const target = button(label);
@@ -204,7 +205,7 @@ for (const command of cases) {
       client.idle();
       await client.reload(command.row);
       assert.notEqual(button(command.label).form, form);
-      assert.doesNotMatch(text(), /已保存|已提交改善證據/);
+      assert.equal(notice(), "");
       await submit(command);
       const retry = client.post(command);
       assert.deepEqual(retry.wire, first.wire);
@@ -213,8 +214,34 @@ for (const command of cases) {
       await retry.receipt(true);
       const saved = command.receipt.finding ?? command.receipt;
       await client.read(["/workspace", workspace(saved)], ...saved.plan_id ? [] : [[path(saved), saved]]);
-      assert.match(text(), /已保存|已提交改善證據/);
+      assert.match(notice(), /已保存|已提交改善證據/);
       assert.doesNotMatch(text(), /結果未知/);
+      assert.equal(client.effects.size, 1);
+    });
+  }
+}
+
+for (const command of cases) {
+  for (const remount of [false, true]) {
+    test(command.label + " blocks edits " + (remount ? "after GET" : "on original form"), async t => {
+      const client = await mount(t, command);
+      await submit(command);
+      const first = client.post(command);
+      first.accept();
+      await first.lose("transport");
+      if (remount) await client.reload(command.row);
+      const field = command.fields.evidence ? "evidence" : "note";
+      const changed = { ...command.fields, [field]: "改過的本文" };
+      const form = await submit(command, changed);
+      client.idle();
+      assert.equal(form.elements.namedItem(field).value, changed[field]);
+      assert.equal(notice(), "");
+      assert.match(text(), /結果未知/);
+      await submit(command);
+      const retry = client.post(command);
+      assert.deepEqual(retry.wire, first.wire);
+      assert.equal(retry.accept(), true);
+      await retry.lose("invalid JSON");
       assert.equal(client.effects.size, 1);
     });
   }
