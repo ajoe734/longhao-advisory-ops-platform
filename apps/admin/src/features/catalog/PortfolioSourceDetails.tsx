@@ -4,7 +4,7 @@ const sources: [string, string][] = [
   ["legal_entity", "法人"], ["pool", "Pool"], ["agent", "Agent"], ["portfolio", "模型"],
   ["risk_snapshot", "風險快照"], ["performance_snapshot", "績效快照"],
 ];
-const risk: Record<string, string> = { low: "低", moderate: "中", high: "高", very_high: "極高" };
+const risk = new Map([["low", "低"], ["moderate", "中"], ["high", "高"], ["very_high", "極高"]]);
 const percent = new Intl.NumberFormat("zh-TW", { style: "percent", maximumFractionDigits: 2 });
 const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const unknown = "未提供";
@@ -72,7 +72,7 @@ function sourceGaps(record: PortfolioCatalogRecord): string[] {
     [record.portfolio_name, "模型名稱缺漏"], [record.strategy_category, "策略類別缺漏"], [record.market, "市場缺漏"],
   ];
   for (const [value, gap] of required) if (!text(value)) gaps.push(gap);
-  if (!Object.hasOwn(risk, record.risk_level)) gaps.push("風險等級缺漏或無效");
+  if (!risk.has(record.risk_level)) gaps.push("風險等級缺漏或無效");
   if (!Object.hasOwn(listing, record.listing_state)) gaps.push("上架狀態缺漏或無效");
   if (!positive(record.snapshot_version)) gaps.push("來源快照版本無效");
   if (!positive(record.version)) gaps.push("版本無效");
@@ -108,7 +108,7 @@ export function PortfolioSourceDetails({ record, onClose }: { record: PortfolioC
     ["來源快照 SHA-256", shown(record.source_snapshot_sha256)],
     ["說明版本", shown(record.description_version)],
     ["風險揭露版本", shown(record.risk_disclosure_version)],
-    ["風險等級", Object.hasOwn(risk, record.risk_level) ? risk[record.risk_level] : unknown],
+    ["風險等級", risk.get(record.risk_level) ?? unknown],
     ["風險資料時間", formatTime(record.risk_as_of)],
     ["績效期間", `${formatTime(record.performance_period_start)} 至 ${formatTime(record.performance_period_end)}`],
     ["績效資料時間", formatTime(record.performance_as_of)],

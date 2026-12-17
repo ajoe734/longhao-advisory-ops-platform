@@ -100,6 +100,8 @@ test("selected row shows entity, sources, disclosure versions, description and r
   }
   assert.ok(!text.includes("乙模型說明"));
   assert.ok(!ui.detail().querySelector('[role="alert"]'), "complete verified data has no warning");
+  assert.equal(field(ui.detail(), "上架狀態"), "已核准上架");
+  assert.equal(field(ui.detail(), "風險等級"), "中");
   ui.buttons("核對詳情")[1].click();
   await until(() => ui.detail().textContent.includes("乙模型說明"));
   assert.ok(!ui.detail().textContent.includes("原始說明"), "switching models drops the old detail");
@@ -175,10 +177,15 @@ test("detail controls are keyboard operable native buttons", async t => {
   const open = ui.action("核對詳情");
   assert.equal(open.tagName, "BUTTON");
   assert.equal(open.getAttribute("type"), "button");
+  open.focus();
+  assert.ok(ui.window.document.activeElement === open);
   open.click();
   await until(() => ui.detail());
   assert.equal(open.getAttribute("aria-pressed"), "true");
-  assert.equal(ui.action("關閉詳情").tagName, "BUTTON");
+  const close = ui.action("關閉詳情");
+  assert.equal(close.tagName, "BUTTON");
+  close.focus();
+  assert.ok(ui.window.document.activeElement === close);
 });
 
 test("integrity codes raise a quarantine alert and show listing/publish versions, strategy and market", async t => {
@@ -230,6 +237,17 @@ test("missing integrity, publication and review fields stay unknown rather than 
   assert.match(ui.detail().textContent, /審查紀錄未提供/);
   assert.match(ui.detail().querySelector('[role="alert"]').textContent, /完整性代碼缺漏/);
   assert.doesNotMatch(ui.detail().textContent, /尚無審查紀錄|尚未上架/);
+});
+
+test("explicit null publication and empty history are valid for a pending snapshot", async t => {
+  const ui = await mount(t, () => page({ ...base, listing_state: "pending_product", published_listing_version: null }));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail());
+  assert.equal(field(ui.detail(), "上架狀態"), "待產品核對");
+  assert.equal(field(ui.detail(), "已發布上架版本"), "目前未上架");
+  assert.equal(field(ui.detail(), "完整性代碼"), "無");
+  assert.match(ui.detail().textContent, /尚無審查紀錄/);
+  assert.ok(!ui.detail().querySelector('[role="alert"]'));
 });
 
 test("non-pantheon source refs, invalid versions and blank strings are flagged and shown as 未提供", async t => {
