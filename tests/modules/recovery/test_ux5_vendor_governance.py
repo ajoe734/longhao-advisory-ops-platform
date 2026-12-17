@@ -2,7 +2,7 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from threading import Barrier
 from uuid import UUID, uuid4
 
@@ -161,7 +161,7 @@ class Case:
         assert self.eligible(target)
         return target
 
-    def observe(self, item, outcome, **changes):
+    def observe(self, item, outcome, /, **changes):
         op = UUID(item["operation_id"])
         receipt = ExitReceipt(self.tenant, self.uid, op, item["digest"], item["kind"], item["item"],
                               outcome, uuid4(), utc_now())
@@ -492,3 +492,131 @@ def test_simultaneous_approvals_commit_once(case, same_key):
     row, audits, events, external = case.snapshot()
     assert row.version == len(audits) == len(events) == 2 and not external
     assert case.eligible(target)
+
+
+@pytest.mark.parametrize("missing", ["data", "access"])
+def test_partial_exit_only_rechecks_unresolved_proof(case, missing):
+    target = case.approve()
+    case.act("begin_exit")
+    remaining, confirmed = sorted(case.view()["obligations"], key=lambda o: o["kind"] != missing)
+    case.observe(confirmed, "revoked" if missing == "data" else "returned")
+    op = UUID(remaining["operation_id"])
+    case.act("check_exit")
+    assert [o["operation_id"] for o in case.view()["remaining"]] == [str(op)]
+    case.provider.receipts[op] = TimeoutError()
+    case.act("check_exit")
+    case.observe(remaining, "failed")
+    case.act("check_exit")
+    assert not case.eligible(target) and case.view()["status"] == "exiting"
+    case.reject(case.command("submit"), case.owner, "VENDOR_EXIT_LOCKED")
+    case.reject(case.command("approve", **target), case.checker, "VENDOR_EXIT_LOCKED")
+    case.observe(remaining, "deleted" if missing == "data" else "revoked")
+    case.act("check_exit")
+    assert case.view()["status"] == "exited" and not case.eligible(target)
+    old = next(o for o in case.view()["obligations"] if o["kind"] == missing)
+    assert [o["outcome"] for o in old["observations"]] == [
+        "unknown", "unknown", "failed", "deleted" if missing == "data" else "revoked"]
+    assert len(case.provider.lookups) == 5
+    assert case.provider.lookups[2:] == [(case.tenant, case.uid, op)] * 3
+
+
+def test_exit_preserves_older_exposure_after_renewal_and_pending_amendment(case):
+    first = case.approve()
+    case.provider.source = replace(case.provider.source, version=2, data_classes=("demo_summary",))
+    case.provider.evaluate()
+    second = case.approve()
+    case.provider.source = replace(case.provider.source, version=3, purpose="different")
+    case.provider.evaluate(incident=False)
+    case.act("submit")
+    case.act("begin_exit")
+    items = case.view()["obligations"]
+    assert [o["digest"] for o in items] == [first["digest"]] * 2 + [second["digest"]] * 2
+    assert len({o["operation_id"] for o in items}) == 4
+    for item in items[2:]:
+        case.observe(item, "returned" if item["kind"] == "data" else "revoked")
+    case.act("check_exit")
+    assert [o["item"] for o in case.view()["remaining"]] == ["demo_metrics", "demo_read"]
+    assert case.view()["status"] == "exiting"
+    assert not case.eligible(first) and not case.eligible(second)
+
+
+@pytest.mark.parametrize("field", ["tenant_id", "engagement_id", "operation_id", "digest", "kind", "item"])
+def test_misplaced_second_receipt_rolls_back_first_observation(case, field):
+    case.approve()
+    case.act("begin_exit")
+    data, account = case.view()["remaining"]
+    case.observe(data, "deleted")
+    wrong = {"digest": "0" * 64, "kind": "data", "item": "other"}.get(field, uuid4())
+    case.observe(account, "revoked", **{field: wrong})
+    case.reject(case.command("check_exit"), case.owner, "VENDOR_RECEIPT_MISMATCH")
+    assert len(case.provider.lookups) == 2
+    assert all(not o["observations"] for o in case.view()["remaining"])
+
+
+@pytest.mark.parametrize("error", ["missing", "duplicate", "wrong_action", "before_exit", "future", "out_of_order"])
+def test_invalid_proof_does_not_clear_obligations(case, error):
+    case.approve()
+    case.act("begin_exit")
+    data, account = case.view()["remaining"]
+    case.observe(data, "deleted")
+    evidence = case.provider.receipts[UUID(data["operation_id"])].evidence_id
+    if error in ("missing", "duplicate"):
+        case.observe(account, "revoked", evidence_id=None if error == "missing" else evidence)
+        code = "VENDOR_EVIDENCE_INVALID"
+    elif error == "wrong_action":
+        case.observe(account, "returned")
+        code = "VENDOR_RECEIPT_INVALID"
+    else:
+        if error == "out_of_order":
+            at = datetime.fromisoformat(case.record().state["exit_started_at"])
+            case.observe(account, "pending")
+            case.act("check_exit")
+        else:
+            at = utc_now() + timedelta(days=1 if error == "future" else -1)
+        case.observe(account, "revoked", observed_at=at)
+        code = "VENDOR_RECEIPT_TIME_INVALID"
+    case.reject(case.command("check_exit"), case.owner, code)
+    assert case.view()["status"] == "exiting"
+
+
+def test_receipt_projection_failure_does_not_consume_key(case):
+    case.approve()
+    case.act("begin_exit")
+    data, account = case.view()["remaining"]
+    case.observe(data, "returned")
+    case.provider.receipts[UUID(account["operation_id"])] = RuntimeError("fixture unavailable")
+    cmd = case.command("check_exit")
+    before = case.snapshot()
+    with pytest.raises(RuntimeError, match="fixture unavailable"):
+        case.core.execute(cmd, case.owner)
+    assert case.snapshot() == before and len(case.provider.lookups) == 2
+    case.observe(account, "revoked")
+    result = case.core.execute(cmd, case.owner)
+    assert not result.replayed and case.view()["status"] == "exited"
+    row, audits, events, external = case.snapshot()
+    assert row.version == len(audits) == len(events) == 4 and not external
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_event_failure_leaves_no_business_write_or_receipt(case, missing):
+    case.act("submit")
+    cmd = case.command("approve", **case.view()["target"])
+    proposal = case.store.catalog
+    if missing:
+        case.store.catalog = EventCatalog.load(ROOT / "events/registry.json")
+        code = "EVENT_CONTRACT_NOT_REGISTERED"
+    else:
+        definition = proposal.get(EVENT)
+        invalid = definition.schema_path.with_name("incompatible.json")
+        schema = json.loads(definition.schema_path.read_text())
+        schema["properties"]["payload"]["properties"]["status"] = {"const": "pending"}
+        invalid.write_text(json.dumps(schema))
+        case.store.catalog = EventCatalog([replace(definition, schema_path=invalid)])
+        code = "EVENT_SCHEMA_VALIDATION_FAILED"
+    case.reject(cmd, case.checker, code)
+    assert case.view()["status"] == "review"
+    case.store.catalog = proposal
+    result = case.core.execute(cmd, case.checker)
+    assert not result.replayed and case.view()["status"] == "approved"
+    row, audits, events, external = case.snapshot()
+    assert row.version == len(audits) == len(events) == 2 and not external
