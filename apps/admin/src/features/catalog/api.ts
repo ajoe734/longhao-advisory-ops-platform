@@ -27,11 +27,14 @@ function usableImpact(data: ServiceImpact, row: PortfolioCatalogRecord, previous
       data.source_snapshot_sha256 !== row.source_snapshot_sha256 ||
       data.published_listing_version !== row.published_listing_version ||
       (data.published_listing_version !== null && (!Number.isSafeInteger(data.published_listing_version) || data.published_listing_version < 1)) ||
-      !Array.isArray(data.pending_decisions) || !data.pending_decisions.length ||
+      !Array.isArray(data.pending_decisions) ||
       !data.pending_decisions.every(decision => impactDecisions.includes(decision)) ||
       (previous !== undefined && data.preview_sha256 !== previous)) return false;
+  const pending = new Set(data.pending_decisions);
+  if (pending.size !== data.pending_decisions.length ||
+      !pending.has("change_classification") || !pending.has("new_subscription_handling")) return false;
   if (data.status === "unknown") {
-    return data.association_snapshot === null && data.active_services === null && data.pending_applications === null &&
+    return pending.size === 2 && data.association_snapshot === null && data.active_services === null && data.pending_applications === null &&
       data.preview_sha256 === null && ["unavailable", "incomplete", "unverified", "expired"].includes(data.reason);
   }
   const source = data.association_snapshot;
@@ -40,7 +43,9 @@ function usableImpact(data: ServiceImpact, row: PortfolioCatalogRecord, previous
     /^[a-f0-9]{64}$/.test(data.preview_sha256) && source?.complete === true &&
     Number.isSafeInteger(source.source_version) && source.source_version > 0 &&
     wireTime(source.observed_at) <= now && now < wireTime(source.valid_until) &&
-    validGroup(data.active_services) && validGroup(data.pending_applications);
+    validGroup(data.active_services) && validGroup(data.pending_applications) &&
+    pending.has("existing_service_handling") === (data.active_services.count > 0) &&
+    pending.has("pending_application_handling") === (data.pending_applications.count > 0);
 }
 
 export class CatalogApiError extends Error {
@@ -90,7 +95,7 @@ export class FetchCatalogApi {
       { credentials: "same-origin", cache: "no-store", signal },
     );
     const data = await this.read<ServiceImpact>(response);
-    if (!usableImpact(data, record, previous)) throw new Error("Invalid or stale service impact");
+    if (response.status !== 200 || !usableImpact(data, record, previous)) throw new Error("Invalid or stale service impact");
     return data;
   }
 

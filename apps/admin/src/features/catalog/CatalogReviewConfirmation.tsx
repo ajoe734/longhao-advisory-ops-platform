@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { CatalogApiError } from "./api";
 import { formatTime, listingLabel, reviewLabel } from "./PortfolioSourceDetails";
-import type { CatalogListRow, ImpactDecision, ImpactGroup, ReviewAction, ServiceImpact, UnknownImpact } from "./types";
+import type { CatalogListRow, ImpactDecision, ImpactGroup, KnownImpact, ReviewAction, ServiceImpact, UnknownImpact } from "./types";
 
 type Preview = ServiceImpact | { status: "idle" | "loading" } | { status: "error"; message: string };
 
@@ -22,6 +22,19 @@ function impactError(error: unknown) {
     if ([409, 412].includes(status)) return "來源或服務影響已變更，請重新載入型錄並核對。" + trace;
   }
   return "服務影響未知，無法驗證最新資料，請重新查詢。";
+}
+
+// The service returns references in stable order. A repeated digest must still
+// describe the same evidence the reviewer saw, including its validity window.
+function sameEvidence(before: KnownImpact, after: ServiceImpact) {
+  if (after.status !== "known" || after.preview_sha256 !== before.preview_sha256) return false;
+  const source = before.association_snapshot;
+  const latest = after.association_snapshot;
+  const sameGroup = (a: ImpactGroup, b: ImpactGroup) => a.count === b.count &&
+    a.items.every(({ id, version }, i) => id === b.items[i].id && version === b.items[i].version);
+  return source.source_version === latest.source_version && source.observed_at === latest.observed_at &&
+    source.valid_until === latest.valid_until && sameGroup(before.active_services, after.active_services) &&
+    sameGroup(before.pending_applications, after.pending_applications);
 }
 
 function References({ label, group }: { label: string; group: ImpactGroup }) {
@@ -95,7 +108,8 @@ export function CatalogReviewConfirmation({ record, action, isCurrent, onCancel,
     try {
       const result = await record.readServiceImpact(previous, controller.signal);
       if (controller.signal.aborted || !isCurrent()) return;
-      if (confirm && result.status === "known" && result.preview_sha256 === previous) onConfirm();
+      if (preview.status === "known" && !sameEvidence(preview, result)) throw new Error("Inconsistent service impact");
+      if (confirm && preview.status === "known") onConfirm();
       else setPreview(result);
     } catch (error) {
       if (!controller.signal.aborted && isCurrent()) setPreview({ status: "error", message: impactError(error) });
