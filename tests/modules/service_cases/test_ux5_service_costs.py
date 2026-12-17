@@ -211,3 +211,70 @@ def test_conflicting_shared_sources_fail_closed(service, agent, reader, problem)
     }[problem]
     with pytest.raises(ConflictError):
         service.get_service_costs(reader, a["case_id"])
+
+
+def test_same_expense_version_cannot_shrink_to_one_member_on_next_case(service, agent, reader):
+    a, b = (record(service, agent, customer, at=RATE.valid_from) for customer in (CUSTOMER_ID, CUSTOMER_ID_TWO))
+    finance = service.finance_costs
+    pool = activity(a, b)
+    finance.activities = (pool,)
+    original = service.get_service_costs(reader, a["case_id"]).data
+    finance.activities = (activity(b),)
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, b["case_id"])
+    finance.activities = (pool,)
+    other = service.get_service_costs(reader, b["case_id"]).data
+    assert sum(Decimal(result["total"]) for result in (original, other)) == Decimal("257.51")
+
+
+def test_same_rate_version_cannot_be_repriced_between_lookups(service, agent, reader):
+    row = record(service, agent, at=RATE.valid_from)
+    first = service.get_service_costs(reader, row["case_id"]).data
+    finance = service.finance_costs
+    finance.version += 1
+    finance.rates = (replace(RATE, per_minute=Decimal("100")),)
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, row["case_id"])
+    finance.rates = (RATE,)
+    finance.version -= 1
+    assert service.get_service_costs(reader, row["case_id"]).data == first
+
+
+def test_rebuild_original_evidence_after_repricing_and_added_fulfillment(service, agent, reader):
+    row = record(service, agent, at=RATE.valid_from)
+    case_id = row["case_id"]
+    finance = service.finance_costs
+    pool = activity(row)
+    finance.activities = (pool,)
+    before = service.repository.snapshot()
+    old = service.get_service_costs(reader, case_id).data
+    assert service.get_service_costs(reader, case_id).data == old
+    assert old["total"] == "178.76"
+    finance.version = 2
+    finance.rates = (replace(RATE, version=2, per_minute=Decimal("3")),)
+    finance.activities = (replace(pool, version=2, policy_version="attendance-v2", amount=Decimal(50)),)
+    updated = service.get_service_costs(reader, case_id).data
+    assert updated["total"] == "155" and updated["finance_version"] == 2
+    assert old["revision"] != updated["revision"]
+    assert updated["items"][0]["rate"]["version"] == 2
+    assert updated["items"][0]["allocations"][0]["policy_version"] == "attendance-v2"
+    after = service.repository.snapshot()
+    assert before.fulfillments == after.fulfillments and before.cases == after.cases
+    assert before.idempotency == after.idempotency and before.outbox == after.outbox
+    assert [event.action for event in after.audit_events[len(before.audit_events):]] == ["m13.get_service_costs"] * 3
+
+    service.record_service_fulfillment(
+        agent, case_id, {"occurred_at": wire_time(NOW - timedelta(minutes=1)), "minutes_spent": 10,
+                         "outcome": "review_completed", "outcome_summary": "additional work"},
+        expected_version=2, idempotency_key="another-fulfillment",
+    )
+    assert service.get_service_costs(reader, case_id).data["total"] == "185"
+    finance.offline = True
+    for earlier in (old, updated):
+        assert service.get_service_costs(reader, case_id, revision=earlier["revision"]).data == earlier
+    with pytest.raises(DependencyUnavailableError):
+        service.get_service_costs(reader, case_id)
+    finance.offline = False
+    finance.version = 1
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, case_id)
