@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import re
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Callable
@@ -8,6 +9,9 @@ from typing import Any, Callable
 from modules.pantheon_intake.domain import ActorContext, DomainError, ValidationError, new_id
 
 from .service import PortfolioCatalogService, ServiceResponse
+
+_Query = dict[str, str] | list[tuple[str, str]]
+_PREVIEW = "preview_service_impact"
 
 
 @dataclass(frozen=True)
@@ -21,14 +25,20 @@ class CatalogController:
     def __init__(self, service: PortfolioCatalogService) -> None:
         self.service = service
 
-    def handle(self, operation_id: str, context: ActorContext, *, body: dict[str, Any] | None = None, path: dict[str, str] | None = None, headers: dict[str, str] | None = None) -> ApiResponse:
+    def handle(
+        self, operation_id: str, context: ActorContext, *, body: dict[str, Any] | None = None,
+        path: dict[str, str] | None = None, headers: dict[str, str] | None = None,
+        query: _Query | None = None,
+    ) -> ApiResponse:
         body, path = body or {}, path or {}
         lowered = {key.lower(): value for key, value in (headers or {}).items()}
         correlation_id = lowered.get("x-correlation-id") or new_id()
+        response_headers = {"X-Correlation-Id": correlation_id}
+        if operation_id == _PREVIEW:
+            response_headers["Cache-Control"] = "no-store"
         started = perf_counter()
         try:
-            response = self._dispatch(operation_id, context, body, path, lowered, correlation_id)
-            response_headers = {"X-Correlation-Id": correlation_id}
+            response = self._dispatch(operation_id, context, body, path, lowered, correlation_id, query or {})
             if response.etag:
                 response_headers["ETag"] = response.etag
             if operation_id in {"ingest_portfolio_catalog_snapshot", "review_portfolio_catalog"}:
@@ -41,11 +51,14 @@ class CatalogController:
                 "status": exc.status, "detail": exc.detail, "instance": f"urn:longhao:correlation:{correlation_id}",
                 "code": exc.code, "correlation_id": correlation_id, "retryable": exc.retryable,
                 "field_errors": field_errors, "current_version": exc.current_version,
-            }, {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"})
+            }, {**response_headers, "Content-Type": "application/problem+json"})
         finally:
             _ = started  # controller deliberately keeps no high-cardinality catalogue metric labels.
 
-    def _dispatch(self, operation_id: str, context: ActorContext, body: dict[str, Any], path: dict[str, str], headers: dict[str, str], correlation_id: str) -> ServiceResponse:
+    def _dispatch(
+        self, operation_id: str, context: ActorContext, body: dict[str, Any], path: dict[str, str],
+        headers: dict[str, str], correlation_id: str, query: _Query,
+    ) -> ServiceResponse:
         key = headers.get("idempotency-key", "")
         if operation_id == "ingest_portfolio_catalog_snapshot":
             return self.service.ingest_snapshot(context, body, idempotency_key=key, correlation_id=correlation_id)
@@ -55,6 +68,28 @@ class CatalogController:
             return self.service.get_staff(context, path["portfolio_id"])
         if operation_id == "get_portfolio_catalog_history":
             return self.service.history(context, path["portfolio_id"])
+        if operation_id == _PREVIEW:
+            params = dict(query)
+            allowed = {"expected_version", "expected_portfolio_ref", "expected_source_snapshot_sha256", "expected_preview_sha256"}
+            if len(params) != len(query) or params.keys() - allowed:
+                raise ValidationError("unexpected or repeated service impact parameter")
+            version = params.get("expected_version")
+            if not isinstance(version, str) or not re.fullmatch(r"[1-9][0-9]{0,9}", version) or int(version) > 2147483647:
+                raise ValidationError("positive integer expected", field_name="expected_version")
+            model = params.get("expected_portfolio_ref")
+            if not isinstance(model, str) or not model.strip() or len(model) > 256:
+                raise ValidationError("model reference required", field_name="expected_portfolio_ref")
+            for name in ("expected_source_snapshot_sha256", "expected_preview_sha256"):
+                if name == "expected_preview_sha256" and name not in params:
+                    continue
+                digest = params.get(name)
+                if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise ValidationError("lowercase SHA-256 expected", field_name=name)
+            return self.service.preview_service_impact(
+                context, path["portfolio_id"], expected_version=int(version), expected_portfolio_ref=model,
+                expected_source_snapshot_sha256=params["expected_source_snapshot_sha256"],
+                expected_preview_sha256=params.get("expected_preview_sha256"),
+            )
         if operation_id == "review_portfolio_catalog":
             return self.service.review(context, path["portfolio_id"], body, expected_version=self._if_match(headers.get("if-match")), idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "list_member_portfolio_catalog":
@@ -74,6 +109,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/catalog/intake", "ingest_portfolio_catalog_snapshot"),
     ("GET", "/catalog/portfolios", "list_portfolio_catalog"),
     ("GET", "/catalog/portfolios/{portfolio_id}/history", "get_portfolio_catalog_history"),
+    ("GET", "/catalog/portfolios/{portfolio_id}/service-impact", _PREVIEW),
     ("POST", "/catalog/portfolios/{portfolio_id}/reviews", "review_portfolio_catalog"),
     ("GET", "/catalog/portfolios/{portfolio_id}", "get_portfolio_catalog"),
     ("GET", "/member/catalog/portfolios", "list_member_portfolio_catalog"),
@@ -101,7 +137,10 @@ def create_fastapi_router(service: PortfolioCatalogService, context_resolver: Ca
                     request_body = await request.json()
                 except Exception:
                     request_body = {}
-            result = controller.handle(operation_id, context, body=request_body, path=dict(request.path_params), headers=dict(request.headers))
+            result = controller.handle(
+                operation_id, context, body=request_body, path=dict(request.path_params), headers=dict(request.headers),
+                query=request.query_params.multi_items() if operation_id == _PREVIEW else None,
+            )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
         endpoint.__name__ = operation_id
         endpoint.__annotations__ = {"request": Request, "return": JSONResponse}
