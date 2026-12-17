@@ -7,7 +7,7 @@ from decimal import Decimal
 import re
 from typing import Callable, Iterable, TypeVar
 
-from .domain import ConflictError, DependencyUnavailableError, ServiceCase, canonical_hash, wire_time
+from .domain import ConflictError, DependencyUnavailableError, NotFoundError, ServiceCase, canonical_hash, wire_time
 from .fulfillment import FulfillmentRecord
 from .ports import ActivityCost, FinanceCostPort, FinanceCosts, LaborRate
 
@@ -199,14 +199,70 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
     }
 
 
-def service_costs(case: ServiceCase, rows: list[FulfillmentRecord], port: FinanceCostPort | None,
-                  lookup: Callable[[str], FulfillmentRecord | None]) -> dict:
-    work = _unique(rows, lambda row: row.id)
-    for row in work:
-        if (row.tenant_id != case.tenant_id or row.case_id != case.id or row.contract_id != case.contract_id
-                or not case.customer_id or not row.contract_service_id or not row.entitlement_id
-                or (case.contract_service_id and row.contract_service_id != case.contract_service_id)
-                or not _positive(row.version) or not _positive(row.minutes_spent) or row.minutes_spent > 1440):
+class CostEvidence:
+    """Rebuild a prior read from immutable M13 work and the exact financial inputs.
+
+    This local index is scoped to the service instance. Reads are serialized by
+    the M13 repository transaction. No calculated amounts are posted or cached.
+    """
+
+    def __init__(self) -> None:
+        self._snapshots: dict[tuple[str, str, str], FinanceCosts] = {}
+        self._heads: dict[tuple[str, str, str], tuple[int, str]] = {}
+        self._finance_version: dict[str, int] = {}
+
+    def _remember(self, case: ServiceCase, revision: str, facts: FinanceCosts) -> None:
+        tenant = case.tenant_id
+        if facts.version < self._finance_version.get(tenant, 0):
             raise _conflict()
-    facts = _read(port, case.tenant_id, work)
-    return _calculate(case, work, facts, lookup)
+        # A revision can cover many cases. Pin both the response for a given
+        # work set and the common source across otherwise independent lookups.
+        pending = {}
+
+        def check(kind: str, source: str, row: LaborRate | ActivityCost | FinanceCosts) -> None:
+            key = (tenant, kind, source)
+            digest = canonical_hash([facts.currency, asdict(row)])
+            previous = self._heads.get(key)
+            if previous and (row.version < previous[0] or (row.version == previous[0] and digest != previous[1])):
+                raise _conflict()
+            pending[key] = (row.version, digest)
+
+        check("snapshot", canonical_hash([case.id, [ref.fulfillment_id for ref in facts.targets]]), facts)
+        for rate in facts.rates:
+            check("rate", rate.source_id, rate)
+        for pool in facts.activities:
+            check("activity", pool.activity_id, pool)
+            check("expense", pool.source_id, pool)
+
+        self._heads.update(pending)
+        self._finance_version[tenant] = facts.version
+        self._snapshots[tenant, case.id, revision] = facts
+
+    def query(self, case: ServiceCase, rows: list[FulfillmentRecord], port: FinanceCostPort | None,
+              lookup: Callable[[str], FulfillmentRecord | None], revision: str | None) -> dict:
+        work = _unique(rows, lambda row: row.id)
+        if revision is not None:
+            if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
+                raise NotFoundError("cost revision was not found")
+            facts = self._snapshots.get((case.tenant_id, case.id, revision))
+            if facts is None:
+                raise NotFoundError("cost revision was not found")
+            wanted = {ref.fulfillment_id for ref in facts.targets}
+            work = tuple(row for row in work if row.id in wanted)
+            if tuple(row.cost_ref() for row in work) != facts.targets:
+                raise _conflict()
+        for row in work:
+            if (row.tenant_id != case.tenant_id or row.case_id != case.id or row.contract_id != case.contract_id
+                    or not case.customer_id or not row.contract_service_id or not row.entitlement_id
+                    or (case.contract_service_id and row.contract_service_id != case.contract_service_id)
+                    or not _positive(row.version) or not _positive(row.minutes_spent) or row.minutes_spent > 1440):
+                raise _conflict()
+        if revision is None:
+            facts = _read(port, case.tenant_id, work)
+        result = _calculate(case, work, facts, lookup)
+        digest = canonical_hash([asdict(facts), result]) if facts else None
+        if revision is not None and revision != digest:
+            raise _conflict()
+        if revision is None and facts is not None:
+            self._remember(case, digest, facts)
+        return {**result, "revision": digest}

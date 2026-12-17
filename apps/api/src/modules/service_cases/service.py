@@ -50,7 +50,7 @@ from .fulfillment import (
     ServiceEvidencePort, ServiceQualificationPort,
 )
 from .automation import DraftingAssistantPort
-from .costs import service_costs
+from .costs import CostEvidence
 from .ports import (
     ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
     TechnicalResultPort, ContactEvidencePort, FinanceCostPort, verified_refund,
@@ -169,6 +169,7 @@ class ServiceCaseService:
         self.qualifications = qualifications
         self.service_evidence = service_evidence
         self.finance_costs = finance_costs
+        self._cost_evidence = CostEvidence()
         self.refund_outcomes = refund_outcomes
         self.technical_results = technical_results
         self.contact_evidence = contact_evidence
@@ -555,15 +556,15 @@ class ServiceCaseService:
         return case, rows
 
     def get_service_costs(
-        self, context: ActorContext, case_id: str, *, correlation_id: str | None = None,
+        self, context: ActorContext, case_id: str, *, revision: str | None = None, correlation_id: str | None = None,
     ) -> ServiceResponse:
         """Internal S14.3 query. The public fulfillment page never carries rates."""
         correlation_id = self._correlation(correlation_id)
 
         def query(state: StoreState) -> ServiceResponse:
             case, rows = self._fulfillment_rows(state, context, case_id, self._clock())
-            data = service_costs(
-                case, rows, self.finance_costs, lambda key: state.fulfillments.get((context.tenant_id, key)),
+            data = self._cost_evidence.query(
+                case, rows, self.finance_costs, lambda key: state.fulfillments.get((context.tenant_id, key)), revision,
             )
             self._audit(state, context, "get_service_costs", "service_case", case.id, case.version, correlation_id, "succeeded")
             return ServiceResponse(data)
