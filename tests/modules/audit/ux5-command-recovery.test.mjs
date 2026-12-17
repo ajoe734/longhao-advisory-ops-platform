@@ -246,3 +246,178 @@ for (const command of cases) {
     });
   }
 }
+
+for (const command of cases) {
+  test(command.label + " GET of advanced state is not the original receipt", async t => {
+    const client = await mount(t, command);
+    await submit(command);
+    const first = client.post(command);
+    first.accept();
+    await first.lose("invalid JSON");
+    await client.reload(command.receipt.finding ?? command.receipt);
+    assert.equal(button(command.label), undefined);
+    assert.match(text(), /結果未知/);
+    assert.equal(notice(), "");
+    assert.equal(client.effects.size, 1);
+  });
+
+  test(command.label + " preserves the original version after a newer read and denied replay", async t => {
+    const client = await mount(t, command);
+    await submit(command);
+    const first = client.post(command);
+    first.accept();
+    await first.lose("transport");
+    assert.doesNotMatch(text(), /synthetic transport detail/);
+    const current = { ...command.row, version: 13, title: "較新版本" };
+    await client.reload(current);
+    assert.match(text(), new RegExp("原版本 " + command.row.version));
+    assert.equal(notice(), "");
+    await submit(command);
+    const retry = client.post(command);
+    assert.deepEqual(retry.wire, first.wire);
+    await retry.reply(Response.json({ code: "AUTHORIZATION_DENIED" }, { status: 403 }));
+    assert.match(text(), /結果未知/);
+    await client.reload(current);
+    await submit(command, { ...command.fields, [command.fields.summary ? "summary" : "note"]: "新草稿" });
+    client.idle();
+    await submit(command);
+    const final = client.post(command);
+    assert.deepEqual(final.wire, first.wire);
+    assert.equal(final.accept(), true);
+    await final.receipt(true);
+    assert.ok(text().includes(current.title));
+    if (!current.plan_id) assert.match(text(), /計畫版本 13/);
+    assert.match(notice(), /原請求/);
+    assert.doesNotMatch(text(), /結果未知/);
+    await client.read(["/workspace", workspace(current)], ...current.plan_id ? [] : [[path(current), current]]);
+    assert.equal(client.effects.size, 1);
+  });
+}
+
+test("review checks the implicit submission hash even if visible fields do not change", async t => {
+  const command = cases[1];
+  const client = await mount(t, command);
+  await submit(command);
+  const first = client.post(command);
+  first.accept();
+  await first.lose("transport");
+  const changed = { ...finding, submissions: [{ ...submission, sha256: "c".repeat(64) }] };
+  await client.reload({ ...reviewPlan, version: 12, findings: [changed] });
+  await submit(command);
+  client.idle();
+  assert.match(text(), /結果未知/);
+  assert.equal(notice(), "");
+  assert.equal(client.effects.size, 1);
+});
+
+const board = cases[2];
+test("a pending command cannot be replaced after GET even before the first response settles", async t => {
+  const client = await mount(t, board);
+  await submit(board);
+  const first = client.post(board);
+  first.accept();
+  await client.reload(plan);
+  await submit(board);
+  client.idle();
+  const replacement = await submit(board, { note: "新草稿" });
+  client.idle();
+  await first.lose("transport");
+  assert.equal(replacement.elements.note.value, "新草稿");
+  assert.equal(notice(), "");
+  assert.match(text(), /結果未知/);
+  await submit(board);
+  const retry = client.post(board);
+  assert.deepEqual(retry.wire, first.wire);
+  assert.equal(retry.accept(), true);
+  await retry.lose("invalid JSON");
+  assert.equal(client.effects.size, 1);
+});
+
+for (const change of ["actor", "tenant", "plan"]) {
+  for (const outcome of ["success", "lost"]) {
+    test("late report " + outcome + " is isolated after changing " + change, async t => {
+      const client = await mount(t, board);
+      await submit(board);
+      const first = client.post(board);
+      first.accept();
+      const current = {
+        ...plan, title: "乙計畫", id: change === "plan" ? id(25) : plan.id,
+        tenant_id: change === "tenant" ? id(26) : plan.tenant_id,
+        lead_id: change === "actor" ? id(27) : plan.lead_id,
+      };
+      const active = change === "plan" ? client : provider(current.lead_id, current.tenant_id);
+      if (change === "plan") {
+        await client.reload(plan, workspace(plan, current));
+        await client.select(client, current);
+      } else await client.open(active, current);
+      const form = await submit(board);
+      const next = active.post({ ...board, route: path(current) + "/reports" });
+      assert.notEqual(next.key, first.key);
+      next.accept();
+      await next.lose("invalid JSON");
+      form.elements.note.value = "乙案草稿";
+      if (outcome === "success") await first.receipt(false);
+      else await first.lose("transport");
+      assert.equal(form.elements.note.value, "乙案草稿");
+      assert.equal(notice(), "");
+      assert.equal(document.querySelector(".audit-workspace > section + section h3").textContent, current.title);
+      assert.match(text(), /結果未知/);
+      assert.doesNotMatch(text(), /synthetic transport detail|已保存/);
+      await submit(board);
+      const retry = active.post({ ...board, route: path(current) + "/reports" });
+      assert.deepEqual(retry.wire, next.wire);
+      assert.equal(retry.accept(), true);
+      await retry.lose("transport");
+      active.idle();
+      assert.equal(active.effects.size, change === "plan" ? 2 : 1);
+    });
+  }
+}
+
+for (const [reason, response] of [
+  ["wrong tenant", () => Response.json({ ...reported, tenant_id: id(28), title: "錯誤租戶" })],
+  ["wrong plan", () => Response.json({ ...reported, id: id(29) })],
+  ["wrong version", () => Response.json({ ...reported, version: 11 })],
+  ["missing report", () => Response.json({ ...reported, report: null })],
+  ["wrong report", () => Response.json({ ...reported, report: { ...reported.report, note: "另一筆摘要" } })],
+  ["server failure", () => Response.json({ code: "AUDIT_PROVIDER_UNAVAILABLE" }, { status: 503 })],
+  ["timeout", () => new Response(null, { status: 408 })],
+]) {
+  test("report remains unknown on " + reason, async t => {
+    const client = await mount(t, board);
+    await submit(board);
+    const first = client.post(board);
+    first.accept();
+    await first.reply(response());
+    client.idle();
+    assert.match(text(), /結果未知/);
+    assert.doesNotMatch(text(), /錯誤租戶|另一筆摘要/);
+    assert.equal(notice(), "");
+    await client.reload(plan);
+    await submit(board);
+    const retry = client.post(board);
+    assert.deepEqual(retry.wire, first.wire);
+    assert.equal(retry.accept(), true);
+    await retry.lose("transport");
+    assert.equal(client.effects.size, 1);
+  });
+}
+
+test("definitive first rejection releases the request for correction", async t => {
+  const client = await mount(t, board);
+  await submit(board);
+  const first = client.post(board);
+  await first.reply(Response.json({ code: "STALE_AGGREGATE_VERSION" }, { status: 412 }));
+  assert.match(text(), /資料已更新/);
+  assert.doesNotMatch(text(), /結果未知/);
+  assert.equal(client.effects.size, 0);
+  const row = { ...plan, version: 8 };
+  await client.reload(row);
+  const body = { note: "核對後修正" };
+  await submit(board, body);
+  const next = client.post({ ...board, row, body });
+  assert.notEqual(next.key, first.key);
+  assert.equal(next.accept(), false);
+  await next.lose("transport");
+  assert.equal(client.effects.size, 1);
+});
