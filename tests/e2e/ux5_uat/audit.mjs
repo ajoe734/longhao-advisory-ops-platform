@@ -75,7 +75,9 @@ async function audit(page, trace, check, actors) {
 
   // Observe the actual request/response pair without retaining any headers or credentials.
   async function exchange(action, path, trigger, status, expectedVersion) {
-    const method = status === 200 && expectedVersion === undefined ? "GET" : "POST";
+    const method = expectedVersion === undefined ? "GET" : "POST";
+    check.stage = action;
+    delete check.http;
     const [response] = await Promise.all([
       page.waitForResponse(r => r.url() === origin + path && r.request().method() === method),
       trigger(),
@@ -84,8 +86,11 @@ async function audit(page, trace, check, actors) {
     const headers = await req.allHeaders();
     check.http = response.status();
     assert.equal(headers.authorization, actors[actor].authorization);
-    assert.equal(response.status(), status);
     const body = await response.json();
+    if (response.status() !== status && typeof body.code === "string" && /^[A-Z_]{1,80}$/.test(body.code)) {
+      check.code = body.code;
+    }
+    assert.equal(response.status(), status);
     if (method === "POST") {
       assert.ok(headers["idempotency-key"]);
       assert.equal(headers["if-match"], expectedVersion ? `"${expectedVersion}"` : undefined);
@@ -240,11 +245,13 @@ async function audit(page, trace, check, actors) {
 async function main() {
   const load = createRequire(resolve("apps/admin/package.json"));
   assert.equal(load("playwright/package.json").version, load("./package.json").devDependencies.playwright);
+  const { chromium } = load("playwright");
+  if (origin === "--preflight") return;
   const { binding, entry, widths } = JSON.parse(readFileSync(0, "utf8"));
   const headed = binding.channel === "msedge";
   if (headed) assert.equal(process.platform, "win32");
   const actors = await ready(binding);
-  const browser = await load("playwright").chromium.launch({
+  const browser = await chromium.launch({
     channel: binding.channel, headless: !headed, args: ["--no-proxy-server"],
   });
   const trace = { binding, entry, platform: process.platform, os_version: release(), headed, checks: [] };

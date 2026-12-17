@@ -172,7 +172,7 @@ def prepare(repo, context, commands, env):
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
     receipt.require(context["channel"] != "msedge" or sys.platform == "win32", "visible Edge requires Windows")
     receipt.require(shutil.which("node") and shutil.which(npm), "Node and npm required")
-    browser = receipt.HERE / "browser.mjs"
+    browser = receipt.HERE / receipt.probes(context["selected"])[0].script
 
     def execute(name, *args):
         print("Running", name, flush=True)
@@ -219,6 +219,8 @@ def capture(repo, folder, context, commands):
 
 
 def collect(folder, context, rows, selected):
+    context = {"selected": selected, **context}
+    receipt.validate_selection(context, selected)
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=False)
     commands = {}

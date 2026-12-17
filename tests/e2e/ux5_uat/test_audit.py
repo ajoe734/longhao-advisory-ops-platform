@@ -12,7 +12,7 @@ import pytest
 
 import receipt
 import run
-from test_receipt import png, validate, write_json
+from test_receipt import png, sample as workbench, validate, write_json
 
 
 @pytest.fixture(scope="module")
@@ -264,3 +264,20 @@ def test_audit_cli_dispatch_and_recheck(tmp_path, monkeypatch, observations, out
         row.update(skipped=1, executed=0)
         with pytest.raises(ValueError, match="receipt differs"):
             validate(folder, context, rows, ["S20.1"], report)
+
+
+def test_all_requires_both_probes_bound_to_same_selection(tmp_path, observations):
+    context, rows, original, world = observations
+    selected = list(rows)
+    binding = dict(context, selected=selected)
+    _, _, codes = workbench(tmp_path)
+    for path in tmp_path.glob("*.json"):
+        write_json(path, dict(receipt.decode(path.read_bytes()), binding=binding))
+    codes["audit"] = 0
+    artifacts(tmp_path, dict(original, binding=binding), dict(world, binding=binding))
+    report = receipt.report(tmp_path, binding, rows, selected, codes)
+    assert report["totals"] == {"PASS": 2, "FAIL": 0, "BLOCKED": 353, "NOT_RUN": 0}
+    assert validate(tmp_path, binding, rows, selected, report)["exit_code"] == 2
+    write_json(tmp_path / "audit.json", original)
+    with pytest.raises(ValueError, match="mixed browser run"):
+        receipt.report(tmp_path, binding, rows, selected, codes)

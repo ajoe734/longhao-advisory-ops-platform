@@ -10,6 +10,7 @@ import subprocess
 import sys
 from typing import NamedTuple
 from uuid import UUID
+from zlib import crc32
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -155,6 +156,14 @@ def probes(selected):
     return [probe for key, probe in PROBES.items() if key in selected]
 
 
+def validate_selection(context, selected):
+    require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
+    require(context.get("selected", selected) == selected, "mixed selection")
+    if any(probe.population for probe in probes(selected)):
+        require(context["product_sha"] == context["tool_sha"] and context.get("selected") == selected,
+                "audit requires the same revision and selection")
+
+
 def same(left, right):
     return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
@@ -171,6 +180,17 @@ def screenshot(folder, image, width):
     require(png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") and
             png[16:24] == width.to_bytes(4) + (900).to_bytes(4)
             and png.endswith(b"IEND\xaeB`\x82"), f"invalid screenshot {image}")
+    offset = 8
+    pixels = 0
+    while offset < len(png):
+        length = int.from_bytes(png[offset:offset + 4])
+        end = offset + 8 + length
+        require(end + 4 <= len(png) and crc32(png[offset + 4:end]) == int.from_bytes(png[end:end + 4]),
+                f"corrupt screenshot {image}")
+        if png[offset + 4:offset + 8] == b"IDAT":
+            pixels += length
+        offset = end + 4
+    require(pixels > 0, f"empty screenshot {image}")
     return digest(png)
 
 
@@ -251,7 +271,7 @@ def audit_plan(check, context, world, proofs):
     plan = world["plans"][plan_id]
     scope = world["scope"]
     approval = plan["approval"]
-    require(str(UUID(plan_id)) == plan_id and plan["title"] == f"合成抽樣 {context['run_id']} {check['width']}"
+    require(isinstance(plan_id, str) and str(UUID(plan_id)) == plan_id and plan["title"] == f"合成抽樣 {context['run_id']} {check['width']}"
             and plan["state"] == "evidence_ready" and plan["version"] == 6
             and plan["tenant_id"] == context["tenant_id"] == TENANT and plan["lead_id"] == LEAD
             and plan["reviewer_id"] == approval["actor_id"] == REVIEWER
@@ -275,7 +295,7 @@ def audit_plan(check, context, world, proofs):
     for i, (row, sample) in enumerate(zip(sources, samples, strict=True)):
         snapshot = {k: row[k] for k in SNAPSHOT_FIELDS}
         sha = canonical(snapshot)
-        require(str(UUID(row["id"])) == row["id"] and row["classification"] == "internal"
+        require(isinstance(row["id"], str) and str(UUID(row["id"])) == row["id"] and row["classification"] == "internal"
                 and row["actor_id"] == LEAD and row["aggregate_type"] == "control_exception"
                 and scope["scopes"] == [dict(aggregate_type="control_exception", aggregate_id=row["aggregate_id"])]
                 and scope["period_start"] <= row["occurred_at"][:10] < scope["period_end"]
@@ -283,12 +303,12 @@ def audit_plan(check, context, world, proofs):
                 <= datetime.fromisoformat(sample["captured_at"])
                 and type(row["version"]) is int and row["version"] == 1, "invalid source or snapshot time")
         manifest.append(dict(id=row["id"], version=row["version"], outcome=row["outcome"], source_sha256=sha))
-        require(str(UUID(sample["id"])) == sample["id"] and sample["captured_by"] == LEAD
+        require(isinstance(sample["id"], str) and str(UUID(sample["id"])) == sample["id"] and sample["captured_by"] == LEAD
                 and sample["collection_minutes"] == 10 and sample["selection_reason"] == "合成選樣"
                 and sample["source_sha256"] == sha and same(sample["snapshot"], snapshot)
                 and same(sample["source"], {k: row[k] for k in SOURCE_FIELDS}), "sample differs from original")
-        steps.append(dict(action="sample", actor="internal-auditor", status=201, expected_version=i+2,
-                          version=i+3, source_id=row["id"], sample_id=sample["id"], source_sha256=sha))
+        steps.append(dict(action="sample", actor="internal-auditor", status=201, expected_version=i + 2,
+                          version=i + 3, source_id=row["id"], sample_id=sample["id"], source_sha256=sha))
         originals.append(dict(action="original", actor="internal-auditor", status=200, sample_id=sample["id"],
                               readonly=True, snapshot=dict(snapshot, source_sha256=sha, captured_at=sample["captured_at"])))
 
@@ -350,7 +370,7 @@ def audit_evidence(folder, context, trace, code, evidence):
     require(len(world["plans"]) == len(WIDTHS) and set(world["plans"]) == {c["plan_id"] for c in checks}
             and len(world["proofs"]) == 5 * len(WIDTHS), "mixed plans or missing proofs")
     for i, check in enumerate(checks):
-        audit_plan(check, context, world, world["proofs"][5*i:5*i+5])
+        audit_plan(check, context, world, world["proofs"][5 * i:5 * (i + 1)])
     return None
 
 
@@ -364,15 +384,12 @@ PROBES = {
 def report(folder, context, rows, selected, commands, problem=None):
     """Rebuild every row from the trusted catalog and the probe's raw observations."""
     require(selected and select(rows, selected) == selected, "invalid selection")
-    require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
+    validate_selection(context, selected)
     active = probes(selected)
-    if any(p.population for p in active):
-        require(context["product_sha"] == context["tool_sha"] and context["selected"] == selected,
-                "audit requires the same revision and selection")
-    expected = set(SETUP) | {p.command for p in active} if active else set()
+    expected = (set(SETUP) | {p.command for p in active}) if active else set()
     require(set(commands) <= expected and all(type(c) is int for c in commands.values()),
             "invalid command log")
-    if problem:
+    if problem is not None:
         require(isinstance(problem, str) and problem.strip(), "missing failure reason")
     elif active:
         require(set(commands) == expected and all(commands[k] == 0 for k in SETUP),
@@ -434,10 +451,8 @@ def arguments(offline=False):
     args = parser.parse_args()
     context, rows = binding(args.product_sha, args.tool_sha, args.run_id, args.channel, args.negative)
     selected = list(rows) if args.all else select(rows, args.case or [SCREEN])
-    require(not args.negative or selected == [SCREEN], "negative requires S00.1 alone")
     context["selected"] = selected
-    if any(p.population for p in probes(selected)):
-        require(args.product_sha == args.tool_sha, "audit requires the same revision")
+    validate_selection(context, selected)
     return args, context, rows, selected
 
 
