@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import inspect
+import re
 from time import perf_counter
 from typing import Any, Callable
 
@@ -138,9 +139,12 @@ class M04Controller:
     def _if_match(value: str | None) -> int | None:
         if value is None:
             return None
-        if len(value) < 3 or not value.startswith('"') or not value.endswith('"') or not value[1:-1].isdigit() or int(value[1:-1]) < 1:
+        if not re.fullmatch(r'"[1-9][0-9]*"', value):
             raise ValidationError("If-Match must be a strong integer ETag", field_name="If-Match")
-        return int(value[1:-1])
+        try:
+            return int(value[1:-1])
+        except ValueError as exc:
+            raise ValidationError("If-Match version is too large", field_name="If-Match") from exc
 
     @staticmethod
     def _limit(value: Any) -> int:
