@@ -569,7 +569,8 @@ test("App 412 restores only the correction reason and binds the next decision to
   find("比較差異").click();
   await until(() => find("重新套入仍有效內容"));
   find("重新套入仍有效內容").click();
-  await until(() => screen().querySelector(".catalog-actions button"));
+  // Exiting comparison can briefly remount the old list before useViewState starts its GET.
+  await until(() => screen().querySelector(".catalog-actions button") && screen().textContent.includes("已核准上架"));
   assert.ok(!screen().querySelector("#catalog-review-title"));
   const fresh = await choose(button("退回補正"));
   const panel = screen().querySelector('[aria-labelledby="catalog-review-title"]');
