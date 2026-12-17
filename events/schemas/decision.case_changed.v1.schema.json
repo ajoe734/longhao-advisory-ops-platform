@@ -110,7 +110,9 @@
             "opened",
             "needs_evidence",
             "returned",
-            "handed_off"
+            "handed_off",
+            "source_expired",
+            "source_withdrawn"
           ]
         },
         "actor_role": {

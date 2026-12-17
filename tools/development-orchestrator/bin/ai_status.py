@@ -107,6 +107,11 @@ KNOWN_AGENTS = {
         "default_branch": "feat/antigravity-review",
         "target_workload": 15,
     },
+    "Antigravity2": {
+        "capability_lane": ["spec-review", "acceptance", "api-implementation", "critique"],
+        "default_branch": "feat/antigravity2-review",
+        "target_workload": 0,
+    },
 }
 
 AGENT_ALIASES = {
@@ -121,6 +126,8 @@ AGENT_ALIASES = {
     "codex 2": "Codex2",
     "antigravity": "Antigravity",
     "agy": "Antigravity",
+    "antigravity2": "Antigravity2",
+    "agy2": "Antigravity2",
 }
 
 STATUS_LABELS = {

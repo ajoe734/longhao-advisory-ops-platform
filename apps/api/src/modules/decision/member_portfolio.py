@@ -29,10 +29,11 @@ class MemberPortfolioBinding:
     # Older demo receipts predate these M02 fields.
     source_snapshot_id: str | None = None
     authorization_record_id: str | None = None
+    revoked_at: datetime | None = None
 
     def usable_at(self, decided_at: datetime, now: datetime) -> bool:
         return (
-            self.authorization_active and self.entitlement_active
+            self.authorization_active and self.entitlement_active and self.revoked_at is None
             and min(self.authorization_version, self.profile_version, self.entitlement_version) > 0
             and self.effective_from <= decided_at <= now
             and (self.effective_until is None or now < self.effective_until)
