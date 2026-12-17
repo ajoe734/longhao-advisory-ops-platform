@@ -149,3 +149,148 @@ def _check_exit(state: dict, scope: VendorScope, receipts: VendorReceipts) -> No
         history.append(observation)
     if all(item["evidence_id"] for item in state["obligations"]):
         state["status"] = "exited"
+
+
+class VendorGovernance:
+    """One authorized entry point. No native vendor grant exists by default."""
+
+    def __init__(self, bus: CommandBus, scopes: VendorScopes, assessments: VendorAssessments,
+                 receipts: VendorReceipts, *, access: VendorAccess | None = None):
+        self.bus = bus
+        self.scopes = scopes
+        self.assessments = assessments
+        self.receipts = receipts
+        self.access = access
+        # The store can return a receipt before the handler. Only this instance
+        # can enter the bus after preflight. This value is never a login role.
+        self._dispatch = str(uuid4())
+        bus.register(HandlerSpec(COMMAND, AGGREGATE, "M14", frozenset({self._dispatch}), self._handle))
+
+    def _authorize(self, actor: Principal, uid: UUID, action: str) -> None:
+        if (actor.enabled is not True or actor.actor_type != "human" or not actor.roles
+                or not isinstance(actor.actor_id, UUID) or not isinstance(actor.tenant_id, UUID)
+                or self.access is None or self.access.allowed(actor, uid, action) is not True):
+            raise PlatformError(403, "VENDOR_ACCESS_DENIED")
+
+    def _scope(self, actor: Principal, uid: UUID, action: str) -> VendorScope:
+        self._authorize(actor, uid, action)
+        scope = self.scopes.scope(actor.tenant_id, uid)
+        self._authorize(actor, uid, action)
+        if scope is None or (scope.tenant_id, scope.engagement_id) != (actor.tenant_id, uid):
+            raise PlatformError(404, "VENDOR_NOT_FOUND")
+        if scope.synthetic is not True:
+            raise PlatformError(403, "VENDOR_SYNTHETIC_ONLY")
+        return scope
+
+    @staticmethod
+    def _identity(scope: VendorScope, state: dict) -> None:
+        original = state["revisions"][0]["scope"]
+        if (str(scope.vendor_id), str(scope.service_id)) != (original["vendor_id"], original["service_id"]):
+            raise PlatformError(404, "VENDOR_NOT_FOUND")
+
+    def _terms(self, scope: VendorScope) -> dict | None:
+        terms = self.assessments.assessment(scope.tenant_id, scope.engagement_id, scope.digest)
+        return _assessment(scope, terms)
+
+    def _current(self, proposal: dict, scope: VendorScope) -> bool:
+        _validate_scope(scope)
+        return proposal["scope"] == scope.material() and self._terms(scope) == proposal["assessment"]
+
+    def execute(self, command: Command, actor: Principal) -> CommandResult:
+        command = replace(command, payload=dict(command.payload))
+        action = _action(command)
+        uid = command.aggregate_id
+        try:
+            scope = self._scope(actor, uid, action)
+            row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+            if row:
+                self._identity(scope, row.state)
+            self._authorize(actor, uid, action)
+            result = self.bus.execute(command, replace(actor, roles=actor.roles | {self._dispatch}))
+            if result.replayed:
+                # A receipt only describes the historical command. It cannot grant access.
+                self._identity(self._scope(actor, uid, action), self.bus.store.aggregate(
+                    actor.tenant_id, AGGREGATE, uid).state)
+            return result
+        except PlatformError as exc:
+            if exc.status == 403:
+                self.bus.store.record_denial(command, actor, exc.code)
+            raise
+
+    def _handle(self, state: dict | None, command: Command, scoped: Principal) -> HandlerResult:
+        actor = replace(scoped, roles=scoped.roles - {self._dispatch})
+        actor_id = str(actor.actor_id)
+        action = _action(command)
+        scope = self._scope(actor, command.aggregate_id, action)
+        now = utc_now().isoformat()
+        if state is None:
+            if action != "submit":
+                raise PlatformError(404, "VENDOR_NOT_FOUND")
+            state = {"revisions": [], "history": [], "obligations": []}
+        else:
+            self._identity(scope, state)
+            if state["status"] == "exited" or (state["status"] == "exiting" and action != "check_exit"):
+                raise PlatformError(409, "VENDOR_EXIT_LOCKED")
+
+        if action == "submit":
+            _validate_scope(scope)
+            if command.payload["scope_digest"] != scope.digest:
+                raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
+            _submit(state, scope, self._terms(scope), actor_id)
+        elif action == "approve":
+            if not self._current(state["revisions"][-1], scope):
+                raise PlatformError(412, "VENDOR_REVIEW_REQUIRED")
+            _approve(state, command, actor_id, now)
+        elif action == "begin_exit":
+            _begin_exit(state, now)
+        else:
+            _check_exit(state, scope, self.receipts)
+
+        if self._scope(actor, command.aggregate_id, action) != scope:
+            raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
+        summary = {"action": action, "status": state["status"]}
+        state["history"].append({**summary, "actor_id": actor_id, "at": now,
+                                 "version": command.expected_version + 1,
+                                 "correlation_id": str(command.correlation_id)})
+        return HandlerResult(state, (PendingEvent(EVENT, summary),), summary, changed_fields=(action, "status"))
+
+    def _read(self, actor: Principal, uid: UUID, action: str) -> tuple[VendorScope, dict | None, int, str]:
+        scope = self._scope(actor, uid, action)
+        row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+        state, version, status = None, 0, "new"
+        if row:
+            state, version, status = row.state, row.version, row.state["status"]
+            self._identity(scope, state)
+        if status not in ("exiting", "exited"):
+            _validate_scope(scope)
+            if state and not self._current(state["revisions"][-1], scope):
+                status = "review_required"
+        if self._scope(actor, uid, action) != scope:
+            raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
+        latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+        self._authorize(actor, uid, action)
+        if (latest.version if latest else 0) != version:
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        return scope, state, version, status
+
+    def view(self, actor: Principal, uid: UUID) -> dict:
+        scope, state, version, status = self._read(actor, uid, "view")
+        proposal = state["revisions"][-1] if state else None
+        obligations = state["obligations"] if state else []
+        return {
+            "version": version, "status": status,
+            "scope": scope.material(), "scope_digest": scope.digest,
+            "target": proposal["target"] if proposal and status in ("pending", "review", "approved") else None,
+            "assessment": proposal["assessment"] if proposal and status != "review_required" else None,
+            "missing": proposal["missing"] if status == "pending" else [],
+            "obligations": obligations, "remaining": [item for item in obligations if not item["evidence_id"]],
+        }
+
+    def eligible(self, actor: Principal, uid: UUID, *, revision: int, digest: str) -> bool:
+        """Point-in-time test decision for this exact revision, never a reusable permission."""
+        _, state, _, status = self._read(actor, uid, "eligible")
+        if status != "approved" or type(revision) is not int:
+            return False
+        proposal = state["revisions"][-1]
+        target = {"revision": revision, "digest": digest}
+        return proposal["target"] == target and all(proposal["approval"][k] == v for k, v in target.items())
