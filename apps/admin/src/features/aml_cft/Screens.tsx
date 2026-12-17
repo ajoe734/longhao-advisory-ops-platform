@@ -4,6 +4,7 @@ import { idempotencyKey, navigate, routeParam, useViewState } from "../../shell/
 import { AmlCaseDetail, AmlCaseList } from "./AmlWorkbench";
 import { CheckStatusPanel } from "./CheckStatusPanel";
 import { canCite } from "./EvidenceSelection";
+import { FilingWorkbench, filingReader, type FilingMemory } from "./FilingWorkbench";
 import { FetchM04Api, M04ApiError, type CaseSnapshot, type Versioned } from "./api";
 import type { AmlCase, AmlCaseInvestigation, BusinessClearance, InvestigationAction, Page, ReviewAction, ViewState } from "./types";
 import { failedState, isAllowed, type Conflict } from "./viewState";
@@ -99,7 +100,7 @@ type CaseView = Exclude<ViewState<AmlCaseInvestigation>, { kind: "conflict" }> |
   | { kind: "incomplete"; value: CaseVersion & { allowed_actions?: string[] } }
   | { kind: "unavailable"; olderVersion?: number; constraint?: CaseAuthority };
 type Recovery = Conflict<Comparison> | { kind: "unknown"; command: CaseCommand };
-type CaseMemory = { tenant?: string; floor: number; authority?: CaseAuthority; recovery?: Recovery };
+type CaseMemory = { tenant?: string; floor: number; authority?: CaseAuthority; recovery?: Recovery; filing: FilingMemory };
 
 // App retains identity objects across routes and memoizes the authorized fetcher
 // for a cookie session. No case data goes into browser storage.
@@ -160,7 +161,8 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
   const id = routeParam(path, template);
   const api = useMemo(() => new FetchM04Api("/api/v1", fetcher), [fetcher]);
   const session = identity ?? fetcher;
-  const [memory] = useState<CaseMemory>(() => (id && sessions.get(session)?.get(id)) || { floor: 0 });
+  const [memory] = useState<CaseMemory>(() => (id && sessions.get(session)?.get(id)) || { floor: 0, filing: {} });
+  const [filing, setFiling] = useState(false);
   const [recovery, setRecovery] = useState(memory.recovery);
   const active = useRef(false);
   useLayoutEffect(() => {
@@ -348,6 +350,17 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         send: () => api.decideCase(id, etag, body, key) });
     }
   };
+  // Filing shares the case version. Replace the investigation form and read
+  // both resources again after writes, including on return to investigation.
+  const reader = filingReader(identity);
+  if (filing && state.kind === "ready" && !missingSubject && reader && !recovery) {
+    const refresh = () => {
+      setState({ kind: "loading" });
+      reload();
+    };
+    return <FilingWorkbench item={state.value} api={api} identity={reader} memory={memory.filing}
+      noteVersion={noteVersion} refresh={refresh} leave={() => { setFiling(false); refresh(); }} />;
+  }
   return <div className="m04-stack">
     <a href="#/aml/cases">返回工作佇列</a>
     {message && <p role="status">{message}</p>}
@@ -389,6 +402,7 @@ export function AmlCaseScreen({ path, template, fetcher, identity }: ScreenProps
         <button disabled={pending} onClick={() => void reread()}>重載並檢視差異</button>
       </div>
     </section> : <AmlCaseDetail key={recovery?.kind === "unknown" ? "unknown" : state.kind} state={state} busy={pending || !!recovery || missingSubject}
+      onFiling={reader && !missingSubject && state.kind === "ready" && !recovery ? () => setFiling(true) : undefined}
       onInvestigate={(kind, reason, note) => act("investigation", kind, reason, note)}
       onReview={(kind, reason, ids) => act("review", kind, reason, ids)} onReload={reread} />}
   </div>;

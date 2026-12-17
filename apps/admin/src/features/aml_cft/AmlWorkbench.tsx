@@ -63,12 +63,14 @@ export function AmlCaseDetail({
   onInvestigate,
   onReview,
   onReload,
+  onFiling,
 }: {
   state: ViewState<AmlCaseInvestigation>;
   busy: boolean;
   onInvestigate: (kind: InvestigationAction, reasonCode: string, noteAssetId: string) => void;
   onReview: (kind: ReviewAction, reasonCode: string, evidenceIds: string[]) => void;
   onReload: () => void;
+  onFiling?: () => void;
 }) {
   const [investigation, setInvestigation] = useState<InvestigationAction>("record_investigation");
   const [reason, setReason] = useState("");
@@ -92,6 +94,9 @@ export function AmlCaseDetail({
     <section className="m04-panel m04-stack" aria-labelledby="aml-case-detail-title">
       <h1 id="aml-case-detail-title">案件 {item.id}</h1>
       <p role="status">目前階段：{CASE_STATE_LABEL[item.state]}（版本 {item.version}）</p>
+      {onFiling && <div className="m04-buttons">
+        <button type="button" className="worklist-reload" disabled={busy} onClick={onFiling}>受限申報</button>
+      </div>}
       <dl className="m04-summary">
         <div><dt>下一步</dt><dd>{next}</dd></div>
         <div><dt>申請 ID</dt><dd>{item.application_id}</dd></div>
