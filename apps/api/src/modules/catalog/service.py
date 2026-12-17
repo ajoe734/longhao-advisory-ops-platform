@@ -8,6 +8,7 @@ from uuid import UUID
 from modules.pantheon_intake.domain import (
     ActorContext,
     ConflictError,
+    DependencyUnavailableError,
     ForbiddenError,
     NotFoundError,
     PreconditionRequiredError,
@@ -28,6 +29,7 @@ from .domain import (
     wire_time,
 )
 from .repository import CatalogRepository, CatalogStore
+from .service_impact import ServiceImpactRequest, ServiceLinkPort, project_service_impact
 
 
 _STAFF_READ_ROLES = frozenset({"product_operator", "research_supervisor", "compliance_reviewer", "compliance_supervisor"})
@@ -58,11 +60,17 @@ class ServiceResponse:
 class PortfolioCatalogService:
     """Controls the listing lifecycle without owning or mutating Pantheon facts."""
 
-    def __init__(self, repository: CatalogRepository, *, clock: Callable[[], datetime] = utc_now, environment: str = "test") -> None:
+    def __init__(
+        self, repository: CatalogRepository, *, clock: Callable[[], datetime] = utc_now,
+        environment: str = "test", service_links: ServiceLinkPort | None = None,
+    ) -> None:
         if environment == "production" and getattr(repository, "is_fake", False):
             raise RuntimeError("fake portfolio catalogue repository is forbidden in production")
+        if environment == "production" and getattr(service_links, "is_fake", False):
+            raise RuntimeError("fake service links are forbidden in production")
         self.repository = repository
         self._clock = clock
+        self._service_links = service_links
 
     # --------------------------------------------------------------- commands
     def ingest_snapshot(
@@ -202,6 +210,51 @@ class PortfolioCatalogService:
     def get_staff(self, context: ActorContext, record_id: str) -> ServiceResponse:
         self._require_staff(context, "get_portfolio_catalog")
         return self.repository.read(lambda state: ServiceResponse(self._staff_response(state, self._record(state, context.tenant_id, record_id), context), etag=f'"{self._record(state, context.tenant_id, record_id).version}"'))
+
+    def preview_service_impact(
+        self, context: ActorContext, record_id: str, *, expected_version: int,
+        expected_portfolio_ref: str, expected_source_snapshot_sha256: str,
+        expected_preview_sha256: str | None = None,
+    ) -> ServiceResponse:
+        """Read the selected revision again on both sides of the service-link lookup."""
+        operation = "preview_service_impact"
+        self._require_staff(context, operation)
+        if "catalog:service_impact:read" not in context.scopes:
+            self._deny(context, operation)
+
+        def current(state: CatalogStore) -> ServiceImpactRequest:
+            record = self._record(state, context.tenant_id, record_id)
+            if record.state == "quarantined":
+                raise ConflictError("catalog source is quarantined", code="catalog_snapshot_quarantined")
+            rows = self._lineage_records(state, record)
+            latest = max((row for row in rows if not row.integrity_codes), key=self._source_order)
+            if (
+                latest.id != record.id
+                or type(expected_version) is not int or record.version != expected_version
+                or record.external_portfolio_id != expected_portfolio_ref
+                or record.source_snapshot_sha256 != expected_source_snapshot_sha256
+            ):
+                raise StaleVersionError("catalog source or listing has changed", current_version=record.version)
+            published = self._published_record(rows)
+            return ServiceImpactRequest(
+                context, record.id, record.external_portfolio_id, record.version, record.snapshot_version,
+                record.source_snapshot_sha256, published.snapshot_version if published else None,
+            )
+
+        request = self.repository.read(current)
+        # Do not hold the catalog lock across a provider call or reuse an old audience.
+        try:
+            snapshot = self._service_links.read(request) if self._service_links is not None else None
+        except ForbiddenError:
+            self._deny(context, operation)
+        except (DependencyUnavailableError, TimeoutError, ConnectionError):
+            snapshot = None
+        if self.repository.read(current) != request:
+            raise StaleVersionError("published listing has changed", current_version=request.version)
+        data = project_service_impact(request, snapshot, self._clock())
+        if expected_preview_sha256 is not None and data["preview_sha256"] != expected_preview_sha256:
+            raise StaleVersionError("service impact must be checked again", current_version=request.version)
+        return ServiceResponse(data)
 
     def history(self, context: ActorContext, record_id: str) -> ServiceResponse:
         self._require_staff(context, "get_portfolio_catalog_history")
