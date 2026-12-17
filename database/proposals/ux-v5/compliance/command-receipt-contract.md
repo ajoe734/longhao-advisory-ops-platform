@@ -1,0 +1,62 @@
+# M14 法遵命令收據唯讀查原契約提案
+
+UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與 S18.1–S18.3）及既有 [UX5-COMPLIANCE-DEV 查原證據](../../../tests/modules/compliance/ux5-command-recovery.md)。本提案供 platform、integration、data 與 UI steward 合作接線。**目前只有記憶體 `InMemoryAtomicStore` 與 `ComplianceService.lookup_command_receipt` 可用；以下 HTTP 路由、共用 OpenAPI／RBAC、PostgreSQL migration 與畫面接線尚未實作。** 實測證據見 [ux5-command-receipts.md](../../../tests/modules/compliance/ux5-command-receipts.md)。
+
+## 1. 現有命令與指紋邊界
+
+沿用 [M14 HTTP 路由](../../../apps/api/src/modules/compliance/http.py)、[CommandBus](../../../apps/api/src/longhao_platform/bus.py) 與 [InMemoryAtomicStore](../../../apps/api/src/longhao_platform/store.py) 既有的七項命令與冪等收據帳本 `_receipts`：
+
+| 命令常數 | 註冊命令名稱 | `aggregate_type` | `aggregate_id` 來源 | `expected_version` 與 HTTP `If-Match` 對應 | 現行權限角色 |
+| --- | --- | --- | --- | --- | --- |
+| `CREATE` | `m14.create_compliance_material` | `compliance_material` | `uuid5(_MATERIAL_NAMESPACE, f"{tenant_id}:{actor_id}:{key}")` | 固定 `0`（不帶 `If-Match`） | `marketing` |
+| `REVISE` | `m14.revise_compliance_material` | `compliance_material` | 路徑 `material_id` | 等於 `If-Match`（`>= 1`） | `marketing`（且須為建立者） |
+| `SUBMIT` | `m14.submit_compliance_material` | `compliance_material` | 路徑 `material_id` | 等於 `If-Match`（`>= 1`） | `marketing`（且須為建立者） |
+| `DECIDE` | `m14.decide_compliance_material` | `compliance_material` | 路徑 `material_id` | 等於 `If-Match`（`>= 1`） | `compliance_reviewer \| compliance_supervisor`；`decision="withdraw"` 限 `compliance_supervisor`，且須非該版建立者 |
+| `USE` | `m14.record_compliance_material_use` | `compliance_material` | 路徑 `material_id` | 等於 `If-Match`（`>= 1`） | `marketing` |
+| `PROPOSE` | `m14.propose_compliance_policy` | `compliance_policy` | `actor.tenant_id` | `If-Match - 1`（`>= 0`；公開看板基線 `version=1` 對應命令 `expected_version=0`） | `compliance_reviewer` |
+| `POLICY_DECIDE` | `m14.decide_compliance_policy` | `compliance_policy` | `actor.tenant_id` | `If-Match - 1`（`>= 1`） | `compliance_supervisor`（且須非該版提案人） |
+
+- **既有指紋真實語意**：`InMemoryAtomicStore` 的 `command_fingerprint(command)` 計算 `sha256`（正規化緊湊 JSON、鍵排序、拒絕 binary float）於 `{name, aggregate_type, aggregate_id, expected_version, payload}`，收據鍵為 `(tenant_id, actor_id, command.name, command.idempotency_key)`。
+- **不虛構原始位元組**：現有 `_receipts` 與 `core.idempotency_record` 並未保存 HTTP 原始 request bytes；本交付回傳 `fingerprint_basis: "canonical_command_json"`，不可宣稱驗證了 HTTP 空白或鍵排序層級的原始 bytes。若未來需要 byte-exact HTTP 驗證，須另於接收 adapter 擷取 `raw_body` 並在交易內原子寫入。
+- **不改 canonical replay**：`store.execute(...)` 的重播路徑、409 `IDEMPOTENCY_PAYLOAD_CONFLICT`、412 `STALE_AGGREGATE_VERSION`、稽核與 outbox 維持原樣。禁止以重送 `POST` / `execute()` 查原。
+
+## 2. 建議新增 HTTP 唯讀查原端點
+
+待 steward 評估於 `api/build_contracts.py`、`api/openapi.yaml`、`config/rbac-matrix.csv` 登錄唯讀端點（本卡未修改共用契約或權限表）：
+
+- **建議操作**：
+  - `POST /api/v1/compliance/command-receipts:lookup`（或對應 `GET` 搭配標頭；避免於 URL query 暴露 `idempotency_key`、原本文或業務識別），operationId `lookup_compliance_command_receipt`。
+  - **禁止**：透過 `CommandBus.execute` 分派、miss fallback 執行命令、寫入業務表／audit／outbox／`_receipts`、或對 `record_denial` 寫入查詢拒絕噪音。
+- **授權與查核順序（先身分資格、再物件、再收據）**：
+  1. 由可信 `runtime.authenticator`（含 `PeopleService.access_principal` 當下 HR 狀態）驗證身分，禁止採信呼叫端自報 `tenant_id`、`actor_id`、`roles`。
+  2. 驗證 `actor_type == "human"`、帳號啟用中、當下角色涵蓋該命令（`withdraw` 須具備 `compliance_supervisor`）。未登入回 `401`；撤權／離職／非 human／僅 `internal_auditor` 回 `403`。
+  3. 驗證輸入欄位與 `expected_version` 範圍，接著在同一個 store read lock 內核對租戶、聚合存在、版本 `>= expected_version + 1`、以及當下物件讀取／操作資格（`CREATE`/`REVISE`/`SUBMIT` 須仍為素材建立者；`DECIDE` 與 `POLICY_DECIDE` 須非目標版次建立者）。
+  4. 最後依 `(tenant_id, actor_id, m14.<op>, idempotency_key)` 核對 `command_fingerprint(command)` 與結果一致性。
+- **回應契約（`Cache-Control: no-store`）**：
+  - `200 {"kind": "accepted", "command": {...}, "receipt": {...}, "result": {...}}`：
+    - `command` 含 `name`、`operation`、`aggregate_type`、`aggregate_id`、`tenant_id`、`actor_id`、`idempotency_key`、`expected_version`、`command_fingerprint`、`fingerprint_basis: "canonical_command_json"`。
+    - `result` 為深複本且 **強制覆寫 `allowed_actions: []`**，避免把歷史成功當成目前操作權限；若需後續操作，須另行授權重讀最新物件與 `allowed_actions`。
+  - `200 {"kind": "unknown"}`：查無收據、先前命令失敗／未提交、缺證、格式無效、錯物件、錯操作、錯版、異文、跨人或跨租戶一概保持未知且不揭示收據存在性。
+  - `401` / `403`：未授權、撤權、離職或非合法角色；不洩漏舊結果。
+
+## 3. PostgreSQL 持久化提案（尚未實作）
+
+現有 [0001_domains.sql](../../../migrations/0001_domains.sql) 的 `core.idempotency_record` 以 `(tenant_id, actor_id, operation, idempotency_key)` 唯一，僅存 `request_sha256`、`response_status`、`redacted_response`、`completed_at`、`expires_at`：
+
+- 建議於同一列（不另建第二份收據帳本）擴充或透過對應欄位紀錄：
+  - `aggregate_type text`、`aggregate_id uuid`、`expected_version integer CHECK (expected_version >= 0)`、`command_fingerprint char(64)`（與 `request_sha256` 同源或一致規範）及最小必要可驗證快照參照（明文敏感欄位不得寫入 `audit` / `outbox`）。
+- 查詢須在 PostgreSQL RLS 交易內（`tenant_id` 隔離，非繞過 RLS 角色）進行 `SELECT`，禁止任何 `INSERT` / `UPDATE` / `DELETE`；`completed_at IS NULL` 或過期／缺證列維持 `unknown`。
+- 保存期限、加密金鑰管理與清理週期仍待法遵與平台 steward 核定（TBD）。回退只需關閉查原入口與介面恢復查詢，保留原冪等表資料，不得回退為自動重送 POST。
+
+## 4. 接回 `apps/admin` S18.1–S18.3 畫面恢復位置
+
+對照 [UX5-COMPLIANCE-DEV](../../../tests/modules/compliance/ux5-command-recovery.md) 與現有前端程式碼：
+
+1. [api.ts](../../../../apps/admin/src/features/compliance/api.ts)：於 `ComplianceApi` 新增 `lookupReceipt(...)` 方法，對接上述 steward 核定後的 HTTP 唯讀端點（帶同一身分授權 `fetcher`）。
+2. [forms.tsx](../../../../apps/admin/src/features/compliance/forms.tsx)：
+   - `Attempt` 已保存 `key`、`version`（送出時對應 `If-Match`）與 `request.body`。
+   - 於 `useCommands` 的 `reload()`／unknown 恢復路徑中，優先以保存的 `operation`、`aggregate_id`（`CREATE` 可依既有 `uuid5` 規則或後端回傳對照）、`expected_version`（制度指令注意 `version - 1`）、`idempotency_key` 與送出 JSON 物件呼叫唯讀查原：
+     - 收到 `kind === "accepted"` 才結束未知狀態並顯示「原命令已確認提交」，**不得使用 `receipt.result.allowed_actions`**，必須再經正常 `GET /materials/{id}` 或 `GET /policies` 取得當下 `allowed_actions` 與最新狀態。
+     - 收到 `kind === "unknown"` 時保留原鍵與未確認提示，不以聚合版本上升推定原鍵成功。
+     - 收到 `401` / `403` 時執行既有 `restrict()`，立即清除暫存狀態並隱藏內容。
+3. [Materials.tsx](../../../../apps/admin/src/features/compliance/Materials.tsx) 與 [Policies.tsx](../../../../apps/admin/src/features/compliance/Policies.tsx)：補齊「整頁重載／跨分頁後的原鍵持久草稿來源」屬母卡 **UX5-COMPLIANCE** 範圍（含安全清理與登出／換人清除）。
