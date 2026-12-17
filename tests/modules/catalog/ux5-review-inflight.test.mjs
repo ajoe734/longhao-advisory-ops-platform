@@ -543,3 +543,47 @@ test("App reload invalidates a chosen action through stale data, denial and read
   assert.ok(!screen().querySelector(".catalog-actions button, #catalog-review-title"));
   assert.deepEqual(requests.map(r => [r.method, r.url]), Array(3).fill(["GET", listPath]));
 });
+
+test("App 412 restores only the correction reason and binds the next decision to the reread version", async t => {
+  const current = { ...model, version: 4, listing_state: "approved", published_listing_version: 2,
+    allowed_actions: ["request_changes", "pause"] };
+  const returned = { ...current, version: 5, listing_state: "changes_requested", allowed_actions: [] };
+  const commands = [];
+  let uploads = 0;
+  const { button, screen, window, requests } = await mountApp(t, request => {
+    if (request.url === listPath) return listResponse([model, current, returned][commands.length]);
+    if (request.url === assetPath) return Response.json({ asset_id: "proof-" + ++uploads });
+    if (request.url === listPath + "/" + model.id) return Response.json(current, { headers: { ETag: '"4"' } });
+    assert.equal(request.url, reviewPath);
+    commands.push(request);
+    return commands.length === 1
+      ? Response.json({ status: 412, code: "stale_version", current_version: 4 }, { status: 412 })
+      : Response.json(returned);
+  });
+  const prompts = [];
+  window.prompt = (_, initial) => { prompts.push(initial); return "correct_source"; };
+  const stale = await choose(button("退回補正"));
+  stale.click();
+  const find = text => [...screen().querySelectorAll("button")].find(b => b.textContent === text);
+  await until(() => find("比較差異"));
+  find("比較差異").click();
+  await until(() => find("重新套入仍有效內容"));
+  find("重新套入仍有效內容").click();
+  await until(() => screen().querySelector(".catalog-actions button"));
+  assert.ok(!screen().querySelector("#catalog-review-title"));
+  const fresh = await choose(button("退回補正"));
+  const panel = screen().querySelector('[aria-labelledby="catalog-review-title"]');
+  assert.match(panel.textContent, /審查版本v4.*來源快照版本v2/);
+  stale.click();
+  assert.deepEqual(requests.map(r => r.url), [listPath, assetPath, reviewPath, listPath + "/" + model.id, listPath]);
+  assert.equal(prompts.length, 1);
+  fresh.click();
+  await until(() => screen().textContent.includes("已退修"));
+  assert.deepEqual(prompts, ["source_or_description_correction", "correct_source"]);
+  assert.deepEqual(commands.map(command => command.headers.get("If-Match")), ['"3"', '"4"']);
+  assert.notEqual(commands[0].headers.get("Idempotency-Key"), commands[1].headers.get("Idempotency-Key"));
+  assert.equal(uploads, 2);
+  assert.deepEqual(JSON.parse(commands[1].body), {
+    action: "request_changes", reason_code: "correct_source", evidence_ref: "proof-2",
+  });
+});
