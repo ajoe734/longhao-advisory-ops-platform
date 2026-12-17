@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -8,9 +9,12 @@ const admin = new URL("../../../apps/admin/", import.meta.url);
 const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 const { build } = require("vite");
-const [bundle] = await build({
+const options = {
   root: fileURLToPath(admin), logLevel: "error",
   define: { "process.env.NODE_ENV": JSON.stringify("production") },
+};
+const [bundle] = await build({
+  ...options,
   build: { write: false, sourcemap: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "Admin" } },
 });
 const app = bundle.output.find(item => item.type === "chunk").code;
@@ -72,7 +76,7 @@ async function mount(t, respond) {
   };
   window.eval(app);
   await until(() => find(".catalog-workbench") || find('.screen [role="alert"]'));
-  return { find, screen, calls, detail, action, buttons, select };
+  return { window, find, screen, calls, detail, action, buttons, select };
 }
 
 const model2 = {
@@ -86,11 +90,12 @@ test("selected row shows entity, sources, disclosure versions, description and r
     reason_code: "checked", evidence_ref: "evid-1", decided_at: at, note: null };
   const ui = await mount(t, () => page({ ...base, reviews: [review] }, model2));
   assert.ok(!ui.detail());
+  assert.equal(ui.buttons("核對詳情").length, 2, "each authorized record must have a detail control");
   ui.buttons("核對詳情")[0].click();
   await until(() => ui.detail());
   const text = ui.detail().textContent;
   for (const expected of ["合成法人", "pool-a", "agent-a", "copy-1", "risk-1", "a".repeat(64), "原始說明",
-    "demo-legal_entity", "demo-performance_snapshot", "3.75%", "evid-1", "合成審查員", "不代表已取得展示授權"]) {
+    ...kinds.map(kind => "demo-" + kind), "3.75%", "evid-1", "合成審查員", "不代表已取得展示授權"]) {
     assert.ok(text.includes(expected), expected);
   }
   assert.ok(!text.includes("乙模型說明"));
@@ -226,29 +231,90 @@ test("re-pressing the selected button closes the detail and toggles aria-pressed
   assert.equal(open.getAttribute("aria-pressed"), "false");
 });
 
-test("stale response from the previous identity cannot overwrite the new identity", async t => {
-  let release;
-  const gate = new Promise(resolve => { release = resolve; });
-  const ui = await mount(t, n => n === 2 ? gate.then(() => page(base)) : n === 3 ? page(model2) : page(base));
-  ui.select(".identity select", "second");
-  await until(() => ui.calls.length === 2);
-  ui.select(".identity select", "first");
-  await until(() => ui.calls.length === 3 && ui.screen().includes("合成模型乙"));
-  release();
-  await delay(80);
-  assert.ok(ui.screen().includes("合成模型乙"));
-  assert.ok(!ui.screen().includes("原始說明"));
-});
-
-test("controls use the shared workbench token styles", async t => {
-  const ui = await mount(t, () => page(base));
+test("stale reload from the previous identity cannot overwrite a new selection", async t => {
+  const gate = Promise.withResolvers();
+  const stale = page({ ...base, client_description: "延遲舊說明" });
+  const ui = await mount(t, n => n === 2 ? gate.promise : n === 3 ? page(model2) : page(base));
   ui.action("核對詳情").click();
   await until(() => ui.detail());
-  assert.ok(ui.find(".catalog-workbench").classList.contains("workbench"));
-  assert.ok(ui.detail().classList.contains("workbench"));
-  const css = (await import("node:fs")).readFileSync(new URL("src/styles.css", admin), "utf8");
-  assert.match(css, /--control-height:\s*36px/);
-  assert.match(css, /\.workbench :is\(button, input, select\)[\s\S]*?min-height: var\(--control-height\)[\s\S]*?border-radius: var\(--radius-md\)/);
-  assert.match(css, /\.workbench button\[aria-pressed="true"\]/);
-  for (const button of ui.find(".screen").querySelectorAll(".workbench button")) assert.ok(button.closest(".workbench"));
+  ui.action("重新載入").click();
+  await until(() => ui.calls.length === 2 && !ui.detail());
+  ui.select(".identity select", "second");
+  await until(() => ui.calls.length === 3 && ui.screen().includes("合成模型乙"));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail()?.textContent.includes("乙模型說明"));
+  gate.resolve(stale);
+  await until(() => stale.bodyUsed);
+  await delay(0);
+  assert.match(ui.detail().textContent, /乙模型說明/);
+  assert.doesNotMatch(ui.screen(), /合成模型甲|原始說明|延遲舊說明/);
+  assert.deepEqual(ui.calls, ["synthetic-first", "synthetic-first", "synthetic-second"].map(auth => ["GET", list, auth]));
+});
+
+test("non-ready states discard the selection even when the exact list returns", async t => {
+  // Network JSON always creates new objects. Drive the real component directly to
+  // distinguish clearing a selection from temporarily hiding it while not ready.
+  const entry = fileURLToPath(new URL("src/detail-fixture.js", admin));
+  const [component] = await build({
+    ...options,
+    plugins: [{
+      name: "detail-fixture",
+      resolveId(id) { if (id === entry) return id; },
+      load(id) {
+        if (id === entry) return `
+          import { createElement } from "react";
+          import { flushSync } from "react-dom";
+          import { createRoot } from "react-dom/client";
+          import { CatalogWorkbench } from "./features/catalog/CatalogWorkbench";
+          const root = createRoot(document.getElementById("root"));
+          window.render = state => flushSync(() => root.render(createElement(CatalogWorkbench,
+            { state, onReview() {}, onReload() {} })));
+        `;
+      },
+    }],
+    build: { write: false, sourcemap: false, lib: { entry, formats: ["iife"], name: "Fixture" } },
+  });
+  const { window } = new JSDOM('<div id="root"></div>', { runScripts: "outside-only" });
+  t.after(() => window.close());
+  window.eval(component.output.find(item => item.type === "chunk").code);
+  const ready = { kind: "ready", value: [base] };
+  const detail = () => window.document.getElementById("catalog-details-title");
+  const toggle = () => window.document.querySelector('tbody button[aria-pressed]');
+  window.render(ready);
+  for (const state of [
+    { kind: "loading" }, { kind: "denied" }, { kind: "error", problem: await problem(503).json() },
+    { kind: "empty", message: "空清單" }, { kind: "conflict", value: ready.value, currentVersion: 5, message: "版本已變更" },
+  ]) {
+    toggle().click();
+    await until(detail);
+    window.render(state);
+    assert.ok(!detail(), state.kind);
+    window.render(ready);
+    assert.ok(!detail(), `selected detail returned after ${state.kind}`);
+    assert.equal(toggle().getAttribute("aria-pressed"), "false");
+  }
+});
+
+test("detail controls match the built workbench sizing and pressed-state tokens", async t => {
+  const ui = await mount(t, () => page(base));
+  const { document } = ui.window;
+  const style = document.createElement("style");
+  style.textContent = bundle.output.find(item => item.fileName.endsWith(".css")).source;
+  document.head.appendChild(style);
+  const tokens = JSON.parse(readFileSync(new URL("../../../design/tokens.json", import.meta.url), "utf8"));
+  const root = ui.window.getComputedStyle(document.documentElement);
+  // JSDOM keeps var() references in computed styles. Resolve them from the same bundle.
+  const resolve = value => value.replace(/^var\((--[\w-]+)\)$/, (_, key) => root.getPropertyValue(key).trim());
+  const open = ui.action("核對詳情");
+  open.click();
+  await until(() => ui.detail());
+  for (const button of [open, ui.action("關閉詳情")]) {
+    const computed = ui.window.getComputedStyle(button);
+    assert.equal(resolve(computed.minHeight), tokens.layout["control-height"], button.textContent);
+    assert.equal(resolve(computed.borderRadius), tokens.radius["radius-md"], button.textContent);
+  }
+  assert.equal(resolve(ui.window.getComputedStyle(open).color).toUpperCase(), tokens.palette.primary);
+  open.click();
+  await until(() => !ui.detail());
+  assert.equal(resolve(ui.window.getComputedStyle(open).color).toUpperCase(), tokens.palette["text-primary"]);
 });
