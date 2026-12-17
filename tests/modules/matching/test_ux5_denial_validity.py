@@ -27,8 +27,9 @@ SELECT = {"action": "select", "portfolio_refs": ["model-a"]}
         ("not_suitable", None, "needs_review", "profile_expired_or_incomplete", False),
         ("kyc_denied", None, "no_match", "suitability_denied", False),
         ("kyc_denied", NOW + SECOND, "no_match", "suitability_denied", False),
+        ("suitable", NOW + SECOND, "needs_review", "profile_expired_or_incomplete", False),
     ],
-    ids=["expired", "at-expiry", "current", "missing", "kyc-denied", "kyc-with-deadline"],
+    ids=["expired", "at-expiry", "current", "missing", "kyc-denied", "kyc-with-deadline", "missing-risks"],
 )
 def test_denial_validity(state, valid_until, expected_state, reason, valid):
     profile = Profile(
@@ -92,6 +93,7 @@ def test_denial_projection_and_selection(scenario, schema, due, state, evaluated
     subject = world.tenant_id, customer["customer_id"]
     matching = world.service("M03", "matching")
     matching.clock = lambda: NOW
+    matching.sources.set_catalog(*catalog(summary, NOW))
     approve_kyc(client, customer, due)
     before = subscription_state(world)
     # The projection needs both deadlines, and takes the earlier one.
@@ -116,4 +118,82 @@ def test_denial_projection_and_selection(scenario, schema, due, state, evaluated
     rejected = command(client, MEMBER + "/selection", "member-b", view, SELECT)
     assert rejected.status_code == 409 and rejected.json()["code"] == "matching_selection_ineligible"
     assert matching_snapshot(world, customer) == snapshot
-    assert subscription_state(world) == before
+    assert subscription_state(world) == before and not world.failures
+
+
+def test_expiry_reevaluates_once_and_keeps_history_without_restoring_handoff(scenario, authority, schema):
+    client, world, summary = scenario
+    customer = summary["customers"][1]
+    subject = world.tenant_id, customer["customer_id"]
+    path = staff_path(customer)
+    matching = world.service("M03", "matching")
+    matching.clock = lambda: NOW
+    authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
+    approve_kyc(client, customer, NOW + timedelta(days=1))
+    original = assess(client, customer, NOW + timedelta(days=1), service="RESEARCH_ACCESS",
+                      decision="suitable", reason="rule_pass")
+    ready_profile(client, world, {**customer, "suitability_assessment_id": original})
+    matching.sources.set_catalog(*catalog(summary, NOW))
+    matching.refresh_tracked()
+    eligible = matching.get(subject)
+    assert eligible["state"] == "eligible" and eligible["assessment_ref"] == original
+    member = client.get(MEMBER, headers=auth("member-b"))
+    selected = command(client, MEMBER + "/selection", "member-b", member, SELECT)
+    handoff = validated(selected, schema, "PortfolioMatchingMemberView")["handoff_id"]
+    assert matching.subscription_input(*subject, handoff)
+    before = subscription_state(world)
+
+    def assert_checkout_blocked(key):
+        assert matching.subscription_input(*subject, handoff) is None
+        checkout = client.post(
+            "/api/v1/subscriptions/applications", headers=auth("member-b") | {"Idempotency-Key": key},
+            json={"plan_id": "model_signal", "handoff_id": handoff},
+        )
+        assert checkout.status_code == 409 and checkout.json()["code"] == "match_handoff_unavailable"
+        assert subscription_state(world) == before
+
+    denial = assess(client, customer, NOW + SECOND, service="leveraged_fx",
+                    decision="not_suitable", reason="risk_tolerance_mismatch")
+    denied = matching.get(subject)
+    assert denied["assessment_ref"] == denial and denied["state"] == "no_match"
+    assert denied["reason"] == "suitability_denied" and denied["handoff_id"] is None
+    assert_checkout_blocked("denied-handoff")
+    previous, audits, events = matching_snapshot(world, customer)
+
+    # Only time changes. GET masks the stale run until the explicit staff re-evaluation.
+    matching.clock = lambda: NOW + SECOND
+    stale = client.get(path, headers=auth(REVIEWER))
+    assert stale.json()["stale"] and stale.json()["reason"] == "evaluation_stale"
+
+    def reevaluate():
+        return command(client, path + "/evaluations", REVIEWER, stale, {"action": "evaluate"}, key="denial-expiry")
+
+    current = validated(reevaluate(), schema, "PortfolioMatchingStaffView")
+    assert current == client.get(path, headers=auth(REVIEWER)).json() == matching.get(subject)
+    assert current["state"] == "needs_review" and current["reason"] == "profile_expired_or_incomplete"
+    assert not current["stale"] and current["evaluation_version"] == denied["evaluation_version"] + 1
+    assert current["assessment_ref"] == denial and current["profile_version"] == denied["profile_version"]
+    assert current["handoff_id"] is None and not current["candidates"]
+    committed = matching_snapshot(world, customer)
+    workspace, after_audits, after_events = committed
+    assert workspace.runs[:-1] == previous.runs
+    assert workspace.runs[-1].decision.source_digest == previous.runs[-1].decision.source_digest
+    assert previous.runs[-1].decision.valid_evaluation and not workspace.runs[-1].decision.valid_evaluation
+    assert len(workspace.receipts) == len(previous.receipts) + 1
+    assert len(after_audits) == len(audits) + 1 and len(after_events) == len(events) + 1
+    replay = reevaluate()
+    assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == current
+    matching.refresh_tracked()
+    assert matching_snapshot(world, customer) == committed
+
+    view = client.get(path, headers=auth(REVIEWER))
+    clarified = command(client, path + "/evaluations", REVIEWER, view, {"action": "request_clarification"})
+    assert validated(clarified, schema, "PortfolioMatchingStaffView")["clarification_requested"]
+    for old in (eligible, denied):
+        history = client.get(path, headers=auth(REVIEWER), params={"evaluation_version": old["evaluation_version"]})
+        saved = validated(history, schema, "PortfolioMatchingStaffView")
+        for field in ("assessment_ref", "profile_version", "rule_version", "evaluated_at", "state", "reason",
+                      "candidates", "clarification_requested"):
+            assert saved[field] == old[field]
+    assert_checkout_blocked("expired-handoff")
+    assert not world.failures
