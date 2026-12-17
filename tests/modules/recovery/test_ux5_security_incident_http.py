@@ -1,6 +1,6 @@
 """UC-21-D HTTP tests using DEV-9's real core, store, validator and synthetic ports."""
 from dataclasses import replace
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import SyntheticAuthenticator
+from longhao_platform.contracts import EventCatalog, PlatformConfig
 from longhao_platform.types import PlatformError
 from modules.recovery.security_incident import AGGREGATE
 from modules.recovery.security_incident_http import create_security_incident_router
@@ -65,6 +66,41 @@ class Http:
         else:
             assert actual == audits
         return reply
+
+    def read(self, who="owner", suffix=""):
+        reply = self.get(who, suffix)
+        assert reply.status_code == 200, reply.text
+        assert reply.headers["cache-control"] == "no-store"
+        value = reply.json()
+        if "version" in value:
+            assert reply.headers["etag"] == f'"{value["version"]}"'
+        return value
+
+    def act(self, action, who="owner", **fields):
+        version = self.read(who)["version"]
+        supplied = str(uuid4())
+        reply = self.post(who, {"action": action, **fields}, version=version,
+                          headers={"X-Correlation-Id": supplied})
+        assert reply.status_code == 200, reply.text
+        assert reply.json() == {"incident_id": str(self.case.uid), "action": action, "version": version + 1}
+        assert reply.headers["etag"] == f'"{version + 1}"'
+        assert reply.headers["idempotency-replayed"] == "false"
+        assert reply.headers["x-correlation-id"] != supplied
+        row, audits, events = self.case.snapshot()
+        audit, event = audits[-1], events[-1]
+        assert row.version == event.aggregate_version == event.sequence_no == version + 1
+        assert audit.actor_id == self.auth._principals[who].actor_id and audit.outcome == "success"
+        assert audit.tenant_id == event.tenant_id == self.case.tenant
+        assert audit.resource_id == event.aggregate_id == self.case.uid
+        assert audit.correlation_id == event.correlation_id == UUID(reply.headers["x-correlation-id"])
+        assert audit.redacted_changes == {action: "changed"} and event.payload == {"action": action}
+        return reply
+
+    def controls(self):
+        self.act("assess", digest=self.read(suffix="/investigation")["digest"])
+        for action, outcome in (("contain", "contained"), ("preserve", "preserved")):
+            self.case.stage(action, outcome)
+            self.act(action)
 
 
 @pytest.fixture
@@ -138,3 +174,152 @@ def test_cannot_self_report_approval_or_replace_the_approver(http):
     case.grant(case.owner, "approve")
     case.stage("approve", "approved", actor_id=case.owner.actor_id)
     http.reject("owner", body, 403, "INCIDENT_INDEPENDENT_APPROVAL_REQUIRED")
+
+
+def test_http_journey_preserves_unknown_impact_and_separates_repair_from_delivery(http):
+    case = http.case
+    source = case.source
+    source.facts = replace(source.facts, unresolved=("groups",))
+    case.grant(case.checker, "investigation", "notice")
+    assert http.read()["version"] == 0
+    http.controls()
+    early = http.read("checker", "/investigation")
+    assert early["material"]["groups"] and early["material"]["unresolved"] == ["groups"]
+    assert early["impact"] == "unknown" and early["contained"] and early["preserved"]
+    assert early["deadline"] == "pending_approval" and not early["complete"]
+    http.reject("checker", {"action": "approve", "digest": early["digest"]}, 409, "INCIDENT_IMPACT_UNKNOWN")
+    operation = early["material"]["notices"][0]["operation_id"]
+    notice = f"/notices/{operation}"
+    assert http.get("checker", notice).status_code == 409
+    http.reject("owner", {"action": "lookup", "operation_id": operation}, 409, "INCIDENT_APPROVAL_REQUIRED")
+    assert source.lookups == []
+
+    source.facts = replace(source.facts, revision=2, unresolved=())
+    http.controls()
+    target = http.read("checker", "/investigation")
+    assert target["impact"] == "known" and target["digest"] != early["digest"]
+    assert target["revisions"][0] == early["revisions"][0]
+    case.approval = case.stage("approve", "approved")
+    http.act("approve", "checker", digest=target["digest"])
+    assert http.read("checker", notice) == {"content_sha256": source.facts.notices[0].content_sha256}
+    assert http.read()["deadline"] == "specified"
+    for outcome in ("failed", "passed"):
+        case.stage("verify", outcome)
+        http.act("verify")
+        view = http.read()
+        assert view["repair"] == outcome and view["notification"] == "unknown" and not view["complete"]
+
+    for outcome in ("unknown", "sent", "delivered"):
+        if outcome != "unknown":
+            case.receipt(outcome)
+        http.act("lookup", operation_id=operation)
+        view = http.read()
+        assert view["repair"] == "passed" and view["notification"] == outcome
+        assert view["complete"] is (outcome == "delivered")
+    detail = http.read(suffix="/investigation")
+    history = detail["revisions"][-1]["history"]
+    assert [item["outcome"] for item in history[-5:]] == ["failed", "passed", "unknown", "sent", "delivered"]
+    assert [item["operation_id"] for item in history[-3:]] == [operation] * 3
+    assert source.lookups == [(case.tenant, case.uid, UUID(operation))] * 3
+    assert detail["version"] == len(case.store.audits()) == len(case.store.outbox()) == 12
+
+
+def test_absent_contract_rolls_back_state_history_audit_outbox_and_key(http, catalog):
+    case = http.case
+    official = EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
+    for action, body in (("assess", {"digest": case.source.facts.digest}), ("contain", {})):
+        if action == "contain":
+            case.stage(action, "contained")
+        key = f"retry:{uuid4()}"
+        case.store.catalog = official
+        http.reject("owner", {"action": action, **body}, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key)
+        case.store.catalog = catalog
+        reply = http.post("owner", {"action": action, **body}, key=key)
+        assert reply.status_code == 200 and reply.headers["idempotency-replayed"] == "false"
+        assert reply.json()["version"] == len(case.store.audits()) == len(case.store.outbox())
+    assert [item["action"] for item in case.history()] == ["assess", "contain"]
+    assert http.read()["version"] == 2
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"action": None}, {"action": ["contain"]}, {"action": "send"}, {"action": "resend"},
+    {"action": "disable_account"}, {"action": "restore"}, {"action": "close"}, {"action": "view"},
+    {"action": "approve"}, {"action": "assess", "digest": None}, {"action": "approve", "digest": 123},
+    {"action": "assess", "digest": "A" * 64}, {"action": "lookup"}, {"action": "lookup", "operation_id": None},
+    {"action": "lookup", "operation_id": "bogus"}, {"action": "lookup", "operation_id": str(uuid4()), "digest": None},
+    {"action": "contain", "digest": None}, {"action": "preserve", "operation_id": None},
+    {"action": "verify", "outcome": "passed"}, {"action": "contain", "role": "admin"},
+    {"action": "contain", "roles": []}, {"action": "contain", "tenant_id": str(uuid4())},
+    {"action": "contain", "actor_id": str(uuid4())}, {"action": "contain", "verified": True},
+    {"action": "contain", "expected_version": 0}, {"action": "contain", "extra": None},
+    {"action": "lookup", "operation_id": str(uuid4()), "receipt": {"outcome": "delivered"}},
+])
+def test_only_exact_action_fields_are_accepted(http, fields):
+    http.reject("owner", fields, 422, "INCIDENT_INPUT_INVALID")
+    assert http.case.source.lookups == []
+
+
+@pytest.mark.parametrize("body", [
+    b'{', b'\xff', b'null', b'[]', b'{"action":"send","action":"contain"}',
+    b'{"action":"contain"}' + b' ' * 1024,
+])
+def test_json_is_bounded_unambiguous_and_never_echoed(http, body):
+    http.case.act("assess")
+    http.case.stage("contain", "contained")
+    before = http.case.snapshot()
+    headers = {"Authorization": "owner", "If-Match": '"1"', "Idempotency-Key": "json-test"}
+    reply = http.client.post(http.path + "/actions", content=body, headers=headers)
+    assert reply.status_code == 422 and reply.json()["title"] == "INCIDENT_INPUT_INVALID"
+    assert "send" not in reply.text and "contain" not in reply.text
+    assert http.case.snapshot() == before
+
+
+@pytest.mark.parametrize("header", [
+    {"If-Match": "0"}, {"If-Match": 'W/"0"'}, {"If-Match": '"01"'}, {"If-Match": '"-1"'},
+    {"If-Match": '"1234567890123456789"'}, {"If-Match": "*"}, {"Idempotency-Key": "x" * 129},
+    {"Idempotency-Key": "short"}, {"Idempotency-Key": "bad key!"},
+])
+def test_invalid_preconditions(http, header):
+    http.reject("owner", {"action": "assess", "digest": http.case.source.facts.digest},
+                422, "INCIDENT_PRECONDITION_INVALID", headers=header)
+
+
+def test_duplicate_credentials_and_preconditions_do_not_choose_a_value(http):
+    headers = [("Authorization", "owner"), ("If-Match", '"0"'), ("Idempotency-Key", "incident:original")]
+    before = http.case.snapshot()
+    for duplicate, status in [(("Authorization", "checker"), 401), (("If-Match", '"1"'), 422),
+                              (("Idempotency-Key", "incident:other"), 422)]:
+        reply = http.client.post(http.path + "/actions", headers=[*headers, duplicate],
+                                 json={"action": "assess", "digest": http.case.source.facts.digest})
+        assert reply.status_code == status
+    assert http.case.snapshot() == before
+
+
+def test_invalid_identifiers_and_case_scope(http):
+    bad_id = "/api/v1/operations/security-incidents/not-a-uuid"
+    headers = {"Authorization": "owner"}
+    before = http.case.snapshot()
+    assert http.client.get(bad_id).status_code == 401
+    assert http.client.get(bad_id, headers=headers).status_code == 422
+    assert http.client.post(bad_id + "/actions", headers=headers).status_code == 422
+    assert http.get(suffix="/notices/bad").status_code == 422
+    http.path = f"/api/v1/operations/security-incidents/{uuid4()}"
+    assert http.get().status_code == http.get(suffix="/investigation").status_code == 403
+    assert http.case.snapshot() == before
+    http.reject("owner", {"action": "assess", "digest": http.case.source.facts.digest},
+                403, "INCIDENT_ACCESS_DENIED")
+    assert http.case.store.audits()[-1].resource_id != http.case.uid
+
+
+@pytest.mark.parametrize("changes", [
+    {"enabled": False}, {"actor_type": "service"}, {"roles": frozenset()},
+])
+def test_grant_and_role_headers_cannot_override_principal_checks(http, changes):
+    actor = replace(http.case.owner, **changes)
+    http.auth._principals["restricted"] = actor
+    http.case.grant(actor, "view", "assess")
+    assert http.get("restricted").status_code == 403
+    http.reject("restricted", {"action": "assess", "digest": http.case.source.facts.digest},
+                403, "INCIDENT_ACCESS_DENIED", headers={"X-Roles": "compliance_reviewer"})
+    http.reject("checker", {"action": "assess", "digest": http.case.source.facts.digest},
+                403, "INCIDENT_ACCESS_DENIED", headers={"X-Actor-Id": str(http.case.owner.actor_id)})
