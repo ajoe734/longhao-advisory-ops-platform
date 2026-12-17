@@ -1,5 +1,6 @@
 """S17.3 via an isolated M04 router. No registration in the shared App."""
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
@@ -11,11 +12,11 @@ import pytest
 import yaml
 
 from longhao_platform.app import SyntheticAuthenticator
-from longhao_platform.types import Principal
+from longhao_platform.types import PlatformError, Principal
 from modules.aml_cft import http
 from modules.aml_cft.plugin import _context_resolver
 
-from conftest import AUDITOR, EVIDENCE_2, OFFICER, OTHER_TENANT, SALES_ACTOR, SUPERVISOR, TENANT
+from conftest import AUDITOR, EVIDENCE_2, OFFICER, OFFICER_B, OTHER_TENANT, SALES_ACTOR, SUPERVISOR, TENANT
 from test_ux5_filing_lifecycle import DRAFT, case_id as case_id, flow as flow
 
 
@@ -46,6 +47,7 @@ def filing(flow, monkeypatch, schemas):
     officer = Principal(UUID(OFFICER), UUID(TENANT), "maker", frozenset({"aml_officer"}))
     auth._principals = {
         "maker": officer,
+        "alternate": replace(officer, actor_id=UUID(OFFICER_B), subject="alternate"),
         "reviewer": replace(officer, actor_id=UUID(SUPERVISOR), subject="reviewer", roles=frozenset({"aml_supervisor"})),
         "sales": replace(officer, actor_id=UUID(SALES_ACTOR), subject="sales", roles=frozenset({"sales"})),
         "audit": replace(officer, actor_id=UUID(AUDITOR), subject="audit", roles=frozenset({"internal_auditor"})),
@@ -277,3 +279,86 @@ def test_reject_invalid_headers_and_client_authority(filing):
     for tag in ('W/"1"', '1', '*', '"0"', '"01"'):
         send(filing, "maker", DRAFT, tag, "draft-01", status=422, code="validation_failed")
     filing.flow.check([], 0, 0)
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_server_identity_rechecked_before_read_replay_or_lookup(filing, pending):
+    flow = filing.flow
+    body = approved_submission(filing)
+    flow.provider.lose_response = pending
+    writes = ("submit_aml_filing",) if pending else ("submit_aml_filing", "record_aml_filing_receipt")
+    initial = send(filing, "maker", body, '"3"', "submit-1", status=202 if pending else 200, submit=True, writes=writes)
+    original = initial["submission_id"]
+    assert original and initial["state"] == ("pending" if pending else "accepted")
+    send(filing, "alternate", body, '"3"', "submit-1", status=412, code="stale_version")
+    maker = filing.identities["maker"]
+    filing.identities["maker"] = replace(maker, roles=frozenset())
+    for who, status, code in (
+        ("maker", 403, "forbidden"), ("sales", 403, "forbidden"),
+        ("audit", 403, "forbidden"), ("other", 404, "resource_not_found"),
+    ):
+        for args in ((), (body, '"3"', "submit-1")):
+            problem = send(filing, who, *args, status=status, code=code)
+            assert problem["current_version"] is None and original not in str(problem)
+            assert body["approval_sha256"] not in str(problem)
+
+    # The same marker becomes usable again only when the server restores the role.
+    filing.identities["maker"] = maker
+    result = send(filing, "maker", body, '"3"', "submit-1", replay=True,
+                  lookup=original if pending else None, writes=("record_aml_filing_receipt",) if pending else ())
+    assert result["state"] == "accepted" and result["receipt"]["submission_id"] == original
+    assert send(filing, "maker")["revisions"][0]["receipt"] == result["receipt"]
+    flow.check(["accepted"], 4, 1, rejected=9, receipts=1, reads=1, lookups=int(pending))
+
+
+def test_default_router_and_time_boxed_audit_grant_do_not_expose_filing(filing):
+    flow = filing.flow
+    body = approved_submission(filing)
+    result = send(filing, "maker", body, '"3"', "submit-1", submit=True,
+                  writes=("submit_aml_filing", "record_aml_filing_receipt"))
+    flow.service.grant_case_read(
+        flow.supervisor, flow.case, AUDITOR, reason_code="scheduled_internal_audit",
+        expires_at=flow.m04["clock"]() + timedelta(hours=1),
+    )
+    default_app = FastAPI()
+    default_app.include_router(http.create_fastapi_router(flow.service, filing.resolve), prefix="/api/v1")
+    with TestClient(default_app) as client:
+        before = flow.repo.snapshot()
+        assert client.get(filing.url, headers={"Authorization": "maker"}).status_code == 404
+        assert client.post(filing.url, headers={"Authorization": "maker"}, json=DRAFT).status_code == 404
+        assert flow.repo.snapshot() == before
+        case = client.get(filing.url.removesuffix("/filing"), headers={"Authorization": "audit"})
+        assert case.status_code == 200 and case.json()["id"] == flow.case
+        for private in ("合成申報", "合成核決理由", result["submission_id"], result["receipt"]["receipt_id"]):
+            assert private not in case.text
+    send(filing, "audit", status=403, code="forbidden")
+    flow.check(["accepted"], 4, 1, reads=1, rejected=1, receipts=1)
+
+
+def test_authenticator_rejects_untrusted_tenant_and_disabled_identity(filing):
+    # No shared App exception middleware here. The real resolver fails before dispatch.
+    before = filing.flow.repo.snapshot()
+    filing.identities["disabled"] = replace(filing.identities["maker"], enabled=False)
+    for headers, status in (
+        ({}, 401), ({"Authorization": "unknown"}, 401), ({"Authorization": "disabled"}, 403),
+        ({"Authorization": "other", "X-Tenant-Id": TENANT}, 400),
+    ):
+        with pytest.raises(PlatformError) as error:
+            filing.client.get(filing.url, headers=headers)
+        assert error.value.status == status
+        assert filing.flow.repo.snapshot() == before
+    filing.flow.check([], 0, 0)
+
+
+def test_unconfigured_filing_channel_reports_its_own_dependency(filing):
+    body = approved_submission(filing)
+    flow = filing.flow
+    controller = http.M04Controller(flow.m04["service"])  # original composition has no filing provider
+    response = controller.handle(
+        "command_aml_filing", flow.officer, path={"aml_case_id": flow.case}, body=body,
+        headers={"If-Match": '"3"', "Idempotency-Key": "submit-1"},
+    )
+    assert response.status == 503 and response.body["code"] == "dependency_unavailable"
+    filing.schemas["Problem"].validate(response.body)
+    assert controller.telemetry.snapshot().dependency_failures == {"filing_provider": 1}
+    flow.check(["approved"], 2, 0, rejected=1)
