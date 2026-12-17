@@ -9,6 +9,7 @@ from typing import Any
 from modules.service_cases.domain import (
     AuditEvent,
     ConflictError,
+    DependencyUnavailableError,
     InboxReceipt,
     SlaEvent,
     ValidationError,
@@ -16,7 +17,7 @@ from modules.service_cases.domain import (
     new_id,
     utc_now,
 )
-from modules.service_cases.ports import RefundOutcomePort
+from modules.service_cases.ports import RefundOutcomePort, verified_refund
 from modules.service_cases.repository import InMemoryRepository, StoreState
 
 
@@ -46,18 +47,6 @@ class ConsumeResult:
 class M13EventConsumer:
     def __init__(self, repository: InMemoryRepository, refund_outcomes: RefundOutcomePort | None = None) -> None:
         self.repository = repository
-        # Optional: the same read-only finance_control ownership query
-        # service.py's _pending_refund_block uses on the manual resolve
-        # path. finance.refund_confirmed's own payload has no customer_id
-        # (events/schemas/finance.refund_confirmed.v1.schema.json is not in
-        # this card's write_scope), so that absence must not be read as
-        # "cannot conflict, link it" -- when a port is wired, a candidate
-        # case whose own (customer_id, contract_id, payment_id) does not
-        # match the refund's actual owner is held back rather than linked,
-        # the same "缺漏或矛盾即保留待查" rule the manual path enforces. No
-        # port wired (e.g. the production module registration this card's
-        # write_scope excludes) keeps the prior contract/payment-only match,
-        # unchanged.
         self.refund_outcomes = refund_outcomes
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
@@ -92,6 +81,9 @@ class M13EventConsumer:
                 return ConsumeResult("applied", "stale_sequence_ignored")
 
             result_code = self._apply(state, envelope)
+            if result_code == "refund_verification_pending":
+                state.inbox[key] = self._receipt(envelope, "retry", result_code, None)
+                return ConsumeResult("retry", result_code)
             applied_at = utc_now()
             state.inbox[key] = self._receipt(envelope, "applied", result_code, applied_at)
             state.audit_events.append(
@@ -160,31 +152,28 @@ class M13EventConsumer:
             return f"maintenance_owner_projected:{changed}"
 
         if event_type == "finance.refund_confirmed":
-            # Match the case this refund actually belongs to by its own
-            # originating payment, not merely a shared contract_id (a
-            # contract can have more than one case, each over its own
-            # payment/refund). A case already linked to a *different*
-            # refund keeps that link -- the same "不可置換" rule
-            # _pending_refund_block enforces on the resolve path applies
-            # here too, so a second, unrelated confirmed refund on the same
-            # contract can never silently overwrite the first case's still
-            # relevant refund attribution.
-            owner = self.refund_outcomes.owner(tenant_id, payload["refund_id"]) if self.refund_outcomes else None
-            changed = 0
+            refund_id = payload["refund_id"]
+            if not refund_id or envelope["aggregate_id"] != refund_id:
+                raise ValidationError("refund event identity mismatch", code="event_schema_invalid")
+            pending = False
             for (tenant, _), case in state.cases.items():
-                if not (
-                    tenant == tenant_id and case.contract_id == payload["contract_id"]
-                    and case.payment_id and case.payment_id == payload["original_payment_id"]
-                    and case.linked_refund_id in (None, payload["refund_id"])
-                ):
+                if (tenant != tenant_id or case.contract_id != payload["contract_id"]
+                        or case.payment_id != payload["original_payment_id"]
+                        or case.linked_refund_id is not None or case.status in {"resolved", "closed"}):
                     continue
-                if owner is not None and owner != (case.customer_id, case.contract_id, case.payment_id):
+                try:
+                    status = verified_refund(self.refund_outcomes, case, refund_id)
+                except (ConflictError, DependencyUnavailableError):
+                    pending = True
                     continue
-                case.linked_refund_id = payload["refund_id"]
+                if status == "rejected":
+                    pending = True
+                    continue
+                case.linked_refund_id = refund_id
                 case.version += 1
                 case.updated_at = utc_now()
-                changed += 1
-            return f"refund_link_confirmed:{changed}"
+                return "refund_link_confirmed:1"
+            return "refund_verification_pending" if pending else "refund_link_confirmed:0"
 
         raise ValidationError("event type is not consumed by M13", code="unsupported_event_type")
 

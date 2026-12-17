@@ -144,8 +144,11 @@ def test_resolve_allowed_once_linked_refund_is_confirmed(m13, agent):
     service = m13["service"]
     refund_outcomes = FakeRefundOutcomes()
     service.refund_outcomes = refund_outcomes
-    case = create_case(service, agent, "refund-confirmed-create-001", category="refund").data
+    contract, payment = str(uuid4()), str(uuid4())
+    case = create_case(service, agent, "refund-confirmed-create-001", category="refund",
+                       contract_id=contract, payment_id=payment).data
     refund_id = str(uuid4())
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract, payment, case_id=case["id"])
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
     version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-confirmed")
 
@@ -164,8 +167,11 @@ def test_resolve_allowed_once_linked_refund_is_rejected(m13, agent):
     service = m13["service"]
     refund_outcomes = FakeRefundOutcomes()
     service.refund_outcomes = refund_outcomes
-    case = create_case(service, agent, "refund-rejected-create-001", category="refund").data
+    contract, payment = str(uuid4()), str(uuid4())
+    case = create_case(service, agent, "refund-rejected-create-001", category="refund",
+                       contract_id=contract, payment_id=payment).data
     refund_id = str(uuid4())
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract, payment, case_id=case["id"])
     refund_outcomes.set_status(TENANT, refund_id, "rejected")
     version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-rejected")
 
@@ -199,8 +205,11 @@ def test_resolve_action_hidden_and_blocked_once_a_reopened_case_refund_goes_pend
     service = m13["service"]
     refund_outcomes = FakeRefundOutcomes()
     service.refund_outcomes = refund_outcomes
-    case = create_case(service, agent, "refund-relink-create-001", category="refund").data
+    contract, payment = str(uuid4()), str(uuid4())
+    case = create_case(service, agent, "refund-relink-create-001", category="refund",
+                       contract_id=contract, payment_id=payment).data
     refund_id = str(uuid4())
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract, payment, case_id=case["id"])
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
     version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-relink")
     resolved = service.resolve_service_case(
@@ -477,8 +486,11 @@ def test_resolve_blocked_when_resolve_tries_to_substitute_a_different_refund(m13
     service = m13["service"]
     refund_outcomes = FakeRefundOutcomes()
     service.refund_outcomes = refund_outcomes
-    case = create_case(service, agent, "refund-swap-create-001", category="refund").data
+    contract, payment = str(uuid4()), str(uuid4())
+    case = create_case(service, agent, "refund-swap-create-001", category="refund",
+                       contract_id=contract, payment_id=payment).data
     refund_a = str(uuid4())
+    refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract, payment, case_id=case["id"])
     refund_outcomes.set_status(TENANT, refund_a, "confirmed")
     version = _log_outbound_notice(m13, agent, case["id"], case["version"], "refund-swap")
     resolved = service.resolve_service_case(
@@ -548,7 +560,7 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_case(m13, 
     ).data
     refund_a = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_a, "confirmed")
-    refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_a, payment_a)
+    refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_a, payment_a, case_id=case_a["id"])
     version_a = _log_outbound_notice(m13, agent, case_a["id"], case_a["version"], "refund-owner-a")
 
     resolved_a = service.resolve_service_case(
@@ -591,7 +603,7 @@ def test_resolve_blocked_when_the_cited_refund_belongs_to_a_different_customer_d
     ).data
     refund_a = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_a, "confirmed")
-    refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_id, payment_id)
+    refund_outcomes.link(TENANT, refund_a, CUSTOMER_ID, contract_id, payment_id, case_id=case_a["id"])
 
     with pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
@@ -621,7 +633,7 @@ def test_resolve_blocked_when_the_case_has_no_contract_or_payment_to_compare_aga
     assert case["linked_contract_id"] is None
     refund_id = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
-    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, str(uuid4()), str(uuid4()))
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, str(uuid4()), str(uuid4()), case_id=case["id"])
 
     with pytest.raises(ConflictError) as failure:
         service.resolve_service_case(
@@ -645,13 +657,14 @@ def test_resolve_keeps_the_case_s_own_linked_refund_when_the_request_omits_it(m1
     service = m13["service"]
     refund_outcomes = FakeRefundOutcomes()
     service.refund_outcomes = refund_outcomes
-    consumer = M13EventConsumer(m13["repository"])
+    consumer = M13EventConsumer(m13["repository"], refund_outcomes)
     contract_id, payment_id = str(uuid4()), str(uuid4())
     case = create_case(
         service, agent, "refund-omitted-create-001", category="refund", contract_id=contract_id, payment_id=payment_id,
     ).data
     refund_id = str(uuid4())
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract_id, payment_id, case_id=case["id"])
 
     payload = {
         "refund_id": refund_id, "contract_id": contract_id, "original_payment_id": payment_id,
@@ -806,8 +819,11 @@ def test_resolve_rejects_refund_rejected_when_the_refund_is_actually_confirmed(m
     service = m13["service"]
     refund_outcomes = FakeRefundOutcomes()
     service.refund_outcomes = refund_outcomes
-    case = create_case(service, agent, "refund-rejected-claim-create-001", category="refund").data
+    contract, payment = str(uuid4()), str(uuid4())
+    case = create_case(service, agent, "refund-rejected-claim-create-001", category="refund",
+                       contract_id=contract, payment_id=payment).data
     refund_id = str(uuid4())
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract, payment, case_id=case["id"])
     refund_outcomes.set_status(TENANT, refund_id, "confirmed")
 
     with pytest.raises(ValidationError) as failure:
@@ -1048,7 +1064,8 @@ def test_consumer_refund_confirmation_matches_by_originating_payment_not_just_sh
     case's own originating payment) silently overwrote the first case's
     already-linked refund."""
     service = m13["service"]
-    consumer = M13EventConsumer(m13["repository"])
+    feed = FakeRefundOutcomes()
+    consumer = M13EventConsumer(m13["repository"], feed)
     contract_id = str(uuid4())
     payment_a = str(uuid4())
     payment_b = str(uuid4())
@@ -1073,10 +1090,14 @@ def test_consumer_refund_confirmation_matches_by_originating_payment_not_just_sh
         }
 
     refund_a = str(uuid4())
+    feed.link(TENANT, refund_a, CUSTOMER_ID, contract_id, payment_a, case_id=case_a["id"])
+    feed.set_status(TENANT, refund_a, "confirmed")
     result_a = consumer.consume(refund_envelope(refund_a, payment_a, 1))
     assert result_a.result_code == "refund_link_confirmed:1"
 
     refund_b = str(uuid4())
+    feed.link(TENANT, refund_b, CUSTOMER_ID, contract_id, payment_b, case_id=case_b["id"])
+    feed.set_status(TENANT, refund_b, "confirmed")
     result_b = consumer.consume(refund_envelope(refund_b, payment_b, 1))
     assert result_b.result_code == "refund_link_confirmed:1"
 
@@ -1112,7 +1133,8 @@ def test_consumer_holds_back_a_refund_link_when_a_wired_port_reports_a_different
     ).data
 
     refund_id = str(uuid4())
-    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract_id, payment_id)
+    refund_outcomes.link(TENANT, refund_id, CUSTOMER_ID, contract_id, payment_id, case_id=case_a["id"])
+    refund_outcomes.set_status(TENANT, refund_id, "confirmed")
     payload = {
         "refund_id": refund_id, "contract_id": contract_id, "original_payment_id": payment_id,
         "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
@@ -1132,11 +1154,7 @@ def test_consumer_holds_back_a_refund_link_when_a_wired_port_reports_a_different
     assert snapshot.cases[(TENANT, case_b["id"])].linked_refund_id is None
 
 
-def test_consumer_links_both_candidates_when_no_ownership_port_is_wired(m13, agent):
-    """No RefundOutcomePort wired (e.g. the production module registration
-    this card's write_scope excludes) keeps the prior contract/payment-only
-    match unchanged -- this is an explicit, documented limitation of running
-    without the port, not a silent new restriction."""
+def test_consumer_without_port_leaves_both_cases_unchanged(m13, agent):
     service = m13["service"]
     consumer = M13EventConsumer(m13["repository"])
     assert consumer.refund_outcomes is None
@@ -1163,12 +1181,9 @@ def test_consumer_links_both_candidates_when_no_ownership_port_is_wired(m13, age
         "correlation_id": str(uuid4()), "causation_id": None, "idempotency_key": "consumer-noport-event-001",
         "classification": "customer_confidential", "payload_sha256": canonical_hash(payload), "payload": payload,
     }
-    result = consumer.consume(envelope)
-    assert result.result_code == "refund_link_confirmed:2"
-
-    snapshot = m13["repository"].snapshot()
-    assert snapshot.cases[(TENANT, case_a["id"])].linked_refund_id == refund_id
-    assert snapshot.cases[(TENANT, case_b["id"])].linked_refund_id == refund_id
+    before = _writes(m13)
+    assert consumer.consume(envelope).status == "retry"
+    assert _writes(m13) == before
 
 
 # ---- a receipt only clears the unknown-result block when it actually matches
@@ -1490,10 +1505,10 @@ def test_sixth_review_shared_payment(m13, agent, entry):
         "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
     })
     if entry == "omitted":
-        feed.link(TENANT, refund, CUSTOMER_ID_TWO, contract, payment)
+        feed.link(TENANT, refund, CUSTOMER_ID_TWO, contract, payment, case_id=b["id"])
         assert consumer.consume(event).result_code == "refund_link_confirmed:1"
         version += 1
-        feed.link(TENANT, refund, CUSTOMER_ID, contract, payment)
+        feed.link(TENANT, refund, CUSTOMER_ID, contract, payment, case_id=a["id"])
 
     before = _writes(m13)
     if entry == "event":
@@ -1505,7 +1520,7 @@ def test_sixth_review_shared_payment(m13, agent, entry):
                                          idempotency_key="shared-blocked-001")
         assert "resolve_service_case" not in service.get_service_case(agent, b["id"]).data["allowed_actions"]
     assert _writes(m13) == before
-    feed.link(TENANT, refund, CUSTOMER_ID_TWO, contract, payment)
+    feed.link(TENANT, refund, CUSTOMER_ID_TWO, contract, payment, case_id=b["id"])
     if entry == "event":
         assert consumer.consume(event).result_code == "refund_link_confirmed:1"
         assert service.get_service_case(agent, a["id"]).data["linked_refund_id"] is None

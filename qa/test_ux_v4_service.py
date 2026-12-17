@@ -330,3 +330,10 @@ def test_cross_channel_replay_and_customer_safe_response_receipt(scenario, schem
     }, etag=current.etag, expect=(409,))
     assert blocked.body["code"] == "approval_mismatch"
     assert not s.world.failures
+
+
+def test_refund_projection_and_resolution_share_one_authority(scenario):
+    s, profile = scenario
+    feed = s.service("M13", "refund_outcomes")
+    assert feed is not None and feed is s.service("M13", "service").refund_outcomes
+    assert feed is s.world.modules["M13"].consumer.refund_outcomes
