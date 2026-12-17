@@ -5,7 +5,7 @@
 ## 基準與邊界
 
 - 在指定隔離工作樹 `codex/ux5-audit-dev-8` 執行 `git fetch origin`，起始 HEAD 和 origin/dev 都是 `86b7a03a2329a5d78ea712f8d2390edb2cc645be`。當時沒有同名遠端分支、PR 或候選。七次 `git merge-base --is-ancestor <sha> HEAD` 均退出 0，涵蓋 #139 `012205c`、#152 `04d3207`、#167 `7c449ec`、#172 `81accdd`、#180 `2a82cde`、#198 `8895206`、#202 `1a76a03`。後續 origin/dev 到 `98a64a7676b30d3fe9a7259120842bde938b1b74`，#229 只改復原模組及提案。核對遠端分支、PR、工作流和本卡狀態後保留已推送歷史。
-- 正式入口 `GET /api/v1/audit/plans/{plan_id}/samples/{sample_id}/evidence`。前端 `Plan.tsx::SampleEvidence` 重讀時先清空上次結果。改動僅及 [http.py](../../../apps/api/src/modules/audit/http.py)、[service.py](../../../apps/api/src/modules/audit/service.py)、[evidence.py](../../../apps/api/src/modules/audit/evidence.py)、[專測](test_ux5_snapshot_access.py) 與本文件。
+- 正式入口 `GET /api/v1/audit/plans/{plan_id}/samples/{sample_id}/evidence`。前端 `Plan.tsx::SampleEvidence` 重讀時先清空上次結果。本卡涵蓋 [http.py](../../../apps/api/src/modules/audit/http.py)、[service.py](../../../apps/api/src/modules/audit/service.py)、[evidence.py](../../../apps/api/src/modules/audit/evidence.py)、[專測](test_ux5_snapshot_access.py)、[鎖樣回歸](test_ux5_population_lock.py)、[報告流程](../../../qa/test_ux_v4_audit.py) 與本文件。
 - `read_audit_sample_evidence` 沿用 staffBearer、internal_auditor、tenant_and_scope 及 `AuditSourceSnapshot`，維持計畫摘要投影。僅讀取當次計畫聚合和現有 M14 `list_audit_events`。未新增授權端點、直接查詢他模組資料庫、改 UI、生成契約、事件、政策或 migration。既有 `internal_audit.sample` SQL 仍是提案，這次使用合成身分、記憶體儲存與行程內 TestClient。無正式外部供應商、PG 或瀏覽器驗收。
 
 ## 逐項證據
@@ -18,11 +18,11 @@
 | 未指派、跨租戶及可見性改變 | 未指派同角色、跨租戶、服務、停權或失去角色都在計畫層擋下。通過後以 `_observable` 驗來源可見性，再核同一事件 UUID、主體類型及 ID | 計畫隔離 404，M14 呼叫 0。來源受限、遮蔽、換租戶、移至另個核定主體、期間外或消失都拒絕 404，其他可見事件無法代替 | C、G 的 `test_*_plan_isolation_*`、`test_service_only_assigned_*`、`test_http_other_visible_*` |
 | 同一來源正常更新 | 授權成功後只回舊 `snapshot`、`source_sha256`、`captured_at`，不呼叫 `capture` 或重驗全母體證明 | 變更版本、動作、附件及雜湊仍讀到原版。鎖樣後跨三頁讀到原事件，每頁均沿用核定時點及同一查詢關聯 ID | C、G 的 `test_http_current_reader_*`、`test_service_later_page_*`。讀取與鎖樣的完整性檢查分開 |
 | 無業務副作用 | HTTP `effects` 與服務 `Plan.effects` 前後比對 | 計畫全文含樣本、版本、鎖定依據和封包不變，平台稽核、outbox 與冪等回執數增量 0 | C、G。原裝 M14 讀取照常留下調閱紀錄 |
-| 既有回歸與交審 | D、E、H 及下節定位 | 舊測試預期和合成來源生命週期待調整 | 未鎖候選、未沿用舊簽核。須在回歸通過後交 Antigravity2 同 SHA 獨審與必要 CI，合併後由 UX5-AUDIT 收證 |
+| 既有回歸與交審 | D、E、H 與下節 J–Q | 新調閱、來源恢復與兩種選樣分開驗證 | 正式候選 SHA 以 PR head 和本卡 handoff 回執為準。Antigravity2 依原生獨立性規則核查後同 SHA 獨審，必要 CI、合併與母卡收證另行記錄 |
 
 ## 執行紀錄
 
-工作提交均為已推送的 checkpoint。Python 3.12.3、pytest 9.2.0、Node 22.23.5。以下 pytest 共用前綴 `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider --tb=short`。TestClient 產生一則 httpx 棄用警告。重跑及子集不重複計入。
+A–I 為前次工作提交的實測。Python 3.12.3、pytest 9.2.0、Node 22.23.5。以下 pytest 共用前綴 `PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider --tb=short`。TestClient 產生一則 httpx 棄用警告。重跑及子集不重複計入。
 
 | 編號 | 執行版本與命令或 pytest 參數 | 通過／失敗／略過，退出碼 |
 | --- | --- | --- |
@@ -38,62 +38,38 @@
 
 首次以原裝 M14 驗證調閱的探索性探針多要求附件清單非空，退出 1。核對 `finance_control/domain.py::ModuleAuditEvent` 與 `service.py::_audit` 後確認此事件附件預設為空，控制異常本身的附件不會自動複製到事件。G 驗證與來源事件原值一致。另由 C、G 合成來源後加附件，核對重讀不會載入新附件。
 
-## 回歸衝突與接續修正
+## 復工後的定位與修復
 
-1. [鎖樣測試第 276–289 行](test_ux5_population_lock.py#L276) 在 `plan.source.rows.clear()` 後，要求命令重播、舊版衝突、鎖後取樣和兩次新調閱一律不呼叫來源。新調閱於第 287 行得到 `404 AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE`。應保留重播與命令拒絕的零呼叫斷言，另驗來源消失時重讀拒絕、恢復後仍回原始封存內容，兩者都不改計畫與回執。
-2. [合成來源第 543–621 行](test_ux5_population_lock.py#L543) 的 `synthetic_control_population` 提供真實測試 M14 成功事件及額外一筆合成失敗事件。每次執行的事件 UUID 不同，排名可能選中任一筆。退出測資上下文時失敗列已移除。若選到該列，第 621 行重讀將收到 404，取 `json()["id"]` 觸發 KeyError。應在上下文內核對原件，仍於退出後驗證下一個未配置計畫不能封包。
-3. [QA 第 214 行](../../../qa/test_ux_v4_audit.py#L214) 在報告完成後也會讀同一原件。D 抽到仍存在的成功列、E 抽到已撤下的失敗列。應在最後一次查詢時用同一 draft 與來源還原該測資，核對仍是選中的事件，保留報告、權限、複查及稽核數斷言。
+從 `a1b864e4215d49edb93a90203ce8168afdee3d14` 接回，核對本卡新增兩個回歸檔的寫入範圍及七份前置交付。執行 `git fetch origin` 後確認原遠端分支同版，沒有候選、PR 或執行中的 CI。以 `git merge origin/dev` 納入 `2315035d1fb08a8d95e3335b7362685ed96d67fc`。合併提交 `7ce56a54890ba0a71bfad5c42d1737595096be26` 保留原提交為第一親本。復工後僅修改兩個回歸檔與本文件。原行程內探針留在 `a1b864e4` 的文件歷史，以下均由 pytest 直接執行檔內案例。
 
-依協作規範 §0.7 已用任務 CLI 提請 Supervisor 核對這兩個測試檔的寫入範圍。兩檔未在本次五檔授權內，工作樹未改寫。新的證據查詢即使省略追蹤參數也必須重驗，不能因舊測試要求零呼叫而略過 M14。
+| 觸發情境 | 依據與修正位置 | 原因與前後結果 | 驗證邊界 |
+| --- | --- | --- | --- |
+| 鎖樣後來源消失、恢復 | [test_reproducible_lock_preserves_originals_and_one_atomic_receipt](test_ux5_population_lock.py#L224) 分開驗命令與查詢 | J 清空來源後讀取收到 404，舊斷言仍期待成功。K、L 驗證封包命令重播、舊版與鎖後取樣拒絕均零來源呼叫。兩筆新調閱各查一次且各得 404。還原同一批列後各重查一次，回傳完整原件、擷取時間及原摘要 | 單頁合成來源。每階段 `Plan.effects()` 比對整份計畫、鎖樣與封包、outbox、平台稽核及冪等回執數均不變 |
+| 封包後重讀合成失敗事件 | [test_composed_control_with_synthetic_failure_and_unconfigured_followup](test_ux5_population_lock.py#L614) | K 離開合成來源後，成功列仍可讀，失敗列已撤下而得到 404。L 在有效上下文內重讀，兩案均 200，核對原事件 ID、結果及摘要 | 離開上下文後另建未配置計畫，只有成功列，封包仍為 409 `AUDIT_POPULATION_UNVERIFIED` |
+| 報告後重讀同一樣本 | [test_plan_sample_to_report_and_independent_recheck](../../../qa/test_ux_v4_audit.py#L126) | K 只在選中失敗列時得到 404。L 以原 draft、來源事件及選樣條件恢復測資，斷言 `restored == chosen`，再驗 200、`AuditSourceSnapshot` 及完整原快照相等 | 兩案都經指派、退回、修正、獨立複查、報告與權限檢查，業務稽核和 outbox 各 11 筆 |
 
-### 僅供定位的行程內實驗
+[synthetic_control_population](test_ux5_population_lock.py#L557) 沿用 M14 在測試環境建立的成功事件，僅補合成失敗列與母體宣告。M14 每次產生新 UUID，因此兩個參數化案例分別指定 `success`、`failed`，對當次固定清單在核定前依序用正式 `select` 找出首個符合的測試種子（上限 256，找不到明確失敗）。每案只跑一次流程，未替換選樣、核定、封包或調閱邏輯。未傳 `selected_outcome` 的分析與 UAT 呼叫端沿用原政策。
 
-在 C 版以記憶體中的函式副本驗證上述三處測試調整。產品碼、正式路由、來源選樣與供應者行為不變。退出 0，前兩個案例各執行一次，QA 依序出現 `success`、`failed` 各一次，四次斷言都通過。此實驗不計入 pytest 通過數，亦無法代替兩個原檔的修正、正式回歸、同候選獨審或 CI。
+### 復工實測
+
+J–L 共用以下三個節點。K `5db208728e2a601ddda2c6ef1e169cd5504f6d9a` 已修正第一項，加入確定性案例並保留兩處舊重讀位置。L–Q 的程式與測試版為 `3adc2a4d0d5028887730bb62b849a119e8fbc093`。最後的交接提交只更新本文件。
 
 ```bash
-PYTHONPATH=.:apps/api/src python3 - <<'PY'
-from contextlib import contextmanager
-from inspect import getsource
-from qa import test_ux_v4_audit as qa
-from tests.modules.audit import test_ux5_population_lock as lock
-
-seen = set()
-
-def probe(fn, before, after, *args):
-    src = getsource(fn)
-    assert src.count(before) == 1
-    scope = dict(fn.__globals__, seen=seen)
-    exec(compile(src.replace(before, after), "<probe>", "exec"), scope)
-    scope[fn.__name__](*args)
-    print("PROBE OK", fn.__name__)
-
-fn = lock.test_reproducible_lock_preserves_originals_and_one_atomic_receipt
-start = '    for sample in state["samples"]:\n'
-block = getsource(fn).split(start)[-1]
-end = '    assert plan.effects() == locked and len(plan.source.calls) == calls\n'
-assert block.endswith(end)
-probe(fn, start + block, end + '''    for sample in state["samples"]:
-        with pytest.raises(PlatformError, match="AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE"):
-            plan.service.read_evidence(REVIEWER, PLAN_ID, UUID(sample["id"]))
-    assert len(plan.source.calls) > calls
-    plan.source.rows = deepcopy(ORIGINALS)
-''' + start + block.removesuffix(end) + '    assert plan.effects() == locked\n')
-
-fn = lock.test_composed_control_with_synthetic_failure_and_unconfigured_followup
-line = next(x for x in getsource(fn).splitlines() if '/evidence"' in x)
-probe(fn, line, '    ' + line)
-fn = qa.test_plan_sample_to_report_and_independent_recheck
-line = next(x for x in getsource(fn).splitlines() if '== snapshot' in x)
-schemas = qa.schemas.__wrapped__()
-for _ in range(12):
-    with contextmanager(qa.platform.__wrapped__)() as platform:
-        probe(fn, line, '''    with synthetic_control_population(client, draft, source) as restored:
-        assert restored == chosen
-        print("restored", restored["outcome"])
-        seen.add(restored["outcome"])
-    ''' + line, platform, schemas)
-    if seen == {'success', 'failed'}:
-        break
-assert seen == {'success', 'failed'}
-PY
+PYTHONPATH=.:apps/api/src python3 -m pytest -q -rs -p no:cacheprovider --tb=short \
+  tests/modules/audit/test_ux5_population_lock.py::test_reproducible_lock_preserves_originals_and_one_atomic_receipt \
+  tests/modules/audit/test_ux5_population_lock.py::test_composed_control_with_synthetic_failure_and_unconfigured_followup \
+  qa/test_ux_v4_audit.py::test_plan_sample_to_report_and_independent_recheck
 ```
+
+| 編號 | 版本與命令（pytest 沿用共用前綴） | 通過／失敗／略過，退出碼 |
+| --- | --- | --- |
+| J | `7ce56a54`，上列原三案 | 2／1／0，退出 1。僅鎖樣第 287 行重現，兩個 HTTP 案當次通過 |
+| K | `5db20872`，上列五案 | 3／2／0，退出 1。兩個 `[failed]` 分別於鎖樣第 648 行與 QA 第 216 行回 404 `AUDIT_SOURCE_NOT_IN_APPROVED_SCOPE` |
+| L | `3adc2a4d`，上列五案 | 5／0／0，退出 0 |
+| M | `tests/modules/audit/ qa/test_ux_v4_audit.py` | 114／0／0，退出 0。含 L 的 5 案及 G 的 23 項專測，覆蓋跨租戶、未指派、撤權、不可用、原件與副作用檢查 |
+| N | `node --test tests/modules/audit/*.test.mjs`（同 F，開啟 pipefail 並截取末 24 行） | 179／0／0，取消 0，退出 0 |
+| O | `tests/e2e/ux5_uat/test_audit.py` | 35／0／0，退出 0。含 I 的母體補齊、鎖樣和原件讀回，另驗離線收據及拒絕路徑 |
+| P | `qa/test_ux_v4_analytics.py::test_audit_pack_must_be_sealed_and_assigned qa/test_ux_v4_uat.py::test_three_contracts_and_scoped_drills` | 2／0／0，退出 0 |
+| Q | `python3 scripts/validate_contracts.py`、`PYTHONPATH=.:apps/api/src python3 -m longhao_platform.main --check` | 各退出 0。240 操作、407 schema、64 事件，正例 447、負例 475。合成模式載入 14 模組，缺失與損壞均 0 |
+
+本機 M–P 合計 330 過、0 敗、0 略過。pytest 的 TestClient 有 httpx 棄用警告。此工作樹沒有 `apps/admin/dist/index.html`，QA 的條件式靜態資產檢查未進入。未在 VM 啟動伺服器、瀏覽器或資料庫。正式來源完整性宣告與抽樣政策仍待設定，母卡 UX5-AUDIT 的相依和驗收條件維持原狀。
