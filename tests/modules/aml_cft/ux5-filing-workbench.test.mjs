@@ -65,7 +65,11 @@ async function fixture(t) {
     id, url, identities, asset, calls, channel,
     posts: () => calls.filter(call => call.method === "POST"),
     async fetch(path, init = {}) {
-      if (path === "/health/ready") return Response.json({ modules: [{ module_id: "M04", status: "loaded" }] });
+      if (path === "/health/ready") return Response.json({
+        status: "degraded", environment: "test", provider_mode: "synthetic", module_count: 14,
+        loaded_modules: 1, missing_module_count: 13, broken_module_count: 0, release_gate_passed: false,
+        modules: [{ module_id: "M04", slug: "aml_cft", title: "AML/CFT", status: "loaded", error_code: null }],
+      });
       if (path === "/internal/platform/dev-identities") return Response.json({ items: identities });
       const method = init.method ?? "GET";
       const call = { path, method, headers: Object.fromEntries(new Headers(init.headers)), body: init.body, cache: init.cache };
@@ -150,6 +154,7 @@ test("UI-10 opens S17.3 only on request and handles an unmounted filing route", 
   const ui = await mount(t, server);
   assert.equal(server.calls.length, 1);
   assert.ok(ui.button("受限申報"), "UI-10 lacks a filing work mode");
+  assert.match(ui.find(".topbar").textContent, /1\/14 已載入・本機降級模式/);
   await ui.click("受限申報");
   await until(() => ui.text().includes("申報功能目前不可用"));
   assert.equal(server.calls.filter(c => c.path.endsWith("/filing")).length, 1);
@@ -599,6 +604,8 @@ if (process.env.GITHUB_ACTIONS === "true" && process.env.UX5_SHA && process.env.
     const capture = async (state, expected) => {
       await page.locator(".m04-filing-layout").getByText(expected, { exact: false }).first().waitFor();
       await page.evaluate(async () => { await document.fonts.ready; window.scrollTo(0, 0); });
+      assert.match(await page.locator(".topbar").innerText(), /1\/14 已載入・本機降級模式/);
+      if (state === "pending") await page.locator(".m04-filing").scrollIntoViewIfNeeded();
       assert.equal(await page.locator("html").getAttribute("lang"), "zh-Hant");
       assert.ok(await page.locator(".screen").evaluate(el => el.scrollWidth <= el.clientWidth));
       await page.screenshot({ path: join(out, "work-aml-" + state + "-1440.png") });

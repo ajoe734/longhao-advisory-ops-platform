@@ -4,7 +4,7 @@
 
 ## 範圍與版本
 
-在 Supervisor 原生指派的單一 Codex 工作樹 `codex/ux5-aml-dev-5` 核對 owner、running worker、無舊候選及初始遠端分支／PR。執行 `git fetch origin` 後 HEAD 已等於 origin/dev，完整 base 為 `d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8`，包含 DEV-4 `974b5d0a9ef14f78a93cbdb5c241ab75e040931c`。產品與測試實跑版為 `f32bd5c8516391502e2490a6ff325242538c55c9`。其後僅補此紀錄，候選完整 HEAD 由 PR 本文與 handoff 的 candidate_sha 記錄。
+在 Supervisor 原生指派的單一 Codex 工作樹 `codex/ux5-aml-dev-5` 核對 owner、running worker、無舊候選及初始遠端分支／PR。執行 `git fetch origin` 後 HEAD 已等於 origin/dev，完整 base 為 `d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8`，包含 DEV-4 `974b5d0a9ef14f78a93cbdb5c241ab75e040931c`。產品與測試實跑版為 `f32bd5c8516391502e2490a6ff325242538c55c9`。其後只補證據、修正下述合成 readiness 及截圖檢查，未變動產品碼。候選完整 HEAD 由 PR 本文與 handoff 的 candidate_sha 記錄。
 
 - [Screens.tsx](../../../apps/admin/src/features/aml_cft/Screens.tsx) 與 [AmlWorkbench.tsx](../../../apps/admin/src/features/aml_cft/AmlWorkbench.tsx) 在 UI-10 `#/aml/cases/:id` 加入「受限申報」。保留原調查、核決及 `record_filing_reference` 歷史。離開、重讀與寫入後重新取案，避免兩份表單共用過期案件版本。
 - [types.ts](../../../apps/admin/src/features/aml_cft/types.ts) 與 [api.ts](../../../apps/admin/src/features/aml_cft/api.ts) 依 [DEV-4](../../../database/proposals/ux-v5/aml/filing-http-contract.md) 加入 FetchM04Api.getFiling、commandFiling。核對 ETag、HTTP 狀態、原鍵重播、原稿及核決的 SHA-256、意圖和回執。沿用 [domain.py](../../../apps/api/src/modules/aml_cft/domain.py) 排序和 UTC 逐字時間，附件順序不變。驗證失敗不開命令。
@@ -51,3 +51,9 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q qa/test_ux_v4_aml.py --tb=short
 ## 未完成
 
 正式 router、平台認證與 RBAC、PG/RLS 及回滾、保存與調閱制度、BIZ-AML-01、真實通路、人工證明、外部補正欄位與期限、後續監測及受限結案仍待接回原卡。合成測試不授權正式啟用。完整 UC-17、一般角色的搜尋／通知／匯出隔離與十四模組交付門檻維持原驗收。
+
+## 交審前的同版畫面核對
+
+初版 `06d41d3e063ea74078ead5defe98fddecc6996f0` 的 [run 50134375830](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50134375830) 產出四張 1440×900 圖，DOM 1076 過、0 跳過，含 hosted S17.3。合成通路提交 1 次、查詢 1 次。該輪 ux5-uat 失敗點為另一流程 S20.1 的 1280 reload interaction，見 audit/audit.json，未改該測試。初版結果不作為新候選 CI。
+
+檢視圖檔發現合成 /health/ready 未傳 loaded_modules，App 頂列出現 undefined/14。以 `node --test --test-name-pattern='UI-10 opens' tests/modules/aml_cft/ux5-filing-workbench.test.mjs` 加入頂列斷言，初版 fixture 1 敗 exit 1。依 platform.ts 的 Readiness 補成僅 M04 載入、1/14 本機降級、release_gate_passed=false。修後窄測 1 過、C 208 過、D 通過，均 exit 0。測試檔 SHA-256 為 `20ad5c14d8b96fc41b54c7ab102984feaa79d07d6791f98d7eae022e205157a5`。最終四圖及結果由 PR 同候選 run 重新產出並記於交接。
