@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import {
-  type AuditApi, type DirectoryActor, type Finding, type Plan, type Sample, type Snapshot, type SourcePage,
+  type AuditApi, type DirectoryActor, type Finding, type Plan, type Sample, type Snapshot,
   findingStates, kinds, planStates, severities, sources, units,
 } from "./api";
+import { SourceSelection } from "./SourceSelection";
 import { FindingDeadline } from "./FindingDeadline";
 import { Action, Choice, Input, Note, field } from "./forms";
 
@@ -90,46 +91,6 @@ function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sa
   </details>;
 }
 
-function SourceSelection({ api, base, plan, onSave }: { api: AuditApi; base: string; plan: Plan; onSave: (plan: Plan) => void }) {
-  const [source, setSource] = useState<SourcePage>();
-  const [error, setError] = useState("");
-  const [cursor, setCursor] = useState("");
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-    api.get<SourcePage>(`${base}/source-events${query}`, controller.signal).then((page) => {
-      if (controller.signal.aborted) return;
-      setSource(page);
-    }, (failure: unknown) => {
-      if (controller.signal.aborted) return;
-      setError(failure instanceof Error && failure.message ? failure.message : "來源事件暫時無法載入。");
-    });
-    return () => controller.abort();
-  }, [api, base, cursor, tick]);
-  const next = (value: string) => { setSource(undefined); setError(""); setCursor(value); setTick((now) => now + 1); };
-  const selectable = (source?.items ?? []).filter((row) => !plan.samples.some((sample) => sample.source.id === row.id));
-  return <div>
-    <h4>核定範圍內的來源事件</h4>
-    {error ? <p role="alert">{error} <button type="button" onClick={() => next(cursor)}>重新載入來源</button></p> :
-      !source ? <p role="status">載入來源中…</p> :
-      selectable.length === 0 && <p>此頁沒有尚未選取的事件。</p>}
-    {selectable.length > 0 && <Action
-      key={plan.version} label="選樣並保存取證工時" version={plan.version}
-      onSaved={onSave} submit={(form, key) => api.post<Plan>(`${base}/samples`, {
-        source_event_id: field(form, "source"), selection_reason: field(form, "reason"),
-        collection_minutes: Number(field(form, "minutes")),
-      }, key, plan.version)}>
-      <Choice name="source" label="選取原始事件" options={Object.fromEntries(selectable.map((row) =>
-        [row.id, `${row.action} · ${row.occurred_at} · ${row.aggregate_id}`]))} />
-      <Note name="reason" label="選樣依據" max={1000} />
-      <label>實際取證工時（分鐘）<input type="number" name="minutes" min={1} max={1440} required /></label>
-    </Action>}
-    {cursor && <button type="button" onClick={() => next("")}>回第一頁來源</button>}
-    {source?.next_cursor && <button type="button" onClick={() => next(source.next_cursor!)}>下一頁來源</button>}
-  </div>;
-}
-
 export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan: Plan; owners: DirectoryActor[]; onSave: (plan: Plan) => void }) {
   // AuditApi is bound to the signed-in fetcher. Discard the previous reader's
   // cursor, form and evidence before rendering a new identity or plan.
@@ -151,7 +112,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
   const findings = Object.fromEntries(plan.findings.map((row) => [row.id, row.title]));
   return <section className="panel" key={`${session.key}:${plan.id}:${plan.scope_sha256}`}>
     <h3>{plan.title}</h3>
-    <p>{kinds[plan.kind]} · {planStates[plan.state]} · 制度狀態 {plan.policy_status} · {plan.objective}</p>
+    <p>{kinds[plan.kind]} · 計畫版本 {plan.version} · {planStates[plan.state]} · 制度狀態 {plan.policy_status} · {plan.objective}</p>
     <p>來源期間 {plan.period_start} 至 {plan.period_end}（UTC，含起日、不含迄日）</p>
     <p>主辦 {plan.lead_id} · 指定複查 {plan.reviewer_id}</p>
     <ul>{plan.scopes.map((scope) => <li key={`${scope.aggregate_type}:${scope.aggregate_id}`}>
@@ -160,7 +121,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
     {plan.approval && <p>核定 {plan.approval.at} · {plan.approval.actor_id} · {plan.approval.note}</p>}
     {can("approve_audit_plan") && <Action label="核定期間與主體" version={plan.version} onSaved={saveMatchingPlan}
       submit={(form, key) => post("approval", { note: field(form, "note") }, key)}><Note label="核定依據" /></Action>}
-    {can("sample_audit_evidence") && <SourceSelection api={api} base={base} plan={plan} onSave={saveMatchingPlan} />}
+    {can("sample_audit_evidence") && <SourceSelection key={plan.version} api={api} base={base} plan={plan} onSave={saveMatchingPlan} />}
     <h4>證據索引與工時</h4>
     {!plan.samples.length && <p>尚未選樣。</p>}
     {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row}
