@@ -3,6 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
+from hashlib import sha256
+import json
 import sqlite3
 from threading import Barrier
 from uuid import UUID, uuid4
@@ -13,6 +15,7 @@ from longhao_platform.types import Command, PlatformError, Principal
 from modules.pricing.commands import QuoteCommands, QuoteScope
 from modules.pricing.quotes import FixedTerms, VerifiedPolicy, VerifiedReceipt, VerifiedReview
 from modules.pricing.repository import SQLiteQuoteRepository
+from qa.test_ux_v4_subscriptions import platform as subscription_platform
 
 
 START = datetime(2026, 12, 18, tzinfo=UTC)
@@ -292,3 +295,182 @@ def test_verified_receipt_requires_original_binding(service, sources, approved):
     assert service.get(SALES, QUOTE) == approved
     sources.receipts["accept"] = original
     assert not service.execute(ACCEPT, ADAPTER).replayed
+
+
+def test_policy_is_current_at_decision_preview_receipt_and_recheck(service, sources, draft):
+    policy = sources.policy
+    sources.policy = None
+    denied(409, service.execute, REVIEW, CHECKER)
+    sources.policy = policy
+    service.execute(REVIEW, CHECKER)
+    preview = service.preview(OPS, QUOTE)
+    assert preview == service.get(SALES, QUOTE).customer_preview(now=START, policy=policy)
+    assert "internal cost floor" not in str(preview)
+    sources.receipts["accept"] = VerifiedReceipt(
+        tenant_id=str(TENANT), customer_id="customer", quote_digest=draft.snapshot.digest,
+        approval_id="review", evidence_id="accept", outcome="accepted", occurred_at=START,
+    )
+    sources.policy = replace(policy, version=2)
+    denied(409, service.preview, OPS, QUOTE)
+    denied(409, service.execute, ACCEPT, ADAPTER)
+    sources.policy = policy
+    service.execute(ACCEPT, ADAPTER)
+    sources.policy = None
+    assert service.accepted_for_application(OPS, QUOTE, expected_version=3) is None
+    denied(412, service.accepted_for_application, OPS, QUOTE, expected_version=2)
+
+
+def test_policy_approval_needs_revision_and_return_preserves_history(service, sources):
+    policy = sources.policy
+    sources.policy = None
+    assert service.execute(CREATE, SALES).response["status"] == "internal_simulation"
+    sources.policy = policy
+    denied(409, service.preview, OPS, QUOTE)
+    assert service.execute(replace(REVISE, expected_version=1), SALES).response["status"] == "pending_approval"
+    q = service.get(CHECKER, QUOTE)
+    sources.reviews["review"] = VerifiedReview(
+        quote_digest=q.snapshot.digest, evidence_id="review", actor_id=str(CHECKER.actor_id),
+        authority_ref="band", action="return", decided_at=START, reason="capacity",
+    )
+    assert service.execute(replace(REVIEW, expected_version=2), CHECKER).response["status"] == "returned"
+    denied(409, service.preview, OPS, QUOTE)
+    service.execute(command("revise_quote", 3, terms_ref="terms-1"), SALES)
+    assert service.get(SALES, QUOTE, version=3).review.reason == "capacity"
+    assert service.get(SALES, QUOTE).snapshot.number == 3
+    assert service.get(SALES, QUOTE).review is None
+    assert service.get(SALES, QUOTE, version=1).snapshot.policy is None
+
+
+def test_late_receipt_and_expired_consent(service, sources, approved):
+    sources.now = END
+    denied(409, service.execute, ACCEPT, ADAPTER)  # occurred in time but arrived too late
+    denied(409, service.preview, OPS, QUOTE)
+    assert service.get(SALES, QUOTE) == approved
+    sources.now = END - timedelta(microseconds=1)
+    service.execute(ACCEPT, ADAPTER)
+    assert service.accepted_for_application(OPS, QUOTE, expected_version=3)
+    sources.now = END
+    assert service.accepted_for_application(OPS, QUOTE, expected_version=3) is None
+
+
+def test_withdrawal_survives_reopen(path, service, sources, approved):
+    sources.reviews["withdraw"] = replace(approved.review, action="withdraw", evidence_id="withdraw", reason="capacity")
+    result = service.execute(command("decide_quote", 2, evidence_id="withdraw"), CHECKER)
+    assert result.response["status"] == "withdrawn"
+    reopened = open_commands(path, sources)
+    assert reopened.get(SALES, QUOTE).withdrawal == sources.reviews["withdraw"]
+    denied(409, reopened.execute, replace(ACCEPT, expected_version=3), ADAPTER)
+
+
+@pytest.mark.parametrize(("first", "next_outcome", "next_id"), [
+    ("accepted", "rejected", "rejection"), ("rejected", "accepted", "new-consent"),
+    ("read", "accepted", "accept"),
+])
+def test_conflict_keeps_both_originals_even_if_old_success_is_replayed(
+    first, next_outcome, next_id, path, service, sources, approved,
+):
+    initial = replace(sources.receipts["accept"], outcome=first)
+    sources.receipts["accept"] = initial
+    result = service.execute(ACCEPT, ADAPTER)
+    other = replace(initial, evidence_id=next_id, outcome=next_outcome)
+    sources.receipts[next_id] = other
+    conflict = service.execute(command("receive_quote_receipt", 3, evidence_id=next_id), ADAPTER)
+    assert conflict.response["status"] == "conflict"
+    reopened = open_commands(path, sources)
+    assert reopened.execute(ACCEPT, ADAPTER) == replace(result, replayed=True)
+    assert reopened.get(SALES, QUOTE).receipts == (initial, other)
+    assert reopened.accepted_for_application(OPS, QUOTE, expected_version=4) is None
+    assert counts(path) == (1, 4, 4, 4, 4)
+
+
+def test_unknown_lookup_and_identical_evidence_with_new_key(path, service, sources, approved):
+    sources.receipts["lookup"] = replace(sources.receipts["accept"], evidence_id="lookup", outcome="unknown")
+    original = command("receive_quote_receipt", 2, evidence_id="lookup")
+    assert service.execute(original, ADAPTER).response["status"] == "unknown"
+    assert service.accepted_for_application(OPS, QUOTE, expected_version=3) is None
+    duplicate = command("receive_quote_receipt", 3, evidence_id="lookup")
+    result = service.execute(duplicate, ADAPTER)
+    assert result.version == 3 and not result.event_ids
+    assert counts(path) == (1, 3, 4, 3, 3)
+    service.execute(replace(ACCEPT, expected_version=3), ADAPTER)
+    assert service.accepted_for_application(OPS, QUOTE, expected_version=4).consent == sources.receipts["accept"]
+    assert open_commands(path, sources).execute(duplicate, ADAPTER) == replace(result, replayed=True)
+    assert counts(path) == (1, 4, 5, 4, 4)
+
+
+def test_cannot_rebind_used_evidence_to_revision(service, path, sources, approved):
+    service.execute(ACCEPT, ADAPTER)
+    service.execute(REVISE, SALES)
+    digest = service.get(CHECKER, QUOTE).snapshot.digest
+    sources.reviews["review"] = replace(approved.review, quote_digest=digest)
+    denied(409, service.execute, command("decide_quote", 4, evidence_id="review"), CHECKER)
+    sources.reviews["new"] = replace(sources.reviews["review"], evidence_id="new")
+    service.execute(command("decide_quote", 4, evidence_id="new"), CHECKER)
+    cmd = command("receive_quote_receipt", 5, evidence_id="accept")
+    denied(409, service.execute, cmd, ADAPTER)
+    sources.receipts["accept"] = replace(sources.receipts["accept"], quote_digest=digest, approval_id="new")
+    denied(409, service.execute, cmd, ADAPTER)
+    assert counts(path) == (1, 5, 5, 5, 5)
+    assert service.accepted_for_application(OPS, QUOTE, expected_version=5) is None
+
+
+def test_minimal_audit_chain_and_pending_outbox_correspond_to_result(path, service, approved):
+    result = service.execute(ACCEPT, ADAPTER)
+    with closing(sqlite3.connect(path)) as db:
+        previous = None
+        for record, digest in db.execute("SELECT record, event_hash FROM quote_audit ORDER BY sequence"):
+            audit = json.loads(record)
+            assert audit["prior_hash"] == previous
+            assert digest == sha256(record.encode()).hexdigest()
+            assert "internal cost floor" not in record
+            previous = digest
+        assert (audit["actor_id"], audit["action"], audit["correlation_id"]) == (
+            str(ADAPTER.actor_id), ACCEPT.name, str(ACCEPT.correlation_id),
+        )
+        event = db.execute(
+            "SELECT tenant,quote_id,version,event_type,status,correlation_id,payload,payload_sha256 "
+            "FROM quote_outbox WHERE event_id=?", (str(result.event_ids[0]),),
+        ).fetchone()
+    assert event[:6] == (str(TENANT), str(QUOTE), 3, "pricing.quote_changed", "pending", str(ACCEPT.correlation_id))
+    assert sha256(event[6].encode()).hexdigest() == event[7]
+    assert json.loads(event[6]) == result.response == {
+        "status": "accepted", "number": 1, "digest": approved.snapshot.digest,
+    }
+
+
+def test_failure_and_replay_leave_existing_application_and_business_records_untouched(
+    service, sources, subscription_platform,
+):
+    demo, _, _, active = subscription_platform
+    world = demo.world
+    subscriptions = world.service("M02", "subscriptions")
+
+    def records():
+        return (
+            tuple(world.modules[m].repository.snapshot() for m in ("M01", "M02", "M10", "M12", "M14")),
+            dict(subscriptions.requests), dict(subscriptions.records), tuple(world.events),
+        )
+
+    before = records()
+    contract = active["contract_id"]
+    assert before[0][1].contracts[(world.tenant_id, contract)].status == "effective"
+    assert any(e.contract_id == contract and e.status == "active" for e in before[0][1].entitlements.values())
+    sales, checker, adapter = (replace(actor, tenant_id=UUID(world.tenant_id)) for actor in (SALES, CHECKER, ADAPTER))
+    sources.binding = replace(sources.binding, customer_id=active["customer_id"], preceding_contract_id=contract,
+                              tenant_id=world.tenant_id)
+    sources.policy = replace(sources.policy, tenant_id=world.tenant_id)
+    digest = service.execute(CREATE, sales).response["digest"]
+    sources.reviews["review"] = VerifiedReview(
+        quote_digest=digest, evidence_id="review", actor_id=str(checker.actor_id),
+        authority_ref="band", action="approve", decided_at=START,
+    )
+    service.execute(REVIEW, checker)
+    denied(403, service.execute, ACCEPT, adapter)
+    assert records() == before
+    sources.receipts["accept"] = VerifiedReceipt(
+        tenant_id=world.tenant_id, customer_id=active["customer_id"], quote_digest=digest,
+        approval_id="review", evidence_id="accept", outcome="accepted", occurred_at=START,
+    )
+    assert service.execute(ACCEPT, adapter).response["status"] == "accepted"
+    assert service.execute(ACCEPT, adapter).replayed
+    assert records() == before
