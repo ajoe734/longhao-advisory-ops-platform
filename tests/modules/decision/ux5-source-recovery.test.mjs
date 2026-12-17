@@ -48,12 +48,13 @@ await build({
   build: {
     outDir,
     lib: {
-      entry: { details: "src/features/decision/DecisionDetails.tsx", api: "src/features/decision/api.ts" },
+      entry: { inbox: "src/features/decision/DecisionInbox.tsx", details: "src/features/decision/DecisionDetails.tsx", api: "src/features/decision/api.ts" },
       formats: ["cjs"], fileName: (_, name) => name + ".cjs",
     },
     rolldownOptions: { external: ["react", "react/jsx-runtime"] },
   },
 });
+const { DecisionInbox } = nodeRequire(join(outDir, "inbox.cjs"));
 const { DecisionDetails } = nodeRequire(join(outDir, "details.cjs"));
 const { DecisionApi: BuiltDecisionApi } = nodeRequire(join(outDir, "api.cjs"));
 
@@ -156,7 +157,7 @@ const withEtag = (value, headers = {}) =>
 
 function source() {
   const reads = [];
-  const api = new BuiltDecisionApi((_url, _options = {}) => {
+  const fetcher = (_url, _options = {}) => {
     const { promise, resolve, reject } = Promise.withResolvers();
     reads.push({
       url: _url, options: _options,
@@ -167,9 +168,9 @@ function source() {
       ))),
     });
     return promise;
-  });
+  };
   const take = (count = 1) => reads.splice(0, count);
-  return { api, take };
+  return { api: new BuiltDecisionApi(fetcher), fetcher, take };
 }
 
 const page = () => document.body.textContent;
@@ -259,6 +260,9 @@ test("an unknown source-authority query during an action keeps the draft and the
   await attempt.problem(503, "DECISION_SOURCE_QUERY_UNKNOWN", "會員來源目前無法查核，請稍後重試。", { retryable: true });
   assert.match(alertText(), /會員來源目前無法查核/, "the unknown-query failure must stay visible, not just offer a bare retry");
   assert.equal(field("操作原因").value, draftReason, "an unknown-query failure must not clear the draft");
+  await click("查看原筆目前狀態");
+  const [lookup] = take();
+  await lookup.succeed(original);
   await click("重送原操作");
   const [retry] = take();
   assert.equal(retry.options.body, attempt.options.body);
@@ -277,11 +281,11 @@ test("a persisted source-authority block renders its reason and source time, and
   await initial.succeed(baseCase({
     allowed_actions: ["take"],
     source_block: {
-      reason_code: "DECISION_MEMBER_BINDING_EXPIRED", source_time: "2026-12-12T08:59:00.000000Z",
+      reason_code: "DECISION_MEMBER_BINDING_MISSING", source_time: null,
       blocked_at: "2026-12-12T09:10:00.000000Z", resolved_at: null,
     },
   }));
-  assert.match(page(), /DECISION_MEMBER_BINDING_EXPIRED/);
+  assert.match(page(), /DECISION_MEMBER_BINDING_MISSING/);
   assert.match(page(), /待來源權威重新確認/);
   await choose(field("選擇操作"), "take");
   await type(field("操作原因"), "恢復後重新接案");
@@ -289,7 +293,7 @@ test("a persisted source-authority block renders its reason and source time, and
   const recovered = baseCase({
     version: 2, state: "opened", allowed_actions: ["link_research", "supplement", "request_evidence", "return_to_source"],
     source_block: {
-      reason_code: "DECISION_MEMBER_BINDING_EXPIRED", source_time: "2026-12-12T08:59:00.000000Z",
+      reason_code: "DECISION_MEMBER_BINDING_MISSING", source_time: null,
       blocked_at: "2026-12-12T09:10:00.000000Z", resolved_at: "2026-12-12T09:20:00.000000Z",
     },
   });
@@ -371,4 +375,98 @@ test("an unknown source-authority 503 also offers a plain refresh that re-reads 
   const [refresh] = take();
   assert.equal(refresh.url, `/api/v1/decision-cases/${uid(4)}`);
   await refresh.succeed(baseCase({ allowed_actions: ["supplement"] }));
+});
+
+// Exercise the actual Inbox composition, including the parent list refresh.
+async function openInbox(t, original) {
+  const { fetcher, take } = source();
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => act(async () => root.unmount()));
+  await act(async () => root.render(createElement(DecisionInbox, {
+    fetcher, initialCase: uid(4), canReadCandidates: false,
+  })));
+  async function readPair(detail) {
+    const requests = take(2);
+    assert.ok(requests.every((request) => !request.options.method || request.options.method === "GET"));
+    const list = requests.find((r) => r.url.startsWith("/api/v1/decision-cases?"));
+    if (list) await list.succeed({ items: [], source_quarantine: [], counts: {}, next_after_id: null });
+    const get = requests.find((r) => r.url === "/api/v1/decision-cases/" + uid(4));
+    assert.ok(get, "GET the original case without posting");
+    if (detail) await get.succeed(detail);
+    return get;
+  }
+  const initial = await readPair(original);
+  return { take, readPair, initial };
+}
+
+test("Inbox denies a deep link without rendering facts or commands", async (t) => {
+  const { initial, take } = await openInbox(t);
+  await initial.problem(403, "DECISION_ACCESS_DENIED", "無權查詢");
+  assert.match(alertText(), /無權查詢/);
+  assert.doesNotMatch(page(), /事件 SHA-256|選擇操作|合成理由/);
+  assert.deepEqual(take(), []);
+});
+
+test("Inbox keeps a concrete 409 even after a same-version refresh", async (t) => {
+  const original = baseCase();
+  const { take, readPair } = await openInbox(t, original);
+  await choose(field("選擇操作"), "take");
+  await type(field("操作原因"), "核對授權");
+  await click("確認送出");
+  const [post] = take();
+  await post.problem(409, "DECISION_MEMBER_BINDING_CHANGED", "會員授權或 Profile 已變更");
+  await readPair(original);
+  assert.match(page(), /會員授權或 Profile 已變更/);
+  assert.doesNotMatch(page(), /案件已更新/);
+  assert.equal(field("操作原因").value, "核對授權");
+});
+
+for (const failure of ["lost", "503"]) {
+  test("Inbox " + failure + " requires a GET then reuses the original key, ETag and body", async (t) => {
+    const original = baseCase({ state: "opened", allowed_actions: ["supplement"] });
+    const { take, readPair } = await openInbox(t, original);
+    await choose(field("選擇操作"), "supplement");
+    await type(field("操作原因"), "保留原始本文");
+    await click("確認送出");
+    const [post] = take();
+    if (failure === "lost") await post.fail("offline");
+    else await post.problem(503, "DECISION_SOURCE_QUERY_UNKNOWN", "來源查詢未完成");
+    assert.ok(![...document.querySelectorAll("button")].some((b) => b.textContent === "重送原操作" && !b.disabled));
+    await click("查看原筆目前狀態");
+    await readPair(original);
+    assert.match(page(), /結果未知/);
+    assert.ok(field("選擇操作").matches(":disabled"));
+    await click("重送原操作");
+    const [replay] = take();
+    assert.equal(replay.url, post.url);
+    assert.equal(replay.options.body, post.options.body);
+    assert.deepEqual(replay.options.headers, post.options.headers);
+    assert.equal(replay.options.headers["If-Match"], '"1"');
+    assert.ok(replay.options.headers["Idempotency-Key"]);
+    assert.equal(JSON.parse(replay.options.body).reason, "保留原始本文");
+    const done = { ...original, state: "handed_off", version: 2, review_case_id: uid(9), allowed_actions: [] };
+    await replay.succeed(done);
+    await readPair(done);
+    assert.doesNotMatch(page(), /重送原操作|結果未知/);
+  });
+}
+
+test("Inbox separates verification, field differences and the supervisor's disposition", async (t) => {
+  const first = conflictRow({
+    query_state: "confirmed", resolved_at: "2026-12-12T10:05:00Z", resolved_by: uid(6),
+    resolution_reason: "保留已交接的版本", conflicting_rationale: "來源新版理由",
+    changed_fields: ["rationale", "event_version"], authority_sha256: "e".repeat(64),
+  });
+  const second = conflictRow({ ...first, payload_sha256: "c".repeat(64), query_state: "not_found",
+    resolution_reason: "來源查無此稿", authority_sha256: null });
+  await openInbox(t, baseCase({ conflicts: [first, second], state: "source_withdrawn", allowed_actions: [],
+    source_block: { reason_code: "DECISION_SOURCE_WITHDRAWN", source_time: "2026-12-12T10:10:00Z",
+      blocked_at: "2026-12-12T10:11:00Z", resolved_at: null, source_version: 7 },
+  }));
+  assert.match(page(), /核驗結果.*權威摘要相符/);
+  assert.match(page(), /核驗結果.*原事件查無/);
+  assert.match(page(), /處置決定.*保留已交接的版本/);
+  assert.ok(page().includes(uid(6)) && page().includes("來源新版理由") && page().includes("e".repeat(64)));
+  assert.match(page(), /來源已撤銷/);
+  assert.doesNotMatch(page(), /選擇操作|已確認原件/);
 });

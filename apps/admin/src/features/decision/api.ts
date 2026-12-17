@@ -9,7 +9,10 @@ export type Portfolio = {
 };
 
 export type Direction = "entry" | "increase" | "decrease" | "exit" | "rebalance";
-export type CaseState = "received" | "opened" | "needs_evidence" | "returned" | "handed_off";
+type Stage = "received" | "opened" | "needs_evidence" | "returned" | "handed_off";
+// The shared queue label dictionary also accepts source-specific labels.
+export type CaseState = Stage | `source_${string}`;
+type DecisionState = Stage | "source_expired" | "source_withdrawn";
 export type InboxAction = "take" | "request_evidence" | "return_to_source" | "reopen" | "retain_original" | "link_research" | "supplement" | "assign_research";
 type InboxRole = "pantheon_adapter" | "analyst" | "research_supervisor";
 
@@ -37,7 +40,7 @@ export type CaseSummary = {
   event_id: string;
   portfolio: Portfolio;
   instrument: Instrument;
-  state: CaseState;
+  state: DecisionState;
   decided_at: string;
   received_at: string;
   decision_type: Direction;
@@ -45,21 +48,24 @@ export type CaseSummary = {
   linked_report_version_id: string | null;
   review_case_id: string | null;
   conflict_pending: boolean;
+  source_block: SourceBlock | null;
 };
 
+export type QueryResult = "confirmed" | "not_found" | "identity_mismatch" | "evidence_invalid"
+  | "content_invalid" | "digest_mismatch";
 type Conflict = {
-  payload_sha256: string; received_at: string; resolved_at: string | null; resolution_reason: string | null;
-  query_state: "not_found" | "confirmed" | null; source_time: string | null; queried_at: string | null;
+  payload_sha256: string; received_at: string; event_version: number; resolved_at: string | null;
+  resolution_reason: string | null; resolved_by: string | null;
+  query_state: QueryResult | null; query_reason: string | null; authority_sha256: string | null;
+  source_time: string | null; queried_at: string | null;
+  changed_fields: string[] | null; conflicting_rationale: string | null;
 };
-// The backend's source_quarantine rows (intake-time isolation) never carry a
-// resolution_reason or query_state -- those only exist on a case's own
-// conflicts, resolved through retain_original, not through this read-only
-// receipt list.
-type SourceQuarantine = Omit<Conflict, "query_state" | "resolution_reason" | "queried_at"> & {
+type SourceQuarantine = Pick<Conflict, "payload_sha256" | "received_at" | "resolved_at" | "source_time"> & {
   event_id: string; reason_code: string; correlation_id: string;
 };
 export type SourceBlock = {
   reason_code: string; source_time: string | null; blocked_at: string; resolved_at: string | null;
+  source_version: number | null; event_version: number | null;
 };
 type FormalResearch = {
   report_id: string;
@@ -82,7 +88,7 @@ type MemberBinding = {
 export type DecisionCase = {
   id: string;
   version: number;
-  state: CaseState;
+  state: DecisionState;
   event: DecisionEvent;
   received_at: string;
   changes: Change[];
@@ -94,7 +100,8 @@ export type DecisionCase = {
   linked_research: FormalResearch | null;
   formal_research: FormalResearch[];
   member_binding: MemberBinding | null;
-  conflicts: Array<Conflict & { event_version: number }>;
+  conflicts: Conflict[];
+  source_history: SourceBlock[];
   conflict_pending: boolean;
   source_block: SourceBlock | null;
   timeline: Array<{

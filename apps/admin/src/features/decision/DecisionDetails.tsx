@@ -2,16 +2,32 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { idempotencyKey } from "../../shell/runtime";
 import { DecisionApi, DecisionProblem } from "./api";
-import type { ActionRequest, DecisionCase, InboxAction, VersionedCase } from "./api";
+import type { ActionRequest, DecisionCase, InboxAction, QueryResult, VersionedCase } from "./api";
 import { actionLabels, directionLabels, errorText, kindLabel, roleLabels, stateLabels, timeText, useDecisionQuery } from "./view";
 
-type Attempt = { id: string; etag: string; key: string; body: ActionRequest };
+// The queue and detail read the same label table.
+Object.assign(stateLabels, { source_expired: "來源已過期", source_withdrawn: "來源已撤銷" });
+
+const verificationLabels: Record<QueryResult, string> = {
+  confirmed: "權威摘要相符", not_found: "原事件查無", identity_mismatch: "來源身分不符",
+  evidence_invalid: "證據無效", content_invalid: "內容未通過驗證", digest_mismatch: "權威摘要不符",
+};
+const fieldLabels: Record<string, string> = {
+  event_version: "來源版次", rationale: "決策理由", instrument: "標的", portfolio: "來源身分",
+  decision_type: "決策方向", data_at: "資料時點", decided_at: "決策時點", executed_at: "執行時點",
+  research_at: "研究時點", before: "原持倉", after: "新持倉", evidence: "證據",
+};
+type Attempt = { id: string; etag: string; key: string; body: ActionRequest; version: number };
+type Unknown = { attempt: Attempt; checked: boolean; error: string };
 
 export function DecisionDetails({ api, id, onChanged, onClose }: {
   api: DecisionApi; id: string; onChanged: () => void; onClose: () => void;
 }) {
   const [revision, setRevision] = useState(0);
   const [notice, setNotice] = useState("");
+  const [failure, setFailure] = useState("");
+  const [denied, setDenied] = useState(false);
+  const [pending, setPending] = useState<Unknown | null>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const reload = () => setRevision((number) => number + 1);
   const load = useCallback((signal: AbortSignal) => api.get(id, signal), [api, id, revision]);
@@ -21,22 +37,54 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
   // design requires keeping the draft and comparing versions, not clearing it.
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
 
-  useEffect(() => { title.current?.focus(); setDraft(EMPTY_DRAFT); }, [id]);
+  useEffect(() => {
+    title.current?.focus();
+    setDraft(EMPTY_DRAFT);
+    setNotice("");
+    setFailure("");
+    setPending(null);
+    setDenied(false);
+  }, [api, id]);
+
+  const current = result.kind === "ready" ? result.value : null;
+  useEffect(() => {
+    if (!pending?.checked || !current || current.value.id !== pending.attempt.id ||
+        current.value.version <= pending.attempt.version || !current.etag) return;
+    // A new CAS version prevents the old command from executing again.
+    // It does not prove who changed the case or that our request succeeded.
+    setDraft((draft) => ({ ...draft, seenVersion: pending.attempt.version }));
+    setFailure(pending.error);
+    setNotice("已查得更新版本，請核對處理紀錄與目前可用操作。");
+    setPending(null);
+  }, [current, pending]);
 
   return <section className="panel decision-detail" aria-labelledby="decision-detail-title">
     <div className="decision-heading">
       <h3 id="decision-detail-title" tabIndex={-1} ref={title}>事件詳情</h3>
       <button type="button" onClick={onClose}>返回佇列</button>
     </div>
-    {notice && <p role="status">{notice}</p>}
+    {denied && <>
+      <p role="alert">{failure}</p>
+      <button type="button" onClick={() => { setDenied(false); setFailure(""); reload(); }}>重新載入案件</button>
+    </>}
     {result.kind === "loading" && <p role="status">載入案件中…</p>}
     {result.kind === "error" && <>
       <p role="alert">{errorText(result.error)}</p>
       <button type="button" onClick={reload}>重新載入案件</button>
     </>}
-    {result.kind === "ready" && <>
+    {!denied && result.kind === "ready" && <>
+      {notice && <p role="status">{notice}</p>}
+      {failure && <p role="alert">{failure}</p>}
       <DecisionFacts detail={result.value.value} />
+      {pending && <p role="alert">結果未知 · {pending.error} · 原操作 {actionLabels[pending.attempt.body.action]}
+        {" · "}v{pending.attempt.version} · <code>{pending.attempt.key}</code>。請先查詢原案與處理紀錄。</p>}
       <DecisionActionForm api={api} snapshot={result.value} draft={draft} setDraft={setDraft}
+        pending={pending} setPending={setPending}
+        onFailure={(message, forbidden) => {
+          setFailure(message);
+          setNotice("");
+          if (forbidden) { setDenied(true); setDraft(EMPTY_DRAFT); }
+        }}
         onSuccess={(updated) => {
           setNotice(updated.review_case_id ? "已建立研究覆核交接，可開啟研究案件。" : "已更新案件，請查看紀錄。");
           setDraft(EMPTY_DRAFT);
@@ -45,11 +93,15 @@ export function DecisionDetails({ api, id, onChanged, onClose }: {
         }}
         onStale={(seenVersion) => {
           setDraft((current) => ({ ...current, seenVersion }));
-          setNotice("案件已更新，請核對新舊版本差異後再送出；原草稿已保留。");
+          setNotice("請核對目前版本與操作條件，原草稿已保留。");
           onChanged();
           reload();
         }}
-        onRefresh={() => { onChanged(); reload(); }} />
+        onRefresh={() => {
+          setPending((previous) => previous && { ...previous, checked: true });
+          onChanged();
+          reload();
+        }} />
     </>}
   </section>;
 }
@@ -63,8 +115,9 @@ const EMPTY_DRAFT: Draft = { action: "", reason: "", report: "", analyst: "", ta
 function DecisionFacts({ detail }: { detail: DecisionCase }) {
   const { event, member_binding, linked_research } = detail;
   const { portfolio } = event;
+  const closed = detail.state === "source_expired" || detail.state === "source_withdrawn";
   return <>
-    <p className="decision-ids"><strong>{kindLabel(portfolio.kind)} · {portfolio.portfolio_ref}</strong> · {detail.conflict_pending ? "異 hash 隔離中" : stateLabels[detail.state]}</p>
+    <p className="decision-ids"><strong>{kindLabel(portfolio.kind)} · {portfolio.portfolio_ref}</strong> · {!closed && detail.conflict_pending ? "異 hash 隔離中" : stateLabels[detail.state]}</p>
     <div className="decision-columns">
       <section>
         <h4>決策與持倉</h4>
@@ -119,23 +172,34 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
     {detail.conflicts.length > 0 && <details open>
       <summary>異 hash 隔離回執</summary>
       <ul>{detail.conflicts.map((row) => <li key={row.payload_sha256}>
-        v{row.event_version} · {timeText(row.received_at)} · {row.resolved_at
-          ? `已確認原件 ${timeText(row.resolved_at)}${row.resolution_reason ? `：${row.resolution_reason}` : ""}`
-          : row.query_state === "confirmed" ? "查詢原事件已確認，待研究主管核對"
-          : row.query_state === "not_found" ? "查詢原事件查無，待研究主管核對"
-          : "待查，連線逾時不當成不存在"}
-        {!row.resolved_at && row.queried_at && <> · 上次查詢 {timeText(row.queried_at)}</>}
-        <br /><code>{row.payload_sha256}</code>
+        <strong>異稿 v{row.event_version}</strong> · 收件 {timeText(row.received_at)}
+        <dl className="decision-facts">
+          <dt>異稿摘要</dt><dd><code>{row.payload_sha256}</code></dd>
+          <dt>與原稿差異</dt><dd>{row.changed_fields?.map((name) => fieldLabels[name] ?? name).join("、") || "未提供"}</dd>
+          {row.conflicting_rationale && <><dt>異稿理由</dt><dd>{row.conflicting_rationale}</dd></>}
+          <dt>核驗結果</dt><dd>{row.query_state ? verificationLabels[row.query_state]
+            : row.resolved_at ? "未留存核驗結果" : "待查"}{row.query_reason && ` · ${row.query_reason}`}</dd>
+          <dt>查詢時間</dt><dd>{timeText(row.queried_at)}</dd>
+          <dt>來源時點</dt><dd>{timeText(row.source_time)}</dd>
+          {row.authority_sha256 && <><dt>權威摘要</dt><dd><code>{row.authority_sha256}</code></dd></>}
+          <dt>處置決定</dt><dd>{row.resolved_at
+            ? <>保留原稿 v{event.event_version} · {row.resolved_by ?? "決定人未留存"} · {timeText(row.resolved_at)}
+              <p>{row.resolution_reason ?? "理由未留存"}</p></> : "尚未處置"}</dd>
+        </dl>
       </li>)}</ul>
     </details>}
     {detail.source_block && <details open>
       <summary>來源權威阻擋</summary>
-      <dl className="decision-facts">
-        <dt>原因</dt><dd>{detail.source_block.reason_code}</dd>
-        <dt>來源時點</dt><dd>{timeText(detail.source_block.source_time)}</dd>
-        <dt>阻擋時點</dt><dd>{timeText(detail.source_block.blocked_at)}</dd>
-        <dt>狀態</dt><dd>{detail.source_block.resolved_at ? `已恢復 ${timeText(detail.source_block.resolved_at)}` : "待來源權威重新確認"}</dd>
-      </dl>
+      {[...(detail.source_history ?? []), detail.source_block].map((block, index) =>
+        <dl className="decision-facts" key={index}>
+          <dt>原因</dt><dd>{block.reason_code}</dd>
+          <dt>來源版次</dt><dd>{block.source_version ? `v${block.source_version}` : "未提供"}</dd>
+          <dt>來源時點</dt><dd>{timeText(block.source_time)}</dd>
+          <dt>阻擋時點</dt><dd>{timeText(block.blocked_at)}</dd>
+          <dt>狀態</dt><dd>{block.resolved_at ? `已恢復 ${timeText(block.resolved_at)}`
+            : block !== detail.source_block ? "歷史紀錄"
+            : closed ? `${stateLabels[detail.state]}，此事件停止派工` : "待來源權威重新確認"}</dd>
+        </dl>)}
     </details>}
     <section>
       <h4>研究關聯與交接</h4>
@@ -149,7 +213,7 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
           {" · "}簽署 {timeText(report.signed_at)} · 發布 {timeText(report.published_at)}
         </li>)}
       </ul>}
-      {detail.state === "opened" && !detail.formal_research.length && !detail.conflict_pending && <p>目前沒有符合標的的可用正式研究。可建立補研工作。</p>}
+      {detail.state === "opened" && !detail.formal_research.length && !detail.conflict_pending && !detail.source_block && <p>目前沒有符合標的的可用正式研究。可建立補研工作。</p>}
       {detail.assigned_analyst_id && <p>已指派分析師 {detail.assigned_analyst_id}</p>}
       {detail.review_case_id && <p>
         <a href={`#/reviews/${detail.review_case_id}`}>開啟研究覆核案件</a>
@@ -168,8 +232,10 @@ function DecisionFacts({ detail }: { detail: DecisionCase }) {
   </>;
 }
 
-function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale, onRefresh }: {
+function DecisionActionForm({ api, snapshot, draft, setDraft, pending, setPending, onFailure, onSuccess, onStale, onRefresh }: {
   api: DecisionApi; snapshot: VersionedCase; draft: Draft; setDraft: (update: (current: Draft) => Draft) => void;
+  pending: Unknown | null; setPending: (value: Unknown | null) => void;
+  onFailure: (message: string, forbidden?: boolean) => void;
   onSuccess: (value: DecisionCase) => void; onStale: (seenVersion: number) => void; onRefresh: () => void;
 }) {
   const { value, etag } = snapshot;
@@ -178,13 +244,10 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
     (item !== "assign_research" || value.eligible_analysts.length > 0),
   );
   const { action, reason, report, analyst, target } = draft;
-  const setAction = (next: InboxAction | "") => setDraft((current) => ({ ...current, action: next }));
   const setReason = (next: string) => setDraft((current) => ({ ...current, reason: next }));
   const setReport = (next: string) => setDraft((current) => ({ ...current, report: next }));
   const setAnalyst = (next: string) => setDraft((current) => ({ ...current, analyst: next }));
   const setTarget = (next: string) => setDraft((current) => ({ ...current, target: next }));
-  const [failure, setFailure] = useState<string | null>(null);
-  const [pending, setPending] = useState<Attempt | null>(null);
   const [busy, setBusy] = useState(false);
   const pendingConflicts = value.conflicts.filter((row) => !row.resolved_at);
   // A target pinned against an earlier read of the case (including the one
@@ -198,14 +261,18 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [value.version]);
-  const needsSelection = (action === "link_research" && !report) || (action === "assign_research" && !analyst)
-    || (action === "retain_original" && pendingConflicts.length > 1 && !target);
+  const needsSelection = !action || !choices.includes(action)
+    || (action === "link_research" && !value.formal_research.some((row) => row.report_version_id === report))
+    || (action === "assign_research" && !value.eligible_analysts.some((row) => row.actor_id === analyst))
+    || (action === "retain_original" && !pendingConflicts.some((row) => row.payload_sha256 === target));
   const versionChanged = draft.seenVersion !== null && draft.seenVersion !== value.version;
-  if (!choices.length) return null;
+  if (!choices.length && !pending) return null;
+  const canReplay = pending?.checked && value.id === pending.attempt.id && value.version === pending.attempt.version
+    && etag === pending.attempt.etag && !needsSelection && action === pending.attempt.body.action;
 
   async function send(attempt: Attempt) {
     setBusy(true);
-    setFailure(null);
+    onFailure("");
     try {
       onSuccess(await api.act(attempt.id, attempt.etag, attempt.key, attempt.body));
       setPending(null);
@@ -215,12 +282,17 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
         // request in some other way the server could detect (409, e.g. the
         // chosen retain_original target no longer exists) -- both need the
         // same "compare and reconfirm" recovery, not a bare retry.
-        setFailure(errorText(error));
+        setPending(null);
+        onFailure(errorText(error));
         onStale(value.version);
       } else {
         const retryable = !(error instanceof DecisionProblem) || error.status >= 500;
-        setPending(retryable ? attempt : null);
-        setFailure(errorText(error));
+        if (retryable) {
+          setPending({ attempt, checked: false, error: errorText(error) });
+        } else {
+          setPending(null);
+          onFailure(errorText(error), [401, 403, 404].includes(error.status));
+        }
       }
     } finally {
       setBusy(false);
@@ -234,7 +306,7 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
     if (action === "link_research") body.report_version_id = report;
     if (action === "assign_research") body.analyst_id = analyst;
     if (action === "retain_original" && target) body.target_payload_sha256 = target;
-    void send({ id: value.id, etag, key: idempotencyKey("decision-action"), body });
+    void send({ id: value.id, version: value.version, etag, key: idempotencyKey("decision-action"), body });
   }
 
   return <form onSubmit={submit}>
@@ -282,9 +354,8 @@ function DecisionActionForm({ api, snapshot, draft, setDraft, onSuccess, onStale
       <button type="submit" disabled={!action || !reason.trim() || !etag || needsSelection}>確認送出</button>
     </fieldset>
     {busy && <p role="status">處理中…</p>}
-    {failure && <p role="alert">{failure}</p>}
     {pending && <>
-      <button type="button" disabled={busy} onClick={() => void send(pending)}>重送原操作</button>
+      {canReplay && <button type="button" disabled={busy} onClick={() => void send(pending.attempt)}>重送原操作</button>}
       {" "}
       <button type="button" disabled={busy} onClick={onRefresh}>查看原筆目前狀態</button>
     </>}
