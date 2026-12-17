@@ -1,5 +1,6 @@
-"""Run the UX5 Workbench probe only in an authorized browser environment."""
+"""Run registered UX5 probes only in an authorized browser environment."""
 from contextlib import contextmanager
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from uuid import UUID
 
 import receipt
 
@@ -36,10 +38,87 @@ def build_fixture():
     return app
 
 
+class AuditWorld:
+    """Extend only the upstream synthetic M14 reader, never the audit commands or HTTP responses."""
+
+    def __init__(self, app, directory):
+        from fastapi.testclient import TestClient
+        from modules.audit.service import APPROVE
+        from qa.test_ux_v4_audit import plan_body, source_event
+
+        self.runtime = app.state.runtime
+        config = self.runtime.config
+        receipt.require(config.environment == "test" and config.synthetic_providers, "test world required")
+        with TestClient(app) as client:
+            success = source_event(client)
+            draft = plan_body(client, success, kind="annual")
+        self.scope = {k: draft[k] for k in ("period_start", "period_end", "scopes")}
+        # As in synthetic_control_population, reserve terminal UUIDs after M14's UUIDv4s.
+        # Both additional events already exist at approval. Only their availability changes.
+        self.rows = [success, *(
+            dict(success, id=str(UUID(int=2**128 - offset)), outcome=result, action=f"m14.synthetic_{result}")
+            for offset, result in ((2, "failed"), (1, "denied"))
+        )]
+        self.directory = directory
+        self.proofs = []
+        audit = self.runtime.commands._handlers[f"m14.{APPROVE}"].handler.__self__
+        self.reader = audit.evidence.service
+        audit.evidence.service = self
+        audit.sampling_policy = dict(receipt.AUDIT_POLICY)
+        (directory / "audit-scope.json").write_text(json.dumps(self.scope), encoding="utf-8")
+
+    def available(self):
+        return self.rows if (self.directory / "audit-complete").is_file() else self.rows[:2]
+
+    def list_audit_events(self, context, *, cursor, limit, as_of, correlation_id):
+        result = self.reader.list_audit_events(context, cursor=cursor, limit=limit,
+                                               as_of=as_of, correlation_id=correlation_id)
+        if result.status != 200 or result.data["next_cursor"] is not None:
+            return result
+        extra = [row for row in self.available()[1:] if not cursor or row["id"] > cursor]
+        rows = result.data["items"] + extra
+        return replace(result, data={**result.data, "items": rows[:limit], "total_estimate": None,
+                                     "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None})
+
+    def audit_population_manifest(self, context, *, scope, as_of, correlation_id):
+        from modules.audit.population import digest
+
+        receipt.require(context.tenant_id == receipt.TENANT and context.purpose == "internal_audit"
+                        and scope == self.scope, "unexpected audit scope")
+        # The declaration comes from the frozen upstream ledger, independently of page results.
+        rows = self.available()
+        manifest = [dict(id=r["id"], outcome=r["outcome"], version=r["version"],
+                         source_sha256=digest({k: r[k] for k in receipt.SNAPSHOT_FIELDS})) for r in rows]
+        proof = dict(tenant_id=context.tenant_id, scope_sha256=digest(self.scope), complete=True,
+                     as_of=as_of.isoformat().replace("+00:00", "Z"), count=len(rows),
+                     source_version=f"synthetic-controls-v{len(rows) - 1}", manifest_sha256=digest(manifest),
+                     outcomes=["denied", "failed", "success"])
+        self.proofs.append(proof)
+        return proof
+
+    def evidence(self, binding):
+        """Read the committed locks from the same memory store. Public plan views omit them."""
+        from modules.audit.service import CREATE, PLAN
+
+        tenant = UUID(receipt.TENANT)
+        plans = {}
+        for event in self.runtime.store.audits(tenant):
+            if event.action == f"m14.{CREATE}" and event.outcome == "success":
+                state = self.runtime.store.aggregate(tenant, PLAN, event.resource_id).state
+                if state["scopes"] == self.scope["scopes"]:
+                    plans[state["id"]] = {k: state.get(k) for k in (
+                        "title", "version", "state", "tenant_id", "lead_id", "reviewer_id", "approval",
+                        "population", "sample_lock", "evidence_pack", "samples",
+                    )}
+        originals = [{k: row[k] for k in (*receipt.SNAPSHOT_FIELDS, "version")} for row in self.rows]
+        return dict(binding=binding, scope=self.scope, originals=originals, proofs=self.proofs, plans=plans)
+
+
 def serve():
     import uvicorn
 
     app = build_fixture()
+    audit = AuditWorld(app, Path.cwd()) if Path("audit-binding.json").exists() else None
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sys.platform == "win32":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -54,6 +133,9 @@ def serve():
         Path("listener.tmp").write_text(str(sock.getsockname()[1]), encoding="ascii")
         Path("listener.tmp").replace("listener.port")
         server.run(sockets=[sock])
+        if audit:
+            binding = receipt.decode(Path("audit-binding.json").read_bytes())
+            Path("audit-world.json").write_text(json.dumps(audit.evidence(binding)), encoding="utf-8")
 
 
 @contextmanager
@@ -90,7 +172,7 @@ def prepare(repo, context, commands, env):
     npm = "npm.cmd" if sys.platform == "win32" else "npm"
     receipt.require(context["channel"] != "msedge" or sys.platform == "win32", "visible Edge requires Windows")
     receipt.require(shutil.which("node") and shutil.which(npm), "Node and npm required")
-    browser = receipt.HERE / "browser.mjs"
+    browser = receipt.HERE / receipt.probes(context["selected"])[0].script
 
     def execute(name, *args):
         print("Running", name, flush=True)
@@ -118,21 +200,32 @@ def prepare(repo, context, commands, env):
 def capture(repo, folder, context, commands):
     env = environment()
     prepare(repo, context, commands, env)
-    with fixture(repo, env, commands) as origin:
-        payload = dict(binding=context, entry=receipt.ENTRY, widths=receipt.WIDTHS)
-        proc = subprocess.run(["node", receipt.HERE / "browser.mjs", origin, folder], cwd=repo,
-                              env=env, timeout=300, input=json.dumps(payload).encode())
-        commands["browser"] = proc.returncode
-        receipt.require(proc.returncode in (0, 1),
-                        f"browser exited {proc.returncode}, check channel and readiness")
+    active = receipt.probes(context["selected"])
+    population = any(probe.population for probe in active)
+    if population:
+        (repo / "audit-binding.json").write_text(json.dumps(context), encoding="utf-8")
+    try:
+        with fixture(repo, env, commands) as origin:
+            for probe in active:
+                payload = dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
+                proc = subprocess.run(["node", receipt.HERE / probe.script, origin, folder], cwd=repo,
+                                      env=env, timeout=300, input=json.dumps(payload).encode())
+                commands[probe.command] = proc.returncode
+                receipt.require(proc.returncode in (0, 1),
+                                f"{probe.script} exited {proc.returncode}, check channel and readiness")
+    finally:
+        if population and (repo / "audit-world.json").is_file():
+            shutil.copyfile(repo / "audit-world.json", folder / "audit-world.json")
 
 
 def collect(folder, context, rows, selected):
+    context = {"selected": selected, **context}
+    receipt.validate_selection(context, selected)
     folder = folder.resolve()
     folder.mkdir(parents=True, exist_ok=False)
     commands = {}
     try:
-        if receipt.SCREEN in selected:
+        if receipt.probes(selected):
             with tempfile.TemporaryDirectory(prefix="ux5-") as tmp:
                 repo = Path(tmp) / "product"
                 repo.mkdir()

@@ -173,8 +173,7 @@ async function scenario(t, start, who = "owner") {
   const id = await fixture({ start });
   const posts = [];
   const transport = {
-    // This one optional capability projection is synthetic. Neither the real
-    // shared App nor the unmodified DEV-5 GET currently supplies it.
+    // Pass through the core's scoped actions unless a test overrides the wire response.
     actions: undefined,
     after: (_request, response) => response,
   };
@@ -234,12 +233,19 @@ test("DEV-5 + official registry rejects receive and rolls back with no success o
   assert.deepEqual(await fixture(), { version: 0, audits: 0, events: 0, operations: [], lookups: [] });
 });
 
-test("raw DEV-5 intake preserves received time and blocks action without scoped server capabilities", async t => {
+test("legacy GET without allowed_actions leaves an incomplete case read-only after intake", async t => {
   const ui = await scenario(t, "incomplete");
+  ui.transport.after = async (request, response) => {
+    if (request.method !== "GET" || !response.ok) return response;
+    const data = await response.json();
+    delete data.allowed_actions;
+    return Response.json(data, { status: response.status, headers: response.headers });
+  };
   ui.type();
   ui.window.confirm = () => false;
   await ui.click("受理原案");
   assert.equal(ui.requests.length, 0);
+  assert.equal(ui.posts.length, 0);
   ui.window.confirm = () => true;
   await ui.click("受理原案");
   await ui.detail("待補正");
@@ -250,10 +256,85 @@ test("raw DEV-5 intake preserves received time and blocks action without scoped 
   assert.equal(ui.posts[0].etag, '"0"');
   assert.deepEqual(JSON.parse(ui.posts[0].body), { action: "receive" });
   assert.match(ui.posts[0].key, /^[A-Za-z0-9._:-]{8,128}$/);
-  assert.equal((await fixture()).version, 1);
+  assert.equal(ui.posts.length, 1);
+  const before = await fixture();
+  await ui.query();
+  await ui.alert("伺服器未提供個案操作權限");
+  assert.equal(ui.find(".recovery-actions button"), null);
+  assert.deepEqual(ui.requests.map(r => r.method), ["POST", "GET", "GET"]);
+  assert.deepEqual(await fixture(), before);
+  assert.equal(before.version, 1);
 });
 
-test("proposal capabilities · supplement, same-person rejection, independent approval and original receipt mismatch", async t => {
+test("core GET drives supplement, independent approval and recovery of the original unknown reply", async t => {
+  const ui = await scenario(t, "incomplete");
+  ui.type();
+  await ui.click("受理原案");
+  await ui.detail("待補正");
+  assert.match(ui.text(), /本人驗證、請求範圍/);
+  assert.ok(!ui.button("提交安全回覆"));
+  const received = () => ui.find(".work-item dl").querySelectorAll("dd")[1].textContent;
+  const intakeTime = received();
+  await fixture({ correct: true });
+  await ui.click("重查補正資料");
+  await ui.detail("待評估");
+  assert.equal(received(), intakeTime);
+  assert.ok(!ui.button("送核處置或回覆"));
+
+  await ui.switchTo("both");
+  await ui.query();
+  await ui.click("送核處置或回覆");
+  await ui.detail("待異人核決");
+  assert.ok(!ui.button("核准本版方案"), "a maker with both roles cannot approve their own plan");
+  const digest = ui.find(".work-item details dd").textContent;
+  await ui.switchTo("checker");
+  await ui.query();
+  await ui.click("核准本版方案");
+  await ui.detail("已核准");
+  assert.ok(!ui.button("提交核准處置"));
+
+  await ui.switchTo("owner");
+  await ui.query();
+  await ui.click("提交核准處置");
+  await ui.detail("處置回執待查");
+  assert.ok(!ui.button("提交安全回覆") && !ui.button("提交核准處置"));
+  const work = await fixture({ observation: "confirmed" });
+  await ui.click("查原操作回執 · " + work);
+  await ui.detail("待安全回覆");
+  await ui.click("提交安全回覆");
+  await ui.detail("回覆回執待查");
+  const reply = await fixture({ observation: "unknown" });
+  await ui.click("查原操作回執 · " + reply);
+  await until(() => ui.text().includes("安全回覆 · 結果未知"));
+  assert.ok(!ui.button("提交安全回覆"));
+
+  const pending = await fixture();
+  await ui.click("返回恢復清單");
+  await ui.enter();
+  await ui.query();
+  assert.match(ui.text(), /安全回覆 · 結果未知/);
+  assert.ok(!ui.button("提交安全回覆") && !ui.button("提交核准處置"));
+  assert.deepEqual(await fixture(), pending, "reopening must not poll or resubmit");
+  await fixture({ observation: "delivered" });
+  await ui.click("查原操作回執 · " + reply);
+  await ui.detail("安全回覆已送達");
+  assert.match(ui.text(), /目前沒有可執行的操作/);
+  assert.ok(!ui.button("查原操作回執 · " + reply));
+  assert.deepEqual(ui.posts.map(p => p.actor), [
+    "owner", "owner", "both", "checker", "owner", "owner", "owner", "owner", "owner",
+  ]);
+  assert.deepEqual(ui.posts.map(p => JSON.parse(p.body)), [
+    { action: "receive" }, { action: "refresh" }, { action: "assess" }, { action: "approve", revision: 1, digest },
+    { action: "process" }, { action: "lookup", operation_id: work }, { action: "reply" },
+    { action: "lookup", operation_id: reply }, { action: "lookup", operation_id: reply },
+  ]);
+  const effects = await fixture();
+  assert.deepEqual(effects.lookups, [work, reply, reply]);
+  assert.deepEqual(effects.operations.map(op => op.operation_id), [work, reply]);
+  assert.deepEqual([effects.version, effects.events, effects.audits], [9, 9, 9]);
+});
+
+test("overstated capabilities · supplement, same-person rejection, independent approval and original receipt mismatch", async t => {
   const ui = await scenario(t, "incomplete");
   ui.transport.actions = ["refresh"];
   ui.type();

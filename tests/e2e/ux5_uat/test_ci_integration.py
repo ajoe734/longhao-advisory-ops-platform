@@ -29,10 +29,13 @@ def test_one_candidate_job_without_path_routing():
     assert checkout["with"]["ref"] == "${{ env.UX5_SHA }}"
     assert checkout["with"]["persist-credentials"] == "false"
     commands = "\n".join(s.get("run", "") for job in CI["jobs"].values() for s in job["steps"])
-    for entry in (f"pytest -q {SUITE}", f"{SUITE}/test_runner.py", "tests/modules/*/ux5-*.test.mjs"):
+    for entry in (f"pytest -q {SUITE}", f"{SUITE}/test_runner.py", f"{SUITE}/run.py",
+                  f"{SUITE}/receipt.py", "tests/modules/*/ux5-*.test.mjs"):
         assert commands.count(entry) == 1
     assert all("continue-on-error" not in s for s in JOB["steps"])
     assert "if" not in STEPS["pair"]
+    assert STEPS["audit"]["if"] == "${{ !cancelled() && steps.fonts.outcome == 'success' }}"
+    assert list(STEPS).index("fonts") < list(STEPS).index("pair") < list(STEPS).index("audit")
     for step in ("offline", "dom"):
         assert STEPS[step]["if"] == "${{ !cancelled() && steps.dependencies.outcome == 'success' }}"
 
@@ -71,7 +74,7 @@ def test_checkout_and_pair_across_tool_product_and_mixed_commits(tmp_path):
         return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
     git("init", "-q")
-    for src in [*receipt.HERE.glob("*.py"), receipt.HERE / "browser.mjs", receipt.ROOT / receipt.FIXTURE,
+    for src in [*receipt.HERE.glob("*.py"), *receipt.HERE.glob("*.mjs"), receipt.ROOT / receipt.FIXTURE,
                 *(receipt.PLAN / name for name in receipt.SOURCES)]:
         dest = root / src.relative_to(receipt.ROOT)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +111,18 @@ def test_checkout_and_pair_across_tool_product_and_mixed_commits(tmp_path):
         assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
         assert "BLOCKED" in (out / "pair.log").read_text()
         assert uploads(temp) == {out / "revisions.txt", out / "pair.exit", out / "pair.log", folder / "receipt.json"}
+        result = shell("audit", root, temp, **env)
+        assert result.returncode == 2 and (out / "audit.exit").read_text().strip() == "2"
+        audit = out / "audit"
+        report = receipt.decode((audit / "receipt.json").read_bytes())
+        assert report["selected"] == ["S20.1"] and report["problem"] == "Node and npm required"
+        assert report["binding"]["product_sha"] == report["binding"]["tool_sha"] == head
+        assert report["binding"]["run_id"] == f"ci-123-{attempt}-audit"
+        assert report["binding"]["channel"] == "chrome"
+        row = next(r for r in report["cases"] if r["case_id"] == "S20.1")
+        assert row["test_id"] == "audit.mjs::audit" and row["result"] == "BLOCKED" and not row["executed"]
+        assert "BLOCKED" in (out / "audit.log").read_text()
+        assert {out / "audit.exit", out / "audit.log", audit / "receipt.json"} <= uploads(temp)
     assert shell("revision", root, tmp_path, UX5_SHA=base).returncode != 0
 
 
@@ -204,3 +219,41 @@ def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome)
         assert result.stdout.count(f"# Subtest: {name}\n") == 1
     assert f"# skipped {int(outcome == 'skip')}\n" in result.stdout
     assert f"# fail {int(outcome == 'fail')}\n" in result.stdout
+
+
+@pytest.mark.parametrize("runner,verifier", [(1, 0), (0, 2), (0, 0)])
+def test_audit_step_exit_and_artifact_allowlist(tmp_path, runner, verifier):
+    """Exercise the actual shell with stand-in exit codes and files, without browser credit."""
+    out = tmp_path / "ux5"
+    out.mkdir()
+    python = tmp_path / "python3"
+    python.write_text("""#!/bin/bash
+set -eu
+echo "$*" >> "$RUNNER_TEMP/calls"
+case "$1" in
+  */run.py)
+    mkdir "$2"
+    touch "$2"/{audit.json,audit-world.json,receipt.json,audit-gap-1280.png,audit-locked-1600.png,audit-failure-1440.png}
+    echo "receipt SHA256 $PIN"
+    exit "$RUNNER_CODE"
+    ;;
+  */receipt.py)
+    [[ "${*: -2}" == "--receipt-sha256 $PIN" ]]
+    exit "$VERIFY_CODE"
+    ;;
+  *) exit 3 ;;
+esac
+""")
+    python.chmod(0o755)
+    result = shell("audit", tmp_path, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
+                   GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
+                   VERIFY_CODE=str(verifier), PIN="b" * 64)
+    assert result.returncode == int((out / "audit.exit").read_text()) == (runner or verifier)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert len(calls) == (1 if runner else 2)
+    if not runner:
+        assert calls[1] == calls[0].replace("/run.py", "/receipt.py") + " --receipt-sha256 " + "b" * 64
+    expected = {out / "audit.exit", out / "audit.log", *(out / "audit").iterdir()}
+    (out / "audit/network.json").touch()
+    (out / "audit/raw-headers.log").touch()
+    assert uploads(tmp_path) == expected
