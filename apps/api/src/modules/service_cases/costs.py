@@ -139,8 +139,10 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
         gaps.add("incomplete_finance_evidence")
 
     labor = {}
+    time_sources = {}
     items = {}
     for row in work:
+        time_sources.setdefault((row.actor_id, row.contract_service_id, row.occurred_at), []).append(row.id)
         rate = _rate(row, facts.rates) if facts else None
         detail = None
         if rate is None or rate.per_minute is None:
@@ -195,6 +197,13 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
                 "share": _money(shares.get(key)), "basis_sha256": canonical_hash(weights),
             })
 
+    # A second command key can create a distinct record for the same work.
+    # Keep both originals visible for correction without fabricating a sum.
+    for sources in time_sources.values():
+        if len(sources) > 1:
+            gaps.add("ambiguous_work_time")
+            for key in sources:
+                labor[key] = None
     for key, item in items.items():
         item["labor"] = _money(labor[key])
     return {
