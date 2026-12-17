@@ -11,6 +11,7 @@ import pytest
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
+from modules.pricing.http import create_quote_router
 from test_ux5_quote_commands import (
     ACCEPT, ADAPTER, CHECKER, CREATE, END, OPS, QUOTE, REVIEW, SALES, counts,
     approved as approved, draft as draft, path as path, service as service, sources as sources,
@@ -37,6 +38,7 @@ def isolated_app(issuer, commands):
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), authenticator=issuer,
                                         discover_modules=False)
     app = create_app(runtime)
+    app.include_router(create_quote_router(runtime.authenticator, commands), prefix="/api/v1")
     return app
 
 
