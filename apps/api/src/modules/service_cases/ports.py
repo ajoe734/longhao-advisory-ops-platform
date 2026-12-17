@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
-from .domain import new_id
+from .domain import ConflictError, DependencyUnavailableError, ServiceCase, new_id
 
 
 class ObjectAssetPort(Protocol):
@@ -116,6 +116,58 @@ class FakeSuppressionRequests:
         return suppression_id
 
 
+@dataclass(frozen=True)
+class RefundOutcome:
+    status: str | None
+    # The originating service obligation, customer, contract and original payment.
+    owner: tuple[str, str, str, str] | None
+
+
+class RefundOutcomePort(Protocol):
+    """A single read of ownership and settlement, never a finance command."""
+
+    is_fake: bool
+
+    def lookup(self, tenant_id: str, refund_id: str) -> RefundOutcome | None: ...
+
+
+def verified_refund(port: RefundOutcomePort | None, case: ServiceCase, refund_id: str) -> str:
+    """Used for event projection, explicit resolution and rechecking historical links."""
+    if case.linked_refund_id and case.linked_refund_id != refund_id:
+        raise ConflictError("cannot replace the original refund", code="refund_already_linked")
+    if port is None:
+        raise DependencyUnavailableError("refund outcome confirmation is unavailable")
+    try:
+        result = port.lookup(case.tenant_id, refund_id)
+    except OSError as exc:
+        raise DependencyUnavailableError("refund lookup unavailable") from exc
+    if not result or result.status not in ("confirmed", "accounting_adjusted", "closed", "rejected"):
+        raise ConflictError("refund outcome is not yet confirmed", code="refund_outcome_pending")
+    expected = (case.id, case.customer_id, case.contract_id, case.payment_id)
+    if not all(expected) or result.owner != expected:
+        raise ConflictError("refund ownership is missing or inconsistent", code="refund_ownership_mismatch")
+    return result.status
+
+
+class FakeRefundOutcomes:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._statuses: dict[tuple[str, str], str] = {}
+        self._owners: dict[tuple[str, str], tuple[str, str, str, str]] = {}
+
+    def set_status(self, tenant_id: str, refund_id: str, status: str) -> None:
+        self._statuses[(tenant_id, refund_id)] = status
+
+    def link(self, tenant_id: str, refund_id: str, customer_id: str, contract_id: str,
+             payment_id: str, *, case_id: str) -> None:
+        self._owners[(tenant_id, refund_id)] = (case_id, customer_id, contract_id, payment_id)
+
+    def lookup(self, tenant_id: str, refund_id: str) -> RefundOutcome:
+        key = (tenant_id, refund_id)
+        return RefundOutcome(self._statuses.get(key), self._owners.get(key))
+
+
 class FakeIntegrationKeys:
     is_fake = True
 
@@ -127,3 +179,43 @@ class FakeIntegrationKeys:
 
     def secret(self, tenant_id: str, key_id: str) -> bytes | None:
         return self._secrets.get((tenant_id, key_id))
+
+
+class TechnicalResultPort(Protocol):
+    """Result of one originating case or technical handoff, scoped to its tenant."""
+    is_fake: bool
+
+    def status(self, tenant_id: str, case_id: str, obligation_id: str) -> str | None: ...
+
+
+class FakeTechnicalResults:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._results: dict[tuple[str, str, str], str] = {}
+
+    def set_result(self, tenant_id: str, case_id: str, obligation_id: str, status: str) -> None:
+        self._results[tenant_id, case_id, obligation_id] = status
+
+    def status(self, tenant_id: str, case_id: str, obligation_id: str) -> str | None:
+        return self._results.get((tenant_id, case_id, obligation_id))
+
+
+class ContactEvidencePort(Protocol):
+    """Independently attested contact or explicit decision for an immutable interaction."""
+    is_fake: bool
+
+    def result(self, tenant_id: str, case_id: str, interaction_id: str, asset_id: str) -> str | None: ...
+
+
+class FakeContactEvidence:
+    is_fake = True
+
+    def __init__(self) -> None:
+        self._records: dict[tuple[str, str, str, str], str] = {}
+
+    def attest(self, tenant_id: str, case_id: str, interaction_id: str, asset_id: str, result: str) -> None:
+        self._records[tenant_id, case_id, interaction_id, asset_id] = result
+
+    def result(self, tenant_id: str, case_id: str, interaction_id: str, asset_id: str) -> str | None:
+        return self._records.get((tenant_id, case_id, interaction_id, asset_id))

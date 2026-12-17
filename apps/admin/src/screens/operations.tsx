@@ -2,7 +2,7 @@ import { StatePanel } from "../shell/states";
 import { canReadCompanyPool } from "../shell/workbench";
 import { RecoveryLink, RecoveryWorkbench } from "../features/recovery/RecoveryWorkbench";
 // UI-19..UI-34: CRM, ownership, commissions, service, finance (M10-M14) and platform screens.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AnalyticsWorkbench } from "../features/analytics/AnalyticsWorkbench";
 import { FetchM10Api, FunnelDashboard, OpportunityDetail, SalesWorkbench, failedState as m10Failed } from "../features/crm";
 import { PeopleWorkbench } from "../features/people/PeopleWorkbench";
@@ -16,7 +16,8 @@ import type { CrmWorkItem, FunnelMetrics, NextActionRequest, Opportunity, Page a
 import { CompanyPoolWorkbench, FetchM11Api, MaintenanceTimeline, PolicyPreview, failedState as m11Failed } from "../features/ownership_pool";
 import type { CompanyPoolPolicyVersion, MaintenanceAssignment, Page as M11Page, PoolEntry, PoolEvaluationResult, ViewState as M11View } from "../features/ownership_pool/types";
 import { CommissionWorkbench, EntriesView, FetchM12Api } from "../features/commissions";
-import { AppealRefundPanel, CaseDetail, FetchM13Api, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
+import { getCaseWithClosure } from "../features/service_cases/CaseDetail";
+import { AppealRefundPanel, CaseDetail, FetchM13Api, M13ApiError, ServiceCaseQueue, failedState as m13Failed, type AppealRefundModel, type CaseDetailModel } from "../features/service_cases";
 import type { CaseResponseTimelineItem, Page as M13Page, ResponseDraft, ServiceCase, ServiceResponse, ViewState as M13View } from "../features/service_cases/types";
 import { AuditEvidenceWorkbench, CloseReadinessList, FetchM14Api, FinanceWorkbench, RefundApproval, RefundList, RevenueRunList, failedState as m14Failed } from "../features/finance_control";
 import type { AccountingExport, AuditEventRow, EvidenceExport, Page as M14Page, PeriodClose, ReconciliationItem, Refund, RevenueRun, ViewState as M14View } from "../features/finance_control/types";
@@ -316,30 +317,46 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   const [error, setError] = useState<string | null>(null);
   const interactionPagination = useCursorPagination();
   const responsePagination = useCursorPagination();
-  const [state, reload] = useViewState<M13View<CaseDetailModel>>(
+  const actionInFlight = useRef(false);
+  const [state, reload, setState] = useViewState<M13View<CaseDetailModel>>(
     () => id ? Promise.all([
-      api.getCase(id),
+      getCaseWithClosure(fetcher, id),
       api.listCaseInteractions(id, { limit: 50, cursor: interactionPagination.cursor, asOf: interactionPagination.asOf }),
       api.listCaseResponses(id, { limit: 50, cursor: responsePagination.cursor, asOf: responsePagination.asOf }),
     ])
-      .then(([current, interactions, responses]) => ({ kind: "ready" as const, value: { case: current.value, interactions, responses } }))
+      .then(([current, interactions, responses]) => ({ kind: "ready" as const, value: { case: current.value, closure: current.closure, interactions, responses } }))
       .catch((failure) => m13Failed<CaseDetailModel>(failure)) : Promise.resolve({ kind: "empty", message: "" }),
     { kind: "loading" }, [api, id, interactionPagination.cursor, interactionPagination.asOf, responsePagination.cursor, responsePagination.asOf],
   );
   if (!id) return <IdLookup label="客服案件 ID" base="/support" />;
-  const act = async (run: (etag: string) => Promise<unknown>) => {
-    try {
-      const current = await api.getCase(id);
-      await run(current.etag);
-      setError(null);
-      interactionPagination.reset();
-      responsePagination.reset();
-      reload();
-    } catch (failure) { setError(describe(failure)); }
+  const refreshCase = () => {
+    setError(null);
+    interactionPagination.reset();
+    responsePagination.reset();
+    reload();
   };
-  const escalate = () => act(async (etag) => api.escalateCase(id, etag, { target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1), minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`) }, idempotencyKey("escalate_service_case")));
-  const resolve = () => act(async (etag) => api.resolveCase(id, etag, { resolution_code: "answered", resolution_summary: "已回覆客戶並確認處理完畢。", customer_notice_evidence_id: await attachSyntheticEvidence(fetcher, `resolution notice ${id}`) }, idempotencyKey("resolve_service_case")));
-  const draft = () => act((etag) => api.draftResponse(id, etag, { knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional", model_policy_version: "local-drafting-v1" }, idempotencyKey("draft_service_response")));
+  const act = async (operation: string, run: (etag: string, key: string) => Promise<unknown>) => {
+    if (state.kind !== "ready" || state.value.case.id !== id || actionInFlight.current) return;
+    actionInFlight.current = true;
+    try {
+      await run(etagOf(state.value.case), idempotencyKey(operation));
+      refreshCase();
+    } catch (failure) {
+      if (failure instanceof M13ApiError && failure.problem.status === 412) {
+        setState(m13Failed<CaseDetailModel>(failure, state.value));
+      } else setError(describe(failure));
+    } finally {
+      actionInFlight.current = false;
+    }
+  };
+  const escalate = () => act("escalate_service_case", async (etag, key) => api.escalateCase(id, etag, {
+    target_queue: "service_supervisor", reason_code: "needs_supervisor", due_at: addDays(1),
+    minimum_necessary_context_asset_id: await attachSyntheticEvidence(fetcher, `escalation context ${id}`),
+  }, key));
+  const draft = () => act("draft_service_response", (etag, key) => api.draftResponse(id, etag, {
+    knowledge_version: "kb-2026.11", approved_source_refs: [], intent: "status", requested_tone: "professional",
+    model_policy_version: "local-drafting-v1",
+  }, key));
   const panel: M13View<AppealRefundModel> = state.kind === "ready" ? {
     kind: "ready", value: {
       case: state.value.case,
@@ -349,9 +366,9 @@ export function SupportCaseScreen({ path, template, fetcher }: ScreenProps) {
   } : { kind: "loading" };
   return <><ActionError error={error} /><CaseDetail
     state={state}
-    onReload={reload}
+    fetcher={fetcher}
+    onReload={refreshCase}
     onEscalate={escalate}
-    onResolve={resolve}
     onDraftResponse={draft}
     interactionPageNumber={interactionPagination.pageNumber}
     responsePageNumber={responsePagination.pageNumber}

@@ -9,6 +9,7 @@ from typing import Any
 from modules.service_cases.domain import (
     AuditEvent,
     ConflictError,
+    DependencyUnavailableError,
     InboxReceipt,
     SlaEvent,
     ValidationError,
@@ -16,6 +17,7 @@ from modules.service_cases.domain import (
     new_id,
     utc_now,
 )
+from modules.service_cases.ports import RefundOutcomePort, verified_refund
 from modules.service_cases.repository import InMemoryRepository, StoreState
 
 
@@ -43,8 +45,9 @@ class ConsumeResult:
 
 
 class M13EventConsumer:
-    def __init__(self, repository: InMemoryRepository) -> None:
+    def __init__(self, repository: InMemoryRepository, refund_outcomes: RefundOutcomePort | None = None) -> None:
         self.repository = repository
+        self.refund_outcomes = refund_outcomes
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
@@ -78,6 +81,9 @@ class M13EventConsumer:
                 return ConsumeResult("applied", "stale_sequence_ignored")
 
             result_code = self._apply(state, envelope)
+            if result_code == "refund_verification_pending":
+                state.inbox[key] = self._receipt(envelope, "retry", result_code, None)
+                return ConsumeResult("retry", result_code)
             applied_at = utc_now()
             state.inbox[key] = self._receipt(envelope, "applied", result_code, applied_at)
             state.audit_events.append(
@@ -146,14 +152,28 @@ class M13EventConsumer:
             return f"maintenance_owner_projected:{changed}"
 
         if event_type == "finance.refund_confirmed":
-            changed = 0
+            refund_id = payload["refund_id"]
+            if not refund_id or envelope["aggregate_id"] != refund_id:
+                raise ValidationError("refund event identity mismatch", code="event_schema_invalid")
+            pending = False
             for (tenant, _), case in state.cases.items():
-                if tenant == tenant_id and case.contract_id == payload["contract_id"]:
-                    case.linked_refund_id = payload["refund_id"]
-                    case.version += 1
-                    case.updated_at = utc_now()
-                    changed += 1
-            return f"refund_link_confirmed:{changed}"
+                if (tenant != tenant_id or case.contract_id != payload["contract_id"]
+                        or case.payment_id != payload["original_payment_id"]
+                        or case.linked_refund_id is not None or case.status in {"resolved", "closed"}):
+                    continue
+                try:
+                    status = verified_refund(self.refund_outcomes, case, refund_id)
+                except (ConflictError, DependencyUnavailableError):
+                    pending = True
+                    continue
+                if status == "rejected":
+                    pending = True
+                    continue
+                case.linked_refund_id = refund_id
+                case.version += 1
+                case.updated_at = utc_now()
+                return "refund_link_confirmed:1"
+            return "refund_verification_pending" if pending else "refund_link_confirmed:0"
 
         raise ValidationError("event type is not consumed by M13", code="unsupported_event_type")
 

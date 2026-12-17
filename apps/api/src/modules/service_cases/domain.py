@@ -165,6 +165,7 @@ class ServiceCase:
     opening_actor_id: str | None = None
     handoff_actor_id: str | None = None
     handoff_credential_ref: str | None = None
+    round_id: str | None = None
     prior_assignees: set[str] = field(default_factory=set)
 
     @property
@@ -219,6 +220,7 @@ class CaseInteraction:
     external_message_id: str | None = None
     recording_consent_ref: str | None = None
     ai_draft: bool = False
+    round_id: str | None = None
 
     def to_api(self, allowed_actions: list[str]) -> dict[str, Any]:
         return {
@@ -359,6 +361,7 @@ class ResponseDispatch:
     sent_at: datetime | None = None
     delivered_at: datetime | None = None
     read_at: datetime | None = None
+    round_id: str | None = None
     outbound_interaction_id: str | None = None
     attempt_count: int = 0
     lease_owner: str | None = None
@@ -446,6 +449,7 @@ class ResponseReceipt:
     received_at: datetime
     provider_receipt_asset_id: str
     payload_sha256: str
+    matched_attempt_id: str | None = None
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
@@ -477,6 +481,10 @@ class SlaEvent:
     occurred_at: datetime
     actor_id: str
     reason_code: str
+    target_queue: str | None = None
+    round_id: str | None = None
+    note: str | None = None
+    evidence_asset_ids: list[str] = field(default_factory=list)
     version: int = 1
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)

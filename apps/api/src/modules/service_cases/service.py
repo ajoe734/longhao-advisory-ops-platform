@@ -17,6 +17,7 @@ from .domain import (
     CaseInteraction,
     CaseResolution,
     ConflictError,
+    DependencyUnavailableError,
     DISPATCH_CHANNELS,
     DomainError,
     ESCALATION_QUEUES,
@@ -49,7 +50,10 @@ from .fulfillment import (
     ServiceEvidencePort, ServiceQualificationPort,
 )
 from .automation import DraftingAssistantPort
-from .ports import ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, SuppressionRequestPort
+from .ports import (
+    ChannelBindingPort, IntegrationKeyPort, KnowledgeBasePort, ObjectAssetPort, RefundOutcomePort, SuppressionRequestPort,
+    TechnicalResultPort, ContactEvidencePort, verified_refund,
+)
 from .repository import InMemoryRepository, StoreState
 
 
@@ -86,11 +90,20 @@ _CUSTOMER_VISIBLE_DISPATCH_STATES = {"sent", "delivered"}
 
 
 @dataclass(frozen=True)
+class Notice:
+    asset_id: str
+    state: str
+    occurred_at: datetime
+
+
+@dataclass(frozen=True)
 class ServiceResponse:
     data: dict[str, Any]
     status: int = 200
     etag: str | None = None
     idempotency_replayed: bool = False
+    closure_block: str | None = None
+    notice: Notice | None = None
 
 
 @dataclass
@@ -128,6 +141,11 @@ class ServiceCaseService:
         *,
         qualifications: ServiceQualificationPort | None = None,
         service_evidence: ServiceEvidencePort | None = None,
+        refund_outcomes: RefundOutcomePort | None = None,
+        technical_results: TechnicalResultPort | None = None,
+        contact_evidence: ContactEvidencePort | None = None,
+        no_response_after: timedelta | None = None,
+        non_refund_reasons: frozenset[str] = frozenset({"invoice_copy_only"}),
         clock: Callable[[], datetime] = utc_now,
         environment: str = "test",
     ) -> None:
@@ -135,7 +153,7 @@ class ServiceCaseService:
             getattr(adapter, "is_fake", False)
             for adapter in (
                 repository, object_assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys,
-                qualifications, service_evidence,
+                qualifications, service_evidence, refund_outcomes, technical_results, contact_evidence,
             )
         ):
             raise RuntimeError("fake M13 adapters are forbidden in production")
@@ -148,6 +166,13 @@ class ServiceCaseService:
         self.integration_keys = integration_keys
         self.qualifications = qualifications
         self.service_evidence = service_evidence
+        self.refund_outcomes = refund_outcomes
+        self.technical_results = technical_results
+        self.contact_evidence = contact_evidence
+        if no_response_after is not None and no_response_after < timedelta(0):
+            raise ValueError("negative observation window")
+        self.no_response_after = no_response_after
+        self.non_refund_reasons = non_refund_reasons
         self._clock = clock
 
     # ---- case commands ---------------------------------------------------
@@ -267,7 +292,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "customer_id": customer_id, "category": category, "priority": priority},
                 now=now,
             )
-            return self._case_outcome(case, context, 201)
+            return self._case_outcome(case, context, 201, state)
 
         return self._run_command(context, "create_service_case", idempotency_key, body, correlation_id, mutate)
 
@@ -310,7 +335,7 @@ class ServiceCaseService:
             page = matches[offset:offset + limit]
             next_cursor = str(offset + limit) if offset + limit < len(matches) else None
             value = {
-                "items": [case.to_api(self._case_actions(case, context)) for case in page],
+                "items": [case.to_api(self._case_actions(case, context, state)) for case in page],
                 "next_cursor": next_cursor,
                 "as_of": wire_time(as_of),
                 "total_estimate": len(matches),
@@ -326,24 +351,24 @@ class ServiceCaseService:
         self._authorize_case_staff_principal(context)
         correlation_id = self._correlation(correlation_id)
 
-        def query(state: StoreState) -> _Outcome:
+        def query(state: StoreState) -> ServiceResponse:
             case = self._stored_case(state, context.tenant_id, case_id)
             if not self._can_read_case_as_staff(context, case):
                 raise NotFoundError("resource was not found")
             self._audit(state, context, "get_service_case", "service_case", case.id, case.version, correlation_id, "succeeded")
-            outcome = self._case_outcome(case, context, 200)
+            block, notice = self._closure_state(state, case, context)
+            value = case.to_api(self._case_actions(case, context, state, (block, notice)))
             capability = self._required_qualification(case)
             if self._is_assigned_specialist(context, case):
-                outcome.value["handoff_context_asset_id"] = case.escalation_evidence_asset_id
+                value["handoff_context_asset_id"] = case.escalation_evidence_asset_id
             if capability and self._authorized(context, _SERVICE_STAFF) and case.status not in {"resolved", "closed"}:
-                outcome.value["eligible_handlers"] = [
+                value["eligible_handlers"] = [
                     {"actor_id": handler.actor_id, "label": handler.label}
                     for handler in self._qualified_options(case, capability, state, initiating_actor=context.actor_id)
                 ]
-            return outcome
+            return ServiceResponse(value, 200, self._etag(case.version), closure_block=block, notice=notice)
 
-        outcome = self.repository.atomic(query)
-        return ServiceResponse(outcome.value, outcome.status, self._etag(outcome.aggregate_version))
+        return self.repository.atomic(query)
 
     def list_case_interactions(
         self,
@@ -684,7 +709,7 @@ class ServiceCaseService:
                 created_at=now, updated_at=now, channel=channel, direction=direction,
                 occurred_at=occurred_at, recorded_by=context.actor_id, content_asset_id=content_asset_id,
                 summary=summary, publication_reference_ids=references, recording_consent_ref=consent_ref,
-                external_message_id=external_message_id,
+                external_message_id=external_message_id, round_id=case.round_id,
             )
             state.interactions[(context.tenant_id, interaction.id)] = interaction
             if message_key:
@@ -734,7 +759,7 @@ class ServiceCaseService:
                 case.status = "assigned"
             case.version += 1
             case.updated_at = now
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "assign_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -757,7 +782,7 @@ class ServiceCaseService:
         if target_queue not in ESCALATION_QUEUES:
             raise ValidationError("target_queue is not supported", field_name="target_queue")
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         due_at = self._parse_time(body["due_at"], "due_at")
         context_asset_id = require_uuid(body["minimum_necessary_context_asset_id"], "minimum_necessary_context_asset_id")
@@ -791,7 +816,8 @@ class ServiceCaseService:
             sla_event_id = new_id()
             state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="escalated",
-                occurred_at=now, actor_id=context.actor_id, reason_code=target_queue,
+                occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
+                target_queue=target_queue, round_id=case.round_id,
             )
             if case.category == "complaint" and target_queue in {"service_supervisor", "compliance"} and case.customer_id:
                 job_id = new_id()
@@ -806,7 +832,7 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "target_queue": target_queue, "due_at": wire_time(due_at)},
                 now=now,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
         return self._run_command(context, "escalate_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
 
@@ -906,40 +932,58 @@ class ServiceCaseService:
         self._body(body, {"resolution_code", "resolution_summary", "customer_notice_evidence_id", "linked_refund_id", "follow_up_due_at"},
                    {"resolution_code", "resolution_summary", "customer_notice_evidence_id"})
         resolution_code = body["resolution_code"]
-        if not isinstance(resolution_code, str) or not 1 <= len(resolution_code) <= 80:
+        if not isinstance(resolution_code, str) or not resolution_code.strip() or len(resolution_code) > 80:
             raise ValidationError("resolution_code must be 1 to 80 characters", field_name="resolution_code")
+        resolution_code = resolution_code.strip()
         resolution_summary = body["resolution_summary"]
-        if not isinstance(resolution_summary, str) or not 1 <= len(resolution_summary) <= 4000:
-            raise ValidationError("resolution_summary must be 1 to 4000 characters", field_name="resolution_summary")
         notice_evidence_id = require_uuid(body["customer_notice_evidence_id"], "customer_notice_evidence_id")
-        if not self.object_assets.exists(context.tenant_id, notice_evidence_id):
-            raise ValidationError("customer_notice_evidence_id does not exist", code="evidence_not_found", field_name="customer_notice_evidence_id")
         linked_refund_id = require_uuid(body["linked_refund_id"], "linked_refund_id") if body.get("linked_refund_id") else None
         follow_up_due_at = self._parse_time(body["follow_up_due_at"], "follow_up_due_at") if body.get("follow_up_due_at") else None
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
-        def mutate(state: StoreState) -> _Outcome:
+        def authorize(state: StoreState) -> None:
             case = self._stored_case(state, context.tenant_id, case_id)
             if not self._can_resolve_case(context, case):
                 raise ForbiddenError("case requires its assigned specialist or authorized service agent", code="case_resolution_not_authorized")
+            if expected_version is None:
+                raise PreconditionRequiredError("If-Match is required")
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
+            if not isinstance(resolution_summary, str) or not resolution_summary.strip() or len(resolution_summary) > 4000:
+                raise ValidationError("resolution_summary must be 1 to 4000 characters", field_name="resolution_summary")
+            if not self.object_assets.exists(context.tenant_id, notice_evidence_id):
+                raise ValidationError("customer_notice_evidence_id does not exist", code="evidence_not_found", field_name="customer_notice_evidence_id")
             if case.status == "closed":
                 raise ConflictError("closed cases must be reopened before resolving again", code="case_closed")
             if case.status == "resolved":
                 raise ConflictError("case is already resolved", code="case_already_resolved")
+            refund_status = self._refund_result(state, case, linked_refund_id)
+            technical_block = self._unknown_technical_result_block(state, case)
+            if technical_block is not None:
+                raise technical_block
+            notices = self._case_notices(state, case)
+            notice = next((row for row in notices if row.asset_id == notice_evidence_id), None)
+            self._validate_claim(state, case, resolution_code, refund_status, notice, now)
+            if notice is None:
+                if notice_evidence_id in self._used_notices(state, case):
+                    raise ConflictError("previous round notice", code="customer_notice_stale")
+                raise ConflictError("no verified current notice", code="customer_notice_mismatch")
+            effective_refund_id = linked_refund_id or case.linked_refund_id
             resolution = CaseResolution(
                 id=new_id(), tenant_id=context.tenant_id, case_id=case_id, resolution_code=resolution_code,
-                resolution_summary=resolution_summary, customer_notice_evidence_id=notice_evidence_id,
-                resolved_by=context.actor_id, resolved_at=now, linked_refund_id=linked_refund_id,
+                resolution_summary=resolution_summary.strip(), customer_notice_evidence_id=notice_evidence_id,
+                resolved_by=context.actor_id, resolved_at=now, linked_refund_id=effective_refund_id,
                 follow_up_due_at=follow_up_due_at,
             )
             state.case_resolutions[(context.tenant_id, resolution.id)] = resolution
             case.status = "resolved"
             case.resolved_at = now
             case.resolution_code = resolution_code
-            if linked_refund_id:
-                case.linked_refund_id = linked_refund_id
+            if effective_refund_id:
+                case.linked_refund_id = effective_refund_id
             case.version += 1
             case.updated_at = now
             breached = bool(case.resolution_due_at and now > case.resolution_due_at)
@@ -956,9 +1000,9 @@ class ServiceCaseService:
                 payload={"case_id": case_id, "customer_id": case.customer_id, "resolution_record_id": resolution.id},
                 now=now,
             )
-            return self._case_outcome(case, context, 200)
+            return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "resolve_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
 
     def reopen_service_case(
         self,
@@ -973,7 +1017,7 @@ class ServiceCaseService:
         case_id = require_uuid(case_id, "case_id")
         self._body(body, {"reason_code", "note", "evidence_asset_ids"}, {"reason_code"})
         reason_code = body["reason_code"]
-        if not isinstance(reason_code, str) or not 1 <= len(reason_code) <= 80:
+        if not isinstance(reason_code, str) or not reason_code.strip() or len(reason_code) > 80:
             raise ValidationError("reason_code must be 1 to 80 characters", field_name="reason_code")
         note = body.get("note")
         if note is not None and (not isinstance(note, str) or len(note) > 4000):
@@ -982,16 +1026,21 @@ class ServiceCaseService:
         if not isinstance(evidence_ids, list) or len(evidence_ids) > 30:
             raise ValidationError("evidence_asset_ids must contain at most 30 items", field_name="evidence_asset_ids")
         evidence_ids = [require_uuid(value, "evidence_asset_ids") for value in evidence_ids]
-        for asset_id in evidence_ids:
-            if not self.object_assets.exists(context.tenant_id, asset_id):
-                raise ValidationError("evidence_asset_ids references an asset that does not exist", code="evidence_not_found", field_name="evidence_asset_ids")
         correlation_id = self._correlation(correlation_id)
         now = self._clock()
 
-        def mutate(state: StoreState) -> _Outcome:
+        def authorize(state: StoreState) -> None:
             case = self._stored_case(state, context.tenant_id, case_id)
             self._authorize_case_actor(context, case, _SERVICE_AGENT)
+            if expected_version is None:
+                raise PreconditionRequiredError("If-Match is required")
+
+        def mutate(state: StoreState) -> _Outcome:
+            case = self._stored_case(state, context.tenant_id, case_id)
             self._cas(case.version, expected_version)
+            for asset_id in evidence_ids:
+                if not self.object_assets.exists(context.tenant_id, asset_id):
+                    raise ValidationError("evidence_asset_ids references an asset that does not exist", code="evidence_not_found", field_name="evidence_asset_ids")
             if case.status not in {"resolved", "closed"}:
                 raise ConflictError("only resolved or closed cases can be reopened", code="case_not_resolved_or_closed")
             case.status = "reopened"
@@ -1001,10 +1050,12 @@ class ServiceCaseService:
             state.sla_events[(context.tenant_id, sla_event_id)] = SlaEvent(
                 id=sla_event_id, tenant_id=context.tenant_id, case_id=case_id, action="reopened",
                 occurred_at=now, actor_id=context.actor_id, reason_code=reason_code,
+                note=note, evidence_asset_ids=evidence_ids, round_id=sla_event_id,
             )
-            return self._case_outcome(case, context, 200)
+            case.round_id = sla_event_id
+            return self._case_outcome(case, context, 200, state)
 
-        return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate)
+        return self._run_command(context, "reopen_service_case", idempotency_key, {"case_id": case_id, **body}, correlation_id, mutate, authorize=authorize)
 
     # ---- response draft / dispatch commands ------------------------------
 
@@ -1197,6 +1248,7 @@ class ServiceCaseService:
                 content_sha256=sha, channel_binding_id=channel_binding_id, channel=channel,
                 approval_id=approval_id, approval_mode=approval_mode, idempotency_key=idempotency_key,
                 requested_by=context.actor_id, valid_until=valid_until, publication_reference_ids=references,
+                round_id=case.round_id,
             )
             state.response_dispatches[(context.tenant_id, dispatch.id)] = dispatch
             case.version += 1
@@ -1277,6 +1329,7 @@ class ServiceCaseService:
         payload_sha256 = canonical_hash({
             "event_id": event_id, "response_id": response_id, "provider_message_ref": provider_message_ref,
             "provider_status": provider_status, "provider_occurred_at": wire_time(provider_occurred_at),
+            "provider_receipt_asset_id": receipt_asset_id,
         })
 
         def mutate(state: StoreState) -> tuple[dict[str, Any], int]:
@@ -1305,7 +1358,19 @@ class ServiceCaseService:
                 payload_sha256=payload_sha256,
             )
             state.response_receipts[(context.tenant_id, receipt.id)] = receipt
+            # Keep quarantined receipts immutable. A future attempt cannot validate them retroactively.
+            attempt = next((
+                row for (tenant, _), row in state.response_attempts.items()
+                if tenant == context.tenant_id and row.response_id == response_id
+                and row.provider_request_id == provider_message_ref and row.outcome in {"accepted", "unknown"}
+            ), None)
+            if (attempt is None or provider_occurred_at < dispatch.created_at or provider_occurred_at > now
+                    or (dispatch.provider_message_ref and dispatch.provider_message_ref != provider_message_ref)):
+                self._audit(state, context, "receive_service_response_receipt", "service_response_receipt", receipt.id, None, correlation_id, "quarantined")
+                return self._callback_receipt(receipt.id, event_id, "quarantined", now, correlation_id), 202
+            receipt.matched_attempt_id = attempt.id
             self._apply_receipt(dispatch, provider_status, provider_occurred_at)
+            dispatch.last_error_code = None
             dispatch.version += 1
             dispatch.updated_at = now
             self._emit(
@@ -1331,6 +1396,7 @@ class ServiceCaseService:
         request: dict[str, Any],
         correlation_id: str,
         mutate: Callable[[StoreState], _Outcome],
+        *, authorize: Callable[[StoreState], None] | None = None,
     ) -> ServiceResponse:
         if not _KEY_RE.fullmatch(key):
             raise ValidationError("Idempotency-Key must match the published contract", field_name="Idempotency-Key")
@@ -1338,11 +1404,13 @@ class ServiceCaseService:
         receipt_key = (context.tenant_id, context.actor_id, operation, key)
 
         def transaction(state: StoreState) -> tuple[_Outcome, bool]:
+            if authorize is not None:
+                authorize(state)
             receipt = state.idempotency.get(receipt_key)
             if receipt:
                 if receipt.request_sha256 != fingerprint:
                     raise ConflictError("Idempotency-Key was already used with a different payload", code="idempotency_conflict")
-                return _Outcome(receipt.response_value, receipt.response_status, "replay", None, None, receipt.error), True
+                return _Outcome(receipt.response_value, receipt.response_status, "replay", None, receipt.response_value.get("version"), receipt.error), True
             outcome = mutate(state)
             self._audit(
                 state, context, operation, outcome.aggregate_type, outcome.aggregate_id, outcome.aggregate_version,
@@ -1522,6 +1590,145 @@ class ServiceCaseService:
             return self._is_assigned_specialist(context, case)
         return self._authorized(context, _SERVICE_AGENT)
 
+    def _refund_result(
+        self, state: StoreState, case: ServiceCase, candidate_refund_id: str | None = None,
+    ) -> str | None:
+        refund_id = candidate_refund_id or case.linked_refund_id
+        if refund_id:
+            return verified_refund(self.refund_outcomes, case, refund_id)
+        if case.category == "refund" or any(
+            event.round_id == case.round_id and event.reason_code not in self.non_refund_reasons
+            for event in self._handoffs(state, case, "finance")
+        ):
+            raise ConflictError("original refund not yet confirmed", code="refund_outcome_pending")
+        return None
+
+    def _closure_state(
+        self, state: StoreState, case: ServiceCase, context: ActorContext,
+    ) -> tuple[str | None, Notice | None]:
+        if case.status in {"resolved", "closed"} or not self._can_resolve_case(context, case):
+            return None, None
+        try:
+            self._refund_result(state, case)
+        except DomainError as error:
+            return error.code if error.code.startswith("refund_") else "refund_outcome_pending", None
+        pending = self._unknown_technical_result_block(state, case)
+        if pending:
+            return pending.code, None
+        notices = self._case_notices(state, case)
+        return (None, notices[0]) if notices else ("notice_required", None)
+
+    @staticmethod
+    def _handoffs(state: StoreState, case: ServiceCase, queue: str) -> list[SlaEvent]:
+        # Before target_queue was stored separately, reason_code carried the queue.
+        return [
+            event for (tenant, _), event in state.sla_events.items()
+            if tenant == case.tenant_id and event.case_id == case.id and event.action == "escalated"
+            and (event.target_queue or event.reason_code) == queue
+        ]
+
+    def _unknown_technical_result_block(self, state: StoreState, case: ServiceCase) -> DomainError | None:
+        dispatches = self._case_response_dispatches(state, case.tenant_id, case.id)
+        if any(row.status == "unknown" or row.last_error_code == "provider_unknown" for row in dispatches):
+            return ConflictError("confirm the original response outcome", code="response_outcome_unknown")
+        technical = self._handoffs(state, case, "technical")
+        obligations = [event.id for event in technical if event.round_id == case.round_id]
+        # A recurrence goes back to the technical owner even when the original
+        # category was access. The prior repair cannot confirm the new round.
+        if not obligations and (case.category == "technical" or technical):
+            obligations = [case.round_id or case.id]
+        for obligation_id in obligations:
+            try:
+                result = self.technical_results and self.technical_results.status(
+                    case.tenant_id, case.id, obligation_id,
+                )
+            except (OSError, DependencyUnavailableError):
+                result = None
+            if result != "completed":
+                return ConflictError("technical repair not yet confirmed", code="technical_result_pending")
+        return None
+
+    def _contact_result(self, interaction: CaseInteraction) -> str | None:
+        if self.contact_evidence is None:
+            return None
+        try:
+            return self.contact_evidence.result(
+                interaction.tenant_id, interaction.case_id, interaction.id, interaction.content_asset_id,
+            )
+        except (DependencyUnavailableError, OSError):
+            return None
+
+    @staticmethod
+    def _used_notices(state: StoreState, case: ServiceCase) -> set[str]:
+        return {
+            row.customer_notice_evidence_id for (tenant, _), row in state.case_resolutions.items()
+            if tenant == case.tenant_id and row.case_id == case.id
+        }
+
+    def _case_notices(self, state: StoreState, case: ServiceCase) -> list[Notice]:
+        """Only matched channel receipts or independently verified offline contacts."""
+        used = self._used_notices(state, case)
+        notices = []
+        now = self._clock()
+        start = state.sla_events[case.tenant_id, case.round_id].occurred_at if case.round_id else case.created_at
+        for (tenant, _), row in state.interactions.items():
+            if tenant != case.tenant_id or row.case_id != case.id or row.direction != "outbound":
+                continue
+            if row.round_id != case.round_id:
+                used.add(row.content_asset_id)
+            elif (row.channel in {"phone", "onsite"} and row.recording_consent_ref and not row.ai_draft
+                  and start <= row.occurred_at <= now and self._contact_result(row) == "notified"):
+                notices.append(Notice(row.content_asset_id, "offline", row.occurred_at))
+        for (tenant, _), receipt in state.response_receipts.items():
+            if tenant != case.tenant_id or not receipt.matched_attempt_id:
+                continue
+            dispatch = state.response_dispatches.get((tenant, receipt.response_id))
+            if not dispatch or dispatch.case_id != case.id or dispatch.customer_id != case.customer_id:
+                continue
+            if dispatch.round_id != case.round_id:
+                used.add(receipt.provider_receipt_asset_id)
+                continue
+            if not dispatch.created_at <= receipt.provider_occurred_at <= now:
+                continue
+            if dispatch.status not in {"sent", "delivered"} or receipt.provider_status not in {"sent", "delivered", "read"}:
+                continue
+            notices.append(Notice(receipt.provider_receipt_asset_id, receipt.provider_status, receipt.provider_occurred_at))
+        return sorted(
+            (row for row in notices if row.asset_id not in used and self.object_assets.exists(case.tenant_id, row.asset_id)),
+            key=lambda row: (row.occurred_at, row.state in {"delivered", "read"}), reverse=True,
+        )
+
+    def _validate_claim(
+        self, state: StoreState, case: ServiceCase, code: str, refund_status: str | None,
+        notice: Notice | None, now: datetime,
+    ) -> None:
+        if (code == "refund_rejected") != (refund_status == "rejected"):
+            raise ValidationError("refund rejection does not match finance", code="refund_rejected_unsupported",
+                                  field_name="resolution_code")
+        if code not in {"customer_no_response", "customer_rejected", "withdrawn"}:
+            return
+        replies = [
+            row for (tenant, _), row in state.interactions.items()
+            if tenant == case.tenant_id and row.case_id == case.id and row.round_id == case.round_id
+            and row.direction == "inbound"
+        ]
+        if code == "customer_no_response":
+            if (notice is None or notice.state not in {"delivered", "read"} or self.no_response_after is None
+                    or now - notice.occurred_at < self.no_response_after
+                    or any(row.occurred_at >= notice.occurred_at for row in replies)):
+                raise ValidationError("delivery and unanswered observation window required",
+                                      code="customer_no_response_unsupported", field_name="resolution_code")
+            return
+        latest = max((row.occurred_at for row in replies), default=None)
+        if (latest is None or latest > now or any(
+            self._contact_result(row) != code for row in replies if row.occurred_at == latest
+        )):
+            raise ValidationError("explicit customer decision required", code=f"{code}_unsupported",
+                                  field_name="resolution_code")
+
+    @staticmethod
+    def _case_response_dispatches(state: StoreState, tenant_id: str, case_id: str) -> list[ResponseDispatch]:
+        return [row for (tenant, _), row in state.response_dispatches.items() if tenant == tenant_id and row.case_id == case_id]
 
     @staticmethod
     def _page_offset(cursor: str | None, limit: int) -> int:
@@ -1657,7 +1864,10 @@ class ServiceCaseService:
             "correlation_id": correlation_id,
         }
 
-    def _case_actions(self, case: ServiceCase, context: ActorContext) -> list[str]:
+    def _case_actions(
+        self, case: ServiceCase, context: ActorContext, state: StoreState,
+        closure: tuple[str | None, Notice | None] | None = None,
+    ) -> list[str]:
         actions: list[str] = []
         is_owner_customer = context.principal_type == "customer" and context.customer_id == case.customer_id and case.customer_id is not None
         if is_owner_customer:
@@ -1665,7 +1875,8 @@ class ServiceCaseService:
         if self._authorized(context, _SERVICE_AGENT):
             if case.status not in {"resolved", "closed"}:
                 actions.extend(["add_case_interaction", "escalate_service_case", "draft_service_response"])
-        if case.status not in {"resolved", "closed"} and self._can_resolve_case(context, case):
+        _, notice = closure or self._closure_state(state, case, context)
+        if notice is not None:
             actions.append("resolve_service_case")
         if self._can_record_fulfillment(context, case):
             actions.append("record_service_fulfillment")
@@ -1693,8 +1904,8 @@ class ServiceCaseService:
     def _dispatch_actions(self, dispatch: ResponseDispatch, context: ActorContext) -> list[str]:
         return []
 
-    def _case_outcome(self, case: ServiceCase, context: ActorContext, status: int) -> _Outcome:
-        return _Outcome(case.to_api(self._case_actions(case, context)), status, "service_case", case.id, case.version)
+    def _case_outcome(self, case: ServiceCase, context: ActorContext, status: int, state: StoreState) -> _Outcome:
+        return _Outcome(case.to_api(self._case_actions(case, context, state)), status, "service_case", case.id, case.version)
 
     def _audit(
         self,

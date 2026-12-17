@@ -15,13 +15,15 @@ sys.path.insert(0, str(ROOT / "apps" / "api" / "src"))
 sys.path.insert(0, str(ROOT))
 
 from modules.service_cases.automation import LocalDraftingAssistant
-from modules.service_cases.domain import ActorContext
+from modules.service_cases.domain import ActorContext, wire_time
 from modules.service_cases.ports import (
     FakeChannelBindings,
     FakeIntegrationKeys,
     FakeKnowledgeBase,
     FakeObjectAssetStore,
     FakeSuppressionRequests,
+    FakeTechnicalResults,
+    FakeContactEvidence,
 )
 from modules.service_cases.repository import InMemoryRepository
 from modules.service_cases.service import ServiceCaseService
@@ -76,12 +78,15 @@ def m13():
     channel_bindings = FakeChannelBindings()
     channel_bindings.add(TENANT, CHANNEL_BINDING, CUSTOMER_ID, "email")
     suppression = FakeSuppressionRequests()
+    technical = FakeTechnicalResults()
+    contacts = FakeContactEvidence()
     assistant = LocalDraftingAssistant()
     integration_keys = FakeIntegrationKeys()
     integration_keys.add(TENANT, WEBHOOK_PROVIDER, WEBHOOK_SECRET)
     clock = FixedClock()
     service = ServiceCaseService(
         repository, assets, knowledge_base, channel_bindings, suppression, assistant, integration_keys, clock=clock,
+        technical_results=technical, contact_evidence=contacts, no_response_after=timedelta(0),
     )
     return {
         "service": service,
@@ -149,6 +154,21 @@ def receive_receipt(
         context, body, provider=provider, idempotency_key=idempotency_key,
         webhook_timestamp=ts, webhook_nonce=nc, signature=sig, raw_body=raw_body,
     )
+
+
+def log_outbound_notice(
+    m13, agent, case_id: str, version: int, key_prefix: str,
+    summary: str = "已回覆客戶，告知處置結果", asset: str = NOTICE_EVIDENCE,
+) -> int:
+    """Log a consented call and separately attest it in the synthetic contact provider."""
+    interaction = m13["service"].add_case_interaction(
+        agent, case_id, {
+            "channel": "phone", "direction": "outbound", "occurred_at": wire_time(m13["clock"]()),
+            "content_asset_id": asset, "summary": summary, "recording_consent_evidence_id": CONSENT_EVIDENCE,
+        }, expected_version=version, idempotency_key=f"{key_prefix}-notice-001",
+    ).data
+    m13["service"].contact_evidence.attest(TENANT, case_id, interaction["id"], asset, "notified")
+    return version + 1
 
 
 def customer_context(customer_id: str = CUSTOMER_ID, actor_id: str = CUSTOMER_ID) -> ActorContext:

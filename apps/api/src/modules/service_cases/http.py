@@ -7,7 +7,7 @@ import json
 from time import perf_counter
 from typing import Any, Callable
 
-from .domain import ActorContext, DomainError, UnauthorizedError, ValidationError, new_id
+from .domain import ActorContext, DomainError, UnauthorizedError, ValidationError, new_id, wire_time
 from .service import ServiceCaseService, ServiceResponse
 from .telemetry import M13Telemetry
 
@@ -65,6 +65,14 @@ class M13Controller:
             response_headers = {"X-Correlation-Id": correlation_id}
             if response.etag:
                 response_headers["ETag"] = response.etag
+            if operation_id == "get_service_case":
+                response_headers["Cache-Control"] = "private, no-store"
+                if response.closure_block:
+                    response_headers["X-Service-Closure-Block"] = response.closure_block
+                if response.notice:
+                    response_headers["X-Service-Notice-Id"] = response.notice.asset_id
+                    response_headers["X-Service-Notice-State"] = response.notice.state
+                    response_headers["X-Service-Notice-At"] = wire_time(response.notice.occurred_at)
             if operation_id in _IDEMPOTENT_OPERATIONS:
                 response_headers["Idempotency-Replayed"] = str(response.idempotency_replayed).lower()
             result = ApiResponse(response.status, response.data, response_headers)
