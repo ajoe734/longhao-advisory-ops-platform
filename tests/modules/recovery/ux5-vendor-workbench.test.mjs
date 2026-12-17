@@ -514,6 +514,7 @@ test("lost exit receipt survives navigation, exact replay cannot repeat a lookup
     r => { r.data.engagement_id = crypto.randomUUID(); },
     r => { r.data.action = "begin_exit"; },
     r => { r.data.status = "approved"; },
+    r => { r.data.status = "exiting"; }, // legal for the action, contradicts the same-version GET
   ]) {
     ui.transport.after = (request, r) => { if (request.method === "POST") corrupt(r); return r; };
     await ui.click("以原鍵核對操作回執");
@@ -526,7 +527,7 @@ test("lost exit receipt survives navigation, exact replay cannot repeat a lookup
   ui.transport.after = (_, r) => r;
   await ui.click("以原鍵核對操作回執");
   await ui.detail("退出完成");
-  assert.equal(ui.posts.length, 6);
+  assert.equal(ui.posts.length, 7);
   for (const r of ui.posts.slice(1)) assert.deepEqual(r, ui.posts[0]);
   assert.deepEqual(await fixture(), committed);
   assert.equal(ui.find("[data-state=unknown]"), null);
@@ -623,3 +624,57 @@ for (const late of ["GET", "eligible", "POST"]) {
     assert.ok(ui.requests.every(r => r.actor === "owner"));
   });
 }
+
+test("official event catalog rolls back the command and never enters receipt recovery", async t => {
+  const ui = await scenario(t, "official");
+  await ui.query();
+  await ui.click("送審供應商方案");
+  await ui.alert("事件契約尚未登錄");
+  assert.equal(ui.replies.at(-1).status, 500);
+  assert.equal(ui.find("[data-state=unknown]"), null);
+  assert.deepEqual(await fixture(), { version: 0, events: 0, audits: 0, lookups: [], receipts: 0, external: [] });
+});
+
+test("412 plus a stale identical GET cannot clear the conflict or re-enable submission", async t => {
+  const ui = await scenario(t);
+  await ui.query();
+  await ui.detail("尚未送審");
+  const stale = ui.replies[0];
+  await fixture({ drift: true });
+  ui.transport.after = (r, response) => r.method === "GET" ? stale : response;
+  await ui.click("送審供應商方案");
+  await ui.click("比較差異");
+  await until(() => ui.text().includes("原操作 · 送審"));
+  assert.equal(!!ui.button("確認目前版本"), false);
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.button("送審供應商方案"), undefined);
+});
+
+test("renewal exit verifies both historical revisions and only checks the remaining access items", async t => {
+  const ui = await scenario(t, "approved");
+  await fixture({ drift: true });
+  await ui.query();
+  await ui.click("送審供應商方案");
+  await ui.detail("待異人核定");
+  await ui.switchTo("checker");
+  await ui.query();
+  await ui.click("核定本版方案");
+  await ui.detail("已核定 · v4");
+  await ui.switchTo("owner");
+  await ui.query();
+  await ui.click("查核本版取用資格");
+  await ui.click("啟動退出查證");
+  await ui.detail("退出查證中 · v5");
+  assert.match(ui.text(), /待返還或刪除 2 項 · 待撤權 2 項/);
+  await fixture({ observe: { data: "deleted", access: "failed" } });
+  await ui.click("查證未完成項目");
+  await ui.detail("退出查證中 · v6");
+  assert.match(ui.text(), /提案 v1 · 存取 · demo_read.*查證失敗.*提案 v2 · 存取 · demo_export.*查證失敗/);
+  await fixture({ observe: { access: "revoked" } });
+  await ui.click("查證未完成項目");
+  await ui.detail("退出完成 · v7");
+  const { obligations } = ui.replies.at(-1).data;
+  assert.equal(new Set(obligations.map(o => o.evidence_id)).size, 4);
+  const access = obligations.filter(o => o.kind === "access");
+  assert.deepEqual((await fixture()).lookups, [...obligations, ...access].map(o => o.operation_id));
+});
