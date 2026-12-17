@@ -160,7 +160,8 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
     <header>
       <h2 ref={title} tabIndex={-1}>系統異常與安全恢復中心</h2>
       <p>依原筆簽章、投遞及退款追蹤供應商結果與待辦。</p>
-      <div className="recovery-actions">
+      <div role="group" aria-label="切換工作頁"
+        style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", marginTop: "var(--space-3)" }}>
         <button type="button" className="worklist-reload" ref={privacyOpener} onClick={() => open("privacy")}>個資請求</button>
         <button type="button" className="worklist-reload" ref={vendorOpener} onClick={() => open("vendor")}>供應商風險與合約</button>
       </div>
