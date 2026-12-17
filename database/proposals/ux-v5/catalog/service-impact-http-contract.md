@@ -19,6 +19,8 @@
 
 HTTP 200 直接回傳 `project_service_impact` 的 JSON 物件。所有欄位都要存在。共同欄位為 `tenant_id`、`record_id`（UUID 字串）、`portfolio_ref`（字串）、`version`、`snapshot_version`（正整數）、`source_snapshot_sha256`（64 位小寫十六進位）、`published_listing_version`（正整數或 null）及 `pending_decisions`（字串陣列）。待判項目包括 `change_classification`、`new_subscription_handling`，有相應對象時另列 `existing_service_handling` 或 `pending_application_handling`。沒有客戶身分、聯絡方式或正式政策推論。
 
+每個待判項目只能出現一次。若 HTTP 狀態為 206、待判項目缺漏或與關聯不符，面板顯示未知。各類引用依服務回傳的 UUID 排序。再次取證時，原摘要所對應的來源版本、觀測時間、有效期限及各類引用與版本都必須一致。若回應自相矛盾，清空預覽並停止這次確認。摘要仍只由服務端計算。
+
 | 欄位 | status 為 known | status 為 unknown |
 |---|---|---|
 | `reason` | null | `unavailable`、`expired`、`incomplete` 或 `unverified` |
@@ -47,6 +49,10 @@ HTTP 200 直接回傳 `project_service_impact` 的 JSON 物件。所有欄位都
 | D `5635ec69555cf03c26ddfb4f962b46dfe86d94e9` | U 同一例 1／0／0，typecheck exit 0。舊版確認與進行中回歸 24／1／0，exit 1，見下方範圍衝突 |
 | E `91f1cd88a4bcd2914460a7d571b64da1892c0db4` → F `5be781e11b2fd1b46b219a8ca741a60e9a0b910e` | U 加 `--test-name-pattern="other tenant"`，未識別待判項未被拒絕，0／1／0 exit 1。增加列舉、日期正規化及版本檢查後 1／0／0 exit 0。F 的 P 77／0／0，DOM 172／1／0，build 成功。共享契約檢查 exit 0，14 模組、240 操作、407 schemas、64 事件、447 正例、475 反例，只驗既有已登錄契約 |
 | G `3590cb6ceca3cb4fd857191f89eba4f612768212` | U 12／0／0、P 77／0／0，均 exit 0。build exit 0，Vite 提示 chunk 大於 500 kB。第一次 DOM 與 build 並行 exit 1，foundation 依賴 dist，該次出現多項失敗，輸出截斷未採計總數。改為 build 完成後再跑整組 DOM，174 實跑，173／1／0，exit 1，唯一失敗為舊文案斷言。P 有一項既有 Starlette TestClient 的 httpx 棄用警告 |
+| I `a49e03d413f88d7dda37889a11f0997f57fad8a3` | G 加本提案。下方確認面板單例 0／1／0，exit 1。再次 fetch 時 `origin/dev` 為 `d9ebf77c9f5bb2ef658862c737068c9ab16fc8b8`，新增隱私權和 UAT 工作，沒有型錄異動 |
+| J `30d29d0dc4e49e1eb1897f38c576fbde75a0248c` | 僅加正式 App 案例。下方窄測 0／5／0，exit 1。206 或漏列新訂閱仍顯示零，重複待判項或漏列既有服務仍顯示引用。同摘要下引用版本變動，確認時仍開啟一次理由輸入 |
+| K `8c5ecc41a3ce089ec6814857397a64b5375b38dc` | `api.ts` 的 `previewServiceImpact`、`usableImpact` 檢查 200 和待判項完整性。`CatalogReviewConfirmation.tsx` 的 `readImpact` 透過 `sameEvidence` 核對再次取證。窄測 5／0／0，exit 0。typecheck exit 1，兩處 TS2532 指出對照列可能不存在 |
+| L `f76299aa04aff1d335976eca0c7970c7829cc917` | `sameEvidence` 先核對引用存在。窄測 5／0／0、U 17／0／0、P 77／0／0，均 exit 0。typecheck、build、共享契約與 diff 檢查 exit 0，契約數同 F，警告同 G。建置後整組 DOM 178／1／0，exit 1，僅下方第 90 行失敗。U 已包含在整組 DOM 中 |
 
 在工作樹根目錄使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5、Vite 8.3.8。H 使用 FastAPI TestClient 與合成 ActorContext、ServiceLinkPort、時鐘，另由完整平台 resolver 實測拒絕。U 使用 Vite 記憶體建置正式 App，JSDOM 只替換 HTTP、身分與輸入提示。兩類測試未啟動網路伺服器。
 
@@ -55,6 +61,9 @@ HTTP 200 直接回傳 `project_service_impact` 的 JSON 物件。所有欄位都
 PYTHONPATH=.:apps/api/src python3 -B -m pytest -q -ra -p no:cacheprovider tests/modules/catalog/test_ux5_service_impact_http.py --tb=short
 # U
 node --test --test-reporter=spec tests/modules/catalog/ux5-service-impact-ui.test.mjs
+# J 至 L 的窄測
+node --test --test-reporter=spec --test-name-pattern="incomplete preview|a repeated digest" tests/modules/catalog/ux5-service-impact-ui.test.mjs
+npm --prefix apps/admin run typecheck
 # P
 PYTHONPATH=.:apps/api/src python3 -B -m pytest -q -ra -p no:cacheprovider tests/modules/catalog qa/test_ux_v4_catalog.py
 # build 完成後才執行 DOM
@@ -74,8 +83,24 @@ git diff --check 86c3b8b199fa336f9dde632b2fec8b149e41ceaf HEAD
 | 3 換版、換身分、失效與遲到 | H `rechecks_known_then_expired`，U `visible snapshot expires`、`late successful verification`、`revoked actions`、`other tenant` 在 G 通過。即使供應端不理會 abort，舊回應也無法覆寫新版或送審 | 未驗真實分散式撤權時效 |
 | 4 授權 | H `composed_resolver`、`revocation_rechecks`、`cross_tenant` 在 G 通過。合成授權正例，真正組裝的現行權限路徑 403，角色名、header 或 body 不得補 scope | 尚無正式權限映射或 provider |
 | 5 業務零寫入 | H 比對完整 CatalogRepository 快照，拒絕只增加無物件 ID 的稽核。U `recheck removes`、`explicit recheck`、`explicit review` 通過。查詢零 POST，確認成功才有原本一次證據上傳及一次版本化審查。查詢拒絕不自動移除原審查權 | 記憶體 repository 與合成回執 |
-| 6 交回母卡 | G 的範圍衝突見下。待同一候選的 Antigravity2 獨審、CI 與正常整合 | 未驗 Windows 1440×900、瀏覽器鍵盤／縮放、外部接線。母卡 `operational_acceptance_sha` 及 `ux_v5_acceptance_report` 均保留 |
+| 2、3、5 不完整或矛盾的回應 | J → L 的 U `incomplete preview` 與 `a repeated digest`。無件數、無引用、無理由輸入、零 POST。L 也重跑上述 1–5 的正反例 | 合成 HTTP 異常回應，未觀察到正式 provider 送出此類回應 |
+| 6 交回母卡 | L 的範圍衝突見下。待同一候選的 Antigravity2 獨審、CI 與正常整合 | 未驗 Windows 1440×900、瀏覽器鍵盤／縮放、外部接線。母卡 `operational_acceptance_sha` 及 `ux_v5_acceptance_report` 均保留 |
 
 ### 尚未解決的舊文案斷言
 
 [既有確認測試第 90 行](../../../../tests/modules/catalog/ux5-review-confirmation.test.mjs#L90) 的 `a row action only opens review` 使用沒有查詢方法的獨立列，要求確認面板保留「服務影響需另行評估」。本次明確要求移除此提示。G 的實際結果為服務影響未知且提示清單沒有查詢連線。正式 App 另有 U 驗證按鍵與實際送出的參數。既有測試不在本卡 write_scopes，已依協作規範 §0.7 請 Supervisor 擴入同一張卡。修正邊界為該測試的文案期望，應核對無查詢連線時的未知原因、無舊替代提示及無錯誤零件，保留相鄰的版本、選列和確認前零呼叫斷言。需重跑上述回歸後才能鎖定候選。
+
+I 的單例以原檔重現。L 另以標準輸入測試建議的斷言，9／0／0，exit 0。這項探針只定位衝突，未改檔，原始 DOM 回歸仍有一例失敗。
+
+```bash
+node --test --test-reporter=spec --test-name-pattern="a row action only opens review" tests/modules/catalog/ux5-review-confirmation.test.mjs
+
+# L 的定位探針
+set -o pipefail
+cd tests/modules/catalog
+sed '/^  assert.match(panel.textContent, \/服務影響需另行評估\/);$/c\
+  assert.match(panel.textContent, /服務影響未知，這份清單未提供查詢連線/);\
+  assert.doesNotMatch(panel.textContent, /服務影響需另行評估|既有服務 0 件|待簽申辦 0 件/);\
+  assert.equal(ui.button("查詢服務影響"), undefined);' ux5-review-confirmation.test.mjs |
+  node --input-type=module --test-reporter=spec
+```
