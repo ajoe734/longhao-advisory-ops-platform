@@ -81,7 +81,7 @@ async function audit(page, trace, check, actors) {
       trigger(),
     ]);
     const req = response.request();
-    const headers = req.headers();
+    const headers = await req.allHeaders();
     check.http = response.status();
     assert.equal(headers.authorization, actors[actor].authorization);
     assert.equal(response.status(), status);

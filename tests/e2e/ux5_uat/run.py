@@ -200,13 +200,22 @@ def prepare(repo, context, commands, env):
 def capture(repo, folder, context, commands):
     env = environment()
     prepare(repo, context, commands, env)
-    with fixture(repo, env, commands) as origin:
-        payload = dict(binding=context, entry=receipt.ENTRY, widths=receipt.WIDTHS)
-        proc = subprocess.run(["node", receipt.HERE / "browser.mjs", origin, folder], cwd=repo,
-                              env=env, timeout=300, input=json.dumps(payload).encode())
-        commands["browser"] = proc.returncode
-        receipt.require(proc.returncode in (0, 1),
-                        f"browser exited {proc.returncode}, check channel and readiness")
+    active = receipt.probes(context["selected"])
+    population = any(probe.population for probe in active)
+    if population:
+        (repo / "audit-binding.json").write_text(json.dumps(context), encoding="utf-8")
+    try:
+        with fixture(repo, env, commands) as origin:
+            for probe in active:
+                payload = dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
+                proc = subprocess.run(["node", receipt.HERE / probe.script, origin, folder], cwd=repo,
+                                      env=env, timeout=300, input=json.dumps(payload).encode())
+                commands[probe.command] = proc.returncode
+                receipt.require(proc.returncode in (0, 1),
+                                f"{probe.script} exited {proc.returncode}, check channel and readiness")
+    finally:
+        if population and (repo / "audit-world.json").is_file():
+            shutil.copyfile(repo / "audit-world.json", folder / "audit-world.json")
 
 
 def collect(folder, context, rows, selected):
@@ -214,7 +223,7 @@ def collect(folder, context, rows, selected):
     folder.mkdir(parents=True, exist_ok=False)
     commands = {}
     try:
-        if receipt.SCREEN in selected:
+        if receipt.probes(selected):
             with tempfile.TemporaryDirectory(prefix="ux5-") as tmp:
                 repo = Path(tmp) / "product"
                 repo.mkdir()

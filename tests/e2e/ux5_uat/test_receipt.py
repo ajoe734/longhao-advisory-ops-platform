@@ -68,9 +68,9 @@ def sample(folder, *, negative=False, channel="chrome"):
     edge = channel == "msedge"
     ids = [f"support:{UUID(int=i)}" for i in range(12)]
     snapshot = dict(ids=ids, relayed_events=18, outbox=3)
-    trace = dict(binding=binding, entry=receipt.ENTRY, platform="win32" if edge else "linux",
+    trace = dict(binding=binding, entry=receipt.PROBES["S00.1"].entry, platform="win32" if edge else "linux",
                  os_version="test", headed=edge, checks=[], result="PASS")
-    commands = dict.fromkeys(receipt.COMMANDS, 0)
+    commands = dict.fromkeys((*receipt.SETUP, "browser"), 0)
     for width in receipt.WIDTHS:
         image = png(width)
         (folder / f"work-{width}.png").write_bytes(image)
@@ -183,6 +183,7 @@ def test_reject_invalid_observation_before_credit(tmp_path, fault):
 
 def test_all_unmapped_block_even_if_probe_passes(tmp_path):
     binding, rows, commands = sample(tmp_path)
-    report = receipt.report(tmp_path, binding, rows, list(rows), commands)
-    assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 354, "NOT_RUN": 0}
+    selected = [key for key in rows if key != "S20.1"]
+    report = receipt.report(tmp_path, binding, rows, selected, commands)
+    assert report["totals"] == {"PASS": 1, "FAIL": 0, "BLOCKED": 353, "NOT_RUN": 1}
     assert report["exit_code"] == 2 and report["result"] == "BLOCKED"

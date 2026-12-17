@@ -71,7 +71,7 @@ def test_checkout_and_pair_across_tool_product_and_mixed_commits(tmp_path):
         return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
     git("init", "-q")
-    for src in [*receipt.HERE.glob("*.py"), receipt.HERE / "browser.mjs", receipt.ROOT / receipt.FIXTURE,
+    for src in [*receipt.HERE.glob("*.py"), *receipt.HERE.glob("*.mjs"), receipt.ROOT / receipt.FIXTURE,
                 *(receipt.PLAN / name for name in receipt.SOURCES)]:
         dest = root / src.relative_to(receipt.ROOT)
         dest.parent.mkdir(parents=True, exist_ok=True)
