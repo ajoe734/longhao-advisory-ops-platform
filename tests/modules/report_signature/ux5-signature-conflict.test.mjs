@@ -72,3 +72,178 @@ test("412 retains a signable snapshot but clicking confirm must not invoke the s
   act(() => sign.click());
   assert.deepEqual({ disabled: sign.disabled, ...calls }, { disabled: true, sign: 0, reload: 0 });
 });
+
+const ready = (patch = {}) => ({ kind: "ready", value: { ...version, ...patch } });
+const stale = { kind: "stale", value: version, message: "上次讀取結果可能已過期。" };
+const review = () => document.querySelector('input[type="checkbox"]');
+const reload = () => button("重載版本");
+
+function press(target, key) {
+  // jsdom does not implement the browser's keyboard-to-click default action.
+  // Dispatch the zero-detail activation too, even on a now-disabled button.
+  act(() => {
+    target.focus();
+    const init = { key, bubbles: true, cancelable: true };
+    const activate = () => target.dispatchEvent(new window.MouseEvent("click", { ...init, detail: 0 }));
+    const down = target.dispatchEvent(new window.KeyboardEvent("keydown", init));
+    if (down && key === "Enter") activate();
+    const up = target.dispatchEvent(new window.KeyboardEvent("keyup", init));
+    if (down && up && key === " ") activate();
+  });
+}
+
+function assertBlocked(calls, reason) {
+  const sign = confirm();
+  assert.ok(sign?.disabled);
+  assert.match(sign.title, reason);
+  assert.equal(document.getElementById(sign.getAttribute("aria-describedby"))?.textContent, sign.title);
+  const before = calls.reload;
+  act(() => sign.click());
+  press(sign, "Enter");
+  press(sign, " ");
+  assert.deepEqual(calls, { sign: 0, reload: before });
+}
+
+for (const [state, role, reason] of [
+  [conflict(), "alert", /版本衝突.*重載.*重新檢視/],
+  [stale, "status", /過期.*重載.*重新檢視/],
+]) {
+  test(state.kind + " blocks mouse, Enter and Space even after focus, and only offers reload", t => {
+    const { render, calls } = mount(t);
+    render(ready());
+    confirm().focus();
+    assert.equal(document.activeElement, confirm());
+    render(state);
+    assertBlocked(calls, reason);
+    const notice = reload().closest('[role="' + role + '"]');
+    assert.ok(notice.textContent.includes(state.message));
+    assert.match(notice.textContent, reason);
+    assert.equal(review(), null);
+    assert.equal(reload().disabled, false);
+    press(reload(), "Enter");
+    assert.deepEqual(calls, { sign: 0, reload: 1 });
+    assertBlocked(calls, reason);
+  });
+}
+
+test("failed reload, repeated 412, stale and an older ready response cannot release the conflict", t => {
+  const { render, calls } = mount(t);
+  render(conflict());
+  act(() => reload().click());
+  render({ kind: "loading" });
+  assert.equal(confirm(), undefined);
+  render(failedState(new M07ApiError({
+    status: 503, code: "read_failed", detail: "讀取失敗", correlation_id: "synthetic-reload", retryable: true,
+  })));
+  assert.match(document.querySelector('[role="alert"]').textContent, /read_failed.*synthetic-reload/);
+  assert.equal(confirm(), undefined);
+  assert.equal(review(), null);
+  act(() => reload().click());
+  render(conflict(6));
+  assertBlocked(calls, /版本衝突/);
+  act(() => reload().click());
+  render(stale);
+  assertBlocked(calls, /過期/);
+  act(() => reload().click());
+  render(ready({ version: 5, version_number: 12 }));
+  assertBlocked(calls, /版本衝突/);
+  assert.equal(review(), null);
+  assert.deepEqual(calls, { sign: 0, reload: 4 });
+});
+
+for (const previous of [conflict(), stale]) {
+  test(previous.kind + " recovery requires reviewing the reloaded preview and a separate confirm", t => {
+    const { render, calls } = mount(t);
+    render(previous);
+    act(() => reload().click());
+    render({ kind: "loading" });
+    const snapshot = ready({
+      version: 5, report_content_sha256: "c".repeat(64), bundle_manifest_sha256: "d".repeat(64),
+      channel_texts: [{ channel: "sms", body: "重新載入的合成文案" }],
+      audience_policy: { service_codes: ["UPDATED"], required_entitlement_state: "active" },
+    });
+    render(snapshot);
+    assert.equal(reload(), undefined);
+    assertBlocked(calls, /重新檢視/);
+    for (const text of [snapshot.value.report_content_sha256, snapshot.value.bundle_manifest_sha256,
+      "重新載入的合成文案", "UPDATED", "簽署後自動發布"]) {
+      assert.ok(document.body.textContent.includes(text), text);
+    }
+    assert.equal(document.body.textContent.includes(version.bundle_manifest_sha256), false);
+    assert.match(review().labels[0].textContent, /重新檢視/);
+    act(() => review().click());
+    assert.equal(confirm().disabled, false);
+    act(() => review().click());
+    assertBlocked(calls, /重新檢視/);
+    act(() => review().click());
+    assert.deepEqual(calls, { sign: 0, reload: 1 });
+    press(confirm(), " ");
+    assert.deepEqual(calls, { sign: 1, reload: 1 });
+  });
+}
+
+test("reinspection cannot follow a changed credential, a replaced preview or a new conflict", t => {
+  const { render, calls } = mount(t);
+  render(conflict());
+  const snapshot = ready({ version: 5 });
+  render(snapshot);
+  act(() => review().click());
+  const nextSigner = { ...signer, credentialId: crypto.randomUUID() };
+  render(snapshot, nextSigner);
+  assertBlocked(calls, /重新檢視/);
+  act(() => review().click());
+  render(ready({ version: 6, bundle_manifest_sha256: "f".repeat(64) }), nextSigner);
+  assertBlocked(calls, /重新檢視/);
+  act(() => review().click());
+  render(conflict(7), nextSigner);
+  assertBlocked(calls, /版本衝突/);
+  assert.equal(review(), null);
+});
+
+test("ready with no action, unconfirmed qualification or unfinished review stays blocked before and after reload", t => {
+  const { render, calls } = mount(t);
+  for (const n of [4, 5]) {
+    if (n === 5) {
+      render(conflict());
+      act(() => reload().click());
+    }
+    render(ready({ version: n, allowed_actions: ["record_report_review"] }));
+    assertBlocked(calls, /不允許簽署/);
+    assert.equal(review(), null);
+    render(ready({ version: n }), { ...signer, qualificationStatus: "unknown" });
+    assertBlocked(calls, /資格未確認/);
+    assert.equal(review(), null);
+    render(ready({ version: n, state: "in_review" }));
+    assertBlocked(calls, /必要覆核/);
+    assert.equal(review(), null);
+  }
+});
+
+test("denied, processing, loading and empty never retain the sign control or preview", t => {
+  const { render, calls } = mount(t);
+  for (const state of [
+    { kind: "denied" }, { kind: "processing", receiptId: "synthetic-receipt", value: version },
+    { kind: "loading" }, { kind: "empty", message: "沒有版本" },
+  ]) {
+    render(ready());
+    const old = confirm();
+    render(state);
+    assert.equal(confirm(), undefined);
+    assert.equal(document.body.textContent.includes(version.report_content_sha256), false);
+    act(() => old.click());
+    assert.deepEqual(calls, { sign: 0, reload: 0 });
+  }
+});
+
+for (const key of ["click", "Enter", " "]) {
+  test("normal ready accepts one explicit " + (key === " " ? "Space" : key), t => {
+    const { render, calls } = mount(t);
+    render(ready());
+    assert.equal(review(), null);
+    assert.equal(confirm().disabled, false);
+    assert.equal(confirm().hasAttribute("title"), false);
+    if (key === "click") act(() => confirm().click());
+    else press(confirm(), key);
+    assert.deepEqual(calls, { sign: 1, reload: 0 });
+  });
+}
