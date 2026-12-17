@@ -38,18 +38,19 @@ async def _command(request):
     key = request.headers.get("Idempotency-Key", "")
     if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
         raise PlatformError(422, "matching_invalid_idempotency_key", "重試鍵格式錯誤。")
-    etag = request.headers.get("If-Match")
-    if not etag:
+    etags = request.headers.getlist("If-Match")
+    if not etags or etags == [""]:
         raise PlatformError(428, "matching_version_required", "請提供畫面載入時的版本。")
-    if not re.fullmatch(r'"[1-9][0-9]{0,17}"', etag):
+    if len(etags) != 1 or not re.fullmatch(r'"[1-9][0-9]{0,17}"', etags[0]):
         raise PlatformError(422, "matching_invalid_version", "版本格式錯誤。")
+    expected = int(etags[0][1:-1])
     try:
         payload = await request.json()
     except ValueError as exc:
         raise PlatformError(422, "matching_invalid_payload", "請提供 JSON 物件。") from exc
     if not isinstance(payload, dict):
         raise PlatformError(422, "matching_invalid_payload", "請提供 JSON 物件。")
-    return key, int(etag[1:-1]), payload
+    return key, expected, payload
 
 
 def _response(result, replayed=None):
