@@ -71,7 +71,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
 
   const selected = state.kind === "ready" && picked?.records === state.value
     ? state.value.find(row => row.id === picked.id) : undefined;
-  if (picked && state.kind === "ready" && !selected) setPicked(null);
+  if (picked && !selected) setPicked(null);
 
   if (state.kind === "loading") return <p role="status">載入模型 Portfolio 型錄中…</p>;
   if (state.kind === "empty") return <section className="panel"><h3>尚無可檢視型錄</h3><p>{state.message}</p><button onClick={onReload}>重新載入</button></section>;
@@ -85,7 +85,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
     <button type="button" onClick={onReload}>重試</button>
   </section>;
   if (state.kind === "conflict") return <section className="panel notice" role="alert"><p>{state.message}（目前版本 {state.currentVersion}）</p><button onClick={onReload}>重新載入</button></section>;
-  return <section aria-labelledby="portfolio-catalog-title" className="catalog-workbench">
+  return <section aria-labelledby="portfolio-catalog-title" className="workbench catalog-workbench">
     <header className="catalog-header">
       <div><p className="eyebrow">UX4-02 · Pantheon adapter</p><h1 id="portfolio-catalog-title">模型 Portfolio Catalog</h1></div>
       <button onClick={onReload}>重新載入</button>
@@ -104,7 +104,7 @@ export function CatalogWorkbench({ state, onReview, onReload }: {
           ? "已核准・非現行上架" : LABEL[record.listing_state]}</strong>{record.integrity_codes.length > 0 && <small className="catalog-danger">{record.integrity_codes.join("、")}</small>}</td>
         <td>{record.snapshot_version ? `v${record.snapshot_version}` : "版本缺漏"}／{record.published_listing_version ? `v${record.published_listing_version}` : "尚未上架"}</td>
         <td><button type="button" aria-pressed={selected?.id === record.id}
-          onClick={() => setPicked({ records: state.value, id: record.id })}>核對詳情</button></td>
+          onClick={() => setPicked(selected?.id === record.id ? null : { records: state.value, id: record.id })}>核對詳情</button></td>
         <td>{reviewActions(record)}</td>
       </tr>)}</tbody>
     </table></div>

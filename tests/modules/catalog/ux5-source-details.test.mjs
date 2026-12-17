@@ -175,3 +175,80 @@ test("detail controls are keyboard operable native buttons", async t => {
   assert.equal(open.getAttribute("aria-pressed"), "true");
   assert.equal(ui.action("關閉詳情").tagName, "BUTTON");
 });
+
+test("integrity codes raise a quarantine alert and show listing/publish versions, strategy and market", async t => {
+  const quarantined = { ...base, listing_state: "quarantined", integrity_codes: ["model_member_funds_mixed", "source_version_stale"], version: 7, published_listing_version: 2 };
+  const ui = await mount(t, () => page(quarantined));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail());
+  const alert = ui.detail().querySelector('[role="alert"]');
+  assert.ok(alert, "integrity codes must raise an alert even when every field is present");
+  for (const expected of ["model_member_funds_mixed", "模型資金與會員資產混用", "source_version_stale", "來源版本過舊"]) {
+    assert.ok(alert.textContent.includes(expected), expected);
+  }
+  const text = ui.detail().textContent;
+  for (const expected of ["來源／績效隔離", "v7", "v2", "平衡", "TW"]) assert.ok(text.includes(expected), expected);
+});
+
+test("non-pantheon source refs, invalid versions and blank strings are flagged and shown as 未提供", async t => {
+  const bad = { ...base, snapshot_version: 0, pool_ref: "   ", market: "  ", strategy_category: "",
+    source_refs: { ...refs, pool: { system: "other", kind: "pool", external_id: "x" } },
+    risk_as_of: "", performance_return_bps: null };
+  const ui = await mount(t, () => page(bad));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail());
+  const text = ui.detail().textContent;
+  for (const expected of ["Pool來源引用缺漏", "來源快照版本無效", "Pool 缺漏", "市場缺漏", "策略類別缺漏", "風險資料時間缺漏或無效", "來源報酬缺漏"]) {
+    assert.ok(text.includes(expected), expected);
+  }
+  const cells = [...ui.detail().querySelectorAll("tbody td")].map(td => td.textContent);
+  assert.ok(!cells.some(cell => cell.trim() === ""), "no blank cell");
+  assert.ok(cells.filter(cell => cell === "未提供").length >= 4);
+});
+
+test("review actions render Traditional Chinese labels", async t => {
+  const review = { id: "r1", actor_id: "a", role: "product_operator", action: "request_changes", reason_code: "x", evidence_ref: "e", decided_at: at, note: "  " };
+  const ui = await mount(t, () => page({ ...base, reviews: [review] }));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail());
+  assert.ok(ui.detail().querySelector("ol").textContent.includes("退回補正"));
+  assert.ok(!ui.detail().querySelector("ol").textContent.includes("request_changes"));
+});
+
+test("re-pressing the selected button closes the detail and toggles aria-pressed", async t => {
+  const ui = await mount(t, () => page(base));
+  const open = ui.action("核對詳情");
+  open.click();
+  await until(() => ui.detail());
+  assert.equal(open.getAttribute("aria-pressed"), "true");
+  open.click();
+  await until(() => !ui.detail());
+  assert.equal(open.getAttribute("aria-pressed"), "false");
+});
+
+test("stale response from the previous identity cannot overwrite the new identity", async t => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const ui = await mount(t, n => n === 2 ? gate.then(() => page(base)) : n === 3 ? page(model2) : page(base));
+  ui.select(".identity select", "second");
+  await until(() => ui.calls.length === 2);
+  ui.select(".identity select", "first");
+  await until(() => ui.calls.length === 3 && ui.screen().includes("合成模型乙"));
+  release();
+  await delay(80);
+  assert.ok(ui.screen().includes("合成模型乙"));
+  assert.ok(!ui.screen().includes("原始說明"));
+});
+
+test("controls use the shared workbench token styles", async t => {
+  const ui = await mount(t, () => page(base));
+  ui.action("核對詳情").click();
+  await until(() => ui.detail());
+  assert.ok(ui.find(".catalog-workbench").classList.contains("workbench"));
+  assert.ok(ui.detail().classList.contains("workbench"));
+  const css = (await import("node:fs")).readFileSync(new URL("src/styles.css", admin), "utf8");
+  assert.match(css, /--control-height:\s*36px/);
+  assert.match(css, /\.workbench :is\(button, input, select\)[\s\S]*?min-height: var\(--control-height\)[\s\S]*?border-radius: var\(--radius-md\)/);
+  assert.match(css, /\.workbench button\[aria-pressed="true"\]/);
+  for (const button of ui.find(".screen").querySelectorAll(".workbench button")) assert.ok(button.closest(".workbench"));
+});
