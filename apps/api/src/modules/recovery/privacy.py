@@ -130,7 +130,12 @@ def _current_plan(state: dict, original: Original) -> dict:
     return plan
 
 
-def _assess(state: dict, original: Original, actor_id: str) -> None:
+def _require_unprocessed(state: dict) -> None:
+    if state["processed_revision"] is not None:
+        raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
+
+
+def _assessment_material(state: dict, original: Original) -> dict:
     if state["status"] not in ("ready", "review", "approved", "reply_ready", "returned"):
         raise PlatformError(409, "PRIVACY_ASSESSMENT_UNAVAILABLE")
     material = _material(original)
@@ -144,6 +149,11 @@ def _assess(state: dict, original: Original, actor_id: str) -> None:
                 prior = state["plans"][operation["target"]["revision"] - 1]["material"]
                 if all(prior[key] == material[key] for key in ("channel_id", "reply_sha256")):
                     raise PlatformError(409, "PRIVACY_REPLY_UNCHANGED")
+    return material
+
+
+def _assess(state: dict, original: Original, actor_id: str) -> None:
+    material = _assessment_material(state, original)
     revision = len(state["plans"]) + 1
     state["plans"].append({
         "revision": revision, "digest": _digest({"revision": revision, **material}),
@@ -152,12 +162,17 @@ def _assess(state: dict, original: Original, actor_id: str) -> None:
     state["status"] = "review"
 
 
-def _approve(state: dict, original: Original, actor_id: str, fields: dict, now: str) -> None:
+def _approval_plan(state: dict, original: Original, actor_id: str, target: dict | None) -> dict:
     plan = _current_plan(state, original)
-    if state["status"] != "review" or fields != _target(plan):
+    if state["status"] != "review" or target != _target(plan):
         raise PlatformError(409, "PRIVACY_TARGET_MISMATCH")
     if actor_id == plan["maker"]:
         raise PlatformError(403, "PRIVACY_INDEPENDENT_APPROVAL_REQUIRED")
+    return plan
+
+
+def _approve(state: dict, original: Original, actor_id: str, fields: dict, now: str) -> None:
+    plan = _approval_plan(state, original, actor_id, fields)
     plan["approval"] = {**fields, "actor_id": actor_id, "at": now}
     state["status"] = "approved" if state["processed_revision"] is None else "reply_ready"
 
@@ -170,22 +185,27 @@ def _operation(plan: dict, kind: str, *, item: dict | None = None, copy_id: str 
     }
 
 
-def _dispatch(state: dict, original: Original, action: str) -> None:
-    """Commit work identifiers only. Consumers must read the exact approved target."""
-    if action == "process" and state["processed_revision"] is not None:
-        raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
+def _dispatch_plan(state: dict, original: Original, action: str) -> dict:
+    if action == "process":
+        _require_unprocessed(state)
     if state["status"] == "processing":
         raise PlatformError(409, "PRIVACY_WORK_PENDING")
     if state["status"] == "reply_pending":
         raise PlatformError(409, "PRIVACY_RECEIPT_PENDING")
     plan = _current_plan(state, original)
     approval = plan["approval"]
-    if not approval or any(approval[key] != value for key, value in _target(plan).items()):
+    if not approval or any(approval.get(key) != value for key, value in _target(plan).items()):
         raise PlatformError(409, "PRIVACY_APPROVAL_REQUIRED")
+    if action == "reply" and state["status"] != "reply_ready":
+        raise PlatformError(409, "PRIVACY_WORK_PENDING")
+    return plan
+
+
+def _dispatch(state: dict, original: Original, action: str) -> None:
+    """Commit work identifiers only. Consumers must read the exact approved target."""
+    plan = _dispatch_plan(state, original, action)
     operations = state["operations"]
     if action == "reply":
-        if state["status"] != "reply_ready":
-            raise PlatformError(409, "PRIVACY_WORK_PENDING")
         operations.append(_operation(plan, "secure_reply"))
         state["status"] = "reply_pending"
         return
@@ -230,10 +250,21 @@ def _observe(operation: dict, original: Original, receipts: PrivacyReceipts, now
     operation["status"] = status
 
 
-def _lookup(state: dict, original: Original, receipts: PrivacyReceipts, operation_id: str, now: str) -> None:
-    operation = next((op for op in state["operations"] if op["operation_id"] == operation_id), None)
-    if not operation or operation["status"] in ("confirmed", "delivered", "returned"):
-        raise PlatformError(409, "PRIVACY_LOOKUP_UNAVAILABLE")
+def _pending_operation(state: dict, fields: dict | None = None) -> dict:
+    """A view needs any pending operation. A command must name the exact one."""
+    for op in state["operations"]:
+        if fields is not None and op["operation_id"] != fields["operation_id"]:
+            continue
+        if op["kind"] == "secure_reply":
+            if state["status"] == "reply_pending" and op["status"] in ("pending", "unknown", "sent"):
+                return op
+        elif state["status"] == "processing" and op["status"] in ("pending", "unknown", "failed"):
+            return op
+    raise PlatformError(409, "PRIVACY_LOOKUP_UNAVAILABLE")
+
+
+def _lookup(state: dict, original: Original, receipts: PrivacyReceipts, fields: dict, now: str) -> None:
+    operation = _pending_operation(state, fields)
     _observe(operation, original, receipts, now)
     if operation["kind"] == "secure_reply":
         state["status"] = {"delivered": "responded", "returned": "returned"}.get(operation["status"], "reply_pending")
@@ -262,8 +293,7 @@ def _transition(state: dict | None, original: Original, command: Command, actor:
 
     entry = {"action": action, "actor_id": actor_id, "at": now, "correlation_id": str(command.correlation_id)}
     if action in ("receive", "refresh"):
-        if state["processed_revision"] is not None:
-            raise PlatformError(409, "PRIVACY_ALREADY_PROCESSED")
+        _require_unprocessed(state)
         state["missing"] = _missing(original)
         state["status"] = "needs_supplement" if state["missing"] else "ready"
         entry.update(
@@ -278,7 +308,7 @@ def _transition(state: dict | None, original: Original, command: Command, actor:
     elif action in ("process", "reply"):
         _dispatch(state, original, action)
     elif action == "lookup":
-        _lookup(state, original, receipts, fields["operation_id"], now)
+        _lookup(state, original, receipts, fields, now)
         entry["operation_id"] = fields["operation_id"]
     else:
         raise PlatformError(422, "PRIVACY_ACTION_INVALID")
@@ -354,23 +384,47 @@ class PrivacyRequests:
         return HandlerResult(state, (PendingEvent(EVENT, summary),), summary,
                              classification="personal", changed_fields=(action, "status"))
 
-    def _read(self, actor: Principal, uid: UUID, action: str) -> tuple[dict, int]:
+    def _read(self, actor: Principal, uid: UUID, action: str) -> tuple[dict, int, Original]:
         original = self._original(actor, uid, action)
         row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
         if row is None or row.state["origin"] != _origin(original):
             raise PlatformError(404, "PRIVACY_REQUEST_NOT_FOUND")
-        return row.state, row.version
+        return row.state, row.version, original
+
+    def _allowed_actions(self, actor: Principal, state: dict, original: Original, target: dict | None) -> list[str]:
+        # Only pure command prerequisites, against the same authorized source as the view.
+        checks = {
+            "refresh": lambda: _require_unprocessed(state),
+            "assess": lambda: _assessment_material(state, original),
+            "approve": lambda: _approval_plan(state, original, str(actor.actor_id), target),
+            "process": lambda: _dispatch_plan(state, original, "process"),
+            "reply": lambda: _dispatch_plan(state, original, "reply"),
+            "lookup": lambda: _pending_operation(state),
+        }
+        allowed = []
+        for action, check in checks.items():
+            try:
+                self._authorize(actor, original.request_id, action)
+                check()
+            except PlatformError as exc:
+                if exc.status not in (403, 409, 412):
+                    raise
+                continue
+            allowed.append(action)
+        self._authorize(actor, original.request_id, "view")
+        return allowed
 
     def view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
-        state, version = self._read(actor, uid, "view")
+        state, version, original = self._read(actor, uid, "view")
         plan = state["plans"][-1] if state["plans"] and state["status"] not in ("needs_supplement", "ready") else None
+        target = _target(plan) if plan else None
         evidence = ("identity_evidence", "scope_evidence", "channel_id", "reply_sha256", "correction_sha256")
         decision = ("category", "purpose", "action", "reason", "retention", "basis_id", "version_id", "copy_ids")
         return {
             "request_id": str(uid), "version": version, "status": state["status"], "missing": state["missing"],
             "received_at": state["origin"]["received_at"], "kind": state["origin"]["kind"],
-            "target": _target(plan) if plan else None,
+            "target": target, "allowed_actions": self._allowed_actions(actor, state, original, target),
             "evidence": {key: plan["material"][key] for key in evidence} if plan else None,
             "approval": plan["approval"] if plan else None,
             "decisions": [{field: item[field] for field in decision}
@@ -379,7 +433,7 @@ class PrivacyRequests:
         }
 
     def case_view(self, actor: Principal, uid: UUID) -> dict[str, Any]:
-        state, _ = self._read(actor, uid, "case_view")
+        state, _, _ = self._read(actor, uid, "case_view")
         return {
             "status": state["status"], "received_at": state["origin"]["received_at"],
             "customer_result": _customer_result(state) if state["status"] == "responded" else None,
