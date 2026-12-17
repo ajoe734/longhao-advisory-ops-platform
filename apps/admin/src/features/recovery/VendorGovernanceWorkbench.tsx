@@ -43,7 +43,8 @@ function describe(view: VendorView) {
 // App replaces authorizedFetch on identity changes. Retain only unresolved requests
 // across navigation in that session, never a credential or an authorized view.
 type Attempt = {
-  original: Command; source: string; viewed: string; conflict?: string; receipt?: Receipt;
+  original: Command; source: string; viewed: string; scopeDigest: string; status: VendorView["status"];
+  conflict?: string; receipt?: Receipt;
 };
 const sessions = new WeakMap<typeof fetch, Map<string, Attempt>>();
 function requestsFor(fetcher: typeof fetch) {
@@ -56,6 +57,18 @@ function requestsFor(fetcher: typeof fetch) {
 }
 function source({ scope }: VendorView) {
   return [scope.tenant_id, scope.vendor_id, scope.service_id].join("/");
+}
+
+// A source change can invalidate the latest proposal without changing the
+// aggregate version. A receipt for that proposal is still historical evidence.
+function consistent(view: VendorView, receipt: Receipt) {
+  return view.version > receipt.version || (view.version === receipt.version &&
+    (view.status === receipt.status || (view.status === "review_required" && ["submit", "approve"].includes(receipt.action))));
+}
+
+function changed(view: VendorView, attempt: Attempt) {
+  return view.version > attempt.original.version || (view.version === attempt.original.version &&
+    (view.scope_digest !== attempt.scopeDigest || view.status !== attempt.status));
 }
 
 function nextAction(view: VendorView, eligible?: boolean): Action | undefined {
@@ -117,12 +130,7 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
       if (attempt && source(fresh) !== attempt.source) throw new RecoveryProblem(404, "VENDOR_NOT_FOUND");
       const receipt = attempt?.receipt;
       if (receipt) {
-        // A valid receipt confirms just that command. A renewal can already
-        // require re-review at the same aggregate version.
-        if (fresh.version < receipt.version || (fresh.version === receipt.version && fresh.status !== receipt.status
-          && !(fresh.status === "review_required" && ["submit", "approve"].includes(receipt.action)))) {
-          throw new Error("STALE_VENDOR_READ");
-        }
+        if (!consistent(fresh, receipt)) throw new Error("STALE_VENDOR_READ");
         requests.delete(id);
         setNotice("已核對操作回執，以下為目前原案。");
       }
@@ -185,7 +193,8 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
           ...scope.access_scope, describe(view)].join(" · "),
         version: view.version, amount: scope.currency + " " + scope.cost, effective: "依核定合約", consequence: impacts[action],
       })) return;
-      attempt = { original: command(view, action), source: source(view), viewed: describe(view) };
+      attempt = { original: command(view, action), source: source(view), viewed: describe(view),
+        scopeDigest: view.scope_digest, status: view.status };
       requests.set(id, attempt);
     }
     if (!attempt) return;
@@ -196,14 +205,14 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
     try {
       const receipt = await sendVendor(fetcher, attempt.original, signal);
       if (signal.aborted) return;
-      if (waiting && !receipt.replayed) throw new Error("UNCONFIRMED_REPLAY");
+      if (waiting && (!receipt.replayed || !consistent(view, receipt))) throw new Error("UNCONFIRMED_REPLAY");
       attempt.receipt = receipt;
       await load(signal);
       return;
     } catch (error) {
       if (signal.aborted) return;
       if (!waiting && error instanceof RecoveryProblem && error.status === 412) {
-        attempt.conflict = explain(error);
+        attempt.conflict = explain(error) + (error.correlation ? " 追蹤碼 " + error.correlation : "");
         await load(signal);
         return;
       }
@@ -251,10 +260,10 @@ export function VendorGovernanceWorkbench({ fetcher, onBack }: { fetcher: typeof
             differences={<>
               <p>原操作 · {labels[waiting.original.action]} · {waiting.viewed}</p>
               <p>目前 · {describe(view)}</p>
-              <button type="button" onClick={() => {
+              {changed(view, waiting) ? <button type="button" onClick={() => {
                 requests.delete(id);
                 setNotice("已確認目前版本，請重新選擇操作。");
-              }}>確認目前版本</button>
+              }}>確認目前版本</button> : <p>尚未讀到變更，請重新查詢供應商原案。</p>}
             </>} />}
         </> : waiting.receipt ? <p role="status">已收到回執，待重新查詢原案。{request.request}</p> : <>
           <StatePanel kind="unknown" {...request} query={query}
