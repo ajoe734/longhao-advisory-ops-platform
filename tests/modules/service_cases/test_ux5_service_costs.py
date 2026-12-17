@@ -388,3 +388,33 @@ def test_no_work_or_partial_evidence_never_returns_a_zero_total(service, reader,
     data = service.get_service_costs(reader, row["case_id"]).data
     assert data["total"] is None and data["status"] == "unknown"
     assert {item["labor"] for item in data["items"]} == {"78.75", None}
+
+
+@pytest.mark.parametrize("change", ["omit", "replace", "other_rate", "new_rate_version"])
+def test_one_finance_revision_cannot_change_shared_labor_between_customers(service, agent, reader, change):
+    a, b = (record(service, agent, customer, at=RATE.valid_from) for customer in (CUSTOMER_ID, CUSTOMER_ID_TWO))
+    pool = activity(a, b, share_labor=True)
+    finance = service.finance_costs
+    finance.activities = (pool,)
+    service.get_service_costs(reader, a["case_id"])
+    if change == "omit":
+        finance.activities = ()
+    elif change == "replace":
+        finance.activities = (replace(activity(b, share_labor=True), version=2),)
+    elif change == "other_rate":
+        finance.rates = (replace(RATE, source_id="rate-B", per_minute=Decimal(9)),)
+    else:
+        finance.rates = (replace(RATE, version=2, per_minute=Decimal(9)),)
+    with pytest.raises(ConflictError):
+        service.get_service_costs(reader, b["case_id"])
+
+
+def test_numerically_equivalent_prices_and_reordered_basis_are_replay(service, agent, reader):
+    first, second = (record(service, agent, customer, at=RATE.valid_from) for customer in (CUSTOMER_ID, CUSTOMER_ID_TWO))
+    finance = service.finance_costs
+    pool = activity(first, second)
+    finance.activities = (pool,)
+    original = service.get_service_costs(reader, first["case_id"]).data
+    finance.rates = (replace(RATE, per_minute=Decimal("2.2500")),)
+    finance.activities = (replace(pool, amount=Decimal("100.010000"), weights=tuple(reversed(pool.weights))),)
+    assert service.get_service_costs(reader, first["case_id"]).data == original
