@@ -392,3 +392,39 @@ def test_concurrent_read_observes_only_commit_or_complete_rollback(
     assert lookup(service, sales_a, entry)["kind"] == "accepted"
     assert repo.snapshot() == committed
     downstream(1)
+
+
+def test_lookup_honors_the_commands_uuid_normalization_without_rewriting_bytes(m11, entry, sales_a):
+    actor = replace(sales_a, actor_id="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+    raw = RAW.replace(SALES_A.encode(), actor.actor_id.upper().encode())
+    service = m11["service"]
+    first = send(service, actor, entry, raw)
+    result = lookup(service, actor, entry, raw_body_sha256=sha256(raw).hexdigest())
+    assert result["kind"] == "accepted"
+    assert result["command"]["actor_id"] == actor.actor_id
+    assert result["command"]["body"].encode() == raw
+    assert result["assignment"] == first.data
+
+
+@pytest.mark.parametrize("field", ["actor", "operation", "object", "fingerprint", "result", "incomplete"])
+def test_inconsistent_or_incomplete_receipt_cannot_confirm(m11, sales_a, sales_b, entry, field):
+    service = m11["service"]
+    repo = m11["repository"]
+    send(service, sales_a, entry)
+    state = repo.snapshot()
+    receipt = state.idempotency[RECEIPT]
+    if field == "actor":
+        receipt.actor_id = sales_b.actor_id
+    elif field == "operation":
+        receipt.operation = "assign_maintenance_owner"
+    elif field == "object":
+        receipt.claim_evidence = replace(receipt.claim_evidence, pool_entry_id=str(uuid4()))
+    elif field == "fingerprint":
+        receipt.request_sha256 = "0" * 64
+    elif field == "result":
+        receipt.response_value["salesperson_id"] = sales_b.actor_id
+    elif field == "incomplete":
+        receipt.completed_at = None
+    repo.replace_for_test(state)
+    assert lookup(service, sales_a, entry) == {"kind": "unknown"}
+    assert repo.snapshot() == state
