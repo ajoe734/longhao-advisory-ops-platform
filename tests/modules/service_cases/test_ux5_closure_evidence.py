@@ -1458,3 +1458,61 @@ def test_fulfillment_recording_reports_a_named_dependency_error_when_evidence_is
             {"occurred_at": wire_time(NOW), "minutes_spent": 30, "outcome": "review_completed", "outcome_summary": "regression probe"},
             expected_version=1, idempotency_key="fulfillment-no-evidence-001",
         )
+
+
+def _writes(m13):
+    snapshot = m13["repository"].snapshot()
+    return (
+        {k: (v.version, v.status, v.linked_refund_id) for k, v in snapshot.cases.items()},
+        snapshot.case_resolutions, snapshot.outbox,
+        [e for e in snapshot.audit_events if e.result == "succeeded" and e.action in
+         {"resolve_service_case", "reopen_service_case"}],
+    )
+
+
+@pytest.mark.parametrize("entry", ["event", "first", "omitted"])
+def test_sixth_review_shared_payment(m13, agent, entry):
+    from tests.modules.service_cases.test_m13_contract_worker_http import incoming
+
+    service = m13["service"]
+    feed = service.refund_outcomes = FakeRefundOutcomes()
+    consumer = M13EventConsumer(m13["repository"], feed)
+    contract, payment, refund = (str(uuid4()) for _ in range(3))
+    a, b = [
+        create_case(service, agent, f"shared-create-{customer}", category="refund",
+                    customer_id=customer, contract_id=contract, payment_id=payment).data
+        for customer in (CUSTOMER_ID, CUSTOMER_ID_TWO)
+    ]
+    version = _log_outbound_notice(m13, agent, b["id"], b["version"], "shared-b")
+    feed.set_status(TENANT, refund, "confirmed")
+    event = incoming("finance.refund_confirmed", "M14", "refund", refund, 1, {
+        "refund_id": refund, "contract_id": contract, "original_payment_id": payment,
+        "allocation_snapshot_id": str(uuid4()), "confirmed_at": wire_time(NOW),
+    })
+    if entry == "omitted":
+        feed.link(TENANT, refund, CUSTOMER_ID_TWO, contract, payment)
+        assert consumer.consume(event).result_code == "refund_link_confirmed:1"
+        version += 1
+        feed.link(TENANT, refund, CUSTOMER_ID, contract, payment)
+
+    before = _writes(m13)
+    if entry == "event":
+        assert consumer.consume(event).status == "retry"
+    else:
+        body = _resolve_body(linked_refund_id=refund) if entry == "first" else _resolve_body()
+        with pytest.raises(ConflictError, match="refund"):
+            service.resolve_service_case(agent, b["id"], body, expected_version=version,
+                                         idempotency_key="shared-blocked-001")
+        assert "resolve_service_case" not in service.get_service_case(agent, b["id"]).data["allowed_actions"]
+    assert _writes(m13) == before
+    feed.link(TENANT, refund, CUSTOMER_ID_TWO, contract, payment)
+    if entry == "event":
+        assert consumer.consume(event).result_code == "refund_link_confirmed:1"
+        assert service.get_service_case(agent, a["id"]).data["linked_refund_id"] is None
+        version += 1
+    resolved = service.resolve_service_case(
+        agent, b["id"], _resolve_body(linked_refund_id=refund) if entry == "first" else _resolve_body(),
+        expected_version=version, idempotency_key="shared-recovered-001",
+    ).data
+    assert resolved["linked_refund_id"] == refund
+    assert next(iter(_writes(m13)[1].values())).linked_refund_id == refund
