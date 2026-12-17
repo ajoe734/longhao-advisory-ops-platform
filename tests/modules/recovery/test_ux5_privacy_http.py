@@ -12,11 +12,10 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 
-from longhao_platform.bus import CommandBus
+from longhao_platform.app import SyntheticAuthenticator
 from longhao_platform.contracts import EventCatalog, PlatformConfig
-from longhao_platform.store import InMemoryAtomicStore
 from longhao_platform.types import PlatformError
-from modules.recovery.privacy import AGGREGATE, PrivacyRequests
+from modules.recovery.privacy import AGGREGATE
 from modules.recovery.privacy_http import PRIVACY_PATH, create_privacy_router
 from modules.recovery.privacy_ports import Receipt
 from test_ux5_privacy_requests import Scenario, catalog  # noqa: F401  (fixture reuse)
@@ -24,31 +23,14 @@ from test_ux5_privacy_requests import Scenario, catalog  # noqa: F401  (fixture 
 PATH = f"/api/v1{PRIVACY_PATH}"
 
 
-class FakeAuthenticator:
-    """Stands in for the platform authenticator: opaque tokens only, like the real one."""
-
-    def __init__(self):
-        self.tokens = {}
-
-    def authenticate(self, request):
-        if request.headers.get("x-tenant-id"):
-            raise PlatformError(400, "UNTRUSTED_TENANT_HEADER")
-        principal = self.tokens.get(request.headers.get("authorization", ""))
-        if principal is None:
-            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
-        return principal
-
-
 class Http:
-    def __init__(self, scenario, catalog_override=None):
+    def __init__(self, scenario):
         self.s = scenario
-        if catalog_override is not None:
-            scenario.store = InMemoryAtomicStore(catalog_override)
-            scenario.bus = CommandBus(scenario.store)
-            scenario.core = PrivacyRequests(scenario.bus, scenario.source, scenario.source, scenario.source)
-        self.auth = FakeAuthenticator()
-        for name in ("owner", "maker", "checker", "service"):
-            self.auth.tokens[f"token-{name}"] = getattr(scenario, name)
+        # Scope synthetic identities to this instance. Exercise the platform's header checks.
+        self.auth = SyntheticAuthenticator()
+        self.auth._principals = {
+            f"token-{name}": getattr(scenario, name) for name in ("owner", "maker", "checker", "service")
+        }
         app = FastAPI()
 
         @app.middleware("http")
@@ -143,11 +125,13 @@ def test_full_flow_through_http_matches_core(http):
 def test_authentication_comes_from_the_authenticator_only(http):
     http.act("owner", "receive")
     before = http.effects()
-    for headers in ({"Authorization": "forged"}, {}, {"Authorization": "token-owner", "X-Tenant-Id": str(uuid4())}):
+    for headers, status in (({"Authorization": "forged"}, 401), ({}, 401),
+                            ({"Authorization": "token-owner", "X-Tenant-Id": str(uuid4())}, 400)):
         response = http.client.post(f"{PATH}/{http.uid}/actions", json={"action": "refresh"},
                                     headers={"If-Match": '"1"', "Idempotency-Key": f"http:{uuid4()}", **headers})
-        assert response.status_code in (400, 401)
+        assert response.status_code == status
     assert http.client.get(f"{PATH}/{http.uid}").status_code == 401
+    assert http.client.get(f"{PATH}/{http.uid}/case").status_code == 401
     assert http.effects() == before
 
 
@@ -208,6 +192,8 @@ def test_supplement_then_refresh_keeps_received_time(http):
     view = http.get("owner").json()
     assert view["status"] == "needs_supplement" and view["missing"] == ["identity", "secure_channel"]
     http.reject("owner", {"action": "assess"}, 403, "PRIVACY_ACCESS_DENIED")
+    http.reject("maker", {"action": "assess"}, 409, "PRIVACY_ASSESSMENT_UNAVAILABLE")
+    http.reject("owner", {"action": "reply"}, 409, "PRIVACY_SUPPLEMENT_REQUIRED")
     http.s.change(verified_subject_id=original.subject_id, channel_id=original.channel_id)
     assert http.act("owner", "refresh").json()["status"] == "ready"
     assert http.get("owner").json()["received_at"] == view["received_at"]
@@ -217,7 +203,7 @@ def test_approval_by_another_person_only(http):
     http.act("owner", "receive")
     # One person holding both duties still cannot decide their own assessment.
     both = replace(http.s.maker, roles=http.s.maker.roles | http.s.checker.roles)
-    http.auth.tokens["token-both"] = both
+    http.auth._principals["token-both"] = both
     http.s.source.granted.add((http.s.tenant, both.actor_id, http.uid))
     http.act("both", "assess")
     target = http.target()
@@ -253,9 +239,8 @@ def test_lost_response_replays_original_and_never_repeats_work(http):
     assert http.operations() == operations and http.effects() == before
     http.reject("owner", {"action": "refresh"}, 409, "PRIVACY_ALREADY_PROCESSED")
     # A same key with a different action is a conflict, never a second process.
-    clash = http.post("owner", {"action": "reply"}, key=key)
-    assert clash.status_code == 409
-    assert http.effects() == before
+    http.reject("owner", {"action": "reply"}, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT",
+                key=key, version=first.json()["version"] - 1)
 
 
 def test_unknown_outcome_queries_only_the_original_operation(http):
@@ -281,14 +266,33 @@ def test_unknown_outcome_queries_only_the_original_operation(http):
     http.reject("owner", {"action": "reply"}, 409, "PRIVACY_WORK_PENDING")
     http.reject("owner", {"action": "lookup", "operation_id": str(uuid4())}, 409, "PRIVACY_LOOKUP_UNAVAILABLE")
     assert [op["operation_id"] for op in http.operations()] == [w["operation_id"] for w in (work, first, second)]
-    assert {c[2] for c in http.s.source.calls} <= {UUID(w["operation_id"]) for w in (work, first, second)}
+    assert http.s.source.calls == calls
     assert http.lookup(second).json()["status"] == "reply_ready"
     http.act("owner", "reply")
     reply = http.operations()[-1]
     http.s.source.receipts[UUID(reply["operation_id"])] = TimeoutError()
     assert http.act("owner", "lookup", operation_id=reply["operation_id"]).json()["status"] == "reply_pending"
     http.reject("owner", {"action": "reply"}, 409, "PRIVACY_RECEIPT_PENDING")
+    assert http.lookup(reply, "delivered").json()["status"] == "responded"
+    assert http.s.source.calls == [
+        (http.s.tenant, http.uid, UUID(op["operation_id"])) for op in (work, first, second, second, reply, reply)
+    ]
     assert len(http.operations()) == 4
+
+
+@pytest.mark.parametrize("field", ["tenant_id", "request_id", "operation_id"])
+def test_mismatched_receipt_cannot_confirm_the_original_operation(http, field):
+    http.approve()
+    http.act("owner", "process")
+    work, = http.operations()
+    operation_id = UUID(work["operation_id"])
+    receipt = Receipt(http.s.tenant, http.uid, operation_id, "confirmed", uuid4(), datetime.now(timezone.utc))
+    http.s.source.receipts[operation_id] = replace(receipt, **{field: uuid4()})
+    http.reject("owner", {"action": "lookup", "operation_id": str(operation_id)}, 409, "PRIVACY_RECEIPT_MISMATCH")
+    assert http.operations() == [work]
+    assert http.get("service", "/case").json()["customer_result"] is None
+    assert http.lookup(work).json()["status"] == "reply_ready"
+    assert http.s.source.calls == [(http.s.tenant, http.uid, operation_id)] * 2
 
 
 def test_returned_reply_reapproval_sends_one_new_reply_without_reprocessing(http):
@@ -315,18 +319,41 @@ def test_returned_reply_reapproval_sends_one_new_reply_without_reprocessing(http
 
 
 def test_revoked_authority_and_cross_tenant_are_denied_and_atomic(http):
-    http.act("owner", "receive")
-    outsider = replace(http.s.owner, actor_id=uuid4(), tenant_id=uuid4())
-    http.auth.tokens["token-outsider"] = outsider
-    before = http.effects()
-    assert http.post("outsider", {"action": "refresh"}).status_code in (403, 404)
-    assert http.client.get(f"{PATH}/{http.uid}", headers={"Authorization": "token-outsider"}).status_code in (403, 404)
-    assert http.effects() == before
+    key = f"http:{uuid4()}"
+    body = {"action": "receive"}
+    assert http.post("owner", body, key=key, version=0).status_code == 200
+    outsider = replace(http.s.owner, tenant_id=uuid4())
+    http.auth._principals["token-outsider"] = outsider
+    http.reject("outsider", body, 403, "PRIVACY_ACCESS_DENIED", key=key, version=0)
+    # A grant for the same actor and request UUID in another tenant cannot authorize this source.
+    http.s.source.granted.add((outsider.tenant_id, outsider.actor_id, http.uid))
+    http.reject("outsider", body, 404, "PRIVACY_REQUEST_NOT_FOUND", key=key, version=0)
+    assert http.get("outsider").status_code == 404
+    assert http.s.store.aggregate(outsider.tenant_id, AGGREGATE, http.uid) is None
     http.s.source.granted.discard((http.s.tenant, http.s.owner.actor_id, http.uid))
+    http.reject("owner", body, 403, "PRIVACY_ACCESS_DENIED", key=key, version=0)
     http.reject("owner", {"action": "refresh"}, 403, "PRIVACY_ACCESS_DENIED")
     assert http.get("owner").status_code == 403
     assert http.get("owner", "/case").status_code == 403
     assert http.get("service", "/case").status_code == 200
+
+
+def test_replay_requires_the_same_current_subject_and_authorized_actor(http):
+    key = f"http:{uuid4()}"
+    body = {"action": "receive"}
+    first = http.post("owner", body, key=key, version=0)
+    assert first.status_code == 200
+    http.act("maker", "assess")
+    before = http.effects()
+    replay = http.post("owner", body, key=key, version=0)
+    assert replay.headers["idempotency-replayed"] == "true" and replay.json() == first.json()
+    assert replay.headers["etag"] == '"1"' and http.get("owner").headers["etag"] == '"2"'
+    assert http.effects() == before
+    http.auth._principals["token-peer"] = http.s.actor("cms_operator")
+    http.reject("peer", body, 412, "STALE_AGGREGATE_VERSION", key=key, version=0)
+    http.s.change(subject_id=uuid4())
+    http.reject("owner", body, 404, "PRIVACY_REQUEST_NOT_FOUND", key=key, version=0)
+    assert http.get("service", "/case").status_code == 404
 
 
 def test_restricted_investigation_data_never_reaches_service_or_customer(http):
@@ -347,13 +374,20 @@ def test_restricted_investigation_data_never_reaches_service_or_customer(http):
         assert sensitive not in exposed
 
 
-def test_unregistered_event_contract_is_rejected_and_rolled_back(tmp_path):
+def test_unregistered_event_contract_is_rejected_and_rolled_back(catalog):
     official = EventCatalog.load(PlatformConfig(environment="test").event_registry_path)
-    http = Http(Scenario(official), catalog_override=official)
-    before = http.effects()
-    response = http.post("owner", {"action": "receive"}, version=0)
-    assert (response.status_code, response.json()["title"]) == (500, "EVENT_CONTRACT_NOT_REGISTERED")
-    assert http.s.record() is None and http.effects() == before
-    assert not http.s.store.outbox() and not http.s.store.audits() or all(
-        a.outcome != "success" for a in http.s.store.audits())
+    http = Http(Scenario(official))
+    key = f"http:{uuid4()}"
+    body = {"action": "receive"}
+    http.reject("owner", body, 500, "EVENT_CONTRACT_NOT_REGISTERED", key=key, version=0)
+    assert http.s.record() is None and not http.s.store.outbox() and not http.s.store.audits()
     assert http.get("owner").status_code == 404
+    # Only the isolated store switches to the proposal. No receipt survived the failed transaction.
+    http.s.store.catalog = catalog
+    retry = http.post("owner", body, key=key, version=0)
+    assert retry.status_code == 200 and retry.headers["idempotency-replayed"] == "false"
+    audit, = http.s.store.audits()
+    event, = http.s.store.outbox()
+    assert audit.correlation_id == event.correlation_id
+    assert audit.resource_id == event.aggregate_id == http.uid
+    assert event.aggregate_version == retry.json()["version"] == 1
