@@ -235,6 +235,27 @@ test("denied, processing, loading and empty never retain the sign control or pre
   }
 });
 
+test("a new edition of the same report requires review but has its own CAS version", t => {
+  const { render, calls } = mount(t);
+  render(conflict());
+  act(() => reload().click());
+  render(ready({ id: crypto.randomUUID(), version: 1, version_number: 3 }));
+  assertBlocked(calls, /重新檢視/);
+  assert.equal(reload(), undefined);
+  act(() => review().click());
+  assert.equal(confirm().disabled, false);
+  assert.deepEqual(calls, { sign: 0, reload: 1 });
+});
+
+test("a conflict does not attach a previous report's review to an unrelated ready report", t => {
+  const { render, calls } = mount(t);
+  render(conflict());
+  render(ready({ report_id: crypto.randomUUID(), id: crypto.randomUUID() }));
+  assert.equal(review(), null);
+  assert.equal(confirm().disabled, false);
+  assert.deepEqual(calls, { sign: 0, reload: 0 });
+});
+
 for (const key of ["click", "Enter", " "]) {
   test("normal ready accepts one explicit " + (key === " " ? "Space" : key), t => {
     const { render, calls } = mount(t);

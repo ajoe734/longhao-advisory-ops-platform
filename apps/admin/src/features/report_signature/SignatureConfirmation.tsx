@@ -27,7 +27,7 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
     const minimum = state.kind === "conflict" ? state.currentVersion : version;
     setRecheck(previous => ({
       tenantId, reportId, versionId,
-      minimumVersion: previous?.tenantId === tenantId && previous.versionId === versionId
+      minimumVersion: previous && previous.tenantId === tenantId && previous.versionId === versionId
         ? Math.max(previous.minimumVersion, minimum) : minimum,
     }));
   }, [state, signer.credentialId, signer.qualificationStatus, signer.signerDisplayName]);
@@ -41,26 +41,29 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
   if (state.kind === "empty") return <p>{state.message}</p>;
   if (state.kind === "processing") return <p role="status">簽署請求處理中，收據：{state.receiptId}</p>;
   const version = state.value;
-  const needsReview = recheck?.tenantId === version.tenant_id && recheck.reportId === version.report_id;
+  const needsReview = recheck !== undefined && recheck.tenantId === version.tenant_id && recheck.reportId === version.report_id;
   // currentVersion is the CAS version of this resource, not the report's edition number.
-  const behind = needsReview && recheck.versionId === version.id && version.version < recheck.minimumVersion;
-  const reloadReason = state.kind === "stale"
-    ? "顯示資料可能已過期，請重載並重新檢視後再簽署"
-    : state.kind === "conflict" || behind
-      ? "版本衝突，請重載並重新檢視後再簽署"
-      : undefined;
-  const blockedReason = reloadReason ?? (
-    version.state !== "ready_to_sign" ? "缺任一必要覆核或凍結尚未完成，暫不能簽署"
-    : !isAllowed(version.allowed_actions, "request_analyst_signature") ? "目前角色或資格不允許簽署"
-    : signer.qualificationStatus !== "qualified" ? "目前簽署者資格未確認，暫不能簽署"
-    : undefined
-  );
-  const missingReason = blockedReason ?? (needsReview && !reviewed ? "請先確認已重新檢視此版本" : undefined);
+  const mustReload = state.kind !== "ready"
+    || (needsReview && recheck.versionId === version.id && version.version < recheck.minimumVersion);
+  let blockedReason: string | undefined;
+  if (mustReload) {
+    blockedReason = state.kind === "stale"
+      ? "顯示資料可能已過期，請重載並重新檢視後再簽署"
+      : "版本衝突，請重載並重新檢視後再簽署";
+  } else if (version.state !== "ready_to_sign") {
+    blockedReason = "缺任一必要覆核或凍結尚未完成，暫不能簽署";
+  } else if (!isAllowed(version.allowed_actions, "request_analyst_signature")) {
+    blockedReason = "目前角色或資格不允許簽署";
+  } else if (signer.qualificationStatus !== "qualified") {
+    blockedReason = "目前簽署者資格未確認，暫不能簽署";
+  }
+  const showReview = needsReview && !blockedReason;
+  const missingReason = showReview && !reviewed ? "請先確認已重新檢視此版本" : blockedReason;
   const allowed = missingReason === undefined;
   return <section className="m07-panel" aria-labelledby="sign-confirm-title">
     <h1 id="sign-confirm-title">簽署確認</h1>
-    {reloadReason && <div role={state.kind === "stale" ? "status" : "alert"}>
-      <strong id="sign-blocked">{reloadReason}</strong>
+    {mustReload && <div role={state.kind === "stale" ? "status" : "alert"}>
+      <strong id="sign-blocked">{missingReason}</strong>
       {state.message && <p>{state.message}</p>}
       <button type="button" onClick={onReload}>重載版本</button>
     </div>}
@@ -84,11 +87,11 @@ export function SignatureConfirmation({ state, signer, onConfirmSign, onReload }
       <p>受眾服務範圍：{version.audience_policy.service_codes.join("、")}（需 entitlement 狀態：{version.audience_policy.required_entitlement_state}）</p>
     </section>
     <p role="status" className="m07-auto-publish-notice">簽署後自動發布；成功驗證簽章後系統會自動依上列通路與受眾規則發布，沒有另外的人工發布步驟。</p>
-    {needsReview && !blockedReason && <label>
+    {showReview && <label>
       <input type="checkbox" checked={reviewed} onChange={event => setReviewed(event.target.checked)} />
       我已重新檢視此版本的內容、通路文案與受眾規則
     </label>}
-    {missingReason && !reloadReason && <p id="sign-blocked" role="status">{missingReason}</p>}
+    {missingReason && !mustReload && <p id="sign-blocked" role="status">{missingReason}</p>}
     <button type="button" disabled={!allowed} title={missingReason} aria-describedby={allowed ? undefined : "sign-blocked"}
       onClick={allowed ? onConfirmSign : undefined}>
       確認簽署（簽署後自動發布）
