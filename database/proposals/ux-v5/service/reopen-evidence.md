@@ -64,3 +64,28 @@
   （UX5-SERVICE-DEV）這一個消費者的最小需求，供 steward 彙整多個任務的需求後統一決定。
 - 不在本提案內修改 `api/openapi.yaml`／`events/schemas/*`／`api/operation-catalog.json`。
 - 不承諾任何實作時程；本文件只是範圍與方案列舉，由 Supervisor／現任 steward 核定後再另開任務。
+
+## 六審後接回範圍（UX5-SERVICE-DEV）
+
+目前走既有 `get_service_case`、`resolve_service_case` 與 `reopen_service_case`。
+`api/openapi.yaml` 的 ServiceCase 禁止額外 JSON 欄位，互動清單的安全投影也不提供內容資產。
+本機 adapter 在有權結案的詳情 GET 附加下列 response headers，供兩個頁籤讀取同一版本的狀態。
+這是待 integration steward 收錄的本地提案。不得向一般客戶開放此投影或將證據 ID 當成下載授權。
+
+| 欄位 | 產生條件 |
+| --- | --- |
+| `X-Service-Closure-Block` | 原款待查、歸屬不符、技術義務未確認、原發送結果未知、缺通知。一次回傳優先處理的一項。 |
+| `X-Service-Notice-Id`、`X-Service-Notice-State`、`X-Service-Notice-At` | 具結案權限且通過前置檢核時，回傳本輪最新有效通知的證據 UUID、sent／delivered／read／offline 與 UTC 時間。未回傳時 UI 停用結案。 |
+| `Cache-Control` | 案件詳情回傳 private, no-store。 |
+
+重開說明仍只在記憶體 SLA 歷史中。正式持久化請 data steward 依 `database/migrations/0001_domains.sql` 的
+`support.sla_event`、`support.case_file`、`support.interaction`、`support.response_dispatch`、
+`support.response_receipt` 與現行關聯約束規劃下列項目。
+
+- 保留原始 `reason_code`，分欄保留交接佇列、重開說明與證據關聯。各表關聯以同一 tenant、case 為界。
+- 重開事件 ID 區隔輪次，案件、互動、轉交與發送使用同一輪標識。時間相同的歷史資料若無法確認順序，保留待查。
+- 回執須指向該租戶、原回覆的匹配發送嘗試。隔離回執不得在後續查詢自動升格。
+- 線下通知及拒絕／撤回須保留原互動與權威核實來源，正式環境須核定觀察期間和非退款交接原因。
+  本地合成環境的 1 日觀察窗與 invoice_copy_only 僅為測試設定。
+- 以正式 PG repository 驗證同刻重開、並發 CAS、重播、跨租戶隔離、失敗回滾及重啟後證據查閱。
+  本卡無 migration，通用資料庫 CI 不涵蓋尚未落地的 M13 欄位與 repository。

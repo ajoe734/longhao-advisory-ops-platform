@@ -275,3 +275,67 @@ Supervisor 核定將 `apps/admin/tests/serve-workbench.py` 納入本卡 `write_s
 - `git diff --check`：無空白字元錯誤。
 - 未變更任何公開契約或 migration。此前待 Supervisor 核定之「擴充 write_scope 納入 `test_manual_scenarios.py` 或由 FOUNDATION 補種子」事項已由「擴充 write_scope 納入 `serve-workbench.py` 本身、owner 直接在根因修正」解決，不再需要個別處理 `test_manual_scenarios.py`。
 - 五審 #2（`invoice_copy_only` 子項）、#4（production `plugin.py` 接線）、#5、#6 維持前述已記錄之未解原因，本輪未動；未跑 PG、真實 finance_control／messaging provider、完整瀏覽器驗收；外部接線、成本與日程仍由 UX5-SERVICE 原卡續接。
+
+## UX5-SERVICE-DEV 六審接手與驗證（2026-12-17）
+
+原卡 UX5-SERVICE、其候選與外部驗收未變更。原生 dispatch `codex-20261217T024514Z-83427629`
+的 owner 為 Codex。本次 generation `62ea5c1e401d4628be5ae0689fc199fe` 僅此 worker 在途。
+前任沒有掛載中的同卡工作樹，Claude 本機、遠端及 [PR #133](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/133) 一致。
+指定隔離分支 `codex/ux5-service-dev` 原先已在 fetch 後的 `origin/dev`，普通 merge 保留兩個 parent。
+
+| 版本 | SHA |
+| --- | --- |
+| 本輪 dev base | `c80cd53d85c7afd5c504877590446c9b415e410b` |
+| 六審原稿 | `85f90563ff11050bb86ae3ec53de3c625de216dd` |
+| 合併後修前基線 | `c22fa7ef7b5ec2ca8b1b08dc144a842167d86380` |
+| 修後產品及測試 | `e4a7613f7b5feaf01b3c3d68ff30fb9b9ac2c4f5` |
+
+六輪 Codex 獨審退修可在本卡 `worker_outcomes` 的六筆 `reopen` 核對。依序為
+`e0ed00c178903a7d3bb93894b22f9ed8f07230c9`、
+`1a0f5b7a49f01c1dff3820bfe6cd84b8d31d5895`、
+`57478e16100960eb2464d1c113591fd2c5b5cb49`、
+`3358bdc48dd022ca4cf8ccc71a1db800840f66b1`、
+`0f7f025f1842c462b89dce6ac9285cb94fd0cf9e`、
+`85f90563ff11050bb86ae3ec53de3c625de216dd`。
+最新完整退修為 `codex-20261216T060856Z-af84eac1`。接手實作後 Codex 不審本候選。
+依 UC_14 C、D，S14_3 30–53、60–90，States 33–48，以及 OpenAPI、RBAC 的 M13 操作限制逐項追蹤如下。
+
+### 缺陷重現與修正邊界
+
+下表 Python 專項基準命令為
+`PYTHONPATH=apps/api/src:. python3 -B -m pytest -p no:cacheprovider tests/modules/service_cases/test_ux5_closure_evidence.py -q --tb=short`。
+各列列出篩選條件。修前失敗均為 exit 1，修後通過均為 exit 0。舊案仍保留於原 commit。
+`_unchanged`／`_writes` 比對前後所有案件版本、狀態、退款連結、CaseResolution、SLA、outbox 與兩個命令成功稽核。
+拒絕稽核及可重查 inbox 不算業務成功。測試走正式命令、M13Controller、worker、consumer 或 TestClient。
+
+| Finding／驗收項 | 原始碼與原因 | 修前 → 修後與證據 | 仍待驗證 |
+| --- | --- | --- | --- |
+| #3 原退款不可換案、換客戶或換筆 | `ports.verified_refund` 在一次唯讀 lookup 比對原案、客戶、契約、原款和結算狀態。原本 consumer 缺 port、首次無 owner 及歷史已連結均跳過核對。現在 plugin 將同一份合成結果註冊給 service 及 consumer。 | `aeabc620714a82ff3f66374ca4374a072bf48d0a` 用 `-k sixth_review`，event、first、omitted 3 failed。原事件誤套用，另兩例誤結案。修至 `34a60838664b788b1c7f6cba6a833b48650e3b1d` 加 qa/test_ux_v4_service.py 並用 `-k 'refund or shared_payment'`，20 passed、34 deselected。補正後同事件 retry 只連一案，省略 ID 仍保存實際核驗 ID。另補未知、失敗、對帳中及拒絕與確認事件矛盾的回復測試。 | M14 真實查詢 port、重試調度與 PG inbox。 |
+| #2 必要義務與一般後續 | `escalate_service_case` 分開保存 target_queue、reason_code。原本 sent 取代技術處置、finance 一律當退款。現在 `_handoffs`、`_refund_result`、`_unknown_technical_result_block` 依任務核對，改派不解除。 | 在 `34a6083` 加 `-k 'sixth_review_technical or sixth_review_invoice'` 兩例，送出登入說明即誤結案、發票副本誤擋。修至 `16ad0f2cbd1d4f31c27cc61473e94802d78db44f` 用 `-k 'technical or escalation or invoice or refund'`，25 passed、26 deselected。非關鍵 follow_up_due_at 保留。另在 `53f61ea` 加 `-k 'reopened_repair or finance_claims'`，重開修復 1 failed、4 passed。改以本輪重開事件查修復，實際完成才恢復。 | 真技術提供者、非退款原因清單核定。 |
+| #1 專責權限、通知、空白處置 | 原本 `add_case_interaction` 擴權且任何 email/outbound 皆可作證。現依 OpenAPI 8283 與 RBAC 只允許客服記錄對外互動。獨立核實的電話／現場證據須含同意。詳情 GET 依權限投影本輪證據，安全互動仍無內容資產。摘要去空白後必填。 | `ad8e979a4e64f3044cfac3ba61370ba980629c29` 用 `-k 'sixth_review and not (shared_payment or technical or invoice)'` 共 7 failed，含 blank、self_report 及下兩列。修至 `15a38e0c3dfc05d31867f7d5b13d76aa4cea0d0b` 模組 108 passed。qa/test_ux_v4_service.py 加 Windows test_scenario_fixture.py，9 passed。專責自行記錄 403，客服登未聯繫仍 409，核實後專責成功。 | 真線下核實、投影契約收錄。 |
+| #4 原筆回執 | `receive_service_response_receipt` 對應原發送與嘗試，隔離無嘗試、錯 ref 與時間矛盾。先前拒絕有效回執卻接受草稿。現 `_case_notices` 僅引用匹配證據。 | 同上 7 例的 matched_receipt[1/3] 及 wrong_dispatch。worker unknown 仍擋，原筆 delivered 復原。不用 A 的送達替 B 的 sent 報無回覆，B 補原筆回執並滿足觀察窗後成功。 | 真通路與回執來源。 |
+| #5 類型與同案重開 | `_validate_claim` 驗實際送達、觀察期間及同刻以後來訊。拒絕、撤回需有獨立確認的客戶決定。重開事件 ID 區隔同刻輪次，保留原案、處置及說明。 | 同上 7 例的 agreement、old_delivery。客戶同意不能記拒絕，重開不沿用舊回執。另測未配置及 5 分鐘觀察窗、明確拒絕、退款拒絕。 | 觀察窗尚待核定，合成世界 1 日，單元測試另注入 0、5 分鐘及未配置。 |
+| #6 回應遺失、衝突與實際送出 | 舊畫面自行產生通知、依輸入換鍵、依類別猜阻擋原因。兩頁籤共用 `CaseDecision`，以同登入 fetcher 和案號保存未確認的版本、內容、鍵。GET 後重驗版本、動作、原證據；新版比較後重填。 | `2477bb10964e2f02ed9400be788ae5af793da41a` 用 `node --test --test-name-pattern='lost ' tests/modules/service_cases/ux5-closure-evidence.test.mjs`，兩命令各 2 POST，2 failed。修至 `ffd9872b8f4ed5a7de237ef023e173d9784d2cad`，雙頁籤測試 `ad1f2e87f4d5e264cd231f483cf0a8e522d35f75` 17 passed。最終 19 passed，含真 TestClient 專責 GET、回應遺失僅 1 POST、失敗查詢與證據變更停用重送。 | jsdom 模擬傳輸，未執行瀏覽器。命令只留於同次登入的記憶體，整頁重載不持久保存內容。 |
+| 授權、版本、冪等、稽核一致 | `_run_command` 回傳舊結果前須先核對當前授權及 If-Match 存在。原本同一帳號撤權後可取得成功重播。 | `7726f4a403002b0cc0e4acd69ff62318aa766fc6` 專項 2 failed、59 passed，修至 `53f61ea68d35a594db1bdeba5933ca7a5f124625` 61 passed。兩命令驗 403／428／412／409、同文 200 保留 ETag，成功稽核各一次、單一結案事件與單一重開 SLA。 | 合成身分與記憶體交易，PG 並發及復原仍待驗。 |
+
+### 最終本機回歸
+
+Python 3.12.3，Node v22.23.5。下表均為 exit 0，無失敗或略過。
+聯合回歸自 `86490b787afadcac47f1a5f231b73fc07fda102b` 啟動，
+至 `e4a7613f7b5feaf01b3c3d68ff30fb9b9ac2c4f5` 僅變動 CaseDetail 與 Node 專項，
+前端全部以後者重建再跑。最後文件提交的完整 SHA 由 PR 與本卡同一候選紀錄核對。
+
+| 命令 | 結果 |
+| --- | --- |
+| `PYTHONPATH=apps/api/src:. python3 -B -m pytest -p no:cacheprovider tests/modules/service_cases qa/test_ux_v4_service.py qa/test_ui_registry.py tests/e2e/ux4_uat -q --tb=short` | 171 passed，77 subtests passed，307 秒。Starlette TestClient 的 httpx 相容性警告 1 項。 |
+| `npm run build --prefix apps/admin` | tsc、Vite 209 modules 成功，保留既有超過 500 kB 的 chunk 警告。 |
+| `node --test tests/modules/service_cases/ux5-closure-evidence.test.mjs` | 19 passed，含再查失敗或通知更換時撤銷原重試權限。 |
+| `node --test apps/admin/tests/*.test.mjs` | 111 passed。初次未建置 dist 時 5 passed、106 failed，建置後完整重跑。 |
+| `git diff --check origin/dev...HEAD` | 無空白錯誤。 |
+
+[PR #133 曾失敗的 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/49560440754)
+之 `tests/e2e/ux4_uat` 已包含於聯合回歸。新 PR 的同 SHA 完整 CI 與該步驟結果由 GitHub run 及原任務追蹤。
+兩頁籤以 jsdom、合成提供者和行程內 TestClient 驗證。未知請求鎖限於同登入的記憶體，
+整頁重載後需重查案件。此 VM 未啟動伺服器、瀏覽器或 Compose。未變更共用契約或核心 migration。
+授權投影、PG 持久化與正式參數見 [同案重開提案](../../../database/proposals/ux-v5/service/reopen-evidence.md)。
+UX5-SERVICE 仍需 PG、真實提供者、瀏覽器、成本及日程驗收。獨審與整合狀態依本卡的候選紀錄。
