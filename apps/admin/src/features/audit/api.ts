@@ -1,4 +1,4 @@
-import { CommandAttempts, type CommandKey } from "./CommandAttempts";
+import { CommandAttempts, type CommandIntent } from "./CommandAttempts";
 
 export const kinds = { annual: "年度", project: "專案" };
 export const planStates = { draft: "待範圍核定", fieldwork: "取證中", evidence_ready: "證據已封存", reported: "報告已留存" };
@@ -112,7 +112,7 @@ export class AuditApi {
     return this.fetcher(`/api/v1/audit${path}`, { signal }).then(unpack<T>);
   }
 
-  async post<T>(path: string, data: object, command: CommandKey, version?: number) {
+  async post<T>(path: string, data: Record<string, unknown>, command: CommandIntent, version?: number) {
     const attempt = this.attempts.begin(path, data, version, command);
     const headers: Record<string, string> = { "Content-Type": "application/json", "Idempotency-Key": attempt.key };
     if (attempt.version !== undefined) headers["If-Match"] = `"${attempt.version}"`;
@@ -120,7 +120,9 @@ export class AuditApi {
     try {
       response = await this.fetcher(`/api/v1/audit${path}`, { method: "POST", headers, body: attempt.body });
       const result = await unpack<T>(response);
-      if (!matchesReceipt(path, result, attempt.version)) throw new Error();
+      const replayed = response.headers.get("Idempotency-Replayed");
+      if ((attempt.version !== version && replayed !== "true")
+        || !matchesReceipt(path, result, attempt.version, command.tenantId, data)) throw new Error();
       attempt.finish("success");
       return result;
     } catch (failure) {
@@ -136,14 +138,25 @@ export class AuditApi {
 }
 
 // A successful HTTP status alone does not establish which record was saved.
-function matchesReceipt(path: string, result: unknown, version?: number) {
-  const receipt = result as Plan & { finding?: Assignment };
-  const [, , planId, , findingId, action] = path.split("/");
+function matchesReceipt(path: string, result: unknown, version: number | undefined,
+  tenantId: string | undefined, data: Record<string, unknown>) {
+  const [, , planId, segment, findingId, action] = path.split("/");
+  const expected = (version ?? 0) + 1;
   if (action === "remediation") {
-    const row = receipt?.finding;
-    return row?.plan_id === planId && row?.id === findingId && row?.version === (version ?? 0) + 1;
+    const row = (result as { finding?: Assignment })?.finding;
+    const submission = row?.submissions?.at(-1);
+    return row?.plan_id === planId && row?.id === findingId && row?.version === expected && row.state === "submitted"
+      && submission?.summary === data.summary && submission?.evidence_text === data.evidence_text;
   }
-  return Boolean(receipt?.id) && (!planId || receipt.id === planId) && receipt.version === (version ?? 0) + 1
-    && Array.isArray(receipt.allowed_actions) && Array.isArray(receipt.samples)
-    && Array.isArray(receipt.workpapers) && Array.isArray(receipt.findings) && Array.isArray(receipt.scopes);
+  const saved = result as Plan;
+  if (!saved?.id || (planId && saved.id !== planId) || saved.version !== expected
+    || (tenantId && saved.tenant_id !== tenantId) || !Array.isArray(saved.allowed_actions)
+    || !Array.isArray(saved.samples) || !Array.isArray(saved.workpapers)
+    || !Array.isArray(saved.findings) || !Array.isArray(saved.scopes)) return false;
+  if (segment === "reports") return saved.state === "reported" && saved.report?.note === data.note;
+  if (action === "review") {
+    const review = saved.findings.find(row => row.id === findingId)?.reviews.at(-1);
+    return review?.submission_sha256 === data.submission_sha256 && review?.decision === data.decision && review?.note === data.note;
+  }
+  return true;
 }

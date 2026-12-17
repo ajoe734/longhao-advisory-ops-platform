@@ -4,7 +4,7 @@ import { Action, CommandView, Note, UnknownCommands, field } from "./forms";
 import { FindingHistory, NewPlan, PlanDetail } from "./Plan";
 import "./audit.css";
 
-function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment; onSaved: () => void }) {
+function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment; onSaved: (historical: boolean) => void }) {
   const path = `/plans/${row.plan_id}/findings/${row.id}/remediation`;
   return <details>
     <summary>{row.title} · {findingStates[row.state]}</summary>
@@ -12,14 +12,14 @@ function AssignmentPanel({ api, row, onSaved }: { api: AuditApi; row: Assignment
     <FindingHistory finding={row} />
     {(row.state === "open" || row.state === "returned") &&
       <Action scope="target" label={row.state === "returned" ? "重新提送補正" : "提交改善證據"} version={row.version}
-        submit={(data, key) => api.post<{ finding: Assignment }>(path, {
+        submit={(data, intent) => api.post<{ finding: Assignment }>(path, {
           summary: field(data, "summary"), evidence_text: field(data, "evidence"),
-        }, key, row.version)}
+        }, intent, row.version)}
         onSaved={({ finding }) => {
           if (finding?.plan_id !== row.plan_id || finding.id !== row.id) {
             throw new Error("回應與提交的缺失不符，請重新載入工作區核對。");
           }
-          onSaved();
+          onSaved(finding.version <= row.version);
         }}>
         <Note name="summary" label="改善說明" /><Note name="evidence" label="合成改善證據" max={4000} />
       </Action>}
@@ -95,9 +95,12 @@ function AuditSession({ api }: { api: AuditApi }) {
     select(selected);
   };
   const savedPlan = (saved: Plan) => {
-    setPlan(saved);
+    // Replaying an earlier command can return a valid but historical receipt.
+    const historical = plan?.id === saved.id && saved.version <= plan.version;
+    if (!historical) setPlan(saved);
     setDetailError("");
-    setNotice(`已保存 ${saved.title} · ${planStates[saved.state]}`);
+    setNotice(historical ? `已核對原請求回執（版本 ${saved.version}）。請以最新計畫為準。`
+      : `已保存 ${saved.title} · ${planStates[saved.state]}`);
     setTick((n) => n + 1);
     setDetailTick((n) => n + 1);
   };
@@ -106,8 +109,8 @@ function AuditSession({ api }: { api: AuditApi }) {
     setCreating(false);
     savedPlan(saved);
   };
-  const savedFinding = () => {
-    setNotice("已提交改善證據，等候指定內稽複查。");
+  const savedFinding = (historical: boolean) => {
+    setNotice(historical ? "已核對原請求回執。請以最新改善紀錄為準。" : "已提交改善證據，等候指定內稽複查。");
     setTick((n) => n + 1);
   };
 
