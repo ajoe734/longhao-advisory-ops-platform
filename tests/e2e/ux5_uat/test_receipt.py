@@ -16,6 +16,18 @@ def test_real_selection():
     assert "UX5-OPS" in rows["E2E-07"]["owners"]
 
 
+def test_refund_requires_same_revision_and_never_selects_the_flow():
+    rows = receipt.ledger(receipt.sources())
+    selected = receipt.select(rows, ["S16.2"])
+    context = dict(product_sha="a" * 40, tool_sha="b" * 40, negative=False, selected=selected)
+    with pytest.raises(ValueError, match="same revision"):
+        receipt.validate_selection(context, selected)
+    assert rows["S16.2"]["owner"] == "UX5-REFUND"
+    assert selected == ["S16.2"]
+    assert receipt.probes(selected)[0].test_id == "refund.mjs::refund"
+    assert not receipt.probes(receipt.select(rows, ["UC-16-C", "S16.1", "S16.3", "E2E-05", "E2E-07"]))
+
+
 @pytest.mark.parametrize("requested", [
     [], ["UC-01-A", "UX5-UC-01-A-N01"], ["UX5-UC-01-A-E99"], ["S00.1", "S00.1"], ["E2E-08"],
 ])
