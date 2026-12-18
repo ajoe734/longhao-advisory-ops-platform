@@ -4,6 +4,7 @@ from uuid import uuid4
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 import pytest
+from starlette.datastructures import Headers
 
 from modules.service_cases.http import M13Controller, create_fastapi_router
 from tests.modules.service_cases.conftest import case_body
@@ -22,6 +23,7 @@ def client_for(m13, principal):
 
 
 def assert_bad_key(response):
+    assert response.status_code == 422
     problem = assert_problem(response, 422, "validation_failed")
     assert [error["field"] for error in problem["field_errors"]] == ["Idempotency-Key"]
     assert KEY not in response.text and OTHER not in response.text
@@ -50,11 +52,14 @@ def test_create_requires_exactly_one_valid_key(m13, agent, keys):
     assert_unchanged(m13, before)
 
 
-def test_controller_counts_case_variants_before_normalizing(m13, agent):
+@pytest.mark.parametrize("headers", [
+    {"Idempotency-Key": KEY, "IDEMPOTENCY-KEY": OTHER},
+    Headers(raw=[(b"idempotency-key", KEY.encode()), (b"Idempotency-Key", OTHER.encode())]),
+])
+def test_controller_counts_case_variants_before_normalizing(m13, agent, headers):
     before = m13["repository"].snapshot()
     result = M13Controller(m13["service"]).handle(
-        "create_service_case", agent, body=case_body(),
-        headers={"Idempotency-Key": KEY, "IDEMPOTENCY-KEY": OTHER},
+        "create_service_case", agent, body=case_body(), headers=headers,
     )
     assert result.status == 422 and result.body["code"] == "validation_failed"
     assert result.body["field_errors"][0]["field"] == "Idempotency-Key"
