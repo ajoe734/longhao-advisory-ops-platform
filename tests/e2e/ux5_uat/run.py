@@ -38,32 +38,62 @@ def build_fixture():
     return app
 
 
+def seeded_workbench(*, matching=False, member=False):
+    """Compose the selected QA inputs before the single workbench bootstrap."""
+    from contextlib import ExitStack
+    from functools import partial
+    from unittest.mock import patch
+    from longhao_platform import synthetic_seed as seed
+    from longhao_platform.app import PlatformRuntime
+    from modules.compliance.gate import (
+        CUSTOMER_DISPLAY, DEDICATED_MEMBER_PORTFOLIO, MODEL_SIGNAL_SUBSCRIPTION, SERVICE_ACTIVATION,
+    )
+    from qa.test_ux_v4_compliance import CompanyAuthorityFixture
+
+    authority = CompanyAuthorityFixture()
+    if matching:
+        authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+    if member:
+        authority.approve(DEDICATED_MEMBER_PORTFOLIO, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
+    bootstrap = partial(PlatformRuntime.bootstrap, company_approvals=authority)
+    seed_app, onboard = seed.seed_app, seed.onboard_customer
+    summary = {}
+
+    def remember(app, runtime):
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers,
+                        "synthetic workbench required")
+        summary.update(seed_app(app, runtime))
+        return summary
+
+    def onboard_dedicated(seeder, config, actor, name, phone, **options):
+        # Keep member-a's normal package. Finish member-b's seed through the
+        # real onboarding workflow instead of stopping this synthetic case at KYC.
+        if actor != "member-b":
+            return onboard(seeder, config, actor, name, phone, **options)
+        from modules.member_portfolio.synthetic import SYNTHETIC_MEMBER_SERVICE_CODE
+        from qa.test_ux_v4_uat import DedicatedSeeder
+
+        receipt.require(options == {"stop_after": "kyc"}, "unexpected member-b seed")
+        demo = DedicatedSeeder(seeder.client, seeder.world)
+        with patch.object(seed, "SERVICE_CODE", SYNTHETIC_MEMBER_SERVICE_CODE):
+            return onboard(demo, seed.seed_configuration(demo), actor, name, phone)
+
+    with ExitStack() as setup:
+        setup.enter_context(patch.object(PlatformRuntime, "bootstrap", bootstrap))
+        setup.enter_context(patch.object(seed, "seed_app", remember))
+        if member:
+            setup.enter_context(patch.object(seed, "onboard_customer", onboard_dedicated))
+        app = build_fixture()
+    return app, summary
+
+
 class MatchingWorld:
     """Supply only the synthetic company port and M03 inputs to the normal workbench."""
 
-    def __init__(self):
-        from functools import partial
-        from unittest.mock import patch
-        from longhao_platform import synthetic_seed
-        from longhao_platform.app import PlatformRuntime
+    def __init__(self, seeded=None):
         from longhao_platform.synthetic_world import existing_world
-        from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION
-        from qa.test_ux_v4_compliance import CompanyAuthorityFixture
 
-        authority = CompanyAuthorityFixture()
-        authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
-        bootstrap = partial(PlatformRuntime.bootstrap, company_approvals=authority)
-        seed = synthetic_seed.seed_app
-
-        def remember(app, runtime):
-            receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers,
-                            "synthetic matching fixture required")
-            self.summary = seed(app, runtime)
-            return self.summary
-
-        # serve-workbench.py owns bootstrap and discards seed_app's return value.
-        with patch.object(PlatformRuntime, "bootstrap", bootstrap), patch.object(synthetic_seed, "seed_app", remember):
-            self.app = build_fixture()
+        self.app, self.summary = seeded or seeded_workbench(matching=True)
         self.world = existing_world(self.app.state.runtime)
         self.customer = self.summary["customers"][0]
 
@@ -194,18 +224,104 @@ class AuditWorld:
         return dict(binding=binding, scope=self.scope, originals=originals, proofs=self.proofs, plans=plans)
 
 
+class MemberWorld:
+    """UC-09 setup through M02 commands, then read only committed originals."""
+
+    def __init__(self, app, summary):
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_seed import Seeder
+        from longhao_platform.synthetic_world import existing_world
+        from qa import test_ux_v4_member_portfolio as qa
+
+        self.runtime = app.state.runtime
+        world = existing_world(self.runtime)
+        entry, = (row for row in summary["customers"] if row["member"] == "member-b")
+        self.contract_id = UUID(entry["contract_id"])
+        self.tenant = UUID(world.tenant_id)
+        route = qa.workspace(entry)
+        with TestClient(app) as client:
+            s = Seeder(client, world)
+            customer = world.customer_for(s.actor("member-b"))
+            receipt.require(world.tenant_id == receipt.TENANT and entry["stage"] == "effective"
+                            and customer == entry["customer_id"] != world.customer_for(s.actor("member-a")),
+                            "mixed member subject")
+            contract = s.call("contract-operator", "GET", "/contracts/" + entry["contract_id"]).body
+            self.contract = {k: contract[k] for k in ("tenant_id", "id", "customer_id", "state", "version")}
+            self.contract["services"] = [row["service_code"] for row in contract["services"]]
+            entitlement, = s.call("contract-operator", "GET", f"/customers/{customer}/entitlements").body["items"]
+            self.entitlement = {k: entitlement[k] for k in (
+                "tenant_id", "id", "customer_id", "contract_id", "state", "version", "service_code",
+                "valid_from", "valid_until",
+            )}
+            initial = s.call("member-b", "GET", route)
+            receipt.require(initial.etag == '"1"' and initial.body["status"] == "authorization_required"
+                            and initial.body["entitlement_id"] == entitlement["id"], "invalid dedicated contract")
+            consent = s.call("member-b", "POST", route + "/authorization", {
+                "scopes": [qa.ANALYSIS], "policy_version": initial.body["policy_version"],
+                "policy_sha256": initial.body["policy_sha256"],
+            }, etag=initial.etag)
+            source = qa.source_for(s, entry)
+            bound = qa.bind(s, route, consent.etag, source)
+            receipt.require((consent.etag, bound.etag) == ('"2"', '"3"'), "wrong member setup versions")
+            self.source_id = str(source.id)
+            self.reader = s.service("M02", "member_portfolio_binding")
+        self.before = self.snapshot()
+
+    def snapshot(self):
+        from dataclasses import asdict
+        from datetime import datetime
+        from modules.member_portfolio.service import AGGREGATE, wire_time
+
+        store = self.runtime.store
+        record = store.aggregate(self.tenant, AGGREGATE, self.contract_id)
+        ref = UUID(record.state["portfolio"]["member_portfolio_ref"])
+        current = self.reader.lookup_binding(self.tenant, ref)
+        receipt.require(current is not None, "member binding missing")
+        authority = {k: wire_time(v) if isinstance(v, datetime) else str(v) if isinstance(v, UUID) else v
+                     for k, v in asdict(current).items()}
+        # Only the member workspace. Other selected probes can commit unrelated commands.
+        audits = [dict(action=a.action, actor=str(a.actor_id), outcome=a.outcome, correlation=str(a.correlation_id))
+                  for a in store.audits(self.tenant) if a.resource_type == AGGREGATE]
+        events = [dict(id=str(e.event_id), type=e.event_type, version=e.aggregate_version, payload=e.payload,
+                       correlation=str(e.correlation_id)) for e in store.outbox(self.tenant)
+                  if e.aggregate_type == AGGREGATE]
+        commands = [dict(action=action, actor=str(actor), version=r.result.version, response=r.result.response,
+                         events=list(map(str, r.result.event_ids)))
+                    for (tenant, actor, action, _), r in store._receipts.items()
+                    if tenant == self.tenant and r.result.aggregate_id == self.contract_id]
+        return dict(version=record.version, state=record.state, authority=authority,
+                    commands=commands, audits=audits, events=events)
+
+    def evidence(self, binding):
+        return dict(binding=binding, contract=self.contract, entitlement=self.entitlement, source_id=self.source_id,
+                    before=self.before, after=self.snapshot())
+
+
+def build_worlds(directory):
+    names = {probe.command for probe in receipt.PROBES.values()
+             if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
+    if names & {"matching", "member"}:
+        app, summary = seeded_workbench(matching="matching" in names, member="member" in names)
+    else:
+        app = build_fixture()
+    worlds = {}
+    if "member" in names:
+        worlds["member"] = MemberWorld(app, summary)
+    if "audit" in names:
+        worlds["audit"] = AuditWorld(app, directory)
+    if "matching" in names:
+        # Finish setup commands first. Writes advance the synthetic refresh worker.
+        matching = MatchingWorld((app, summary))
+        matching.prepare(directory)
+        worlds["matching"] = matching
+    receipt.require(worlds.keys() == names, "missing probe fixture")
+    return app, worlds
+
+
 def serve():
     import uvicorn
 
-    worlds = {}
-    matching = MatchingWorld() if Path("matching-binding.json").exists() else None
-    app = matching.app if matching else build_fixture()
-    if Path("audit-binding.json").exists():
-        worlds["audit"] = AuditWorld(app, Path.cwd())
-    if matching:
-        # Finish setup commands first. Writes advance the synthetic refresh worker.
-        matching.prepare(Path.cwd())
-        worlds["matching"] = matching
+    app, worlds = build_worlds(Path.cwd())
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sys.platform == "win32":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
