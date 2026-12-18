@@ -161,7 +161,7 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 
 ## UX5-UAT-DEV-6 驗證紀錄
 
-[草稿 PR #260](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/260) 的基準是 `49000e3c64c9b51f8b5b97fe570ce78ef1f5b070`。本卡首輪，未收到獨審退修。下表以 A 表示 `272e029891ca96d46ca0e6b68b7e787dbb2f3328`，B 表示 `64417a6915fb688f26b88c3c50cac486a0232ad0`。A 的 hosted 結果只對應該提交。
+[PR #260](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/260) 的起始基準是 `49000e3c64c9b51f8b5b97fe570ce78ef1f5b070`。本卡首輪，未收到獨審退修。下表以 A 表示 `272e029891ca96d46ca0e6b68b7e787dbb2f3328`，B 表示 `64417a6915fb688f26b88c3c50cac486a0232ad0`。A 的 hosted 結果只對應該提交。
 
 | 既有交付 | 證據邊界及本次接回 |
 |---|---|
@@ -192,9 +192,33 @@ git diff --check 49000e3c HEAD
 | CI 接線 | 接線前只跑 `-k 'one_candidate or (probe_exit and member)'` 為 4 失敗，退出 1。A 的 [CI 接線測試](test_ci_integration.py) 全檔 22 通過、0 失敗、0 略過，退出 0。沿用既有四項並增加獨立 `member` 步驟，runner 和重驗的失敗都傳給 job |
 | A 的 [Chrome job](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50245412263/job/154967736990) 與 [原件](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50245412263/artifacts/17203517317) | 五個 Chrome 步驟均退出 0。下載後在 A 重驗 `ci-50245412263-1-member`，摘要 `0722fe2149f2a184da945f3398c25be1c0c61fc9e87a24837043a038cf41cadc`。Chrome 159.0.8154.58，3 寬各 13 筆觀察、初讀與重載 ETag 均為 3、跨戶 404、寫入及外站 0。核對 12 張圖及兩份 JSON 雜湊，抽查清單、詳情、來源、拒讀畫面。S09.1 實跑 1、略過 0，354 NOT_RUN。重驗退出 0，加 `--require-full` 退出 2。Node/DOM 1197 通過、0 略過 |
 | 共用工作台 | A 組合兩戶時，先完成評估再載目錄會令 M03 在首次匹配多出另一戶的刷新，`test_matching.exercise` 的關聯事件數斷言失敗。B 只調整共選的合成輸入時序及查核時間，維持每次唯一事件。[共用工作台](test_runner.py) 加匹配回歸 52 通過、0 失敗、0 略過，退出 0。全選收據樣本 5 PASS、350 BLOCKED、退出 2 |
-| 舊全選呼叫端 | A 的 hosted 離線檢查 268 通過、1 失敗。B 的本機全目錄 269 通過、1 失敗。均 0 略過、退出 1。唯一失敗為 [test_analytics.py:354](test_analytics.py#L354) 仍只傳四項命令，被 `receipt.report` 以 `missing or failed command` 拒絕。原測試的缺命令、混用版本及選案反例已納入 `test_all_selected_share_member_fixture`。待 Supervisor 增列該檔寫入範圍後移除舊全選邏輯與專用 imports。未放寬校驗或跳過舊測試 |
+| 舊全選呼叫端 | A 的 hosted 離線檢查 268 通過、1 失敗。B 的本機全目錄 269 通過、1 失敗。均 0 略過、退出 1。唯一失敗是舊案例全選卻只交四項探測。下節記錄重現、合併測試及回歸結果 |
 | 既有會員回歸 | B 的 UX4 會員與 DEV-4 HTTP 8 通過、Node/DOM 88 通過，均 0 失敗、0 略過。5 份腳本 `node --check`、契約檢查與差異檢查均退出 0。契約涵蓋 240 operations、407 schemas、64 事件。VM 預裝目錄缺 Playwright，先以暫存目錄照 CI 安裝套件，`member.mjs --preflight` 退出 0。VM 未啟動服務、瀏覽器或資料庫 |
-| 相容性與驗收 | 無產品、API、事件、RBAC、相依套件或 migration 變更。保留 `coverage=PARTIAL`、`acceptance=NOT_RUN`。未鎖定交審候選。Antigravity2 獨審、同 SHA 必要 CI、合併與完整驗收由既有流程記錄 |
+| 相容性與驗收 | 無產品、API、事件、RBAC、相依套件或 migration 變更。保留 `coverage=PARTIAL`、`acceptance=NOT_RUN`。Antigravity2 獨審、同 SHA 必要 CI、合併與完整驗收由既有流程記錄 |
+
+### 全選案例整合與回歸
+
+修前 `fbae8d4739dde0ebb9b30e5a4db9fbf0dc7e3627` 的 [Actions 50246762778](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50246762778/job/154972153390) 五個 Chrome 步驟成功，離線 269 通過、1 失敗、0 略過。[舊測試](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/fbae8d4739dde0ebb9b30e5a4db9fbf0dc7e3627/tests/e2e/ux5_uat/test_analytics.py#L339-L373) 分別建立工作台、匹配、稽核和分析資料，再改寫選案，漏了會員命令。下列第一個命令只在該舊版執行，1 失敗、0 略過，退出 1。`receipt.report` 在第 784 行正確拒絕 `missing or failed command`。
+
+合併 `origin/dev` 的 `5a5aae3d32c4c87e1b01957b1d33c0cb9eb5a917` 後，修正提交 `67d935ac92cac81ebe4bdfe2b3e111f9e39128e3` 移除舊全選測試與專用匯入。[共用案例](test_runner.py#L194) 改走 `receipt.arguments` 的 `--all`，沿用 `run.build_worlds`、同一個 TestClient 和五項探測的觀察。未變更收據校驗。以下修後命令沿用上方環境，`RUNNER_TEMP` 為當輪暫存目錄。
+
+```bash
+# 修前
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_analytics.py::test_all_probes_still_block_full_acceptance --tb=short
+# 修後
+python3 -m pytest -q -rs --tb=short tests/e2e/ux5_uat/test_runner.py::test_all_selected_share_member_fixture tests/e2e/ux5_uat/test_analytics.py
+PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat --tb=short --junitxml="$RUNNER_TEMP/ux5.xml"
+grep -q ' skipped="0"' "$RUNNER_TEMP/ux5.xml"
+```
+
+| 修後檢查 | 實跑結果 |
+|---|---|
+| 共用案例與 S21.4 | 55 通過、0 失敗、0 略過，退出 0。355 列中 S00.1、S03.1、S09.1、S20.1、S21.4 的離線樣本通過，其餘 350 列受阻。`receipt.verify` 回傳 BLOCKED、退出碼 2，維持 PARTIAL／NOT_RUN |
+| 同輪原件 | 在同一案例依次移除每個準備及探測命令，均拒絕。分別竄改 `matching-world.json` 的產品 SHA、工具 SHA、run ID，均拒絕混輪。還原後換入單選的 `analytics.json` 也被拒絕 |
+| [ci.yml](../../../.github/workflows/ci.yml) 的 offline 原命令 | 全目錄 269 通過、0 失敗、0 錯誤、0 略過，退出 0。JUnit 含會員 55、分析 54、匹配 51、收據 41、稽核 35、CI 接線 22、runner 11。上列 55 已包含在內 |
+| 相容性 | 上方會員 Python 8 項與 Node／DOM 88 項全過，各 0 失敗、0 略過。五個 `node --check`、文件、契約、SQL 語法、公開倉庫與 `git diff --check origin/dev...HEAD` 均退出 0 |
+
+候選 checkout、五項 Chrome 執行及下載重驗結果見 [PR #260](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/260) 的同版紀錄。各次 CI 單選收據分開保存。Windows Edge、研究相依、89 子流程、199 例外、60 畫面、七條 E2E 與外部驗收仍由 UX5-UAT 接回。
 
 ## UX5-UAT-DEV-5 驗證紀錄
 
