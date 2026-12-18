@@ -68,6 +68,14 @@ def seeded_workbench(*, matching=False, member=False):
     def onboard_dedicated(seeder, config, actor, name, phone, **options):
         # Keep member-a's normal package. Finish member-b's seed through the
         # real onboarding workflow instead of stopping this synthetic case at KYC.
+        if actor == "member-a" and matching:
+            # An extra completed assessment tracks the same synthetic catalog.
+            # Load it before either initial evaluation, then change only A's Profile.
+            from datetime import UTC, datetime
+            from qa.test_ux_v4_matching import catalog
+
+            risk_at = summary["matching_risk_at"] = datetime.now(UTC)
+            seeder.service("M03", "matching_inputs").set_catalog(*catalog({"configuration": config}, risk_at))
         if actor != "member-b":
             return onboard(seeder, config, actor, name, phone, **options)
         from modules.member_portfolio.synthetic import SYNTHETIC_MEMBER_SERVICE_CODE
@@ -108,9 +116,12 @@ class MatchingWorld:
                             and assessment["tenant_id"] == self.world.tenant_id == receipt.TENANT, "mixed subject")
             ready_profile(client, self.world, self.customer, markets={"US"})
         self.assessment = {key: assessment[key] for key in receipt.ASSESSMENT_FIELDS}
-        self.risk_at = datetime.now(UTC)
-        inputs = self.world.service("M03", "matching_inputs")
-        inputs.set_catalog(*catalog(self.summary, self.risk_at))
+        self.profile_ready_at = datetime.now(UTC)
+        self.risk_at = self.summary.get("matching_risk_at")
+        if self.risk_at is None:
+            self.risk_at = datetime.now(UTC)
+            inputs = self.world.service("M03", "matching_inputs")
+            inputs.set_catalog(*catalog(self.summary, self.risk_at))
         self.before = self.snapshot()["counts"]
         self.relay_start = self.world.status()["relayed_events"]
         (directory / "matching-subject.json").write_text(json.dumps(self.assessment), encoding="utf-8")
@@ -136,6 +147,7 @@ class MatchingWorld:
 
     def evidence(self, binding):
         return dict(binding=binding, assessment=self.assessment, risk_at=self.risk_at.isoformat().replace("+00:00", "Z"),
+                    profile_ready_at=self.profile_ready_at.isoformat().replace("+00:00", "Z"),
                     before=self.before, relay_start=self.relay_start, relay=self.relay(), **self.snapshot())
 
     def relay(self):

@@ -521,8 +521,12 @@ def matching_views(world):
     require(isinstance(first["history"], list) and len(first["history"]) == 2, "missing matching history")
     old_at, at = first["history"][1]["evaluated_at"], first["evaluated_at"]
     risk = world["risk_at"]
-    require(datetime.fromisoformat(old_at) < datetime.fromisoformat(risk) <= datetime.fromisoformat(at),
-            "wrong matching source time")
+    prior_at, updated_at, risk_at, ready_at = map(datetime.fromisoformat, (old_at, at, risk, world["profile_ready_at"]))
+    require(prior_at < ready_at <= updated_at, "wrong matching Profile time")
+    if "S09.1" in world["binding"]["selected"]:
+        require(risk_at <= prior_at, "shared matching catalog must predate both assessments")
+    else:
+        require(ready_at <= risk_at <= updated_at, "wrong matching source time")
     rule = "synthetic-match-v1"
     prior = dict(evaluation_version=1, evaluated_at=old_at, state="needs_review", rule_version=rule)
     latest = dict(evaluation_version=2, evaluated_at=at, state="eligible", rule_version=rule)
