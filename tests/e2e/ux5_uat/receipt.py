@@ -802,7 +802,7 @@ def catalog_originals(world):
                         risk_disclosure_version=description["risk_disclosure_version"],
                         **{"performance_" + k: source["performance_snapshot"][k] for k in
                            ("as_of", "period_start", "period_end", "return_bps", "verified")})
-        require(same(original, dict(body=expected, status=202, etag='"1"')), "different catalog intake")
+        require(same(original, dict(source=source, body=expected, status=202, etag='"1"')), "different catalog intake")
         rows.append(dict(body, allowed_actions=["product_verified", "request_changes", "pause"]))
     return rows[::-1]  # list_staff orders these two model identifiers descending.
 
