@@ -197,6 +197,8 @@ python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
 
 只選 S16.2 時，UC-16-C 的 N01、E01、E02 仍為 `NOT_RUN`。另選 UC-16-C 或 E2E-05、E2E-07 時這些未接線列為 `BLOCKED`。缺瀏覽器、錯版或證據不全不給畫面信用。母卡保留完整流程、原相依及外部驗收。
 
+[候選 CI](../../../.github/workflows/ci.yml) 的 `ux5-uat` 使用 `ci-<run_id>-<run_attempt>-refund`，把同一 checkout 的 `UX5_SHA` 傳給產品與工具。runner 成功後以當輪印出的 SHA256 重驗收據，任一步失敗都保留非零退出碼。從 `ux5-uat-<run_id>-<run_attempt>` 取回 `revisions.txt`、`refund.exit`、`refund.log` 與 `refund/` 下的 `receipt.json`、`refund.json`、`refund-world.json` 和 `refund-*.png`。失敗時僅保存實際產出的檔案。
+
 ### S19.1 人員資格與權限查閱
 
 `UX5-UAT-DEV-9` 接回 [UX5-UAT W01、W03](../../../project/ux-v5-workpackets/UX5-UAT.md) 的同版入口與角色觀察，對應 [S19.1 原稿](../../../docs/ux-v5/source/S19_1.dc.html) 及 [UX5-PEOPLE](../../../project/ux-v5-workpackets/UX5-PEOPLE.md) 的部分資格查閱。僅在允許啟動合成工作台與瀏覽器的隔離環境執行。兩個 SHA 都指定本次受驗 checkout 的完整提交，使用新目錄及唯一 run ID。
@@ -287,7 +289,7 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 
 ## UX5-UAT-DEV-11 驗證紀錄
 
-首次交付，無前輪退修。隔離分支 `codex/ux5-uat-dev-11`，`git fetch origin` 和 `git merge --ff-only origin/dev` 核對基準 `3989e54b3e15bd662c4d34503ac71448c3d51934`（#282）。本節實作與測試版 `e62a94cdb308b6d78e02a869c74dcc9bf378ace6`。僅變更此目錄的 `refund.mjs`、`test_refund.py`、`run.py`、`receipt.py`、`test_runner.py`、`test_receipt.py`、`README.md`。沿用原有 HTTP、事件及授權契約。未動產品、資料庫、migration、核准政策或外部設定。
+首次交付，無前輪退修。隔離分支 `codex/ux5-uat-dev-11`，`git fetch origin` 和 `git merge --ff-only origin/dev` 核對基準 `3989e54b3e15bd662c4d34503ac71448c3d51934`（#282）。初次離線驗證使用 `e62a94cdb308b6d78e02a869c74dcc9bf378ace6`。本卡變更 [ci.yml](../../../.github/workflows/ci.yml) 與此目錄的 `refund.mjs`、`test_refund.py`、`run.py`、`receipt.py`、`test_runner.py`、`test_receipt.py`、`README.md`。沿用原有 HTTP、事件及授權契約。未動產品、資料庫、migration、核准政策或外部設定。
 
 | 驗收項 | 重現與修正結果 | 未驗邊界 |
 |---|---|---|
@@ -306,7 +308,7 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5。使用 `out=$(mktemp -d)`、`expor
 | `tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_original_refund tests/e2e/ux4_uat/windows/test_manual_scenarios.py::test_pending_checker_and_service --junitxml="$out/manual.xml"` | 2 通過，0 失敗、0 略過，退出 0，僅離線 fixture |
 | `for module in "$PWD/tests/e2e/ux5_uat"/*.mjs; do node --check "$module"; (cd "$out/preflight" && node "$module" --preflight); done` | 十支語法、十支套件預檢通過，退出 0。預載環境缺 Playwright，首次 refund 預檢退出 2。複製原 package.json 至暫存 preflight/apps/admin，在該處以 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --offline --ignore-scripts --no-audit --no-fund --no-package-lock --no-save playwright@1.59.1` 安裝後重驗，未下載瀏覽器 |
 
-**同版 CI 的阻塞點**　`tests/e2e/ux5_uat --junitxml="$out/ux5.xml"` 在上述實作版執行 633 項，628 通過、5 失敗、0 錯誤、0 略過，退出 1。退款 57、收據 42、runner 12 項全數通過。失敗均在 [test_ci_integration.py](test_ci_integration.py)。第 20 行從 `receipt.PROBES` 導出每個單案。第 39 行要求九組，工作流只有八組。第 122 行的 checkout 和第 265 行的三組退出碼及檔案清單檢查，在第 59 行找不到 `STEPS["refund"]`。
+**接線前的失敗紀錄**　`tests/e2e/ux5_uat --junitxml="$out/ux5.xml"` 在上述實作版執行 633 項，628 通過、5 失敗、0 錯誤、0 略過，退出 1。退款 57、收據 42、runner 12 項全數通過。失敗均在 [test_ci_integration.py](test_ci_integration.py)。第 20 行從 `receipt.PROBES` 導出每個單案。第 39 行要求九組，工作流只有八組。第 122 行的 checkout 和第 265 行的三組退出碼及檔案清單檢查，在第 59 行找不到 `STEPS["refund"]`。
 
 ### 補驗整頁重載與失敗收據
 
@@ -318,63 +320,24 @@ Python 3.12.3、pytest 9.2.0、Node 22.23.5。使用 `out=$(mktemp -d)`、`expor
 | 操作失敗同時缺原狀態、缺提交次數或退款版本不符 | 舊版三例都退出 1 並計為已執行。`refund_evidence` 改為先用 `refund_originals` 核對權威快照，再接受失敗紀錄。三例與上述缺欄均改為退出 2、0 執行、0 證據。有完整快照的互動失敗仍退出 1。修正版 `tests/e2e/ux5_uat/test_refund.py -k 'refund_cli or navigation'` 共 9 通過、53 未選，退出 0，僅驗收據格式 |
 | 無 Node 的單案 CLI | 以上方 `offline-no-node` 方式重跑，runner 與重驗均退出 2。收據 SHA256 `e8abd378877f64d185a35c0bd5b895b95f77f362c53603aace7cd0494791b648`。S16.2 受阻、0 執行、0 畫面證據，其餘 354 列及整體驗收 `NOT_RUN` |
 | 本輪離線回歸 | 上述財會／恢復／M14 38 通過，另兩項退款情境 2 通過，十支 Node 語法與套件預檢均通過。另跑 `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_public_repository.py`，均退出 0。未啟動服務、瀏覽器或資料庫 |
-| 正式 CI 尚缺步驟 | 舊版 `tests/e2e/ux5_uat/test_ci_integration.py` 32 通過、5 失敗。修正版 `tests/e2e/ux5_uat --junitxml="$out/ux5.xml"` 共 638 項，633 通過、5 失敗。兩次均退出 1，同上五項失敗。退款 62、收據 42、runner 12 全數通過。尚未交候選，Antigravity2 獨審及必要 CI 待執行 |
-| 暫存補丁試驗 | 下方命令使用原測試驗證選案、雙 SHA、退出碼和上傳清單。初稿誤選 S08.1，24 通過、5 失敗、退出 1。改為 S16.2 後 29 通過、0 失敗、退出 0，兩次各 8 未選。僅驗暫存 YAML 與 Bash，不計入正式 CI 或瀏覽器結果 |
+| 接線前回歸 | 舊版 `tests/e2e/ux5_uat/test_ci_integration.py` 32 通過、5 失敗。修正版 `tests/e2e/ux5_uat --junitxml="$out/ux5.xml"` 共 638 項，633 通過、5 失敗。兩次均退出 1，同上五項失敗。退款 62、收據 42、runner 12 全數通過。 |
 
-<details>
-<summary>UX5-UAT-DEV-11 給 CI 維護者的最小補丁（尚未套用）</summary>
+### S16.2 同版 CI 與離線回歸
 
-[工作流](../../../.github/workflows/ci.yml) 的 Git blob 為 `bd0beb4e184a687aa5efa748c2fd858e6117045d`。只在 `ux5-uat` 的 `delivery` 之後加入同版退款探測及上傳路徑。沿用既有 `*.exit`，runner 或重驗失敗即傳回非零。此提案待 Supervisor 核對原卡寫入範圍。
+在 `88ae75469f3d44dc8ba0fa1a7355d79344816a8a` 重跑完整 [test_ci_integration.py](test_ci_integration.py)，得到 32 通過、5 失敗、0 略過，退出 1。`receipt.PROBES` 已要求九個單案，工作流只執行八個。缺少 `STEPS["refund"]` 也阻斷 checkout 測試與三組退出碼及產物檢查。
 
-```diff
---- a/.github/workflows/ci.yml
-+++ b/.github/workflows/ci.yml
-@@ -202,4 +202,16 @@
-           sha=$(awk '/receipt SHA256/ {print $NF}' "$out/delivery.log")
-           python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
-+      - name: Run and verify the S16.2 Chrome unknown refund and read-only reload probe
-+        id: refund
-+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
-+        run: |
-+          set -euo pipefail
-+          out="$RUNNER_TEMP/ux5"
-+          trap 'echo "$?" > "$out/refund.exit"' EXIT
-+          args=("$out/refund" --case S16.2 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
-+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-refund")
-+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/refund.log"
-+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/refund.log")
-+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
-       - name: Install admin dependencies for mounted App and DOM checks
-         id: admin
-@@ -286,4 +298,9 @@
-             ${{ runner.temp }}/ux5/delivery/delivery-world.json
-             ${{ runner.temp }}/ux5/delivery/delivery-*.png
-+            ${{ runner.temp }}/ux5/refund.log
-+            ${{ runner.temp }}/ux5/refund/receipt.json
-+            ${{ runner.temp }}/ux5/refund/refund.json
-+            ${{ runner.temp }}/ux5/refund/refund-world.json
-+            ${{ runner.temp }}/ux5/refund/refund-*.png
-   database-runtime-and-isolation:
-     runs-on: ubuntu-latest
-```
+`7f4be14360a39082bffbd9f47a57352f8cc2d8e7` 只在 [ci.yml](../../../.github/workflows/ci.yml) 的 `ux5-uat` 補上 `refund` 步驟與上傳清單。沿用上述環境與 pytest 前綴，各組 pytest 均退出 0，0 失敗、0 錯誤、0 略過。完整套件已包含前兩組。
 
-在 repo 根目錄重現提案檢查。使用暫存資料和原版接線測試，工作樹的 CI 檔案維持原樣。
+| 命令或驗收項 | 實際結果與範圍 |
+|---|---|
+| `tests/e2e/ux5_uat/test_ci_integration.py --junitxml="$out/ci.xml"` | 37 通過。執行工作流原 Bash，檢查工具、產品及混合提交的選案與雙 SHA。以替身程序驗 runner 失敗退出 1、重驗失敗退出 2、兩者成功退出 0。只收錄指定檔案，排除網路紀錄及標頭 |
+| `tests/e2e/ux5_uat/test_refund.py tests/e2e/ux5_uat/test_receipt.py --junitxml="$out/refund.xml"` | 退款 62、收據 42，共 104 通過。含正式 App 回放、原案識別、跨租戶拒讀、提交維持一次及缺證反例 |
+| `tests/e2e/ux5_uat --junitxml="$out/ux5.xml"` | 638 通過，含 12 項 runner 測試。全選與收據格式測試未執行瀏覽器 |
+| 上表 `finance.xml` 與 `manual.xml` 的兩組命令 | UX4 財會 6、恢復 16、M14 16，共 38 通過。另兩項 UX4 退款情境皆通過，只用離線 fixture |
+| 上表 Node 語法與離線套件預檢、逐支執行 `python3 scripts/<名稱>.py` | 十支語法與十支套件預檢通過。`validate_contracts`、`validate_sql`、`validate_docs`、`check_public_repository` 均退出 0，未執行資料庫 |
+| `offline-no-node` 缺執行環境反例 | runner 和收據重驗各退出 2（預期）。收據 SHA256 `87373d0af897330cb2f6cd45eace7d0bdd91e5a990e68a49360add8d42e4b20d`。S16.2 `BLOCKED`，0 執行、0 略過、0 畫面證據，其餘 354 列 `NOT_RUN` |
 
-```bash
-set -euo pipefail
-out=$(mktemp -d)
-p="$out/proposal"
-U=tests/e2e/ux5_uat
-sed -n '/^--- a.*ci\.yml$/,/^```$/p' "$U/README.md" | sed '$d' > "$out/refund.patch"
-git apply --check "$out/refund.patch"
-mkdir -p "$p/.github/workflows"
-git archive HEAD "$U" apps/admin/tests/serve-workbench.py project/reviews/2026-12-15-ux5 | tar -xf - -C "$p"
-patch --silent --fuzz=0 --output=- --reject-file="$out/reject" .github/workflows/ci.yml < "$out/refund.patch" > "$p/.github/workflows/ci.yml"
-python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$p/$U/test_ci_integration.py" \
-  -k 'one_candidate or checkout_and_pair or probe_exit' --junitxml="$out/proposed-ci.xml"
-```
-
-</details>
+本機未啟動服務或瀏覽器。S16.2 實機、UC-16-C 與整體 UAT 均為 `NOT_RUN`。候選完整 SHA、Antigravity2 獨審、同版 Actions 原件與合併結果由本卡 PR 和候選流程記錄。合併後由 UX5-UAT W01、W03 在整合 SHA 重驗，保留 Windows Edge、完整流程及外部驗收。
 
 ## UX5-UAT-DEV-10 驗證紀錄
 
