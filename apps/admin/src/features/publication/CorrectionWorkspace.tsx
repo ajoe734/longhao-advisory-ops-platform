@@ -13,25 +13,40 @@ export function CorrectionWorkspace({
   replacement: ViewState<Publication> | null;
   onLookup: (id: string) => void;
   onReload: () => void;
-  onSubmit: (replacementPublicationId: string, replacementReportVersionId: string, reasonCode: string) => void;
+  onSubmit: (replacementPublicationId: string, replacementReportVersionId: string, reasonCode: string) => void | Promise<void>;
 }) {
   const [replacementPublicationId, setReplacementPublicationId] = useState("");
   const [reasonCode, setReasonCode] = useState("");
   const [lookup, setLookup] = useState<{ id: string; previous: Publication | null } | null>(null);
   const [minimumVersion, setMinimumVersion] = useState(0);
+  const [submission, setSubmission] = useState<"idle" | "pending" | "unknown">("idle");
+  const activeRequest = React.useRef<symbol | null>(null);
+  React.useLayoutEffect(() => () => { activeRequest.current = null; }, []);
 
-  // PublicationScreen keys this workspace by the original publication ID.
   // A failed reload must not erase a newer version already reported by a 412.
+  const source = "value" in original ? original.value : null;
+  const sourceKey = source && `${source.tenant_id}:${source.id}`;
+  const previousSource = React.useRef(sourceKey);
   const current = original.kind === "ready" ? original.value : null;
   const observedVersion = original.kind === "conflict" ? original.currentVersion
     : original.kind === "stale" ? original.value.version : current?.version;
   const behind = current !== null && current.version < minimumVersion;
-  const canCorrect = current !== null && !behind && isAllowed(current.allowed_actions, "link_publication_correction");
+  const authorized = current !== null && !behind && isAllowed(current.allowed_actions, "link_publication_correction");
+  const canCorrect = authorized && submission !== "pending";
   React.useLayoutEffect(() => {
-    if (observedVersion !== undefined) setMinimumVersion(previous => Math.max(previous, observedVersion));
+    if (sourceKey && sourceKey !== previousSource.current) {
+      previousSource.current = sourceKey;
+      activeRequest.current = null;
+      setSubmission("idle");
+      setReplacementPublicationId("");
+      setReasonCode("");
+      setMinimumVersion(observedVersion ?? 0);
+    } else if (observedVersion !== undefined) {
+      setMinimumVersion(previous => Math.max(previous, observedVersion));
+    }
     // Keep the draft, but never transfer a lookup across versions or grants.
     setLookup(null);
-  }, [canCorrect, current?.tenant_id, current?.id, observedVersion]);
+  }, [authorized, sourceKey, observedVersion]);
 
   React.useLayoutEffect(() => {
     if (replacement?.kind === "loading") {
@@ -56,12 +71,36 @@ export function CorrectionWorkspace({
   const result = replacement?.kind === "ready" ? replacement.value : null;
   // onLookup starts a read. The result held by the parent before that click
   // is not evidence of a new read, even when the requested ID is unchanged.
-  const replacementPublication = canCorrect && lookup && result && result !== lookup.previous
+  const replacementPublication = authorized && lookup && result && result !== lookup.previous
     && result.id === lookup.id && result.tenant_id === originalPublication.tenant_id ? result : null;
   const replacementMatchesInput = replacementPublication !== null
     && replacementPublication.state === "published"
     && replacementPublication.id !== originalPublication.id
     && replacementPublicationId.trim() === replacementPublication.id;
+
+  async function submitCorrection(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (activeRequest.current || !canCorrect || !replacementMatchesInput || !reasonCode.trim()) return;
+
+    // A second submit can arrive before React commits the disabled controls.
+    const request = Symbol();
+    activeRequest.current = request;
+    setSubmission("pending");
+    let outcome: "idle" | "unknown" = "idle";
+    try {
+      const completion = onSubmit(replacementPublication.id, replacementPublication.report_version_id, reasonCode.trim());
+      if (typeof completion?.then === "function") await completion;
+    } catch {
+      outcome = "unknown";
+    } finally {
+      // PublicationScreen handles API errors itself. Settlement only releases the form.
+      if (activeRequest.current === request) setSubmission(outcome);
+      // Keep synchronous returns and throws guarded for the rest of this turn.
+      queueMicrotask(() => {
+        if (activeRequest.current === request) activeRequest.current = null;
+      });
+    }
+  }
 
   return (
     <main className="m08-stack">
@@ -100,12 +139,7 @@ export function CorrectionWorkspace({
       <form
         className="m08-panel"
         aria-label="建立更正關聯"
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (canCorrect && replacementMatchesInput && reasonCode.trim()) {
-            onSubmit(replacementPublication.id, replacementPublication.report_version_id, reasonCode.trim());
-          }
-        }}
+        onSubmit={submitCorrection}
       >
         <label htmlFor="replacement-publication-id">替代發布 ID</label>
         <input
@@ -128,7 +162,9 @@ export function CorrectionWorkspace({
         <button type="submit" disabled={!canCorrect || !replacementMatchesInput || !reasonCode.trim()}>
           建立更正連結
         </button>
-        {!canCorrect && <p role="status">{current && !behind
+        {submission === "pending" && <p role="status">更正請求處理中，請稍候。</p>}
+        {submission === "unknown" && authorized && <p role="alert">無法確認更正結果，請先核對原發布。</p>}
+        {!authorized && <p role="status">{current && !behind
           ? "目前狀態或角色不允許建立更正。只有已發布或部分失敗的訊息可被更正。"
           : "請先重載原發布，再重新核對替代發布。"}</p>}
       </form>
