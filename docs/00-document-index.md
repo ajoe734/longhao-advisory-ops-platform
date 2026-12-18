@@ -24,6 +24,7 @@
 | [08-data-model.md](08-data-model.md) | 資料模型ERD | 模組schema、關聯、資料責任與migration |
 | [09-api-events.md](09-api-events.md) | API與事件設計 | 版本、idempotency、安全、消息與測試 |
 | [10-ui-ux.md](10-ui-ux.md) | UI/UX | 34個管理畫面與欄位/互動/錯誤狀態 |
+| [UX v5 原始交付文件](ux-v5-originals/README.md) | 工作流程與介面交接 | 21 UC、89 子流程、96 圖、60 畫面模式；原稿與下載入口，工程／UAT 狀態另行驗證 |
 | [11-security-rbac.md](11-security-rbac.md) | 權限與資安 | 角色、ABAC、職責分離與威脅案例 |
 | [12-llm-automation.md](12-llm-automation.md) | LLM庶務 | 允許任務、草稿契約、成本、回退與評估 |
 | [13-evidence-retention.md](13-evidence-retention.md) | 證據與保存 | 簽章/交付/計獎證據鏈、留存及匯出 |

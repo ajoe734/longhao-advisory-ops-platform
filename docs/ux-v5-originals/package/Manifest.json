@@ -1,0 +1,142 @@
+{
+  "00_Business_UI_Principles.md": {
+    "bytes": 24407,
+    "sha256": "3f40f7fea8d48f16f8bb9d5be6e1de9fb24ec93db87463f13c94cc58d271ad9f"
+  },
+  "Common_Screens.json": {
+    "bytes": 5952,
+    "sha256": "5f11a58fdcb31cd7ce7735dccfe18e3a7cae5a2b955a9d8814680cc831fb4c7a"
+  },
+  "Longhao_UX_v5_Coverage.csv": {
+    "bytes": 51944,
+    "sha256": "1efaa9096635cd8f25c4cd876307741a0b9bfbe1dae6f7cd46f0af3948016453"
+  },
+  "Longhao_UX_v5_Design_Prompts.md": {
+    "bytes": 32651,
+    "sha256": "0dfed64c101a06925043dbb2beef8056fc0ead659645e05476f64598c6a25456"
+  },
+  "Longhao_UX_v5_Flowbook.pdf": {
+    "bytes": 11614482,
+    "sha256": "e3b4d0d79739c96c42a7dc2c3935e35eadf6757c58b28c998809d0b926231e07"
+  },
+  "Longhao_UX_v5_Full_Spec.md": {
+    "bytes": 467383,
+    "sha256": "1bebdcec6b92db4faaaf67f2d63adada9783954e656487c3d2b385d7957dc681"
+  },
+  "Longhao_UX_v5_Screens.pdf": {
+    "bytes": 1954350,
+    "sha256": "734da2ac5a44e11e200fab4b58cf5dd30dc88f47ee236a19c718eea88b121674"
+  },
+  "Overview_Flows.json": {
+    "bytes": 14610,
+    "sha256": "f658aec8700cb803fa89c428e39b8d6a781dc4bfcd768529a5e4ee153acc1383"
+  },
+  "Page_Index.md": {
+    "bytes": 8640,
+    "sha256": "cea6811757471d64ca8edc55464c8b72c031814f793a779dcfe43170e1a908af"
+  },
+  "README.md": {
+    "bytes": 1193,
+    "sha256": "fc9480167f90a0d6b1bfbdbad50a3f9118a2f2b99987c3e20995699a9209cff7"
+  },
+  "Review_Notes.md": {
+    "bytes": 3282,
+    "sha256": "59a064b556e238677e0a7344117b00af3eacb9ab50b33b057a206d38cb3834a5"
+  },
+  "Structured_Design_Data.json": {
+    "bytes": 599487,
+    "sha256": "312cc04dadd7276d3a768f7a7f755300a086995c4e2d58a23417df4fcd2c4edc"
+  },
+  "flowbook_pages.json": {
+    "bytes": 29368,
+    "sha256": "eac12a618552aea64784f2770c968adf5376e01da9e1d5cb33fbd660fc5e9b79"
+  },
+  "screenbook_pages.json": {
+    "bytes": 16749,
+    "sha256": "4fbe4bb5aa0cfcfc0b3f30db557996cc02a74944a35f183559e0e2f99bd74718"
+  },
+  "use_cases/UC-01_Design.md": {
+    "bytes": 18032,
+    "sha256": "26a302119077564cda4057e08df9b0a740f260516d6da6197991857b5f890cea"
+  },
+  "use_cases/UC-02_Design.md": {
+    "bytes": 14256,
+    "sha256": "bc4d631d2ae2a9117a339360e7b2c1ffb8737b7faf06c75945db811722243847"
+  },
+  "use_cases/UC-03_Design.md": {
+    "bytes": 14647,
+    "sha256": "b6d18fe8c11a66472d164a2555943ef1f80522625f5e6a2c2466edbf6e94d5b3"
+  },
+  "use_cases/UC-04_Design.md": {
+    "bytes": 21302,
+    "sha256": "0c178ca83f5f738ee587eac7f245fa8de684f429a35b6b81052695279133f26e"
+  },
+  "use_cases/UC-05_Design.md": {
+    "bytes": 14049,
+    "sha256": "77c576f7e64c67d5708a930d5eed08513f276e52729823099efd4774841a1445"
+  },
+  "use_cases/UC-06_Design.md": {
+    "bytes": 15341,
+    "sha256": "9dcdf69349136c4f735dd5f191bf8a2599f56854a6a4ec32d30db0e2208a2564"
+  },
+  "use_cases/UC-07_Design.md": {
+    "bytes": 15296,
+    "sha256": "77beebe9718c850ca9e52028558e43173f357b5d66eae0b9ec25f94ad92dfcac"
+  },
+  "use_cases/UC-08_Design.md": {
+    "bytes": 17568,
+    "sha256": "cb26b64c72d742edd9e4ea49e7762940d330693e21f3398905b5130486eaae8a"
+  },
+  "use_cases/UC-09_Design.md": {
+    "bytes": 16093,
+    "sha256": "7b2f22cd868227954e69892effc27042eadea4aeb9c9723f727b4a091c4a1b0f"
+  },
+  "use_cases/UC-10_Design.md": {
+    "bytes": 17162,
+    "sha256": "34337d9605d6af4c903c116f4f9a3bac1836b53860fabfe49be6b39ea381736a"
+  },
+  "use_cases/UC-11_Design.md": {
+    "bytes": 33288,
+    "sha256": "d78ff5dd958e71555deaa89dafe03f30221e5b87d276e6495ecbe474580ede59"
+  },
+  "use_cases/UC-12_Design.md": {
+    "bytes": 34992,
+    "sha256": "d757d305cad75ad96dcb02cc952d503f705e22606584a56965b6792187848346"
+  },
+  "use_cases/UC-13_Design.md": {
+    "bytes": 25617,
+    "sha256": "71f95bafc5be3fff617e1cd5596bdf366359968ae03b119730e923cd4535d59a"
+  },
+  "use_cases/UC-14_Design.md": {
+    "bytes": 25391,
+    "sha256": "c3c31491e0f09e606da7a001b36ffa5a84546b339b2fe2e6f41403f7fc878288"
+  },
+  "use_cases/UC-15_Design.md": {
+    "bytes": 35296,
+    "sha256": "0c1c54b3c24223baef1f9466e6601a66bc58f92d4791a3235d4cfd9d8799b466"
+  },
+  "use_cases/UC-16_Design.md": {
+    "bytes": 16525,
+    "sha256": "1b891ca04e23b9219b3fcb24f6ad833d9fe566754b670d83dfbd7dda41555763"
+  },
+  "use_cases/UC-17_Design.md": {
+    "bytes": 17827,
+    "sha256": "25be46c8b92ef9d827c71c25b278b63bef5c9a423d8f3b03e3b0dedd324d9a44"
+  },
+  "use_cases/UC-18_Design.md": {
+    "bytes": 15198,
+    "sha256": "a531f643dfcdf747ce1539aeca94e4fc5b17fe5fcda971b1f169f9badd138143"
+  },
+  "use_cases/UC-19_Design.md": {
+    "bytes": 14696,
+    "sha256": "c119420ad6805ebbab79a8d4754bc643d0206c54fd5ac1aa009a0fd03d049b21"
+  },
+  "use_cases/UC-20_Design.md": {
+    "bytes": 14062,
+    "sha256": "2fccca260244a55451413044ebc92f8f30d65fad37266646d24bc37975562ab0"
+  },
+  "use_cases/UC-21_Design.md": {
+    "bytes": 32366,
+    "sha256": "79e2cd440172cefbc8360dc48160027ab5e14b2d8ecdd6f8dfb4a09f1f38edff"
+  }
+}
