@@ -340,8 +340,9 @@ class SecurityIncidents:
             # Only retain grants seen on both sides of the evidence read.
             grants = [name for name in grants if self._allowed(actor, uid, name)]
             self._check_material(actor, action, facts)
-        latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
+        # A command can commit while the final access check is in flight.
+        latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         if (latest.version if latest else 0) != version:
             raise PlatformError(412, "STALE_AGGREGATE_VERSION")
         summary = {"version": version, **_axes(facts, revision, approved)}
