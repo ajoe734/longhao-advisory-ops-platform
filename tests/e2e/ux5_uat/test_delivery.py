@@ -263,3 +263,218 @@ for (const fault of ["none", "publication", "tenant", "version"]) {
                             input=json.dumps(dict(entry=ENTRY, steps=trace["checks"][0]["steps"], bootstrap=bootstrap)),
                             capture_output=True, text=True, timeout=90)
     assert result.returncode == 0, result.stderr[-4000:]
+
+
+@pytest.mark.parametrize("phase", IMAGES)
+@pytest.mark.parametrize("missing", ["step", "png"])
+def test_required_delivery_observations(tmp_path, observations, phase, missing):
+    context, rows, trace, world, _ = observations
+    trace = deepcopy(trace)
+    if missing == "step":
+        trace["checks"][1]["steps"].pop(IMAGES.index(phase))
+    artifacts(tmp_path, trace, world)
+    if missing == "png":
+        (tmp_path / f"delivery-{phase}-1600.png").unlink()
+    with pytest.raises(ValueError, match="missing"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("fault", [
+    "product", "tool", "run", "selection", "entry", "width", "no checks", "no steps", "skip", "keyboard",
+    "no rows", "no receipt", "unknown delivery", "publication version", "delivery version", "ETag", "report",
+    "tenant", "customer", "channel", "publication", "delivery", "entitlement", "content", "event", "asset",
+    "unapplied", "callback hash", "callback time", "empty content", "empty identity", "service identity", "role",
+    "wrong actor", "method", "path", "stale", "extra read", "missing read", "replay", "hash", "write", "external",
+    "commands", "outbox", "repository", "counter", "audit", "denied", "reference", "leak", "retry", "transport",
+    "snapshot", "masked", "member", "digest", "callback", "enabled", "retry row", "duplicate png", "truncated png",
+])
+def test_reject_mixed_or_incomplete_delivery(tmp_path, observations, fault):
+    context, rows, trace, world, _ = observations
+    trace, world = deepcopy(trace), deepcopy(world)
+    check = trace["checks"][0]
+    first, work, detail, denied, failed, retry = check["steps"]
+    pub = first["http"]["body"]["items"][0]
+    row = work["http"]["body"]["items"][0]
+    event = row["receipts"][0]
+    other = pub["signature_id"]
+    if fault in ("product", "tool"):
+        world["binding"][fault + "_sha"] = "1" * 40
+    elif fault == "run":
+        trace["binding"]["run_id"] = "other"
+    elif fault == "selection":
+        world["binding"]["selected"] = ["S08.2"]
+    elif fault == "entry":
+        work["entry"] = ENTRY
+    elif fault == "width":
+        check["width"] = 1440
+    elif fault == "no checks":
+        trace["checks"] = []
+    elif fault == "no steps":
+        check["steps"] = []
+    elif fault == "skip":
+        detail["skipped"] = 1
+    elif fault == "keyboard":
+        work["keys"] = ["Enter"]
+    elif fault == "no rows":
+        work["http"]["body"]["items"] = []
+    elif fault == "no receipt":
+        row["receipts"] = []
+    elif fault == "unknown delivery":
+        row["state"] = "unknown"
+    elif fault == "publication version":
+        pub["version"] += 1
+    elif fault == "delivery version":
+        row["version"] += 1
+    elif fault == "ETag":
+        detail["http"]["etag"] = '"2"'
+    elif fault == "report":
+        detail["http"]["body"]["report_version_id"] = other
+    elif fault in ("tenant", "customer", "publication", "entitlement"):
+        row[fault + "_id"] = other
+    elif fault == "channel":
+        row["channel"] = "sms"
+    elif fault == "delivery":
+        row["id"] = other
+    elif fault == "content":
+        row["content_sha256"] = "e" * 64
+    elif fault in ("event", "asset"):
+        event[fault + "_id"] = other
+    elif fault == "unapplied":
+        event["applied"] = False
+    elif fault == "callback hash":
+        world["delivery"]["receipts"][0]["sha256"] = "b" * 64
+    elif fault == "callback time":
+        event["occurred_at"] = row["accepted_at"]
+    elif fault == "empty content":
+        world["delivery"]["content_sha256"] = ""
+    elif fault == "empty identity":
+        first["http"]["actor_id"] = ""
+    elif fault == "service identity":
+        detail["actor_type"] = "service"
+    elif fault == "role":
+        denied["roles"] = ["service_agent"]
+    elif fault == "wrong actor":
+        denied["http"]["actor_id"] = receipt.SERVICE_AGENT
+    elif fault == "method":
+        work["http"]["method"] = "POST"
+    elif fault == "path":
+        detail["http"]["path"] = "/api/v1/publications/" + other
+    elif fault == "stale":
+        world["http"][1]["at"] = row["accepted_at"]
+    elif fault == "extra read":
+        world["http"].append(world["http"][0])
+    elif fault == "missing read":
+        world["http"].pop()
+    elif fault == "replay":
+        retry["http"] = deepcopy(work["http"])
+        world["http"][4]["correlation"] = work["http"]["correlation"]
+    elif fault == "hash":
+        world["http"][0]["sha256"] = "b" * 64
+    elif fault == "write":
+        world["writes"] = 1
+    elif fault == "external":
+        check["external_requests"] = 1
+    elif fault in ("commands", "outbox"):
+        world["after"]["M09"][fault] += 1
+    elif fault == "repository":
+        world["unchanged"] = False
+    elif fault == "counter":
+        check["after"]["assets"] += 1
+    elif fault == "audit":
+        world["audits"]["M08"].pop()
+    elif fault == "denied":
+        denied["http"]["status"] = 200
+    elif fault == "reference":
+        denied["view"]["alert"][1] = "請洽授權人員接手。參考代碼：" + denied["http"]["correlation"]
+    elif fault == "leak":
+        denied["view"]["records"] = 1
+    elif fault == "retry":
+        failed["view"]["alert"].pop()
+    elif fault == "transport":
+        failed["http"]["status"] = 200
+    elif fault == "snapshot":
+        first["view"]["snapshot"].pop()
+    elif fault == "masked":
+        work["view"]["table"][1] = row["customer_id"]
+    elif fault == "member":
+        detail["view"]["header"][1] = "會員" + other
+    elif fault == "digest":
+        detail["view"]["header"][3] += "a"
+    elif fault == "callback":
+        detail["view"]["receipts"] = []
+    elif fault == "enabled":
+        detail["view"]["actions"][0][1] = False
+    elif fault == "retry row":
+        retry["view"]["selected"] = "true"
+    elif fault == "duplicate png":
+        check["screenshots"]["receipt"] = check["screenshots"]["publication"]
+    else:
+        assert fault == "truncated png"
+
+    # Even with a matching ASGI digest, a different subject, version or denial must fail.
+    if fault != "hash":
+        for original, step in zip(world["http"], (first, work, detail, denied, retry)):
+            original["sha256"] = receipt.canonical(step["http"])
+    artifacts(tmp_path, trace, world)
+    if fault == "duplicate png":
+        (tmp_path / "delivery-receipt-1280.png").write_bytes(image(1280, 0))
+    if fault == "truncated png":
+        (tmp_path / "delivery-denied-1440.png").write_bytes(image(1440, 3)[:-5])
+    with pytest.raises(ValueError):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
+def test_delivery_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
+    context, _, original, world, _ = observations
+    head = context["tool_sha"]
+    output = tmp_path / "output"
+    args = [str(output), "--product-sha", head, "--tool-sha", head, "--run-id", "offline", "--case", SCREEN]
+    invoke = subprocess.run
+
+    @contextmanager
+    def fixture(repo, env, commands):
+        assert receipt.decode((repo / "delivery-binding.json").read_bytes()) == context
+        assert list(repo.glob("*-binding.json")) == [repo / "delivery-binding.json"]
+        yield "offline"
+        if outcome != "missing":
+            write_json(repo / "delivery-world.json", world)
+        commands["fixture"] = 0
+
+    def dispatch(command, **kwargs):
+        if command[0] != "node":
+            return invoke(command, **kwargs)
+        assert command == ["node", receipt.HERE / "delivery.mjs", "offline", output]
+        assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=ENTRY, widths=receipt.WIDTHS)
+        trace = deepcopy(original)
+        if outcome == "failure":
+            trace["result"] = "FAIL"
+            trace["checks"][1].update(result="FAIL", stage="receipt", failure="interaction",
+                                      screenshots={"failure": receipt.digest(image(1440, 0))})
+        artifacts(output, trace)
+        return subprocess.CompletedProcess(command, int(outcome == "failure"))
+
+    monkeypatch.setattr(run, "prepare", lambda repo, ctx, log, env: log.update(dict.fromkeys(receipt.SETUP[:-1], 0)))
+    monkeypatch.setattr(run, "fixture", fixture)
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    monkeypatch.setattr(sys, "argv", ["run.py", *args])
+    code = {"partial": 0, "failure": 1, "missing": 2}[outcome]
+    assert run.main() == code
+    raw = receipt.artifact(output, "receipt.json")
+    report = receipt.decode(raw)
+    row, = [r for r in report["cases"] if r["case_id"] == SCREEN]
+    assert row["result"] == ("PASS", "FAIL", "BLOCKED")[code]
+    assert row["executed"] == int(code < 2) and row["skipped"] == 0
+    assert report["acceptance"] == "NOT_RUN" and report["coverage"] == "PARTIAL"
+    verify = [sys.executable, receipt.HERE / "receipt.py", *args, "--receipt-sha256", receipt.digest(raw)]
+    assert invoke(verify).returncode == code
+    if code == 1:
+        assert row["reason"] == "1440 receipt interaction" and "delivery-failure-1440.png" in row["evidence"]
+    if code == 0:
+        assert invoke([*verify, "--require-full"]).returncode == 2
+        for pin in ("--product-sha", "--tool-sha", "--run-id"):
+            altered = list(verify)
+            altered[altered.index(pin) + 1] = "3137bf86fe9c2a0fbc70dc7673d7ee287bad00d6"
+            assert invoke(altered).returncode == 2
+        (output / "delivery-denied-1600.png").unlink()
+        assert invoke(verify).returncode == 2
