@@ -256,6 +256,37 @@ def test_change_during_permission_check(http, monkeypatch, probe, change):
     assert case.read_snapshot() == expected
 
 
+@pytest.mark.parametrize("permission", ["view", "investigation", "notice", "lookup"])
+def test_revocation_during_aggregate_recheck(http, monkeypatch, permission):
+    case = http.case
+    case.approve()
+    case.grant(case.owner, "notice")
+    suffix = {"investigation": "/investigation", "notice": f"/notices/{http.operation}"}.get(permission, "")
+    initial = http.read(suffix=suffix)
+    before = case.read_snapshot()
+    aggregate = case.store.aggregate
+    reads = 0
+
+    def revoke_on_recheck(*args):
+        nonlocal reads
+        row = aggregate(*args)
+        reads += 1
+        if reads == 2:
+            case.source.grants.remove((case.owner, case.uid, permission))
+        return row
+
+    monkeypatch.setattr(case.store, "aggregate", revoke_on_recheck)
+    if permission == "lookup":
+        initial["allowed_actions"].remove("lookup")
+        assert http.read() == initial
+    else:
+        reply = http.get(suffix=suffix)
+        assert reply.status_code == 403
+        assert reply.json() == {"title": "INCIDENT_ACCESS_DENIED", "status": 403, "detail": ""}
+        assert "etag" not in reply.headers
+    assert case.read_snapshot() == before
+
+
 def test_version_change_during_final_view_authorization(http, monkeypatch):
     case = http.case
     allowed = case.source.allowed
