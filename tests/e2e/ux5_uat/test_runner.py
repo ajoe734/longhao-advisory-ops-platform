@@ -160,7 +160,8 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     repo.mkdir()
     output.mkdir()
     observed = []
-    names = {"audit", "matching"}
+    names = {p.command for p in receipt.probes(context["selected"]) if p.world}
+    assert names == {"audit", "matching", "member"}
 
     @contextmanager
     def fixture(root, env, commands):
@@ -184,7 +185,80 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", dispatch)
     commands = {}
     run.capture(repo, output, context, commands)
-    assert observed == ["browser", "matching", "audit", "analytics"]
-    assert commands == {"fixture": 0, "browser": 0, "matching": 1, "audit": 0, "analytics": 0}
+    assert observed == ["browser", "matching", "member", "audit", "analytics"]
+    assert commands == {"fixture": 0, "browser": 0, "matching": 1, "member": 0, "audit": 0, "analytics": 0}
     for name in names:
         assert (output / f"{name}-world.json").read_text() == name
+
+
+def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
+    """Replay every probe's HTTP checks in one workbench. UI/PNG samples only test the format."""
+    from fastapi.testclient import TestClient
+    import test_analytics
+    import test_audit
+    import test_matching
+    import test_member
+    from test_receipt import sample, validate, write_json
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--all", "--product-sha", head,
+                                     "--tool-sha", head, "--run-id", "combined"])
+    _, context, rows, selected = receipt.arguments()
+    active = receipt.probes(selected)
+    directory = tmp_path / "product"
+    directory.mkdir()
+    for probe in active:
+        if probe.world:
+            write_json(directory / f"{probe.command}-binding.json", context)
+    monkeypatch.chdir(receipt.ROOT)
+    monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+    monkeypatch.syspath_prepend(str(receipt.ROOT))
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        app, worlds = run.build_worlds(directory)
+        with TestClient(app) as client:
+            actors = {row["key"]: row for row in client.get("/internal/platform/dev-identities").json()["items"]}
+            cases = client.get("/api/v1/work-items", headers={
+                "Authorization": actors["service-agent"]["authorization"],
+            }).json()["items"]
+            assert sum(row["status"] == "completed" and row["title"].startswith("合成瀏覽器驗收案件 ")
+                       for row in cases) == 12
+            matching = [test_matching.exercise(client, worlds["matching"], w) for w in receipt.WIDTHS]
+            member = [test_member.exercise(client, actors, worlds["member"], w) for w in receipt.WIDTHS]
+            audit = [test_audit.format_check(w, *test_audit.exercise(client, worlds["audit"], f"合成抽樣 combined {w}"))
+                     for w in receipt.WIDTHS]
+            analytics = [test_analytics.exercise(client, actors, w) for w in receipt.WIDTHS]
+
+    def trace(name, checks):
+        probe, = [p for p in active if p.command == name]
+        return dict(binding=context, entry=probe.entry, platform="linux", os_version="offline",
+                    headed=False, checks=checks, result="PASS")
+
+    _, _, codes = sample(tmp_path)
+    for path in tmp_path.glob("*.json"):
+        write_json(path, dict(receipt.decode(path.read_bytes()), binding=context))
+    matching_world = worlds["matching"].evidence(context)
+    test_matching.artifacts(tmp_path, trace("matching", matching), matching_world)
+    test_member.artifacts(tmp_path, trace("member", member), worlds["member"].evidence(context))
+    test_audit.artifacts(tmp_path, trace("audit", audit), worlds["audit"].evidence(context))
+    test_analytics.artifacts(tmp_path, trace("analytics", analytics))
+    codes.update({p.command: 0 for p in active})
+    report = receipt.report(tmp_path, context, rows, selected, codes)
+    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys()
+    assert report["totals"] == dict(PASS=len(active), BLOCKED=len(rows) - len(active), FAIL=0, NOT_RUN=0)
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    checked = validate(tmp_path, context, rows, selected, report)
+    assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
+    for command in codes:
+        incomplete = dict(codes)
+        del incomplete[command]
+        with pytest.raises(ValueError, match="missing or failed command"):
+            validate(tmp_path, context, rows, selected, dict(report, commands=incomplete))
+    for change in (dict(run_id="other"), dict(product_sha="0" * 40), dict(tool_sha="0" * 40)):
+        write_json(tmp_path / "matching-world.json", dict(matching_world, binding=dict(context, **change)))
+        with pytest.raises(ValueError, match="mixed matching world"):
+            validate(tmp_path, context, rows, selected, report)
+    write_json(tmp_path / "matching-world.json", matching_world)
+    write_json(tmp_path / "analytics.json", dict(trace("analytics", analytics), binding=dict(context, selected=["S21.4"])))
+    with pytest.raises(ValueError, match="mixed browser run"):
+        receipt.report(tmp_path, context, rows, selected, codes)

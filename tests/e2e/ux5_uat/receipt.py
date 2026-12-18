@@ -9,7 +9,7 @@ import re
 import subprocess
 import sys
 from typing import NamedTuple
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 from zlib import crc32
 
 HERE = Path(__file__).resolve().parent
@@ -521,8 +521,12 @@ def matching_views(world):
     require(isinstance(first["history"], list) and len(first["history"]) == 2, "missing matching history")
     old_at, at = first["history"][1]["evaluated_at"], first["evaluated_at"]
     risk = world["risk_at"]
-    require(datetime.fromisoformat(old_at) < datetime.fromisoformat(risk) <= datetime.fromisoformat(at),
-            "wrong matching source time")
+    prior_at, updated_at, risk_at, ready_at = map(datetime.fromisoformat, (old_at, at, risk, world["profile_ready_at"]))
+    require(prior_at < ready_at <= updated_at, "wrong matching Profile time")
+    if "S09.1" in world["binding"]["selected"]:
+        require(risk_at <= prior_at, "shared matching catalog must predate both assessments")
+    else:
+        require(ready_at <= risk_at <= updated_at, "wrong matching source time")
     rule = "synthetic-match-v1"
     prior = dict(evaluation_version=1, evaluated_at=old_at, state="needs_review", rule_version=rule)
     latest = dict(evaluation_version=2, evaluated_at=at, state="eligible", rule_version=rule)
@@ -629,10 +633,136 @@ def matching_evidence(folder, context, trace, code, evidence):
     return None
 
 
+MEMBER = "070fbe32-6f45-569e-850f-92d727ca8b74"
+OTHER_MEMBER = "c2679725-0804-54b9-9665-40b373afcdca"
+MEMBER_POLICY = "親帶專屬投組僅使用已授權的會員資料提供建議。執行回報為會員自行提供的證據。"
+
+
+def member_originals(world):
+    """Reconcile the immutable source, live M02 authority, aggregate and two setup transactions."""
+    snapshot = world["before"]
+    require(same(snapshot, world["after"]), "member state changed during reads")
+    authority = snapshot["authority"]
+    contract, entitlement = world["contract"], world["entitlement"]
+    cid, customer = contract["id"], contract["customer_id"]
+    require(same(contract, dict(tenant_id=TENANT, id=cid, customer_id=customer, state="effective",
+                                version=2, services=["MEMBER_PORTFOLIO"]))
+            and same(entitlement, dict(tenant_id=TENANT, id=authority["entitlement_id"], customer_id=customer,
+                                       contract_id=cid, state="active", version=2, service_code="MEMBER_PORTFOLIO",
+                                       valid_from=entitlement["valid_from"], valid_until=authority["entitlement_valid_until"])),
+            "invalid member contract or entitlement")
+    ref = str(uuid5(NAMESPACE_URL, f"longhao:member-portfolio:{TENANT}:{cid}"))
+    profile = authority["profile_version"]
+    source = snapshot["state"]["portfolio"]
+    auth, = snapshot["state"]["authorizations"]
+    policy = dict(policy_version="synthetic-member-portfolio-v1", policy_sha256=digest(MEMBER_POLICY.encode()))
+    require(type(profile) is int and profile > 0 and same(authority, dict(
+        tenant_id=TENANT, contract_id=cid, customer_id=customer, member_id=MEMBER, member_portfolio_ref=ref,
+        entitlement_id=entitlement["id"], entitlement_version=entitlement["version"],
+        entitlement_valid_until=entitlement["valid_until"], profile_version=profile, authorization_version=1,
+        authorization_record_id=auth["id"], authorization_id=auth["analysis_grant_id"],
+        agent_ref="synthetic-member-agent-01", source_snapshot_id=world["source_id"],
+        source_as_of=source["source_as_of"], source_valid_until=source["source_valid_until"], bound_at=source["bound_at"],
+    )), "wrong member authority")
+    require(same(auth, dict(**policy, id=auth["id"], member_id=MEMBER, version=1, profile_version=profile,
+                            recorded_at=auth["recorded_at"], analysis_grant_id=auth["analysis_grant_id"],
+                            scopes=["member_portfolio_analysis"])), "wrong member consent")
+    require(same(source, dict(member_portfolio_ref=ref, authorization_id=auth["analysis_grant_id"],
+                              profile_version=profile, advisor_id="633175c8-2ba7-5d54-ac72-2989a984b7f5",
+                              source_snapshot_id=world["source_id"], source_kind="authorized_member_snapshot",
+                              source_ref="synthetic-holdings-17", agent_ref=authority["agent_ref"],
+                              investment_condition_ref="synthetic-investment-context-01",
+                              source_sha256=digest(b"synthetic holding source"), source_as_of=authority["source_as_of"],
+                              source_received_at=source["source_received_at"], bound_at=authority["bound_at"],
+                              source_valid_until=authority["source_valid_until"])), "wrong member source")
+    require(same(snapshot["state"], dict(authorizations=[auth], portfolio=source, source_history=[source],
+                                         adoption_reports=[])) and same(snapshot["version"], 2),
+            "wrong member aggregate")
+    ids = [cid, customer, entitlement["id"], auth["id"], auth["analysis_grant_id"], world["source_id"]]
+    setup = [("set_member_portfolio_authorization", MEMBER, "authorization"),
+             ("bind_member_portfolio_source", "23700cca-193b-5e8c-826d-3c93a28fc4d6", "portfolio")]
+    for i, ((action, actor, change), command, audit, event) in enumerate(zip(
+            setup, snapshot["commands"], snapshot["audits"], snapshot["events"], strict=True), 1):
+        ids.extend([event["id"], audit["correlation"]])
+        require(same(command, dict(action=action, actor=actor, version=i, events=[event["id"]],
+                                   response=dict(contract_id=cid, version=i + 1, adoption_report_id=None)))
+                and same(audit, dict(action=action, actor=actor, outcome="success", correlation=audit["correlation"]))
+                and same(event, dict(type="member_portfolio.changed", id=event["id"], version=i,
+                                     payload=dict(change=change, contract_id=cid), correlation=audit["correlation"])),
+                "wrong member setup transaction")
+    require(len(set(ids)) == len(ids) and all(isinstance(x, str) and str(UUID(x)) == x for x in ids),
+            "invalid member originals")
+    summary = dict(contract_id=cid, customer_id=customer, member_portfolio_ref=ref, version=3, status="active")
+    view = dict(**summary, **policy, policy_status="TBD", policy_text=MEMBER_POLICY, authorization=auth,
+                authorization_history=[auth], portfolio=source, source_history=[source], entitlement_id=entitlement["id"],
+                entitlement_valid_until=entitlement["valid_until"], decisions=[], adoption_reports=[],
+                allowed_actions=["set_member_portfolio_authorization"])
+    return summary, view, policy
+
+
+def member_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "member-world.json")
+    evidence["member-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed member world")
+    failure = screen_evidence(folder, trace, code, evidence, "member", {"list", "initial", "reload", "denied"})
+    if failure:
+        return failure
+    summary, view, policy = member_originals(world)
+    auth, source = view["authorization"], view["portfolio"]
+    cid = summary["contract_id"]
+    base = "/api/v1/member-portfolio-workspaces"
+    detail = base + "/" + cid
+    withdrawal = base + "/withdrawable-authorizations"
+    owner = dict(actor="member-b", actor_id=MEMBER, method="GET", status=200)
+    other = dict(actor="member-a", actor_id=OTHER_MEMBER, method="GET")
+    purpose = dict(contract_id=cid, version=3, authorization_version=1, scopes=auth["scopes"])
+    fields = {"授權用途": "專屬投組分析", "政策版次": policy["policy_version"], "授權版本": "1",
+              "授權 Profile 版本": str(auth["profile_version"]), "最近變更": auth["recorded_at"],
+              "Member Portfolio reference": summary["member_portfolio_ref"], "Pantheon Agent reference": source["agent_ref"],
+              "會員持倉來源": "會員授權來源・" + source["source_ref"], "投資條件引用": source["investment_condition_ref"],
+              "資料時點": source["source_as_of"], "來源收件時間": source["source_received_at"],
+              "關聯時間": source["bound_at"], "來源效期": source["source_valid_until"]}
+    steps = []
+    for phase in ("initial", "reload"):
+        steps.extend([
+            dict(owner, path=base, etag=None, body=dict(items=[summary], next_cursor=None)),
+            dict(owner, path=withdrawal, etag=None, body=dict(items=[purpose], next_cursor=None, **policy)),
+            dict(phase=phase, entry=trace["entry"], contract=cid, status="專屬投組可使用",
+                 grant=f"契約 {cid} · 授權第 1 版 · 專屬投組分析"),
+            dict(owner, path=detail, etag='"3"', body=view),
+            dict(phase=phase, heading=f"契約 {cid}", status="專屬投組可使用・工作區版本 3",
+                 valid_until=view["entitlement_valid_until"], fields=fields, reporting=False),
+        ])
+    steps.extend([
+        dict(other, path=base, status=200, etag=None, body=dict(items=[], next_cursor=None)),
+        dict(other, path=withdrawal, status=200, etag=None, body=dict(items=[], next_cursor=None, **policy)),
+        dict(other, path=detail, status=404, code="MEMBER_WORKSPACE_NOT_FOUND", empty="目前沒有可檢視的親帶契約。",
+             cleared=True, detail_requests=0),
+    ])
+    instant = datetime.fromisoformat
+    previous = instant(source["bound_at"])
+    require(instant(world["entitlement"]["valid_from"]) <= instant(auth["recorded_at"])
+            <= instant(source["source_received_at"]) <= previous
+            and instant(source["source_as_of"]) <= instant(source["source_received_at"]), "invalid member chronology")
+    for check in trace["checks"]:
+        require(same(check["steps"], steps), f"invalid member assertions at {check['width']}")
+        require(same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "unexpected member side effect")
+        end = instant(check["finished"])
+        require(previous <= instant(check["started"]) <= end < min(instant(source["source_valid_until"]),
+                                                                  instant(view["entitlement_valid_until"])),
+                "expired member evidence")
+        previous = end
+    return None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S03.1": Probe("matching.mjs", "matching", "/admin/?as=suitability-reviewer#/suitability/assessments/:id",
                    "matching_evaluation_reasons", matching_evidence, same_revision=True, world=True),
+    "S09.1": Probe("member.mjs", "member", "/admin/?as=member-b#/entitlements",
+                   "member_workspace_read", member_evidence, same_revision=True, world=True),
     "S20.1": Probe("audit.mjs", "audit", "/admin/?as=internal-auditor#/audit/evidence",
                    "audit_population_lock", audit_evidence, same_revision=True, world=True),
     "S21.4": Probe("analytics.mjs", "analytics", "/admin/?as=finance-operator#/crm/funnel",
