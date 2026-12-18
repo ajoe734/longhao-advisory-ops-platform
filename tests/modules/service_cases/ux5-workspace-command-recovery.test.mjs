@@ -432,3 +432,58 @@ test("dispatch must still have the original approval and permission, without re-
   assert.deepEqual(http.posts, [first, first]);
   assert.equal(document.querySelector('[role="status"]').textContent, "作業已記錄。");
 });
+
+test("HTTP 408 remains unknown even if the upstream error body says 400", async t => {
+  const http = boundary();
+  http.respond = () => Response.json({ status: 400, detail: "上游訊息" }, { status: 408 });
+  await mount(t, http);
+  await submit();
+  const first = original(http.posts);
+  assert.ok(button(work).matches(":disabled"));
+  await click(check);
+  http.respond = () => Response.json({ id: "ok" });
+  await click(replay);
+  assert.deepEqual(http.posts, [first, first]);
+});
+
+test("the original specialist has to remain eligible even if assignment is still allowed", async t => {
+  const http = boundary();
+  const handler = { actor_id: serviceId, label: "合成承辦" };
+  Object.assign(http.state, {
+    category: "complaint", handoff_queue: "compliance", eligible_handlers: [handler], allowed_actions: ["assign_service_case"],
+  });
+  http.respond = () => problem(408);
+  await mount(t, http);
+  await submit("核對並指派", { handler: serviceId, reason: "synthetic" });
+  const [first] = http.posts;
+  http.state.eligible_handlers = [];
+  await click(check);
+  assert.equal(!!button(replay), false);
+  assert.match(document.body.textContent, /承辦.*資格/);
+  assert.deepEqual(http.posts, [first]);
+  http.state.eligible_handlers = [handler];
+  await click(check);
+  http.respond = () => Response.json({ id: "ok" });
+  await click(replay);
+  assert.deepEqual(http.posts, [first, first]);
+});
+
+test("a refused replay cannot clear the unknown original or reuse the last comparison", async t => {
+  const http = boundary();
+  http.respond = () => problem(408);
+  await mount(t, http);
+  await submit();
+  const first = original(http.posts);
+  await click(check);
+  http.respond = () => problem(412);
+  await click(replay);
+  assert.deepEqual(http.posts, [first, first]);
+  assert.match(document.body.textContent, /重送遭拒/);
+  assert.ok(button(work).matches(":disabled"));
+  assert.equal(!!button(replay), false);
+  http.state.version++;
+  await click(check);
+  assert.match(document.body.textContent, /原案.*v3.*v4.*核對/);
+  assert.equal(!!button(replay), false);
+  assert.deepEqual(http.posts, [first, first]);
+});
