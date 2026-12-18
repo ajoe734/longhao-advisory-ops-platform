@@ -6,7 +6,7 @@
 
 - 分支 `codex/ux5-member-dev-4`，核讀及開工時的 `origin/dev` 為 `848e0e3baa067b5a76df39090d689dec351228a2`。
 - 首筆測試提交 `68b6c4d52a3a73a5aebb2f0f77a712b260beae0b` 保留原解析。產品修正 `10cfd0cedf4ff67cc228540f99a29959f43e5582`。程式與測試 head `a30237ae0d14a6d314fa496eede1f65cc5c8be3d`。
-- 最後提交只加入本文件。完整候選 SHA、同版重跑結果與 PR 連結由 PR 說明及 `UX5-MEMBER-DEV-4` 的 handoff 記錄。以 `git diff --exit-code a30237ae0d14a6d314fa496eede1f65cc5c8be3d HEAD -- apps/api/src/modules/member_portfolio/http.py tests/modules/member_portfolio/test_ux5_http_preconditions.py` 核對程式及測試。
+- 程式與測試 head 之後只變更本文件。完整候選 SHA、同版重跑結果與 PR 連結由 PR 說明及 `UX5-MEMBER-DEV-4` 的 handoff 記錄。以 `git diff --exit-code a30237ae0d14a6d314fa496eede1f65cc5c8be3d HEAD -- apps/api/src/modules/member_portfolio/http.py tests/modules/member_portfolio/test_ux5_http_preconditions.py` 核對程式及測試。
 - 唯一產品變更在 [http.py](../../../apps/api/src/modules/member_portfolio/http.py) 的 `create_router.command_for` 和 `VERSION_TAG`。測試在 [test_ux5_http_preconditions.py](test_ux5_http_preconditions.py) 的 `test_workspace_requires_one_strong_if_match`。三個 POST 都在 `/api/v1/member-portfolio-workspaces/{contract_id}` 下。
 
 | 呼叫端與後綴 | 正式角色與前提 | 舊版雙欄位結果 | 修正後單值與 GET 回讀 |
@@ -58,6 +58,17 @@ git diff --check 848e0e3baa067b5a76df39090d689dec351228a2 HEAD
 
 E 兩項退出碼皆為 0。契約驗證涵蓋 14 模組、240 operations、407 schemas、64 事件契約、447 正例及 475 反例。pytest 各次有一則 Starlette TestClient 使用 httpx 的棄用警告。
 
-**初始化診斷**　Supervisor 先前只收集 28 項，實跑中止退出 130，未計為通過。本次標準環境基準及回歸都持續推進，未重現停住，沒有觸發 15 秒的堆疊傾印，也未另跑空白應用。
+`904b1450a37e5993c368003489b7e6ef81be7539` 重跑 A、B、C、D 各通過 3、31、4、88 項，皆 0 失敗、0 略過，A 至 E 退出碼均為 0。A 與 B 同時執行，分別耗時 46.22 秒與 215.08 秒。A 已包含在 B，兩輪結果不累加。
+
+## 初始化診斷（不計入測試數）
+
+Supervisor 先前只收集 28 項，實跑中止退出 130，未計為通過。原基準與 a30237ae 皆正常跑完。904b1450 的 A 有一例觸發 15 秒堆疊取樣，當時已進入 Starlette TestClient 與 ASGI middleware。測試持續推進，未中止。
+
+同版另用 `PYTHONPATH=.:apps/api/src python3` 在同一程序以 `time.monotonic()` 計時，兩組建立應用前各設 `faulthandler.dump_traceback_later(2)`，離開 TestClient 後取消。該探針退出碼為 0。
+
+- 空白 `FastAPI()` 於 0.067 秒進入 TestClient，未註冊的 `GET /health/ready` 回 404，0.090 秒結束。
+- 依 QA `scenario` 使用合成專屬服務與 `approved_member_runtime(authenticator=TwoTenantAuthenticator())`。2 秒時的堆疊為 `bootstrap → discover_modules → pantheon_intake.plugin.register → decision.synthetic.register → decision.http.create_router`（第 61 行讀取 OpenAPI YAML）。9.446 秒完成 bootstrap，9.646 秒 readiness 回 200 並確認 14 模組。完成 seed、開戶及工作區 GET（ETag `"1"`）後於 11.205 秒結束。
+
+這次初始化確實完成。取樣只指出當時執行位置，無法據此推定先前中止的原因。
 
 **保留驗收**　無共用產生器、全域路由、身分、政策、OpenAPI、事件或資料庫變動。無需 migration，未跑 PostgreSQL，回退可還原此 HTTP 修正。未操作外部系統或啟動服務。母卡保留 UX5-FOUNDATION、UX5-RESEARCH、UC-09-A/B/C 與 UC-10-A/B/C 全流程、S09/S10 實際瀏覽器、外部來源契約、正式政策核定及合併後完整驗收。
