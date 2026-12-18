@@ -1,4 +1,5 @@
 // UC-21-D, DEV-10 proposal. All requests use App's identity-bound fetcher.
+import { idempotencyKey } from "../../shell/runtime";
 import { RecoveryProblem } from "./api";
 
 const path = "/api/v1/operations/security-incidents/";
@@ -72,4 +73,111 @@ export async function getIncident(fetcher: typeof fetch, id: string, signal: Abo
     delete view.allowed_actions;
   }
   return view;
+}
+
+export const dimensions = { systems: "系統", data_classes: "資料類別", groups: "人群" };
+export const origins = { monitor: "監控", staff: "員工通報", vendor: "供應商通報" };
+type Material = {
+  tenant_id: string; incident_id: string; revision: number; synthetic: true; owner_id: string;
+  origin: keyof typeof origins; detected_at: string; severity: string; investigation_id: string;
+  systems: string[]; data_classes: string[]; groups: string[]; unresolved: (keyof typeof dimensions)[];
+  policy_version: string | null; repair_sha256: string | null;
+  notices: { operation_id: string; audience_id: string; content_sha256: string; due_at: string | null }[] | null;
+};
+export const outcomes = {
+  contained: "已圍堵", preserved: "已保全", approved: "已核定", passed: "通過", ...notifications,
+};
+type Entry = {
+  action: Action; at: string; version: number; outcome?: keyof typeof outcomes; operation_id?: string;
+  actor_id: string; correlation_id: string; observed_at?: string; evidence_id?: string;
+};
+export type Investigation = {
+  material: Material; digest: string;
+  revisions: { material: Material; digest: string; maker: string; history: Entry[] }[];
+};
+
+const hash = (v: string) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
+const code = (v: string) => typeof v === "string" && !!v.trim();
+const timestamp = (v: string) => typeof v === "string" && /(?:Z|[+-]\d\d:\d\d)$/.test(v) && Number.isFinite(Date.parse(v));
+const codes = (list: string[]) => Array.isArray(list) && list.every(code) && new Set(list).size === list.length;
+
+function validMaterial(m: Material, id: string, tenant: string) {
+  return m.synthetic === true && m.incident_id === id && m.tenant_id === tenant && isId(tenant)
+    && isId(m.owner_id) && isId(m.investigation_id) && Number.isSafeInteger(m.revision) && m.revision > 0
+    && named(origins, m.origin) && timestamp(m.detected_at) && code(m.severity)
+    && [m.systems, m.data_classes, m.groups, m.unresolved].every(codes) && m.unresolved.every(k => named(dimensions, k))
+    && (m.policy_version === null || code(m.policy_version)) && (m.repair_sha256 === null || hash(m.repair_sha256))
+    && (m.notices === null || (Array.isArray(m.notices) && m.notices.every(n => isId(n.operation_id)
+      && isId(n.audience_id) && hash(n.content_sha256) && (n.due_at === null || timestamp(n.due_at)))
+      && new Set(m.notices.map(n => n.operation_id)).size === m.notices.length));
+}
+
+function validHistory({ material, revisions }: Investigation, id: string, version: number) {
+  let sequence = 0, revision = 0;
+  if (!Array.isArray(revisions)) return false;
+  for (const r of revisions) {
+    if (!validMaterial(r.material, id, material.tenant_id) || r.material.revision <= revision
+      || !isId(r.maker) || !hash(r.digest) || !Array.isArray(r.history) || r.history[0]?.action !== "assess") return false;
+    revision = r.material.revision;
+    for (const item of r.history) {
+      if (item.version !== ++sequence || !named(actions, item.action) || !isId(item.actor_id)
+        || !isId(item.correlation_id) || !timestamp(item.at)
+        || (item.observed_at !== undefined && !timestamp(item.observed_at))
+        || (item.evidence_id !== undefined && !isId(item.evidence_id))
+        || (item.action !== "assess" && !named(outcomes, item.outcome!))
+        || (item.action === "lookup" && !r.material.notices?.some(n => n.operation_id === item.operation_id))) return false;
+    }
+  }
+  return sequence === version;
+}
+
+export async function investigate(fetcher: typeof fetch, id: string, view: Incident, signal: AbortSignal) {
+  if (!view.allowed_actions?.includes("investigation")) throw new Error("UNAVAILABLE_INVESTIGATION");
+  const response = await fetcher(route(id) + "/investigation", { cache: "no-store", signal });
+  const data = await read<Axes & Investigation>(response);
+  if (!validAxes(data, response) || !hash(data.digest) || !validMaterial(data.material, id, data.material.tenant_id)
+    || !validHistory(data, id, data.version)) throw new Error("INVALID_INVESTIGATION");
+  // Authorization or approval can change while the aggregate version stays the same.
+  if (axisKeys.some(k => view[k] !== data[k])) throw new RecoveryProblem(412, "INCIDENT_MATERIAL_CHANGED");
+  return { material: data.material, digest: data.digest, revisions: data.revisions };
+}
+
+export async function getNotice(fetcher: typeof fetch, id: string, view: Incident, operation: string, signal: AbortSignal) {
+  if (!isId(operation) || !view.allowed_actions?.includes("notice") || view.approval !== "approved"
+    || view.deadline !== "specified") throw new Error("UNAVAILABLE_NOTICE");
+  const response = await fetcher(route(id) + "/notices/" + operation, { cache: "no-store", signal });
+  const data = await read<{ content_sha256: string }>(response);
+  if (!hash(data.content_sha256) || Object.keys(data).length !== 1) throw new Error("INVALID_NOTICE");
+  return data.content_sha256;
+}
+
+export type Command = Readonly<{
+  id: string; action: Action; version: number; key: string; body: string; sent: string;
+}>;
+export function command(id: string, view: Incident, action: Action, detail?: Investigation, operation?: string): Command {
+  if (!isId(id) || !view.allowed_actions?.includes(action)) throw new Error("UNAVAILABLE_ACTION");
+  if ((action === "assess" || action === "approve") && (!detail || detail.material.incident_id !== id || !hash(detail.digest))) {
+    throw new Error("INVALID_INCIDENT_TARGET");
+  }
+  if (action === "lookup" && !isId(operation)) throw new Error("INVALID_INCIDENT_TARGET");
+  const input = action === "assess" || action === "approve" ? { action, digest: detail?.digest }
+    : action === "lookup" ? { action, operation_id: operation } : { action };
+  return { id, version: view.version, action, key: idempotencyKey("incident-" + action),
+    body: JSON.stringify(input), sent: new Date().toISOString() };
+}
+
+export async function sendIncident(fetcher: typeof fetch, original: Command, signal: AbortSignal) {
+  const { id, version, body, key, action } = original;
+  const response = await fetcher(route(id) + "/actions", {
+    method: "POST", signal, body, cache: "no-store",
+    headers: { "If-Match": '"' + version + '"', "Idempotency-Key": key, "Content-Type": "application/json" },
+  });
+  const receipt = await read<{ incident_id: string; action: Action; version: number }>(response);
+  const replay = response.headers.get("Idempotency-Replayed");
+  if (receipt.incident_id !== id || receipt.action !== action || receipt.version !== version + 1
+    || !Number.isSafeInteger(receipt.version) || Object.keys(receipt).length !== 3
+    || response.headers.get("ETag") !== '"' + receipt.version + '"' || (replay !== "true" && replay !== "false")) {
+    throw new Error("INVALID_INCIDENT_RECEIPT");
+  }
+  return { version: receipt.version, replayed: replay === "true" };
 }
