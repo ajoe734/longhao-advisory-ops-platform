@@ -57,12 +57,14 @@ class M13Controller:
         query = query or {}
         headers = {key.lower(): value for key, value in (headers or {}).items()}
         correlation_id = headers.get("x-correlation-id") or new_id()
+        response_headers = {"X-Correlation-Id": correlation_id}
+        if operation_id == "get_service_costs":
+            response_headers["Cache-Control"] = "private, no-store"
         started = perf_counter()
         try:
             if context is None:
                 raise UnauthorizedError("no authenticated principal was supplied")
             response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id, raw_body)
-            response_headers = {"X-Correlation-Id": correlation_id}
             if response.etag:
                 response_headers["ETag"] = response.etag
             if operation_id == "get_service_case":
@@ -95,7 +97,7 @@ class M13Controller:
                 "current_version": exc.current_version,
             }
             result = ApiResponse(
-                exc.status, problem, {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"},
+                exc.status, problem, {**response_headers, "Content-Type": "application/problem+json"},
             )
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
@@ -113,6 +115,11 @@ class M13Controller:
         correlation_id: str,
         raw_body: bytes = b"",
     ) -> ServiceResponse:
+        # Module-only read. The evidence revision is independent of the case ETag.
+        if operation_id == "get_service_costs":
+            return self.service.get_service_costs(
+                context, path.get("case_id", ""), revision=query.get("revision"), correlation_id=correlation_id,
+            )
         key = headers.get("idempotency-key", "")
         version = self._if_match(headers.get("if-match"))
         if operation_id == "create_service_case":
