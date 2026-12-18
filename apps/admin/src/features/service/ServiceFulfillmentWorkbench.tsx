@@ -5,10 +5,12 @@ import { M13ApiError } from "../service_cases/api";
 import type { CaseState, InteractionDirection, ServiceResponse } from "../service_cases/types";
 import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } from "./api";
 import { CHANNELS, SERVICE_ORIGINS } from "./CaseIntake";
+import { ServiceCostEvidence } from "./ServiceCostEvidence";
 
 type Command = (key: string) => Promise<unknown>;
 type Execute = (command: Command) => void;
 type Snapshot = {
+  api: ServiceWorkspaceApi;
   caseRow: Awaited<ReturnType<typeof getCaseWithClosure>>;
   contacts: Awaited<ReturnType<ServiceWorkspaceApi["interactions"]>>;
   workflow: Awaited<ReturnType<ServiceWorkspaceApi["workflow"]>>;
@@ -88,7 +90,7 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
     setSnapshot(null);
     Promise.all([getCaseWithClosure(fetcher, caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
       .then(([caseRow, contacts, workflow, fulfillments]) => {
-        if (active) setSnapshot({ caseRow, contacts, workflow, fulfillments });
+        if (active) setSnapshot({ api, caseRow, contacts, workflow, fulfillments });
       }, (error: unknown) => { if (active) setLoadError(readable(error)); });
     return () => { active = false; };
     // The position objects are stable until their own timeline is changed.
@@ -109,7 +111,7 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
       if (failure instanceof M13ApiError && failure.problem.status < 500) {
         setPending(null);
         setCommandError(readable(failure));
-        if (failure.problem.status === 412 || failure.problem.status === 403) refresh();
+        if ([401, 403, 412].includes(failure.problem.status)) refresh();
       } else {
         setPending({ command, key });
         setCommandError("結果尚未確認。請重讀案件或沿用原請求重試。");
@@ -121,7 +123,8 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
   const run: Execute = (command) => void execute({ command, key: idempotencyKey("service_workspace") });
 
   if (loadError) return <p role="alert">{loadError} <button onClick={refresh}>重新整理</button></p>;
-  if (!snapshot) return <p role="status">正在載入案件及證據…</p>;
+  // Hide the previous case and its financial evidence before the next load effect runs.
+  if (snapshot?.api !== api || snapshot.caseRow.value.id !== caseId) return <p role="status">正在載入案件及證據…</p>;
   const { caseRow, contacts, workflow, fulfillments } = snapshot;
   const item: ServiceWorkspaceCase = caseRow.value;
 
@@ -166,6 +169,7 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
         {item.allowed_actions.includes("record_service_fulfillment") && <FulfillmentForm item={item}
           submit={(body) => run((key) => api.recordFulfillment(caseId, caseRow.etag, body, key))} />}
       </section>
+      <ServiceCostEvidence api={api} caseId={item.id} customerId={item.customer_id} />
       <ResponseFlow api={api} caseId={caseId} item={item} etag={caseRow.etag}
         workflow={workflow} pager={workflowPager} run={run} />
       <CaseDecision key={item.id + item.version} item={item} closure={caseRow.closure}
