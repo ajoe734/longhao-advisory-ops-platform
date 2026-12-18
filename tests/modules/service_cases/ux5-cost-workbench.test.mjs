@@ -51,6 +51,36 @@ const actual = {
   case_id: caseId, customer_id: customerId, method: "weighted_largest_remainder_v1", items: [item],
   status: "actual", gaps: [], total: "77.510031", currency: "TWD", finance_version: 7, revision: "ab".repeat(32),
 };
+const missing = {
+  ...actual, status: "unknown", total: null, gaps: ["incomplete_finance_evidence", "missing_approved_rate"],
+  finance_version: null, revision: null, currency: null, items: [{ ...item, labor: null, rate: null, allocations: [] }],
+};
+const partial = {
+  ...missing, finance_version: 6, revision: "ef".repeat(32), currency: "TWD",
+  gaps: ["missing_approved_rate", "incomplete_allocation", "zero_denominator", "ambiguous_work_time"],
+  items: [{ ...missing.items[0], allocations: [{
+    ...item.allocations[0], amount: null, share: null, weight: 0, denominator: 0, share_labor: true,
+  }] }],
+};
+
+function panel() {
+  return document.querySelector('[aria-label="原案成本"]');
+}
+
+function problem(status) {
+  return Response.json({
+    status, code: "synthetic", detail: "private detail", correlation_id: `trace-${status}`, retryable: status === 503,
+  }, { status, headers: { "Content-Type": "application/problem+json" } });
+}
+
+async function selectRevision(value) {
+  const select = panel().querySelector("select");
+  assert.ok([...select.options].some(option => option.value === value));
+  await act(async () => {
+    select.value = value;
+    select.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+}
 
 function button(label) {
   return [...document.querySelectorAll("button")].find(node => node.textContent === label);
@@ -58,11 +88,11 @@ function button(label) {
 
 async function click(label) {
   const node = button(label);
-  assert.ok(node && !node.disabled, `Expected an enabled ${label}`);
+  assert.ok(node && node.matches(":enabled"), `Expected an enabled ${label}`);
   await act(async () => node.click());
 }
 
-async function mount(t, readCost) {
+async function mount(t, readCost, { hasWork = true } = {}) {
   const host = document.body.appendChild(document.createElement("main"));
   const app = createRoot(host);
   const requests = [];
@@ -86,7 +116,12 @@ async function mount(t, readCost) {
         "X-Service-Notice-At": occurred } });
     }
     if (method === "GET" && ["interactions", "responses", "fulfillments"].includes(resource)) {
-      return Response.json({ items: [], next_cursor: null, as_of: occurred });
+      const items = resource === "fulfillments" && hasWork ? [{
+        id: item.fulfillment_id, contract_id: item.contract_id, contract_service_id: item.contract_service_id,
+        performed_by: item.performed_by, occurred_at: occurred, minutes_spent: 30, outcome: "request_addressed",
+        outcome_summary: "合成服務紀錄", publication_id: null, report_version_id: null,
+      }] : [];
+      return Response.json({ items, next_cursor: null, as_of: occurred });
     }
     if (method === "POST" && resource === "interactions") return Response.json({ id: crypto.randomUUID() });
     throw new Error(`Unexpected ${method} ${path}`);
@@ -102,6 +137,7 @@ async function mount(t, readCost) {
       assert.equal(init.cache, "no-store");
       assert.equal(init.credentials, "same-origin");
       assert.equal(init.body, undefined);
+      assert.deepEqual([...new Headers(init.headers)], []);
     }
   });
   await render(caseId);
@@ -115,12 +151,61 @@ test("work tab reads current cost and original finance evidence on demand", asyn
   const { host, costs, requests } = await mount(t, () => Response.json(actual));
   await click("查看成本明細");
   assert.deepEqual(costs.map(row => row.path), [`/api/v1/service-cases/${caseId}/costs`]);
-  const text = host.querySelector('[aria-label="原案成本"]').textContent;
+  const text = panel().textContent;
   for (const value of ["當前版本", "實際成本", actual.total, actual.currency, "財會版本 7", actual.revision,
     item.fulfillment_id, item.performed_by, item.contract_service_id, item.entitlement_id, "30 分鐘", item.labor,
     item.rate.source_id, item.rate.per_minute, item.rate.valid_from, item.rate.valid_until, "1 / 3",
+    item.contract_id, item.occurred_at, item.recorded_at, "版本 2", "版本 3", actual.method,
     "synthetic-activity", "synthetic-expense", "basis-v5", "30.030003", "10.010001", "c".repeat(64)]) {
     assert.ok(text.includes(value), `Missing ${value}`);
   }
+  assert.equal(host.querySelector('[aria-label="結案與重開"]').textContent.includes(actual.total), false);
   assert.ok(requests.every(row => row.method === "GET"));
+});
+
+test("no fulfillment has no selectable snapshot, total or currency", async t => {
+  await mount(t, () => Response.json({ ...missing, items: [], gaps: ["no_fulfillment"] }), { hasWork: false });
+  await click("查看成本明細");
+  assert.match(panel().textContent, /成本總額未知.*尚無履約紀錄.*財會版本 未提供.*幣別 未知/);
+  assert.doesNotMatch(panel().textContent, /實際成本|0|TWD/);
+  assert.equal(panel().querySelector("select"), null);
+});
+
+test("missing finance and partial snapshots keep gaps and null amounts until an explicit current read succeeds", async t => {
+  const responses = [missing, partial, actual, missing];
+  const { costs } = await mount(t, () => Response.json(responses.shift()));
+  await click("查看成本明細");
+  assert.match(panel().textContent, /成本總額未知.*財會證據不完整.*缺少核定費率.*成本版本摘要 未提供/);
+  assert.equal(panel().querySelector("select"), null);
+  await click("重新查詢成本");
+  const text = panel().textContent;
+  for (const value of ["成本總額未知", "缺少核定費率", "分攤資料不完整", "分攤權重合計為零", "工時可能重複",
+    "財會版本 6", partial.revision, "核定費率未知", "本案人工費 未知", "原費用 未知", "本案分攤 未知", "共用人工"]) {
+    assert.ok(text.includes(value), `Missing ${value}`);
+  }
+  assert.doesNotMatch(text, /實際成本|人工費 0|原費用 0|本案分攤 0/);
+  await click("重新查詢成本");
+  assert.match(panel().textContent, /實際成本 77\.510031 TWD/);
+  assert.doesNotMatch(panel().textContent, /待核對項目/);
+  await click("重新查詢成本");
+  assert.match(panel().textContent, /成本總額未知/);
+  assert.doesNotMatch(panel().textContent, /實際成本|77\.510031|synthetic-rate|synthetic-expense/);
+  assert.deepEqual(costs.map(row => row.path), Array(4).fill(`/api/v1/service-cases/${caseId}/costs`));
+});
+
+test("inconsistent success responses never present missing evidence as actual or break the work tab", async t => {
+  const invalid = [
+    { ...actual, total: null }, { ...actual, items: missing.items }, { ...actual, gaps: ["incomplete_allocation"] },
+    { ...actual, items: [] }, { ...actual, revision: null }, { ...actual, items: partial.items },
+    { ...actual, items: [{ ...item, allocations: null }] },
+  ];
+  const { costs } = await mount(t, () => Response.json(invalid[costs.length - 1] ?? actual));
+  for (let index = 0; index < invalid.length; index++) {
+    await click(index ? "重新載入" : "查看成本明細");
+    assert.doesNotMatch(panel().textContent, /實際成本|77\.510031|synthetic-rate/);
+    assert.ok(panel().querySelector('[data-state="failed"]'));
+    assert.ok(button("附加於原案件").matches(":enabled"));
+  }
+  await click("重新載入");
+  assert.match(panel().textContent, /實際成本 77\.510031 TWD/);
 });
