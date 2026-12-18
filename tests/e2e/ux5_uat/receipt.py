@@ -1248,6 +1248,171 @@ def people_evidence(folder, context, trace, code, evidence):
     return None
 
 
+DELIVERY_PHASES = ("publication", "deliveries", "receipt", "denied", "failed", "retry")
+PUBLICATIONS = "/api/v1/publications"
+DELIVERIES = "/api/v1/deliveries?limit=50"
+
+
+def delivery_view(phase, pub, row, problem=None):
+    """Derive the six screen observations from the pinned repository records."""
+    def local(value):
+        at = datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=8)))
+        period = "上午" if at.hour < 12 else "下午"
+        return f"{at.year}/{at.month}/{at.day}{period}{at.hour % 12 or 12}:{at.minute:02}:{at.second:02}GMT+8"
+
+    if phase == "publication":
+        audience = pub["audience"]
+        return dict(id=pub["id"], status=["已發布"], audience=["符合1人·停止0"], disabled=[False, True, True],
+                    snapshot=[f'發布版本{pub["version"]}', f'報告版本{pub["report_version_id"]}',
+                              f'簽署{pub["signature_id"]}', f'快照{pub["audience_snapshot_id"]}',
+                              f'{audience["rule_version"]}·{audience["snapshot_sha256"]}'])
+    if phase == "denied":
+        return dict(records=0, alert=["此區內容需要授權角色", "請洽授權人員接手。參考代碼：" + problem])
+    if phase == "failed":
+        return dict(records=0, alert=["交付清單載入失敗", "此區資料無法取得。參考代碼：ui_unexpected_error（unknown）", "重新載入"])
+
+    customer = row["customer_id"]
+    delivery = f'交付{row["id"]}·v{row["version"]}'
+    view = dict(context=["發布" + pub["id"], "共1筆·未知0·失敗0·停止0·受理1·送出0·已送達1·已讀回執0"],
+                filter=customer[:8] if phase == "retry" else "",
+                table=[pub["id"] + delivery, customer[:8] + "…" + customer[-4:], row["channel"], "已送達",
+                       local(row["accepted_at"]), "未提供", local(row["delivered_at"]), "未提供",
+                       row["provider_message_ref"], "—", "查看原始回執與對帳"],
+                selected="false", header=[], receipts=[], actions=[], reasons=0)
+    if phase == "receipt":
+        event = row["receipts"][0]
+        view.update(selected="true", actions=[["查詢供應商並對帳", True]], header=[
+            "逐會員交付與原始證據", f'會員{customer}·{row["channel"]}', f'發布{pub["id"]}·報告版本{pub["report_version_id"]}',
+            delivery + "·內容SHA-256" + row["content_sha256"],
+            f'權益{row["entitlement_id"]}·快照版本{row["entitlement_version"]}・權益判定{row["last_entitlement_decision_id"]}',
+            f'已送達·嘗試紀錄1次（含查詢）・供應商識別碼{row["provider_message_ref"]}·更新{local(row["updated_at"])}',
+        ], receipts=[
+            "delivered·已套用", f'發生{local(event["occurred_at"])}·收件{local(event["received_at"])}',
+            f'回執{event["id"]}·事件{event["event_id"]}', f'原始資產{event["asset_id"]}·SHA-256{event["sha256"]}',
+        ])
+    return view
+
+
+def delivery_originals(world):
+    before = world["before"]
+    require(world["unchanged"] is True and same(world["writes"], 0) and same(before, world["after"])
+            and same(before, dict(M08=dict(commands=2, outbox=1), M09=dict(commands=2, outbox=3),
+                                  platform=before["platform"]))
+            and set(before["platform"]) == {"commands", "outbox"}
+            and all(type(v) is int and v >= 0 for v in before["platform"].values()), "unexpected delivery effects")
+    pub, row = world["publication"], world["delivery"]
+    require(pub["tenant_id"] == row["tenant_id"] == TENANT and row["publication_id"] == pub["id"]
+            and pub["state"] == "published" and pub["audience"]["kind"] == "research"
+            and pub["audience"]["rule_version"] == "subscription:v1"
+            and same([pub["version"], pub["recipient_count"], pub["audience"]["stopped"], pub["allowed_actions"]],
+                     [1, 1, 0, []]), "wrong publication version or audience")
+    require(same([row[k] for k in ("version", "state", "channel", "entitlement_version", "attempt_count",
+                                   "sent_at", "read_at", "read_capability", "last_error_code",
+                                   "replaces_delivery_id", "allowed_actions")],
+                 [3, "delivered", "legendflow", 2, 1, None, None, "supported", None, None, []])
+            and row["provider_message_ref"].startswith("synthetic-" + pub["id"] + ":")
+            and isinstance(row["receipts"], list) and len(row["receipts"]) == 1, "wrong delivery or missing receipt")
+    event = row["receipts"][0]
+    ids = [pub["id"], pub["signature_id"], pub["report_version_id"], pub["audience_snapshot_id"],
+           row["id"], row["customer_id"], row["entitlement_id"], row["last_entitlement_decision_id"],
+           event["id"], event["asset_id"], event["event_id"]]
+    require(all(isinstance(v, str) and str(UUID(v)) == v for v in ids) and len(set(ids)) == len(ids)
+            and all(re.fullmatch("[a-f0-9]{64}", v) for v in (
+                pub["audience"]["snapshot_sha256"], pub["bundle_manifest_sha256"], row["content_sha256"])),
+            "invalid delivery identifiers or digests")
+    occurred = datetime.fromisoformat(event["occurred_at"])
+    payload = dict(event_id=event["event_id"], delivery_id=row["id"], provider_message_ref=row["provider_message_ref"],
+                   provider_status="delivered", provider_occurred_at=occurred.isoformat().replace("+00:00", "Z"),
+                   provider_receipt_asset_id=event["asset_id"])
+    require(event["applied"] is True and event["state"] == "delivered" and event["sha256"] == canonical(payload)
+            and event["occurred_at"] == row["delivered_at"] and event["received_at"] == row["updated_at"]
+            and datetime.fromisoformat(pub["published_at"]) <= datetime.fromisoformat(row["accepted_at"])
+            <= occurred <= datetime.fromisoformat(event["received_at"]), "wrong delivery callback")
+    return pub, row
+
+
+def delivery_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "delivery-world.json")
+    evidence["delivery-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed delivery world")
+    failure = screen_evidence(folder, trace, code, evidence, "delivery", set(DELIVERY_PHASES))
+    if failure:
+        return failure
+    pub, row = delivery_originals(world)
+    route = trace["entry"].split("#")[0] + "#/deliveries?publication=" + pub["id"]
+    originals = iter(world["http"])
+    seen = set()
+    previous = datetime.fromisoformat(row["updated_at"])
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(previous <= start < end < datetime.fromisoformat(pub["valid_until"])
+                and same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "invalid delivery interval")
+        previous = end
+        last = start
+        require(isinstance(check["steps"], list) and len(check["steps"]) == len(DELIVERY_PHASES),
+                "missing delivery steps")
+        for step, phase in zip(check["steps"], DELIVERY_PHASES, strict=True):
+            require(isinstance(step, dict) and isinstance(step.get("http"), dict), "missing delivery observation")
+            item = step["http"]
+            denied = phase == "denied"
+            path = {"publication": PUBLICATIONS + "?limit=50", "receipt": PUBLICATIONS + "/" + pub["id"]}.get(
+                phase, DELIVERIES)
+            request = dict(actor="sales" if denied else "service-agent", actor_id=SALES_ACTOR if denied else SERVICE_AGENT,
+                           path=path, method="GET")
+            expected = dict(phase=phase, http=request, entry=trace["entry"] if phase == "publication" else route,
+                            actor_type="human", roles=["sales" if denied else "service_agent"])
+            problem = None
+            if phase == "failed":
+                # Browser abort, no provider or ASGI response to count.
+                request.update(transport="aborted")
+            else:
+                cid = item["correlation"]
+                original = next(originals, None)
+                require(isinstance(original, dict) and isinstance(cid, str) and str(UUID(cid)) == cid and cid not in seen
+                        and original["correlation"] == cid and original["sha256"] == canonical(item),
+                        "missing, replayed or altered delivery HTTP")
+                seen.add(cid)
+                at = datetime.fromisoformat(original["at"])
+                require(last <= at < end + timedelta(milliseconds=1), "stale delivery response")
+                body = item["body"]
+                etag = None
+                if denied:
+                    # M09 supplies the displayed reference. Platform middleware sets a separate header.
+                    problem = body["correlation_id"]
+                    require(isinstance(problem, str) and str(UUID(problem)) == problem and problem not in seen,
+                            "invalid delivery refusal reference")
+                    seen.add(problem)
+                    body = dict(type="https://problems.example.invalid/m09/forbidden", title="Forbidden", status=403,
+                                detail="actor is not authorized for this operation", instance="urn:longhao:correlation:" + problem,
+                                code="forbidden", correlation_id=problem, retryable=False, field_errors=[], current_version=None)
+                elif phase == "receipt":
+                    body = pub
+                    etag = f'"{pub["version"]}"'
+                else:
+                    require(last <= datetime.fromisoformat(body["as_of"]) <= at, "stale delivery list")
+                    body = dict(items=[pub if phase == "publication" else row], next_cursor=None,
+                                total_estimate=1, as_of=body["as_of"])
+                last = at
+                request.update(status=403 if denied else 200, correlation=cid, etag=etag, body=body)
+            if phase == "deliveries":
+                expected.update(keys=["Tab", "Enter"])
+            elif phase in ("denied", "failed"):
+                expected.update(cleared=True)
+            else:
+                expected.update(key="Enter")
+            expected.update(view=delivery_view(phase, pub, row, problem))
+            require(same(step, expected), "wrong delivery request, identity, version, keyboard or display")
+
+    audit = dict(actor=SERVICE_AGENT, tenant=TENANT, result="succeeded", subject=None, version=None)
+    expected = dict(M08=[dict(audit, action="m08.list_publications"),
+                         dict(audit, action="m08.get_publication", subject=pub["id"], version=pub["version"])] * len(WIDTHS),
+                    M09=[dict(audit, action="list_deliveries")] * (2 * len(WIDTHS)))
+    require(not list(originals) and same(world["audits"], expected), "unexpected delivery HTTP or read audits")
+    return None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -1264,6 +1429,8 @@ PROBES = {
                    "service_case_read", service_evidence, same_revision=True, world=True),
     "S19.1": Probe("people.mjs", "people", "/admin/?as=hr-supervisor#/admin/access",
                    "people_qualification_read", people_evidence, same_revision=True, world=True),
+    "S08.1": Probe("delivery.mjs", "delivery", "/admin/?as=service-agent#/publications/synthetic-id",
+                   "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
 }
 
 
