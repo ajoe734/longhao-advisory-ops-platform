@@ -397,7 +397,8 @@ class ServiceWorld:
             self.source = dict(customer=customer["customer_id"], contract=customer["contract_id"],
                                note=note.body["id"], draft=answered["draft_id"], response=answered["response_id"])
             self.actors = {qa.auth(key)["Authorization"]: (key, seed.actor(key)) for key in (qa.AGENT, "sales")}
-        self.before = self.repository.snapshot()
+        self.fixture = self.facts(self.repository.snapshot())
+        self.before = None
         self.http = []
 
     async def __call__(self, scope, receive, send):
@@ -411,6 +412,10 @@ class ServiceWorld:
         # cannot supply evidence for either of the two authenticated roles.
         if not actor:
             return await self.app(scope, receive, send)
+        # In --all, S00.1's work-items projection also audits M13 list reads.
+        # Start the service interval with the first direct App request.
+        if self.before is None:
+            self.before = self.repository.snapshot()
         query = scope["query_string"].decode("ascii")
         record = dict(actor=actor[0], actor_id=actor[1], method=scope["method"],
                       path=scope["path"] + ("?" + query if query else ""))
@@ -442,9 +447,11 @@ class ServiceWorld:
 
     def evidence(self, binding):
         after = self.repository.snapshot()
+        if self.before is None:
+            return dict(binding=binding, fixture=self.fixture, http=[])
         offset = len(self.before.audit_events)
         unchanged = replace(after, audit_events=after.audit_events[:offset]) == self.before
-        return dict(binding=binding, cases=self.cases, source=self.source, http=self.http,
+        return dict(binding=binding, cases=self.cases, source=self.source, http=self.http, fixture=self.fixture,
                     before=self.facts(self.before), after=self.facts(after), unchanged=unchanged,
                     audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
                                  case=a.aggregate_id, version=a.aggregate_version)
