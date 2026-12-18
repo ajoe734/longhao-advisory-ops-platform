@@ -1,14 +1,16 @@
 """Idempotency field lines through the mounted UC-20 HTTP commands."""
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from unittest.mock import patch
+from uuid import UUID, uuid4
 
 import pytest
 
+from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
 from modules.audit import http
-from modules.audit.service import APPROVE, CREATE
+from modules.audit.service import APPROVE, CREATE, PLAN
 from qa.test_ux_v4_audit import (
-    LEAD, PREFIX, REVIEWER, auth, checked, denied, plan_body, platform, post, schemas, source_event,
+    LEAD, OWNER, PREFIX, REVIEWER, auth, checked, denied, identity, plan_body, platform, post, schemas, source_event,
 )
 
 HEADER = "Idempotency-Key"
@@ -25,14 +27,22 @@ class Operation:
     versions: tuple[str, ...] = ()
 
 
-@pytest.fixture(params=[CREATE, APPROVE])
-def operation(request, platform, schemas):
+@pytest.fixture
+def create(platform):
     client, _ = platform
-    draft = plan_body(client, source_event(client))
-    if request.param == CREATE:
-        return Operation("/plans", draft, LEAD)
-    plan = checked(post(client, "/plans", draft), 201, schemas, "AuditPlanDetail")
+    return Operation("/plans", plan_body(client, source_event(client)), LEAD)
+
+
+@pytest.fixture
+def approval(platform, schemas, create):
+    client, _ = platform
+    plan = checked(post(client, create.path, create.body), 201, schemas, "AuditPlanDetail")
     return Operation(f"/plans/{plan['id']}/approval", {"note": "核定合成查核範圍"}, REVIEWER, ('"1"',))
+
+
+@pytest.fixture(params=["create", "approval"])
+def operation(request):
+    return request.getfixturevalue(request.param)
 
 
 def send(client, operation, *fields):
@@ -59,8 +69,10 @@ def reject(platform, operation, *fields, status=428, code="IDEMPOTENCY_KEY_REQUI
     assert (response.status_code, deltas) == (status, (0, 0, 0, 0))
     assert after == before
     denied(response, status, code)
+    assert response.headers["content-type"] == "application/problem+json"
     assert response.headers["Cache-Control"] == "no-store"
     assert "ETag" not in response.headers and "Idempotency-Replayed" not in response.headers
+    assert KEY not in response.text and OTHER not in response.text
 
 
 @pytest.mark.parametrize("second", [(HEADER, KEY), (HEADER, OTHER), (MIXED, KEY), (MIXED, OTHER)],
@@ -72,3 +84,75 @@ def test_duplicates_stop_before_plan_id_and_dispatch(platform, operation, second
         reject(platform, operation, (HEADER, KEY), second)
         derive.assert_not_called()
         execute.assert_not_called()
+
+
+def test_missing_and_invalid_single_keys(platform, operation):
+    reject(platform, operation)
+    for value in ("", KEY[:7], OTHER + "x", " " + KEY, KEY + " ", KEY + "/", KEY + "," + KEY, KEY + ", " + OTHER):
+        reject(platform, operation, (HEADER, value))
+
+
+def test_only_a_single_key_can_replay(platform, operation, schemas):
+    client, runtime = platform
+    creating = operation.path == "/plans"
+    key, other = (KEY, OTHER) if creating else (OTHER, KEY)
+    name, action, status, version = (CREATE, "create", 201, 1) if creating else (APPROVE, "approve", 200, 2)
+    actor = UUID(identity(client, operation.actor))
+    before, events, audits, receipts = snapshot(runtime.store)
+    first = send(client, operation, (MIXED, key))
+    plan = checked(first, status, schemas, "AuditPlanDetail")
+    assert first.headers["Idempotency-Replayed"] == "false"
+    assert plan["version"] == version and plan["state"] == ("draft" if creating else "fieldwork")
+    committed = snapshot(runtime.store)
+    records, outbox, logged, saved = committed
+    assert len(records) == len(before) + int(creating)
+    plan_id = UUID(plan["id"])
+    record = records[SYNTHETIC_TENANT_ID, PLAN, plan_id]
+    assert record.version == version and record.state["state"] == plan["state"]
+    event, = outbox[len(events):]
+    assert event.event_type == "audit.plan_changed" and event.payload["action"] == action
+    assert event.aggregate_id == plan_id and event.aggregate_version == version
+    audit, = logged[len(audits):]
+    assert audit.outcome == "success" and audit.resource_id == plan_id and audit.actor_id == actor
+    assert audit.correlation_id == event.correlation_id == UUID(first.headers["X-Correlation-Id"])
+    receipt_key, = saved.keys() - receipts.keys()
+    assert receipt_key == (SYNTHETIC_TENANT_ID, actor, f"m14.{name}", key)
+    assert saved[receipt_key].result.response == plan
+    assert saved[receipt_key].result.event_ids == (event.event_id,)
+
+    with patch.object(runtime.commands, "execute", wraps=runtime.commands.execute) as execute:
+        for left, right in ((key, key), (key, other), (other, key), (key, ""), ("", key)):
+            reject(platform, operation, (HEADER, left), (MIXED, right))
+        execute.assert_not_called()
+
+    field = "title" if creating else "note"
+    changed = replace(operation, body={**operation.body, field: "不同合成內容"})
+    reject(platform, changed, (HEADER, key), status=409, code="IDEMPOTENCY_PAYLOAD_CONFLICT")
+    replay = send(client, operation, (HEADER, key))
+    assert checked(replay, status, schemas, "AuditPlanDetail") == plan
+    assert replay.headers["Idempotency-Replayed"] == "true"
+    assert snapshot(runtime.store) == committed
+
+
+def test_authentication_and_role_precede_duplicates(platform, operation):
+    for actor, status, code in (
+        (None, 401, "AUTHENTICATION_REQUIRED"),
+        ("member-a", 403, "AUTHORIZATION_DENIED"),
+        ("audit-service", 403, "AUDIT_STAFF_REQUIRED"),
+    ):
+        reject(platform, replace(operation, actor=actor), (HEADER, KEY), (MIXED, OTHER), status=status, code=code)
+
+
+def test_visibility_and_if_match_precede_duplicates(platform, approval):
+    duplicate = ((HEADER, KEY), (MIXED, KEY))
+    for actor in ("outside-tenant", "dual-auditor"):
+        hidden = replace(approval, actor=actor, versions=())
+        reject(platform, hidden, *duplicate, status=404, code="AUDIT_PLAN_NOT_FOUND")
+    path = approval.path.removesuffix("/approval") + f"/findings/{uuid4()}/remediation"
+    missing = Operation(path, {"summary": "合成措施", "evidence_text": "合成證據"}, OWNER)
+    reject(platform, missing, *duplicate, status=404, code="AUDIT_FINDING_NOT_FOUND")
+    reject(platform, replace(approval, versions=()), *duplicate, code="AUDIT_IF_MATCH_REQUIRED")
+    for versions in (('"1"', '"1"'), ('W/"1"',), ('"1", "2"',)):
+        reject(platform, replace(approval, versions=versions), *duplicate, status=422, code="AUDIT_ETAG_INVALID")
+    stale = replace(approval, versions=('"2"',))
+    reject(platform, stale, (HEADER, KEY), status=412, code="STALE_AGGREGATE_VERSION")
