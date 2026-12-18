@@ -13,7 +13,7 @@ from longhao_platform.types import Command, PlatformError, Request as PlatformRe
 
 from .service import AGGREGATE, BIND_SOURCE, REPORT_ADOPTION, SET_AUTHORIZATION, MemberPortfolioService
 
-VERSION_TAG = re.compile(r'"([1-9][0-9]{0,14})"')
+VERSION_TAG = re.compile(rb'"([1-9][0-9]{0,14})"')
 PURPOSES = Literal["member_portfolio_analysis", "member_execution_reporting"]
 
 
@@ -53,10 +53,10 @@ def create_router(runtime, service: MemberPortfolioService) -> APIRouter:
     async def command_for(request: Request, operation: str, contract_id: str, schema: type[CommandBody], **context):
         principal = principal_for(request)
         contract = require_uuid(contract_id, "contract_id")
-        tag = request.headers.get("If-Match")
-        if tag is None:
+        tags = [value for name, value in request.headers.raw if name.lower() == b"if-match"]
+        if not tags:
             raise PlatformError(428, "PRECONDITION_REQUIRED")
-        match = VERSION_TAG.fullmatch(tag)
+        match = VERSION_TAG.fullmatch(tags[0]) if len(tags) == 1 else None
         if match is None:
             raise PlatformError(422, "ETAG_INVALID")
         try:

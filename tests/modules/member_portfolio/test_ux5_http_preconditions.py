@@ -50,9 +50,9 @@ def test_workspace_requires_one_strong_if_match(scenario, operation, history):
         record = store.aggregate(tenant, AGGREGATE, contract)
         return view, record, deepcopy(store._receipts), store.audits(), store.outbox()
 
-    def post(*tags, persona=actor, request_key=key):
+    def post(*tags, persona=actor, request_key=key, other_tenant=False):
         # Keep separate field lines distinct from a folded value on the wire.
-        headers = list(qa.auth(persona).items()) if persona else []
+        headers = list(qa.auth(persona, other_tenant=other_tenant).items()) if persona else []
         headers.append(("Idempotency-Key", request_key))
         headers.extend(("If-Match" if i == 0 else "if-match", tag) for i, tag in enumerate(tags))
         response = s.client.post("/api/v1" + path, headers=headers, json=body)
@@ -89,7 +89,8 @@ def test_workspace_requires_one_strong_if_match(scenario, operation, history):
     committed = snapshot()
     view, record, saved, new_audits, new_events = committed
     assert first.headers["ETag"] == view.etag == f'"{version + 1}"'
-    assert first.json()["version"] == view.body["version"] == record.version + 1 == version + 1
+    assert first.json()["version"] == view.body["version"] == version + 1
+    assert record.version + 1 == view.body["version"]
     assert len(view.body[history]) == len(initial.body[history]) + 1
     audit, = new_audits[len(audits):]
     event, = new_events[len(events):]
@@ -101,6 +102,7 @@ def test_workspace_requires_one_strong_if_match(scenario, operation, history):
     assert saved[receipt_key].result.event_ids == (event.event_id,)
 
     reject((tag, tag), 422, "ETAG_INVALID")
+    reject((tag,), 404, "MEMBER_WORKSPACE_NOT_FOUND", other_tenant=True)
     reject((tag,), 412, "STALE_AGGREGATE_VERSION", request_key=str(uuid4()))
     reject((view.etag,), 409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
     replay = post(tag)
