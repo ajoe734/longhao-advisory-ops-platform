@@ -145,6 +145,10 @@ def observations(tmp_path_factory):
         world = worlds["service"]
         with TestClient(app) as client:
             actors = {a["key"]: a for a in client.get("/internal/platform/dev-identities").json()["items"]}
+            bootstrap = {path: client.get(path).json() for path in ("/health/ready", "/internal/platform/dev-identities")}
+            # Replay only the two synthetic roles, using persona keys as in-process markers.
+            bootstrap["/internal/platform/dev-identities"]["items"] = [
+                dict(actors[k], authorization=k) for k in ("service-agent", "sales")]
             assert actors["service-agent"]["roles"] == ["service_agent"]
             assert actors["sales"]["roles"] == ["sales"] and actors["sales"]["actor_type"] == "human"
             checks = [exercise(client, actors, world, w) for w in receipt.WIDTHS]
@@ -153,7 +157,7 @@ def observations(tmp_path_factory):
                      headed=False, checks=checks, result="PASS")
         serialized = json.dumps([originals, trace])
         assert all(a["authorization"] not in serialized for a in actors.values())
-    return context, rows, trace, originals
+    return context, rows, trace, originals, bootstrap
 
 
 def artifacts(folder, trace, world=None):
@@ -166,7 +170,7 @@ def artifacts(folder, trace, world=None):
 
 
 def test_service_originals_and_browser_assertions(tmp_path, observations):
-    context, rows, trace, world = observations
+    context, rows, trace, world, _ = observations
     assert world["unchanged"] and world["fixture"] == world["before"] == world["after"]
     assert len(world["http"]) == 31 * len(receipt.WIDTHS)
     counts = Counter(a["action"] for a in world["audits"])
@@ -198,7 +202,7 @@ def test_service_originals_and_browser_assertions(tmp_path, observations):
 
 @pytest.mark.parametrize("index", range(11))
 def test_missing_service_step(tmp_path, observations, index):
-    context, rows, original, world = observations
+    context, rows, original, world, _ = observations
     trace = deepcopy(original)
     trace["checks"][1]["steps"].pop(index)
     artifacts(tmp_path, trace, world)
@@ -215,7 +219,7 @@ def test_missing_service_step(tmp_path, observations, index):
     "write", "external", "outbox", "resolution", "interaction", "notification", "state", "audit", "skip",
 ])
 def test_reject_service_evidence(tmp_path, observations, fault):
-    context, rows, original, source = observations
+    context, rows, original, source, _ = observations
     trace, world = deepcopy((original, source))
     check = trace["checks"][1]
     steps = check["steps"]
@@ -325,7 +329,7 @@ def test_reject_service_evidence(tmp_path, observations, fault):
 @pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
 def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
     """Keep real CLI selection, runner and verifier. Stand in only for build, listener and browser."""
-    context, rows, original, world = observations
+    context, rows, original, world, _ = observations
     head = context["tool_sha"]
     folder = tmp_path / "output"
     args = [str(folder), "--product-sha", head, "--tool-sha", head, "--run-id", "offline", "--case", SCREEN]
@@ -382,3 +386,112 @@ def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
         (folder / "receipt.json").write_bytes(raw)
         (folder / "service-world.json").unlink()
         assert invoke(verify).returncode == 2
+
+
+def test_mounted_service_app(observations):
+    """Replay the actual ASGI responses through the built App. No listener or browser."""
+    _, _, trace, _, bootstrap = observations
+    script = r"""
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { assertService } from "./tests/e2e/ux5_uat/service.mjs";
+const { entry, steps, bootstrap } = JSON.parse(readFileSync(0, "utf8"));
+const root = resolve("apps/admin");
+const require = createRequire(join(root, "package.json"));
+const { JSDOM } = require("jsdom");
+const { window } = new JSDOM("<div id='app'></div>", { url: "https://example.invalid" + entry });
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+const { act, createElement } = require("react");
+const { createRoot } = require("react-dom/client");
+const { build } = require("vite");
+const output = await mkdtemp(join(root, ".service-app-"));
+const requests = steps.flatMap(s => Object.values(s.http));
+const errors = [];
+globalThis.fetch = async (path, init = {}) => {
+  if (Object.hasOwn(bootstrap, path)) return Response.json(bootstrap[path]);
+  const actor = new Headers(init.headers).get("authorization");
+  const item = requests.shift();
+  if (!item || path !== item.path || actor !== item.actor || (init.method ?? "GET") !== item.method) {
+    errors.push(path);
+    throw Error("unexpected request");
+  }
+  const headers = {};
+  if (item.etag) headers.ETag = item.etag;
+  if (item.block) headers["X-Service-Closure-Block"] = item.block;
+  return Response.json(item.body, { status: item.status, headers });
+};
+let app;
+try {
+  await build({ root, configFile: false, logLevel: "error", build: {
+    outDir: output, lib: { entry: "src/App.tsx", formats: ["es"], fileName: () => "app.js" },
+    rolldownOptions: { external: ["react", "react/jsx-runtime", "react-dom", "react-dom/client"] },
+  } });
+  const { App } = await import(pathToFileURL(join(output, "app.js")));
+  const mount = async () => {
+    if (app) await act(async () => app.unmount());
+    app = createRoot(document.querySelector("#app"));
+    await act(async () => app.render(createElement(App)));
+  };
+  const find = s => document.querySelector(".screen " + s);
+  const texts = (root, s) => [...root.querySelectorAll(s)].map(n => n.textContent);
+  const click = async node => {
+    assert.ok(node && !node.disabled);
+    await act(async () => { node.click(); await delay(10); });
+    assert.deepEqual(errors, []);
+  };
+  const button = name => [...document.querySelectorAll(".screen button")].find(n => n.textContent === name);
+  await mount();
+  for (const [list, work, history] of [[0, 1, 2], [3, 4, 5], [3, 6, 7]]) {
+    const row = steps[work].http.detail.body;
+    if (history === 7) await mount();
+    else {
+      if (list) await click(find('a[href="#/support"]'));
+      const rows = find(".m13-table tbody").rows;
+      const index = steps[list].http.queue.body.items.findIndex(r => r.id === row.id);
+      assert.deepEqual(texts(rows[index], "td"), steps[list].cells);
+      await click(rows[index].querySelector("button"));
+    }
+    assert.equal(window.location.hash, "#/support/" + row.id);
+    const version = () => find('[aria-label="結案與重開"] > p').textContent;
+    const view = { ...steps[work], header: texts(find("header"), ":scope > h2, :scope > p"), version: version() };
+    await click(button("案件歷程"));
+    const panel = find("#timeline").closest("main");
+    const lines = id => texts(panel.querySelector('[aria-labelledby="' + id + '"]'), ":scope > p, li > span, li > p");
+    const detail = { ...steps[history], header: texts(panel, "header > h1, header > h1 + p"), version: version(),
+      refs: texts(panel, '[aria-labelledby="contract-refs"] p'), notes: lines("timeline"),
+      responses: lines("response-timeline"), close_disabled: button("結案").matches(":disabled"),
+      reopen_disabled: button("重開案件").matches(":disabled") };
+    assertService(row, view, detail);
+    assert.deepEqual(view, steps[work]);
+    assert.deepEqual(detail, steps[history]);
+  }
+  const identity = document.querySelector(".identity select");
+  await act(async () => {
+    identity.value = "sales";
+    identity.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  assert.equal(find('[role="alert"]').firstChild.textContent.trim(), steps[8].message);
+  await click(button("案件歷程"));
+  assert.equal(find("main p").textContent, steps[9].message);
+  assert.equal(find(".m13-panel"), null);
+  await click(find('a[href="#/support"]'));
+  assert.equal(find("main p").textContent, steps[10].message);
+  assert.equal(find(".m13-table"), null);
+  assert.deepEqual(errors, []);
+  assert.equal(requests.length, 0);
+} finally {
+  if (app) await act(async () => app.unmount());
+  window.close();
+  await rm(output, { recursive: true, force: true });
+}
+"""
+    result = subprocess.run(["node", "--input-type=module", "-e", script], cwd=receipt.ROOT,
+                            input=json.dumps(dict(entry=ENTRY, steps=trace["checks"][0]["steps"], bootstrap=bootstrap)),
+                            capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stderr[-1800:]

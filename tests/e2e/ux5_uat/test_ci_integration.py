@@ -41,7 +41,8 @@ def test_one_candidate_job_without_path_routing():
         assert list(STEPS).index("fonts") < list(STEPS).index("pair") < list(STEPS).index(name)
         assert commands.count(f"--case {screen} --channel chrome") == 1
         assert f"--case {screen} --channel chrome" in STEPS[name]["run"]
-    for step in ("offline", "dom"):
+    assert list(STEPS).index("admin") < list(STEPS).index("offline") < list(STEPS).index("dom")
+    for step in ("admin", "offline", "dom"):
         assert STEPS[step]["if"] == "${{ !cancelled() && steps.dependencies.outcome == 'success' }}"
 
 
@@ -205,6 +206,8 @@ def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome)
     npm = tmp_path / "npm"
     npm.write_text('#!/bin/sh\necho "$*" >> "$RUNNER_TEMP/npm.txt"\n')
     npm.chmod(0o755)
+    install = shell("admin", root, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert install.returncode == int((out / "admin.exit").read_text()) == 0
     paths = ["apps/admin/tests/" + name for name in (
         "foundation.test.mjs", "member-portfolio-client.test.mjs", "aml-status-export.test.mjs",
         "workbench-return-focus.mjs", "recovery-return-focus.mjs", "research-revision-validation.mjs",

@@ -177,6 +177,13 @@ jobs:
           python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/service.log"
           sha=$(awk '/receipt SHA256/ {print $NF}' "$out/service.log")
           python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Install admin dependencies for mounted App and DOM checks
+        id: admin
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          trap 'echo "$?" > "$RUNNER_TEMP/ux5/admin.exit"' EXIT
+          npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund
       - name: Check UX5 runner and receipts offline
         id: offline
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -192,7 +199,6 @@ jobs:
         run: |
           set -euo pipefail
           trap 'echo "$?" > "$RUNNER_TEMP/ux5/dom.exit"' EXIT
-          npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund
           npm run build --prefix apps/admin
           node --test --test-concurrency=2 --test-reporter=tap \
             apps/admin/tests/*.test.mjs apps/admin/tests/workbench-return-focus.mjs \
