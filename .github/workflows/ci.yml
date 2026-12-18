@@ -172,7 +172,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/ux5"
           trap 'echo "$?" > "$out/service.exit"' EXIT
-          args=("$out/service" --case S02.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+          args=("$out/service" --case S14.2 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
                 --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-service")
           python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/service.log"
           sha=$(awk '/receipt SHA256/ {print $NF}' "$out/service.log")

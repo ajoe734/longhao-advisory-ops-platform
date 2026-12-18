@@ -162,7 +162,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     observed = []
     active = list(receipt.PROBES.values())
     names = {p.command for p in active if p.world}
-    assert {"catalog", "audit", "matching", "member"} <= names
+    assert {"catalog", "audit", "matching", "member", "service"} <= names
 
     @contextmanager
     def fixture(root, env, commands):
@@ -179,7 +179,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
         assert args == ["node", receipt.HERE / probe.script, "offline", output]
         assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
         observed.append(probe.command)
-        return subprocess.CompletedProcess(args, int(probe.command == "matching"))
+        return subprocess.CompletedProcess(args, int(probe.command in ("matching", "service")))
 
     monkeypatch.setattr(run, "prepare", lambda *args: None)
     monkeypatch.setattr(run, "fixture", fixture)
@@ -188,7 +188,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     run.capture(repo, output, context, commands)
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
-    assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, "matching": 1}
+    assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, "matching": 1, "service": 1}
     for name in names:
         assert (output / f"{name}-world.json").read_text() == name
 
@@ -201,6 +201,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     import test_catalog
     import test_matching
     import test_member
+    import test_service
     from test_receipt import sample, validate, write_json
 
     head = receipt.git("rev-parse", "HEAD").decode().strip()
@@ -233,6 +234,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
             audit = [test_audit.format_check(w, *test_audit.exercise(client, worlds["audit"], f"合成抽樣 combined {w}"))
                      for w in receipt.WIDTHS]
             analytics = [test_analytics.exercise(client, actors, w) for w in receipt.WIDTHS]
+            service = [test_service.exercise(client, actors, worlds["service"], w) for w in receipt.WIDTHS]
 
     def trace(name, checks):
         probe, = [p for p in active if p.command == name]
@@ -248,6 +250,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     test_member.artifacts(tmp_path, trace("member", member), worlds["member"].evidence(context))
     test_audit.artifacts(tmp_path, trace("audit", audit), worlds["audit"].evidence(context))
     test_analytics.artifacts(tmp_path, trace("analytics", analytics))
+    test_service.artifacts(tmp_path, trace("service", service), worlds["service"].evidence(context))
     codes.update({p.command: 0 for p in active})
     report = receipt.report(tmp_path, context, rows, selected, codes)
     assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys()
@@ -255,6 +258,15 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
+    # A real assertion failure must outrank the unmapped rows even with --all.
+    failed = json.loads(json.dumps(trace("service", service)))
+    failed["result"] = "FAIL"
+    failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
+    write_json(tmp_path / "service.json", failed)
+    failure = receipt.report(tmp_path, context, rows, selected, dict(codes, service=1))
+    assert failure["totals"]["FAIL"] == 1 and failure["totals"]["PASS"] == len(active) - 1
+    assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
+    write_json(tmp_path / "service.json", trace("service", service))
     for command in codes:
         incomplete = dict(codes)
         del incomplete[command]
