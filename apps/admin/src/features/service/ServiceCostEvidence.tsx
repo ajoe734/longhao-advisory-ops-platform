@@ -18,6 +18,31 @@ type ReadState =
   | { kind: "ready"; costs: ServiceCosts }
   | { kind: "denied" | "failed"; title: string; reference: string };
 
+// FetchM13Api types the JSON but does not validate it at runtime. Reject contradictory
+// amounts locally without estimating, rounding or recomputing any of the server's figures.
+function hasCostEvidence(costs: ServiceCosts) {
+  const actual = costs.status === "actual";
+  const money = (value: string | null) => value === null
+    ? !actual
+    : typeof value === "string" && /^\d{1,14}(?:\.\d{1,6})?$/.test(value);
+  const digest = (value: string) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+  if (!Array.isArray(costs.gaps) || !Array.isArray(costs.items)
+      || costs.method !== "weighted_largest_remainder_v1"
+      || (costs.revision !== null && !digest(costs.revision))) return false;
+  if (actual) {
+    if (!money(costs.total) || costs.gaps.length || !costs.items.length || !costs.revision
+        || !Number.isSafeInteger(costs.finance_version) || costs.finance_version <= 0
+        || !/^[A-Z]{3}$/.test(costs.currency)) return false;
+  } else if (costs.status !== "unknown" || costs.total !== null || !costs.gaps.length
+      || costs.gaps.some(gap => !Object.hasOwn(gaps, gap))) return false;
+
+  return costs.items.every(item => money(item.labor) &&
+    (item.rate === null ? !actual : item.rate.source_id && money(item.rate.per_minute)) &&
+    Array.isArray(item.allocations) && item.allocations.every(row =>
+      row.source_id && digest(row.basis_sha256) && money(row.amount) && money(row.share) &&
+      (!actual || (row.policy_version?.trim() && row.denominator > 0))));
+}
+
 function failure(error: unknown): ReadState {
   const problem = error instanceof M13ApiError ? error.problem : undefined;
   const reference = problem?.correlation_id ?? "未提供";
@@ -84,9 +109,12 @@ export function ServiceCostEvidence({ api, caseId, customerId }: {
       if (current !== request.current) return;
       const digest = costs.revision;
       if (costs.case_id !== caseId || costs.customer_id !== customerId
-          || (selected !== undefined && digest !== selected)
-          || (digest !== null && !/^[0-9a-f]{64}$/.test(digest))) {
+          || (selected !== undefined && digest !== selected)) {
         setState({ kind: "failed", title: "成本資料與原案或指定版本不符", reference: "未提供" });
+        return;
+      }
+      if (!hasCostEvidence(costs)) {
+        setState({ kind: "failed", title: "成本證據格式不符，請重新查詢", reference: "未提供" });
         return;
       }
       if (digest) setHistory(known => known.includes(digest) ? known : [...known, digest]);
@@ -102,8 +130,8 @@ export function ServiceCostEvidence({ api, caseId, customerId }: {
   const retry = () => void read(revision);
   return <section className="panel ux-service-stack" aria-label="原案成本" style={{ overflowWrap: "anywhere" }}>
     <h3>原案成本</h3>
-    {history.length > 0 && <label>查詢版本
-      <select value={revision ?? ""} style={{ maxWidth: "100%" }} onChange={event => {
+    {history.length > 0 && <label className="ux-service-actions" style={{ minWidth: 0 }}>查詢版本
+      <select value={revision ?? ""} className="worklist-reload" onChange={event => {
         const value = event.target.value;
         if (!value || history.includes(value)) void read(value || undefined);
       }}>
