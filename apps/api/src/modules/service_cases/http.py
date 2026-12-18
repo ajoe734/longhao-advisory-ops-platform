@@ -315,7 +315,14 @@ def create_fastapi_router(
 
     def endpoint_for(operation_id: str, method: str) -> Callable[..., Any]:
         async def endpoint(request: Request) -> JSONResponse:
-            context = context_resolver(request)
+            # The platform resolver converts headers to a single-value mapping.
+            # Give it lowercase ASGI names for lookup and keep command keys on
+            # the original request, which also owns the webhook body stream.
+            auth_headers = [
+                (name.lower(), value) for name, value in request.headers.raw
+                if name.lower() != b"idempotency-key"
+            ]
+            context = context_resolver(Request({**request.scope, "headers": auth_headers}))
             if inspect.isawaitable(context):
                 context = await context
             raw_body = await request.body() if context is not None and method == "POST" else b""
