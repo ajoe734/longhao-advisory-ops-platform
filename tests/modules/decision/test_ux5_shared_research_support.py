@@ -629,6 +629,9 @@ def test_model_scoped_decision_research_reusable_only_by_same_model_portfolio(pl
     "signature_revoked_after_relay",
     "report_version_superseded",
     "recommendation_version_superseded",
+    "recommendation_digest_changed",
+    "channel_text_changed",
+    "evidence_replaced",
     "clock_past_assumption_expiry",
 ])
 def test_post_listing_invalidation_rejects_link_research_with_zero_handoff_side_effects(platform, invalidation):
@@ -725,6 +728,24 @@ def test_post_listing_invalidation_rejects_link_research_with_zero_handoff_side_
             etag='"2"',
         )
         assert rec_update.status == 201
+    elif invalidation == "recommendation_digest_changed":
+        def change_digest(state):
+            rec = state.versions[world.tenant_id, report["recommendation_version_id"]]
+            rec.content_sha256 = sha256_text("different recommendation")
+
+        world.modules["M08"].repository.atomic(change_digest)
+    elif invalidation == "channel_text_changed":
+        def change_text(state):
+            version = state.versions[world.tenant_id, report["report_version_id"]]
+            version.channel_texts = [{**version.channel_texts[0], "body": "different signal"}]
+
+        world.modules["M07"].repository.atomic(change_text)
+    elif invalidation == "evidence_replaced":
+        version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, report["report_version_id"]]
+        asset_id, = version.evidence_snapshot_asset_ids
+        # A self-consistent replacement is still different from M07's stored object.
+        content = json.dumps(_support_payload(now, assumption_valid_until_offset=timedelta(days=5)))
+        world.assets[asset_id] = replace(world.assets[asset_id], content=content, sha256=sha256_text(content))
     else:
         # Advance inbox clock past the assumption's valid_until (+10 minutes).
         inbox = world.service("M05", "delivery_decisions")
@@ -964,16 +985,29 @@ def test_link_research_auth_expected_version_idempotency_and_outbox_rollback(pla
     assert replayed.json() == linked.json()
 
 
-def test_malformed_support_scope_fails_closed_even_with_valid_sibling(platform):
+@pytest.mark.parametrize("malformed_sibling", [
+    '{"kind": "shared_research_support_scope", "instrument": {"market": "TWSE", "instrument_code": "2330"}',
+    '[{"kind":"shared_research_support_scope","direction":"short"}',
+], ids=["truncated_object", "truncated_array"])
+def test_malformed_support_scope_fails_closed_even_with_valid_sibling(platform, malformed_sibling):
     client, world = platform
     now = utc_now()
     valid_payload = _support_payload(now, direction="long", supported_decision_types=["entry", "increase"])
-    malformed_sibling = '{"kind": "shared_research_support_scope", "instrument": {"market": "TWSE", "instrument_code": "2330"}'
     report = publish_research(
         CustomResearchSeeder(client, world, support_payload=valid_payload, extra_support_payload=malformed_sibling),
         instrument="2330",
     )
     opened = _open_decision_case(client, "model", instrument="2330", decision_type="increase")
+    assert opened.json()["formal_research"] == []
+    _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
+
+
+def test_conflicting_direction_keys_cannot_override_each_other(platform):
+    client, world = platform
+    payload = json.dumps(_support_payload(utc_now()))
+    ambiguous = '{"direction":"short",' + payload[1:]
+    report = publish_research(CustomResearchSeeder(client, world, support_payload=ambiguous))
+    opened = _open_decision_case(client, "model")
     assert opened.json()["formal_research"] == []
     _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
 
