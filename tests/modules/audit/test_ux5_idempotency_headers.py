@@ -1,17 +1,21 @@
 """Idempotency field lines through the mounted UC-20 HTTP commands."""
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from datetime import timedelta
 from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
+from longhao_platform.types import utc_now
 from modules.audit import http
 from modules.audit.service import APPROVE, CREATE, PLAN
 from qa.test_ux_v4_audit import (
-    LEAD, OWNER, PREFIX, REVIEWER, auth, checked, denied, identity, plan_body, platform, post, schemas, source_event,
+    LEAD, OTHER_OWNER, OWNER, PREFIX, REVIEWER, auth, checked, denied, identity, plan_body, platform, post,
+    schemas, source_event,
 )
+from tests.modules.audit.test_ux5_population_lock import synthetic_control_population
 
 HEADER = "Idempotency-Key"
 MIXED = "iDeMpOtEnCy-kEy"
@@ -60,13 +64,16 @@ def snapshot(store):
     return deepcopy(store._aggregates), store.outbox(), store.audits(), deepcopy(store._receipts)
 
 
+def deltas(before, after):
+    return tuple(len(new) - len(old) for old, new in zip(before, after))
+
+
 def reject(platform, operation, *fields, status=428, code="IDEMPOTENCY_KEY_REQUIRED"):
     client, runtime = platform
     before = snapshot(runtime.store)
     response = send(client, operation, *fields)
     after = snapshot(runtime.store)
-    deltas = tuple(len(new) - len(old) for old, new in zip(before, after))
-    assert (response.status_code, deltas) == (status, (0, 0, 0, 0))
+    assert (response.status_code, deltas(before, after)) == (status, (0, 0, 0, 0))
     assert after == before
     denied(response, status, code)
     assert response.headers["content-type"] == "application/problem+json"
@@ -155,4 +162,56 @@ def test_visibility_and_if_match_precede_duplicates(platform, approval):
     for versions in (('"1"', '"1"'), ('W/"1"',), ('"1", "2"',)):
         reject(platform, replace(approval, versions=versions), *duplicate, status=422, code="AUDIT_ETAG_INVALID")
     stale = replace(approval, versions=('"2"',))
+    reject(platform, stale, *duplicate)
     reject(platform, stale, (HEADER, KEY), status=412, code="STALE_AGGREGATE_VERSION")
+
+
+def test_every_plan_command_accepts_the_original_key_after_rejection(platform, schemas):
+    client, runtime = platform
+
+    def commit(path, body, version, status, actor=LEAD):
+        operation = Operation(path, body, actor, (f'"{version}"',) if version else ())
+        key = str(uuid4())
+        if actor == OWNER:
+            reject(platform, replace(operation, actor=OTHER_OWNER), (HEADER, key), (MIXED, OTHER),
+                   status=404, code="AUDIT_FINDING_NOT_FOUND")
+        reject(platform, operation, (HEADER, key), (MIXED, OTHER))
+        before = snapshot(runtime.store)
+        response = send(client, operation, (HEADER, key))
+        schema = "AuditFindingReceipt" if actor == OWNER else "AuditPlanDetail"
+        result = checked(response, status, schemas, schema)
+        assert response.headers["Idempotency-Replayed"] == "false"
+        assert response.headers["ETag"] == f'"{version + 1}"'
+        committed = snapshot(runtime.store)
+        assert deltas(before, committed) == (int(version == 0), 1, 1, 1)
+        replay = send(client, operation, (HEADER, key))
+        assert checked(replay, status, schemas, schema) == result
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        assert snapshot(runtime.store) == committed
+        return result
+
+    source = source_event(client)
+    draft = plan_body(client, source)
+    plan = commit("/plans", draft, 0, 201)
+    path = f"/plans/{plan['id']}"
+    with synthetic_control_population(client, draft, source) as chosen:
+        commit(path + "/approval", {"note": "核定範圍"}, 1, 200, REVIEWER)
+        sampled = commit(path + "/samples", {
+            "source_event_id": chosen["id"], "selection_reason": "合成選樣", "collection_minutes": 5,
+        }, 2, 201)
+        commit(path + "/evidence-pack", {"note": "合成封存"}, 3, 200)
+    paper = commit(path + "/workpapers", {
+        "title": "合成底稿", "procedure": "核對原件", "conclusion": "待改善", "sample_ids": [sampled["samples"][0]["id"]],
+    }, 4, 201)
+    assigned = commit(path + "/findings", {
+        "title": "合成缺失", "description": "請補佐證", "severity": "medium",
+        "due_on": (utc_now().date() + timedelta(days=7)).isoformat(), "workpaper_id": paper["workpapers"][0]["id"],
+        "responsible_unit": "finance", "owner_id": identity(client, OWNER),
+    }, 5, 201)
+    finding = f"{path}/findings/{assigned['findings'][0]['id']}"
+    receipt = commit(finding + "/remediation", {"summary": "已補正", "evidence_text": "合成證據"}, 6, 200, OWNER)
+    commit(finding + "/review", {
+        "decision": "close", "submission_sha256": receipt["finding"]["submissions"][0]["sha256"], "note": "獨立核對",
+    }, 7, 200, REVIEWER)
+    reported = commit(path + "/reports", {"note": "合成報告"}, 8, 201)
+    assert reported["state"] == "reported"
