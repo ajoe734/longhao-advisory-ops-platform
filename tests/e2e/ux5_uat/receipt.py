@@ -162,7 +162,8 @@ def validate_selection(context, selected):
     require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
     require(context.get("selected", selected) == selected, "mixed selection")
     if any(probe.same_revision for probe in probes(selected)):
-        require(context["product_sha"] == context["tool_sha"] and context.get("selected") == selected,
+        require(re.fullmatch("[a-f0-9]{40}", context["product_sha"]) and context["product_sha"] == context["tool_sha"]
+                and context.get("selected") == selected,
                 "probe requires the same revision and selection")
 
 
@@ -453,45 +454,173 @@ def analytics_steps(check):
         require(same(actual, required), f"invalid analytics observation {index + 1} at {check['width']}")
 
 
-def analytics_evidence(folder, context, trace, code, evidence):
+def screen_evidence(folder, trace, code, evidence, name, states, extra=()):
     checks = trace["checks"]
     require(len(checks) == len(WIDTHS)
             and set(trace) == {"binding", "entry", "platform", "os_version", "headed", "checks", "result"},
-            "incomplete analytics trace")
-    states = {"gap", "summary", "drill", "restricted", "denied"}
+            f"incomplete {name} trace")
     failures = []
     for check in checks:
         width = check["width"]
         images = check["screenshots"]
-        require(isinstance(images, dict) and images.keys() <= states | {"failure"}, "invalid analytics images")
+        require(isinstance(images, dict) and images.keys() <= states | {"failure"}, f"invalid {name} images")
         for state, sha in images.items():
-            name = f"analytics-{state}-{width}.png"
-            evidence[name] = screenshot(folder, name, width)
-            require(sha == evidence[name], "analytics screenshot mismatch")
+            path = f"{name}-{state}-{width}.png"
+            evidence[path] = screenshot(folder, path, width)
+            require(sha == evidence[path], f"{name} screenshot mismatch")
         if check["result"] == "FAIL":
             require(code == 1 and check["stage"] and check["failure"] in ("timeout", "interaction"),
-                    "invalid analytics failure")
+                    f"invalid {name} failure")
             failures.append(f"{width} {check['stage']} {check['failure']}")
             continue
         require(check["result"] == "PASS" and images.keys() == states
                 and len(set(images.values())) == len(states) and set(check) == {
             "width", "height", "locale", "timezone", "brand", "version", "result", "steps", "screenshots",
-            "before", "after", "started", "finished", "write_requests", "external_requests",
-        }, "invalid analytics check")
+            "before", "after", "started", "finished", "write_requests", "external_requests", *extra,
+        }, f"invalid {name} check")
         before = check["before"]
         require(set(before) == {"outbox", "relayed_events", "assets", "pending_retries"}
-                and all(type(x) is int and x >= 0 for x in before.values()) and same(before, check["after"])
-                and same([check["write_requests"], check["external_requests"]], [0, 0]),
-                "unexpected analytics side effect")
-        analytics_steps(check)
+                and all(type(x) is int and x >= 0 for x in before.values()), f"invalid {name} counters")
     if code:
-        require(failures, "missing analytics failure")
+        require(failures, f"missing {name} failure")
         return ", ".join(failures)
+    return None
+
+
+def analytics_evidence(folder, context, trace, code, evidence):
+    failure = screen_evidence(folder, trace, code, evidence, "analytics",
+                              {"gap", "summary", "drill", "restricted", "denied"})
+    for check in trace["checks"]:
+        if check["result"] == "PASS":
+            require(same(check["before"], check["after"])
+                    and same([check["write_requests"], check["external_requests"]], [0, 0]),
+                    "unexpected analytics side effect")
+            analytics_steps(check)
+    return failure
+
+
+# Independent controls for qa.test_ux_v4_matching.catalog with US restricted.
+MODELS = (
+    ("model-a", "低風險模型", "eligible", "meets_versioned_rules", "符合資格", "符合該次評估規則"),
+    ("model-b", "平衡模型", "eligible", "meets_versioned_rules", "符合資格", "符合該次評估規則"),
+    ("model-review", "待確認模型", "needs_review", "fixed_offer_unavailable", "需釐清", "固定方案或上架版本待確認"),
+    ("model-foreign", "跨境模型", "excluded", "market_restricted", "已排除", "市場受限制"),
+    ("model-paused", "已暫停模型", "excluded", "listing_unavailable", "已排除", "型錄未開放新訂閱"),
+)
+
+
+def matching_views(world):
+    """Rebuild the stale seed and the only new evaluation from the fixed inputs."""
+    subject = world["assessment"]
+    customer, assessment = subject["customer_id"], subject["id"]
+    require(str(UUID(customer)) == customer and str(UUID(assessment)) == assessment and customer != assessment
+            and same(subject, dict(customer_id=customer, id=assessment, tenant_id=TENANT, state="suitable", version=1,
+                                   questionnaire_version="m03-suitability-questionnaire-v1",
+                                   rule_version="m03-suitability-rule-v1")), "wrong matching subject")
+    first = world["commands"][0]["view"]
+    require(isinstance(first["history"], list) and len(first["history"]) == 2, "missing matching history")
+    old_at, at = first["history"][1]["evaluated_at"], first["evaluated_at"]
+    risk = world["risk_at"]
+    require(datetime.fromisoformat(old_at) < datetime.fromisoformat(risk) <= datetime.fromisoformat(at),
+            "wrong matching source time")
+    rule = "synthetic-match-v1"
+    prior = dict(evaluation_version=1, evaluated_at=old_at, state="needs_review", rule_version=rule)
+    latest = dict(evaluation_version=2, evaluated_at=at, state="eligible", rule_version=rule)
+    common = dict(assessment_ref=assessment, profile_version="1:4:m03-suitability-rule-v1",
+                  handoff_id=None, declined=False, clarification_requested=False)
+    stale = dict(common, **prior, version=2, stale=True, reason="evaluation_stale", candidates=[], history=[prior],
+                 cohort=f"{old_at[:7]}/{rule}")
+    offer = dict(offer_version="fixed-v1", service_name="模型研究訂閱", billing_interval="year",
+                 amount="1500.00", currency="TWD", term_months=12)
+    candidates = [
+        dict(portfolio_ref=ref, name=name, state=state, reason=reason, listing_version=1, description_version="desc-1",
+             description=("核准的通用說明甲", "核准的通用說明乙")[i] if i < 2 else "通用說明",
+             market="US" if ref == "model-foreign" else "TW", risk_level="moderate" if ref == "model-b" else "low",
+             risk_as_of=risk, offer=offer if state == "eligible" else None)
+        for i, (ref, name, state, reason, _, _) in enumerate(MODELS)]
+    current = dict(common, **latest, version=3, stale=False, reason="eligible_listings", candidates=candidates,
+                   history=[latest, prior], cohort=f"{at[:7]}/{rule}")
+    return stale, current
+
+
+def matching_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "matching-world.json")
+    evidence["matching-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed matching world")
+    failure = screen_evidence(folder, trace, code, evidence, "matching",
+                              {"result", "reasons", "reload", "denied"}, ("committed",))
+    if failure:
+        return failure
+
+    count = len(WIDTHS)
+    before = dict(version=2, runs=1, receipts=0, activity=1, audits=1, outbox=1, handoffs=0, clarifications=0)
+    after = dict(before, version=3, runs=2, receipts=count, activity=count + 1, audits=count + 1, outbox=count + 1)
+    require(same(world["before"], before) and same(world["counts"], after)
+            and all(isinstance(world[key], list) and len(world[key]) == count for key in ("commands", "audits", "events")),
+            "missing or duplicate matching effects")
+    stale, view = matching_views(world)
+    subject = world["assessment"]
+    reviewer, actor_id = "suitability-reviewer", "3ba11226-c035-595a-a650-055fb80ddeda"
+    assessment = f"/api/v1/suitability-assessments/{subject['id']}"
+    staff = f"/api/v1/customers/{subject['customer_id']}/portfolio-matching"
+    entry = trace["entry"].replace(":id", subject["id"])
+    opened = dict(actor=reviewer, method="GET", path=assessment, status=200, etag='"1"', assessment=subject,
+                  entry=entry, lookup="")
+    display = dict(profile=f"Profile 版本 {view['profile_version']} · 評估 2",
+                   fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": "3",
+                           "Profile 版本": view["profile_version"], "適合度評估引用": subject["id"],
+                           "評估版本": "2", "規則版本": view["rule_version"]},
+                   visible=[[name, label] for _, name, _, _, label, _ in MODELS],
+                   reasons=[[ref, f"{label} · {reason}"] for ref, _, _, _, label, reason in MODELS])
+    denied = dict(actor="sales", method="GET", status=403)
+    payload = dict(action="evaluate", actor_id=actor_id, purpose="suitability_review",
+                   evaluation_version=2, rule_version=view["rule_version"])
+    previous = None
+    keys, correlations = set(), set()
+    for i, check in enumerate(trace["checks"]):
+        command, audit, event = (world[key][i] for key in ("commands", "audits", "events"))
+        key, correlation = command["key_sha256"], audit["correlation"]
+        require(re.fullmatch("[a-f0-9]{64}", key) and key not in keys and str(UUID(correlation)) == correlation
+                and correlation not in correlations, "duplicate matching command")
+        keys.add(key)
+        correlations.add(correlation)
+        require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=view))
+                and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
+                                     version=3, reason="evaluate", result="succeeded"))
+                and same(event, dict(correlation=correlation, sequence=i + 2, version=3,
+                                     type="portfolio_matching.action_recorded", payload=payload)),
+                "wrong matching original")
+        initial = view if i else stale
+        read = dict(actor=reviewer, method="GET", path=staff, status=200)
+        expected = [
+            opened, dict(read, etag=f'"{initial["version"]}"', view=initial),
+            dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
+                 if_match=f'"{initial["version"]}"', etag='"3"', replayed="false", key_sha256=key,
+                 correlation=correlation, view=view),
+            display, opened, dict(read, etag='"3"', view=view), display,
+            dict(denied, path=assessment, code="forbidden", message="此評估不存在或不在你的授權範圍。",
+                 matching_requests=0, cleared=True),
+            dict(denied, path=staff, code="matching_staff_required"),
+        ]
+        require(same(check["steps"], expected), f"invalid matching assertions at {check['width']}")
+        baseline = check["before"]
+        committed = dict(baseline, relayed_events=baseline["relayed_events"] + 1)
+        require((previous is None or same(previous, baseline)) and same(check["committed"], committed)
+                and same(check["after"], committed)
+                and same([check["write_requests"], check["external_requests"]], [1, 0]),
+                "unexpected matching side effect")
+        previous = committed
+        start, end = (datetime.fromisoformat(check[key]) for key in ("started", "finished"))
+        require(start <= end and (i or start <= datetime.fromisoformat(view["evaluated_at"]) <= end),
+                "wrong matching evaluation time")
     return None
 
 
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
+    "S03.1": Probe("matching.mjs", "matching", "/admin/?as=suitability-reviewer#/suitability/assessments/:id",
+                   "matching_evaluation_reasons", matching_evidence, same_revision=True, world=True),
     "S20.1": Probe("audit.mjs", "audit", "/admin/?as=internal-auditor#/audit/evidence",
                    "audit_population_lock", audit_evidence, same_revision=True, world=True),
     "S21.4": Probe("analytics.mjs", "analytics", "/admin/?as=finance-operator#/crm/funnel",

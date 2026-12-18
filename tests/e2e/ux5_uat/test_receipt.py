@@ -195,12 +195,13 @@ def test_registry_and_negative_mode(monkeypatch):
     import sys
 
     rows = receipt.ledger(receipt.sources())
+    assert rows["S03.1"]["owner"] == "UX5-MATCH"
     assert rows["S20.1"]["owner"] == "UX5-AUDIT"
     assert rows["S21.4"]["owner"] == "UX5-KPI"
     assert [p.test_id for p in receipt.probes(list(rows))] == [
-        "browser.mjs::workbench", "audit.mjs::audit", "analytics.mjs::analytics",
+        "browser.mjs::workbench", "matching.mjs::matching", "audit.mjs::audit", "analytics.mjs::analytics",
     ]
-    assert receipt.probes(["UX5-UC-20-A-N01", "S20.2", *receipt.select(rows, ["UC-21-H"])]) == []
+    assert receipt.probes(["S03.2", *receipt.select(rows, ["UC-03-A"]), "UX5-UC-20-A-N01", "S20.2", *receipt.select(rows, ["UC-21-H"])]) == []
     head = receipt.git("rev-parse", "HEAD").decode().strip()
     args = ["run.py", "unused", "--product-sha", head, "--tool-sha", head, "--run-id", "negative"]
     for key in receipt.PROBES.keys() - {receipt.SCREEN}:
