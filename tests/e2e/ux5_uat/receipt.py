@@ -21,6 +21,7 @@ FIXTURE = "apps/admin/tests/serve-workbench.py"
 TENANT = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 SCREEN = "S00.1"
 WIDTHS = [1280, 1440, 1600]
+ASSESSMENT_FIELDS = ("id", "tenant_id", "customer_id", "version", "state", "questionnaire_version", "rule_version")
 AUDIT_POLICY = {"method": "sha256-rank-v1", "seed": "synthetic-ux5", "size": 3}
 SOURCE_FIELDS = ("id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome", "classification")
 SNAPSHOT_FIELDS = (*SOURCE_FIELDS, "actor_id", "correlation_id", "evidence_asset_ids", "before_sha256", "after_sha256")
@@ -142,7 +143,7 @@ class Probe(NamedTuple):
     scope: str
     validate: Callable
     same_revision: bool = False
-    population: bool = False
+    world: bool = False
 
     @property
     def command(self):
@@ -492,7 +493,7 @@ def analytics_evidence(folder, context, trace, code, evidence):
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S20.1": Probe("audit.mjs", "audit", "/admin/?as=internal-auditor#/audit/evidence",
-                   "audit_population_lock", audit_evidence, same_revision=True, population=True),
+                   "audit_population_lock", audit_evidence, same_revision=True, world=True),
     "S21.4": Probe("analytics.mjs", "analytics", "/admin/?as=finance-operator#/crm/funnel",
                    "analytics_cost_sources", analytics_evidence, same_revision=True),
 }

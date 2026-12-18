@@ -38,6 +38,76 @@ def build_fixture():
     return app
 
 
+class MatchingWorld:
+    """Supply only the synthetic company port and M03 inputs to the normal workbench."""
+
+    def __init__(self):
+        from functools import partial
+        from unittest.mock import patch
+        from longhao_platform import synthetic_seed
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.synthetic_world import existing_world
+        from modules.compliance.gate import CUSTOMER_DISPLAY, MODEL_SIGNAL_SUBSCRIPTION
+        from qa.test_ux_v4_compliance import CompanyAuthorityFixture
+
+        authority = CompanyAuthorityFixture()
+        authority.approve(MODEL_SIGNAL_SUBSCRIPTION, CUSTOMER_DISPLAY)
+        bootstrap = partial(PlatformRuntime.bootstrap, company_approvals=authority)
+        seed = synthetic_seed.seed_app
+
+        def remember(app, runtime):
+            receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers,
+                            "synthetic matching fixture required")
+            self.summary = seed(app, runtime)
+            return self.summary
+
+        # serve-workbench.py owns bootstrap and discards seed_app's return value.
+        with patch.object(PlatformRuntime, "bootstrap", bootstrap), patch.object(synthetic_seed, "seed_app", remember):
+            self.app = build_fixture()
+        self.world = existing_world(self.app.state.runtime)
+        self.customer = self.summary["customers"][0]
+
+    def prepare(self, directory):
+        from datetime import UTC, datetime
+        from fastapi.testclient import TestClient
+        from qa.test_ux_v4_matching import catalog, read_assessment, ready_profile
+
+        with TestClient(self.app) as client:
+            assessment = read_assessment(client, self.customer)
+            receipt.require(assessment["customer_id"] == self.customer["customer_id"]
+                            and assessment["tenant_id"] == self.world.tenant_id == receipt.TENANT, "mixed subject")
+            ready_profile(client, self.world, self.customer, markets={"US"})
+        self.assessment = {key: assessment[key] for key in receipt.ASSESSMENT_FIELDS}
+        self.risk_at = datetime.now(UTC)
+        inputs = self.world.service("M03", "matching_inputs")
+        inputs.set_catalog(*catalog(self.summary, self.risk_at))
+        self.before = self.snapshot()["counts"]
+        (directory / "matching-subject.json").write_text(json.dumps(self.assessment), encoding="utf-8")
+
+    def snapshot(self):
+        from qa.test_ux_v4_matching import matching_snapshot
+
+        workspace, audits, events = matching_snapshot(self.world, self.customer)
+        counts = dict(version=workspace.version, runs=len(workspace.runs), activity=len(workspace.activity),
+                      receipts=len(workspace.receipts), audits=len(audits), outbox=len(events),
+                      handoffs=len(workspace.handoffs), clarifications=len(workspace.clarifications))
+        # Keys, Authorization headers and unrelated customer records never leave the fixture.
+        commands = [dict(actor_id=actor, mode=mode, key_sha256=receipt.digest(key.encode()),
+                         action=list(payload), view=view)
+                    for (actor, mode, key), (payload, view) in workspace.receipts.items()]
+        return dict(counts=counts, commands=commands,
+                    audits=[dict(correlation=a.correlation_id, actor_id=a.actor_id, action=a.action,
+                                 version=a.aggregate_version, reason=a.reason_code, result=a.result)
+                            for a in audits if a.purpose == "suitability_review"],
+                    events=[dict(correlation=e.correlation_id, sequence=e.sequence_no, version=e.aggregate_version,
+                                 type=e.event_type, payload=e.payload)
+                            for e in events if e.payload["purpose"] == "suitability_review"])
+
+    def evidence(self, binding):
+        return dict(binding=binding, assessment=self.assessment, risk_at=self.risk_at.isoformat().replace("+00:00", "Z"),
+                    before=self.before, **self.snapshot())
+
+
 class AuditWorld:
     """Extend only the upstream synthetic M14 reader, never the audit commands or HTTP responses."""
 
@@ -117,8 +187,15 @@ class AuditWorld:
 def serve():
     import uvicorn
 
-    app = build_fixture()
-    audit = AuditWorld(app, Path.cwd()) if Path("audit-binding.json").exists() else None
+    worlds = {}
+    matching = MatchingWorld() if Path("matching-binding.json").exists() else None
+    app = matching.app if matching else build_fixture()
+    if Path("audit-binding.json").exists():
+        worlds["audit"] = AuditWorld(app, Path.cwd())
+    if matching:
+        # Finish setup commands first. Writes advance the synthetic refresh worker.
+        matching.prepare(Path.cwd())
+        worlds["matching"] = matching
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         if sys.platform == "win32":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -133,9 +210,9 @@ def serve():
         Path("listener.tmp").write_text(str(sock.getsockname()[1]), encoding="ascii")
         Path("listener.tmp").replace("listener.port")
         server.run(sockets=[sock])
-        if audit:
-            binding = receipt.decode(Path("audit-binding.json").read_bytes())
-            Path("audit-world.json").write_text(json.dumps(audit.evidence(binding)), encoding="utf-8")
+        for name, world in worlds.items():
+            binding = receipt.decode(Path(f"{name}-binding.json").read_bytes())
+            Path(f"{name}-world.json").write_text(json.dumps(world.evidence(binding)), encoding="utf-8")
 
 
 @contextmanager
@@ -201,9 +278,9 @@ def capture(repo, folder, context, commands):
     env = environment()
     prepare(repo, context, commands, env)
     active = receipt.probes(context["selected"])
-    population = any(probe.population for probe in active)
-    if population:
-        (repo / "audit-binding.json").write_text(json.dumps(context), encoding="utf-8")
+    worlds = [probe.command for probe in active if probe.world]
+    for name in worlds:
+        (repo / f"{name}-binding.json").write_text(json.dumps(context), encoding="utf-8")
     try:
         with fixture(repo, env, commands) as origin:
             for probe in active:
@@ -214,8 +291,10 @@ def capture(repo, folder, context, commands):
                 receipt.require(proc.returncode in (0, 1),
                                 f"{probe.script} exited {proc.returncode}, check channel and readiness")
     finally:
-        if population and (repo / "audit-world.json").is_file():
-            shutil.copyfile(repo / "audit-world.json", folder / "audit-world.json")
+        for name in worlds:
+            path = repo / f"{name}-world.json"
+            if path.is_file():
+                shutil.copyfile(path, folder / path.name)
 
 
 def collect(folder, context, rows, selected):
