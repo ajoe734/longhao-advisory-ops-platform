@@ -150,3 +150,185 @@ test("explicit read uses the decision's exact shared version and keeps historica
   assert.equal(screen().querySelector("details").textContent, original);
   assert.equal(window.location.hash, "#/entitlements");
 });
+
+const close = "收合報告證據";
+const back = "返回契約清單";
+const reload = "重新載入";
+const scope = {
+  portfolio_kind: "member", portfolio_ref: id(4), decision_case_id: id(22), event_id: id(55),
+  event_sha256: "1".repeat(64), data_at: when, decided_at: when, instrument: { market: "TWSE", instrument_code: "TEST" },
+};
+const privateReport = () => Response.json(report(supplement, {
+  decision_scope: scope, state: "signature_pending", signed_at: null, signature_id: null, signed_file_sha256: null,
+}));
+const sharedReport = () => Response.json(report(shared));
+const noEvidence = () => {
+  assert.doesNotMatch(screen().textContent, /source-|private-channel-text|已簽署|報告內容 SHA-256|private-detail/);
+  assert.equal(screen().querySelector('a[href*="/sign"]'), null);
+};
+const refused = status => Response.json({ status, code: "DENIED", detail: "private-detail",
+  correlation_id: id(56), retryable: false }, { status });
+async function resolve(pending, response) {
+  await act(async () => pending.resolve(response));
+  await flush();
+}
+
+test("private supplement is distinct, unsigned and collapsible; no link for an unbound decision", async t => {
+  const reads = await mount(t, url => url === versions + shared ? sharedReport() : privateReport());
+  assert.match(card(1).textContent, /私人補充分析/);
+  assert.match(card(2).textContent, /待研究關聯/);
+  assert.equal(button(open, card(2)), undefined);
+  await click(open, card(0));
+  assert.ok(card(0).textContent.includes("source-" + shared));
+  await click(open, card(1));
+  assert.equal(button(open, card(0)).getAttribute("aria-expanded"), "false");
+  const toggle = button(close, card(1));
+  assert.equal(toggle.getAttribute("aria-expanded"), "true");
+  const panel = document.getElementById(toggle.getAttribute("aria-controls"));
+  assert.ok(card(1).contains(panel));
+  assert.match(panel.textContent, /等待簽署回執/);
+  assert.ok(panel.textContent.includes("source-" + supplement));
+  assert.doesNotMatch(screen().textContent, /已簽署|private-channel-text|凍結此版本|簽章並自動發布/);
+  assert.ok(!screen().textContent.includes("source-" + shared));
+  assert.equal(panel.querySelector("a,button,form"), null);
+  await click(close, card(1));
+  noEvidence();
+  assert.deepEqual(reads, [versions + shared, versions + supplement]);
+});
+
+for (const [name, bad] of [
+  ["different version of same report", () => Response.json(report(id(99), { version_number: 10 }))],
+  ["shared label on a private scope", () => Response.json(report(shared, { decision_scope: scope }))],
+  ["incomplete evidence", () => Response.json({ id: shared, state: "signed" })],
+  ["non-JSON", () => new Response("private-detail")],
+  ["server failure", () => refused(503)],
+  ["transport failure", () => { throw new TypeError("private-detail"); }],
+]) {
+  test(name + " never displays a previous version and retries only the exact GET", async t => {
+    const responses = [privateReport, bad, sharedReport];
+    const reads = await mount(t, () => responses.shift()());
+    await click(open, card(1));
+    assert.ok(card(1).textContent.includes("source-" + supplement));
+    await click(open, card(0));
+    noEvidence();
+    assert.ok(card(0).querySelector('[data-state="failed"][role="alert"]'));
+    assert.deepEqual(reads, [versions + supplement, versions + shared]);
+    await click(reload, card(0));
+    assert.ok(card(0).textContent.includes("source-" + shared));
+    assert.deepEqual(reads, [versions + supplement, versions + shared, versions + shared]);
+  });
+}
+
+test("a private decision scope from another portfolio stays hidden", async t => {
+  const reads = await mount(t, privateReport);
+  await click(back);
+  await click(other);
+  await click(open, card(1));
+  noEvidence();
+  assert.match(card(1).textContent, /版本與建議不符/);
+  assert.deepEqual(reads, [versions + supplement]);
+});
+
+for (const status of [403, 404]) {
+  test(status + " after success clears evidence, keeps authorized history and offers no fallback", async t => {
+    const responses = [sharedReport, () => status === 403 ? new Response(null, { status }) : refused(status)];
+    const reads = await mount(t, () => responses.shift()());
+    await click(open, card(0));
+    assert.ok(card(0).textContent.includes("source-" + shared));
+    await click(close, card(0));
+    await click(open, card(0));
+    noEvidence();
+    assert.ok(card(0).querySelector('[data-state="denied"][role="alert"]'));
+    assert.equal(button(reload), undefined);
+    assert.ok(screen().querySelector("details").textContent.includes(history));
+    await click(close, card(0));
+    await click(back);
+    assert.ok(button(contract));
+    assert.deepEqual(reads, [versions + shared, versions + shared]);
+  });
+}
+
+test("a supervisor without an M07 role stays denied under their own identity", async t => {
+  const reads = await mount(t, () => refused(403), "supervisor");
+  await click(open, card(1));
+  noEvidence();
+  assert.match(card(1).textContent, /無法查閱此報告版本/);
+  assert.ok(card(1).textContent.includes(id(56)));
+  assert.deepEqual(reads, [versions + supplement]);
+});
+
+for (const [name, failure] of [
+  ["empty", () => new Response(null, { status: 401 })],
+  ["JSON", () => refused(401)],
+]) {
+  test(name + " 401 clears workspace, history and unsent draft until a fresh workspace read", async t => {
+    const responses = [sharedReport, failure];
+    const reads = await mount(t, () => responses.shift()());
+    const source = () => screen().querySelector("form.lookup input");
+    const field = source();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(field, id(51));
+      field.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    assert.ok(button("捨棄來源草稿"));
+    await click(open, card(0));
+    assert.ok(card(0).textContent.includes("source-" + shared));
+    await click(open, card(1));
+    noEvidence();
+    assert.equal(card(0), undefined);
+    assert.equal(source(), null);
+    assert.ok(!screen().textContent.includes(history));
+    assert.match(screen().textContent, /重新登入/);
+    await click("重試");
+    assert.equal(source().value, "");
+    assert.equal(button("捨棄來源草稿"), undefined);
+    noEvidence();
+    assert.deepEqual(reads, [versions + shared, versions + supplement]);
+  });
+}
+
+for (const [name, reply] of [["success", sharedReport], ["401", () => refused(401)], ["404", () => refused(404)]]) {
+  test("late " + name + " after a decision switch cannot replace or revoke the active panel", async t => {
+    const pending = Promise.withResolvers();
+    const reads = await mount(t, url => url === versions + shared ? pending.promise : privateReport());
+    await click(open, card(0));
+    assert.ok(card(0).querySelector('[aria-busy="true"]'));
+    await click(open, card(1));
+    assert.ok(card(1).textContent.includes("source-" + supplement));
+    const current = screen().textContent;
+    await resolve(pending, reply());
+    assert.equal(screen().textContent, current);
+    assert.deepEqual(reads, [versions + shared, versions + supplement]);
+  });
+}
+
+for (const action of ["close and reopen", "switch contract", "switch identity"]) {
+  test("late response for identical decision and version after " + action, async t => {
+    // This transport intentionally delivers after abort. Matching only the ID would leak the first response.
+    const pending = Promise.withResolvers();
+    const responses = [() => pending.promise, () => refused(403)];
+    const reads = await mount(t, () => responses.shift()());
+    await click(open, card(0));
+    if (action === "close and reopen") await click(close, card(0));
+    if (action === "switch contract") {
+      await click(back);
+      await click(other);
+    }
+    if (action === "switch identity") {
+      const select = document.querySelector(".identity select");
+      await act(async () => {
+        select.value = "supervisor";
+        select.dispatchEvent(new window.Event("change", { bubbles: true }));
+      });
+      await flush();
+      await click(contract);
+    }
+    noEvidence();
+    await click(open, card(0));
+    assert.match(card(0).textContent, /無法查閱此報告版本/);
+    await resolve(pending, sharedReport());
+    noEvidence();
+    assert.match(card(0).textContent, /無法查閱此報告版本/);
+    assert.deepEqual(reads, [versions + shared, versions + shared]);
+  });
+}
