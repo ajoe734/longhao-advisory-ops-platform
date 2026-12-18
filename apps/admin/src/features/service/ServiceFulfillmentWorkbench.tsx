@@ -169,7 +169,7 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
         {item.allowed_actions.includes("record_service_fulfillment") && <FulfillmentForm item={item}
           submit={(body) => run((key) => api.recordFulfillment(caseId, caseRow.etag, body, key))} />}
       </section>
-      <ServiceCostEvidence api={api} caseId={item.id} customerId={item.customer_id} />
+      <ServiceCostEvidence api={api} serviceCase={item} />
       <ResponseFlow api={api} caseId={caseId} item={item} etag={caseRow.etag}
         workflow={workflow} pager={workflowPager} run={run} />
       <CaseDecision key={item.id + item.version} item={item} closure={caseRow.closure}

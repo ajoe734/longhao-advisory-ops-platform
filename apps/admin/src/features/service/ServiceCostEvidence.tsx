@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { M13ApiError } from "../service_cases/api";
 import type { ServiceCostGap, ServiceCostItem, ServiceCosts } from "../service_cases/types";
-import type { ServiceWorkspaceApi } from "./api";
+import type { ServiceWorkspaceApi, ServiceWorkspaceCase } from "./api";
 
 const gaps: Record<ServiceCostGap, string> = {
   no_fulfillment: "尚無履約紀錄",
@@ -20,7 +20,7 @@ type ReadState =
 
 // FetchM13Api types the JSON but does not validate it at runtime. Reject contradictory
 // amounts locally without estimating, rounding or recomputing any of the server's figures.
-function hasCostEvidence(costs: ServiceCosts) {
+function hasCostEvidence(costs: ServiceCosts, serviceCase: ServiceWorkspaceCase) {
   const actual = costs.status === "actual";
   const money = (value: string | null) => value === null
     ? !actual
@@ -36,7 +36,11 @@ function hasCostEvidence(costs: ServiceCosts) {
   } else if (costs.status !== "unknown" || costs.total !== null || !costs.gaps.length
       || costs.gaps.some(gap => !Object.hasOwn(gaps, gap))) return false;
 
-  return costs.items.every(item => money(item.labor) &&
+  // One case can cover several service lines unless the original case pins one.
+  return costs.items.every(item =>
+    serviceCase.customer_id && serviceCase.linked_contract_id && item.contract_id === serviceCase.linked_contract_id &&
+    item.contract_service_id && (!serviceCase.contract_service_id || item.contract_service_id === serviceCase.contract_service_id) &&
+    money(item.labor) &&
     (item.rate === null ? !actual : item.rate.source_id && money(item.rate.per_minute)) &&
     Array.isArray(item.allocations) && item.allocations.every(row =>
       row.source_id && digest(row.basis_sha256) && money(row.amount) && money(row.share) &&
@@ -90,8 +94,8 @@ function CostSummary({ costs }: { costs: ServiceCosts }) {
   </>;
 }
 
-export function ServiceCostEvidence({ api, caseId, customerId }: {
-  api: ServiceWorkspaceApi; caseId: string; customerId: string | null;
+export function ServiceCostEvidence({ api, serviceCase }: {
+  api: ServiceWorkspaceApi; serviceCase: ServiceWorkspaceCase;
 }) {
   const [state, setState] = useState<ReadState>({ kind: "idle" });
   const [history, setHistory] = useState<string[]>([]);
@@ -105,16 +109,16 @@ export function ServiceCostEvidence({ api, caseId, customerId }: {
     setRevision(selected);
     setState({ kind: "loading" });
     try {
-      const costs = await api.cases.getServiceCosts(caseId, selected);
+      const costs = await api.cases.getServiceCosts(serviceCase.id, selected);
       if (current !== request.current) return;
       const digest = costs.revision;
-      if (costs.case_id !== caseId || costs.customer_id !== customerId
+      if (costs.case_id !== serviceCase.id || costs.customer_id !== serviceCase.customer_id
           || (selected !== undefined && digest !== selected)) {
         setState({ kind: "failed", title: "成本資料與原案或指定版本不符", reference: "未提供" });
         return;
       }
-      if (!hasCostEvidence(costs)) {
-        setState({ kind: "failed", title: "成本證據格式不符，請重新查詢", reference: "未提供" });
+      if (!hasCostEvidence(costs, serviceCase)) {
+        setState({ kind: "failed", title: "無法核對原案成本證據，請重新查詢", reference: "未提供" });
         return;
       }
       if (digest) setHistory(known => known.includes(digest) ? known : [...known, digest]);

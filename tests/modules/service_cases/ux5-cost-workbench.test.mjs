@@ -112,7 +112,7 @@ async function mount(t, readCost, { hasWork = true, linked = true, readCase } = 
         id, tenant_id: "tenant-1", version: 31, customer_id: linked ? customerId : null, category: "contract",
         state: "assigned", subject: `原案 ${id}`, first_response_due_at: occurred, work_queue: "advisory",
         linked_contract_id: linked ? item.contract_id : null, contract_service_id: linked ? item.contract_service_id : null,
-        allowed_actions: ["add_case_interaction", "record_service_fulfillment", "resolve_service_case"],
+        allowed_actions: linked ? ["add_case_interaction", "record_service_fulfillment", "resolve_service_case"] : [],
       }, { headers: { ETag: '"31"', "X-Service-Notice-Id": "notice-1", "X-Service-Notice-State": "delivered",
         "X-Service-Notice-At": occurred } });
     }
@@ -143,7 +143,7 @@ async function mount(t, readCost, { hasWork = true, linked = true, readCase } = 
   });
   await render(caseId);
   assert.equal(host.querySelector("h2")?.textContent, `原案 ${caseId}`);
-  assert.ok(button("記錄實際履約"));
+  assert.equal(!!button("記錄實際履約"), linked);
   assert.equal(costs.length, 0, "no financial prefetch");
   return { host, requests, costs, render, fetcher };
 }
@@ -363,9 +363,9 @@ test("a mismatched case, customer, contract, service line or digest is never ren
     { ...actual, items: [{ ...item, contract_service_id: crypto.randomUUID() }] },
     { ...actual, revision: "unknown" }, partial];
   await mount(t, () => Response.json(replies.shift()));
-  for (const action of ["查看成本明細", "重新載入", "重新載入", "重新載入", "重新載入"]) {
-    await click(action);
-    assert.ok(panel().querySelector('[data-state="failed"]'));
+  for (const [index, mismatch] of ["case", "customer", "contract", "service", "revision"].entries()) {
+    await click(index ? "重新載入" : "查看成本明細");
+    assert.ok(panel().querySelector('[data-state="failed"]'), mismatch);
     assert.equal(panel().querySelector("select"), null);
     assert.doesNotMatch(panel().textContent, /實際成本|77\.510031|synthetic-rate/);
     assert.ok(!panel().textContent.includes(actual.revision));
