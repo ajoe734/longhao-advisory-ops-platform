@@ -128,6 +128,23 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 
 `AnalyticsWorkbench.useAnalytics` 收到 403 立即顯示拒絕，不讀回應本文。第一輪無法從圖檔判定確切卡點。後續探測分開驗瀏覽器請求、403 與畫面，以及獨立 GET 的錯誤碼。每寬單獨限時並於關閉上下文前保存觀察，避免整輪逾時丟失證據。結果須以新 SHA 確認。
 
+### 第二輪失敗與選案回歸
+
+[第二輪 Actions 50191895339](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50191895339/job/154791076592) 的 checkout 為 `185d788b24503fe1641ddad39f340af6b7b86760`。三項 Chrome 探測通過，離線套件 155 通過、1 失敗、0 略過，故必要檢查失敗。該版以 `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_audit.py::test_all_requires_both_probes_bound_to_same_selection --tb=short` 重現，退出 1。舊測試全選 355 案卻只提供工作台與稽核命令。登錄 S21.4 後，`receipt.report` 正確拒絕缺少 analytics 命令的收據（`missing or failed command`）。
+
+修正僅限 [test_audit.py](test_audit.py) 的選案與斷言。以下兩例實跑 2 通過、0 略過，退出 0。最終候選 SHA、完整回歸及該版 Chrome 原件見 [PR #248 驗證紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/248)，舊版畫面不計入候選。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q \
+  tests/e2e/ux5_uat/test_audit.py::test_workbench_and_audit_share_one_partial_selection \
+  tests/e2e/ux5_uat/test_analytics.py::test_all_probes_still_block_full_acceptance --tb=short -s
+```
+
+| 選案 | 收據與拒絕條件 |
+|---|---|
+| 明選 S00.1、S20.1 | 2 PASS、353 NOT_RUN。正式 `receipt.py` 退出 0，加 `--require-full` 退出 2。換回單選的稽核原件即拒絕 `mixed browser run` |
+| 全選 355 案 | 三探測齊備仍為 3 PASS、352 BLOCKED，退出 2。任一探測命令缺失或混用另一選案的原件均拒絕。兩例均保持 PARTIAL、驗收 NOT_RUN |
+
 ## UX5-UAT-DEV-3 驗證紀錄
 
 首次交付。開工基準 `84561a0df8bc2d6a5db201770eaf2c070e7fd797` 已用 `git merge-base --is-ancestor` 確認包含 #202 `1a76a03465e084ac821163e8a2211bd7ff3fa3ee` 及 #181 `d61a77fa3b96dbd8454e89f43dcf4987b7b55501`，均退出 0。下表 A 為 `ca452370ce2a0dafd1cdea1927492ea4477a7ee3` 啟動的產品相容性檢查，B 為 `432e0eacb98515210bcab3b2d4385e1bb17186f6` 工具檢查。Python 3.12.3、pytest 9.2.0、Node 22.23.5。pytest 均用上方環境、`python3 -m pytest -q -rs -p no:cacheprovider --tb=short`。各組零略過，有 Starlette TestClient 棄用提示。
