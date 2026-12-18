@@ -2,19 +2,25 @@
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
+from unittest.mock import Mock
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
-from longhao_platform.app import PlatformRuntime
+from longhao_platform.app import Authenticator, PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_seed import Seeder, onboard_customer, seed_configuration
 from longhao_platform.synthetic_world import existing_world
+from longhao_platform.types import PlatformError
 from modules.service_cases import plugin
-from modules.service_cases.domain import utc_now, wire_time
+from modules.service_cases.domain import (
+    ConflictError, DependencyUnavailableError, ForbiddenError, NotFoundError, utc_now, wire_time,
+)
+from modules.service_cases.fulfillment import FulfillmentRef
 from modules.service_cases.ports import ActivityCost, AllocationWeight, FinanceCosts, LaborRate
-from tests.modules.service_cases.conftest import create_case
+from tests.modules.service_cases.conftest import OTHER_TENANT, create_case
 
 
 @pytest.mark.parametrize("environment", ["development", "test"])
@@ -26,6 +32,48 @@ def test_register_exposes_the_injected_synthetic_source(environment):
     assert service.finance_costs is not None
     assert service.finance_costs is world.service("M13", "finance_costs")
     assert service.finance_costs.is_fake is True
+    assert all("cost" not in route.path for router in runtime.routers for route in router.routes)
+
+
+def test_disabled_synthetic_providers_do_not_create_a_source():
+    config = PlatformConfig(environment="test", synthetic_providers=False)
+    runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
+    plugin.register(runtime)
+    assert existing_world(runtime) is None and len(runtime.routers) == 1
+
+
+def test_production_rejects_fake_adapters_before_binding():
+    with pytest.raises(PlatformError) as error:
+        PlatformConfig(environment="production", synthetic_providers=True)
+    assert error.value.code == "SYNTHETIC_PROVIDER_FORBIDDEN"
+    config = PlatformConfig(environment="production", synthetic_providers=False, allow_missing_modules=False)
+    runtime = PlatformRuntime.bootstrap(config, authenticator=Mock(spec=Authenticator), discover_modules=False)
+    with pytest.raises(RuntimeError, match="fake M13 adapters are forbidden in production"):
+        plugin.register(runtime)
+    assert existing_world(runtime) is None and not runtime.routers
+
+
+@pytest.mark.parametrize("environment", ["production", "staging", "local"])
+def test_source_requires_development_or_test(environment):
+    with pytest.raises(RuntimeError, match="development or test"):
+        plugin.SyntheticFinanceCosts(environment=environment)
+
+
+@pytest.mark.parametrize("version", [True, 1.0])
+def test_non_integer_versions_cannot_alias_an_original(version):
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"), discover_modules=False)
+    plugin.register(runtime)
+    world = existing_world(runtime)
+    source = world.service("M13", "finance_costs")
+    ref = FulfillmentRef(str(uuid4()), 1, str(uuid4()), str(uuid4()), utc_now())
+    facts = FinanceCosts(world.tenant_id, 1, (ref,), "TWD", (), (), True)
+    source.register(facts)
+    wrong = (replace(ref, version=version),)
+    with pytest.raises(ValueError, match="version"):
+        source.register(replace(facts, targets=wrong, currency="USD"))
+    assert source.lookup(world.tenant_id, facts.targets) == facts
+    with pytest.raises(ValueError, match="version"):
+        source.lookup(world.tenant_id, wrong)
 
 
 @pytest.fixture

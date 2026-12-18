@@ -5,6 +5,13 @@ from .fulfillment import FulfillmentRef
 from .ports import FinanceCosts
 
 
+def _key(tenant_id: str, targets: tuple[FulfillmentRef, ...]) -> tuple[str, tuple[FulfillmentRef, ...]]:
+    # Python would otherwise match True and 1.0 to the original's version 1.
+    if any(type(ref.version) is not int or ref.version < 1 for ref in targets):
+        raise ValueError("fulfillment version must be a positive integer")
+    return tenant_id, targets
+
+
 class SyntheticFinanceCosts:
     is_fake = True
 
@@ -18,7 +25,7 @@ class SyntheticFinanceCosts:
     def register(self, snapshot: FinanceCosts) -> None:
         """Set the current response for this exact work set. M13 owns revision history."""
         with self._lock:
-            self._fixtures[snapshot.tenant_id, snapshot.targets] = snapshot
+            self._fixtures[_key(snapshot.tenant_id, snapshot.targets)] = snapshot
 
     def set_offline(self, offline: bool) -> None:
         with self._lock:
@@ -28,4 +35,4 @@ class SyntheticFinanceCosts:
         with self._lock:
             if self._offline:
                 raise TimeoutError("synthetic finance cost source offline")
-            return self._fixtures.get((tenant_id, targets))
+            return self._fixtures.get(_key(tenant_id, targets))
