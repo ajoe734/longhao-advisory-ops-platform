@@ -1132,7 +1132,7 @@ def people_view(directory, detail, phase):
         else:
             expanded.extend(["下次複核", row["details"]["review_due_at"]])
     return dict(policy=f'公司制度{policy["status"]}・合成規則{policy["version"]}。',
-                pending=policy["pending_company_decisions"] if phase == "reload" else [],
+                pending=policy["pending_company_decisions"] if phase in ("reload", "reselect") else [],
                 options=[[r["staff_id"], r["name"] + "（在職）"] for r in directory["items"]],
                 selected=staff["staff_id"], header=header, summaries=summaries, expanded=expanded, forms=0)
 

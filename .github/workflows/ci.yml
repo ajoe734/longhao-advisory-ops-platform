@@ -177,6 +177,18 @@ jobs:
           python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/service.log"
           sha=$(awk '/receipt SHA256/ {print $NF}' "$out/service.log")
           python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S19.1 Chrome staff qualifications and access probe
+        id: people
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/people.exit"' EXIT
+          args=("$out/people" --case S19.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-people")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/people.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/people.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
       - name: Install admin dependencies for mounted App and DOM checks
         id: admin
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -251,6 +263,11 @@ jobs:
             ${{ runner.temp }}/ux5/service/service.json
             ${{ runner.temp }}/ux5/service/service-world.json
             ${{ runner.temp }}/ux5/service/service-*.png
+            ${{ runner.temp }}/ux5/people.log
+            ${{ runner.temp }}/ux5/people/receipt.json
+            ${{ runner.temp }}/ux5/people/people.json
+            ${{ runner.temp }}/ux5/people/people-world.json
+            ${{ runner.temp }}/ux5/people/people-*.png
   database-runtime-and-isolation:
     runs-on: ubuntu-latest
     services:

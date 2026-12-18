@@ -28,7 +28,9 @@ RECORDS = f"metrics/{METRIC}/records"
 IMAGES = ("gap", "summary", "drill", "restricted", "denied")
 
 
-def exercise(client, actors, width):
+def exercise(client, actors, world, width):
+    assert world is None  # S21.4 has no probe-specific server fixture.
+
     def get(actor, path, params=None):
         return client.get(path, headers={"Authorization": actors[actor]["authorization"]}, params=params)
 
@@ -123,7 +125,7 @@ def analytics_observations():
             assert people["tenant_id"] == context["tenant_id"]
             actors = {row["key"]: row for row in people["items"]}
             audits = list(store.audits(tenant))
-            checks = [exercise(client, actors, width) for width in receipt.WIDTHS]
+            checks = [exercise(client, actors, None, width) for width in receipt.WIDTHS]
             assert list(store.audits(tenant)) == audits
     return context, rows, dict(binding=context, entry=ENTRY, platform="linux", os_version="offline",
                                headed=False, checks=checks, result="PASS")
