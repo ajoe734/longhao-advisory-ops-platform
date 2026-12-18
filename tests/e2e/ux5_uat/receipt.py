@@ -36,6 +36,10 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def service_digest(exchange):
+    return digest(json.dumps(exchange, sort_keys=True, allow_nan=False).encode())
+
+
 def decode(raw):
     def unique(pairs):
         result = dict(pairs)
