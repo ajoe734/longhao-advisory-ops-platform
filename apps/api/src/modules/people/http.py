@@ -31,17 +31,23 @@ def people_router(service: PeopleService | None, auth: Callable[..., Principal])
 
     async def inputs(request: Request):
         # A receipt replay skips CAS, so require one strong version before dispatch.
-        versions = [value for name, value in request.headers.raw if name.lower() == b"if-match"]
+        headers = request.headers.raw
+        versions = [value for name, value in headers if name.lower() == b"if-match"]
         if not versions:
             raise PlatformError(428, "PEOPLE_VERSION_REQUIRED", "此操作需要 If-Match。")
         match = ETAG.fullmatch(versions[0]) if len(versions) == 1 else None
         if match is None:
             raise invalid("If-Match 須提供唯一的整數版本 ETag")
+        keys = [value for name, value in headers if name.lower() == b"idempotency-key"]
+        if len(keys) > 1:
+            raise invalid("Idempotency-Key 格式不符")
+        # Keep missing and single keys on the existing service validation path.
+        key = keys[0].decode("latin-1") if keys else ""
         try:
             body = await request.json()
         except ValueError as exc:
             raise invalid("請提供 JSON 命令") from exc
-        return body, int(match[1]), request.headers.get("idempotency-key", "")
+        return body, int(match[1]), key
 
     @router.get("/staff", operation_id="list_people_staff")
     def list_staff(principal: Principal = Depends(auth)):
