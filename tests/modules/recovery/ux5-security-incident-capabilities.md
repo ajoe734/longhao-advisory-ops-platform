@@ -93,6 +93,18 @@ node --test --test-reporter=spec "$T"
 
 基線和 6d510edb 的建置均退出 0。A 的舊斷言通過代表 UI 當時只供查閱。B 沿用建置後 App 與原 TestClient，停用補欄。E 的第二組是未寫檔的定位實驗，保留原斷言，只切換測試輸入，不能抵銷原套件失敗。開發中另有一次快照比對複製了 TimeoutError，造成 1 敗 2 過。合成通知回執為不可變值，改以字典淺複製保留錯誤物件身分。bfa9bb9d 以 `-k 'authority_failure or projected_action or original_timeout'` 重跑 HTTP 三項皆過。此為測試修正，未列為產品反例。
 
+## 合約與文件檢查
+
+`9d4d0915ffa121dbecd80c8e6607f725aa1551ef` 僅在程式與測試 head 後新增本文。下列命令各退出 0。契約驗證包含 240 項操作、407 個 schema、64 項事件、447 個正例及 475 個反例。文件檢查包含 14 個模組、224 項驗收與 182 筆追蹤。公開庫定向檢查涵蓋 1,685 個檔案。
+
+```bash
+git diff --check 48efab84 HEAD
+git diff --exit-code 6d510edb HEAD -- apps/api/src/modules/recovery/security_incident.py tests/modules/recovery/test_ux5_security_incident{,_http}.py
+python3 scripts/validate_contracts.py
+python3 scripts/validate_docs.py
+python3 scripts/check_public_repository.py
+```
+
 ## 交付邊界
 
 未修改共用契約、正式路由掛載、事件登錄、RBAC、migration、前端產品碼或外部專案。沒有啟動服務、真實通知、正式核定或瀏覽器驗收。正式的政策、證明及授權來源、持久化與 RLS、跨來源交易一致性、實機畫面和營運驗收保留給母卡。
