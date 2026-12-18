@@ -16,7 +16,7 @@ type Original = Readonly<Command & {
   caseId: string; tenantId: string; customerId: string | null; version: number; etag: string;
   key: string; body: Readonly<Record<string, unknown>>;
 }>;
-type Pending = { phase: "sending" } | { phase: "unknown"; request: Original };
+type Pending = { phase: "sending" } | { phase: "unknown"; request: Original; refused?: number };
 type Snapshot = {
   observed?: Pending;
   caseRow: Awaited<ReturnType<typeof getCaseWithClosure>>;
@@ -36,6 +36,22 @@ type Session = {
 const sessions = new WeakMap<typeof fetch, Session>();
 let nextSession = 0;
 
+const ACTIONS = {
+  add_case_interaction: "附加互動", escalate_service_case: "交接原案件", assign_service_case: "指派承辦人",
+  record_service_fulfillment: "記錄實際履約", draft_service_response: "建立草稿",
+  approve_service_response_draft: "記錄覆核", send_service_response: "排程已核准回覆",
+};
+
+function workspaceFetch(fetcher: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const writing = init?.method === "POST";
+    const response = await fetcher(input, writing ? init : { ...init, cache: "no-store" });
+    // Both clients otherwise expose only the problem body's status, which a gateway can contradict.
+    if (writing && (response.status === 408 || response.status >= 500)) throw new Error("結果尚未確認");
+    return response;
+  };
+}
+
 function send(api: ServiceWorkspaceApi, request: Original) {
   const { caseId, etag, body, key } = request;
   switch (request.action) {
@@ -53,32 +69,46 @@ function replayBlock(pending: Pending, snapshot: Snapshot) {
   if (pending.phase !== "unknown" || snapshot.observed !== pending) return "請先重讀原案件，核對版本及操作權限。";
   const { request } = pending;
   const { caseRow, workflow } = snapshot;
-  const item = caseRow.value;
+  const item: ServiceWorkspaceCase = caseRow.value;
   if (item.id !== request.caseId || item.tenant_id !== request.tenantId || item.customer_id !== request.customerId)
     return "案件歸屬已變更，請洽主管核對原案，勿重送。";
   if (caseRow.etag !== request.etag)
     return `原案 v${request.version}，目前 v${item.version}。請核對案件歷程及原筆紀錄，勿重送。`;
   if (request.action === "approve_service_response_draft") {
     const row = workflow.items.find(entry => entry.id === request.draftId);
-    const draft = row && "draft" in row && row.draft;
-    if (!draft || draft.case_id !== request.caseId || draft.tenant_id !== request.tenantId
+    const draft = row && "record_type" in row && row.record_type === "draft" && row.draft;
+    if (!draft || draft.id !== request.draftId || draft.case_id !== request.caseId || draft.tenant_id !== request.tenantId
         || draft.version !== request.draftVersion || draft.text !== request.text
         || !draft.allowed_actions.includes(request.action))
       return "無法確認原草稿版本或覆核權限，請核對原草稿與覆核紀錄，勿重送。";
   } else if (!item.allowed_actions.includes(request.action)) {
     return "目前沒有原操作權限，請洽主管核對權限及原筆紀錄，勿重送。";
   }
+  if (item.category === "complaint" || item.category === "research_question") {
+    const target = request.body.assignee_id ?? request.body.target_actor_id;
+    if (target && !item.eligible_handlers?.some(handler => handler.actor_id === target))
+      return "原承辦人已不在合資格名單，請洽主管核對資格及交接紀錄，勿重送。";
+  }
   if (request.action === "send_service_response") {
     const row = workflow.items.find(entry => entry.id === request.body.approval_id);
-    const approval = row && "approval" in row && row.approval;
-    if (!approval || approval.tenant_id !== request.tenantId || approval.version !== request.approvalVersion
+    const approval = row && "record_type" in row && row.record_type === "approval" && row.approval;
+    if (!approval || approval.id !== request.body.approval_id || approval.tenant_id !== request.tenantId
+        || approval.version !== request.approvalVersion || approval.approval_mode !== request.body.approval_mode
+        || approval.template_version !== request.body.template_version
         || approval.decision !== "approve" || approval.draft_id !== request.body.draft_id
         || approval.draft_content_sha256 !== request.body.draft_content_sha256 || approval.valid_until !== request.body.valid_until)
       return "無法確認原核准紀錄，請核對原草稿與通路回執，勿重送。";
   }
-  if ((request.action === "approve_service_response_draft" || request.action === "send_service_response")
-      && !(Date.parse(String(request.body.valid_until)) > Date.now()))
-    return "原請求已逾有效期限，請核對覆核紀錄與回執，勿重送。";
+  if (request.action === "approve_service_response_draft" || request.action === "send_service_response") {
+    if (!(Date.parse(String(request.body.valid_until)) > Date.now()))
+      return "原請求已逾有效期限，請核對覆核紀錄與回執，勿重送。";
+    const publications = item.linked_publication_id ? [item.linked_publication_id] : [];
+    if (JSON.stringify(publications) !== JSON.stringify(request.body.publication_reference_ids))
+      return "案件引用已變更，請核對原發布版本與覆核紀錄，勿重送。";
+  }
+  if (pending.refused === 412) return "重送遭拒，原版本已失效。請洽主管核對案件歷程與原筆紀錄，勿重送。";
+  if (pending.refused === 401 || pending.refused === 403 || pending.refused === 404)
+    return "重送遭拒，請洽主管核對原筆紀錄與操作權限，勿重送。";
   return "";
 }
 
@@ -146,7 +176,8 @@ export function ServiceFulfillmentWorkbench(props: WorkbenchProps) {
 }
 
 function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session: Session }) {
-  const api = useMemo(() => new ServiceWorkspaceApi(fetcher), [fetcher]);
+  const transport = useMemo(() => workspaceFetch(fetcher), [fetcher]);
+  const api = useMemo(() => new ServiceWorkspaceApi(transport), [transport]);
   const contactPager = usePager();
   const workflowPager = usePager();
   const fulfillmentPager = usePager();
@@ -186,19 +217,20 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
     const observed = session.pending.get(caseId);
     setLoadError("");
     setSnapshot(null);
-    Promise.all([getCaseWithClosure(fetcher, caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
+    Promise.all([getCaseWithClosure(transport, caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
       .then(([caseRow, contacts, workflow, fulfillments]) => {
         if (active) setSnapshot({ observed, caseRow, contacts, workflow, fulfillments });
       }, (error: unknown) => { if (active) setLoadError(readable(error)); });
     return () => { active = false; };
     // The position objects are stable until their own timeline is changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, caseId, session, revision, ...positions]);
+  }, [api, transport, caseId, session, revision, ...positions]);
 
   if (loadError) return <p role="alert">{pending ? "原請求結果尚未確認，請確認查閱權限後重新整理。" : loadError} <button onClick={refresh}>重新整理</button></p>;
   if (!snapshot) return <p role="status">正在載入案件及證據…</p>;
   const { caseRow, contacts, workflow, fulfillments } = snapshot;
   const item: ServiceWorkspaceCase = caseRow.value;
+  const blocked = pending && replayBlock(pending, snapshot);
 
   async function execute(request: Original, retry: boolean) {
     try {
@@ -213,7 +245,9 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
           return;
         }
         // A refused retry alone cannot settle the original, possibly committed POST.
-        update({ phase: "unknown", request }, { error: "重送遭拒，請核對原筆紀錄與權限。", reload });
+        update({ phase: "unknown", request, refused: status }, {
+          error: reload ? undefined : "重送遭拒，請核對原筆紀錄與權限。", reload,
+        });
         return;
       }
       update({ phase: "unknown", request });
@@ -256,10 +290,11 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
     {result.error && <p role="alert">{result.error}</p>}
     {pending?.phase === "sending" && <p role="status">作業送出中，請勿重複送出。</p>}
     {pending?.phase === "unknown" && <aside role="alert">
-      <p>結果尚未確認。{replayBlock(pending, snapshot) || "版本及權限已核對，僅可沿用原請求重送。"}</p>
+      <p>{ACTIONS[pending.request.action]}（原案 v{pending.request.version}）結果尚未確認。
+        {blocked || "版本及權限已核對，僅可沿用原請求重送。"}</p>
       <div className="ux-service-actions">
         <button onClick={refresh}>重讀原案件</button>
-        {!replayBlock(pending, snapshot) && <button onClick={() => retry(pending, snapshot)}>重送原請求</button>}
+        {!blocked && <button onClick={() => retry(pending, snapshot)}>重送原請求</button>}
       </div>
     </aside>}
     <fieldset className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
