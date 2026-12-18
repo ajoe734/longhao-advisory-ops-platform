@@ -143,11 +143,12 @@ def test_workbench_get_projects_current_grants_without_prefetch(http):
     case.prove("verify", "passed")
     before = case.snapshot()
     view = http.read()
-    assert view["allowed_actions"] == ["assess", "contain", "investigation", "lookup", "preserve", "verify"]
+    actions = ["assess", "contain", "investigation", "lookup", "preserve", "verify"]
+    assert view["allowed_actions"] == actions
     assert view == {
         "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
         "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
-        "allowed_actions": view["allowed_actions"],
+        "allowed_actions": actions,
     }
     case.source.grants.clear()
     case.grant(case.owner, "view")
@@ -163,10 +164,12 @@ def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
     general = http.get("checker")
     assert general.status_code == 200
     assert set(general.json()) == {"version", "impact", "contained", "preserved", "approval",
-                                  "deadline", "repair", "notification", "complete"}
+                                  "deadline", "repair", "notification", "complete", "allowed_actions"}
+    assert general.json()["allowed_actions"] == ["approve"]
     denied = http.get("checker", "/investigation")
     assert denied.status_code == http.get("checker", notice).status_code == 403
     case.grant(case.checker, "notice")
+    assert http.read("checker") == {**general.json(), "allowed_actions": ["approve", "notice"]}
     package = http.get("checker", notice)
     facts = case.source.facts
     assert package.json() == {"content_sha256": facts.notices[0].content_sha256}

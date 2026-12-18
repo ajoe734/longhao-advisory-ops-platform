@@ -21,6 +21,7 @@ _FIELDS = {
     "assess": {"action", "digest"}, "contain": {"action"}, "preserve": {"action"},
     "approve": {"action", "digest"}, "verify": {"action"}, "lookup": {"action", "operation_id"},
 }
+_WORKBENCH_ACTIONS = sorted((*_FIELDS, "investigation", "notice"))
 _OUTCOMES = {
     "contain": ("contained",), "preserve": ("preserved",), "approve": ("approved",),
     "verify": ("passed", "failed"),
@@ -181,10 +182,19 @@ class SecurityIncidents:
         self._dispatch = str(uuid4())
         bus.register(HandlerSpec(COMMAND, AGGREGATE, "M14", frozenset({self._dispatch}), self._handle))
 
-    def _authorize(self, actor: Principal, uid: UUID, action: str) -> None:
+    def _allowed(self, actor: Principal, uid: UUID, action: str) -> bool:
         if (actor.enabled is not True or actor.actor_type != "human" or not actor.roles
                 or not all(isinstance(x, UUID) for x in (actor.actor_id, actor.tenant_id, uid))
-                or self.access is None or self.access.allowed(actor, uid, action) is not True):
+                or self.access is None):
+            return False
+        try:
+            return self.access.allowed(actor, uid, action) is True
+        except Exception:
+            # Never forward access-provider details or treat a failed check as a grant.
+            return False
+
+    def _authorize(self, actor: Principal, uid: UUID, action: str) -> None:
+        if not self._allowed(actor, uid, action):
             raise PlatformError(403, "INCIDENT_ACCESS_DENIED")
 
     def _facts(self, actor: Principal, uid: UUID, action: str) -> Impact:
@@ -318,12 +328,18 @@ class SecurityIncidents:
         revision = revisions[-1] if revisions else None
         approval = _last(revision, "approve") if revision and revision["digest"] == facts.digest else None
         live = approval and self._live(facts, revision, approval)
+        # Only the general view needs grants. Restricted reads keep their own authority.
+        grants = [name for name in _WORKBENCH_ACTIONS if self._allowed(actor, uid, name)] if action == "view" else None
         approved = self._recheck(actor, action, facts, revision if live else None)
+        summary = {"version": version, **_axes(facts, revision, approved)}
+        if grants is not None:
+            # Grants can be withdrawn without advancing the incident version.
+            summary["allowed_actions"] = [name for name in grants if self._allowed(actor, uid, name)]
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
         if (latest.version if latest else 0) != version:
             raise PlatformError(412, "STALE_AGGREGATE_VERSION")
-        return {"version": version, **_axes(facts, revision, approved)}, facts, revisions
+        return summary, facts, revisions
 
     def view(self, actor: Principal, uid: UUID) -> dict:
         summary, _, _ = self._read(actor, uid, "view")
