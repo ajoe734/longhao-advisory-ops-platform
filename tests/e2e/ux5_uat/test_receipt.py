@@ -195,15 +195,18 @@ def test_registry_and_negative_mode(monkeypatch):
     import sys
 
     rows = receipt.ledger(receipt.sources())
+    assert rows["S02.1"]["owner"] == "UX5-CATALOG"
     assert rows["S03.1"]["owner"] == "UX5-MATCH"
     assert rows["S09.1"]["owner"] == "UX5-MEMBER"
     assert rows["S20.1"]["owner"] == "UX5-AUDIT"
     assert rows["S21.4"]["owner"] == "UX5-KPI"
-    assert [p.test_id for p in receipt.probes(list(rows))] == [
-        "browser.mjs::workbench", "matching.mjs::matching", "member.mjs::member",
-        "audit.mjs::audit", "analytics.mjs::analytics",
-    ]
-    assert receipt.probes(["S09.2", *receipt.select(rows, ["UC-09-A"]), "S03.2", *receipt.select(rows, ["UC-03-A"]), "UX5-UC-20-A-N01", "S20.2", *receipt.select(rows, ["UC-21-H"])]) == []
+    active = receipt.probes(list(rows))
+    assert len({p.command for p in active}) == len(active) == len(receipt.PROBES)
+    assert {"browser.mjs::workbench", "catalog.mjs::catalog", "matching.mjs::matching",
+            "member.mjs::member", "audit.mjs::audit", "analytics.mjs::analytics"} <= {p.test_id for p in active}
+    unmapped = ["S02.2", "UC-02-A", "S09.2", "UC-09-A", "S03.2", "UC-03-A",
+                "UX5-UC-20-A-N01", "S20.2", "UC-21-H"]
+    assert receipt.probes(receipt.select(rows, unmapped)) == []
     head = receipt.git("rev-parse", "HEAD").decode().strip()
     args = ["run.py", "unused", "--product-sha", head, "--tool-sha", head, "--run-id", "negative"]
     for key in receipt.PROBES.keys() - {receipt.SCREEN}:

@@ -1,7 +1,7 @@
 """Source-bound UX5 coverage and offline verification. No product acceptance authority."""
 import argparse
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import json
 from pathlib import Path
@@ -757,8 +757,153 @@ def member_evidence(folder, context, trace, code, evidence):
     return None
 
 
+CATALOG_REFS = {"legal_entity": "法人", "pool": "Pool", "agent": "Agent", "portfolio": "模型",
+                "risk_snapshot": "風險快照", "performance_snapshot": "績效快照"}
+CATALOG_OPERATOR = "990b3073-6cc1-577a-8540-852be56e0fc4"
+CATALOG_SALES = "3c4e11d4-71ff-5c5f-be11-d4133354d779"
+
+
+def catalog_originals(world):
+    """Recompute M05's canonical source digest and reconcile the two signed intake receipts."""
+    facts = dict(records=2, reviews=0, commands=["ingest_portfolio_catalog_snapshot"] * 2,
+                 events=["portfolio.catalog_snapshot_received"] * 2, audits=["catalog.ingest_snapshot"] * 2)
+    require(world["unchanged"] is True and same(world["before"], facts) and same(world["after"], facts),
+            "catalog business state changed")
+    rows, identifiers = [], set()
+    for original, (version, name) in zip(world["originals"], ((4, "合成平衡模型"), (7, "合成成長模型")), strict=True):
+        source, body = original["source"], original["body"]
+        for key in (source["external_event_id"], body["id"]):
+            require(isinstance(key, str) and str(UUID(key)) == key and key not in identifiers, "invalid catalog original")
+            identifiers.add(key)
+        sha = digest(json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+        refs = {kind: dict(kind=kind, system="pantheon", external_id=f"synthetic-{kind}-{version}",
+                           version=f"ref-v{version}") for kind in CATALOG_REFS}
+        require(same({kind: source[kind]["source_ref"] for kind in refs}, refs)
+                and same(source["external_version"], version)
+                and source["pool"]["capital_owner"] == "pantheon_investment_company"
+                and source["pool"]["member_assets_included"] is False and source["portfolio"]["portfolio_kind"] == "model"
+                and source["portfolio"]["display_name"] == name
+                and all(source[k]["external_id"] == refs[k]["external_id"] for k in ("portfolio", "pool", "agent"))
+                and same(source["client_description"], dict(version=f"description-v{version + 10}",
+                         risk_disclosure_version=f"risk-v{version + 20}", text=f"{name}。會員自行決定是否採納。")),
+                "wrong catalog source")
+        description = source["client_description"]
+        expected = dict(id=body["id"], tenant_id=TENANT, version=1, created_at=body["created_at"],
+                        updated_at=body["updated_at"], listing_state="pending_product", integrity_codes=[],
+                        published_listing_version=None, reviews=[], allowed_actions=[], snapshot_version=version,
+                        source_snapshot_sha256=sha, source_refs=refs, portfolio_name=name,
+                        portfolio_ref=source["portfolio"]["external_id"], pool_ref=source["pool"]["external_id"],
+                        pool_legal_entity_name=source["legal_entity"]["legal_name"], agent_ref=source["agent"]["external_id"],
+                        strategy_category=source["portfolio"]["strategy_category"], market=source["portfolio"]["market"],
+                        risk_level=source["risk_snapshot"]["risk_level"], risk_as_of=source["risk_snapshot"]["as_of"],
+                        source_occurred_at=datetime.fromisoformat(source["source_occurred_at"]).isoformat(
+                            timespec="microseconds").replace("+00:00", "Z"),
+                        description_version=description["version"], client_description=description["text"],
+                        risk_disclosure_version=description["risk_disclosure_version"],
+                        **{"performance_" + k: source["performance_snapshot"][k] for k in
+                           ("as_of", "period_start", "period_end", "return_bps", "verified")})
+        require(same(original, dict(body=expected, status=202, etag='"1"')), "different catalog intake")
+        rows.append(dict(body, allowed_actions=["product_verified", "request_changes", "pause"]))
+    return rows[::-1]  # list_staff orders these two model identifiers descending.
+
+
+def catalog_fields(row):
+    fields = {"模型": f'{row["portfolio_name"]}（{row["portfolio_ref"]}）', "法人": row["pool_legal_entity_name"],
+              "Pool": row["pool_ref"], "Agent": row["agent_ref"], "策略類別": row["strategy_category"],
+              "市場": row["market"], "上架狀態": "待產品核對", "目前版本": "v1", "已發布上架版本": "目前未上架",
+              "來源快照版本": f'v{row["snapshot_version"]}', "來源快照 SHA-256": row["source_snapshot_sha256"],
+              "說明版本": row["description_version"], "風險揭露版本": row["risk_disclosure_version"],
+              "風險等級": {"moderate": "中", "high": "高"}[row["risk_level"]]}
+    for kind, label in CATALOG_REFS.items():
+        ref = row["source_refs"][kind]
+        fields[label + "來源引用"] = f'pantheon／{kind}／{ref["external_id"]}／版本 {ref["version"]}'
+    return fields
+
+
+def catalog_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "catalog-world.json")
+    evidence["catalog-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed catalog world")
+    failure = screen_evidence(folder, trace, code, evidence, "catalog",
+                              {"list", "initial", "switch", "refresh", "reload", "denied"})
+    if failure:
+        return failure
+    rows = catalog_originals(world)
+    models = [dict(model=r["portfolio_name"] + " · ".join([r["strategy_category"], r["market"], r["portfolio_ref"]]),
+                   versions=f'v{r["snapshot_version"]}／目前未上架') for r in rows]
+    base = "/api/v1/catalog/portfolios"
+    correlations = set()
+    audits = iter(world["audits"])
+    instant = datetime.fromisoformat
+    previous = max(instant(r["updated_at"]) for r in rows)
+    for check in trace["checks"]:
+        require(same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "unexpected catalog effects")
+        start = instant(check["started"])
+        # Browser timestamps have millisecond precision, M05 records microseconds.
+        end = instant(check["finished"]) + timedelta(milliseconds=1)
+        require(previous <= start < end, "invalid catalog interval")
+        require(isinstance(check["steps"], list) and len(check["steps"]) == 17, "missing catalog assertions")
+        steps = iter(check["steps"])
+
+        def take():
+            step = next(steps, None)
+            require(isinstance(step, dict), "missing catalog assertion")
+            return step
+
+        def exchange(actual, path, body, etag=None, denied=False):
+            correlation = actual["correlation"]
+            require(isinstance(correlation, str) and str(UUID(correlation)) == correlation
+                    and correlation not in correlations, "replayed catalog HTTP")
+            correlations.add(correlation)
+            actor, actor_id = ("sales", CATALOG_SALES) if denied else ("product-operator", CATALOG_OPERATOR)
+            require(same(actual, dict(actor=actor, actor_id=actor_id, method="GET", path=path, etag=etag,
+                                      status=403 if denied else 200, body=body, correlation=correlation)),
+                    "wrong catalog HTTP original")
+
+        for phase, index in (("initial", 0), ("switch", 1), ("refresh", 1), ("reload", 0)):
+            if phase != "switch":
+                # Keep the server's as_of for each real list GET. A switch uses the prior list.
+                listing = take()
+                at = listing["body"]["as_of"]
+                require(max(start, previous) <= instant(at) < end and instant(at) > previous, "stale catalog list")
+                previous = instant(at)
+                exchange(listing, base, dict(items=rows, as_of=at, total_estimate=2, next_cursor=None))
+                require(same(take(), dict(phase=phase, entry=trace["entry"], models=models,
+                                          pressed=["false", "false"], cleared=True)), "stale catalog selection")
+            row = rows[index]
+            exchange(take(), base + "/" + row["id"], row, '"1"')
+            require(same(take(), dict(phase=phase, fields=catalog_fields(row), description=row["client_description"],
+                                      pressed=["false", "true"] if index else ["true", "false"])),
+                    "wrong catalog display")
+
+        for path, operation in ((base, "list"), (base + "/" + rows[0]["id"], "get")):
+            refusal = take()
+            cid = refusal["body"]["correlation_id"]
+            require(isinstance(cid, str) and str(UUID(cid)) == cid, "invalid catalog problem")
+            problem = dict(type="https://problems.example.invalid/catalog/forbidden", title="Forbidden",
+                           detail="principal is not allowed to access the portfolio catalogue", code="forbidden",
+                           instance="urn:longhao:correlation:" + cid, correlation_id=cid, status=403,
+                           retryable=False, field_errors=[], current_version=None)
+            exchange(refusal, path, problem, denied=True)
+            if operation == "list":
+                message = "沒有此型錄工作區權限。 追蹤碼：" + cid
+            audit = next(audits, None)
+            require(audit and previous <= instant(audit["at"]) < end and same(audit, dict(
+                tenant=TENANT, actor=CATALOG_SALES, action=f"catalog.{operation}_portfolio_catalog",
+                result="denied", record=None, reason="forbidden", at=audit["at"])), "missing catalog denial audit")
+            previous = instant(audit["at"])
+        require(same(take(), dict(cleared=True, message=message)) and not list(steps), "catalog not cleared")
+        previous = instant(check["finished"])
+    require(not list(audits), "unexpected catalog audit")
+    return None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
+    "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
+                   "catalog_source_read", catalog_evidence, same_revision=True, world=True),
     "S03.1": Probe("matching.mjs", "matching", "/admin/?as=suitability-reviewer#/suitability/assessments/:id",
                    "matching_evaluation_reasons", matching_evidence, same_revision=True, world=True),
     "S09.1": Probe("member.mjs", "member", "/admin/?as=member-b#/entitlements",
