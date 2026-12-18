@@ -162,9 +162,9 @@ function noDraftVisible() {
   assert.ok(!text().includes(source) && !text().includes(advisor));
 }
 
-function checkBind(ui, version) {
-  assert.equal(ui.posts.length, 1);
-  const post = ui.posts[0];
+function checkBind(ui, version, count = 1) {
+  assert.equal(ui.posts.length, count);
+  const post = ui.posts.at(-1);
   assert.equal(post.url, base + "/" + contract + "/portfolio");
   assert.equal(post.match, '"' + version + '"');
   assert.ok(post.key);
@@ -291,8 +291,8 @@ test("412 preserves the rejected input for comparison but never reuses its versi
   checkBind(ui, 2);
   ui.post = () => success(ui, 4);
   await click(save);
+  checkBind(ui, 3, 2);
   assert.notEqual(ui.posts[0].key, ui.posts[1].key);
-  checkBind({ posts: ui.posts.slice(1) }, 3);
 });
 
 for (const result of ["no bind action", 403, 404, "wrong contract"]) {
@@ -340,6 +340,22 @@ test("401 clears this login's unsent drafts across contracts, even after fresh r
   assert.equal(ui.posts.length, 0);
 });
 
+test("the same workspace version still needs fresh permission before showing the draft", async t => {
+  const ui = await mount(t);
+  await click(contract);
+  await edit();
+  await click(back);
+  ui.detail = () => Response.json({ ...ui.row, allowed_actions: [] });
+  await click(contract);
+  assert.match(text(), /工作區版本 2/);
+  noDraftVisible();
+  await click(back);
+  ui.detail = null;
+  await click(contract);
+  assert.deepEqual(values(), [source, advisor]);
+  assert.equal(ui.posts.length, 0);
+});
+
 test("a lost bind survives navigation and denied reads, only an explicit authorized replay recovers the receipt", async t => {
   const ui = await mount(t);
   await click(contract);
@@ -358,13 +374,13 @@ test("a lost bind survives navigation and denied reads, only an explicit authori
   await click("重讀資料");
   noDraftVisible();
   ui.detail = null;
-  ui.row = bound(3);
+  const receipt = success(ui, 3);
   await click("重讀資料");
   await click("比較差異");
   assert.equal(button(reapply), undefined);
   assert.equal(button(save), undefined);
   checkBind(ui, 2);
-  ui.post = () => success(ui, 3);
+  ui.post = () => receipt;
   await click(retry);
   assert.deepEqual(ui.posts, [ui.posts[0], ui.posts[0]]);
   assert.match(text(), /已於版本 3 生效/);

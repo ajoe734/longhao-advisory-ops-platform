@@ -153,6 +153,7 @@ function contractOfSlotKey(key: string): string {
 type Settlement = { command: Mutation; outcome: Extract<Outcome, { kind: "ok" } | { kind: "conflict" }> };
 
 type SourceDraft = { version: number; source: string; advisor: string };
+type SourceEditor = { draft?: SourceDraft; edit: (next: SourceDraft) => void };
 type Verification = { attemptedFloor: number; current?: Pick<Workspace, "version" | "authorization"> };
 type SessionState = {
   sourceDraftByContract: Record<string, SourceDraft>;
@@ -271,8 +272,6 @@ class ContractSession {
       this.invalidateChecks([id], true);
     }
     if (outcome.kind === "ok" && isWithdrawal(command)) this.invalidateChecks([id]);
-    // Only the bind receipt settles this draft, even if the form has unmounted.
-    if (outcome.kind === "ok" && command.path === "/portfolio") this.setSourceDraft(id);
     const state = this.state;
     const busyBySlot = { ...state.busyBySlot };
     delete busyBySlot[key];
@@ -290,9 +289,12 @@ class ContractSession {
     }
     const pendingBySlot = { ...state.pendingBySlot };
     delete pendingBySlot[key];
+    // Retire the draft with its bind receipt, even if the form has unmounted.
+    const sourceDraftByContract = { ...state.sourceDraftByContract };
+    if (outcome.kind === "ok" && command.path === "/portfolio") delete sourceDraftByContract[id];
     const stale = outcome.kind === "ok" || outcome.status === 412;
     this.patch({
-      busyBySlot, pendingBySlot,
+      busyBySlot, pendingBySlot, sourceDraftByContract,
       settlementBySlot: { ...state.settlementBySlot, [key]: { command, outcome } },
       staleByContract: stale ? { ...state.staleByContract, [id]: Math.max(state.staleByContract[id] ?? -1, command.version) } : state.staleByContract,
       observedByContract: outcome.kind === "ok"
@@ -593,7 +595,7 @@ function CommandResults({ api, session, state, contract, execute, visibleRows, c
           {state.busyBySlot[key] ? <p role="status">{label} · 送出中，請稍候…</p> : <>
             <p role="alert">{label} · {!contract && isWithdrawal(command) ? "尚無法確認撤回結果，可重送原請求。" : UNKNOWN_RESULT_TEXT}</p>
             {command.path === "/portfolio" && !canBind
-              ? <p>請先開啟契約並核對來源綁定權限。</p>
+              ? <p>{contract ? "請重讀資料以核對來源綁定權限。" : "請先開啟契約並核對來源綁定權限。"}</p>
               : <button aria-label={`重送原請求 · ${label}`} onClick={() => execute ? execute(command) : void session.run(api, id, command)}>重送原請求</button>}
           </>}
         </li>;
@@ -657,11 +659,7 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
     {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}
-      sourceForm={canBind && <SourceBindingForm data={view.data} draft={draft} disabled={pending}
-        edit={next => session.setSourceDraft(contract, next)}
-        submit={body => void execute({
-          path: "/portfolio", body, version: view.data.version, key: idempotencyKey("member_workspace"),
-        })} />}
+      sourceEditor={canBind ? { draft, edit: next => session.setSourceDraft(contract, next) } : undefined}
       stale={locked || uncertain}
       reportingPending={reportingUnverified(state, contract, view.data.version, view.data.authorization?.scopes ?? [])}
       disabled={pending || locked}
@@ -672,8 +670,8 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
   </div>;
 }
 
-function SourceBindingForm({ data, draft, disabled, edit, submit }: {
-  data: Workspace; draft?: SourceDraft; disabled: boolean; edit: (next: SourceDraft) => void; submit: (body: object) => void;
+function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor & {
+  data: Workspace; disabled: boolean; submit: (body: object) => void;
 }) {
   if (draft && draft.version !== data.version) {
     return <StatePanel kind="changed" viewed={String(draft.version)} current={String(data.version)}
@@ -687,8 +685,7 @@ function SourceBindingForm({ data, draft, disabled, edit, submit }: {
     />;
   }
   const { version } = data;
-  const source = draft?.source ?? "";
-  const advisor = draft?.advisor ?? data.portfolio?.advisor_id ?? "";
+  const { source, advisor } = draft ?? { source: "", advisor: data.portfolio?.advisor_id ?? "" };
   const canSubmit = !disabled && !!source.trim() && !!advisor.trim();
   return <form className="lookup" onSubmit={event => {
     event.preventDefault();
@@ -700,8 +697,8 @@ function SourceBindingForm({ data, draft, disabled, edit, submit }: {
   </form>;
 }
 
-function WorkspaceContent({ data, sourceForm, stale, reportingPending, disabled, submit }: {
-  sourceForm: React.ReactNode;
+function WorkspaceContent({ data, sourceEditor, stale, reportingPending, disabled, submit }: {
+  sourceEditor?: SourceEditor;
   data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
@@ -758,7 +755,8 @@ function WorkspaceContent({ data, sourceForm, stale, reportingPending, disabled,
           {row.bound_at}・{row.source_ref}・{row.agent_ref}・Profile {row.profile_version}
         </li>)}</ul>
       </details>}
-      {sourceForm}
+      {sourceEditor && <SourceBindingForm {...sourceEditor} data={data} disabled={disabled}
+        submit={body => submit("/portfolio", body)} />}
     </section>
     <section className="panel member-workspace">
       <h3>專屬決策與採納回報</h3>
