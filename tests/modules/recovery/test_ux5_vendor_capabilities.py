@@ -24,6 +24,42 @@ def test_initial_http_actions(http):
     assert view == http.case.view()
 
 
+def test_eligibility_does_not_probe_command_access(http, monkeypatch):
+    target = http.approve()
+    provider = http.case.provider
+    allowed = provider.allowed
+
+    def eligible_only(actor, uid, action):
+        assert action == "eligible"
+        return allowed(actor, uid, action)
+
+    monkeypatch.setattr(provider, "allowed", eligible_only)
+    assert http.read(target) is True
+
+
+def test_reassessment_withdrawn_during_read_cannot_offer_duplicate_submit(http, monkeypatch):
+    http.submit()
+    provider = http.case.provider
+    prior = provider.terms
+    provider.evaluate()
+    actions(http, "review_required", "submit")
+    scope = provider.scope
+    reads = 0
+
+    def withdraw(*args):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            provider.terms = prior
+        return scope(*args)
+
+    monkeypatch.setattr(provider, "scope", withdraw)
+    view = actions(http, "review_required")
+    assert reads >= 2
+    http.reject({"action": "submit", "scope_digest": view["scope_digest"]}, 409, "VENDOR_ALREADY_SUBMITTED")
+    actions(http, "review", "approve", who="checker")
+
+
 def test_missing_terms_then_independent_review_and_drift(http):
     case = http.case
     case.provider.evaluate(incident=None)

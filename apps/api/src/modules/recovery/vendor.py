@@ -72,7 +72,8 @@ def _validate_submission(revisions: list, material: dict, assessment: dict | Non
     if revisions:
         prior = revisions[-1]
         previous = prior["scope"]
-        if material["version"] < previous["version"] or (material["version"] == previous["version"] and material != previous):
+        version = material["version"]
+        if version < previous["version"] or (version == previous["version"] and material != previous):
             raise PlatformError(412, "VENDOR_SCOPE_VERSION_CONFLICT")
         if material == previous and assessment == prior["assessment"]:
             raise PlatformError(409, "VENDOR_ALREADY_SUBMITTED")
@@ -318,6 +319,10 @@ class VendorGovernance:
         actions = self._allowed_actions(actor, scope, state, status) if action == "view" else []
         if self._scope(actor, uid, action) != scope:
             raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
+        # An unchanged scope and aggregate version do not cover grant withdrawal
+        # or a replacement assessment. Recheck only an already offered command.
+        if actions:
+            actions = self._allowed_actions(actor, scope, state, status)
         if status in ("pending", "review", "approved") and self._terms(scope) != state["revisions"][-1]["assessment"]:
             status = "review_required"
             actions = []
