@@ -1,0 +1,497 @@
+"""S14.2 socket-free M13 reads. Offline images and display examples confer no UAT credit."""
+from collections import Counter
+from contextlib import contextmanager
+from copy import deepcopy
+from datetime import UTC, datetime
+from functools import cache
+import json
+import os
+import socket
+import subprocess
+import sys
+from unittest.mock import patch
+
+import pytest
+
+import receipt
+import run
+from test_receipt import png, validate, write_json
+
+SCREEN = "S14.2"
+ENTRY = "/admin/?as=service-agent#/support"
+BASE = "/api/v1/service-cases"
+QUEUE = BASE + "?limit=25&queue=support"
+IMAGES = ("queue", "initial", "switch", "reload", "denied")
+COMMANDS = dict.fromkeys((*receipt.SETUP, "service"), 0)
+image = cache(png)
+
+
+@contextmanager
+def offline():
+    with pytest.MonkeyPatch.context() as env, patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        env.chdir(receipt.ROOT)
+        env.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+        env.syspath_prepend(str(receipt.ROOT))
+        yield
+
+
+def test_seed_and_authenticated_reads():
+    from fastapi.testclient import TestClient
+
+    with offline():
+        from qa import test_ux_v4_service as qa
+
+        world = run.ServiceWorld(*run.seeded_workbench())
+        with TestClient(world) as client:
+            listing = client.get(QUEUE, headers=qa.auth(qa.AGENT))
+            assert listing.status_code == 200
+            assert [row["version"] for row in world.cases] == [2, 3]
+            for row in world.cases:
+                assert row in listing.json()["items"]
+                path = BASE + "/" + row["id"]
+                current = client.get(path, headers=qa.auth(qa.AGENT))
+                assert current.status_code == 200 and current.json() == row
+                assert current.headers["etag"] == f'"{row["version"]}"'
+                refused = client.get(path, headers=qa.auth("sales"))
+                assert refused.status_code == 403 and refused.json()["code"] == "forbidden"
+        result = world.evidence({})
+        assert result["unchanged"] and result["before"] == result["after"]
+        assert len(result["http"]) == 5 and len(result["audits"]) == 3
+
+
+def exercise(client, actors, world, width):
+    """Real GETs through the workbench ASGI app. The display fields below are format inputs only."""
+    def get(actor, path):
+        return client.get(path, headers={"Authorization": actors[actor]["authorization"]})
+
+    def counters():
+        status = get("platform-admin", "/internal/platform/world").json()
+        assert status["tenant_id"] == receipt.TENANT
+        return dict(outbox=len(get("platform-admin", "/internal/platform/outbox").json()["items"]),
+                    relayed_events=status["relayed_events"], pending_retries=len(status["pending_retries"]),
+                    assets=len(status["assets"]))
+
+    def read(path, actor):
+        response = get(actor, path)
+        body = response.json()
+        assert response.status_code == (403 if actor == "sales" else 200)
+        if actor == "sales":
+            assert body["code"] == "forbidden"
+            for row in world.cases:
+                assert row["id"] not in response.text and row["subject"] not in response.text
+        return dict(actor=actor, actor_id=actors[actor]["actor_id"], method=response.request.method,
+                    path=response.request.url.raw_path.decode(), status=response.status_code, body=body,
+                    etag=response.headers.get("etag"), block=response.headers.get("x-service-closure-block"),
+                    correlation=response.headers["x-correlation-id"])
+
+    steps = []
+
+    def visit(phase, row, tab, message=None):
+        actor = "sales" if message else "service-agent"
+        entry = ENTRY
+        if tab == "queue":
+            http = dict(queue=read(QUEUE, actor))
+            if not message:
+                assert row in http["queue"]["body"]["items"]
+        else:
+            entry += "/" + row["id"]
+            route = BASE + "/" + row["id"]
+            limit = 25 if tab == "work" else 50
+            http = dict(detail=read(route, actor),
+                        interactions=read(f"{route}/interactions?limit={limit}", actor),
+                        responses=read(f"{route}/responses?limit={limit}", actor))
+            if tab == "work":
+                http["fulfillments"] = read(route + "/fulfillments?limit=25", actor)
+            if not message:
+                assert http["detail"]["body"] == row
+                assert http["detail"]["etag"] == f'"{row["version"]}"'
+                assert http["detail"]["block"] == "notice_required"
+                assert "resolve_service_case" not in row["allowed_actions"]
+        fields = dict(cleared=True, message=message) if message else receipt.service_fields(row, tab, http)
+        steps.append(dict(phase=phase, entry=entry, http=http, **fields))
+
+    before = counters()
+    started = datetime.now(UTC).isoformat()
+    initial, other = world.cases
+    for phase, row in (("initial", initial), ("switch", other), ("reload", other)):
+        if phase != "reload":
+            visit("queue-" + phase, row, "queue")
+        visit("work-" + phase, row, "work")
+        visit(phase, row, "history")
+    visit("denied-work", other, "work", "actor cannot read this service workspace")
+    visit("denied", other, "history", "此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。")
+    visit("denied-queue", None, "queue", "此佇列不在你的授權範圍。")
+    after = counters()
+    assert before == after
+    return dict(width=width, height=900, locale="zh-TW", timezone="Asia/Taipei", brand="Google Chrome",
+                version="150.0.0.1", steps=steps, before=before, after=after, started=started,
+                finished=datetime.now(UTC).isoformat(), result="PASS", write_requests=0, external_requests=0,
+                screenshots={s: receipt.digest(image(width, i)) for i, s in enumerate(IMAGES)})
+
+
+@pytest.fixture(scope="module")
+def observations(tmp_path_factory):
+    from fastapi.testclient import TestClient
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    context, rows = receipt.binding(head, head, "offline", "chrome", False)
+    context["selected"] = [SCREEN]
+    directory = tmp_path_factory.mktemp("service")
+    write_json(directory / "service-binding.json", context)
+    with offline():
+        app, worlds = run.build_worlds(directory)
+        assert worlds.keys() == {"service"}
+        world = worlds["service"]
+        with TestClient(app) as client:
+            actors = {a["key"]: a for a in client.get("/internal/platform/dev-identities").json()["items"]}
+            bootstrap = {path: client.get(path).json() for path in ("/health/ready", "/internal/platform/dev-identities")}
+            # Replay only the two synthetic roles, using persona keys as in-process markers.
+            bootstrap["/internal/platform/dev-identities"]["items"] = [
+                dict(actors[k], authorization=k) for k in ("service-agent", "sales")]
+            assert actors["service-agent"]["roles"] == ["service_agent"]
+            assert actors["sales"]["roles"] == ["sales"] and actors["sales"]["actor_type"] == "human"
+            checks = [exercise(client, actors, world, w) for w in receipt.WIDTHS]
+        originals = world.evidence(context)
+        trace = dict(binding=context, entry=ENTRY, platform="linux", os_version="offline",
+                     headed=False, checks=checks, result="PASS")
+        serialized = json.dumps([originals, trace])
+        assert all(a["authorization"] not in serialized for a in actors.values())
+    return context, rows, trace, originals, bootstrap
+
+
+def artifacts(folder, trace, world=None):
+    write_json(folder / "service.json", trace)
+    if world is not None:
+        write_json(folder / "service-world.json", world)
+    for check in trace["checks"]:
+        for i, state in enumerate(check["screenshots"]):
+            (folder / f"service-{state}-{check['width']}.png").write_bytes(image(check["width"], i))
+
+
+def test_service_originals_and_browser_assertions(tmp_path, observations):
+    context, rows, trace, world, _ = observations
+    assert world["unchanged"] and world["fixture"] == world["before"] == world["after"]
+    assert len(world["http"]) == 31 * len(receipt.WIDTHS)
+    counts = Counter(a["action"] for a in world["audits"])
+    assert counts == {"m13.list_service_cases": 6, "m13.get_service_case": 18, "m13.list_case_interactions": 18,
+                      "m13.list_case_responses": 18, "m13.list_service_fulfillments": 9}
+    artifacts(tmp_path, trace, world)
+    report = receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+    assert validate(tmp_path, context, rows, [SCREEN], report)["result"] == "PARTIAL"
+    assert report["totals"] == dict(PASS=1, FAIL=0, BLOCKED=0, NOT_RUN=354)
+    module = (receipt.HERE / "service.mjs").as_uri()
+    script = f'''import {{ assertService }} from "{module}";
+        import {{ readFileSync }} from "node:fs";
+        import assert from "node:assert/strict";
+        const steps = JSON.parse(readFileSync(0, "utf8"));
+        for (const [list, work, history] of [[0, 1, 2], [3, 4, 5], [3, 6, 7]]) {{
+          const a = steps[work], b = steps[history];
+          const row = steps[list].http.queue.body.items.find(r => r.id === a.http.detail.body.id);
+          assertService(row, a, b);
+          assert.throws(() => assertService(row, a, {{ ...b, version: "案件版本 v0" }}));
+          assert.throws(() => assertService(row, a, {{ ...b, notes: [] }}));
+          assert.throws(() => assertService(row, a, {{ ...b, responses: [] }}));
+          assert.throws(() => assertService(row, a, {{ ...b, refs: [] }}));
+          b.http.detail.etag = '"0"';
+          assert.throws(() => assertService(row, a, b));
+        }}'''
+    subprocess.run(["node", "--input-type=module", "-e", script], check=True,
+                   input=json.dumps(trace["checks"][0]["steps"]).encode())
+
+
+@pytest.mark.parametrize("index", range(11))
+def test_missing_service_step(tmp_path, observations, index):
+    context, rows, original, world, _ = observations
+    trace = deepcopy(original)
+    trace["checks"][1]["steps"].pop(index)
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match="missing service assertion"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("fault", [
+    "product_sha", "tool_sha", "run_id", "world_binding", "entry", "selection", "wrong_width", "missing_width",
+    "missing_world", "missing_trace", "missing_png", "reuse_png", "stale_png", "missing_original", "server_time",
+    "wrong_digest", "missing_detail", "replay", "actor", "method", "etag", "wrong_case", "version", "fixture",
+    "queue", "route", "work_version", "history_version", "header", "contract", "notes", "dispatch",
+    "mixed_note", "mixed_response", "wrong_approval", "delivered", "allowed", "leak", "controls",
+    "write", "external", "outbox", "resolution", "interaction", "notification", "state", "audit", "skip",
+])
+def test_reject_service_evidence(tmp_path, observations, fault):
+    context, rows, original, source, _ = observations
+    trace, world = deepcopy((original, source))
+    check = trace["checks"][1]
+    steps = check["steps"]
+    detail = steps[2]["http"]["detail"]
+    dispatch = steps[5]["http"]["responses"]
+    denied = steps[9]["http"]["detail"]
+    # For semantic faults also recompute the server digest, so these cases
+    # exercise independent reconstruction even with matching file hashes.
+    if fault in {"product_sha", "tool_sha", "run_id"}:
+        trace["binding"][fault] = "b" * 40
+    elif fault == "world_binding":
+        world["binding"] = dict(context, run_id="other")
+    elif fault == "entry":
+        trace["entry"] = ENTRY + "/other"
+    elif fault == "selection":
+        trace["binding"]["selected"] = ["S00.1"]
+    elif fault == "wrong_width":
+        check["width"] = 1280
+    elif fault == "missing_width":
+        trace["checks"].pop()
+    elif fault == "missing_original":
+        world["http"].pop()
+    elif fault == "server_time":
+        world["http"][0]["at"] = check["finished"]
+    elif fault == "wrong_digest":
+        world["http"][0]["sha256"] = "0" * 64
+    elif fault == "missing_detail":
+        del steps[7]["http"]["detail"]
+    elif fault == "replay":
+        steps[7]["http"]["detail"] = steps[5]["http"]["detail"]
+    elif fault == "actor":
+        detail["actor_id"] = denied["actor_id"]
+    elif fault == "method":
+        detail["method"] = "POST"
+    elif fault == "etag":
+        detail["etag"] = '"1"'
+    elif fault == "wrong_case":
+        detail["body"] = steps[5]["http"]["detail"]["body"]
+    elif fault == "version":
+        detail["body"]["version"] += 1
+    elif fault == "fixture":
+        world["cases"][0]["version"] = 1
+    elif fault == "queue":
+        steps[0]["cells"][0] = steps[3]["cells"][0]
+    elif fault == "route":
+        steps[5]["entry"] = steps[2]["entry"]
+    elif fault == "work_version":
+        steps[1]["version"] = "案件版本 v1"
+    elif fault == "history_version":
+        steps[7]["version"] = "案件版本 v1"
+    elif fault == "header":
+        steps[7]["header"] = steps[2]["header"]
+    elif fault == "contract":
+        steps[5]["refs"] = steps[2]["refs"]
+    elif fault == "notes":
+        steps[7]["notes"] = steps[2]["notes"]
+    elif fault == "dispatch":
+        steps[5]["responses"][-1] = "送達狀態：delivered"
+    elif fault == "mixed_note":
+        steps[2]["http"]["interactions"]["body"]["items"][0]["case_id"] = world["cases"][1]["id"]
+    elif fault == "mixed_response":
+        dispatch["body"]["items"][-1]["response"]["case_id"] = world["cases"][0]["id"]
+    elif fault == "wrong_approval":
+        dispatch["body"]["items"][1]["approval"]["draft_id"] = world["cases"][0]["id"]
+    elif fault == "delivered":
+        dispatch["body"]["items"][-1]["response"]["state"] = "delivered"
+    elif fault == "allowed":
+        denied["status"] = 200
+    elif fault == "leak":
+        denied["body"]["case"] = world["cases"][1]
+    elif fault == "controls":
+        steps[2]["close_disabled"] = False
+    elif fault == "write":
+        check["write_requests"] = 1
+    elif fault == "external":
+        check["external_requests"] = 1
+    elif fault == "outbox":
+        check["after"]["outbox"] += 1
+    elif fault in ("resolution", "interaction", "notification"):
+        world["after"][{"resolution": "resolutions", "interaction": "interactions", "notification": "attempts"}[fault]] += 1
+    elif fault == "state":
+        world["unchanged"] = False
+    elif fault == "audit":
+        world["audits"].pop()
+    elif fault == "skip":
+        check["result"] = "SKIPPED"
+    else:
+        assert fault in ("missing_world", "missing_trace", "missing_png", "reuse_png", "stale_png")
+    by_id = {o["correlation"]: o for o in world["http"]}
+    for step in steps:
+        for item in step["http"].values():
+            by_id[item["correlation"]]["sha256"] = receipt.service_digest(item)
+    artifacts(tmp_path, trace, world)
+    if fault in ("missing_world", "missing_trace", "missing_png"):
+        name = {"missing_world": "service-world.json", "missing_trace": "service.json",
+                "missing_png": "service-reload-1440.png"}[fault]
+        (tmp_path / name).unlink()
+    if fault in ("reuse_png", "stale_png"):
+        (tmp_path / "service-reload-1440.png").write_bytes(image(1440, 1))
+        if fault == "reuse_png":
+            check["screenshots"]["reload"] = check["screenshots"]["initial"]
+            write_json(tmp_path / "service.json", trace)
+    with pytest.raises(ValueError):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
+def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
+    """Keep real CLI selection, runner and verifier. Stand in only for build, listener and browser."""
+    context, rows, original, world, _ = observations
+    head = context["tool_sha"]
+    folder = tmp_path / "output"
+    args = [str(folder), "--product-sha", head, "--tool-sha", head, "--run-id", "offline", "--case", SCREEN]
+    invoke = subprocess.run
+
+    @contextmanager
+    def fixture(repo, env, commands):
+        assert receipt.decode((repo / "service-binding.json").read_bytes()) == context
+        assert list(repo.glob('*-binding.json')) == [repo / 'service-binding.json']
+        yield "offline"
+        if outcome != "missing":
+            write_json(repo / "service-world.json", world)
+        commands["fixture"] = 0
+
+    def dispatch(command, **kwargs):
+        if command[0] != "node":
+            return invoke(command, **kwargs)
+        assert command == ["node", receipt.HERE / "service.mjs", "offline", folder]
+        assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=ENTRY, widths=receipt.WIDTHS)
+        trace = deepcopy(original)
+        if outcome == "failure":
+            trace["result"] = "FAIL"
+            trace["checks"][1].update(result="FAIL", stage="reload", failure="interaction",
+                                      screenshots={"failure": receipt.digest(image(1440, 0))})
+        artifacts(folder, trace)
+        return subprocess.CompletedProcess(command, int(outcome == "failure"))
+
+    monkeypatch.setattr(run, "prepare", lambda repo, ctx, log, env: log.update(dict.fromkeys(receipt.SETUP[:-1], 0)))
+    monkeypatch.setattr(run, "fixture", fixture)
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    monkeypatch.setattr(sys, "argv", ["run.py", *args])
+    code = {"partial": 0, "failure": 1, "missing": 2}[outcome]
+    assert run.main() == code
+    raw = receipt.artifact(folder, "receipt.json")
+    report = receipt.decode(raw)
+    row, = [case for case in report["cases"] if case["case_id"] == SCREEN]
+    assert row["result"] == ("PASS", "FAIL", "BLOCKED")[code]
+    assert row["executed"] == int(code < 2) and row["skipped"] == 0
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    assert report["totals"]["NOT_RUN"] == 354
+    assert row["test_id"] == "service.mjs::service" and row["entry"] == ENTRY
+    verify = [sys.executable, receipt.HERE / "receipt.py", *args, "--receipt-sha256", receipt.digest(raw)]
+    assert invoke(verify).returncode == code
+    if code == 1:
+        assert row["reason"] == "1440 reload interaction" and "service-failure-1440.png" in row["evidence"]
+    if code == 0:
+        assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS)
+        assert invoke([*verify, "--require-full"]).returncode == 2
+        for change in (dict(executed=0), dict(skipped=1), dict(evidence={})):
+            with pytest.raises(ValueError, match="receipt differs"):
+                validate(folder, context, rows, [SCREEN], dict(report, cases=[
+                    dict(case, **change) if case is row else case for case in report["cases"]
+                ]))
+        (folder / "receipt.json").write_bytes(raw)
+        (folder / "service-world.json").unlink()
+        assert invoke(verify).returncode == 2
+
+
+def test_mounted_service_app(observations):
+    """Replay the actual ASGI responses through the built App. No listener or browser."""
+    _, _, trace, _, bootstrap = observations
+    script = r"""
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { assertService } from "./tests/e2e/ux5_uat/service.mjs";
+const { entry, steps, bootstrap } = JSON.parse(readFileSync(0, "utf8"));
+const root = resolve("apps/admin");
+const require = createRequire(join(root, "package.json"));
+const { JSDOM } = require("jsdom");
+const { window } = new JSDOM("<div id='app'></div>", { url: "https://example.invalid" + entry });
+const { document } = window;
+Object.assign(globalThis, { window, document, IS_REACT_ACT_ENVIRONMENT: true });
+const { act, createElement } = require("react");
+const { createRoot } = require("react-dom/client");
+const { build } = require("vite");
+const output = await mkdtemp(join(root, ".service-app-"));
+const requests = steps.flatMap(s => Object.values(s.http));
+const errors = [];
+globalThis.fetch = async (path, init = {}) => {
+  if (Object.hasOwn(bootstrap, path)) return Response.json(bootstrap[path]);
+  const actor = new Headers(init.headers).get("authorization");
+  const item = requests.shift();
+  if (!item || path !== item.path || actor !== item.actor || (init.method ?? "GET") !== item.method) {
+    errors.push(path);
+    throw Error("unexpected request");
+  }
+  const headers = {};
+  if (item.etag) headers.ETag = item.etag;
+  if (item.block) headers["X-Service-Closure-Block"] = item.block;
+  return Response.json(item.body, { status: item.status, headers });
+};
+let app;
+try {
+  await build({ root, configFile: false, logLevel: "error", build: {
+    outDir: output, lib: { entry: "src/App.tsx", formats: ["es"], fileName: () => "app.js" },
+    rolldownOptions: { external: ["react", "react/jsx-runtime", "react-dom", "react-dom/client"] },
+  } });
+  const { App } = await import(pathToFileURL(join(output, "app.js")));
+  const mount = async () => {
+    if (app) await act(async () => app.unmount());
+    app = createRoot(document.querySelector("#app"));
+    await act(async () => app.render(createElement(App)));
+  };
+  const find = s => document.querySelector(".screen " + s);
+  const texts = (root, s) => [...root.querySelectorAll(s)].map(n => n.textContent);
+  const click = async node => {
+    assert.ok(node && !node.disabled);
+    await act(async () => { node.click(); await delay(10); });
+    assert.deepEqual(errors, []);
+  };
+  const button = name => [...document.querySelectorAll(".screen button")].find(n => n.textContent === name);
+  await mount();
+  for (const [list, work, history] of [[0, 1, 2], [3, 4, 5], [3, 6, 7]]) {
+    const row = steps[work].http.detail.body;
+    if (history === 7) await mount();
+    else {
+      if (list) await click(find('a[href="#/support"]'));
+      const rows = find(".m13-table tbody").rows;
+      const index = steps[list].http.queue.body.items.findIndex(r => r.id === row.id);
+      assert.deepEqual(texts(rows[index], "td"), steps[list].cells);
+      await click(rows[index].querySelector("button"));
+    }
+    assert.equal(window.location.hash, "#/support/" + row.id);
+    const version = () => find('[aria-label="結案與重開"] > p').textContent;
+    const view = { ...steps[work], header: texts(find("header"), ":scope > h2, :scope > p"), version: version() };
+    await click(button("案件歷程"));
+    const panel = find("#timeline").closest("main");
+    const lines = id => texts(panel.querySelector('[aria-labelledby="' + id + '"]'), ":scope > p, li > span, li > p");
+    const detail = { ...steps[history], header: texts(panel, "header > h1, header > h1 + p"), version: version(),
+      refs: texts(panel, '[aria-labelledby="contract-refs"] p'), notes: lines("timeline"),
+      responses: lines("response-timeline"), close_disabled: button("結案").matches(":disabled"),
+      reopen_disabled: button("重開案件").matches(":disabled") };
+    assertService(row, view, detail);
+    assert.deepEqual(view, steps[work]);
+    assert.deepEqual(detail, steps[history]);
+  }
+  const identity = document.querySelector(".identity select");
+  await act(async () => {
+    identity.value = "sales";
+    identity.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  assert.equal(find('[role="alert"]').firstChild.textContent.trim(), steps[8].message);
+  await click(button("案件歷程"));
+  assert.equal(find("main p").textContent, steps[9].message);
+  assert.equal(find(".m13-panel"), null);
+  await click(find('a[href="#/support"]'));
+  assert.equal(find("main p").textContent, steps[10].message);
+  assert.equal(find(".m13-table"), null);
+  assert.deepEqual(errors, []);
+  assert.equal(requests.length, 0);
+} finally {
+  if (app) await act(async () => app.unmount());
+  window.close();
+  await rm(output, { recursive: true, force: true });
+}
+"""
+    result = subprocess.run(["node", "--input-type=module", "-e", script], cwd=receipt.ROOT,
+                            input=json.dumps(dict(entry=ENTRY, steps=trace["checks"][0]["steps"], bootstrap=bootstrap)),
+                            capture_output=True, text=True, timeout=90)
+    assert result.returncode == 0, result.stderr[-1800:]

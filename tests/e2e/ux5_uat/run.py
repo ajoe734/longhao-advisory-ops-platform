@@ -366,6 +366,98 @@ class CatalogWorld:
                                                       at=a.recorded_at.isoformat()) for a in audits])
 
 
+class ServiceWorld:
+    """Observe the real M13 HTTP boundary without replacing requests or responses."""
+
+    def __init__(self, app, summary):
+        from datetime import UTC, datetime
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_seed import Seeder, iso
+        from longhao_platform.synthetic_world import existing_world
+        from qa import test_ux_v4_service as qa
+
+        self.app = app
+        self.state = app.state
+        runtime = app.state.runtime
+        world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT, "synthetic service fixture required")
+        customer, = (item for item in summary["customers"] if item["member"] == qa.MEMBER)
+        answered, = (item for item in summary["service_cases"] if item["stage"] == "responded")
+        with TestClient(app) as client:
+            seed = Seeder(client, world)
+            self.repository = seed.service("M13", "service").repository
+            opened = qa.open_case(seed, customer["customer_id"], "billing", contract_id=customer["contract_id"])
+            case_id = opened.body["id"]
+            note = seed.call(qa.AGENT, "POST", f"/service-cases/{case_id}/interactions", {
+                "channel": "web", "direction": "internal", "occurred_at": iso(datetime.now(UTC)),
+                "content_asset_id": seed.asset("Synthetic service note").asset_id, "summary": "核對合成契約期間",
+            }, etag=opened.etag)
+            self.cases = [qa.detail(seed, key).body for key in (case_id, answered["case_id"])]
+            self.source = dict(customer=customer["customer_id"], contract=customer["contract_id"],
+                               note=note.body["id"], draft=answered["draft_id"], response=answered["response_id"])
+            self.actors = {qa.auth(key)["Authorization"]: (key, seed.actor(key)) for key in (qa.AGENT, "sales")}
+        self.fixture = self.facts(self.repository.snapshot())
+        self.before = None
+        self.http = []
+
+    async def __call__(self, scope, receive, send):
+        from datetime import UTC, datetime
+        from starlette.datastructures import Headers
+
+        if scope["type"] != "http" or not scope["path"].startswith("/api/v1/service-cases"):
+            return await self.app(scope, receive, send)
+        actor = self.actors.get(Headers(scope=scope).get("authorization"))
+        # Readiness and identity load independently. An anonymous startup request
+        # cannot supply evidence for either of the two authenticated roles.
+        if not actor:
+            return await self.app(scope, receive, send)
+        # In --all, S00.1's work-items projection also audits M13 list reads.
+        # Start the service interval with the first direct App request.
+        if self.before is None:
+            self.before = self.repository.snapshot()
+        query = scope["query_string"].decode("ascii")
+        record = dict(actor=actor[0], actor_id=actor[1], method=scope["method"],
+                      path=scope["path"] + ("?" + query if query else ""))
+        body = bytearray()
+
+        async def observe(message):
+            if message["type"] == "http.response.start":
+                headers = Headers(raw=message["headers"])
+                record.update(status=message["status"], correlation=headers["x-correlation-id"],
+                              etag=headers.get("etag"), block=headers.get("x-service-closure-block"))
+            if message["type"] == "http.response.body":
+                body.extend(message["body"])
+                if not message.get("more_body"):
+                    record["body"] = receipt.decode(bytes(body))
+                    self.http.append(dict(at=datetime.now(UTC).isoformat(), correlation=record["correlation"],
+                                          sha256=receipt.service_digest(record)))
+            await send(message)
+
+        await self.app(scope, receive, observe)
+
+    @staticmethod
+    def facts(state):
+        from collections import Counter
+
+        return dict(commands=Counter(key[2] for key in state.idempotency), cases=len(state.cases),
+                    interactions=len(state.interactions), resolutions=len(state.case_resolutions),
+                    dispatches=len(state.response_dispatches), attempts=len(state.response_attempts),
+                    outbox=len(state.outbox))
+
+    def evidence(self, binding):
+        after = self.repository.snapshot()
+        if self.before is None:
+            return dict(binding=binding, fixture=self.fixture, http=[])
+        offset = len(self.before.audit_events)
+        unchanged = replace(after, audit_events=after.audit_events[:offset]) == self.before
+        return dict(binding=binding, cases=self.cases, source=self.source, http=self.http, fixture=self.fixture,
+                    before=self.facts(self.before), after=self.facts(after), unchanged=unchanged,
+                    audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
+                                 case=a.aggregate_id, version=a.aggregate_version)
+                            for a in after.audit_events[offset:]])
+
+
 def build_worlds(directory):
     from contextlib import ExitStack
     from unittest.mock import patch
@@ -378,7 +470,7 @@ def build_worlds(directory):
 
             repository = catalog.CatalogRepository()
             setup.enter_context(patch.object(catalog, "CatalogRepository", lambda: repository))
-        if names & {"matching", "member"}:
+        if names & {"matching", "member", "service"}:
             app, summary = seeded_workbench(matching="matching" in names, member="member" in names)
         else:
             app = build_fixture()
@@ -389,11 +481,15 @@ def build_worlds(directory):
         worlds["member"] = MemberWorld(app, summary)
     if "audit" in names:
         worlds["audit"] = AuditWorld(app, directory)
+    if "service" in names:
+        worlds["service"] = ServiceWorld(app, summary)
     if "matching" in names:
         # Finish setup commands first. Writes advance the synthetic refresh worker.
         matching = MatchingWorld((app, summary))
         matching.prepare(directory)
         worlds["matching"] = matching
+    if "service" in names:
+        app = worlds["service"]
     receipt.require(worlds.keys() == names, "missing probe fixture")
     return app, worlds
 
