@@ -2,7 +2,7 @@
 
 `UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。`UX5-UAT-DEV-3` 接回 UX5-UAT W01、W03 與 [UX5-AUDIT W01、W05](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4。`UX5-UAT-DEV-4` 接回 UX5-UAT W01、W03、PREP W01–W03 及 [UX5-KPI W01、W04](../../../project/ux-v5-workpackets/UX5-KPI.md) 的成本缺口、分層下鑽及授權檢查。
 
-`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S02.1 目錄來源、S03.1 適合度匹配、S09.1 會員專屬工作區、S14.2 同案查閱、S19.1 人員資格與權限、S20.1 母體與鎖樣、S21.4 經營分析等局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
+`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S02.1 目錄來源、S03.1 適合度匹配、S08.1 發布與逐會員回執、S09.1 會員專屬工作區、S14.2 同案查閱、S19.1 人員資格與權限、S20.1 母體與鎖樣、S21.4 經營分析等局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
 ## 離線檢查
 
@@ -15,6 +15,7 @@ python3 -m pytest -q qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_re
 node --check tests/e2e/ux5_uat/browser.mjs
 node --check tests/e2e/ux5_uat/catalog.mjs
 node --check tests/e2e/ux5_uat/matching.mjs
+node --check tests/e2e/ux5_uat/delivery.mjs
 node --check tests/e2e/ux5_uat/member.mjs
 node --check tests/e2e/ux5_uat/service.mjs
 node --check tests/e2e/ux5_uat/people.mjs
@@ -102,6 +103,35 @@ python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
 候選 CI 的 `ux5-uat` 在字型檢查成功後獨立執行 `matching`，run ID 為 `ci-<run_id>-<run_attempt>-matching`。下載同輪的 `matching.exit`、`matching.log`、`matching/receipt.json`、兩份原件及 `matching-{result,reasons,reload,denied}-<width>.png`。失敗時保留階段與可取得的失敗截圖。以 Actions 的 SHA、run ID 和收據摘要重驗。各 CI 探測分開選案，不能拼成一次 `--all`。
 
 完整 S03.1 的無合適組合、來源不可得、未決命令跨程序恢復、會員選擇及重大變更仍由 UX5-MATCH 與母卡驗收。此處只驗成功命令後的重載。合成公司授權與記憶體原件不涵蓋正式政策、資料庫持久化或外部網站。
+
+### S08.1 發布清單、逐會員交付與原始回執
+
+`UX5-UAT-DEV-10` 接回 [UX5-UAT W01、W03](../../../project/ux-v5-workpackets/UX5-UAT.md) 和 [UX5-DELIVERY W02](../../../project/ux-v5-workpackets/UX5-DELIVERY.md) 的[部分查閱步驟](../../../docs/ux-v5/text/S08_1.txt)。`delivery.mjs::delivery` 的範圍為 `publication_member_receipt_read`。在授權環境以同一提交和新 run ID 收證，保留執行紀錄印出的 SHA256 供重驗。
+
+```bash
+U=tests/e2e/ux5_uat
+SHA=$(git rev-parse HEAD)
+args=(artifacts/ux5-delivery --case S08.1 --channel chrome --product-sha "$SHA" --tool-sha "$SHA" --run-id delivery-01)
+python3 "$U/run.py" "${args[@]}"
+python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
+```
+
+- [run.build_worlds](run.py) 只在選取 S08.1 時，於既有工作台播種期間使用 `FakeChannelSendPort.send`。沿用 [UX4 delivered_receipt](../ux4_uat/windows/manual_scenarios.py) 經正式 M09 webhook 處理合成回呼及重播。開始查閱前已有一筆已套用回執。用 M07 已簽通道文字雜湊、M08 簽章、受眾與權益版本、M09 交付與回呼紀錄交叉核對。沒有外部傳送。
+- [App](../../../apps/admin/src/App.tsx) 從 `/admin/?as=service-agent#/publications/synthetic-id` 進入 UI-17。正式 `routeParam` 將此路由佔位值解為清單。[PublicationScreen 和 DeliveriesScreen](../../../apps/admin/src/screens/research.tsx) 以合成人員 `human`、`service_agent` 讀取。查閱時保留 actor ID 及角色，不保存授權標頭。清單的「追蹤逐會員交付」會導向 `#/deliveries?publication=<id>`。M09 讀取清單後按發布 ID 篩選，選列才另讀 M08 原件。
+- [delivery.mjs](delivery.mjs) 在 1280、1440、1600 × 900 各觀察下列六步，遮住身分選單並保存 `delivery-<步驟>-<寬度>.png`。鍵盤記錄來自取得焦點的控制項收到的可信 keydown。每寬限時 60 秒，失敗會留下失敗階段及可取得的畫面。
+
+| 步驟 | 操作與對應的 GET（省略 `/api/v1`） | 必核對的畫面或結果 |
+|---|---|---|
+| publication | `/publications?limit=50`，Enter 展開簽署與受眾快照 | 發布 v1、報告版本、簽章、受眾快照與雜湊。撤回與更正停用 |
+| deliveries | Tab 到追蹤按鈕，Enter 讀 `/deliveries?limit=50` | 遮罩會員、交付 v3、渠道、供應商識別碼。分列受理 1、送出 0、送達 1、已讀 0 |
+| receipt | Enter 查看原始回執，讀 `/publications/<id>` | 清單與原件一致，ETag 為 `"1"`。會員、報告、權益 v2、內容 SHA256、回執、事件、時點、資產與回呼雜湊相符。對帳停用 |
+| denied | 換 `sales` 讀同一交付清單，正式 403 | 不殘留會員、交付明細或回執。畫面顯示 M09 問題本文參考碼，平台回應標頭的關聯 ID 另記 |
+| failed | 換回客服，在瀏覽器中斷一次交付 GET | 顯示「交付清單載入失敗」及重新載入。無舊明細，無 ASGI 回應 |
+| retry | Enter 重新載入，讀同一交付清單並鍵入會員 ID 前八碼 | 回到同一交付版本，不自動選取原明細 |
+
+[delivery_evidence](receipt.py) 核對每寬六個 API 請求、五筆 ASGI HTTP 原件、M08 和 M09 各兩筆成功讀取稽核。比對回應與伺服器紀錄的順序、時間、雜湊、身分、路徑、狀態、版本及關聯 ID，再從資料重建畫面。全選時本探測在其他命令後執行，從第一筆發布或交付 GET 起核對完整 M08/M09 儲存狀態（僅容許新增指定讀取稽核）、命令、outbox、資產、重試及事件計數。外站及業務寫請求均須為零。禁止重用同寬截圖或跨版本、選案、瀏覽器與 run ID 拼接。
+
+[CI](../../../.github/workflows/ci.yml) 的 `ux5-uat` 使用相同 checkout 執行 `delivery` 及收據重驗。run ID 為 `ci-<run_id>-<run_attempt>-delivery`。保留 `delivery.exit`、`delivery.log`、`delivery/{delivery.json,delivery-world.json,receipt.json}` 和截圖。Chrome 原件由同候選的 hosted job 收集。Windows Edge 須另在授權 Windows 桌面使用 `--channel msedge`、新目錄和新 run ID。合併後由母卡按整合 SHA 重新收證。實際簽署、權益政策、多會員私密隔離、查詢供應商、重送、更正撤回、外部串接和整條 UC-08、E2E-02／07 均未由本案驗收。
 
 ### S09.1 會員專屬組合工作頁
 
@@ -238,6 +268,31 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | 2 | 有 BLOCKED、缺依賴、無效證據或參數錯誤。無可信版本、選案或可用輸出目錄時直接拒絕，不寫收據 |
 
 `receipt.json` 保存來源與 fixture 雜湊、命令退出碼、逐列 SHA、run/tenant、test ID、入口、實跑與略過數、結果、原因與證據 SHA256。未接線列保留空 test ID 與入口。每個 test 跨寬度只算一次。`browser.json` 是去識別的操作與斷言紀錄，`work-<width>.png` 和 `effects-<width>.json` 是對應的截圖與副作用核對。保留整個輸出目錄和獨立的收據雜湊。校驗器重建每列並比對，不信任傳入總數。雜湊無法證明操作者或業務正確性，須獨審畫面。不得上傳含 headers 或憑證的原始網路紀錄。
+
+## UX5-UAT-DEV-10 驗證紀錄
+
+首次交付，無前輪退修。分支 `codex/ux5-uat-dev-10`，指定核讀點 `00ceb9c2c1ba86427341765908fdf24a1b7baf34` 已含 [DEV-9 #266](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/266) 的 `5e8ae9e194081ef5611cfbf66610d3d22df4d9b5`。確認尚無遠端任務分支、PR 或候選後以 `git fetch origin`、`git merge --ff-only origin/dev` 同步到本次 base `3137bf86fe9c2a0fbc70dc7673d7ee287bad00d6`。下表對應程式與測試提交 `f62ac1f5f151f90ca5c21e6936d566f52c8bdb23`。補入本紀錄後的完整候選 SHA 以 PR head 與同次 handoff 核對。後續 dev 的 #281 僅改履約頁與該頁測試和說明，與這九檔無交集。
+
+| 觸發與驗收 | 證據與結果 | 邊界 |
+|---|---|---|
+| 缺正式入口 | base 用上方單案參數，兩個 SHA 均為 base，目錄 `"$out/pre"`、run ID `pre-delivery`。退出 2，0 執行、0 略過、1 BLOCKED、354 NOT_RUN，收據 SHA256 `57051e53575fae56ba2694e94b3d222e3d58ca2745784c3c1c036dd53c24097b`。新增 [PROBES](receipt.py) 及 [test_delivery_dispatch_and_cli](test_delivery.py) 後，正式 runner 回放局部成功、互動失敗、缺原件分別退出 0、1、2 | 回放替代安裝、監聽與瀏覽器程序。`--require-full` 拒絕局部結果 |
+| 身分或交付欄位不完整 | 既有 `apps/admin/tests/delivery.mjs` 的身分僅含 roles，交付缺 tenant_id 及 content_sha256。依 [deliveryClient、validTarget](../../../apps/admin/src/features/legendflow_delivery/api.ts) 核讀。新案使用 `/internal/platform/dev-identities` 的人員身分、正式回應與獨立 repository 原件 | 舊樣本的隔離失敗為派工提供的定位資訊，本輪未改、未重跑該樣本。未變更產品、API、事件、RBAC、migration 或正式設定 |
+| 原件、無權、載入失敗、錯配 | [test_delivery_read_boundary 和 test_mounted_delivery_app](test_delivery.py) 用 TestClient 回放三寬共 15 筆 HTTP（含 3 筆 403），M08、M09 各 6 筆成功查閱稽核，查閱期間業務寫入 0。Vite 記憶體建置的 App 在 jsdom 用真回應逐步比對，另注入網路中斷後重讀、錯發布無資料、跨租戶不顯示報告版本、錯版原件被斷言拒絕 | jsdom 以點擊操作，未量測實際鍵盤、排版、瀏覽器網路或像素 |
+| 同版、三寬、鍵盤、缺證 | `test_required_delivery_observations` 逐一移除六步與對應 PNG。`test_reject_mixed_or_incomplete_delivery` 涵蓋版本、空樣本、略過、冒用角色、回應重放、換交付、漏鍵盤操作、額外讀寫與重用圖片。重算 HTTP 雜湊後的錯誤內容仍遭拒絕 | 離線圖片只測格式。實機須逐寬六張，共 18 張，連同 HTTP、合成服務紀錄及收據獨立審閱 |
+| 八支既有探測與新增案 | [test_runner.py](test_runner.py) 同一次 `--all` 共用合成工作台，格式樣本 9 局部 PASS、346 BLOCKED，退出 2。注入個別互動失敗則退出 1。[test_ci_integration.py](test_ci_integration.py) 跑實際 Bash 與替身程序，核對同版、退出碼、檔案清單 | 單選成功只計 1 次、0 略過，354 NOT_RUN。整體 `coverage=PARTIAL`、`acceptance=NOT_RUN` |
+| 同候選審查與 CI | Antigravity2 唯讀獨審，Chrome 在 `ux5-uat / delivery` 收證。兩項結果以候選流程紀錄為準 | 本機 Chrome 0 次，Windows Edge 0 次。Windows 可見桌面、合併版全流程、政策及真外部驗收均留原 UX5-UAT |
+
+Linux、Python 3.12.3、pytest 9.2.0、Node 22.23.5。使用 `out=$(mktemp -d)` 暫存輸出，`export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:`。以下均退出 0，pytest 各有一則 Starlette TestClient／httpx 棄用警告。未啟動開發或瀏覽器伺服器、瀏覽器、Compose 或 PG。
+
+| 命令 | 結果 |
+|---|---|
+| `python3 -m pytest -q -rs --tb=short tests/e2e/ux5_uat --junitxml="$out/ux5.xml"` | 571 通過、0 失敗、0 錯誤、0 略過。含交付 82、runner 11、收據 41、CI 接線 34 與其他既有探測 |
+| `for m in publication legendflow_delivery; do python3 -m pytest -q -rs --tb=short "tests/modules/$m" --junitxml="$out/$m.xml"; done` | M08 49、M09 123 通過，0 失敗、0 略過 |
+| `python3 -m pytest -q -rs --tb=short qa/test_ux_v4_delivery.py qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py --junitxml="$out/qa.xml"` | 30 通過，0 失敗、0 略過 |
+| `node --test --test-concurrency=2 --test-reporter=tap tests/modules/{publication,legendflow_delivery}/ux5-*.test.mjs > "$out/delivery.tap"` | 48 通過，0 失敗、0 略過、0 待辦 |
+| `for module in "$PWD/tests/e2e/ux5_uat"/*.mjs; do node --check "$module"; (cd "$out/preflight" && node "$module" --preflight); done` | 九支語法及九支套件預檢通過，未啟動 Chrome |
+
+預載套件缺少 Playwright。在暫存 `$out/preflight/apps/admin` 複製同版 `package.json` 後執行 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --offline --ignore-scripts --no-audit --no-fund --no-package-lock playwright@1.59.1`，npm 把暫存版本改為 `^1.59.1`，首次預檢因版本範圍不符而拒絕（退出 2）。重新複製原本精確版本的 `package.json` 後通過。搭配模組與 QA 回歸期間只有探測工具在開發，產品與測試模組內容均與 base 相同。未提交暫存檔或憑證。
 
 ## UX5-UAT-DEV-9 驗證紀錄
 
