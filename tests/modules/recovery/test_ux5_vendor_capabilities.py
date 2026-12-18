@@ -223,6 +223,24 @@ def test_change_during_capability_read(http, monkeypatch, change):
     assert changed
 
 
+def update_fixture(case, change):
+    """Change synthetic inputs only. No HTTP response or aggregate is patched."""
+    provider = case.provider
+    if change == "renew":
+        provider.source = replace(provider.source, version=2, cost="2100.00")
+        provider.evaluate()
+    elif change == "revoke_submit":
+        provider.grants.remove((case.owner, case.uid, "submit"))
+    elif change == "revoke_begin_exit":
+        provider.grants.remove((case.owner, case.uid, "begin_exit"))
+    elif change in ("data", "access"):
+        item, = [op for op in case.record().state["obligations"] if op["kind"] == change]
+        case.observe(item, "returned" if change == "data" else "revoked")
+    elif change != "lookups":
+        raise ValueError(change)
+    return [str(operation) for _, _, operation in provider.lookups]
+
+
 if __name__ == "__main__":
     # Pipe the built admin's requests through TestClient without a listening socket.
     import json
@@ -233,6 +251,10 @@ if __name__ == "__main__":
     with TemporaryDirectory() as tmp:
         case = Case(catalog.__wrapped__(Path(tmp)))
         api = Http(case)
+        assessor = replace(case.checker, actor_id=case.provider.terms.assessor_id)
+        api.auth._principals["assessor"] = assessor
+        case.grant(assessor, "view", "approve")
+        case.grant(case.owner, "approve")
         print(json.dumps({"id": str(case.uid), "actors": [
             {"key": key, "actor_id": str(actor.actor_id), "actor_type": actor.actor_type,
              "label": key, "group": "合成", "roles": sorted(actor.roles), "authorization": key}
@@ -241,6 +263,9 @@ if __name__ == "__main__":
         with api.client:
             for line in sys.stdin:
                 request = json.loads(line)
+                if "fixture" in request:
+                    print(json.dumps(update_fixture(case, request["fixture"])))
+                    continue
                 reply = api.client.request(**request)
                 print(json.dumps({"status": reply.status_code, "headers": dict(reply.headers), "body": reply.text}))
         assert not case.provider.external_actions
