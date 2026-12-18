@@ -12,8 +12,12 @@ from longhao_platform.synthetic_identities import PERSONAS
 from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
 from modules.agora_review.domain import ActorContext as ReviewActor, DomainError as ReviewError
-from modules.pantheon_intake.domain import ActorContext, DomainError, canonical_hash, wire_time
-from modules.publication.ports import FrozenAudience
+from modules.pantheon_intake.domain import ActorContext, DomainError, ResearchCandidate, canonical_hash, wire_time
+from modules.publication.domain import NotFoundError, Publication, RecommendationVersion
+from modules.publication.ports import ReportBundlePort
+from modules.publication.repository import StoreState as PublicationState
+from modules.report_signature.domain import AdvisoryReport, ReportVersion, Signature
+from modules.report_signature.repository import StoreState as ReportState
 
 from .service import DecisionCase
 
@@ -61,6 +65,8 @@ def _case_direction(case: DecisionCase) -> str | None:
         delta = Decimal(str(primary.get("delta_pct")))
     except (InvalidOperation, ValueError):
         return None
+    if not delta.is_finite():
+        return None
     if delta > 0:
         return "long"
     if delta < 0:
@@ -75,7 +81,7 @@ def _non_empty_str(value: Any) -> bool:
 def _non_empty_str_list(value: Any) -> list[str] | None:
     if not isinstance(value, list) or not value or not all(_non_empty_str(item) for item in value):
         return None
-    return list(value)
+    return value
 
 
 def _valid_audience_policy(policy: Any) -> bool:
@@ -94,8 +100,8 @@ def _valid_audience_policy(policy: Any) -> bool:
     return digest == canonical_hash(material)
 
 
-def _valid_bundle_manifest(version: Any, signature: Any) -> bool:
-    manifest = getattr(version, "bundle_manifest", None)
+def _valid_bundle_manifest(version: ReportVersion, signature: Signature) -> bool:
+    manifest = version.bundle_manifest
     if not isinstance(manifest, dict):
         return False
     if canonical_hash(manifest) != version.bundle_manifest_sha256 or version.bundle_manifest_sha256 != signature.bundle_sha256:
@@ -109,8 +115,9 @@ def _valid_bundle_manifest(version: Any, signature: Any) -> bool:
         and manifest.get("valid_until") == wire_time(version.valid_until)
         and manifest.get("decision_scope") == version.decision_scope
         and manifest.get("audience_policy") == version.audience_policy
-        and manifest.get("recommendation_version_ids") == sorted(set(version.recommendation_version_ids))
-        and manifest.get("evidence_snapshot_asset_ids") == sorted(set(version.evidence_snapshot_asset_ids))
+        and manifest.get("channel_texts") == version.channel_texts
+        and manifest.get("recommendation_version_ids") == version.recommendation_version_ids
+        and manifest.get("evidence_snapshot_asset_ids") == version.evidence_snapshot_asset_ids
     )
 
 
@@ -121,7 +128,7 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _invalid_constant(value: str) -> None:
+def _invalid_constant(_value: str) -> None:
     raise ValueError("Invalid JSON number")
 
 
@@ -158,102 +165,73 @@ def _extract_support_scope(evidence_assets: list[AssetRecord], target: dict[str,
     return match
 
 
-def _support_scope_valid(
-    doc: dict[str, Any],
-    *,
-    case: DecisionCase,
-    case_dir: str,
-    case_decided_at: datetime,
-    now: datetime,
-    version: Any,
-    report: Any,
-    source: Any,
-    publication: Any,
-    target_recs: list[Any],
+def _active_window(item: dict[str, Any], now: datetime) -> bool:
+    until = _parse_utc(item.get("valid_until"))
+    if until is None or now >= until:
+        return False
+    if "valid_from" not in item:
+        return True
+    start = _parse_utc(item["valid_from"])
+    return start is not None and start <= now
+
+
+def _supports_decision(
+    doc: dict[str, Any], direction: str, decision_type: str, report: AdvisoryReport,
+    recommendations: list[RecommendationVersion],
 ) -> bool:
-    if doc.get("schema_version") != SUPPORT_SCOPE_SCHEMA_VERSION:
+    if doc.get("direction") != direction:
         return False
+    supported = _non_empty_str_list(doc.get("supported_decision_types"))
+    if not supported or decision_type not in supported or not set(supported) <= _DECISION_TYPES:
+        return False
+    if direction == "long":
+        if report.report_type == "exit" or _LONG_FORBIDDEN_DECISIONS.intersection(supported):
+            return False
+        actions = {"entry", "update", "correction"}
+    else:
+        if _SHORT_FORBIDDEN_DECISIONS.intersection(supported):
+            return False
+        actions = {"exit", "update", "correction"}
+    return all(rec.action in actions for rec in recommendations)
 
-    # 1. Direction & decision-type alignment
-    direction = doc.get("direction")
-    if direction != case_dir:
-        return False
-    supported_types = _non_empty_str_list(doc.get("supported_decision_types"))
-    if supported_types is None or not set(supported_types) <= _DECISION_TYPES:
-        return False
-    if direction == "long" and set(supported_types) & _LONG_FORBIDDEN_DECISIONS:
-        return False
-    if direction == "short" and set(supported_types) & _SHORT_FORBIDDEN_DECISIONS:
-        return False
-    decision_type = case.event.get("decision_type")
-    if decision_type not in supported_types:
-        return False
-    if direction == "long" and report.report_type == "exit":
-        return False
-    for rec in target_recs:
-        if rec.action == "hold":
-            return False
-        if direction == "long" and rec.action == "exit":
-            return False
-        if direction == "short" and rec.action == "entry":
-            return False
 
-    # 2. Key assumptions validity (status + active window)
+def _current_basis(doc: dict[str, Any], signed_at: datetime, now: datetime) -> bool:
+    # Assess current reuse, keeping the original decision and signing times distinct.
+    as_of = _parse_utc(doc.get("as_of"))
+    if as_of is None or as_of > signed_at or not _active_window(doc, now):
+        return False
     assumptions = doc.get("assumptions")
     if not isinstance(assumptions, list) or not assumptions:
         return False
     for item in assumptions:
-        if not isinstance(item, dict):
+        if not (
+            isinstance(item, dict) and item.get("status") == "active"
+            and _non_empty_str(item.get("id")) and _non_empty_str(item.get("statement"))
+            and _active_window(item, now)
+        ):
             return False
-        if not _non_empty_str(item.get("id")) or not _non_empty_str(item.get("statement")):
-            return False
-        if item.get("status") != "active":
-            return False
-        item_until = _parse_utc(item.get("valid_until"))
-        if item_until is None or not (now < item_until and case_decided_at < item_until):
-            return False
-        if "valid_from" in item and item["valid_from"] is not None:
-            item_from = _parse_utc(item["valid_from"])
-            if item_from is None or not (item_from <= now and item_from < item_until):
-                return False
-
-    # 3. Timing & freshness
-    as_of = _parse_utc(doc.get("as_of"))
-    valid_until = _parse_utc(doc.get("valid_until"))
-    if as_of is None or valid_until is None:
-        return False
-    if not (as_of <= version.signed_at and as_of <= now and as_of < valid_until and now < valid_until and case_decided_at < valid_until):
-        return False
-    if "valid_from" in doc and doc["valid_from"] is not None:
-        valid_from = _parse_utc(doc["valid_from"])
-        if valid_from is None or not (valid_from <= now and valid_from < valid_until):
-            return False
-
-    # 4. Disclosed risks
     risks = doc.get("risks")
-    if not isinstance(risks, list) or not risks:
-        return False
-    for item in risks:
-        if not isinstance(item, dict):
-            return False
-        if not _non_empty_str(item.get("code")) or not _non_empty_str(item.get("summary")):
-            return False
-        if item.get("status") != "disclosed":
-            return False
+    return isinstance(risks, list) and bool(risks) and all(
+        isinstance(item, dict) and item.get("status") == "disclosed"
+        and _non_empty_str(item.get("code")) and _non_empty_str(item.get("summary"))
+        for item in risks
+    )
 
-    # 5. Audience & portfolio-scope basis
-    audience_basis = doc.get("audience_basis")
-    if not isinstance(audience_basis, dict) or audience_basis.get("customer_scope") != "shared":
+
+def _supports_audience(
+    doc: dict[str, Any], case: DecisionCase, version: ReportVersion,
+    source: ResearchCandidate, publication: Publication,
+) -> bool:
+    basis = doc.get("audience_basis")
+    if not isinstance(basis, dict) or basis.get("customer_scope") != "shared":
         return False
-    reusable_kinds = _non_empty_str_list(audience_basis.get("reusable_for_portfolio_kinds"))
-    if reusable_kinds is None or not set(reusable_kinds) <= _REUSABLE_PORTFOLIO_KINDS:
+    kinds = _non_empty_str_list(basis.get("reusable_for_portfolio_kinds"))
+    if not kinds or case.source.kind not in kinds or not set(kinds) <= _REUSABLE_PORTFOLIO_KINDS:
         return False
-    if case.source.kind not in reusable_kinds:
+    codes = _non_empty_str_list(basis.get("service_codes"))
+    if not codes or not set(codes) <= set(version.audience_policy["service_codes"]):
         return False
-    basis_codes = _non_empty_str_list(audience_basis.get("service_codes"))
-    if basis_codes is None or not set(basis_codes) <= set(version.audience_policy["service_codes"]):
-        return False
-    if audience_basis.get("policy_version") != version.audience_policy["policy_version"]:
+    if basis.get("policy_version") != version.audience_policy["policy_version"]:
         return False
 
     scope = version.decision_scope
@@ -278,6 +256,9 @@ def _support_scope_valid(
             return False
         if (
             version.source_artifact_ref.get("kind") != "decision_event"
+            or version.source_artifact_ref.get("external_id") != scope.get("event_id")
+            or version.source_artifact_ref.get("checksum_sha256") != scope.get("event_sha256")
+            or source.external_event_id != scope.get("decision_case_id")
             or source.license_scope_ref != MODEL_REVIEW_SCOPE
             or pub_audience.get("kind") != "model"
             or pub_audience.get("portfolio_ref") != scope.get("portfolio_ref")
@@ -286,6 +267,79 @@ def _support_scope_valid(
         ):
             return False
     return True
+
+
+def _publication_for_target(
+    state: PublicationState, bundles: ReportBundlePort, version: ReportVersion,
+    target: dict[str, Any], now: datetime, superseded: set[str],
+) -> tuple[Publication, list[RecommendationVersion]] | None:
+    """Read M08's current publication for each signed recommendation on this instrument."""
+    tenant = version.tenant_id
+    verified = state.verified_reports.get((tenant, version.id))
+    if (
+        verified is None or verified.revoked is not False or verified.revocation_id is not None
+        or (tenant, version.signature_id) in state.revoked_signatures
+        or (verified.tenant_id, verified.report_version_id, verified.signature_id)
+        != (tenant, version.id, version.signature_id)
+        or verified.report_content_sha256 != version.report_content_sha256
+        or verified.bundle_manifest_sha256 != version.bundle_manifest_sha256
+        or verified.valid_until != version.valid_until
+    ):
+        return None
+
+    recommendations = []
+    publications = []
+    for rec_id in version.recommendation_version_ids:
+        rec = state.versions.get((tenant, rec_id))
+        if (
+            rec is None or (rec.tenant_id, rec.id) != (tenant, rec_id)
+            or rec.id in superseded or version.id not in rec.supporting_report_version_ids
+            or rec.source_candidate_id != version.source_candidate_id
+            or not (rec.valid_from <= now < rec.valid_until)
+        ):
+            return None
+        series = state.series.get((tenant, rec.series_id))
+        if series is None or (series.tenant_id, series.id) != (tenant, rec.series_id):
+            return None
+        if not _instrument_matches(series.instrument_ref, target):
+            continue
+
+        pub_id = state.publications_by_version.get((tenant, rec.id))
+        pub = state.publications.get((tenant, pub_id))
+        if (
+            pub is None or pub.state != "published" or pub.published_at is None
+            or not (version.signed_at <= verified.verified_at <= pub.published_at <= now < pub.valid_until)
+            or (pub.tenant_id, pub.id, pub.recommendation_version_id) != (tenant, pub_id, rec.id)
+            or (pub.report_version_id, pub.signature_id) != (version.id, version.signature_id)
+            or pub.bundle_manifest_sha256 != version.bundle_manifest_sha256
+            or rec.id not in pub.recommendation_version_ids or not isinstance(pub.audience, dict)
+        ):
+            return None
+
+        # Reuse M08's verified bundle instead of inferring the signed audience
+        # or the recommendation digest from the mutable read projection.
+        try:
+            bundle = bundles.verify(tenant, version.id, rec.id, rec.content_sha256)
+        except NotFoundError:
+            return None
+        audience = bundle.audience
+        snapshot = state.snapshots.get((tenant, pub.audience_snapshot_id))
+        if (
+            not bundle.consistent or bundle.bundle_manifest_sha256 != version.bundle_manifest_sha256
+            or bundle.report_content_sha256 != version.report_content_sha256
+            or audience is None or audience.policy_sha256 != version.audience_policy["audience_policy_sha256"]
+            or (audience.kind, audience.portfolio_ref) != (pub.audience.get("kind"), pub.audience.get("portfolio_ref"))
+            or snapshot is None
+            or (snapshot.tenant_id, snapshot.id, snapshot.publication_id) != (tenant, pub.audience_snapshot_id, pub.id)
+            or snapshot.candidates != audience.candidates
+            or not (canonical_hash(asdict(audience)) == snapshot.snapshot_sha256 == pub.audience.get("snapshot_sha256"))
+        ):
+            return None
+        recommendations.append(rec)
+        publications.append(pub)
+    if not publications:
+        return None
+    return max(publications, key=lambda pub: (pub.published_at, pub.id)), recommendations
 
 
 class SyntheticResearch:
@@ -310,6 +364,8 @@ class SyntheticResearch:
     def find_shared(self, case: DecisionCase, now: datetime) -> list[dict[str, Any]]:
         """Find published shared research whose verified scope supports ``case`` at ``now``."""
         tenant = case.source.tenant_id
+        if tenant != self.world.tenant_id:
+            return []
         target = case.event["instrument"]
         case_data_at = _parse_utc(case.event.get("data_at"))
         case_decided_at = _parse_utc(case.event.get("decided_at"))
@@ -317,7 +373,7 @@ class SyntheticResearch:
         if case_data_at is None or case_decided_at is None or case_dir is None or not (case_data_at <= case_decided_at <= now):
             return []
 
-        def read_m07(state: Any) -> list[tuple[Any, Any]]:
+        def read_m07(state: ReportState) -> list[tuple[ReportVersion, AdvisoryReport]]:
             superseded_versions = {
                 row.supersedes_version_id
                 for (t, _), row in state.versions.items()
@@ -326,7 +382,7 @@ class SyntheticResearch:
             revoked_signature_ids = {
                 row.signature_id for (t, _), row in state.revocations.items() if t == tenant
             }
-            matched: list[tuple[Any, Any]] = []
+            matched = []
             for (tenant_id, version_id), version in state.versions.items():
                 if (
                     tenant_id != tenant
@@ -339,7 +395,9 @@ class SyntheticResearch:
                     or version.id in superseded_versions
                 ):
                     continue
-                if (version.decision_scope or {}).get("portfolio_kind") == "member":
+                if version.decision_scope is not None and (
+                    not isinstance(version.decision_scope, dict) or version.decision_scope.get("portfolio_kind") != "model"
+                ):
                     continue
                 report = state.reports.get((tenant, version.report_id))
                 if report is None or (report.tenant_id, report.id) != (tenant, version.report_id):
@@ -365,57 +423,48 @@ class SyntheticResearch:
         if not m07_candidates:
             return []
 
-        def read_m08(state: Any) -> dict[str, Any]:
-            pubs_by_report: dict[str, list[Any]] = {}
-            for (t, _), row in state.publications.items():
-                if t == tenant:
-                    pubs_by_report.setdefault(row.report_version_id, []).append(row)
-            superseded_recs = {
-                row.supersedes_version_id
-                for (t, _), row in state.versions.items()
-                if t == tenant and row.supersedes_version_id is not None
-            }
-            return {
-                "verified": {
-                    vid: row for (t, vid), row in state.verified_reports.items() if t == tenant
-                },
-                "revoked_signatures": {
-                    sig_id for (t, sig_id) in state.revoked_signatures if t == tenant
-                },
-                "pubs_by_report": pubs_by_report,
-                "pubs_by_rec": {
-                    (t, rec_id): pub_id for (t, rec_id), pub_id in state.publications_by_version.items() if t == tenant
-                },
-                "pubs_by_id": {
-                    pub_id: row for (t, pub_id), row in state.publications.items() if t == tenant
-                },
-                "snapshots": {
-                    snap_id: row for (t, snap_id), row in state.snapshots.items() if t == tenant
-                },
-                "series": {
-                    series_id: row for (t, series_id), row in state.series.items() if t == tenant
-                },
-                "rec_versions": {
-                    rec_id: row for (t, rec_id), row in state.versions.items() if t == tenant
-                },
-                "superseded_recs": superseded_recs,
-            }
+        bundles = self.world.service("M08", "report_bundles")
+        reports = self.world.service("M07", "service")
+        if bundles is None or reports is None:
+            raise PlatformError(503, "DECISION_RESEARCH_PENDING", "研究依據暫時無法查核，請稍後重試。", retryable=True)
 
-        m08 = self._read_repo("M08", read_m08)
+        def read_m08(state: PublicationState):
+            withdrawn = {
+                pub.report_version_id for (t, _), pub in state.publications.items()
+                if t == tenant and (
+                    pub.state in {"withdrawn", "corrected"} or pub.withdrawal_reason_code is not None
+                    or pub.correction_publication_id is not None
+                )
+            }
+            superseded = {
+                rec.supersedes_version_id for (t, _), rec in state.versions.items()
+                if t == tenant and rec.supersedes_version_id is not None
+            }
+            # Return only matching publications, never a copy of every tenant
+            # audience snapshot, recipient or unrelated recommendation.
+            matches = {}
+            for version, _ in m07_candidates:
+                if version.id in withdrawn:
+                    continue
+                result = _publication_for_target(state, bundles, version, target, now, superseded)
+                if result is not None:
+                    matches[version.id] = result
+            return matches
+
+        publications = self._read_repo("M08", read_m08)
+        if not publications:
+            return []
+        source_ids = {v.source_candidate_id for v, _ in m07_candidates if v.id in publications}
         m05_candidates = self._read_repo(
-            "M05",
-            lambda state: {
-                cand_id: row for (t, cand_id), row in state.candidates.items() if t == tenant
-            },
+            "M05", lambda state: {key: state.candidates.get((tenant, key)) for key in source_ids},
         )
 
-        def shared_asset(asset_id: str) -> Any | None:
+        def shared_asset(asset_id: str) -> AssetRecord | None:
             row = self.world.assets.get(asset_id)
             if (
-                row is None
-                or row.asset_id != asset_id
-                or row.customer_id is not None
+                row is None or row.asset_id != asset_id or row.customer_id is not None
                 or row.classification not in {"internal", "research_confidential"}
+                or row.sha256 != reports.assets.sha256_of(tenant, asset_id)
                 or row.sha256 != sha256(row.content.encode("utf-8")).hexdigest()
             ):
                 return None
@@ -423,92 +472,16 @@ class SyntheticResearch:
 
         eligible: list[dict[str, Any]] = []
         for version, report in m07_candidates:
-            verified = m08["verified"].get(version.id)
-            if (
-                verified is None
-                or verified.revoked is not False
-                or verified.revocation_id is not None
-                or version.signature_id in m08["revoked_signatures"]
-                or (verified.tenant_id, verified.report_version_id, verified.signature_id)
-                != (tenant, version.id, version.signature_id)
-                or verified.report_content_sha256 != version.report_content_sha256
-                or verified.bundle_manifest_sha256 != version.bundle_manifest_sha256
-                or verified.valid_until != version.valid_until
-            ):
+            if version.id not in publications:
                 continue
-
-            report_pubs = m08["pubs_by_report"].get(version.id, [])
-            if any(
-                pub.state in {"withdrawn", "corrected"}
-                or pub.withdrawal_reason_code is not None
-                or pub.correction_publication_id is not None
-                for pub in report_pubs
-            ):
-                continue
-
-            target_recs: list[Any] = []
-            recs_ok = True
-            for rec_id in version.recommendation_version_ids:
-                rec = m08["rec_versions"].get(rec_id)
-                if (
-                    rec is None
-                    or (rec.tenant_id, rec.id) != (tenant, rec_id)
-                    or rec.id in m08["superseded_recs"]
-                    or version.id not in rec.supporting_report_version_ids
-                    or rec.source_candidate_id != version.source_candidate_id
-                    or not (rec.valid_from <= now < rec.valid_until)
-                ):
-                    recs_ok = False
-                    break
-                series = m08["series"].get(rec.series_id)
-                if series is None or (series.tenant_id, series.id) != (tenant, rec.series_id):
-                    recs_ok = False
-                    break
-                if _instrument_matches(series.instrument_ref, target):
-                    target_recs.append(rec)
-            if not recs_ok or not target_recs:
-                continue
-
-            target_pubs: list[Any] = []
-            for rec in target_recs:
-                pub_id = m08["pubs_by_rec"].get((tenant, rec.id))
-                pub = m08["pubs_by_id"].get(pub_id)
-                if (
-                    pub is None
-                    or pub.state != "published"
-                    or pub.published_at is None
-                    or not (version.signed_at <= verified.verified_at <= pub.published_at <= now < pub.valid_until)
-                    or (pub.tenant_id, pub.id, pub.recommendation_version_id) != (tenant, pub_id, rec.id)
-                    or (pub.report_version_id, pub.signature_id) != (version.id, version.signature_id)
-                    or pub.bundle_manifest_sha256 != version.bundle_manifest_sha256
-                    or rec.id not in pub.recommendation_version_ids
-                    or not isinstance(pub.audience, dict)
-                ):
-                    target_pubs = []
-                    break
-                snapshot = m08["snapshots"].get(pub.audience_snapshot_id)
-                if snapshot is None or (snapshot.tenant_id, snapshot.id, snapshot.publication_id) != (tenant, pub.audience_snapshot_id, pub.id):
-                    target_pubs = []
-                    break
-                frozen = FrozenAudience(
-                    pub.audience.get("kind", ""),
-                    pub.audience.get("portfolio_ref", ""),
-                    version.audience_policy["audience_policy_sha256"],
-                    snapshot.candidates,
-                )
-                if not (canonical_hash(asdict(frozen)) == snapshot.snapshot_sha256 == pub.audience.get("snapshot_sha256")):
-                    target_pubs = []
-                    break
-                target_pubs.append(pub)
-            if not target_pubs:
-                continue
-            active_publication = max(target_pubs, key=lambda pub: (wire_time(pub.published_at), pub.id))
-
+            active_publication, target_recs = publications[version.id]
             source = m05_candidates.get(version.source_candidate_id)
             if (
                 source is None
                 or (source.tenant_id, source.id) != (tenant, version.source_candidate_id)
                 or source.status != "ready"
+                or source.review_case_id != report.review_case_id
+                or source.superseded_by_candidate_id is not None
                 or source.license_scope_ref == MEMBER_REVIEW_SCOPE
                 or not (source.source_available_at <= source.source_occurred_at <= version.signed_at)
             ):
@@ -517,24 +490,17 @@ class SyntheticResearch:
             report_asset = shared_asset(version.report_asset_id)
             if report_asset is None or report_asset.sha256 != version.report_content_sha256 or not report_asset.content.strip():
                 continue
-            evidence_assets = [shared_asset(asset_id) for asset_id in version.evidence_snapshot_asset_ids]
-            if any(row is None for row in evidence_assets):
+            evidence_assets = [
+                asset for key in version.evidence_snapshot_asset_ids if (asset := shared_asset(key)) is not None
+            ]
+            if len(evidence_assets) != len(version.evidence_snapshot_asset_ids):
                 continue
-
-            support_doc = _extract_support_scope(evidence_assets, target)
-            if support_doc is None:
-                continue
-            if not _support_scope_valid(
-                support_doc,
-                case=case,
-                case_dir=case_dir,
-                case_decided_at=case_decided_at,
-                now=now,
-                version=version,
-                report=report,
-                source=source,
-                publication=active_publication,
-                target_recs=target_recs,
+            doc = _extract_support_scope(evidence_assets, target)
+            if (
+                doc is None or doc.get("schema_version") != SUPPORT_SCOPE_SCHEMA_VERSION
+                or not _supports_decision(doc, case_dir, case.event["decision_type"], report, target_recs)
+                or not _current_basis(doc, version.signed_at, now)
+                or not _supports_audience(doc, case, version, source, active_publication)
             ):
                 continue
 
