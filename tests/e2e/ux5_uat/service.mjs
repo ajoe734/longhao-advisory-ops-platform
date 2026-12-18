@@ -100,7 +100,7 @@ export function assertService(row, work, history) {
   const events = responses.body.items.flatMap(item => {
     if (item.draft) return [item.occurred_at + " · 回覆草稿", "狀態：" + item.draft.state];
     if (item.approval) return [item.occurred_at + " · 草稿核定",
-      `核定：${item.approval.decision} · ${item.approval.approval_mode}`];
+      `${item.approval.decision} · ${item.approval.approval_mode}`];
     return [`${item.occurred_at} · ${item.response.channel} 回覆`, "送達狀態：" + item.response.state];
   });
   assert.deepEqual(history.notes, notes.length ? notes : ["尚無互動紀錄。"]);

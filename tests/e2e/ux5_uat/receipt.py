@@ -956,7 +956,7 @@ def service_fields(row, tab, http):
     else:
         draft, approval, dispatch = http["responses"]["body"]["items"]
         responses = [draft["occurred_at"] + " · 回覆草稿", "狀態：drafted",
-                     approval["occurred_at"] + " · 草稿核定", "核定：approve · human_reviewed",
+                     approval["occurred_at"] + " · 草稿核定", "approve · human_reviewed",
                      dispatch["occurred_at"] + " · email 回覆", "送達狀態：accepted"]
     return dict(header=[row["subject"], f'{row["id"]} · {row["state"]} · normal'], version=version,
                 refs=["契約：" + (contract or "（未揭露或未連結）"), "研究引用：（未揭露或未連結）",
