@@ -137,6 +137,24 @@ def test_foreign_tenant_cannot_use_same_case_and_actor(http):
     assert case.store.aggregate(outsider.tenant_id, AGGREGATE, case.uid) is None
 
 
+def test_workbench_get_projects_current_grants_without_prefetch(http):
+    case = http.case
+    case.approve()
+    case.prove("verify", "passed")
+    before = case.snapshot()
+    view = http.read()
+    assert view["allowed_actions"] == ["assess", "contain", "investigation", "lookup", "preserve", "verify"]
+    assert view == {
+        "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
+        "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
+        "allowed_actions": view["allowed_actions"],
+    }
+    case.source.grants.clear()
+    case.grant(case.owner, "view")
+    assert http.read() == {**view, "allowed_actions": []}
+    assert case.snapshot() == before and case.source.lookups == []
+
+
 def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
     case = http.case
     case.approve()
