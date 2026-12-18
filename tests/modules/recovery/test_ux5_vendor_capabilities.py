@@ -190,6 +190,32 @@ def test_revocation_during_capability_read(http, monkeypatch, grant):
         actions(http, "review", who="checker")
 
 
+@pytest.mark.parametrize("action", ["submit", "approve", "begin_exit"])
+def test_grant_revoked_when_assessment_is_rechecked(http, monkeypatch, action):
+    case = http.case
+    if action == "approve":
+        http.submit()
+    elif action == "begin_exit":
+        http.approve()
+    who = "checker" if action == "approve" else "owner"
+    actor = http.auth._principals[who]
+    status = {"submit": "new", "approve": "review", "begin_exit": "approved"}[action]
+    actions(http, status, action, who=who)
+    assessment = case.provider.assessment
+    reads = 0
+
+    def revoke(*args):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            case.provider.grants.remove((actor, case.uid, action))
+        return assessment(*args)
+
+    monkeypatch.setattr(case.provider, "assessment", revoke)
+    actions(http, status, who=who)
+    assert reads >= 2
+
+
 @pytest.mark.parametrize("change", ["scope", "assessment", "version"])
 def test_change_during_capability_read(http, monkeypatch, change):
     case = http.case

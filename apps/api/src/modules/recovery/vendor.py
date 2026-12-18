@@ -286,8 +286,9 @@ class VendorGovernance:
         if not action:
             return []
         try:
-            self._authorize(actor, scope.engagement_id, action)
             if action == "submit":
+                # Do not fetch a new assessment on behalf of a read-only actor.
+                self._authorize(actor, scope.engagement_id, action)
                 _validate_submission(state["revisions"] if state else [], scope.material(), self._terms(scope))
             elif action == "approve":
                 target = state["revisions"][-1]["target"]
@@ -295,8 +296,9 @@ class VendorGovernance:
             elif action == "begin_exit":
                 if not state["revisions"][-1]["approval"]:
                     return []
-            elif not any(not item["evidence_id"] for item in state["obligations"]):
+            elif all(item["evidence_id"] for item in state["obligations"]):
                 return []
+            self._authorize(actor, scope.engagement_id, action)
         except PlatformError as exc:
             if exc.status not in (403, 409, 412):
                 raise
@@ -319,13 +321,13 @@ class VendorGovernance:
         actions = self._allowed_actions(actor, scope, state, status) if action == "view" else []
         if self._scope(actor, uid, action) != scope:
             raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
-        # An unchanged scope and aggregate version do not cover grant withdrawal
-        # or a replacement assessment. Recheck only an already offered command.
-        if actions:
-            actions = self._allowed_actions(actor, scope, state, status)
         if status in ("pending", "review", "approved") and self._terms(scope) != state["revisions"][-1]["assessment"]:
             status = "review_required"
             actions = []
+        # An unchanged version does not cover grant withdrawal or reassessment.
+        # Recheck only the previously offered command, after the projection reads.
+        if actions:
+            actions = self._allowed_actions(actor, scope, state, status)
         self._authorize(actor, uid, action)
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         if (latest.version if latest else 0) != version:
