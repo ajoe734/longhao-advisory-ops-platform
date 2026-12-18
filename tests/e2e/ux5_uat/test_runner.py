@@ -201,8 +201,9 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     from test_receipt import sample, validate, write_json
 
     head = receipt.git("rev-parse", "HEAD").decode().strip()
-    context, rows = receipt.binding(head, head, "combined", "chrome", False)
-    selected = context["selected"] = list(rows)
+    monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--all", "--product-sha", head,
+                                     "--tool-sha", head, "--run-id", "combined"])
+    _, context, rows, selected = receipt.arguments()
     active = receipt.probes(selected)
     directory = tmp_path / "product"
     directory.mkdir()
@@ -246,7 +247,8 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys()
     assert report["totals"] == dict(PASS=len(active), BLOCKED=len(rows) - len(active), FAIL=0, NOT_RUN=0)
     assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
-    assert validate(tmp_path, context, rows, selected, report)["exit_code"] == 2
+    checked = validate(tmp_path, context, rows, selected, report)
+    assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
     for command in codes:
         incomplete = dict(codes)
         del incomplete[command]

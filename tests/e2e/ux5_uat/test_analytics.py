@@ -14,9 +14,7 @@ import pytest
 
 import receipt
 import run
-from test_audit import artifacts as audit_artifacts, observations as audit_observations
-from test_matching import artifacts as matching_artifacts, matching_observations
-from test_receipt import png, sample as workbench, validate, write_json
+from test_receipt import png, validate, write_json
 
 
 SCREEN = "S21.4"
@@ -334,40 +332,3 @@ def test_analytics_dispatch_and_recheck(tmp_path, monkeypatch, analytics_observa
         assert invoke([*verify, "--require-full"]).returncode == 2
         (folder / "analytics-denied-1600.png").unlink()
         assert invoke(verify).returncode == 2
-
-
-def test_all_probes_still_block_full_acceptance(
-    tmp_path, analytics_observations, audit_observations, matching_observations
-):
-    context, rows, analytics = analytics_observations
-    _, _, audit, world = audit_observations
-    _, _, matching, matching_world = matching_observations
-    selected = list(rows)
-    binding = dict(context, selected=selected)
-    _, _, codes = workbench(tmp_path)
-    for path in tmp_path.glob("*.json"):
-        write_json(path, dict(receipt.decode(path.read_bytes()), binding=binding))
-    audit_artifacts(tmp_path, dict(audit, binding=binding), dict(world, binding=binding))
-    artifacts(tmp_path, dict(analytics, binding=binding))
-    matching_artifacts(tmp_path, dict(matching, binding=binding), dict(matching_world, binding=binding))
-    codes.update(audit=0, analytics=0, matching=0)
-    report = receipt.report(tmp_path, binding, rows, selected, codes)
-    assert report["totals"] == dict(PASS=4, FAIL=0, BLOCKED=351, NOT_RUN=0)
-    assert {row["case_id"] for row in report["cases"] if row["result"] == "PASS"} == {
-        "S00.1", "S03.1", "S20.1", "S21.4"
-    }
-    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
-    assert validate(tmp_path, binding, rows, selected, report)["exit_code"] == 2
-    for command in codes:
-        incomplete = dict(codes)
-        del incomplete[command]
-        with pytest.raises(ValueError, match="missing or failed command"):
-            validate(tmp_path, binding, rows, selected, dict(report, commands=incomplete))
-    for change in (dict(run_id="other"), dict(product_sha="0" * 40), dict(tool_sha="0" * 40)):
-        write_json(tmp_path / "matching-world.json", dict(matching_world, binding=dict(binding, **change)))
-        with pytest.raises(ValueError, match="mixed matching world"):
-            validate(tmp_path, binding, rows, selected, report)
-    write_json(tmp_path / "matching-world.json", dict(matching_world, binding=binding))
-    write_json(tmp_path / "analytics.json", analytics)
-    with pytest.raises(ValueError, match="mixed browser run"):
-        receipt.report(tmp_path, binding, rows, selected, codes)
