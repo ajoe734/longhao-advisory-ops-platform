@@ -1,4 +1,4 @@
-# UX5-OPS-DEV-10｜UC-21-D 資安事件 HTTP 契約提案
+# UX5-OPS-DEV-10／DEV-17｜UC-21-D 資安事件 HTTP 契約提案
 
 供 [UX5-OPS](../../../../project/ux-v5-workpackets/UX5-OPS.md) W04 接回 [S21.3 資安事件分頁](../../../../docs/ux-v5/text/S21_3.txt)。[路由](../../../../apps/api/src/modules/recovery/security_incident_http.py) 只在隔離 FastAPI 測試組裝，**共享 App 尚未掛載**。沿用 [DEV-9 合成治理契約](security-incident-contract.md)，未變更 OpenAPI、權限矩陣、事件目錄或 migration。
 
@@ -6,18 +6,28 @@
 
 測試以 `/api/v1` 掛載 `create_security_incident_router(authenticator, incidents)`。下表以 `{案}` 表示 `/api/v1/operations/security-incidents/{incident_id}`。案號與通知操作識別皆為 UUID。正式路徑由契約維護者核定。
 
-| 方法與路徑 | [SecurityIncidents](../../../../apps/api/src/modules/recovery/security_incident.py) 入口 | 成功回應，HTTP 200 |
-|---|---|---|
-| GET `{案}` | `view(actor, uid)`，權限 view | 僅 version、impact、contained、preserved、approval、deadline、repair、notification、complete |
-| GET `{案}/investigation` | `investigation(actor, uid)`，權限 investigation | 一般投影加 material、digest、revisions，含調查原件識別和歷程，限調查用途 |
-| GET `{案}/notices/{operation_id}` | `approved_notice(actor, uid, operation)`，權限 notice | 只含該操作核定的 content_sha256。無收件對象、正文、調查歷程、送達回執或版本 |
-| POST `{案}/actions` | `execute(command, actor)`，依 action 逐案授權 | 僅 incident_id、version、action，另附 `Idempotency-Replayed: true` 或 `false` |
+| 方法與路徑 | 允許的查詢參數 | [SecurityIncidents](../../../../apps/api/src/modules/recovery/security_incident.py) 入口 | 成功回應，HTTP 200 |
+|---|---|---|---|
+| GET `{案}` | 無 | `view(actor, uid)`，權限 view | version、impact、contained、preserved、approval、deadline、repair、notification、complete 及 [DEV-15 的 allowed_actions](../../../../tests/modules/recovery/ux5-security-incident-capabilities.md) |
+| GET `{案}/investigation` | 無 | `investigation(actor, uid)`，權限 investigation | 上述九項狀態加 material、digest、revisions，不含 allowed_actions。含調查原件識別和歷程，限調查用途 |
+| GET `{案}/notices/{operation_id}` | 無 | `approved_notice(actor, uid, operation)`，權限 notice | 只含該操作核定的 content_sha256。無收件對象、正文、調查歷程、送達回執或版本 |
+| POST `{案}/actions` | 無 | `execute(command, actor)`，依 action 逐案授權 | 僅 incident_id、version、action，另附 `Idempotency-Replayed: true` 或 `false` |
 
 每次先以 HTTP method、path 和 headers 呼叫注入的 authenticator。租戶、人員和角色僅取自已驗證的 Principal。重複 Authorization 拒絕。核心要求在職有效人員、有角色、[IncidentAccess.allowed](../../../../apps/api/src/modules/recovery/security_incident_ports.py) 明示授權和同租戶同原案合成來源。三個讀取權限互不替代，命令亦不從查閱權推導。GET 不查 provider、不呼叫回執 port、不寫入。成功回應帶 `Cache-Control: no-store`。有 version 時附雙引號 ETag。授權或材料改變時，相同版本也可能顯示不同狀態，須重新讀取。
 
+## DEV-17 輸入檢查
+
+認證後，四條路徑都要求原始查詢字串為空。任何非空字串都回 422 `INCIDENT_INPUT_INVALID`，包括空值、重名、僅有名稱、百分比編碼名稱及只有分隔符的字串。單獨的 `?` 沒有查詢內容。路徑及命令欄位不可從查詢參數取得或覆寫。GET 不要求 `Content-Type`。
+
+POST 在路徑識別碼、`If-Match` 和 `Idempotency-Key` 通過檢查後，讀取本文前，要求恰好一個 `Content-Type`。
+
+- 接受 `application/json`。可省略參數，或只帶一個 `charset=utf-8`，亦可寫成 `charset="UTF-8"`。媒體類型、參數名及字元集以 ASCII 忽略大小寫。值的首尾、分號和等號兩側允許空格或水平 tab。省略 charset 仍只解碼 UTF-8。
+- 缺少、空白、重複標頭（即使同值）、逗號合併值、其他媒體類型（含 `+json`）、其他字元集或別名、重複或額外參數、尾隨分號及不完整引號都回 422 `INCIDENT_INPUT_INVALID`。不得由本文猜測媒體類型。
+- 首次送出及重播適用相同檢查。輸入拒絕時不呼叫核心、逐案授權、材料、證明或通知回執來源，不消耗命令鍵，不寫狀態、稽核或 outbox。參見 [DEV-17 對照測試與實跑紀錄](../../../../tests/modules/recovery/ux5-security-incident-http-input-contract.md)。
+
 ## 命令本文及前提
 
-UTF-8 JSON 物件最多 1024 bytes。以下每列只接受 action 加該列必要欄位。拒絕重複鍵、額外欄位、顯式 null、型別轉換和呼叫端自報的核定、證據、權限、處置或回執。不得以查閱動作作為命令。
+UTF-8 JSON 物件按串流實收位元組累計，含空白最多 1,024 bytes。超限即停止讀取並回 422 `INCIDENT_INPUT_INVALID`。以下每列只接受 action 加該列必要欄位。拒絕重複鍵、額外欄位、顯式 null、型別轉換和呼叫端自報的核定、證據、權限、處置或回執。不得以查閱動作作為命令。
 
 | action | 除 action 外的必要欄位 | 來源與限制 |
 |---|---|---|
