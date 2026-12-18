@@ -11,12 +11,25 @@ type Evidence =
   | { kind: "denied"; reference: string }
   | { kind: "failed"; title: string; reference: string };
 
+// The shared client casts successful JSON to ReportVersion. Check the fields
+// rendered here before a partial response can be presented as evidence.
+function hasEvidence(version: ReportVersion) {
+  const source = version.source_artifact_ref;
+  return Number.isSafeInteger(version.version_number) && version.version_number > 0
+    && typeof version.state === "string" && Object.hasOwn(stateLabels, version.state)
+    && [version.report_id, version.source_candidate_id, version.report_content_sha256,
+      source?.system, source?.kind, source?.external_id].every(field => typeof field === "string" && field.trim())
+    && [source.version, source.checksum_sha256, version.bundle_manifest_sha256,
+      version.signed_file_sha256, version.signature_id, version.signed_at]
+      .every(field => field == null || typeof field === "string");
+}
+
 function matches(version: ReportVersion, row: DecisionReference, workspace: Workspace) {
   if (version?.id !== row.report_version_id) return false;
   const scope = version.decision_scope;
   // A shared report can originate from a model decision. A private scope
   // must never appear as shared evidence or under another portfolio.
-  if (!scope) return true;
+  if (scope == null) return true;
   return row.research_kind === "shared" ? scope.portfolio_kind === "model"
     : scope.portfolio_kind === "member" && scope.portfolio_ref === workspace.member_portfolio_ref;
 }
@@ -60,6 +73,10 @@ export function useReportEvidence(fetcher: typeof fetch, workspace: Workspace | 
         setSelection({ row, view: { kind: "failed", title: "報告版本與建議不符，已停止顯示", reference: reference ?? "版本不符" } });
         return;
       }
+      if (!hasEvidence(value)) {
+        setSelection({ row, view: { kind: "failed", title: "報告證據不完整", reference: reference ?? "未提供" } });
+        return;
+      }
       setSelection({ row, view: { kind: "ready", version: value } });
     } catch (error) {
       if (signal.aborted) return;
@@ -68,7 +85,8 @@ export function useReportEvidence(fetcher: typeof fetch, workspace: Workspace | 
         onExpired();
         return;
       }
-      const ref = reference ?? (error instanceof M07ApiError ? error.problem.correlation_id : null) ?? "未提供";
+      const correlation = reference ?? (error instanceof M07ApiError ? error.problem.correlation_id : null);
+      const ref = typeof correlation === "string" ? correlation : "未提供";
       setSelection({ row, view: status === 403 || status === 404
         ? { kind: "denied", reference: ref }
         : { kind: "failed", title: "報告證據讀取失敗", reference: ref } });
@@ -90,6 +108,7 @@ export function ReportEvidencePanel({ row, evidence }: {
     <div className="member-actions">
       <span>{kind}</span>
       <button type="button" aria-expanded={!!view} aria-controls={view ? panel : undefined}
+        aria-label={`${view ? "收合" : "查閱"}報告證據・${kind}・決策 ${row.decision_id}`}
         onClick={view ? evidence.close : read}>{view ? "收合報告證據" : "查閱報告證據"}</button>
     </div>
     {view && <section id={panel} aria-label={kind + "報告證據"}>
@@ -105,7 +124,7 @@ export function ReportEvidencePanel({ row, evidence }: {
 function ReportFields({ version }: { version: ReportVersion }) {
   const source = version.source_artifact_ref;
   return <>
-    <p role="status">報告第 {version.version_number} 版・{stateLabels[version.state]}</p>
+    <p role="status">報告第 {version.version_number} 版・簽署狀態 {stateLabels[version.state]}</p>
     <dl className="member-fields">
       <div><dt>報告 ID</dt><dd>{version.report_id}</dd></div>
       <div><dt>報告版本 ID</dt><dd>{version.id}</dd></div>
