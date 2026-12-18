@@ -84,8 +84,15 @@ def register(runtime) -> None:
     audit = AuditService(runtime, M14AuditEvidence(world))
 
     def actor(request: Request, allowed=AUDITOR):
+        # Preserve first-value auth semantics without collapsing command keys or
+        # looking up mixed-case ASGI names through Starlette's lowercase index.
+        headers = {}
+        for name, value in request.headers.items():
+            name = name.lower()
+            if name != "idempotency-key":
+                headers.setdefault(name, value)
         principal = runtime.authenticator.authenticate(PlatformRequest(
-            request.method, request.url.path, dict(request.headers),
+            request.method, request.url.path, headers,
         ))
         runtime.require_roles(principal, allowed)
         if principal.actor_type != "human":

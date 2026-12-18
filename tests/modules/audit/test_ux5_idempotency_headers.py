@@ -57,7 +57,7 @@ def send(client, operation, *fields):
     # TestClient normalizes field names for ASGI. Check the original lines on the client request.
     sent = [(name.decode(), value.decode()) for name, value in response.request.headers.raw
             if name.lower() == b"idempotency-key"]
-    assert sent == list(fields)
+    assert sent == [field for field in fields if field[0].lower() == "idempotency-key"]
     return response
 
 
@@ -101,13 +101,18 @@ def test_asgi_preserves_original_header_case(platform, create, schemas):
     async def preserve_case(scope, receive, send):
         if scope["type"] == "http":
             names = iter((MIXED.encode(), HEADER.encode()))
+            casing = {b"authorization": b"Authorization", b"x-tenant-id": b"X-Tenant-Id"}
             scope = dict(scope, headers=[
-                (next(names) if name == b"idempotency-key" else name, value)
+                (next(names) if name == b"idempotency-key" else casing.get(name, name), value)
                 for name, value in scope["headers"]
             ])
         await client.app(scope, receive, send)
 
     with TestClient(preserve_case) as raw:
+        reject((raw, runtime), create, ("X-Tenant-Id", str(uuid4())), (MIXED, KEY), (HEADER, OTHER),
+               status=400, code="UNTRUSTED_TENANT_HEADER")
+        reject((raw, runtime), replace(create, actor=None), (MIXED, KEY), (HEADER, OTHER),
+               status=401, code="AUTHENTICATION_REQUIRED")
         reject((raw, runtime), create, (MIXED, KEY), (HEADER, OTHER))
         first = send(raw, create, (MIXED, KEY))
         plan = checked(first, 201, schemas, "AuditPlanDetail")
