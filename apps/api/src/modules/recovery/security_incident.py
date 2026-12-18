@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from longhao_platform.bus import CommandBus, HandlerSpec
-from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
+from longhao_platform.types import (
+    AggregateRecord, Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now,
+)
 
 from .security_incident_ports import (
     Evidence, Impact, IncidentAccess, IncidentEvidence, IncidentReceipts, Notice, Receipt,
@@ -30,6 +32,11 @@ _OUTCOMES = {
 
 def _hash(value: str) -> bool:
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _check_version(row: AggregateRecord | None, expected: int) -> None:
+    if (row.version if row else 0) != expected:
+        raise PlatformError(412, "STALE_AGGREGATE_VERSION")
 
 
 def _action(command: Command) -> str:
@@ -335,18 +342,18 @@ class SecurityIncidents:
         if action == "view":
             grants = [name for name in _WORKBENCH_ACTIONS if self._allowed(actor, uid, name)]
         approved = self._recheck(actor, action, facts, revision if live else None)
-        if grants:
-            # Neither revocation nor material drift needs to advance the aggregate.
-            # Only retain grants seen on both sides of the evidence read.
-            grants = [name for name in grants if self._allowed(actor, uid, name)]
-            self._check_material(actor, action, facts)
-        self._authorize(actor, uid, action)
-        # A command can commit while the final access check is in flight.
+        # The store read can block. Reauthorize before releasing any case data.
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
-        if (latest.version if latest else 0) != version:
-            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+        self._authorize(actor, uid, action)
+        _check_version(latest, version)
         summary = {"version": version, **_axes(facts, revision, approved)}
         if action == "view":
+            if grants:
+                # A grant can disappear during either the evidence or the case read.
+                grants = [name for name in grants if self._allowed(actor, uid, name)]
+                self._check_material(actor, action, facts)
+            # A command can commit while the projection checks are in flight.
+            _check_version(self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid), version)
             summary["allowed_actions"] = grants
         return summary, facts, revisions
 
