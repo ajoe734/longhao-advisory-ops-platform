@@ -155,7 +155,7 @@ function toUtc(local: string) { return new Date(local).toISOString(); }
 
 function readable(error: unknown) {
   if (error instanceof M13ApiError && error.problem.status === 412) return "案件已更新，請核對新版本後再送出。";
-  return error instanceof Error ? error.message : "作業失敗，請重試。";
+  return error instanceof Error && error.message ? error.message : "作業失敗，請重試。";
 }
 
 async function hashText(text: string) {
@@ -219,7 +219,14 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
     setSnapshot(null);
     Promise.all([getCaseWithClosure(transport, caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
       .then(([caseRow, contacts, workflow, fulfillments]) => {
-        if (active) setSnapshot({ observed, caseRow, contacts, workflow, fulfillments });
+        if (!active) return;
+        // A malformed string also has .includes(), but cannot establish permission.
+        if (!Array.isArray(caseRow.value.allowed_actions) || workflow.items.some(entry =>
+          "record_type" in entry && entry.record_type === "draft" && !Array.isArray(entry.draft?.allowed_actions))) {
+          setLoadError("無法確認操作權限，請重新整理。");
+          return;
+        }
+        setSnapshot({ observed, caseRow, contacts, workflow, fulfillments });
       }, (error: unknown) => { if (active) setLoadError(readable(error)); });
     return () => { active = false; };
     // The position objects are stable until their own timeline is changed.
@@ -438,14 +445,14 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
   const drafts = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "draft" ? [entry.draft] : []);
   const approvals = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "approval" && entry.approval.decision === "approve" ? [entry.approval] : []);
   const responses = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "response" ? [entry.response] : []);
-  const approvedPublications = item.linked_publication_id ? [item.linked_publication_id] : [];
+  const approvedPublications = Object.freeze(item.linked_publication_id ? [item.linked_publication_id] : []);
   const canSend = item.allowed_actions.includes("send_service_response");
   return <section className="panel ux-service-stack">
     <h3>回覆草稿、覆核與回執</h3>
     {item.allowed_actions.includes("draft_service_response") && <form className="ux-service-form" onSubmit={(event) => {
       const value = formReader(event);
       const body = {
-        knowledge_version: value("kb_version"), approved_source_refs: value("refs").split(/[\s,]+/).filter(Boolean),
+        knowledge_version: value("kb_version"), approved_source_refs: Object.freeze(value("refs").split(/[\s,]+/).filter(Boolean)),
         intent: value("intent"), requested_tone: "professional", model_policy_version: "local-drafting-v1",
       };
       run({ action: "draft_service_response" }, body);

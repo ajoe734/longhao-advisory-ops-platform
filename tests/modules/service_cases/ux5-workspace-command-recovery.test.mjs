@@ -487,3 +487,30 @@ test("a refused replay cannot clear the unknown original or reuse the last compa
   assert.equal(!!button(replay), false);
   assert.deepEqual(http.posts, [first, first]);
 });
+
+for (const [failure, detail] of [
+  ["empty denial", () => Response.json({ status: 403 }, { status: 403 })],
+  ["malformed action list", id => Response.json({
+    id, tenant_id: "tenant-a", customer_id: "customer-a", version: 3, state: "assigned",
+    allowed_actions: "no_record_service_fulfillment",
+  }, { headers: { ETag: '"3"' } })],
+]) {
+  test(`${failure} cannot authorize replay or strand the reader`, async t => {
+    const http = boundary();
+    http.respond = () => problem(408);
+    await mount(t, http);
+    await submit();
+    const first = original(http.posts);
+    http.detail = detail;
+    await click(check);
+    assert.equal(!!button(replay), false);
+    assert.ok(button("重新整理"));
+    http.detail = null;
+    await click("重新整理");
+    assert.ok(button(work).matches(":disabled"));
+    assert.deepEqual(http.posts, [first]);
+    http.respond = () => Response.json({ id: "ok" });
+    await click(replay);
+    assert.deepEqual(http.posts, [first, first]);
+  });
+}
