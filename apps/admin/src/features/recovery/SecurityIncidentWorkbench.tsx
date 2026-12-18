@@ -88,6 +88,7 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
   const [notice, setNotice] = useState("");
   const [message, setMessage] = useState("");
   const [error, setError] = useState<Error>();
+  const [previous, setPrevious] = useState<{ at: string; content: string }>();
   const [busy, setBusy] = useState<"read" | "investigation" | "notice" | "send">();
   const active = useRef<AbortController | null>(null);
   const field = useRef<HTMLInputElement>(null);
@@ -119,18 +120,22 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
     setInput(value);
     setInvalid(false);
     setCurrent(undefined);
+    setPrevious(undefined);
     setDetail(undefined);
     selectOperation("");
     setError(undefined);
     setMessage("");
   }
 
-  function fail(error: unknown) {
+  function fail(error: unknown, readOnly = false) {
     if (accessLost(error)) {
       if (error.status === 401) requests.clear();
       else requests.delete(id);
       clear("");
     } else {
+      if (readOnly && current && (error instanceof TypeError || (error instanceof RecoveryProblem && error.status >= 500))) {
+        setPrevious({ at: current.at, content: "v" + current.view.version + " · " + describe(current.view) });
+      }
       setCurrent(undefined);
       setDetail(undefined);
       selectOperation("");
@@ -158,7 +163,7 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
       }
       setCurrent({ view: fresh, at: time(new Date().toISOString()) });
     } catch (error) {
-      if (!signal.aborted) fail(error);
+      if (!signal.aborted) fail(error, !requests.has(id));
     } finally {
       finish(signal);
     }
@@ -199,7 +204,7 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
         if (!signal.aborted) setNotice(hash);
       }
     } catch (error) {
-      if (!signal.aborted) fail(error);
+      if (!signal.aborted) fail(error, true);
     } finally {
       finish(signal);
     }
@@ -277,7 +282,7 @@ export function SecurityIncidentWorkbench({ fetcher, onBack }: { fetcher: typeof
           : busy === "notice" ? "查詢核定通知" : "查詢受限調查"} />}
         {busy === "send" && request && <StatePanel kind="pending" {...request} next="等待操作回執" />}
         {error && (accessLost(error) ? <StatePanel kind="denied" title={explain(error)} reference={reference} />
-          : <StatePanel kind="failed" title={explain(error)} reference={reference} retry={query} />)}
+          : <StatePanel kind="failed" title={explain(error)} reference={reference} retry={query} previous={previous} />)}
         {message && <p role="status">{message}</p>}
         {!busy && waiting && request && (waiting.conflict ? <>
           <p role="alert">{waiting.conflict}</p>
