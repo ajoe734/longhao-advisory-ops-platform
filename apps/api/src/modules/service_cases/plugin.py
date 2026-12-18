@@ -37,6 +37,7 @@ from .ports import (
 )
 from .repository import InMemoryRepository
 from .service import ServiceCaseService
+from .synthetic_costs import SyntheticFinanceCosts
 from .synthetic_fulfillment import FakeServiceQualifications, SyntheticServiceEvidence
 
 MODULE_ID = "M13"
@@ -90,6 +91,7 @@ def register(runtime: Any) -> None:
     contacts = FakeContactEvidence()
     refunds = FakeRefundOutcomes()
     world = world_for(runtime)
+    finance_costs = SyntheticFinanceCosts(environment=env) if world is not None else None
     qualifications = FakeServiceQualifications()
     if world is not None:
         until = datetime.now(timezone.utc) + timedelta(days=30)
@@ -107,6 +109,7 @@ def register(runtime: Any) -> None:
         no_response_after=timedelta(days=1) if world is not None else None,
         qualifications=qualifications if world is not None else None,
         service_evidence=SyntheticServiceEvidence(world) if world is not None else None,
+        finance_costs=finance_costs,
     )
     router = create_fastapi_router(service, _context_resolver(runtime))
 
@@ -126,6 +129,7 @@ def register(runtime: Any) -> None:
             channel_bindings=channel_bindings,
             integration_keys=integration_keys,
             service_qualifications=qualifications,
+            finance_costs=finance_costs,
         )
         from workers.tasks.service_cases.tasks import LocalMessagingProvider, ResponseDispatchSender, SuppressionJobRunner
 
