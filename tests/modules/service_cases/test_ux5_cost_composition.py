@@ -2,15 +2,17 @@
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import pytest
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 from longhao_platform.app import Authenticator, PlatformRuntime
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_seed import Seeder, onboard_customer, seed_configuration
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError
@@ -38,7 +40,9 @@ def test_register_exposes_the_injected_synthetic_source(environment):
 def test_disabled_synthetic_providers_do_not_create_a_source():
     config = PlatformConfig(environment="test", synthetic_providers=False)
     runtime = PlatformRuntime.bootstrap(config, discover_modules=False)
-    plugin.register(runtime)
+    with patch.object(plugin, "create_fastapi_router", wraps=plugin.create_fastapi_router) as build_router:
+        plugin.register(runtime)
+    assert build_router.call_args.args[0].finance_costs is None
     assert existing_world(runtime) is None and len(runtime.routers) == 1
 
 
@@ -76,8 +80,17 @@ def test_non_integer_versions_cannot_alias_an_original(version):
         source.lookup(world.tenant_id, wrong)
 
 
+def staff_context(runtime, persona):
+    authorization = PERSONAS_BY_KEY[persona].authorization.encode()
+    request = Request({
+        "type": "http", "method": "GET", "path": "/api/v1/service-cases",
+        "headers": [(b"authorization", authorization)],
+    })
+    return plugin._context_resolver(runtime)(request)
+
+
 @pytest.fixture
-def work(agent, supervisor):
+def work():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
     world = existing_world(runtime)
     with TestClient(create_app(runtime)) as client:
@@ -85,9 +98,10 @@ def work(agent, supervisor):
         profile = onboard_customer(seed, seed_configuration(seed), "member-a", "合成履約會員", "+886900000101")
 
     service = world.service("M13", "service")
-    performer = replace(agent, tenant_id=world.tenant_id, actor_id=seed.actor("service-agent"))
-    reader = replace(supervisor, tenant_id=world.tenant_id, actor_id=seed.actor("service-supervisor"),
-                     scopes=frozenset({"service_cost:read"}))
+    performer = staff_context(runtime, "service-agent")
+    supervisor = staff_context(runtime, "service-supervisor")
+    assert "service_cost:read" not in supervisor.scopes
+    reader = replace(supervisor, scopes=frozenset({"service_cost:read"}))
     case = create_case(
         service, performer, "synthetic-cost-case", customer_id=profile["customer_id"], category="contract",
         service_origin="annual_review", contract_id=profile["contract_id"],
@@ -99,8 +113,31 @@ def work(agent, supervisor):
             "outcome_summary": "合成年度回顧",
         }, expected_version=case["version"], idempotency_key="synthetic-cost-work",
     ).data
-    row = service.repository.snapshot().fulfillments[world.tenant_id, logged["id"]]
-    return world, service, reader, row
+    before = service.repository.snapshot()
+    row = before.fulfillments[world.tenant_id, logged["id"]]
+    assert len(before.idempotency) == len(before.outbox) == 2
+    assert len(before.fulfillments) == 1 and not before.jobs
+    financial = {name: world.modules[name].repository.snapshot() for name in ("M12", "M14")}
+    yield world, service, reader, row
+
+    # Only cost evidence and read audits may change, even on timeout or rejection.
+    after = service.repository.snapshot()
+    assert after == replace(
+        before, audit_events=after.audit_events, cost_snapshots=after.cost_snapshots,
+        cost_source_heads=after.cost_source_heads, cost_finance_versions=after.cost_finance_versions,
+        cost_memberships=after.cost_memberships,
+    )
+    assert after.audit_events[:len(before.audit_events)] == before.audit_events
+    assert all(event.action == "m13.get_service_costs" for event in after.audit_events[len(before.audit_events):])
+    for name, original in financial.items():
+        assert world.modules[name].repository.snapshot() == original
+    assert world.service("M14", "refund_provider").submit_calls == []
+
+
+def assert_reads(service, results, revisions):
+    state = service.repository.snapshot()
+    assert [e.result for e in state.audit_events if e.action == "m13.get_service_costs"] == results
+    assert len(state.cost_snapshots) == revisions
 
 
 def snapshot(row):
@@ -117,6 +154,7 @@ def test_unregistered_work_stays_unknown_until_explicit_registration(work):
     assert missing["status"] == "unknown" and missing["total"] is None
     assert missing["revision"] is None and missing["items"][0]["rate"] is None
     assert set(missing["gaps"]) == {"incomplete_finance_evidence", "missing_approved_rate"}
+    assert_reads(service, ["succeeded"], 0)
 
     world.service("M13", "finance_costs").register(snapshot(row))
     actual = service.get_service_costs(reader, row.case_id).data
@@ -124,3 +162,83 @@ def test_unregistered_work_stays_unknown_until_explicit_registration(work):
     item, = actual["items"]
     assert item["fulfillment_id"] == row.id and item["labor"] == "67.5"
     assert item["allocations"][0]["share"] == "10.01"
+    assert service.get_service_costs(reader, row.case_id).data == actual
+    assert_reads(service, ["succeeded"] * 3, 1)
+
+
+def test_registered_gaps_never_infer_a_price_or_allocation(work):
+    world, service, reader, row = work
+    source = world.service("M13", "finance_costs")
+    facts = snapshot(row)
+    source.register(replace(facts, rates=()))
+    missing = service.get_service_costs(reader, row.case_id).data
+    assert missing["status"] == "unknown" and missing["total"] is None
+    assert missing["gaps"] == ["missing_approved_rate"] and missing["items"][0]["labor"] is None
+
+    pending = replace(facts.activities[0], version=2, amount=None)
+    source.register(replace(facts, version=2, activities=(pending,), complete=False))
+    incomplete = service.get_service_costs(reader, row.case_id).data
+    assert incomplete["status"] == "unknown" and incomplete["total"] is None
+    assert set(incomplete["gaps"]) == {"incomplete_allocation", "incomplete_finance_evidence"}
+    assert incomplete["items"][0]["allocations"][0]["share"] is None
+    assert_reads(service, ["succeeded", "succeeded"], 2)
+
+
+def test_tenant_and_entire_original_reference_must_match(work):
+    world, service, reader, row = work
+    source = world.service("M13", "finance_costs")
+    facts = snapshot(row)
+    other = replace(facts, tenant_id=OTHER_TENANT, currency="USD")
+    source.register(other)
+    ref, = facts.targets
+    different = replace(ref, fulfillment_id=str(uuid4()))
+    for targets in (
+        (different,), (ref, different), (replace(ref, version=2),),
+        (replace(ref, actor_id=str(uuid4())),), (replace(ref, contract_service_id=str(uuid4())),),
+        (replace(ref, occurred_at=ref.occurred_at + timedelta(seconds=1)),),
+    ):
+        source.register(replace(facts, targets=targets))
+    missing = service.get_service_costs(reader, row.case_id).data
+    assert missing["status"] == "unknown" and missing["revision"] is None and missing["total"] is None
+
+    # An exact target with an inconsistent allocation still reaches M13's evidence checks.
+    bad = replace(facts.activities[0], weights=(AllocationWeight(row.id, row.version + 1, 1),))
+    source.register(replace(facts, activities=(bad,)))
+    with pytest.raises(ConflictError) as error:
+        service.get_service_costs(reader, row.case_id)
+    assert error.value.code == "cost_source_conflict"
+    assert_reads(service, ["succeeded", "rejected"], 0)
+    source.register(facts)
+    actual = service.get_service_costs(reader, row.case_id).data
+    assert actual["currency"] == "TWD" and actual["total"] == "77.51"
+    assert source.lookup(OTHER_TENANT, facts.targets) == other
+    assert_reads(service, ["succeeded", "rejected", "succeeded"], 1)
+
+
+def test_outage_rechecks_domain_access_and_recovery_reads_the_new_snapshot(work):
+    world, service, reader, row = work
+    source = world.service("M13", "finance_costs")
+    facts = snapshot(row)
+    source.register(facts)
+    first = service.get_service_costs(reader, row.case_id).data
+    source.set_offline(True)
+    for revision in (None, first["revision"]):
+        with pytest.raises(ForbiddenError):
+            service.get_service_costs(replace(reader, scopes=frozenset()), row.case_id, revision=revision)
+        with pytest.raises(NotFoundError):
+            service.get_service_costs(replace(reader, tenant_id=OTHER_TENANT), row.case_id, revision=revision)
+    with pytest.raises(DependencyUnavailableError) as error:
+        service.get_service_costs(reader, row.case_id)
+    assert error.value.status == 503 and error.value.retryable
+    assert service.get_service_costs(reader, row.case_id, revision=first["revision"]).data == first
+    results = ["succeeded"] + ["rejected"] * 5 + ["succeeded"]
+    assert_reads(service, results, 1)
+
+    corrected = replace(facts.rates[0], version=2, per_minute=Decimal("3"))
+    source.register(replace(facts, version=2, rates=(corrected,)))
+    source.set_offline(False)
+    current = service.get_service_costs(reader, row.case_id).data
+    assert current["total"] == "100.01" and current["finance_version"] == 2
+    assert current["revision"] != first["revision"]
+    assert service.get_service_costs(reader, row.case_id, revision=first["revision"]).data == first
+    assert_reads(service, results + ["succeeded", "succeeded"], 2)
