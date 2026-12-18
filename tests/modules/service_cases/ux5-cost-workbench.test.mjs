@@ -92,7 +92,7 @@ async function click(label) {
   await act(async () => node.click());
 }
 
-async function mount(t, readCost, { hasWork = true } = {}) {
+async function mount(t, readCost, { hasWork = true, linked = true, readCase } = {}) {
   const host = document.body.appendChild(document.createElement("main"));
   const app = createRoot(host);
   const requests = [];
@@ -108,9 +108,10 @@ async function mount(t, readCost, { hasWork = true } = {}) {
       return readCost(id, url.searchParams.get("revision"));
     }
     if (method === "GET" && id && !resource) {
-      return Response.json({
-        id, tenant_id: "tenant-1", version: 31, customer_id: customerId, category: "contract",
-        state: "assigned", subject: `原案 ${id}`, first_response_due_at: occurred, linked_contract_id: item.contract_id,
+      return readCase?.() ?? Response.json({
+        id, tenant_id: "tenant-1", version: 31, customer_id: linked ? customerId : null, category: "contract",
+        state: "assigned", subject: `原案 ${id}`, first_response_due_at: occurred, work_queue: "advisory",
+        linked_contract_id: linked ? item.contract_id : null, contract_service_id: linked ? item.contract_service_id : null,
         allowed_actions: ["add_case_interaction", "record_service_fulfillment", "resolve_service_case"],
       }, { headers: { ETag: '"31"', "X-Service-Notice-Id": "notice-1", "X-Service-Notice-State": "delivered",
         "X-Service-Notice-At": occurred } });
@@ -163,12 +164,21 @@ test("work tab reads current cost and original finance evidence on demand", asyn
   assert.ok(requests.every(row => row.method === "GET"));
 });
 
-test("no fulfillment has no selectable snapshot, total or currency", async t => {
-  await mount(t, () => Response.json({ ...missing, items: [], gaps: ["no_fulfillment"] }), { hasWork: false });
+test("an unlinked case with no fulfillment has no selectable snapshot, total or currency", async t => {
+  await mount(t, () => Response.json({ ...missing, customer_id: null, items: [], gaps: ["no_fulfillment"] }),
+    { hasWork: false, linked: false });
   await click("查看成本明細");
   assert.match(panel().textContent, /成本總額未知.*尚無履約紀錄.*財會版本 未提供.*幣別 未知/);
   assert.doesNotMatch(panel().textContent, /實際成本|0|TWD/);
   assert.equal(panel().querySelector("select"), null);
+});
+
+test("a verified zero is distinct from an unknown total, even without shared expenses", async t => {
+  const zero = { ...item, labor: "0", rate: { ...item.rate, per_minute: "0" }, allocations: [] };
+  await mount(t, () => Response.json({ ...actual, total: "0", items: [zero] }));
+  await click("查看成本明細");
+  assert.match(panel().textContent, /實際成本 0 TWD.*每分鐘費率 0.*本案人工費 0/);
+  assert.doesNotMatch(panel().textContent, /未知|本案分攤/);
 });
 
 test("missing finance and partial snapshots keep gaps and null amounts until an explicit current read succeeds", async t => {
@@ -347,11 +357,13 @@ test("a slow current response cannot override a newer history read, nor can late
   assert.equal(costs.length, 5);
 });
 
-test("a mismatched case, customer or digest is never rendered or remembered", async t => {
+test("a mismatched case, customer, contract, service line or digest is never rendered or remembered", async t => {
   const replies = [{ ...actual, case_id: crypto.randomUUID() }, { ...actual, customer_id: crypto.randomUUID() },
+    { ...actual, items: [{ ...item, contract_id: crypto.randomUUID() }] },
+    { ...actual, items: [{ ...item, contract_service_id: crypto.randomUUID() }] },
     { ...actual, revision: "unknown" }, partial];
   await mount(t, () => Response.json(replies.shift()));
-  for (const action of ["查看成本明細", "重新載入", "重新載入"]) {
+  for (const action of ["查看成本明細", "重新載入", "重新載入", "重新載入", "重新載入"]) {
     await click(action);
     assert.ok(panel().querySelector('[data-state="failed"]'));
     assert.equal(panel().querySelector("select"), null);
@@ -361,6 +373,24 @@ test("a mismatched case, customer or digest is never rendered or remembered", as
   await click("重新載入");
   assert.match(panel().textContent, /成本總額未知/);
   assert.equal(panel().querySelector("select").options.length, 2);
+});
+
+test("a denied case reload removes visible cost data, and recovery needs a fresh cost request", async t => {
+  let denied = false;
+  const { costs } = await mount(t, () => Response.json(actual), { readCase: () => denied ? problem(403) : null });
+  await click("查看成本明細");
+  assert.ok(panel().textContent.includes(actual.total));
+  denied = true;
+  await click("重讀原案");
+  assert.equal(panel(), null);
+  assert.ok(!document.body.textContent.includes(actual.total));
+  denied = false;
+  await click("重新整理");
+  assert.equal(panel().querySelector("select"), null);
+  assert.equal(costs.length, 1);
+  await click("查看成本明細");
+  assert.equal(costs.length, 2);
+  assert.ok(panel().textContent.includes(actual.total));
 });
 
 for (const transition of ["case", "fetcher", "tab"]) {
