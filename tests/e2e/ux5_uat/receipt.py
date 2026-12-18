@@ -141,6 +141,7 @@ class Probe(NamedTuple):
     entry: str
     scope: str
     validate: Callable
+    same_revision: bool = False
     population: bool = False
 
     @property
@@ -159,9 +160,9 @@ def probes(selected):
 def validate_selection(context, selected):
     require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
     require(context.get("selected", selected) == selected, "mixed selection")
-    if any(probe.population for probe in probes(selected)):
+    if any(probe.same_revision for probe in probes(selected)):
         require(context["product_sha"] == context["tool_sha"] and context.get("selected") == selected,
-                "audit requires the same revision and selection")
+                "probe requires the same revision and selection")
 
 
 def same(left, right):
@@ -374,10 +375,126 @@ def audit_evidence(folder, context, trace, code, evidence):
     return None
 
 
+def analytics_steps(check):
+    """Match exact requests, observations and records to the pinned synthetic December ledger."""
+    steps = check["steps"]
+    require(isinstance(steps, list) and len(steps) == 10, "missing analytics assertions")
+    base = "/api/v1/analytics/"
+    metric = "service_cost_per_customer"
+    records = f"metrics/{metric}/records"
+    finance, service = "finance-operator", "service-agent"
+    gap = dict(period_start="2026-11-02", period_end="2026-12-01", mode="module_data")
+    mock = dict(period_start="2026-12-01", period_end="2027-01-01", mode="mock_reconciliation")
+
+    def instant(value):
+        require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", value),
+                "invalid analytics time")
+        return datetime.fromisoformat(value)
+
+    gap_time, mock_time, service_time = (steps[i]["period"]["as_of"] for i in (0, 2, 5))
+    source_time = "2026-12-02T01:00:00Z"
+    require(instant(check["started"]) <= instant(gap_time) < instant(mock_time) < instant(service_time)
+            <= instant(check["finished"]) and instant(source_time) <= instant(mock_time),
+            "analytics snapshot outside run or out of order")
+
+    def response(actor, path, filters, timestamp, **fields):
+        query = dict(filters)
+        if path != "metrics":
+            query["as_of"] = timestamp
+        if path == records:
+            query.update(offset="0", group="online_model")
+        period = dict(start=filters["period_start"], end=filters["period_end"], timezone="Asia/Taipei", as_of=timestamp)
+        return dict(actor=actor, path=base + path, query=query, status=200, period=period,
+                    mode=filters["mode"], metric_version="ux4-kpi-v2", **fields)
+
+    def rejection(actor, path, query, **fields):
+        return dict(actor=actor, path=base + path, query=query, status=403, code="ANALYTICS_ACCESS_DENIED", **fields)
+
+    version = "mock-three-service-chains-2026-12-v1"
+    # Fixed controls from MockFacts.ACTIVE_CUSTOMERS and COSTS, independent of the recorded totals.
+    source_ids = ["model-1", "model-2", "shared-study-1", "ai-invoice-1", "data-license-1", "platform-invoice-1"]
+    refs = [dict(module="MOCK", resource="active_service_customer" if i < 2 else "cost_input",
+                 id=key, at=source_time, version=version, link=None) for i, key in enumerate(source_ids)]
+    amounts = dict(numerator="248.35", denominator="2")
+    original = dict(id="service-cost-online_model", at=source_time, group="online_model", state="observed",
+                    sources=refs, **amounts)
+    segment = dict(key="online_model", value="124.175", state="complete", observations=1, pending=0, gaps=[], **amounts)
+    summary = dict(id=metric, value=None, numerator=None, denominator=None, snapshot_visible=True)
+    segmented = dict(**summary, source_version=version, state="segmented", segment=segment,
+                     display="124.175 元", gaps=[], mock_label=1)
+    unavailable = "不可計算"
+    money_gaps = steps[1]["gaps"]
+    require(isinstance(money_gaps, list) and "尚缺同期間成本及有效服務戶清冊。" in money_gaps
+            and "五類必要成本尚未完整歸集。" in money_gaps
+            and all(isinstance(g, str) and g.strip() for g in money_gaps), "missing finance gap")
+    restricted = dict(mock, as_of=service_time)
+    expected = [
+        response(finance, "metrics", gap, gap_time, **summary, state="unavailable", display=unavailable,
+                 source_version="m13-fulfillment-v1", gaps=["尚缺完整成本清冊及可核對的同期有效服務戶。"],
+                 gaps_visible=True, mock_label=0, can_drill=True, can_view_economics=True),
+        response(finance, "service-economics", gap, gap_time, state="unavailable", close_state=None,
+                 gaps=money_gaps, gaps_visible=True, total_cost=None, contribution=None, contributions=[unavailable] * 4),
+        response(finance, "metrics", mock, mock_time, **segmented, buttons=4, can_drill=True, can_view_economics=True),
+        response(finance, "service-economics", mock, mock_time, state="complete", close_state="mock_closed",
+                 gaps=[], gaps_visible=True, total_cost="800.01", contribution="4999.99",
+                 contributions=["4,999.99", "351.65", "1,561.67", "3,086.67"]),
+        response(finance, records, mock, mock_time, metric=metric, source_version=version, records=[original],
+                 total=1, next_offset=None, gaps=[], visible_ids=source_ids, editable=0),
+        response(service, "metrics", mock, service_time, **segmented, buttons=0, details=0, detail_requests=0,
+                 can_drill=False, can_view_economics=False),
+        rejection(service, records, dict(restricted, offset="0", group="online_model")),
+        rejection(service, "service-economics", restricted),
+        dict(actor="sales", path=base + "metrics", query=mock, status=403,
+             message="目前身分無權查看此資料。", tables=0, detail_requests=0),
+        rejection("sales", "metrics", mock),
+    ]
+    for index, (actual, required) in enumerate(zip(steps, expected, strict=True)):
+        require(same(actual, required), f"invalid analytics observation {index + 1} at {check['width']}")
+
+
+def analytics_evidence(folder, context, trace, code, evidence):
+    checks = trace["checks"]
+    require(len(checks) == len(WIDTHS)
+            and set(trace) == {"binding", "entry", "platform", "os_version", "headed", "checks", "result"},
+            "incomplete analytics trace")
+    states = {"gap", "summary", "drill", "restricted", "denied"}
+    failures = []
+    for check in checks:
+        width = check["width"]
+        images = check["screenshots"]
+        require(isinstance(images, dict) and images.keys() <= states | {"failure"}, "invalid analytics images")
+        for state, sha in images.items():
+            name = f"analytics-{state}-{width}.png"
+            evidence[name] = screenshot(folder, name, width)
+            require(sha == evidence[name], "analytics screenshot mismatch")
+        if check["result"] == "FAIL":
+            require(code == 1 and check["stage"] and check["failure"] in ("timeout", "interaction"),
+                    "invalid analytics failure")
+            failures.append(f"{width} {check['stage']} {check['failure']}")
+            continue
+        require(check["result"] == "PASS" and images.keys() == states
+                and len(set(images.values())) == len(states) and set(check) == {
+            "width", "height", "locale", "timezone", "brand", "version", "result", "steps", "screenshots",
+            "before", "after", "started", "finished", "write_requests", "external_requests",
+        }, "invalid analytics check")
+        before = check["before"]
+        require(set(before) == {"outbox", "relayed_events", "assets", "pending_retries"}
+                and all(type(x) is int and x >= 0 for x in before.values()) and same(before, check["after"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]),
+                "unexpected analytics side effect")
+        analytics_steps(check)
+    if code:
+        require(failures, "missing analytics failure")
+        return ", ".join(failures)
+    return None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S20.1": Probe("audit.mjs", "audit", "/admin/?as=internal-auditor#/audit/evidence",
-                   "audit_population_lock", audit_evidence, population=True),
+                   "audit_population_lock", audit_evidence, same_revision=True, population=True),
+    "S21.4": Probe("analytics.mjs", "analytics", "/admin/?as=finance-operator#/crm/funnel",
+                   "analytics_cost_sources", analytics_evidence, same_revision=True),
 }
 
 

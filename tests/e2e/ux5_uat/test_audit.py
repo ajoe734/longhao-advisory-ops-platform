@@ -266,9 +266,9 @@ def test_audit_cli_dispatch_and_recheck(tmp_path, monkeypatch, observations, out
             validate(folder, context, rows, ["S20.1"], report)
 
 
-def test_all_requires_both_probes_bound_to_same_selection(tmp_path, observations):
+def test_workbench_and_audit_share_one_partial_selection(tmp_path, observations):
     context, rows, original, world = observations
-    selected = list(rows)
+    selected = ["S00.1", "S20.1"]
     binding = dict(context, selected=selected)
     _, _, codes = workbench(tmp_path)
     for path in tmp_path.glob("*.json"):
@@ -276,8 +276,14 @@ def test_all_requires_both_probes_bound_to_same_selection(tmp_path, observations
     codes["audit"] = 0
     artifacts(tmp_path, dict(original, binding=binding), dict(world, binding=binding))
     report = receipt.report(tmp_path, binding, rows, selected, codes)
-    assert report["totals"] == {"PASS": 2, "FAIL": 0, "BLOCKED": 353, "NOT_RUN": 0}
-    assert validate(tmp_path, binding, rows, selected, report)["exit_code"] == 2
+    assert report["totals"] == {"PASS": 2, "FAIL": 0, "BLOCKED": 0, "NOT_RUN": 353}
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    sha = write_json(tmp_path / "receipt.json", report)
+    verify = [sys.executable, receipt.HERE / "receipt.py", tmp_path, "--receipt-sha256", sha,
+              "--product-sha", binding["product_sha"], "--tool-sha", binding["tool_sha"],
+              "--run-id", binding["run_id"], "--case", "S00.1", "--case", "S20.1"]
+    assert subprocess.run(verify).returncode == 0
+    assert subprocess.run([*verify, "--require-full"]).returncode == 2
     write_json(tmp_path / "audit.json", original)
     with pytest.raises(ValueError, match="mixed browser run"):
         receipt.report(tmp_path, binding, rows, selected, codes)
