@@ -209,3 +209,81 @@ test("inconsistent success responses never present missing evidence as actual or
   await click("重新載入");
   assert.match(panel().textContent, /實際成本 77\.510031 TWD/);
 });
+
+for (const [status, title] of [
+  [401, "請重新登入"], [403, "目前無權"], [404, "查無可讀取"], [409, "成本來源版本衝突"],
+  [503, "財會來源暫時無法連線"], [null, "無法取得原案成本"],
+]) {
+  test(`a ${status ?? "network"} failure drops old costs and permits explicit recovery without remounting forms`, async t => {
+    const pending = Promise.withResolvers();
+    const { costs, requests } = await mount(t, () => costs.length === 2 ? pending.promise : Response.json(actual));
+    const minutes = document.querySelector('input[name="minutes"]');
+    minutes.value = "45";
+    const message = document.querySelector('textarea[aria-label="對客處置摘要"]');
+    await act(async () => {
+      const code = document.querySelector('select[aria-label="結案類型"]');
+      code.value = "resolved";
+      code.dispatchEvent(new window.Event("change", { bubbles: true }));
+      Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set.call(message, "測試處置");
+      message.dispatchEvent(new window.Event("input", { bubbles: true }));
+    });
+    const assertForms = () => {
+      assert.ok(minutes.isConnected && message.isConnected);
+      assert.equal(minutes.value, "45");
+      assert.equal(message.value, "測試處置");
+      assert.ok(button("記錄實際履約").matches(":enabled"));
+      assert.ok(button("結案").matches(":enabled"));
+    };
+    await click("查看成本明細");
+    assert.ok(panel().textContent.includes(actual.total));
+    await click("重新查詢成本");
+    assertForms();
+    assert.ok(panel().querySelector('[data-state="loading"]'));
+    assert.ok(button("重新查詢成本").disabled);
+    assert.doesNotMatch(panel().textContent, /實際成本|77\.510031|synthetic-rate|synthetic-expense/);
+    await act(async () => {
+      if (status) pending.resolve(problem(status));
+      else pending.reject(new TypeError("private detail"));
+    });
+    const denied = status === 401 || status === 403;
+    const alert = panel().querySelector('[role="alert"]');
+    assert.equal(alert.dataset.state, denied ? "denied" : "failed");
+    assert.ok(alert.textContent.includes(title));
+    if (status) assert.ok(alert.textContent.includes(`trace-${status}`));
+    if (denied) assert.equal(panel().querySelector("select"), null);
+    assert.doesNotMatch(panel().textContent, /private detail|實際成本|77\.510031|synthetic-rate|synthetic-expense|成本總額未知/);
+    assertForms();
+    assert.equal(costs.length, 2);
+    await click(denied ? "重新查詢成本" : "重新載入");
+    assertForms();
+    assert.ok(panel().textContent.includes(actual.total));
+    assert.equal(panel().querySelector('[role="alert"]'), null);
+    assert.deepEqual(costs.map(row => row.path), Array(3).fill(`/api/v1/service-cases/${caseId}/costs`));
+    assert.equal(requests.length, 4 + costs.length);
+    assert.ok(requests.every(row => row.method === "GET"));
+  });
+}
+
+test("denied cost access leaves an actual case interaction submit available with its original ETag", async t => {
+  const { requests, costs } = await mount(t, () => problem(403));
+  await click("查看成本明細");
+  assert.ok(panel().querySelector('[data-state="denied"]'));
+  const form = button("附加於原案件").form;
+  const asset = crypto.randomUUID();
+  form.elements.namedItem("asset").value = asset;
+  form.elements.namedItem("occurred").value = "2026-12-01T12:00";
+  form.elements.namedItem("summary").value = "合成互動";
+  await click("附加於原案件");
+  const writes = requests.filter(row => row.method !== "GET");
+  assert.deepEqual(writes.map(row => [row.method, row.path]), [["POST", `/api/v1/service-cases/${caseId}/interactions`]]);
+  const { headers, body } = writes[0].init;
+  assert.equal(headers["If-Match"], '"31"');
+  assert.ok(headers["Idempotency-Key"]);
+  assert.deepEqual(JSON.parse(body), {
+    channel: "web", direction: "inbound", occurred_at: new Date("2026-12-01T12:00").toISOString(),
+    content_asset_id: asset, summary: "合成互動",
+  });
+  assert.match(document.body.textContent, /作業已記錄/);
+  assert.equal(costs.length, 1);
+  assert.ok(button("查看成本明細"));
+});
