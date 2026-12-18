@@ -87,7 +87,10 @@ def exercise(client, world, width):
     assert [c["portfolio_ref"] for c in view["candidates"] if c["state"] == "eligible"] == ["model-a", "model-b"]
     display(view)
     committed = counters()
-    assert committed == dict(before, relayed_events=before["relayed_events"] + 1)
+    newly_relayed = world.relay()[before["relayed_events"] - world.relay_start:]
+    assert committed == dict(before, relayed_events=before["relayed_events"] + len(newly_relayed))
+    assert [event["correlation"] for event in newly_relayed if event["aggregate"] == "portfolio_matching"] == [
+        steps[2]["correlation"]]
     after_command = world.snapshot()
     reloaded = lookup().json()
     assert view == reloaded
@@ -317,3 +320,30 @@ def test_matching_dispatch_and_cli(tmp_path, monkeypatch, matching_observations,
         (folder / "receipt.json").write_bytes(raw)
         (folder / "matching-world.json").unlink()
         assert invoke(verify).returncode == 2
+
+
+@pytest.mark.parametrize("kind", ["delivery", "matching", "other", "no_proof", "same_command"])
+def test_shared_tick_requires_proof_of_independent_delivery(tmp_path, matching_observations, kind):
+    from uuid import uuid4
+
+    context, rows, original, stored = matching_observations
+    trace, world = deepcopy(original), deepcopy(stored)
+    check = trace["checks"][-1]
+    check["committed"]["relayed_events"] += 1
+    check["after"]["relayed_events"] += 1
+    additional = dict(type="delivery.status_changed", aggregate="delivery", correlation=str(uuid4()))
+    if kind == "matching":
+        additional = next(event for event in world["relay"] if event["aggregate"] == "portfolio_matching")
+    if kind == "other":
+        additional["type"] = "unexpected"
+    if kind == "same_command":
+        additional["correlation"] = check["steps"][2]["correlation"]
+    if kind != "no_proof":
+        world["relay"].append(additional)
+    artifacts(tmp_path, trace, world)
+    codes = dict.fromkeys((*receipt.SETUP, "matching"), 0)
+    if kind == "delivery":
+        assert receipt.report(tmp_path, context, rows, [SCREEN], codes)["result"] == "PARTIAL"
+    else:
+        with pytest.raises(ValueError, match="unexpected matching"):
+            receipt.report(tmp_path, context, rows, [SCREEN], codes)

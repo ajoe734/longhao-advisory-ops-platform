@@ -82,6 +82,7 @@ class MatchingWorld:
         inputs = self.world.service("M03", "matching_inputs")
         inputs.set_catalog(*catalog(self.summary, self.risk_at))
         self.before = self.snapshot()["counts"]
+        self.relay_start = self.world.status()["relayed_events"]
         (directory / "matching-subject.json").write_text(json.dumps(self.assessment), encoding="utf-8")
 
     def snapshot(self):
@@ -105,7 +106,16 @@ class MatchingWorld:
 
     def evidence(self, binding):
         return dict(binding=binding, assessment=self.assessment, risk_at=self.risk_at.isoformat().replace("+00:00", "Z"),
-                    before=self.before, **self.snapshot())
+                    before=self.before, relay_start=self.relay_start, relay=self.relay(), **self.snapshot())
+
+    def relay(self):
+        # The shared tick can also advance a timed-out synthetic M09 delivery.
+        # Preserve only event metadata, with absolute positions in the global counter.
+        total = self.world.status()["relayed_events"]
+        events = list(self.world.events)
+        receipt.require(len(events) == total, "truncated synthetic relay")
+        return [dict(type=e["event_type"], aggregate=e["aggregate_type"], correlation=e["correlation_id"])
+                for e in events[self.relay_start:]]
 
 
 class AuditWorld:

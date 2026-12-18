@@ -577,6 +577,8 @@ def matching_evidence(folder, context, trace, code, evidence):
     payload = dict(action="evaluate", actor_id=actor_id, purpose="suitability_review",
                    evaluation_version=2, rule_version=view["rule_version"])
     previous = None
+    relay_start, relay = world["relay_start"], world["relay"]
+    require(type(relay_start) is int and relay_start >= 0 and isinstance(relay, list), "invalid matching relay")
     keys, correlations = set(), set()
     for i, check in enumerate(trace["checks"]):
         command, audit, event = (world[key][i] for key in ("commands", "audits", "events"))
@@ -605,11 +607,21 @@ def matching_evidence(folder, context, trace, code, evidence):
         ]
         require(same(check["steps"], expected), f"invalid matching assertions at {check['width']}")
         baseline = check["before"]
-        committed = dict(baseline, relayed_events=baseline["relayed_events"] + 1)
-        require((previous is None or same(previous, baseline)) and same(check["committed"], committed)
-                and same(check["after"], committed)
+        committed = check["committed"]
+        start, end = baseline["relayed_events"], committed["relayed_events"]
+        require(type(end) is int and relay_start <= start < end <= relay_start + len(relay)
+                and (same(previous, baseline) if i else start == relay_start)
+                and same(committed, dict(baseline, relayed_events=end)) and same(check["after"], committed)
                 and same([check["write_requests"], check["external_requests"]], [1, 0]),
                 "unexpected matching side effect")
+        # POST advances the shared synthetic workers. Only independently correlated
+        # M09 delivery retries may accompany the one matching event in this interval.
+        interval = relay[start - relay_start:end - relay_start]
+        matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
+        require(interval.count(matching) == 1 and all(
+            row == matching or (row["type"] == "delivery.status_changed" and row["aggregate"] == "delivery"
+                                and str(UUID(row["correlation"])) == row["correlation"] != correlation)
+            for row in interval), "unexpected matching relay")
         previous = committed
         start, end = (datetime.fromisoformat(check[key]) for key in ("started", "finished"))
         require(start <= end and (i or start <= datetime.fromisoformat(view["evaluated_at"]) <= end),
