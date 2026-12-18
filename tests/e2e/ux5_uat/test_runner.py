@@ -160,7 +160,8 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     repo.mkdir()
     output.mkdir()
     observed = []
-    names = {"audit", "matching"}
+    names = {p.command for p in receipt.probes(context["selected"]) if p.world}
+    assert names == {"audit", "matching", "member"}
 
     @contextmanager
     def fixture(root, env, commands):
@@ -184,7 +185,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", dispatch)
     commands = {}
     run.capture(repo, output, context, commands)
-    assert observed == ["browser", "matching", "audit", "analytics"]
-    assert commands == {"fixture": 0, "browser": 0, "matching": 1, "audit": 0, "analytics": 0}
+    assert observed == ["browser", "matching", "member", "audit", "analytics"]
+    assert commands == {"fixture": 0, "browser": 0, "matching": 1, "member": 0, "audit": 0, "analytics": 0}
     for name in names:
         assert (output / f"{name}-world.json").read_text() == name
