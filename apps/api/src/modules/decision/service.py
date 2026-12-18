@@ -25,6 +25,10 @@ TERMINAL_STATES = {
     "DECISION_SOURCE_EXPIRED": "source_expired", "DECISION_MEMBER_BINDING_EXPIRED": "source_expired",
     "DECISION_SOURCE_WITHDRAWN": "source_withdrawn", "DECISION_MEMBER_BINDING_INACTIVE": "source_withdrawn",
 }
+_LINKED_RESEARCH_FIELDS = (
+    "report_id", "report_version_id", "publication_id", "title",
+    "version_number", "report_content_sha256", "signed_at", "published_at",
+)
 
 
 def _block_view(block: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -361,9 +365,10 @@ class DecisionInbox:
                     return None, False, (409, quarantine.code, quarantine.detail, False)
             research = self._find_research(case, now) if action == "link_research" else None
             if research is not None:
-                match = next((row for row in research if row["report_version_id"] == report_version_id), None)
-                if match is None:
-                    raise PlatformError(409, "DECISION_RESEARCH_UNAVAILABLE", "指定研究已失效、未正式發布或標的不符。")
+                match = next((row for row in research if row.get("report_version_id") == report_version_id), None)
+                if match is None or any(match.get(field) in (None, "") for field in _LINKED_RESEARCH_FIELDS):
+                    raise PlatformError(409, "DECISION_RESEARCH_UNAVAILABLE", "指定研究已失效、撤回、未正式發布或不符本次決策支持範圍。")
+                match = {field: match[field] for field in _LINKED_RESEARCH_FIELDS}
             else:
                 match = None
             if action in HANDOFF_ACTIONS:
@@ -459,6 +464,9 @@ class DecisionInbox:
             "recorded_at": recorded_at, "version": case.version,
             "reason_code": conflict["query_reason"] if conflict else reason if action == "quarantine" else None,
             "target_payload_sha256": conflict["payload_sha256"] if conflict else None,
+            "linked_report_version_id": case.linked_research["report_version_id"] if action == "link_research" and case.linked_research else None,
+            "linked_publication_id": case.linked_research["publication_id"] if action == "link_research" and case.linked_research else None,
+            "linked_report_content_sha256": case.linked_research["report_content_sha256"] if action == "link_research" and case.linked_research else None,
         })
         payload = {
             "decision_case_id": case.id, "action": action, "state": case.state, "actor_role": role,
