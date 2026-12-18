@@ -194,3 +194,191 @@ def test_service_originals_and_browser_assertions(tmp_path, observations):
         }}'''
     subprocess.run(["node", "--input-type=module", "-e", script], check=True,
                    input=json.dumps(trace["checks"][0]["steps"]).encode())
+
+
+@pytest.mark.parametrize("index", range(11))
+def test_missing_service_step(tmp_path, observations, index):
+    context, rows, original, world = observations
+    trace = deepcopy(original)
+    trace["checks"][1]["steps"].pop(index)
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match="missing service assertion"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("fault", [
+    "product_sha", "tool_sha", "run_id", "world_binding", "entry", "selection", "wrong_width", "missing_width",
+    "missing_world", "missing_trace", "missing_png", "reuse_png", "stale_png", "missing_original", "server_time",
+    "wrong_digest", "missing_detail", "replay", "actor", "method", "etag", "wrong_case", "version", "fixture",
+    "queue", "route", "work_version", "history_version", "header", "contract", "notes", "dispatch",
+    "mixed_note", "mixed_response", "wrong_approval", "delivered", "allowed", "leak", "controls",
+    "write", "external", "outbox", "resolution", "interaction", "notification", "state", "audit", "skip",
+])
+def test_reject_service_evidence(tmp_path, observations, fault):
+    context, rows, original, source = observations
+    trace, world = deepcopy((original, source))
+    check = trace["checks"][1]
+    steps = check["steps"]
+    detail = steps[2]["http"]["detail"]
+    dispatch = steps[5]["http"]["responses"]
+    denied = steps[9]["http"]["detail"]
+    # For semantic faults also recompute the server digest, so these cases
+    # exercise independent reconstruction even with matching file hashes.
+    if fault in {"product_sha", "tool_sha", "run_id"}:
+        trace["binding"][fault] = "b" * 40
+    elif fault == "world_binding":
+        world["binding"] = dict(context, run_id="other")
+    elif fault == "entry":
+        trace["entry"] = ENTRY + "/other"
+    elif fault == "selection":
+        trace["binding"]["selected"] = ["S00.1"]
+    elif fault == "wrong_width":
+        check["width"] = 1280
+    elif fault == "missing_width":
+        trace["checks"].pop()
+    elif fault == "missing_original":
+        world["http"].pop()
+    elif fault == "server_time":
+        world["http"][0]["at"] = check["finished"]
+    elif fault == "wrong_digest":
+        world["http"][0]["sha256"] = "0" * 64
+    elif fault == "missing_detail":
+        del steps[7]["http"]["detail"]
+    elif fault == "replay":
+        steps[7]["http"]["detail"] = steps[5]["http"]["detail"]
+    elif fault == "actor":
+        detail["actor_id"] = denied["actor_id"]
+    elif fault == "method":
+        detail["method"] = "POST"
+    elif fault == "etag":
+        detail["etag"] = '"1"'
+    elif fault == "wrong_case":
+        detail["body"] = steps[5]["http"]["detail"]["body"]
+    elif fault == "version":
+        detail["body"]["version"] += 1
+    elif fault == "fixture":
+        world["cases"][0]["version"] = 1
+    elif fault == "queue":
+        steps[0]["cells"][0] = steps[3]["cells"][0]
+    elif fault == "route":
+        steps[5]["entry"] = steps[2]["entry"]
+    elif fault == "work_version":
+        steps[1]["version"] = "案件版本 v1"
+    elif fault == "history_version":
+        steps[7]["version"] = "案件版本 v1"
+    elif fault == "header":
+        steps[7]["header"] = steps[2]["header"]
+    elif fault == "contract":
+        steps[5]["refs"] = steps[2]["refs"]
+    elif fault == "notes":
+        steps[7]["notes"] = steps[2]["notes"]
+    elif fault == "dispatch":
+        steps[5]["responses"][-1] = "送達狀態：delivered"
+    elif fault == "mixed_note":
+        steps[2]["http"]["interactions"]["body"]["items"][0]["case_id"] = world["cases"][1]["id"]
+    elif fault == "mixed_response":
+        dispatch["body"]["items"][-1]["response"]["case_id"] = world["cases"][0]["id"]
+    elif fault == "wrong_approval":
+        dispatch["body"]["items"][1]["approval"]["draft_id"] = world["cases"][0]["id"]
+    elif fault == "delivered":
+        dispatch["body"]["items"][-1]["response"]["state"] = "delivered"
+    elif fault == "allowed":
+        denied["status"] = 200
+    elif fault == "leak":
+        denied["body"]["case"] = world["cases"][1]
+    elif fault == "controls":
+        steps[2]["close_disabled"] = False
+    elif fault == "write":
+        check["write_requests"] = 1
+    elif fault == "external":
+        check["external_requests"] = 1
+    elif fault == "outbox":
+        check["after"]["outbox"] += 1
+    elif fault in ("resolution", "interaction", "notification"):
+        world["after"][{"resolution": "resolutions", "interaction": "interactions", "notification": "attempts"}[fault]] += 1
+    elif fault == "state":
+        world["unchanged"] = False
+    elif fault == "audit":
+        world["audits"].pop()
+    elif fault == "skip":
+        check["result"] = "SKIPPED"
+    else:
+        assert fault in ("missing_world", "missing_trace", "missing_png", "reuse_png", "stale_png")
+    by_id = {o["correlation"]: o for o in world["http"]}
+    for step in steps:
+        for item in step["http"].values():
+            by_id[item["correlation"]]["sha256"] = receipt.service_digest(item)
+    artifacts(tmp_path, trace, world)
+    if fault in ("missing_world", "missing_trace", "missing_png"):
+        name = {"missing_world": "service-world.json", "missing_trace": "service.json",
+                "missing_png": "service-reload-1440.png"}[fault]
+        (tmp_path / name).unlink()
+    if fault in ("reuse_png", "stale_png"):
+        (tmp_path / "service-reload-1440.png").write_bytes(image(1440, 1))
+        if fault == "reuse_png":
+            check["screenshots"]["reload"] = check["screenshots"]["initial"]
+            write_json(tmp_path / "service.json", trace)
+    with pytest.raises(ValueError):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
+def test_service_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
+    """Keep real CLI selection, runner and verifier. Stand in only for build, listener and browser."""
+    context, rows, original, world = observations
+    head = context["tool_sha"]
+    folder = tmp_path / "output"
+    args = [str(folder), "--product-sha", head, "--tool-sha", head, "--run-id", "offline", "--case", SCREEN]
+    invoke = subprocess.run
+
+    @contextmanager
+    def fixture(repo, env, commands):
+        assert receipt.decode((repo / "service-binding.json").read_bytes()) == context
+        assert list(repo.glob('*-binding.json')) == [repo / 'service-binding.json']
+        yield "offline"
+        if outcome != "missing":
+            write_json(repo / "service-world.json", world)
+        commands["fixture"] = 0
+
+    def dispatch(command, **kwargs):
+        if command[0] != "node":
+            return invoke(command, **kwargs)
+        assert command == ["node", receipt.HERE / "service.mjs", "offline", folder]
+        assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=ENTRY, widths=receipt.WIDTHS)
+        trace = deepcopy(original)
+        if outcome == "failure":
+            trace["result"] = "FAIL"
+            trace["checks"][1].update(result="FAIL", stage="reload", failure="interaction",
+                                      screenshots={"failure": receipt.digest(image(1440, 0))})
+        artifacts(folder, trace)
+        return subprocess.CompletedProcess(command, int(outcome == "failure"))
+
+    monkeypatch.setattr(run, "prepare", lambda repo, ctx, log, env: log.update(dict.fromkeys(receipt.SETUP[:-1], 0)))
+    monkeypatch.setattr(run, "fixture", fixture)
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    monkeypatch.setattr(sys, "argv", ["run.py", *args])
+    code = {"partial": 0, "failure": 1, "missing": 2}[outcome]
+    assert run.main() == code
+    raw = receipt.artifact(folder, "receipt.json")
+    report = receipt.decode(raw)
+    row, = [case for case in report["cases"] if case["case_id"] == SCREEN]
+    assert row["result"] == ("PASS", "FAIL", "BLOCKED")[code]
+    assert row["executed"] == int(code < 2) and row["skipped"] == 0
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    assert report["totals"]["NOT_RUN"] == 354
+    assert row["test_id"] == "service.mjs::service" and row["entry"] == ENTRY
+    verify = [sys.executable, receipt.HERE / "receipt.py", *args, "--receipt-sha256", receipt.digest(raw)]
+    assert invoke(verify).returncode == code
+    if code == 1:
+        assert row["reason"] == "1440 reload interaction" and "service-failure-1440.png" in row["evidence"]
+    if code == 0:
+        assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS)
+        assert invoke([*verify, "--require-full"]).returncode == 2
+        for change in (dict(executed=0), dict(skipped=1), dict(evidence={})):
+            with pytest.raises(ValueError, match="receipt differs"):
+                validate(folder, context, rows, [SCREEN], dict(report, cases=[
+                    dict(case, **change) if case is row else case for case in report["cases"]
+                ]))
+        (folder / "receipt.json").write_bytes(raw)
+        (folder / "service-world.json").unlink()
+        assert invoke(verify).returncode == 2
