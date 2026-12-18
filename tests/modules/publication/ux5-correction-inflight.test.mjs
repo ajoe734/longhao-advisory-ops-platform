@@ -167,6 +167,11 @@ for (const change of ["version", "revocation"]) {
     act(dispatchSubmit);
     assert.ok(lookup().disabled);
     assert.ok(submit().disabled);
+    if (change === "revocation") {
+      render(original);
+      assert.ok(lookup().disabled, "grant restoration cannot release a pending request");
+      render(updated);
+    }
     await act(async () => pending.resolve());
     assert.doesNotMatch(document.body.textContent, /處理中/);
     if (change === "revocation") {
@@ -209,11 +214,11 @@ test("switching original isolates the next draft and its pending callback from a
 
 test("late rejection after unmount does not affect a remounted workspace", async t => {
   const pending = Promise.withResolvers();
-  const { app, calls } = mount(t, () => pending.promise);
+  const { app, calls, render } = mount(t, () => pending.promise);
   click(submit());
   act(() => app.render(null));
   assert.equal(find("form"), null);
-  act(() => app.render(createElement(CorrectionWorkspace, { original: ready(original), replacement: null })));
+  render(original, null);
   await act(async () => pending.reject(new Error("unmounted")));
   assert.equal(find('[role="alert"]'), null);
   assert.equal(field().value, "");
