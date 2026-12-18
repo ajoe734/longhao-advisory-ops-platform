@@ -1,6 +1,7 @@
 """Authenticated UC-20 routes alongside the existing /audit APIs."""
 from __future__ import annotations
 
+import json
 import re
 from functools import lru_cache
 from uuid import UUID, uuid5
@@ -33,9 +34,18 @@ def _validator(name: str) -> Draft202012Validator:
     )
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError("duplicate JSON member")
+        fields[key] = value
+    return fields
+
+
 async def _request_body(request: Request, name: str) -> dict:
     try:
-        value = await request.json()
+        value = json.loads(await request.body(), object_pairs_hook=_unique_fields)
     except (ValueError, UnicodeError) as error:
         raise PlatformError(400, "AUDIT_INVALID_JSON") from error
     issue = next(_validator(name).iter_errors(value), None)
