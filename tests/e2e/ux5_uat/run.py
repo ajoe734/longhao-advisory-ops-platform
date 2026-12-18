@@ -366,7 +366,7 @@ class CatalogWorld:
                                                       at=a.recorded_at.isoformat()) for a in audits])
 
 
-async def observe_http(app, scope, receive, send, actor, observations, *, service=False):
+async def observe_http(app, scope, receive, send, actor, observations, *, service=False, denied_reads=None):
     """Bind browser JSON to the actual ASGI exchange without keeping authorization headers."""
     from datetime import UTC, datetime
     from starlette.datastructures import Headers
@@ -386,6 +386,10 @@ async def observe_http(app, scope, receive, send, actor, observations, *, servic
             body.extend(message["body"])
             if not message.get("more_body"):
                 record["body"] = receipt.decode(bytes(body))
+                if denied_reads is not None and record["status"] == 403:
+                    # HTTP observations only. A refused GET need not create a command-bus audit.
+                    denied_reads.append(dict(operation=scope["route"].operation_id, actor=record["actor_id"],
+                                             correlation=record["correlation"], code=record["body"]["code"]))
                 checksum = receipt.service_digest(record) if service else receipt.canonical(record)
                 observations.append(dict(at=datetime.now(UTC).isoformat(), correlation=record["correlation"],
                                          sha256=checksum))
@@ -415,6 +419,7 @@ class PeopleWorld:
         self.directory = sorted(actor for tenant, actor in runtime.people.identities if tenant == receipt.TENANT)
         self.before = None
         self.http = []
+        self.denied_reads = []
         self.writes = 0
 
     def snapshot(self):
@@ -438,7 +443,8 @@ class PeopleWorld:
                 self.audit_start = len(self.store.audits())
             actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
             if scope["method"] == "GET":
-                return await observe_http(self.app, scope, receive, send, actor, self.http)
+                return await observe_http(self.app, scope, receive, send, actor, self.http,
+                                          denied_reads=self.denied_reads)
         if self.before is not None and scope["method"] != "GET":
             self.writes += 1
         await self.app(scope, receive, send)
@@ -448,7 +454,7 @@ class PeopleWorld:
             return dict(binding=binding, http=[])
         audits = self.store.audits()[self.audit_start:]
         return dict(binding=binding, directory=self.directory, history=self.history, http=self.http,
-                    before=self.before, after=self.snapshot(), writes=self.writes,
+                    before=self.before, after=self.snapshot(), writes=self.writes, denied_reads=self.denied_reads,
                     audits=[dict(tenant=str(a.tenant_id), actor=str(a.actor_id), action=a.action,
                                  outcome=a.outcome, correlation=str(a.correlation_id)) for a in audits])
 

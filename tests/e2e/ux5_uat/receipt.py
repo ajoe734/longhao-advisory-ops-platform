@@ -1145,7 +1145,8 @@ def people_originals(world, directory):
             and before["people_commands"] == 6 and re.fullmatch("[0-9a-f]{64}", before["projection"])
             and same(before, world["after"]) and same(world["writes"], 0), "People command or projection changed")
     policy, rows, history = directory["policy"], directory["items"], world["history"]
-    require(policy["status"] == "TBD" and policy["mode"] == "synthetic"
+    require(isinstance(rows, list) and isinstance(history, list)
+            and policy["status"] == "TBD" and policy["mode"] == "synthetic"
             and policy["version"] == "ux4-people-synthetic-v1" and policy["pending_company_decisions"]
             and [r["staff_id"] for r in rows] == world["directory"] == sorted(set(world["directory"]))
             and all(r["employment"] == "active" for r in rows)
@@ -1165,7 +1166,7 @@ def people_originals(world, directory):
                     and datetime.fromisoformat(r["effective_at"]) <= datetime.fromisoformat(r["proposed_at"])
                     <= datetime.fromisoformat(r["decided_at"]) for r in history), "invalid People approvals")
     qualification, training, review = (r["details"] for r in history)
-    require(str(UUID(qualification["credential_id"])) == qualification["credential_id"]
+    require(isinstance(qualification["credential_id"], str) and str(UUID(qualification["credential_id"])) == qualification["credential_id"]
             and training["course_code"] == "analyst_report"
             and qualification["valid_until"] == training["valid_until"] == review["review_due_at"]
             == signer["review_due_at"], "mixed People eligibility")
@@ -1186,6 +1187,7 @@ def people_evidence(folder, context, trace, code, evidence):
     directory = trace["checks"][0]["steps"][0]["http"]["list"]["body"]
     first, signer = people_originals(world, directory)
     originals = iter(world["http"])
+    refusals = []
     seen = set()
     previous = max(datetime.fromisoformat(r["decided_at"]) for r in world["history"])
     for check in trace["checks"]:
@@ -1200,9 +1202,10 @@ def people_evidence(folder, context, trace, code, evidence):
             denied = phase == "denied"
             row = first if load else signer
             http = step["http"]
-            require(http.keys() == ({"list", "detail"} if load or denied else {"detail"}), "missing People GET")
+            requests = ("list", "detail") if load or denied else ("detail",)
+            require(http.keys() == set(requests), "missing People GET")
             expected = dict(phase=phase, entry=trace["entry"], http=http)
-            for name in (("list", "detail") if load or denied else ("detail",)):
+            for name in requests:
                 item = http[name]
                 cid = item["correlation"]
                 original = next(originals, None)
@@ -1219,6 +1222,8 @@ def people_evidence(folder, context, trace, code, evidence):
                     body = dict(type="https://example.invalid/problems/people_staff_required", title="PEOPLE_STAFF_REQUIRED",
                                 status=403, code="PEOPLE_STAFF_REQUIRED", retryable=False, correlation_id=cid,
                                 detail="此工作區只供有效人員使用。")
+                    refusals.append(dict(operation="list_people_staff" if name == "list" else "get_people_staff",
+                                         actor=OTHER_MEMBER, correlation=cid, code=body["code"]))
                 elif name == "list":
                     body = directory
                 else:
@@ -1238,6 +1243,7 @@ def people_evidence(folder, context, trace, code, evidence):
             require(same(step, expected), "wrong People selection or display")
     # These GETs return correlated HTTP problems. They do not enter the
     # platform command bus, so a new command-denial audit is unexpected too.
+    require(same(refusals, world["denied_reads"]), "missing or mixed People refusal")
     require(not list(originals) and world["audits"] == [], "unexpected People HTTP or command audit")
     return None
 
