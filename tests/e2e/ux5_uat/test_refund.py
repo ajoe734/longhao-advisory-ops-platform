@@ -221,3 +221,85 @@ def test_refund_rejects_even_rehashed_exchange(tmp_path, observations, fault):
         (tmp_path / "refund-lookup-1280.png").write_bytes(image(1280, 0))
     with pytest.raises(ValueError):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+def test_mounted_refund_app(observations):
+    """Build the App in memory and replay the exact same-origin reads at the fetch boundary."""
+    _, _, trace, world, bootstrap = observations
+    script = r"""
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { readRefund, assertRefund } from "./tests/e2e/ux5_uat/refund.mjs";
+const { steps, subject, bootstrap } = JSON.parse(readFileSync(0, "utf8"));
+const root = resolve("apps/admin");
+const require = createRequire(resolve(root, "package.json"));
+const { JSDOM } = require("jsdom");
+const { build } = require("vite");
+const { output } = await build({ root, configFile: false, logLevel: "error", build: { write: false } });
+const script = output.find(file => file.isEntry).code;
+const [initial, lookup, reload, denied] = steps;
+for (const pair of [[initial, lookup], [reload, denied]]) {
+  const { window } = new JSDOM('<div id="root"></div>', { url: "https://example.invalid" + initial.entry,
+    runScripts: "outside-only", pretendToBeVisual: true });
+  const { document } = window;
+  const requests = [...pair], errors = [];
+  window.fetch = async (path, init = {}) => {
+    if (Object.hasOwn(bootstrap, path)) return Response.json(bootstrap[path]);
+    const item = requests.shift()?.http;
+    if (!item || item.path !== path || init.method !== "GET" || init.credentials !== "same-origin" ||
+        init.body || new Headers(init.headers).get("authorization") !== item.actor) {
+      errors.push(path);
+      throw Error("unexpected request");
+    }
+    const headers = { "X-Correlation-Id": item.correlation };
+    if (item.etag) headers.ETag = item.etag;
+    return Response.json(item.body, { status: item.status, headers });
+  };
+  const screen = () => document.querySelector(".screen");
+  async function observe(step, prior) {
+    const selector = step === denied ? '[role="alert"]' : '[data-state="unknown"]';
+    for (let i = 0; i < 200; i++) {
+      assert.deepEqual(errors, []);
+      const target = screen()?.querySelector(selector);
+      if (target && target !== prior && !requests.includes(step)) {
+        assert.equal(window.location.href.slice(window.location.origin.length), step.entry);
+        const view = readRefund(screen());
+        assert.deepEqual(view, step.view);
+        if (step === denied) {
+          assert.ok(!screen().textContent.includes(subject.original_payment_id));
+          assert.equal(screen().querySelector("dl,table,[data-state=unknown]"), null);
+        } else {
+          assertRefund(subject, step.http, view);
+          assert.throws(() => assertRefund({ ...subject, version: subject.version + 1 }, step.http, view),
+            assert.AssertionError);
+        }
+        return target;
+      }
+      await delay(10);
+    }
+    assert.fail("missing " + step.phase);
+  }
+  try {
+    window.eval(script);
+    const panel = await observe(pair[0]);
+    if (pair[1] === lookup) {
+      panel.querySelector("button").click();
+    } else {
+      const identity = document.querySelector(".identity select");
+      identity.value = "sales";
+      identity.dispatchEvent(new window.Event("change", { bubbles: true }));
+    }
+    await observe(pair[1], panel);
+    assert.deepEqual(errors, []);
+    assert.equal(requests.length, 0);
+  } finally {
+    window.close();
+  }
+}
+"""
+    data = dict(steps=trace["checks"][0]["steps"], subject=world["before"], bootstrap=bootstrap)
+    subprocess.run(["node", "--input-type=module", "--eval", script], input=json.dumps(data), text=True,
+                   cwd=receipt.ROOT, check=True, timeout=90, env=run.environment())
