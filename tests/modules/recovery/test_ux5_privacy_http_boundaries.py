@@ -53,6 +53,60 @@ def test_duplicate_header_never_selects_one_value(http, name, other):
             rejected(reply, 422, "PRIVACY_PRECONDITION_INVALID")
 
 
+@pytest.mark.parametrize("name,value", [
+    *[("If-Match", v) for v in (None, "", "*", "0", 'W/"0"', '"00"', '"-1"', '"0" ', '"0", "1"', f'"{"1" * 19}"')],
+    *[("Idempotency-Key", v) for v in (None, "", "x" * 7, "x" * 129, "bad key!", "bad/key!", "wire:key,wire:key")],
+])
+def test_invalid_preconditions_do_not_read_any_frames(http, name, value):
+    headers = {**HEADERS, name: value}
+    if value is None:
+        del headers[name]
+    chunks = [RECEIVE]
+    with no_dispatch(http):
+        reply = fragmented_post(http, chunks, headers)
+        if value is None:
+            rejected(reply, 428, "PRIVACY_PRECONDITION_REQUIRED")
+        else:
+            rejected(reply, 422, "PRIVACY_PRECONDITION_INVALID")
+        assert chunks == [RECEIVE]
+
+
+@pytest.mark.parametrize("key", ["a.1_:-Z9", "x" * 128])
+def test_valid_key_and_media_type_boundaries(http, key):
+    reply = http.post("owner", {"action": "receive"}, key=key, version=0,
+                      headers={"Content-Type": 'Application/JSON; charset="UTF-8"'})
+    assert reply.status_code == 200 and reply.headers["etag"] == '"1"'
+    http.reject("owner", {"action": "refresh"}, 412, "STALE_AGGREGATE_VERSION", version=10**18 - 1)
+
+
+@pytest.mark.parametrize("suffix,token", [("", "token-owner"), ("/case", "token-service")])
+def test_reads_reject_ambiguous_identity_and_query(http, suffix, token):
+    http.act("owner", "receive")
+    path = f"{PATH}/{http.uid}{suffix}"
+    credentials = [("Authorization", token)]
+    with no_dispatch(http):
+        rejected(http.client.get(path, headers=credentials * 2), 401, "AUTHENTICATION_REQUIRED")
+        rejected(http.client.get(path, headers={"Authorization": token + ",token-owner"}),
+                 401, "AUTHENTICATION_REQUIRED")
+        rejected(http.client.get(path, headers=[*credentials, ("X-Tenant-Id", "")]), 400, "UNTRUSTED_TENANT_HEADER")
+        rejected(http.client.get(path + "?tenant_id=ignored", headers=credentials))
+
+
+@pytest.mark.parametrize("media", [None, "text/plain", "application/json, text/plain",
+                                   "application/json; charset=utf-8, text/plain", "application/json; charset=utf-16"])
+def test_only_json_with_unambiguous_encoding(http, media):
+    headers = {**HEADERS, "Content-Type": media}
+    if media is None:
+        del headers["Content-Type"]
+    with no_dispatch(http):
+        rejected(http.client.post(f"{PATH}/{http.uid}/actions", headers=headers, content=RECEIVE))
+
+
+def test_no_command_fields_in_query_string(http):
+    with no_dispatch(http):
+        rejected(http.client.post(f"{PATH}/{http.uid}/actions?action=reply", headers=HEADERS, content=RECEIVE))
+
+
 @pytest.mark.parametrize("body", [
     b'{"action":"reply","action":"receive"}',
     br'{"action":"receive","\u0061ction":"receive"}',
@@ -60,6 +114,38 @@ def test_duplicate_header_never_selects_one_value(http, name, other):
 def test_duplicate_action_including_escaped_names(http, body):
     with no_dispatch(http):
         rejected(http.client.post(f"{PATH}/{http.uid}/actions", headers=HEADERS, content=body))
+
+
+@pytest.mark.parametrize("body", [
+    b"", b"{", b"\xff", RECEIVE.decode().encode("utf-16"), b"null", b"[]", RECEIVE + RECEIVE,
+    b'{"action":"receive","digest":null}', b'{"action":"receive","allowed_actions":[]}',
+    b'{"action":"lookup","operation_id":"invalid"}', br'{"action":"lookup","operation_id":"\ud800"}',
+    b'{"action":"lookup","operation_id":123}', b'{"action":"approve","revision":1,"digest":false}',
+    b'{"action":"approve","revision":1,"digest":"invalid"}',
+])
+def test_invalid_input_is_rejected_before_authorization_or_receipts(http, body):
+    with no_dispatch(http):
+        rejected(http.client.post(f"{PATH}/{http.uid}/actions", headers=HEADERS, content=body))
+
+
+@pytest.mark.parametrize("prefix", [
+    '"revision":0,', '"digest":"other",', '"revision":null,', r'"\u0064igest":null,',
+])
+def test_approval_cannot_select_the_last_matching_target(http, prefix):
+    http.act("owner", "receive")
+    http.act("maker", "assess")
+    target = http.target()
+    body = ('{"action":"approve",' + prefix + f'"revision":{target["revision"]},"digest":"{target["digest"]}"}}')
+    headers = {**HEADERS, "If-Match": '"2"', "Authorization": "token-checker"}
+    with no_dispatch(http):
+        rejected(http.client.post(f"{PATH}/{http.uid}/actions", headers=headers, content=body))
+    http.act("checker", "approve", **target)
+
+
+@pytest.mark.parametrize("revision", [None, True, "1", 1.0, 0, -1, 10**18])
+def test_approval_revision_is_a_strict_positive_integer(http, revision):
+    with no_dispatch(http):
+        rejected(http.post("checker", {"action": "approve", "revision": revision, "digest": "a" * 64}))
 
 
 def test_duplicate_operation_cannot_query_a_real_pending_item(http):
