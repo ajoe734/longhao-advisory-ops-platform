@@ -256,6 +256,32 @@ def test_change_during_permission_check(http, monkeypatch, probe, change):
     assert case.read_snapshot() == expected
 
 
+def test_version_change_during_final_view_authorization(http, monkeypatch):
+    case = http.case
+    allowed = case.source.allowed
+    checks = 0
+    final = expected = None
+
+    def advance(actor, uid, action):
+        nonlocal checks, expected
+        if action == "view":
+            checks += 1
+            if checks == final:
+                case.act("assess")
+                expected = case.read_snapshot()
+        return allowed(actor, uid, action)
+
+    monkeypatch.setattr(case.source, "allowed", advance)
+    # Locate the last view check with an identical GET, without fixing a call count.
+    assert http.read()["version"] == 0
+    final, checks = checks, 0
+    reply = http.get()
+    assert expected is not None and checks == final
+    assert reply.status_code == 412 and reply.json()["title"] == "STALE_AGGREGATE_VERSION"
+    assert "allowed_actions" not in reply.json() and "etag" not in reply.headers
+    assert case.read_snapshot() == expected
+
+
 def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
     case = http.case
     case.approve()
