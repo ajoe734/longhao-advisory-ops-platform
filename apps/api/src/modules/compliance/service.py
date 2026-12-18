@@ -4,11 +4,12 @@ from __future__ import annotations
 import hashlib
 import json
 from functools import partial
-from typing import Any
+from typing import Any, Mapping
 from uuid import UUID, uuid5
 
 from longhao_platform.bus import HandlerSpec
-from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
+from longhao_platform.store import IDEMPOTENCY_PATTERN, command_fingerprint
+from longhao_platform.types import AggregateRecord, Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
 
 from . import policy
 
@@ -31,6 +32,8 @@ POLICY_DECIDE = "decide_compliance_policy"
 
 MATERIAL_COMMANDS = {CREATE: MARKETING, REVISE: MARKETING, SUBMIT: MARKETING, DECIDE: REVIEW, USE: MARKETING}
 POLICY_COMMANDS = {PROPOSE: REVIEWER, POLICY_DECIDE: SUPERVISOR}
+ALL_COMMANDS = {**MATERIAL_COMMANDS, **POLICY_COMMANDS}
+COMMAND_ACTORS = MARKETING | REVIEW
 
 
 def _at() -> str:
@@ -77,19 +80,205 @@ def _metrics(uses: list[dict]) -> list[dict]:
 
 
 class ComplianceService:
-    def __init__(self, runtime, evidence_port):
+    def __init__(self, runtime, evidence_port, *, register_handlers: bool = True):
         self.runtime = runtime
         self.store = runtime.store
         self.evidence_port = evidence_port
-        material_handlers = {
-            CREATE: partial(self._revise, new=True), REVISE: partial(self._revise, new=False),
-            SUBMIT: self._submit, DECIDE: self._decide, USE: self._use,
+        if register_handlers:
+            material_handlers = {
+                CREATE: partial(self._revise, new=True), REVISE: partial(self._revise, new=False),
+                SUBMIT: self._submit, DECIDE: self._decide, USE: self._use,
+            }
+            for name, handler in material_handlers.items():
+                runtime.commands.register(HandlerSpec(f"m14.{name}", MATERIAL, "M14", MATERIAL_COMMANDS[name], handler))
+            policy_handlers = {PROPOSE: self._propose, POLICY_DECIDE: self._policy_decide}
+            for name, handler in policy_handlers.items():
+                runtime.commands.register(HandlerSpec(f"m14.{name}", POLICY, "M14", POLICY_COMMANDS[name], handler))
+
+    def _current_principal(self, actor: Principal | None) -> Principal:
+        if actor is None or not isinstance(actor, Principal):
+            raise PlatformError(401, "AUTHENTICATION_REQUIRED")
+        if getattr(self.runtime, "people", None) is not None:
+            resolved = self.runtime.people.access_principal(actor)
+            actor = Principal(
+                actor_id=actor.actor_id,
+                tenant_id=actor.tenant_id,
+                subject=actor.subject,
+                roles=actor.roles & resolved.roles,
+                actor_type=actor.actor_type,
+                enabled=actor.enabled and resolved.enabled,
+            )
+        if actor.actor_type != "human":
+            raise PlatformError(403, "COMPLIANCE_PRINCIPAL_TYPE_DENIED")
+        self.runtime.require_roles(actor, COMMAND_ACTORS)
+        return actor
+
+    def lookup_command_receipt(
+        self,
+        actor: Principal | None,
+        *,
+        operation: str | None = None,
+        aggregate_id: UUID | str | None = None,
+        expected_version: int | None = None,
+        idempotency_key: str | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read-only lookup of a committed compliance command receipt by original proof.
+
+        Verifies current actor/role/tenant/object eligibility before reading the
+        existing idempotency receipt ledger. Never mutates state or dispatches commands.
+        """
+        unknown = {"kind": "unknown"}
+        actor = self._current_principal(actor)
+        if not isinstance(operation, str):
+            return unknown
+        op = operation[4:] if operation.startswith("m14.") else operation
+        if op not in ALL_COMMANDS:
+            return unknown
+
+        is_policy = op in POLICY_COMMANDS
+        required_roles = ALL_COMMANDS[op]
+        if op == DECIDE and isinstance(payload, Mapping) and payload.get("decision") == "withdraw":
+            required_roles = SUPERVISOR
+        self.runtime.require_roles(actor, required_roles)
+
+        if isinstance(aggregate_id, UUID):
+            target_id = aggregate_id
+        elif isinstance(aggregate_id, str):
+            try:
+                target_id = UUID(aggregate_id)
+            except ValueError:
+                return unknown
+        else:
+            return unknown
+        if is_policy and target_id != actor.tenant_id:
+            return unknown
+
+        if type(expected_version) is not int:
+            return unknown
+        if op == CREATE and expected_version != 0:
+            return unknown
+        if op == PROPOSE and expected_version < 0:
+            return unknown
+        if op in {REVISE, SUBMIT, DECIDE, USE, POLICY_DECIDE} and expected_version < 1:
+            return unknown
+
+        if not isinstance(idempotency_key, str) or not IDEMPOTENCY_PATTERN.fullmatch(idempotency_key):
+            return unknown
+        if not isinstance(payload, Mapping) or len(payload) == 0:
+            return unknown
+
+        payload_dict = dict(payload)
+        aggregate_type = POLICY if is_policy else MATERIAL
+        lookup_cmd = Command(
+            name=f"m14.{op}",
+            aggregate_type=aggregate_type,
+            aggregate_id=target_id,
+            expected_version=expected_version,
+            idempotency_key=idempotency_key,
+            payload=payload_dict,
+        )
+
+        def matches_object(state: Mapping[str, Any], version: int) -> bool:
+            # The public policy board starts at 1 before the first command.
+            if type(state.get("version")) is not int or state["version"] != version + int(is_policy):
+                return False
+            if is_policy:
+                lines = state.get("lines")
+                service_scope = payload_dict.get("service_scope")
+                document = payload_dict.get("document")
+                if not isinstance(lines, list) or not isinstance(service_scope, str) or not isinstance(document, str):
+                    return False
+                line = next(
+                    (
+                        item for item in lines
+                        if isinstance(item, Mapping)
+                        and item.get("service_scope") == service_scope
+                        and item.get("document") == document
+                    ),
+                    None,
+                )
+                versions = line.get("versions") if line is not None else None
+            else:
+                if state.get("id") != str(target_id) or state.get("tenant_id") != str(actor.tenant_id):
+                    return False
+                if op in {CREATE, REVISE, SUBMIT} and state.get("created_by") != str(actor.actor_id):
+                    return False
+                versions = state.get("versions")
+            if not isinstance(versions, list) or not versions:
+                return False
+            if op in {CREATE, REVISE, PROPOSE}:
+                return any(isinstance(row, Mapping) and row.get("created_by") == str(actor.actor_id) for row in versions)
+
+            # A missing maker cannot establish independence. Match the immutable
+            # target even after later approvals, withdrawals or revisions.
+            revision = payload_dict.get("revision")
+            if type(revision) is not int or not 1 <= revision <= len(versions):
+                return False
+            row = versions[revision - 1]
+            if (
+                not isinstance(row, Mapping)
+                or row.get("revision") != revision
+                or not row.get("revision_sha256")
+                or row["revision_sha256"] != payload_dict.get("revision_sha256")
+                or not isinstance(row.get("created_by"), str)
+            ):
+                return False
+            try:
+                maker = UUID(row["created_by"])
+            except ValueError:
+                return False
+            if op in {DECIDE, POLICY_DECIDE}:
+                return maker != actor.actor_id
+            if op == SUBMIT:
+                return maker == actor.actor_id
+            return True
+
+        def can_read_object(agg: AggregateRecord | None) -> bool:
+            return (
+                isinstance(agg, AggregateRecord)
+                and agg.tenant_id == actor.tenant_id
+                and agg.aggregate_type == aggregate_type
+                and agg.aggregate_id == target_id
+                and type(agg.version) is int
+                and agg.version >= expected_version + 1
+                and isinstance(agg.state, Mapping)
+                and matches_object(agg.state, agg.version)
+            )
+
+        result = self.store.receipt(lookup_cmd, actor, aggregate_predicate=can_read_object)
+        # Each compliance handler commits exactly one domain event.
+        if (
+            result is None
+            or len(result.event_ids) != 1
+            or not matches_object(result.response, result.version)
+        ):
+            return unknown
+
+        # The store already detached the snapshot. It cannot grant current actions.
+        sanitized = {**result.response, "allowed_actions": []}
+        return {
+            "kind": "accepted",
+            "command": {
+                "name": lookup_cmd.name,
+                "operation": op,
+                "aggregate_type": aggregate_type,
+                "aggregate_id": str(target_id),
+                "tenant_id": str(actor.tenant_id),
+                "actor_id": str(actor.actor_id),
+                "idempotency_key": idempotency_key,
+                "expected_version": expected_version,
+                "command_fingerprint": command_fingerprint(lookup_cmd),
+                "fingerprint_basis": "canonical_command_json",
+            },
+            "receipt": {
+                "aggregate_id": str(result.aggregate_id),
+                "aggregate_version": result.version,
+                "event_ids": [str(event_id) for event_id in result.event_ids],
+                "replayed": True,
+            },
+            "result": sanitized,
         }
-        for name, handler in material_handlers.items():
-            runtime.commands.register(HandlerSpec(f"m14.{name}", MATERIAL, "M14", MATERIAL_COMMANDS[name], handler))
-        policy_handlers = {PROPOSE: self._propose, POLICY_DECIDE: self._policy_decide}
-        for name, handler in policy_handlers.items():
-            runtime.commands.register(HandlerSpec(f"m14.{name}", POLICY, "M14", POLICY_COMMANDS[name], handler))
 
     def material_view(self, state: dict, actor: Principal) -> dict:
         current = state["versions"][-1]
