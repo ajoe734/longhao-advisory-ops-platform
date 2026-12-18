@@ -36,24 +36,33 @@ const history = id(13);
 const when = "2026-12-01T00:00:00Z";
 const open = "查閱報告證據";
 
-function workspace(contract_id) {
+function workspace(contract_id, member) {
   const decision = (n, research_kind, report_version_id) => ({
     decision_id: id(n), research_kind, report_version_id, decided_at: when,
     publication_id: report_version_id ? id(n + 10) : null, adoption_status: "unknown", execution_status: "unknown",
   });
+  const portfolio = {
+    member_portfolio_ref: contract_id === contract ? id(4) : id(5), advisor_id: id(60), profile_version: 1,
+    agent_ref: "synthetic-agent", source_snapshot_id: id(61), source_ref: "synthetic-holdings",
+    source_kind: "authorized_member_snapshot", source_as_of: when, source_received_at: when,
+    source_valid_until: "2027-01-01T00:00:00Z", source_sha256: "2".repeat(64),
+    investment_condition_ref: "synthetic-conditions", bound_at: when,
+  };
   return {
-    contract_id, customer_id: id(3), member_portfolio_ref: contract_id === contract ? id(4) : id(5),
+    contract_id, customer_id: id(3), member_portfolio_ref: portfolio.member_portfolio_ref,
     version: 8, status: "active", policy_status: "TBD", policy_version: "synthetic-v1",
     policy_sha256: "a".repeat(64), policy_text: "合成政策",
-    authorization: { id: id(6), version: 1, scopes: ["member_portfolio_analysis"],
+    authorization: { id: id(6), version: 1, scopes: ["member_portfolio_analysis", "member_execution_reporting"],
       policy_version: "synthetic-v1", profile_version: 1, recorded_at: when },
-    authorization_history: [], portfolio: null, source_history: [],
+    authorization_history: [], portfolio, source_history: [portfolio],
     entitlement_id: id(7), entitlement_valid_until: "2027-01-01T00:00:00Z",
-    decisions: [decision(21, "shared", shared), decision(22, "supplemental", supplement), decision(23, null, null)],
+    decisions: [decision(21, "shared", shared), decision(22, "supplemental", supplement),
+      ...(member ? [] : [decision(23, null, null)])],
     adoption_reports: [{ id: id(8), decision_id: id(20), publication_id: id(30), adoption: "adopted",
       report_version_id: history, research_kind: "shared", recorded_at: when, authorization_version: 1,
       execution_evidence: { id: id(9), source: "member_self_report", executed_at: when } }],
-    allowed_actions: ["bind_member_portfolio_source"],
+    allowed_actions: member ? ["set_member_portfolio_authorization", "report_member_portfolio_adoption"]
+      : ["bind_member_portfolio_source"],
   };
 }
 
@@ -99,6 +108,7 @@ async function mount(t, respond, key = "reader") {
   const identities = [
     { key: "reader", roles: ["member_portfolio_supervisor", "analyst"] },
     { key: "supervisor", roles: ["member_portfolio_supervisor"] },
+    { key: "member", roles: ["member"] },
   ].map(person => ({ ...person, label: person.key, authorization: "synthetic-" + person.key }));
   t.after(() => {
     act(() => root.unmount());
@@ -111,9 +121,16 @@ async function mount(t, respond, key = "reader") {
       if (url === "/health/ready") return Response.json({ status: "ready", modules: [{ module_id: "M02", status: "loaded" }] });
       if (url === "/internal/platform/dev-identities") return Response.json({ items: identities });
       if (url === "/api/v1/work-items") return Response.json({ items: [] });
-      if (url === base) return Response.json({ items: [contract, other].map(workspace), next_cursor: null });
-      if (url === base + "/" + contract) return Response.json(workspace(contract));
-      if (url === base + "/" + other) return Response.json(workspace(other));
+      if (url === base + "/withdrawable-authorizations") return Response.json({ items: [], next_cursor: null });
+      if (url === base) {
+        const items = [contract, other].map(id => workspace(id, key === "member"))
+          .map(({ contract_id, customer_id, member_portfolio_ref, version, status }) =>
+            ({ contract_id, customer_id, member_portfolio_ref, version, status }));
+        return Response.json({ items, next_cursor: null });
+      }
+      for (const id of [contract, other]) {
+        if (url === base + "/" + id) return Response.json(workspace(id, key === "member"));
+      }
       if (url.startsWith(versions)) {
         reads.push(url);
         const actor = identities.find(person => person.authorization === new Headers(init.headers).get("Authorization"));
@@ -255,6 +272,37 @@ test("a supervisor without an M07 role stays denied under their own identity", a
   assert.match(card(1).textContent, /無法查閱此報告版本/);
   assert.ok(card(1).textContent.includes(id(56)));
   assert.deepEqual(reads, [versions + supplement]);
+});
+
+test("a member's denied evidence read preserves their unsubmitted adoption choice", async t => {
+  const reads = await mount(t, () => refused(403), "member");
+  const choice = card(0).querySelector("form select");
+  await act(async () => {
+    choice.value = "not_adopted";
+    choice.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  assert.ok(!button("送出本人回報", card(0)).disabled);
+  assert.equal(button(open, card(0)).type, "button");
+  await click(open, card(0));
+  noEvidence();
+  assert.ok(card(0).querySelector('[data-state="denied"]'));
+  await click(close, card(0));
+  assert.equal(card(0).querySelector("form select").value, "not_adopted");
+  assert.deepEqual(reads, [versions + shared]);
+});
+
+test("switching away from success clears evidence before the next response arrives", async t => {
+  const pending = Promise.withResolvers();
+  const reads = await mount(t, url => url === versions + shared ? sharedReport() : pending.promise);
+  await click(open, card(0));
+  assert.ok(card(0).textContent.includes("source-" + shared));
+  await click(open, card(1));
+  assert.ok(card(1).querySelector('[aria-busy="true"]'));
+  noEvidence();
+  await resolve(pending, refused(404));
+  noEvidence();
+  assert.ok(card(1).querySelector('[data-state="denied"]'));
+  assert.deepEqual(reads, [versions + shared, versions + supplement]);
 });
 
 for (const [name, failure] of [
