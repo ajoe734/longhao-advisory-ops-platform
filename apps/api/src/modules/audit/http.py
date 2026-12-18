@@ -70,6 +70,14 @@ def _expected_version(request: Request) -> int:
     return int(match[1])
 
 
+def _idempotency_key(request: Request) -> str:
+    values = [value for name, value in request.headers.raw if name.lower() == b"idempotency-key"]
+    if len(values) > 1:
+        raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
+    # The command store still validates missing and malformed single keys.
+    return values[0].decode("latin-1") if values else ""
+
+
 def register(runtime) -> None:
     router = APIRouter(prefix="/audit", tags=["M14"])
     world = existing_world(runtime)
@@ -96,13 +104,13 @@ def register(runtime) -> None:
     async def mutate(request, name, schema, *, plan_id=None, finding_id=None, status=200):
         owner = name == REMEDIATE
         principal = actor(request, OWNER if owner else AUDITOR)
-        key = request.headers.get("idempotency-key", "")
-        if name == CREATE:
-            plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:{key}")
-            version = 0
-        else:
+        version = 0
+        if name != CREATE:
             audit.check_access(principal, plan_id, finding_id, owner=owner)
             version = _expected_version(request)
+        key = _idempotency_key(request)
+        if name == CREATE:
+            plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:{key}")
         body = await _request_body(request, schema)
         if finding_id is not None:
             body["finding_id"] = str(finding_id)
