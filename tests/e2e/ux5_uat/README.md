@@ -1,6 +1,6 @@
-# UX5 工作台與稽核探測、逐案收據與候選 CI
+# UX5 工作台、稽核與經營分析探測、逐案收據與候選 CI
 
-`UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。`UX5-UAT-DEV-3` 接回 UX5-UAT W01、W03 與 [UX5-AUDIT W01、W05](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4。`receipt.PROBES` 登錄 S00.1 的客服清單篩選及 S20.1 的母體與鎖樣兩個局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
+`UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。`UX5-UAT-DEV-3` 接回 UX5-UAT W01、W03 與 [UX5-AUDIT W01、W05](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4。`UX5-UAT-DEV-4` 接回 UX5-UAT W01、W03、PREP W01–W03 及 [UX5-KPI W01、W04](../../../project/ux-v5-workpackets/UX5-KPI.md) 的成本缺口、分層下鑽及授權檢查。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S20.1 母體與鎖樣、S21.4 經營分析三個局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
 ## 離線檢查
 
@@ -12,6 +12,7 @@ python3 -m pytest -q tests/e2e/ux5_uat --tb=short
 python3 -m pytest -q qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py --tb=short
 node --check tests/e2e/ux5_uat/browser.mjs
 node --check tests/e2e/ux5_uat/audit.mjs
+node --check tests/e2e/ux5_uat/analytics.mjs
 ```
 
 [選案資料](../../../project/reviews/2026-12-15-ux5/) 由工具 SHA 固定。`receipt.ledger` 讀取 `flow-acceptance.json` 的 89 個 normal_case 和 199 個 exception_cases、`screen-acceptance.json` 的 60 個 screen_id，並用 `e2e-acceptance-plan.md` 標題與責任任務核對 `e2e-task-map.json` 的 7 組 journeys。每份收據保留全部 355 列。流程 ID 會展開正常與全部例外。重複、未知、空選案與來源漂移均拒絕。
@@ -42,7 +43,7 @@ $Product = $Tool
 python tests/e2e/ux5_uat/test_runner.py artifacts/ux5-edge --product-sha $Product --tool-sha $Tool --run-id edge-01 --channel msedge
 ```
 
-- `test_runner.py` 作為程式執行才會跑兩次 `run.py`。各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--negative` 只允許單選 S00.1。`--all` 在同一合成世界執行兩項探測，另 353 案仍會受阻。
+- `test_runner.py` 作為程式執行才會跑兩次 `run.py`。各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--negative` 只允許單選 S00.1。`--all` 在同一合成世界執行三項探測，另 352 案仍會受阻。
 - `run.fixture` 載入產品版 UX4 `build_fixture("smoke")` 與 `apps/admin/tests/serve-workbench.py`。服務只監聽本輪的 127.0.0.1 動態埠。核對 test、synthetic、14 個模組、`/internal/platform/dev-identities`、`/internal/platform/world` 與 `synthetic_identities.SYNTHETIC_TENANT_ID`。合成 tenant 固定，每輪以 run ID 和程序隔離。無自訂產品 URL。
 - 以 `/admin/?as=service-agent#/work` 進入 `App.tsx` 的 Workbench。在 1280、1440、1600 × 900、zh-TW、Asia/Taipei 選「近期完成」並搜尋合成案件。比對畫面與客服身分 `GET /api/v1/work-items` 讀到的 12 個 support 原件。平台管理員只讀事件轉送數與 outbox 筆數，核對前後一致及頁面寫請求為零。未驗任何業務命令、真 provider 呼叫或持久化。
 - 正例必須退出 0 且三個寬度一致。負例在首個寬度取得同樣 12 筆後故意期待 13，必須退出 1、留下 FAIL 與 `completed-count`。雙例程式核對兩次收據、校驗器及 runner 退出碼，其他失敗原因均不能通過。缺瀏覽器或依賴會中止，沒有 DOM 替代。
@@ -66,6 +67,31 @@ python3 "$U/receipt.py" artifacts/ux5-audit --case S20.1 --channel chrome \
   --product-sha "$TOOL" --tool-sha "$TOOL" --run-id audit-01 --receipt-sha256 "$RECEIPT_SHA256"
 ```
 
+### S21.4 經營分析與來源下鑽
+
+限上述授權環境。以同一完整 SHA 執行工具及產品。使用新目錄，保留該輪印出的 receipt SHA256 再獨立重驗。
+
+```bash
+args=(artifacts/ux5-analytics --case S21.4 --channel chrome --product-sha "$TOOL" --tool-sha "$TOOL" --run-id analytics-01)
+python3 "$U/run.py" "${args[@]}"
+python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
+```
+
+[analytics.mjs](analytics.mjs) 由 `run.capture` 派送。在三種寬度各用新的瀏覽器上下文，從 `/admin/?as=finance-operator#/crm/funnel` 進入 `FunnelScreen` 的 [AnalyticsWorkbench](../../../apps/admin/src/features/analytics/AnalyticsWorkbench.tsx)。逐次核對所選身分、GET 參數和 HTTP 結果。成功回應來自同輪原始合成工作台，沒有替換產品資料、時間或回應。
+
+| 操作 | 必須取得的證據 |
+|---|---|
+| 財會作業員輸入 2026-11-02 起、12-01 前，鍵盤套用 `module_data` | `service_cost_per_customer` 來源 `m13-fulfillment-v1` 缺成本清冊，有缺口文字、空值及「不可計算」。財務表四欄貢獻均不可計算 |
+| 改為 `mock_reconciliation`，2026-12-01 起、2027-01-01 前 | 顯示固定測試資料提示。兩模式分別比對台北期間、畫面快照、`ux4-kpi-v2`、摘要與財務表。子查詢綁定完整 `as_of`。合成已關帳的總成本為 800.01，貢獻為 4,999.99 |
+| 點 `online_model` 的「查看分層來源」 | 明細回傳同一指標、期間、模式、快照與 `mock-three-service-chains-2026-12-v1`。核對分子 248.35、分母 2、每戶 124.175 元、兩個服務戶和四份分攤來源。逐筆核對頁面與原件的識別、時點及版本 |
+| 同頁切換 `service-agent` 再套用合成期間 | 成本分層彙總可見，沒有下鑽按鈕、舊明細、財務表或頁面自行發出的明細請求。另以同一客服身分對該快照直接 GET 明細及財務表，兩者均須 403、`ANALYTICS_ACCESS_DENIED` |
+| 同頁切換 `sales` 再查合成期間 | 工作頁 GET 摘要收到 403，顯示「目前身分無權查看此資料。」且沒有分析表格或明細請求。以同一身分及參數另 GET 核對 403 與拒絕碼 |
+
+- 瀏覽器只放行同源 GET，封鎖 WebSocket 與 service worker。核對寫請求、外站請求均為 0，核對平台管理員讀取的 outbox、已轉送事件、資產及待重試數前後一致。合成環境的讀取證據不涵蓋真實供應商。
+- `analytics.json` 只保留必要欄位、原始合成下鑽記錄及畫面斷言，不寫憑證或 headers。`receipt.analytics_evidence` 及 `analytics_steps` 重建每寬十次查詢與拒絕觀察，核對 `analytics-{gap,summary,drill,restricted,denied}-<width>.png` 的尺寸和 SHA256，拒絕同寬重用畫面。截圖遮住身分選單。每寬操作限時 60 秒。失敗保留階段與可取得的 `analytics-failure-<width>.png`，繼續其他寬度。
+- 候選 CI 的 `ux5-uat` 在字型檢查成功後獨立執行 `analytics`，即使先前探測失敗仍收證。run ID 為 `ci-<run_id>-<run_attempt>-analytics`。runner 和重驗任一非零均使工作失敗。同一 Actions artifact 收錄 `analytics.exit`、`analytics.log`、`analytics/receipt.json`、`analytics/analytics.json` 與上述截圖。以實際 checkout、run ID 和列印的收據雜湊重驗。
+- **回報 UX5-KPI，完整 UC-21-H 仍 BLOCKED。** 現有表單僅能選期間與模式，未提供設計中的同口徑群組比較、建立改善工作與派送缺口給資料責任人。完整成熟分母、個案到契約與交易追溯、改善後觀察期、客戶實績與正式成本來源均留給產品及母卡驗收。未選的正常與例外案例維持 NOT_RUN。Windows Edge 須另在授權桌面執行。
+
 ## 離線驗收據
 
 使用獨立保存的工具、產品、選案、run ID 與執行時印出的 receipt SHA256。以下以正例為例，`RECEIPT_SHA256` 應來自受信任的執行紀錄。負例請改用對應路徑、ID、雜湊並加 `--negative`。Edge 加 `--channel msedge`，可跨平台離線核對。
@@ -82,6 +108,42 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | 2 | 有 BLOCKED、缺依賴、無效證據或參數錯誤。無可信版本、選案或可用輸出目錄時直接拒絕，不寫收據 |
 
 `receipt.json` 保存來源與 fixture 雜湊、命令退出碼、逐列 SHA、run/tenant、test ID、入口、實跑與略過數、結果、原因與證據 SHA256。未接線列保留空 test ID 與入口。每個 test 跨寬度只算一次。`browser.json` 是去識別的操作與斷言紀錄，`work-<width>.png` 和 `effects-<width>.json` 是對應的截圖與副作用核對。保留整個輸出目錄和獨立的收據雜湊。校驗器重建每列並比對，不信任傳入總數。雜湊無法證明操作者或業務正確性，須獨審畫面。不得上傳含 headers 或憑證的原始網路紀錄。
+
+## UX5-UAT-DEV-4 驗證紀錄
+
+開發基準 A 為 `aca12d3889ba69d48453782b4911bcf1af4f9fd4`，B 為 `90ea6f21dbb6c7c4e643464fd405202297ecefa9`，C 為 `0ef4c16c7e337d00d6630324b4b2ca983c375a04`。首次交付，無前輪退修。Python 3.12.3、pytest 9.2.0、Node 22.23.5。下列 pytest 用上方環境及 `python3 -m pytest -q -rs -p no:cacheprovider --tb=short`，有 Starlette TestClient 棄用提示。
+
+| 驗收或缺陷 | 依據、命令與實跑結果 | 仍需核對 |
+|---|---|---|
+| 選案、版本與入口 | 派工收據雙 SHA `5632b5f60b37695d8c99fd7fdc1728d921b5273d`、SHA256 `190f01e44182aa1f53e875483187769f327fd12703aff0f173490d5295619db2` 已核對。A 用上方 S21.4 命令、run ID `supervisor-s214-gap`，退出 2，無探測，執行 0，SHA256 `a1d9f358d9206b4e410af3d93f92ac12b02f2a08e655c64aca7898ecb98c79c2`。C 用絕對 Python 路徑、PATH 僅 Git，同案已解析正式入口與 `analytics.mjs::analytics`，缺 Node 時 runner 和重驗均退出 2，SHA256 `613181c66189353e1cfe32a7c137a88890782476862f54f06cd34f3588be7fbf` | 均僅證明派送與阻擋，瀏覽器執行 0 |
+| 模式、來源原件、不可計算、無權與唯讀 | C 的 [test_analytics.py](test_analytics.py) 54 項通過。禁 bind 的 TestClient 以 `run.build_fixture` 和 `analytics_router` 每寬實際 GET 九次，查到 6 份來源、3 次 403，稽核與世界計數不變。用格式樣本檢查 CLI 退出 0／1／2、錯版、缺圖、重複圖、空原件、漏斷言、寫入、換身分後多取明細與略過 | UI 欄位與 PNG 是離線格式測資，真瀏覽器另驗 |
+| S00.1、S20.1、S21.4 與全量 | C 的 `test_all_probes_still_block_full_acceptance` 在三探測格式樣本完整時仍有 352 BLOCKED，退出 2，刪除命令或混輪均被拒。C 跑 `tests/e2e/ux5_uat` 共 154 通過、1 失敗、0 略過，退出 1 | `test_audit.py:269–283` 的舊全選案例只提交兩個命令，`receipt.report` 拒絕。已請 Supervisor 協調範圍以更新此呼叫端 |
+| CI 三寬與失敗傳遞 | B 的 [test_ci_integration.py](test_ci_integration.py) 16 通過，退出 0。接線前選 `-k 'one_candidate or probe_exit'` 有 4 失敗，接線後 7 通過。實跑 YAML Bash，驗缺 Node、runner／verifier 失敗與上傳清單。三個 .mjs 的 `node --check` 與 `--preflight` 通過。預載依賴缺 Playwright，隔離目錄使用 npm 離線快取 1.59.1 | 由同版 Actions 核對實際 Chrome、截圖、收據和 checkout |
+| 正式產品相容 | B 跑 `tests/modules/analytics qa/test_ux_v4_analytics.py qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py` 共 64 通過。隔離匯出首次複製展開了 .bin 連結，建置失敗。保留連結後 `npm run build --prefix apps/admin` 通過，有大檔提示。`node --test --test-concurrency=2 --test-reporter=tap tests/modules/analytics/*.test.mjs` 共 75 通過。無略過。文件、契約、SQL 語法及公開倉庫檢查通過 | 未修改產品、API、事件、權限、資料表、migration 或外部專案。無 PG 或真供應商實測 |
+| 獨審與母卡 | 最終候選、PR head、Antigravity2 獨審、必要 CI 與 merge SHA 由同卡交接及 GitHub bus 分別追蹤 | 合併後接回 UX5-UAT。Windows Edge、UC-21-H、正式成本與政策、全平台及外部驗收保留 |
+
+### 首輪授權 Chrome 實跑
+
+[草稿 PR #248](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/248) 的 [50189384166](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50189384166/job/154782456608) 實際 checkout `ee0a83c5fb848d0ac11776fef4e69e3e7b36d17c`。下載 [17179687945](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50189384166/artifacts/17179687945)，以 Actions 印出的 SHA256 重驗。S00.1 正例退出 0，故意負例退出 1，S20.1 退出 0。S21.4 收據 `4c5e1d867783a45ad55a6ec8e5838a88782d9b1ee6b5c5a1b418e37e732d25ac` 退出 2。1280 有缺口、摘要、下鑽及受限四圖，人工核對可讀。後續拒絕流程未完成，Node 300 秒逾時，0 案可計，1440／1600 未執行。離線步驟同 C，154 通過、1 失敗。Node／DOM 1,152 通過、0 略過。資料庫及契約工作成功。
+
+`AnalyticsWorkbench.useAnalytics` 收到 403 立即顯示拒絕，不讀回應本文。第一輪無法從圖檔判定確切卡點。後續探測分開驗瀏覽器請求、403 與畫面，以及獨立 GET 的錯誤碼。每寬單獨限時並於關閉上下文前保存觀察，避免整輪逾時丟失證據。結果須以新 SHA 確認。
+
+### 第二輪失敗與選案回歸
+
+[第二輪 Actions 50191895339](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50191895339/job/154791076592) 的 checkout 為 `185d788b24503fe1641ddad39f340af6b7b86760`。三項 Chrome 探測通過，離線套件 155 通過、1 失敗、0 略過，故必要檢查失敗。該版以 `PYTHONPATH=.:apps/api/src python3 -m pytest -q tests/e2e/ux5_uat/test_audit.py::test_all_requires_both_probes_bound_to_same_selection --tb=short` 重現，退出 1。舊測試全選 355 案卻只提供工作台與稽核命令。登錄 S21.4 後，`receipt.report` 正確拒絕缺少 analytics 命令的收據（`missing or failed command`）。
+
+修正僅限 [test_audit.py](test_audit.py) 的選案與斷言。以下兩例實跑 2 通過、0 略過，退出 0。最終候選 SHA、完整回歸及該版 Chrome 原件見 [PR #248 驗證紀錄](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/248)，舊版畫面不計入候選。
+
+```bash
+PYTHONPATH=.:apps/api/src python3 -m pytest -q \
+  tests/e2e/ux5_uat/test_audit.py::test_workbench_and_audit_share_one_partial_selection \
+  tests/e2e/ux5_uat/test_analytics.py::test_all_probes_still_block_full_acceptance --tb=short -s
+```
+
+| 選案 | 收據與拒絕條件 |
+|---|---|
+| 明選 S00.1、S20.1 | 2 PASS、353 NOT_RUN。正式 `receipt.py` 退出 0，加 `--require-full` 退出 2。換回單選的稽核原件即拒絕 `mixed browser run` |
+| 全選 355 案 | 三探測齊備仍為 3 PASS、352 BLOCKED，退出 2。任一探測命令缺失或混用另一選案的原件均拒絕。兩例均保持 PARTIAL、驗收 NOT_RUN |
 
 ## UX5-UAT-DEV-3 驗證紀錄
 

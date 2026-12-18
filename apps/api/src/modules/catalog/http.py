@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from time import perf_counter
 from typing import Any, Callable
@@ -27,18 +28,21 @@ class CatalogController:
 
     def handle(
         self, operation_id: str, context: ActorContext, *, body: dict[str, Any] | None = None,
-        path: dict[str, str] | None = None, headers: dict[str, str] | None = None,
+        path: dict[str, str] | None = None, headers: Mapping[str, str] | None = None,
         query: _Query | None = None,
     ) -> ApiResponse:
         body, path = body or {}, path or {}
-        lowered = {key.lower(): value for key, value in (headers or {}).items()}
-        correlation_id = lowered.get("x-correlation-id") or new_id()
+        # Starlette Headers.items() preserves each field line, including repeated names.
+        values: dict[str, list[str]] = {}
+        for name, value in (headers or {}).items():
+            values.setdefault(name.lower(), []).append(value)
+        correlation_id = values.get("x-correlation-id", [""])[0] or new_id()
         response_headers = {"X-Correlation-Id": correlation_id}
         if operation_id == _PREVIEW:
             response_headers["Cache-Control"] = "no-store"
         started = perf_counter()
         try:
-            response = self._dispatch(operation_id, context, body, path, lowered, correlation_id, query or {})
+            response = self._dispatch(operation_id, context, body, path, values, correlation_id, query or {})
             if response.etag:
                 response_headers["ETag"] = response.etag
             if operation_id in {"ingest_portfolio_catalog_snapshot", "review_portfolio_catalog"}:
@@ -57,9 +61,9 @@ class CatalogController:
 
     def _dispatch(
         self, operation_id: str, context: ActorContext, body: dict[str, Any], path: dict[str, str],
-        headers: dict[str, str], correlation_id: str, query: _Query,
+        headers: dict[str, list[str]], correlation_id: str, query: _Query,
     ) -> ServiceResponse:
-        key = headers.get("idempotency-key", "")
+        key = headers.get("idempotency-key", [""])[0]
         if operation_id == "ingest_portfolio_catalog_snapshot":
             return self.service.ingest_snapshot(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "list_portfolio_catalog":
@@ -91,18 +95,24 @@ class CatalogController:
                 expected_preview_sha256=params.get("expected_preview_sha256"),
             )
         if operation_id == "review_portfolio_catalog":
-            return self.service.review(context, path["portfolio_id"], body, expected_version=self._if_match(headers.get("if-match")), idempotency_key=key, correlation_id=correlation_id)
+            return self.service.review(
+                context, path["portfolio_id"], body, expected_version=self._if_match(headers.get("if-match", [])),
+                idempotency_key=key, correlation_id=correlation_id,
+            )
         if operation_id == "list_member_portfolio_catalog":
             return self.service.list_public(context)
         raise ValidationError("unknown catalogue operation", code="operation_not_found")
 
     @staticmethod
-    def _if_match(value: str | None) -> int | None:
-        if value is None:
+    def _if_match(values: list[str]) -> int | None:
+        if not values:
             return None
-        if len(value) < 3 or not value.startswith('"') or not value.endswith('"') or not value[1:-1].isdigit() or int(value[1:-1]) < 1:
+        if len(values) != 1 or not re.fullmatch(r'"[1-9][0-9]*"', values[0]):
             raise ValidationError("If-Match must be a strong integer ETag", field_name="If-Match")
-        return int(value[1:-1])
+        try:
+            return int(values[0][1:-1])
+        except ValueError as exc:
+            raise ValidationError("If-Match exceeds the integer conversion limit", field_name="If-Match") from exc
 
 
 ROUTES: tuple[tuple[str, str, str], ...] = (
@@ -138,7 +148,7 @@ def create_fastapi_router(service: PortfolioCatalogService, context_resolver: Ca
                 except Exception:
                     request_body = {}
             result = controller.handle(
-                operation_id, context, body=request_body, path=dict(request.path_params), headers=dict(request.headers),
+                operation_id, context, body=request_body, path=dict(request.path_params), headers=request.headers,
                 query=request.query_params.multi_items() if operation_id == _PREVIEW else None,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)

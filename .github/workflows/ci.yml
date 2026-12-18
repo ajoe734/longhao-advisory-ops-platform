@@ -117,6 +117,18 @@ jobs:
           python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/audit.log"
           sha=$(awk '/receipt SHA256/ {print $NF}' "$out/audit.log")
           python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S21.4 Chrome cost and source drill-down probe
+        id: analytics
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/analytics.exit"' EXIT
+          args=("$out/analytics" --case S21.4 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-analytics")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/analytics.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/analytics.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
       - name: Check UX5 runner and receipts offline
         id: offline
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -161,6 +173,10 @@ jobs:
             ${{ runner.temp }}/ux5/audit/audit.json
             ${{ runner.temp }}/ux5/audit/audit-world.json
             ${{ runner.temp }}/ux5/audit/audit-*.png
+            ${{ runner.temp }}/ux5/analytics.log
+            ${{ runner.temp }}/ux5/analytics/receipt.json
+            ${{ runner.temp }}/ux5/analytics/analytics.json
+            ${{ runner.temp }}/ux5/analytics/analytics-*.png
   database-runtime-and-isolation:
     runs-on: ubuntu-latest
     services:
