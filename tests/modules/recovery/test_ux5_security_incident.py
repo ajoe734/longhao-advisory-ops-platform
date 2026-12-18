@@ -486,6 +486,27 @@ def test_restricted_reads_never_probe_other_permissions(case, monkeypatch):
     assert case.read_snapshot() == before
 
 
+def test_grant_withdrawn_during_approval_recheck_is_not_offered(case, monkeypatch):
+    case.approve()
+    evidence = case.source.evidence
+    reads = 0
+
+    def revoke(*args):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            case.source.grants.remove((case.owner, case.uid, "lookup"))
+        return evidence(*args)
+
+    monkeypatch.setattr(case.source, "evidence", revoke)
+    before = case.read_snapshot()
+    view = case.view()
+    assert reads == 2 and view["approval"] == "approved"
+    assert "lookup" not in view["allowed_actions"]
+    assert "verify" in view["allowed_actions"]
+    assert case.read_snapshot() == before
+
+
 def test_restricted_information_never_leaves_investigation(case):
     viewer = Principal(uuid4(), case.tenant, "fixture-service", frozenset({"service_agent"}))
     case.grant(viewer, "view", "notice")
