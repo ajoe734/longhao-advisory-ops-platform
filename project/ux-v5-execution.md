@@ -1,5 +1,18 @@
 # UX v5 工程派工與驗收
 
+## 2026-12-16 進度與方向驗證
+
+先讀 [最新盤點](reviews/2026-12-16-ux5/README.md)、[24任務狀態](reviews/2026-12-16-ux5/task-status.md)、[18缺口更新](reviews/2026-12-16-ux5/gap-delta.md)及[下一工作](reviews/2026-12-16-ux5/next-actions.md)。本次續接PR184，程式固定dev `c80cd53d85c7afd5c504877590446c9b415e410b`，候選各自固定head。
+
+- S06已核實直接建立renewal Opportunity，應改履約義務，新需求才另立商機。
+- #182移除原delivery門檻，但仍有模型/服務閱讀限制；共同研究授權需與私人訊號獨立。
+- #140通知查原、#163會員恢復、#165KPI、#173匹配恢復已有成果；#131/#148/#160為已被承接的舊候選，需現場核對後收斂。
+- #181有同候選Chrome三寬/正負例及Node/DOM，仍只S00.1讀取probe；完整89/199/60/7同版驗收未證明。
+- 原稿採用/簽署、固定報價、正式支出成本、受限申報/治理入口及本庫正式持久化是下一輪重點，十四模組並行。
+- 原manifest `execution_review.runtime_import_status=NOT_IMPORTED`為12/15歷史註記；本輪live未讀，狀態NOT_OBSERVED。最新參照放`latest_progress_review`，未覆寫原任務角色/依賴/驗收。
+
+Supervisor依原runbook核live/archive，將12項行動接回既有24任務/117W；不無條件重播assign、不關掉父任務剩餘範圍。本輪只更新文件與任務規格引用。
+
 ## 2026-12-15 接回入口：以 PR #123 原稿補強現況與執行
 
 原有23項任務保留，新增一項 `UX5-UAT-PREP`，合計24項；唯一清單仍是 `project/ux-v5-tasks.json`。PREP先準備測試工具／同輪資料，最終UX5-UAT依賴原22項加PREP；未縮減89條業務子流程或60畫面。
