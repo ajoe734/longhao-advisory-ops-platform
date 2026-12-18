@@ -70,7 +70,9 @@ class Http:
         return reply
 
     def read(self, who="owner", suffix=""):
+        before = self.case.read_snapshot()
         reply = self.get(who, suffix)
+        assert self.case.read_snapshot() == before
         assert reply.status_code == 200, reply.text
         assert reply.headers["cache-control"] == "no-store"
         value = reply.json()
@@ -141,10 +143,8 @@ def test_workbench_get_projects_current_grants_without_prefetch(http):
     case = http.case
     case.approve()
     case.prove("verify", "passed")
-    before = case.snapshot()
     view = http.read()
     actions = ["assess", "contain", "investigation", "lookup", "preserve", "verify"]
-    assert view["allowed_actions"] == actions
     assert view == {
         "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
         "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
@@ -153,7 +153,90 @@ def test_workbench_get_projects_current_grants_without_prefetch(http):
     case.source.grants.clear()
     case.grant(case.owner, "view")
     assert http.read() == {**view, "allowed_actions": []}
-    assert case.snapshot() == before and case.source.lookups == []
+    assert case.source.lookups == []
+
+
+def test_permission_errors_never_grant_or_expose_details(http, monkeypatch):
+    case = http.case
+    case.approve()
+    source = case.source
+    case.grant(case.owner, "notice")
+    allowed = source.allowed
+    notice, = source.facts.notices
+
+    def faulty(actor, uid, action):
+        if action == "investigation":
+            raise PlatformError(403, "restricted", str(source.facts.investigation_id))
+        if action == "notice":
+            raise TimeoutError(notice.content_sha256)
+        if action in ("lookup", "verify"):
+            return 1 if action == "lookup" else "true"
+        return allowed(actor, uid, action)
+
+    before = case.read_snapshot()
+    monkeypatch.setattr(source, "allowed", faulty)
+    general = http.get()
+    assert general.status_code == 200
+    assert general.json()["allowed_actions"] == ["assess", "contain", "preserve"]
+    for suffix in ("/investigation", f"/notices/{http.operation}"):
+        denied = http.get(suffix=suffix)
+        assert denied.status_code == 403 and denied.json()["title"] == "INCIDENT_ACCESS_DENIED"
+        for secret in (str(source.facts.investigation_id), notice.content_sha256, source.facts.digest):
+            assert secret not in general.text + denied.text
+    assert case.read_snapshot() == before
+
+
+@pytest.mark.parametrize("revoked", ["view", "investigation", "lookup"])
+def test_revoke_while_projecting_permissions(http, monkeypatch, revoked):
+    case = http.case
+    allowed = case.source.allowed
+    initial = http.read()
+    before = case.read_snapshot()
+
+    def revoke(actor, uid, action):
+        result = allowed(actor, uid, action)
+        if action == "lookup":
+            case.source.grants.discard((actor, uid, revoked))
+        return result
+
+    monkeypatch.setattr(case.source, "allowed", revoke)
+    if revoked == "view":
+        reply = http.get()
+        assert reply.status_code == 403 and reply.json()["title"] == "INCIDENT_ACCESS_DENIED"
+        assert "allowed_actions" not in reply.json()
+    else:
+        initial["allowed_actions"].remove(revoked)
+        assert http.read() == initial
+    assert case.read_snapshot() == before
+
+
+@pytest.mark.parametrize("probe", [1, 2])
+@pytest.mark.parametrize("change", ["material", "version"])
+def test_change_during_permission_check(http, monkeypatch, probe, change):
+    case = http.case
+    allowed = case.source.allowed
+    checks = 0
+    expected = case.read_snapshot()
+
+    def advance(actor, uid, action):
+        nonlocal checks, expected
+        if action == "lookup":
+            checks += 1
+            if checks == probe:
+                if change == "version":
+                    case.act("assess")  # Interleave one real successful command.
+                    expected = case.read_snapshot()
+                else:
+                    case.source.facts = replace(case.source.facts, revision=2)
+        return allowed(actor, uid, action)
+
+    monkeypatch.setattr(case.source, "allowed", advance)
+    reply = http.get()
+    assert checks >= probe
+    assert reply.status_code == 412
+    assert reply.json()["title"] == ("STALE_AGGREGATE_VERSION" if change == "version" else "INCIDENT_MATERIAL_CHANGED")
+    assert "allowed_actions" not in reply.json() and "etag" not in reply.headers
+    assert case.read_snapshot() == expected
 
 
 def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
