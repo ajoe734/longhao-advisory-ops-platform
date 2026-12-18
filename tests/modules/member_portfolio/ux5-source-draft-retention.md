@@ -58,3 +58,39 @@ git diff --exit-code 96f44b2687e759a18a4e3e7db38776b74ffcba09 HEAD -- apps/admin
 96f44b26 的 A–C 合計 102 例，取消與待辦均 0。D 建置退出 0，Vite 提示壓縮後 JS 區塊 963.72 kB 超過 500 kB。E 的語法與差異檢查退出 0，最後一行供候選核對程式與測試一致。
 
 本 VM 未啟動服務、瀏覽器或 Docker，未跑 PostgreSQL、正式供應商、Windows Edge 畫面與完整業務驗收。UX5-FOUNDATION、UX5-RESEARCH、UC-09/10 全流程、外部來源映射、政策核定、同版 CI 與合併後驗收均保留原流程。
+
+## PR #265 同步 S14.2 必要檢查
+
+Antigravity2 在本卡原候選 `51cc48896745e9630fe8e5363d3cb85570ae1d55` 獨審通過。[CI 50272887953](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50272887953/job/155059445272) 的契約文件與資料庫工作成功，`ux5-uat` 的 Node／DOM 1,231 例及離線 347 例通過，均無略過。唯一失敗步驟是 S14.2。PR 的工作流程已包含 [#264](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/264)，但該工作明確切到 PR head 同時取產品與工具。原候選的 [receipt.PROBES](https://github.com/ajoe734/longhao-advisory-ops-platform/blob/51cc48896745e9630fe8e5363d3cb85570ae1d55/tests/e2e/ux5_uat/receipt.py#L903-L915) 尚未登錄 S14.2，也沒有 `service.mjs`。
+
+用原候選的 `receipt.verify` 重驗 [Actions 附件 17215592730](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50272887953/artifacts/17215592730)。產品與工具皆為上述完整 SHA，使用 Chrome 合成資料。
+
+| 探測 | 原件 SHA256 | 實際結果 |
+| --- | --- | --- |
+| S09.1 | `791b082087679057774e2bf85db8858e476b13b47579f88633802bacf070c8f4` | 1 PASS，退出 0，僅本人查閱與隔離 |
+| S14.2 | `7ec13c1560c33317a15babded9859ce1bda541f6bdbfb1a49ec577965d5d36f0` | 0 執行、1 BLOCKED、354 NOT_RUN，`no registered browser test`，退出 2。以原 run ID `ci-50272887953-1-service` 和空命令紀錄重建 `receipt.report`，雜湊相同 |
+
+原檢查結束後，在本分支以 `git merge --no-ff origin/dev` 合入 `3331a4536be6f721cbaf0cbb8c0fe409636a2dd4`，同步提交 `a94f62ea5ad7a0ba6c51b217912a7ea258ca71ae`。無衝突，工作流程及 UAT 工具與 dev 相同。相較原候選，會員實作、專測與 API 不變，三個 git 差異檢查均退出 0。下列第一個命令在原候選僅選到 `member.mjs`，斷言退出 1。同步後兩支都選到，退出 0。檢查只走正式版本綁定與選案，沒有啟動瀏覽器。
+
+```bash
+PYTHONPATH=tests/e2e/ux5_uat python3 -B -c '
+import receipt
+head = receipt.git("rev-parse", "HEAD").decode().strip()
+ctx, rows = receipt.binding(head, head, "member-ci", "chrome", False)
+selected = receipt.select(rows, ["S09.1", "S14.2"])
+ctx["selected"] = selected
+receipt.validate_selection(ctx, selected)
+active = [probe.script for probe in receipt.probes(selected)]
+print(head, selected, active, flush=True)
+assert active == ["member.mjs", "service.mjs"]'
+
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q -rs -p no:cacheprovider --tb=short qa/test_ux_v4_member_portfolio.py tests/modules/member_portfolio
+PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory: python3 -B -m pytest -q -rs -p no:cacheprovider --tb=short tests/e2e/ux5_uat
+git diff --exit-code 3331a4536be6f721cbaf0cbb8c0fe409636a2dd4 HEAD -- .github/workflows tests/e2e/ux5_uat
+git diff --exit-code 51cc48896745e9630fe8e5363d3cb85570ae1d55 HEAD -- apps/admin tests/modules/member_portfolio/ux5-source-draft-retention.test.mjs
+git diff --check origin/dev...HEAD
+```
+
+- 重新用 `git archive` 取出 `2e2f8c56` 的 admin 和反例，在暫存目錄掛入相同相依後執行 A。兩欄皆空，1 失敗、0 略過，退出 1。原候選與同步提交分別重跑 A–D 及語法檢查，兩次均為 14＋85＋3 通過、0 失敗、0 略過、退出 0，建置警示同上。
+- Python 3.12.3、pytest 9.2.0。原候選的會員 API 與模組測試 31 通過、0 略過，退出 0。同步提交的 UX5 離線測試 415 通過、0 失敗、0 略過，退出 0，包含 `test_service_dispatch_and_cli` 與工作流程接線。兩套各有一則 Starlette TestClient 棄用警告。離線測試使用 TestClient、合成資料與模擬瀏覽器回應，不授予實機驗收。
+- 同步後只更新本文件。新候選完整 SHA、重跑結果與新一輪獨審及 CI 由 [PR #265](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/265) 與本卡 handoff 對應。原候選審查及舊 CI 不沿用，母卡外部驗收保留。
