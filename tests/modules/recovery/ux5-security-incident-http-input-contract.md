@@ -76,6 +76,8 @@ B 的 39 個舊版失敗涵蓋原 34 例、3 個本文讀取前的拒絕情境�
 
 ## 契約與差異
 
+在 `2aeef1a91f33891569ea7e1bebb5c030464bfc5e` 執行下列檢查。契約檢查涵蓋 14 模組、240 操作、407 schema、64 事件、447 正例及 475 反例。文件檢查含 224 驗收案例及 182 追蹤列。公開庫定向檢查 1,704 檔。三項均退出 0。另核對提案及本文的 23 個本地連結均有對應檔案。相對 base 只改上述四檔，程式與測試對照、共享範圍對照及空白差異檢查均退出 0。舊入口與替代解析搜尋無命中（grep 退出 1），四條路徑共用 context，POST 僅一次 stream 和 json.loads。
+
 ```bash
 python3 -B scripts/validate_contracts.py
 python3 -B scripts/validate_docs.py
