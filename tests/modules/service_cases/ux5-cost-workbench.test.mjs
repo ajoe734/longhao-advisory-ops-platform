@@ -287,3 +287,112 @@ test("denied cost access leaves an actual case interaction submit available with
   assert.equal(costs.length, 1);
   assert.ok(button("查看成本明細"));
 });
+
+test("only observed snapshots are selectable, and retries never substitute the current version for history", async t => {
+  const replies = [partial, actual, problem(404), actual, partial, problem(403), partial, actual];
+  const { costs } = await mount(t, () => {
+    const next = replies.shift();
+    return next instanceof Response ? next : Response.json(next, { headers: { ETag: '"31"' } });
+  });
+  await click("查看成本明細");
+  await click("重新查詢成本");
+  const selector = () => panel().querySelector("select");
+  assert.equal(selector().value, "");
+  assert.deepEqual([...selector().options].map(option => option.value), ["", partial.revision, actual.revision]);
+  assert.match(panel().textContent, /當前版本實際成本 77\.510031 TWD/);
+  await selectRevision(partial.revision);
+  assert.match(panel().textContent, /查無可讀取/);
+  assert.equal(selector().value, partial.revision);
+  assert.doesNotMatch(panel().textContent, /實際成本|77\.510031/);
+  await click("重新載入");
+  assert.match(panel().textContent, /成本資料與原案或指定版本不符/);
+  assert.doesNotMatch(panel().textContent, /實際成本|77\.510031/);
+  assert.equal(selector().value, partial.revision);
+  await click("重新載入");
+  assert.ok(panel().textContent.includes(`指定歷史版本 ${partial.revision}成本總額未知`));
+  assert.match(panel().textContent, /財會版本 6/);
+  await click("重新查詢成本");
+  assert.match(panel().textContent, /目前無權/);
+  assert.equal(selector().value, partial.revision);
+  assert.ok(!panel().textContent.includes(actual.revision));
+  await click("重新查詢成本");
+  assert.equal(selector().value, partial.revision);
+  assert.match(panel().textContent, /成本總額未知/);
+  await selectRevision("");
+  assert.equal(selector().value, "");
+  assert.match(panel().textContent, /當前版本實際成本 77\.510031 TWD/);
+  const current = `/api/v1/service-cases/${caseId}/costs`;
+  const history = `${current}?revision=${partial.revision}`;
+  assert.deepEqual(costs.map(row => row.path), [current, current, history, history, history, history, history, current]);
+});
+
+test("a slow current response cannot override a newer history read, nor can late history undo revocation", async t => {
+  const current = Promise.withResolvers();
+  const history = Promise.withResolvers();
+  const replies = [Response.json(partial), current.promise, Response.json(partial), history.promise, problem(403)];
+  const { costs } = await mount(t, () => replies.shift());
+  await click("查看成本明細");
+  await click("重新查詢成本");
+  await selectRevision(partial.revision);
+  await act(async () => current.resolve(Response.json(actual)));
+  assert.equal(panel().querySelector("select").value, partial.revision);
+  assert.match(panel().textContent, /成本總額未知/);
+  assert.ok(!panel().textContent.includes(actual.revision));
+  await click("重新查詢成本");
+  await selectRevision("");
+  await act(async () => history.resolve(Response.json(partial)));
+  assert.ok(panel().querySelector('[data-state="denied"]'));
+  assert.equal(panel().querySelector("select"), null);
+  assert.ok(!panel().textContent.includes(partial.revision));
+  assert.equal(costs.length, 5);
+});
+
+test("a mismatched case, customer or digest is never rendered or remembered", async t => {
+  const replies = [{ ...actual, case_id: crypto.randomUUID() }, { ...actual, customer_id: crypto.randomUUID() },
+    { ...actual, revision: "unknown" }, partial];
+  await mount(t, () => Response.json(replies.shift()));
+  for (const action of ["查看成本明細", "重新載入", "重新載入"]) {
+    await click(action);
+    assert.ok(panel().querySelector('[data-state="failed"]'));
+    assert.equal(panel().querySelector("select"), null);
+    assert.doesNotMatch(panel().textContent, /實際成本|77\.510031|synthetic-rate/);
+    assert.ok(!panel().textContent.includes(actual.revision));
+  }
+  await click("重新載入");
+  assert.match(panel().textContent, /成本總額未知/);
+  assert.equal(panel().querySelector("select").options.length, 2);
+});
+
+for (const transition of ["case", "fetcher", "tab"]) {
+  test(`changing ${transition} unmounts prior evidence and discards late results`, async t => {
+    const pending = Promise.withResolvers();
+    const { costs, render, fetcher } = await mount(t, id => {
+      if (costs.length === 1) return Response.json(actual);
+      if (costs.length === 2) return pending.promise;
+      return Response.json({ ...partial, case_id: id });
+    });
+    await click("查看成本明細");
+    const previous = panel();
+    assert.ok(previous.textContent.includes(actual.total));
+    await click("重新查詢成本");
+    const nextId = transition === "case" ? crypto.randomUUID() : caseId;
+    if (transition === "tab") {
+      await click("案件歷程");
+      assert.equal(panel(), null);
+      await click("處理與履約");
+    } else {
+      await render(nextId, transition === "fetcher" ? (...args) => fetcher(...args) : fetcher);
+    }
+    assert.ok(!previous.isConnected);
+    assert.equal(document.querySelector("h2").textContent, `原案 ${nextId}`);
+    assert.equal(panel().querySelector("select"), null);
+    assert.equal(costs.length, 2);
+    await click("查看成本明細");
+    assert.equal(costs[2].path, `/api/v1/service-cases/${nextId}/costs`);
+    await act(async () => pending.resolve(Response.json(actual)));
+    assert.match(panel().textContent, /成本總額未知.*財會版本 6/);
+    assert.doesNotMatch(panel().textContent, /實際成本|77\.510031|synthetic-rate/);
+    assert.ok(!panel().textContent.includes(actual.revision));
+    assert.equal(costs.length, 3);
+  });
+}
