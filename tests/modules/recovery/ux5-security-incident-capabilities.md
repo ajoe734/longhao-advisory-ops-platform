@@ -18,7 +18,8 @@
 | 逐人逐案隔離 | _allowed、test_view_only_projects_explicit_grants_for_this_actor_tenant_and_case | 八項逐一明授。同角色換人無授權得空清單，換案僅得該案權限。同人同 UUID 換租戶與來源不符回 404，切到所屬來源僅得該租戶授權 | C | 合成任職與授權 |
 | 錯誤或受限內容外洩 | test_permission_errors_never_grant_or_expose_details、test_view_authority_failure_denies_entire_projection、test_restricted_reads_never_probe_other_permissions | 1、字串、帶敏感細節的拒絕及逾時均不授權。view 查核失敗回 403。一般查案不含調查或核定通知內容。受限端點各自授權，無其他權限探查 | C | 存取來源故障以合成 port 重現 |
 | 撤權與查核期間變更 | _read、_check_material、test_change_during_permission_check、test_revoke_while_projecting_permissions、test_grant_withdrawn_during_approval_recheck_is_not_offered | 初版第二次查權時換材料誤回 200。修正後兩次查核插入材料換版或真實 assess，均回 412。其後補測發現最後讀核定證明才撤權仍列 lookup，已調整為讀完再複查，保留 verify。失去 view 回 403 | D、C | 交錯測試。跨系統一致快照仍待正式實作 |
-| 最後一次查閱授權尚未回傳時有命令提交 | _read、test_version_change_during_final_view_authorization | 以同案 GET 定位最後一次 view 查核，期間以正式命令 assess 將 v0 推進到 v1。先前已讀完版號，仍回 200 和 ETag "0"。沿用 [VendorGovernance._read](../../../apps/api/src/modules/recovery/vendor.py) 的順序，授權完成後才比較版號，現回 412 STALE_AGGREGATE_VERSION，無 ETag 或權限欄。快照只增加插入的命令 | F、C | 合成授權來源，最後一次比對後的變更仍由各操作重驗 |
+| 最後一次查閱授權尚未回傳時有命令提交 | _read、test_version_change_during_final_view_authorization | 以同案 GET 定位最後一次 view 查核，期間以正式命令 assess 將 v0 推進到 v1。先前已讀完版號，仍回 200 和 ETag "0"。一般查案在權限投影結束後再比較版號，現回 412 STALE_AGGREGATE_VERSION，無 ETag 或權限欄。快照只增加插入的命令 | F、H、C | 合成授權來源，最後一次比對後的變更仍由各操作重驗 |
+| 複查案件時撤權 | _read、_check_version、test_revocation_during_aggregate_recheck | F 把最後授權移至案件複查前，漏接讀取中撤權。第二次 aggregate 回傳前撤銷 view、investigation 或 notice，基線均回 403，fefbbf21 均回 200，受限回應含原材料或通知摘要。只撤 lookup 也仍列出該操作。修後先讀案件、再驗該端點授權，三個 GET 均回 403 且無內容或 ETag。一般查案再複核各項權限，單撤 lookup 只移除該項，其餘欄位不變。四案均零寫入 | H、C | 以真實 store 讀取包入撤權時點。一般查案多讀一次 aggregate 比對版號。授權來源與 store 沒有共用交易，最後一次授權決定之後的撤權由下一次請求重驗 |
 | 唯讀零寫入 | Case.read_snapshot、Http.read、test_view_only_projects_explicit_grants_for_this_actor_tenant_and_case | 新案及既有案查閱前後快照一致，無命令、回執查詢或外部呼叫。版本競爭只有插入命令的寫入 | C | 記憶體交易 |
 | 命令與重播再次授權 | execute、_preflight、_handle、test_projected_action_cannot_authorize_a_command_or_its_replay | 自附 allowed_actions 回 422，撤權後新送與重播均 403，只追加拒絕稽核。恢復授權可用原鍵取回收據，僅一次 lookup。同鍵異文 409，新鍵舊版 412 | C | 無實際發送、代核或停帳 |
 | 既有工作頁呼叫端與必要 CI | [DEV-14 測試](ux5-security-incident-workbench.test.mjs) 第 148–151、189–190、212–226 行及 [CI DOM 指令](../../../.github/workflows/ci.yml) | 原檔第 2 例要求有權 owner 也唯讀，在第 221 行失敗。其餘案例預設用 fixture 覆寫權限。G 移除覆寫後，三個按鈕均可操作，未授權的核定摘要仍隱藏。同人同案撤權後重查 v5 立即唯讀，兩次只發出一般 GET。另以缺欄回應驗證不依角色授權 | E、G。原檔仍有 1 敗 | §0.7 已請 Supervisor 增列此測試的寫入範圍。G 僅為 stdin 定位，尚未修改該檔 |
@@ -79,7 +80,7 @@ node --test --test-reporter=spec "$T"
 python3 -B -m pytest -q -p no:cacheprovider "${P}_http.py::test_version_change_during_final_view_authorization" --tb=short
 python3 -B -m pytest -q -p no:cacheprovider ${P}{,_http}.py -k 'final_view_authorization or grant_withdrawn or permission or workbench_get or material_drift or restricted_reads or withdrawal or revoked or revocation or projected_action' --tb=short
 
-# G，僅在 b1a71041 由 stdin 執行。讀取原測試，移除補欄，原第 2 例的斷言留給缺欄回應。
+# G，由 stdin 執行。讀取原測試，移除補欄，原第 2 例的斷言留給缺欄回應。
 (
   cd tests/modules/recovery
   src=ux5-security-incident-workbench.test.mjs
@@ -114,6 +115,27 @@ JS
     sed -n '214,$p' "$src"
   } | node --input-type=module
 )
+
+# H，在含新案例的版本執行。先於獨立行程載入基線實作，只驗證原有三個 GET 的拒絕行為。
+python3 -B - <<'PY'
+import subprocess
+import sys
+from types import ModuleType
+import pytest
+
+name = "modules.recovery.security_incident"
+path = "apps/api/src/modules/recovery/security_incident.py"
+ref = "48efab84:" + path
+module = sys.modules[name] = ModuleType(name)
+module.__package__ = "modules.recovery"
+module.__file__ = path
+exec(compile(subprocess.check_output(["git", "show", ref]), ref, "exec"), module.__dict__)
+sys.exit(pytest.main(["-q", "-p", "no:cacheprovider", "tests/modules/recovery/test_ux5_security_incident_http.py",
+                      "-k", "revocation_during_aggregate_recheck and not lookup", "--tb=short"]))
+PY
+
+# 再測目前 checkout，包含 lookup 與 F 的升版案例。
+python3 -B -m pytest -q -p no:cacheprovider "${P}_http.py" -k 'revocation_during_aggregate_recheck or version_change_during_final_view_authorization' --tb=short
 ```
 
 | 版本 | 命令與觀察 | 過 | 敗 | 略過 | 退出碼 |
@@ -137,7 +159,17 @@ JS
 | b1a71041 | F 第二項，含第一項 | 26 | 0 | 0 | 0 |
 | b1a71041 | C 核心及 HTTP | 204 | 0 | 0 | 0 |
 | b1a71041 | C recovery 和 UX4 QA，含上述 204 項 | 565 | 0 | 0 | 0 |
-| b1a71041 | G 獨立 stdin 探針。與 E 原檔結果分列 | 32 | 0 | 0 | 0 |
+| fefbbf21 | C 核心及 HTTP | 204 | 0 | 0 | 0 |
+| fefbbf21 | C recovery 和 UX4 QA，含上述 204 項 | 565 | 0 | 0 | 0 |
+| 48efab84 實作、a528d9d5 測試 | H 基線三個 GET，均回 403 | 3 | 0 | 0 | 0 |
+| 080a4480 | H 四個撤權案例失敗，F 的升版案例通過 | 1 | 4 | 0 | 1 |
+| a528d9d5 | H 同五項 | 5 | 0 | 0 | 0 |
+| a528d9d5 | C 核心及 HTTP | 208 | 0 | 0 | 0 |
+| a528d9d5 | C recovery 和 UX4 QA，含上述 208 項 | 569 | 0 | 0 | 0 |
+| fefbbf21、a528d9d5 | E 原檔各次結果，第 221 行 | 30 | 1 | 0 | 1 |
+| b1a71041、fefbbf21、a528d9d5 | G 獨立 stdin 探針各次結果。與 E 原檔結果分列 | 32 | 0 | 0 | 0 |
+
+H 為 Codex 接續核對時發現的回歸。接續點為 `fefbbf219713fde9c726c24ca487b62c9fcd2fb9`，重現提交為 `080a4480fcdaaf48d3d4819016e50408f9c094c1`，修正及回歸版本為 `a528d9d5efb1f2dab4f3e0d27176b49e8f7bdec4`。fefbbf21 建置退出 0。`git diff --exit-code fefbbf21 HEAD -- apps/admin "$T"` 在 a528d9d5 退出 0，沿用相同建置結果。
 
 續修在 078c8f3e 建置退出 0。以 `git diff --exit-code 078c8f3e b1a71041 -- apps/admin tests/modules/recovery/ux5-security-incident-workbench.test.mjs` 核對前端及測試原檔均未變動，退出 0。G 只在舊回應反例刪除權限欄，其餘查案直接取 TestClient 回應。正式測試仍待同步，未開 PR 或交審。
 
@@ -155,12 +187,13 @@ python3 scripts/validate_docs.py
 python3 scripts/check_public_repository.py
 ```
 
-續修以 `b1a71041` 的程式及測試搭配本文重跑，契約、文件與公開庫檢查的筆數同上，以下各項退出 0。
+續修分別以 `b1a71041`、`a528d9d5` 的程式及測試搭配本文重跑，契約、文件與公開庫檢查的筆數同上，以下各項退出 0。每輪僅比對該輪已驗證的程式和測試。
 
 ```bash
+tested=a528d9d5 # 前一輪為 b1a71041
 git diff --check 48efab84 HEAD
 git diff --check
-git diff --exit-code b1a71041 -- apps/api/src/modules/recovery/security_incident.py tests/modules/recovery/test_ux5_security_incident{,_http}.py
+git diff --exit-code "$tested" -- apps/api/src/modules/recovery/security_incident.py tests/modules/recovery/test_ux5_security_incident{,_http}.py
 python3 -B scripts/validate_contracts.py
 python3 -B scripts/validate_docs.py
 python3 -B scripts/check_public_repository.py
