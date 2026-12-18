@@ -239,13 +239,11 @@ case "$1" in
   */run.py)
     mkdir "$2"
     touch "$2/receipt.json"
-    if [[ "$4" == "S03.1" ]]; then
-      touch "$2"/{matching.json,matching-world.json} "$2"/matching-{result,reasons,reload,denied,failure}-{1280,1440,1600}.png
-    elif [[ "$4" == "S20.1" ]]; then
-      touch "$2"/{audit.json,audit-world.json,audit-gap-1280.png,audit-locked-1600.png,audit-failure-1440.png}
-    else
-      touch "$2"/analytics.json "$2"/analytics-{gap,summary,drill,restricted,denied,failure}-{1280,1440,1600}.png
-    fi
+    touch "$2/$PROBE.json"
+    if [[ "$WORLD" == 1 ]]; then touch "$2/$PROBE-world.json"; fi
+    for state in $STATES failure; do
+      touch "$2/$PROBE-$state-"{1280,1440,1600}.png
+    done
     echo "receipt SHA256 $PIN"
     exit "$RUNNER_CODE"
     ;;
@@ -257,7 +255,14 @@ case "$1" in
 esac
 """)
     python.chmod(0o755)
-    result = shell(step, tmp_path, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
+    from test_analytics import IMAGES as analytics
+    from test_matching import IMAGES as matching
+    from test_member import IMAGES as member
+
+    probe = receipt.PROBES[BROWSER_STEPS[step]]
+    states = {"matching": matching, "analytics": analytics, "audit": ("gap", "locked"), "member": member}
+    result = shell(step, tmp_path, tmp_path, PROBE=probe.command, WORLD=str(int(probe.world)),
+                   STATES=" ".join(states[step]), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
                    GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
                    VERIFY_CODE=str(verifier), PIN="b" * 64)
     assert result.returncode == int((out / f"{step}.exit").read_text()) == (runner or verifier)

@@ -141,6 +141,18 @@ jobs:
           python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/matching.log"
           sha=$(awk '/receipt SHA256/ {print $NF}' "$out/matching.log")
           python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S09.1 Chrome member workspace and account isolation probe
+        id: member
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/member.exit"' EXIT
+          args=("$out/member" --case S09.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-member")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/member.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/member.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
       - name: Check UX5 runner and receipts offline
         id: offline
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -194,6 +206,11 @@ jobs:
             ${{ runner.temp }}/ux5/matching/matching.json
             ${{ runner.temp }}/ux5/matching/matching-world.json
             ${{ runner.temp }}/ux5/matching/matching-*.png
+            ${{ runner.temp }}/ux5/member.log
+            ${{ runner.temp }}/ux5/member/receipt.json
+            ${{ runner.temp }}/ux5/member/member.json
+            ${{ runner.temp }}/ux5/member/member-world.json
+            ${{ runner.temp }}/ux5/member/member-*.png
   database-runtime-and-isolation:
     runs-on: ubuntu-latest
     services:
