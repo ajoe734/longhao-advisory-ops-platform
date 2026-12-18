@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { idempotencyKey } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
+import { ReportEvidencePanel, useReportEvidence } from "./ReportEvidencePanel";
 import type { AdoptionStatus, DecisionReference, Purpose, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
 import "./styles.css";
 
@@ -414,7 +415,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
     <h1 id="member-workspace-heading">會員專屬 Portfolio</h1>
     {contract
       ? <WorkspaceDetail key={contract}
-          api={api} contract={contract} session={session} state={state}
+          api={api} fetcher={fetcher} contract={contract} session={session} state={state}
           onBack={() => { setContract(null); refreshPage(); }} />
       : <>
         <CommandResults api={api} session={session} state={state} visibleRows={currentPage?.items} />
@@ -618,8 +619,8 @@ function CommandResults({ api, session, state, contract, execute, visibleRows, c
   </section>;
 }
 
-function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps & {
-  contract: string; onBack: () => void;
+function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: SessionProps & {
+  fetcher: typeof fetch; contract: string; onBack: () => void;
 }) {
   const read = useMemo(() => () => session.read(api, contract), [api, contract, session]);
   const [view, refresh] = useMemberResource(session, read);
@@ -652,13 +653,16 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
     {uncertain && <p role="alert">撤回後的授權、來源與決策待核對。</p>}
     {locked && <p role="alert">工作區已更新。請重新讀取最新版本後再送出。 <button onClick={refresh}>重新讀取最新版本</button></p>}
     {state.deniedByContract[contract] && <p role="alert">
-      無法檢視此工作區。請確認使用身分及契約。{!pending && <button onClick={refresh}>重試</button>}
+      無法檢視此工作區。{view.kind === "failed" && view.error instanceof MemberWorkspaceError && view.error.status === 401
+        ? "請重新登入後再試。" : "請確認使用身分及契約。"}{!pending && <button onClick={refresh}>重試</button>}
     </p>}
     {view.kind === "loading" && <p role="status">載入工作區…</p>}
     {view.kind === "failed" && !state.deniedByContract[contract] && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
     {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}
+      fetcher={fetcher}
+      onExpired={() => session.expireLogin()}
       sourceEditor={canBind ? { draft, edit: next => session.setSourceDraft(contract, next) } : undefined}
       stale={locked || uncertain}
       reportingPending={reportingUnverified(state, contract, view.data.version, view.data.authorization?.scopes ?? [])}
@@ -697,11 +701,13 @@ function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor
   </form>;
 }
 
-function WorkspaceContent({ data, sourceEditor, stale, reportingPending, disabled, submit }: {
+function WorkspaceContent({ data, fetcher, onExpired, sourceEditor, stale, reportingPending, disabled, submit }: {
+  fetcher: typeof fetch; onExpired: () => void;
   sourceEditor?: SourceEditor;
   data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
+  const evidence = useReportEvidence(fetcher, stale ? null : data, onExpired);
   const updateAuthorization = (scopes: Purpose[]) => submit("/authorization", {
     scopes, policy_version: data.policy_version, policy_sha256: data.policy_sha256,
   });
@@ -762,7 +768,7 @@ function WorkspaceContent({ data, sourceEditor, stale, reportingPending, disable
       <h3>專屬決策與採納回報</h3>
       {stale && <p>請重新讀取以核對目前決策。</p>}
       {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
-      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
+      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row} evidence={evidence}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
         disabled={disabled}
         submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
@@ -780,7 +786,8 @@ function WorkspaceContent({ data, sourceEditor, stale, reportingPending, disable
   </>;
 }
 
-function DecisionCard({ row, canReport, disabled, submit }: {
+function DecisionCard({ row, evidence, canReport, disabled, submit }: {
+  evidence: ReturnType<typeof useReportEvidence>;
   row: DecisionReference; canReport: boolean; disabled: boolean; submit: (body: object) => void;
 }) {
   const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
@@ -789,8 +796,7 @@ function DecisionCard({ row, canReport, disabled, submit }: {
   return <article className="member-decision">
     <h4>決策 {row.decision_id}</h4>
     <p>決策時間 {row.decided_at}</p>
-    <p>{row.research_kind === "shared" ? "共用研究" : row.research_kind === "supplemental" ? "個別補充分析" : "待研究關聯"}
-      {row.report_version_id && `・報告版本 ${row.report_version_id}`}</p>
+    <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
     {canReport && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();
