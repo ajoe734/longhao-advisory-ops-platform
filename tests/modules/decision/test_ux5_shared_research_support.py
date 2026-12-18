@@ -200,9 +200,11 @@ class CustomResearchSeeder(Seeder):
 
 def _snapshot_side_effects(world) -> tuple:
     inbox = world.service("M05", "delivery_decisions").repository.snapshot()
+    intake = world.modules["M05"].repository.snapshot()
+    reviews = world.modules["M06"].repository.snapshot()
     return (
-        set(world.modules["M05"].repository.snapshot().candidates),
-        set(world.modules["M06"].repository.snapshot().cases),
+        set(intake.candidates), len(intake.audit_events), set(intake.outbox),
+        set(reviews.cases), len(reviews.audit_events), set(reviews.outbox),
         len(inbox.audit_events),
         set(inbox.outbox),
         set(inbox.receipts),
@@ -313,6 +315,25 @@ def test_opposite_direction_and_hold_reports_are_excluded_and_rejected_at_link(p
     opened = _open_decision_case(client, "model", instrument="2330", decision_type=decision_type)
     assert opened.json()["formal_research"] == []
     _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
+
+
+def test_exit_research_can_support_an_exit_but_not_an_increase(platform):
+    client, world = platform
+    seeder = CustomResearchSeeder(
+        client, world, support_payload=_support_payload(utc_now(), direction="short"),
+        report_type="exit", recommendation_action="exit",
+    )
+    report = publish_research(seeder)
+    increase = _open_decision_case(client, "model", decision_type="increase")
+    assert increase.json()["formal_research"] == []
+    exiting = _open_decision_case(client, "model", decision_type="exit")
+    match, = exiting.json()["formal_research"]
+    assert match["report_version_id"] == report["report_version_id"]
+    linked = action(
+        client, exiting, "link_research", actor="research-supervisor", report_version_id=report["report_version_id"],
+    )
+    assert linked.status_code == 200
+    assert linked.json()["linked_research"] == match
 
 
 @pytest.mark.parametrize("assumption_case", ["expired", "invalidated", "not_yet_valid"])

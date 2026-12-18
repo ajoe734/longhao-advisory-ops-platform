@@ -363,14 +363,18 @@ class DecisionInbox:
                 if quarantine is not None:
                     self._block_source(store, case, quarantine, actor, role, now, correlation_id)
                     return None, False, (409, quarantine.code, quarantine.detail, False)
-            research = self._find_research(case, now) if action == "link_research" else None
-            if research is not None:
+            # Never use the list from an earlier GET as authority for a new handoff.
+            research = []
+            match = None
+            if action == "link_research":
+                research = self._find_research(case, now) or []
                 match = next((row for row in research if row.get("report_version_id") == report_version_id), None)
                 if match is None or any(match.get(field) in (None, "") for field in _LINKED_RESEARCH_FIELDS):
-                    raise PlatformError(409, "DECISION_RESEARCH_UNAVAILABLE", "指定研究已失效、撤回、未正式發布或不符本次決策支持範圍。")
+                    raise PlatformError(
+                        409, "DECISION_RESEARCH_UNAVAILABLE",
+                        "指定研究已失效、撤回、未正式發布或不符本次決策支持範圍。請重新核對或建立補研工作。",
+                    )
                 match = {field: match[field] for field in _LINKED_RESEARCH_FIELDS}
-            else:
-                match = None
             if action in HANDOFF_ACTIONS:
                 case.candidate_id, case.review_case_id = self._handoff(case, correlation_id)
                 case.linked_research = match
@@ -399,7 +403,7 @@ class DecisionInbox:
             self._record_change(store, case, action, actor, role, next_role, reason, now, correlation_id, conflict=row)
             # Read dependencies before the handoff or on the next GET, so a read failure
             # cannot turn a committed staff action into an ambiguous HTTP response.
-            value = self._view(case, principal, research=research if research is not None else [])
+            value = self._view(case, principal, research=research)
             store.receipts[receipt_key] = (fingerprint, value)
             return value, False, None
 
@@ -458,15 +462,18 @@ class DecisionInbox:
         case.record(action, actor, role, next_role, reason, when, correlation_id)
         audit_id, outbox_id = str(uuid4()), str(uuid4())
         recorded_at = wire_time(when)
+        linked = case.linked_research if action == "link_research" else None
         store.audit_events.append({
             "id": audit_id, "tenant_id": case.source.tenant_id, "decision_case_id": case.id, "event_id": case.event["event_id"],
             "action": action, "actor_id": actor, "actor_role": role, "correlation_id": correlation_id,
             "recorded_at": recorded_at, "version": case.version,
             "reason_code": conflict["query_reason"] if conflict else reason if action == "quarantine" else None,
             "target_payload_sha256": conflict["payload_sha256"] if conflict else None,
-            "linked_report_version_id": case.linked_research["report_version_id"] if action == "link_research" and case.linked_research else None,
-            "linked_publication_id": case.linked_research["publication_id"] if action == "link_research" and case.linked_research else None,
-            "linked_report_content_sha256": case.linked_research["report_content_sha256"] if action == "link_research" and case.linked_research else None,
+            **({
+                "linked_report_version_id": linked["report_version_id"],
+                "linked_publication_id": linked["publication_id"],
+                "linked_report_content_sha256": linked["report_content_sha256"],
+            } if linked else {}),
         })
         payload = {
             "decision_case_id": case.id, "action": action, "state": case.state, "actor_role": role,
