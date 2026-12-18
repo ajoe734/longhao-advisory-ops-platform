@@ -745,3 +745,81 @@ test("the investigation timeline distinguishes repair failure from failed notifi
   assert.doesNotMatch(history.at(-2).textContent, /通知失敗/);
   assert.match(history.at(-1).textContent, /通知失敗/);
 });
+
+test("temporary restricted failure retains only an inert dated general summary, never evidence", async t => {
+  let investigationReads = 0;
+  const u = await open(t, "approved", r => {
+    if (r.url.endsWith("/investigation") && ++investigationReads === 2) {
+      return Response.json({ detail: "hidden-detail" }, { status: 503 });
+    }
+    return http(r);
+  });
+  await u.query();
+  await u.ready(4);
+  await investigate(u);
+  await u.click("查閱受限調查");
+  await u.state("failed");
+  assert.match(u.text(), /舊資料.*最後成功載入/);
+  assert.match(u.find("[inert]").textContent, /v4.*核定有效.*通知未知/);
+  assert.ok(!u.text().includes(u.secret) && !u.text().includes("hidden-detail"));
+  assert.equal(u.find(".work-detail"), null);
+  await u.click("重新載入");
+  await u.ready(4);
+  assert.equal(investigationReads, 2);
+  await investigate(u);
+  assert.equal(investigationReads, 3);
+});
+
+test("incorrect notice payload exposes neither extra fields nor a false hash, recovers after explicit requery", async t => {
+  let count = 0;
+  const u = await open(t, "approved", r => {
+    if (r.url.includes("/notices/") && ++count === 1) {
+      return Response.json({ content_sha256: "e".repeat(64), investigation: "hidden-detail" });
+    }
+    return http(r);
+  });
+  await u.switchTo("checker");
+  await u.query();
+  await u.ready(4);
+  change(u.find("#incident-operation"), u.operations[0]);
+  await u.click("查核定通知摘要");
+  await u.state("failed");
+  assert.ok(!u.text().includes("e".repeat(64)) && !u.text().includes("hidden-detail"));
+  await u.click("重新載入");
+  await u.ready(4);
+  assert.equal(u.find("#incident-operation").value, "");
+  change(u.find("#incident-operation"), u.operations[0]);
+  await u.click("查核定通知摘要");
+  await until(() => u.text().includes("a".repeat(64)));
+  assert.equal(u.posts().length, 0);
+});
+
+test("expired identity removes unresolved keys, restricted data and controls before another login", async t => {
+  let expired = false;
+  const u = await open(t, "approved", async r => {
+    if (expired) return Response.json({ title: "AUTHENTICATION_REQUIRED" }, { status: 401 });
+    const result = await http(r);
+    if (r.method === "POST") {
+      expired = true;
+      throw new Error("lost");
+    }
+    return result;
+  });
+  await u.query();
+  await u.ready(4);
+  await investigate(u);
+  await lookup(u);
+  await u.state("unknown");
+  assert.ok(u.text().includes(u.posts()[0].key));
+  await u.click("查詢原筆");
+  await u.state("denied");
+  assert.ok(!u.text().includes(u.secret) && !u.text().includes(u.id) && !u.text().includes(u.posts()[0].key));
+  assert.match(u.text(), /登入已失效/);
+  expired = false;
+  await u.switchTo("other");
+  await u.query();
+  await u.ready(5);
+  assert.equal(u.button("以原鍵核對操作回執"), undefined);
+  assert.equal(u.button("查閱受限調查"), undefined);
+  assert.equal(u.posts().length, 1);
+});
