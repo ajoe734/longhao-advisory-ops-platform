@@ -84,13 +84,21 @@ type Material = {
   policy_version: string | null; repair_sha256: string | null;
   notices: { operation_id: string; audience_id: string; content_sha256: string; due_at: string | null }[] | null;
 };
-export const outcomes = {
-  contained: "已圍堵", preserved: "已保全", approved: "已核定", passed: "通過", ...notifications,
+const outcomes: Record<Action, Record<string, string>> = {
+  assess: {}, contain: { contained: "已圍堵" }, preserve: { preserved: "已保全" }, approve: { approved: "已核定" },
+  verify: { passed: repairs.passed, failed: repairs.failed },
+  lookup: {
+    pending: notifications.pending, unknown: notifications.unknown, sent: notifications.sent,
+    failed: notifications.failed, returned: notifications.returned, delivered: notifications.delivered,
+  },
 };
 type Entry = {
-  action: Action; at: string; version: number; outcome?: keyof typeof outcomes; operation_id?: string;
+  action: Action; at: string; version: number; outcome?: string; operation_id?: string;
   actor_id: string; correlation_id: string; observed_at?: string; evidence_id?: string;
 };
+export function outcomeLabel(item: Entry) {
+  return item.outcome && outcomes[item.action][item.outcome];
+}
 export type Investigation = {
   material: Material; digest: string;
   revisions: { material: Material; digest: string; maker: string; history: Entry[] }[];
@@ -124,8 +132,10 @@ function validHistory({ material, revisions }: Investigation, id: string, versio
         || !isId(item.correlation_id) || !timestamp(item.at)
         || (item.observed_at !== undefined && !timestamp(item.observed_at))
         || (item.evidence_id !== undefined && !isId(item.evidence_id))
-        || (item.action !== "assess" && !named(outcomes, item.outcome!))
-        || (item.action === "lookup" && !r.material.notices?.some(n => n.operation_id === item.operation_id))) return false;
+        || (item.action === "assess" ? item.outcome !== undefined
+          : !item.outcome || !named(outcomes[item.action], item.outcome))
+        || (item.action === "lookup" ? !r.material.notices?.some(n => n.operation_id === item.operation_id)
+          : item.operation_id !== undefined)) return false;
     }
   }
   return sequence === version;

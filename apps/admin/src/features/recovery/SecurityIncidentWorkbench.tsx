@@ -4,7 +4,7 @@ import { RecoveryProblem } from "./api";
 import { accessLost, time } from "./view";
 import {
   actions, approvals, command, deadlines, dimensions, getIncident, getNotice, investigate, isId, notifications,
-  origins, outcomes, repairs, sendIncident, type Action, type Axes, type Command, type Incident, type Investigation,
+  origins, outcomeLabel, repairs, sendIncident, type Action, type Axes, type Command, type Incident, type Investigation,
 } from "./security-incident-api";
 
 function explain(error: Error) {
@@ -359,7 +359,7 @@ function InvestigationDetail({ detail }: { detail: Investigation }) {
         <ol>{r.history.map(item => <li key={item.version}>
           v{item.version} · {time(item.at)} · {actions[item.action]} · 人員 {item.actor_id}
           {item.operation_id && " · 原操作 " + item.operation_id}
-          {item.outcome && " · " + outcomes[item.outcome]}
+          {item.outcome && " · " + outcomeLabel(item)}
           {item.evidence_id && " · 證明 " + item.evidence_id}
           {item.observed_at && " · 觀察 " + time(item.observed_at)}
           {" · 追蹤碼 " + item.correlation_id}
