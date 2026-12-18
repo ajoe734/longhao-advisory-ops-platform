@@ -6,6 +6,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
 from longhao_platform.synthetic_identities import SYNTHETIC_TENANT_ID
 from longhao_platform.types import utc_now
@@ -91,6 +92,31 @@ def test_duplicates_stop_before_plan_id_and_dispatch(platform, operation, second
         reject(platform, operation, (HEADER, KEY), second)
         derive.assert_not_called()
         execute.assert_not_called()
+
+
+def test_asgi_preserves_original_header_case(platform, create, schemas):
+    client, runtime = platform
+
+    # Exercise a transport that passes mixed-case names to the composed app.
+    async def preserve_case(scope, receive, send):
+        if scope["type"] == "http":
+            names = iter((MIXED.encode(), HEADER.encode()))
+            scope = dict(scope, headers=[
+                (next(names) if name == b"idempotency-key" else name, value)
+                for name, value in scope["headers"]
+            ])
+        await client.app(scope, receive, send)
+
+    with TestClient(preserve_case) as raw:
+        reject((raw, runtime), create, (MIXED, KEY), (HEADER, OTHER))
+        first = send(raw, create, (MIXED, KEY))
+        plan = checked(first, 201, schemas, "AuditPlanDetail")
+        assert first.headers["Idempotency-Replayed"] == "false"
+        committed = snapshot(runtime.store)
+        replay = send(client, create, (HEADER, KEY))
+        assert checked(replay, 201, schemas, "AuditPlanDetail") == plan
+        assert replay.headers["Idempotency-Replayed"] == "true"
+        assert snapshot(runtime.store) == committed
 
 
 def test_missing_and_invalid_single_keys(platform, operation):
