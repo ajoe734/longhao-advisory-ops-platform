@@ -41,7 +41,8 @@ def test_one_candidate_job_without_path_routing():
         assert list(STEPS).index("fonts") < list(STEPS).index("pair") < list(STEPS).index(name)
         assert commands.count(f"--case {screen} --channel chrome") == 1
         assert f"--case {screen} --channel chrome" in STEPS[name]["run"]
-    for step in ("offline", "dom"):
+    assert list(STEPS).index("admin") < list(STEPS).index("offline") < list(STEPS).index("dom")
+    for step in ("admin", "offline", "dom"):
         assert STEPS[step]["if"] == "${{ !cancelled() && steps.dependencies.outcome == 'success' }}"
 
 
@@ -205,6 +206,8 @@ def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome)
     npm = tmp_path / "npm"
     npm.write_text('#!/bin/sh\necho "$*" >> "$RUNNER_TEMP/npm.txt"\n')
     npm.chmod(0o755)
+    install = shell("admin", root, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert install.returncode == int((out / "admin.exit").read_text()) == 0
     paths = ["apps/admin/tests/" + name for name in (
         "foundation.test.mjs", "member-portfolio-client.test.mjs", "aml-status-export.test.mjs",
         "workbench-return-focus.mjs", "recovery-return-focus.mjs", "research-revision-validation.mjs",
@@ -260,10 +263,11 @@ esac
     from test_catalog import IMAGES as catalog
     from test_matching import IMAGES as matching
     from test_member import IMAGES as member
+    from test_service import IMAGES as service
 
     probe = receipt.PROBES[BROWSER_STEPS[step]]
     states = {"matching": matching, "analytics": analytics, "audit": ("gap", "locked"),
-              "member": member, "catalog": catalog}
+              "member": member, "catalog": catalog, "service": service}
     result = shell(step, tmp_path, tmp_path, PROBE=probe.command, WORLD=str(int(probe.world)),
                    STATES=" ".join(states[step]), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
                    GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
