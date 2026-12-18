@@ -198,13 +198,14 @@ def test_registry_and_negative_mode(monkeypatch):
     assert rows["S02.1"]["owner"] == "UX5-CATALOG"
     assert rows["S03.1"]["owner"] == "UX5-MATCH"
     assert rows["S09.1"]["owner"] == "UX5-MEMBER"
+    assert rows["S14.2"]["owner"] == "UX5-SERVICE"
     assert rows["S20.1"]["owner"] == "UX5-AUDIT"
     assert rows["S21.4"]["owner"] == "UX5-KPI"
     active = receipt.probes(list(rows))
     assert len({p.command for p in active}) == len(active) == len(receipt.PROBES)
     assert {"browser.mjs::workbench", "catalog.mjs::catalog", "matching.mjs::matching",
-            "member.mjs::member", "audit.mjs::audit", "analytics.mjs::analytics"} <= {p.test_id for p in active}
-    unmapped = ["S02.2", "UC-02-A", "S09.2", "UC-09-A", "S03.2", "UC-03-A",
+            "member.mjs::member", "service.mjs::service", "audit.mjs::audit", "analytics.mjs::analytics"} <= {p.test_id for p in active}
+    unmapped = ["S14.1", "S14.3", "UC-14-A", "S02.2", "UC-02-A", "S09.2", "UC-09-A", "S03.2", "UC-03-A",
                 "UX5-UC-20-A-N01", "S20.2", "UC-21-H"]
     assert receipt.probes(receipt.select(rows, unmapped)) == []
     head = receipt.git("rev-parse", "HEAD").decode().strip()

@@ -36,10 +36,6 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def service_digest(exchange):
-    return digest(json.dumps(exchange, sort_keys=True, allow_nan=False).encode())
-
-
 def decode(raw):
     def unique(pairs):
         result = dict(pairs)
@@ -764,7 +760,7 @@ def member_evidence(folder, context, trace, code, evidence):
 CATALOG_REFS = {"legal_entity": "法人", "pool": "Pool", "agent": "Agent", "portfolio": "模型",
                 "risk_snapshot": "風險快照", "performance_snapshot": "績效快照"}
 CATALOG_OPERATOR = "990b3073-6cc1-577a-8540-852be56e0fc4"
-CATALOG_SALES = "3c4e11d4-71ff-5c5f-be11-d4133354d779"
+CATALOG_SALES = SALES_ACTOR = "3c4e11d4-71ff-5c5f-be11-d4133354d779"
 
 
 def catalog_originals(world):
@@ -904,6 +900,205 @@ def catalog_evidence(folder, context, trace, code, evidence):
     return None
 
 
+def service_digest(exchange):
+    return digest(json.dumps(exchange, sort_keys=True, allow_nan=False).encode())
+
+
+SERVICE_AGENT = "9bcee7e0-5886-55b0-912b-441d98ff7cb9"
+SERVICE_BASE = "/api/v1/service-cases"
+SERVICE_READS = {"queue": "list_service_cases", "detail": "get_service_case",
+                 "interactions": "list_case_interactions", "responses": "list_case_responses",
+                 "fulfillments": "list_service_fulfillments"}
+
+
+def service_cases(world):
+    facts = dict(commands=dict(create_service_case=15, assign_service_case=13, add_case_interaction=13,
+                               resolve_service_case=12, draft_service_response=1, approve_service_response_draft=1,
+                               send_service_response=1),
+                 cases=15, interactions=13, resolutions=12, dispatches=1, attempts=1, outbox=28)
+    require(world["unchanged"] is True and all(same(world[k], facts) for k in ("fixture", "before", "after")),
+            "service business effects")
+    initial, other = world["cases"]
+    source = world["source"]
+    ids = [initial["id"], other["id"], *(source[k] for k in ("customer", "contract", "note", "draft", "response"))]
+    require(all(isinstance(k, str) and str(UUID(k)) == k for k in ids) and len(set(ids)) == len(ids),
+            "mixed service fixture")
+    for row, subject, state, version, assignee, contract in (
+        (initial, "合成客服受理", "new", 2, None, source["contract"]),
+        (other, "帳單與服務期間", "assigned", 3, SERVICE_AGENT, None),
+    ):
+        expected = dict(tenant_id=TENANT, customer_id=source["customer"], version=version, state=state,
+                        subject=subject, assignee_id=assignee, work_queue="support", intake_channel="web",
+                        category="billing", priority="normal", linked_contract_id=contract,
+                        linked_publication_id=None, linked_refund_id=None)
+        require(same({k: row[k] for k in expected}, expected), "wrong service fixture version or identity")
+    return initial, other
+
+
+def service_fields(row, tab, http):
+    assignee = row["assignee_id"]
+    if tab == "queue":
+        return dict(cells=[row["subject"], "web", "客戶 …" + row["customer_id"][-6:], "billing", "normal",
+                           row["resolution_due_at"], "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
+    version = f'案件版本 v{row["version"]}'
+    contract = row["linked_contract_id"]
+    if tab == "work":
+        header = [row["subject"], "行政客服與申訴・" + ("已指派" if assignee else "新受理"),
+                  f'承辦人 {assignee or "未指派"}・首次回應期限 {row["first_response_due_at"]}']
+        if contract:
+            header.append("關聯契約 " + contract)
+        return dict(header=header, version=version)
+    notes = ["尚無互動紀錄。"]
+    responses = ["尚無回覆流程紀錄。"]
+    if contract:
+        note, = http["interactions"]["body"]["items"]
+        notes = [f'web · internal · {note["occurred_at"]}', "內部筆記：核對合成契約期間"]
+    else:
+        draft, approval, dispatch = http["responses"]["body"]["items"]
+        responses = [draft["occurred_at"] + " · 回覆草稿", "狀態：drafted",
+                     approval["occurred_at"] + " · 草稿核定", "核定：approve · human_reviewed",
+                     dispatch["occurred_at"] + " · email 回覆", "送達狀態：accepted"]
+    return dict(header=[row["subject"], f'{row["id"]} · {row["state"]} · normal'], version=version,
+                refs=["契約：" + (contract or "（未揭露或未連結）"), "研究引用：（未揭露或未連結）",
+                      "退款：（尚未由 M14 確認）"], notes=notes, responses=responses,
+                close_disabled=True, reopen_disabled=True)
+
+
+def service_timeline(row, source, http):
+    notes = http["interactions"]["body"]["items"]
+    responses = http["responses"]["body"]["items"]
+    if row["linked_contract_id"]:
+        note, = notes
+        require(not responses and note["case_id"] == row["id"] and note["id"] == source["note"]
+                and note["tenant_id"] == TENANT and note["recorded_by"] == SERVICE_AGENT
+                and note["channel"] == "web" and note["direction"] == "internal"
+                and note["summary"] == "核對合成契約期間", "mixed service interaction")
+    else:
+        draft, approval, dispatch = responses
+        require(not notes and [i["record_type"] for i in responses] == ["draft", "approval", "response"]
+                and all(i["id"] == i[i["record_type"]]["id"] and i[i["record_type"]]["tenant_id"] == TENANT
+                        for i in responses), "mixed service workflow")
+        d, a, r = draft["draft"], approval["approval"], dispatch["response"]
+        require(d["case_id"] == r["case_id"] == row["id"] and d["state"] == "drafted"
+                and d["id"] == a["draft_id"] == r["draft_id"] == source["draft"]
+                and r["id"] == source["response"] and a["id"] == r["approval_id"]
+                and a["decision"] == "approve" and a["approval_mode"] == "human_reviewed"
+                and r["state"] == "accepted" and r["channel"] == "email"
+                and r["sent_at"] is None and r["delivered_at"] is None, "mixed service response")
+
+
+def service_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "service-world.json")
+    evidence["service-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed service world")
+    failure = screen_evidence(folder, trace, code, evidence, "service",
+                              {"queue", "initial", "switch", "reload", "denied"})
+    if failure:
+        return failure
+    initial, other = service_cases(world)
+    # The outer HTTP middleware sets its own correlation header. M13's
+    # problem ID is independent. Match each App response to the server copy.
+    originals = iter(world["http"])
+    seen = set()
+    audits = []
+    pages = {}
+    previous = max(datetime.fromisoformat(r["updated_at"]) for r in (initial, other))
+    for check in trace["checks"]:
+        require(same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "unexpected service effects")
+        start = datetime.fromisoformat(check["started"])
+        end = datetime.fromisoformat(check["finished"])
+        require(previous <= start < end, "invalid service interval")
+        previous = end
+        require(isinstance(check["steps"], list), "missing service steps")
+        steps = iter(check["steps"])
+
+        def visit(phase, tab, row, refusal=None):
+            step = next(steps, None)
+            require(isinstance(step, dict) and step["phase"] == phase, "missing service assertion")
+            http = step["http"]
+            route = trace["entry"]
+            if tab == "queue":
+                paths = {"queue": SERVICE_BASE + "?limit=25&queue=support"}
+            else:
+                route += "/" + row["id"]
+                base = SERVICE_BASE + "/" + row["id"]
+                limit = 25 if tab == "work" else 50
+                paths = dict(detail=base, interactions=f"{base}/interactions?limit={limit}",
+                             responses=f"{base}/responses?limit={limit}")
+                if tab == "work":
+                    paths["fulfillments"] = base + "/fulfillments?limit=25"
+            require(isinstance(http, dict) and http.keys() == paths.keys(), "missing service HTTP")
+            # One concurrent group per user action. Completion order within the group is immaterial.
+            batch = {}
+            for _ in paths:
+                original = next(originals, None)
+                require(isinstance(original, dict), "missing service original")
+                at = datetime.fromisoformat(original["at"])
+                require(start <= at < end + timedelta(milliseconds=1), "stale service original")
+                batch[original["correlation"]] = original
+            for name, path in paths.items():
+                item = http[name]
+                cid = item["correlation"]
+                require(isinstance(cid, str) and str(UUID(cid)) == cid and cid not in seen and cid in batch
+                        and batch[cid]["sha256"] == service_digest(item), "replayed or altered service HTTP")
+                seen.add(cid)
+                detail = not refusal and name == "detail"
+                actor, actor_id = ("sales", SALES_ACTOR) if refusal else ("service-agent", SERVICE_AGENT)
+                body = item["body"]
+                expected = dict(actor=actor, actor_id=actor_id, method="GET", path=path, body=body,
+                                status=403 if refusal else 200, correlation=cid,
+                                etag=f'"{row["version"]}"' if detail else None, block="notice_required" if detail else None)
+                require(same(item, expected), "wrong service HTTP identity, route or ETag")
+                if refusal:
+                    problem = body["correlation_id"]
+                    require(isinstance(problem, str) and str(UUID(problem)) == problem and problem not in seen
+                            and same(body, dict(type="https://problems.example.invalid/m13/forbidden", title="Forbidden",
+                                                status=403, code="forbidden", retryable=False, field_errors=[],
+                                                current_version=None, detail="actor cannot read this service workspace",
+                                                correlation_id=problem, instance="urn:longhao:correlation:" + problem)),
+                            "invalid service denial")
+                    seen.add(problem)
+                    continue
+                audits.append(dict(actor=SERVICE_AGENT, tenant=TENANT, action="m13." + SERVICE_READS[name],
+                                   case=None if tab == "queue" else row["id"], result="succeeded",
+                                   version=None if tab == "queue" else row["version"]))
+                if detail:
+                    require(same(body, row), "service detail differs from fixture")
+                    continue
+                items = body["items"]
+                at = datetime.fromisoformat(body["as_of"])
+                require(isinstance(items, list) and start <= at <= datetime.fromisoformat(batch[cid]["at"])
+                        and same(body, dict(items=items, next_cursor=None, total_estimate=len(items), as_of=body["as_of"])),
+                        "invalid service page")
+                key = (name, None if name == "queue" else row["id"])
+                require(same(pages.setdefault(key, items), items), "changed service timeline or queue")
+                if name == "queue":
+                    require(len(items) == len({r["id"] for r in items}) == world["fixture"]["cases"]
+                            and all(any(same(r, case) for r in items) for case in (initial, other)),
+                            "mixed service queue")
+                if name == "fulfillments":
+                    require(not items, "unexpected service fulfillment")
+            if not refusal and tab != "queue":
+                service_timeline(row, world["source"], http)
+            fields = dict(cleared=True, message=refusal) if refusal else service_fields(row, tab, http)
+            require(same(step, dict(phase=phase, entry=route, http=http, **fields)), "wrong service display")
+
+        for phase, row in (("initial", initial), ("switch", other), ("reload", other)):
+            if phase != "reload":
+                visit("queue-" + phase, "queue", row)
+            visit("work-" + phase, "work", row)
+            visit(phase, "history", row)
+        visit("denied-work", "work", other, "actor cannot read this service workspace")
+        visit("denied", "history", other, "此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。")
+        visit("denied-queue", "queue", None, "此佇列不在你的授權範圍。")
+        require(not list(steps), "unexpected service assertion")
+    require(not list(originals) and sorted(map(service_digest, audits)) == sorted(map(service_digest, world["audits"])),
+            "unexpected service HTTP or read audits")
+    return None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -916,6 +1111,8 @@ PROBES = {
                    "audit_population_lock", audit_evidence, same_revision=True, world=True),
     "S21.4": Probe("analytics.mjs", "analytics", "/admin/?as=finance-operator#/crm/funnel",
                    "analytics_cost_sources", analytics_evidence, same_revision=True),
+    "S14.2": Probe("service.mjs", "service", "/admin/?as=service-agent#/support",
+                   "service_case_read", service_evidence, same_revision=True, world=True),
 }
 
 

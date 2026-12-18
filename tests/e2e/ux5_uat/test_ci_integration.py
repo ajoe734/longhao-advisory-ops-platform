@@ -260,10 +260,11 @@ esac
     from test_catalog import IMAGES as catalog
     from test_matching import IMAGES as matching
     from test_member import IMAGES as member
+    from test_service import IMAGES as service
 
     probe = receipt.PROBES[BROWSER_STEPS[step]]
     states = {"matching": matching, "analytics": analytics, "audit": ("gap", "locked"),
-              "member": member, "catalog": catalog}
+              "member": member, "catalog": catalog, "service": service}
     result = shell(step, tmp_path, tmp_path, PROBE=probe.command, WORLD=str(int(probe.world)),
                    STATES=" ".join(states[step]), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
                    GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
