@@ -67,7 +67,7 @@ def exercise(client, actors, world, width):
                 else:
                     assert body["items"] == [pub if phase == "publication" else row]
         if phase == "deliveries":
-            step.update(keys=["Tab", "Enter"])
+            step.update(traversal="Tab", key="Enter")
         elif phase in ("denied", "failed"):
             step.update(cleared=True)
         else:
@@ -78,7 +78,7 @@ def exercise(client, actors, world, width):
     assert before == after
     return dict(width=width, height=900, locale="zh-TW", timezone="Asia/Taipei", brand="Google Chrome",
                 version="150.0.0.1", steps=steps, before=before, after=after, started=started,
-                finished=datetime.now(UTC).isoformat(), result="PASS", write_requests=0, external_requests=0,
+                finished=datetime.now(UTC).isoformat(), result="PASS", read_requests=6, write_requests=0, external_requests=0,
                 screenshots={s: receipt.digest(image(width, i)) for i, s in enumerate(IMAGES)})
 
 
@@ -170,6 +170,7 @@ for (const fault of ["none", "publication", "tenant", "version"]) {
   if (fault === "publication") requests[1].http.body.items[0].publication_id = row.id;
   if (fault === "tenant") requests[2].http.body.tenant_id = row.id;
   if (fault === "version") requests[2].http.body.version++;
+  const original = requests[2]?.http;
   window.fetch = async (path, init = {}) => {
     if (Object.hasOwn(bootstrap, path)) return Response.json(bootstrap[path]);
     const item = requests.shift()?.http;
@@ -232,8 +233,7 @@ for (const fault of ["none", "publication", "tenant", "version"]) {
     await until(() => screen().textContent.includes(pub.report_version_id));
     const view = check(detail);
     if (fault === "version") {
-      const changed = { ...detail.http, body: { ...pub, version: pub.version + 1 } };
-      assert.throws(() => assertDelivery(pub, row, changed, view), assert.AssertionError);
+      assert.throws(() => assertDelivery(pub, row, original, view), assert.AssertionError);
       continue;
     }
     assertDelivery(pub, row, detail.http, view);
@@ -280,11 +280,12 @@ def test_required_delivery_observations(tmp_path, observations, phase, missing):
 
 
 @pytest.mark.parametrize("fault", [
-    "product", "tool", "run", "selection", "entry", "width", "no checks", "no steps", "skip", "keyboard",
+    "product", "tool", "run", "selection", "entry", "width", "no checks", "no steps", "skip", "keyboard", "enter",
     "no rows", "no receipt", "unknown delivery", "publication version", "delivery version", "ETag", "report",
     "tenant", "customer", "channel", "publication", "delivery", "entitlement", "content", "event", "asset",
     "unapplied", "callback hash", "callback time", "empty content", "empty identity", "service identity", "role",
     "wrong actor", "method", "path", "stale", "extra read", "missing read", "replay", "hash", "write", "external",
+    "browser read", "browser write",
     "commands", "outbox", "repository", "counter", "audit", "denied", "reference", "leak", "retry", "transport",
     "snapshot", "masked", "member", "digest", "callback", "enabled", "retry row", "duplicate png", "truncated png",
 ])
@@ -314,7 +315,9 @@ def test_reject_mixed_or_incomplete_delivery(tmp_path, observations, fault):
     elif fault == "skip":
         detail["skipped"] = 1
     elif fault == "keyboard":
-        work["keys"] = ["Enter"]
+        del work["traversal"]
+    elif fault == "enter":
+        del detail["key"]
     elif fault == "no rows":
         work["http"]["body"]["items"] = []
     elif fault == "no receipt":
@@ -372,6 +375,10 @@ def test_reject_mixed_or_incomplete_delivery(tmp_path, observations, fault):
         world["http"][0]["sha256"] = "b" * 64
     elif fault == "write":
         world["writes"] = 1
+    elif fault == "browser read":
+        check["read_requests"] += 1
+    elif fault == "browser write":
+        check["write_requests"] = 1
     elif fault == "external":
         check["external_requests"] = 1
     elif fault in ("commands", "outbox"):

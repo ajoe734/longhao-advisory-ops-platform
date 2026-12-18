@@ -122,10 +122,24 @@ async function delivery(page, trace, check, actors) {
   const list = screen.locator(".m09-table-scroll tbody tr");
   const open = button(list, "查看原始回執與對帳");
   let route = trace.entry;
-  async function enter(target) {
-    await target.focus();
+
+  // Record the trusted keydown received by the focused control, including
+  // keyboard traversal from the open disclosure to the delivery button.
+  async function press(target, key) {
     assert.ok(await target.evaluate(node => node === document.activeElement));
-    await page.keyboard.press("Enter");
+    const event = await target.evaluateHandle(node => {
+      const observed = {};
+      node.addEventListener("keydown", e => { if (e.isTrusted) observed.key = e.key; }, { once: true });
+      return observed;
+    });
+    try {
+      await page.keyboard.press(key);
+      const observed = await event.jsonValue();
+      assert.equal(observed.key, key);
+      return observed.key;
+    } finally {
+      await event.dispose();
+    }
   }
 
   async function visit(phase, path, action) {
@@ -137,7 +151,7 @@ async function delivery(page, trace, check, actors) {
     if (interrupted) {
       await page.route(url, route => route.abort("failed"), { times: 1 });
     }
-    const [exchange] = await Promise.all([
+    const [exchange, activation] = await Promise.all([
       interrupted ? page.waitForEvent("requestfailed", req => req.url() === url)
         : page.waitForResponse(res => res.url() === url),
       action(),
@@ -157,6 +171,7 @@ async function delivery(page, trace, check, actors) {
       assert.equal(http.status, key === denied ? 403 : 200);
     }
     const step = { phase, http, entry: page.url().slice(origin.length), actor_type: actor.actor_type, roles: actor.roles };
+    if (typeof activation === "string") step.key = activation;
     assert.equal(step.entry, route);
     check.steps.push(step);
     return step;
@@ -176,16 +191,15 @@ async function delivery(page, trace, check, actors) {
   const table = screen.getByRole("table", { name: "發布清單" });
   const summary = table.locator("summary");
   await summary.waitFor();
-  await enter(summary);
-  initial.key = "Enter";
+  await summary.focus();
+  initial.key = await press(summary, "Enter");
   await capture(initial, table.getByText("發布版本 " + pub.version, { exact: true }));
   assert.equal(initial.view.id, pub.id);
   const follow = button(table, "追蹤逐會員交付");
-  await page.keyboard.press("Tab");
-  assert.ok(await follow.evaluate(node => node === document.activeElement));
+  const tab = await press(summary, "Tab");
   route = trace.entry.split("#")[0] + "#/deliveries?publication=" + pub.id;
-  const work = await visit("deliveries", deliveries, () => page.keyboard.press("Enter"));
-  work.keys = ["Tab", "Enter"];
+  const work = await visit("deliveries", deliveries, () => press(follow, "Enter"));
+  work.traversal = tab;
   assert.equal(work.http.body.items.length, 1);
   const [row] = work.http.body.items;
   assert.equal(row.publication_id, pub.id);
@@ -193,8 +207,8 @@ async function delivery(page, trace, check, actors) {
   await capture(work, list.locator("td").first());
   assert.equal(work.view.selected, "false");
 
-  const detail = await visit("receipt", publications + "/" + pub.id, () => enter(open));
-  detail.key = "Enter";
+  await open.focus();
+  const detail = await visit("receipt", publications + "/" + pub.id, () => press(open, "Enter"));
   await screen.getByText("發布 " + pub.id + " · 報告版本 " + pub.report_version_id, { exact: true }).waitFor();
   const article = screen.locator(".m09-stack article");
   await capture(detail, article);
@@ -220,8 +234,9 @@ async function delivery(page, trace, check, actors) {
       row.receipts[0].id, row.receipts[0].asset_id, pub.report_version_id]) assert.ok(!text.includes(value));
     step.cleared = true;
   }
-  const retry = await visit("retry", deliveries, () => enter(button(screen, "重新載入")));
-  retry.key = "Enter";
+  const reload = button(screen, "重新載入");
+  await reload.focus();
+  const retry = await visit("retry", deliveries, () => press(reload, "Enter"));
   assert.deepEqual(retry.http.body.items, [row]);
   await open.waitFor();
   const filter = screen.getByLabel("會員 ID", { exact: true });
@@ -261,7 +276,7 @@ async function main() {
     for (const width of widths) {
       const context = await browser.newContext({ viewport: { width, height: 900 }, locale: "zh-TW",
         timezoneId: "Asia/Taipei", serviceWorkers: "block", acceptDownloads: false });
-      const check = { width, steps: [], screenshots: {}, write_requests: 0, external_requests: 0 };
+      const check = { width, steps: [], screenshots: {}, read_requests: 0, write_requests: 0, external_requests: 0 };
       trace.checks.push(check);
       let unhealthy = false;
       await context.routeWebSocket("**/*", socket => { unhealthy = true; socket.close(); });
@@ -275,6 +290,9 @@ async function main() {
       });
       const page = await context.newPage();
       page.setDefaultTimeout(15000);
+      page.on("request", req => {
+        if (req.method() === "GET" && req.url().startsWith(origin + "/api/v1/")) check.read_requests++;
+      });
       page.on("pageerror", () => { unhealthy = true; });
       page.on("crash", () => { unhealthy = true; });
       try {
@@ -296,7 +314,7 @@ async function main() {
         check.after = await effects(actors, binding.tenant_id);
         check.finished = new Date().toISOString();
         assert.deepEqual(check.after, check.before);
-        assert.ok(!unhealthy && check.write_requests === 0 && !check.external_requests);
+        assert.ok(!unhealthy && check.read_requests === 6 && check.write_requests === 0 && !check.external_requests);
         check.result = "PASS";
         delete check.stage;
       } catch (error) {

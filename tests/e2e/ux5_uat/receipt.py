@@ -1336,7 +1336,7 @@ def delivery_evidence(folder, context, trace, code, evidence):
     evidence["delivery-world.json"] = digest(raw)
     world = decode(raw)
     require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed delivery world")
-    failure = screen_evidence(folder, trace, code, evidence, "delivery", set(DELIVERY_PHASES))
+    failure = screen_evidence(folder, trace, code, evidence, "delivery", set(DELIVERY_PHASES), ("read_requests",))
     if failure:
         return failure
     pub, row = delivery_originals(world)
@@ -1348,7 +1348,8 @@ def delivery_evidence(folder, context, trace, code, evidence):
         start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
         require(previous <= start < end < datetime.fromisoformat(pub["valid_until"])
                 and same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
-                and same([check["write_requests"], check["external_requests"]], [0, 0]), "invalid delivery interval")
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [6, 0, 0]),
+                "invalid delivery interval")
         previous = end
         last = start
         require(isinstance(check["steps"], list) and len(check["steps"]) == len(DELIVERY_PHASES),
@@ -1396,12 +1397,12 @@ def delivery_evidence(folder, context, trace, code, evidence):
                                 total_estimate=1, as_of=body["as_of"])
                 last = at
                 request.update(status=403 if denied else 200, correlation=cid, etag=etag, body=body)
-            if phase == "deliveries":
-                expected.update(keys=["Tab", "Enter"])
-            elif phase in ("denied", "failed"):
+            if phase in ("denied", "failed"):
                 expected.update(cleared=True)
             else:
                 expected.update(key="Enter")
+                if phase == "deliveries":
+                    expected.update(traversal="Tab")
             expected.update(view=delivery_view(phase, pub, row, problem))
             require(same(step, expected), "wrong delivery request, identity, version, keyboard or display")
 
