@@ -20,9 +20,11 @@ HEADERS = {"Authorization": "token-owner", "If-Match": '"0"', "Idempotency-Key":
 def no_dispatch(http):
     before = http.effects(), http.s.store.audits(), tuple(http.s.source.calls)
     with ExitStack() as stack:
-        spies = [stack.enter_context(patch.object(obj, name, wraps=getattr(obj, name)))
-                 for obj, names in ((http.s.core, ("execute", "view", "case_view")),
-                                    (http.s.source, ("allowed", "read", "lookup"))) for name in names]
+        spies = []
+        for obj, names in ((http.s.core, ("execute", "view", "case_view")),
+                           (http.s.source, ("allowed", "read", "lookup"))):
+            for name in names:
+                spies.append(stack.enter_context(patch.object(obj, name, wraps=getattr(obj, name))))
         yield
         for spy in spies:
             spy.assert_not_called()
@@ -54,7 +56,7 @@ def test_duplicate_header_never_selects_one_value(http, name, other):
 
 
 @pytest.mark.parametrize("name,value", [
-    *[("If-Match", v) for v in (None, "", "*", "0", 'W/"0"', '"00"', '"-1"', '"0" ', '"0", "1"', f'"{"1" * 19}"')],
+    *[("If-Match", v) for v in (None, "", "*", "0", 'W/"0"', '"00"', '"-1"', '"0" ', '"0", "1"', '"1234567890123456789"')],
     *[("Idempotency-Key", v) for v in (None, "", "x" * 7, "x" * 129, "bad key!", "bad/key!", "wire:key,wire:key")],
 ])
 def test_invalid_preconditions_do_not_read_any_frames(http, name, value):
@@ -120,6 +122,7 @@ def test_duplicate_action_including_escaped_names(http, body):
     b"", b"{", b"\xff", RECEIVE.decode().encode("utf-16"), b"null", b"[]", RECEIVE + RECEIVE,
     b'{"action":"receive","digest":null}', b'{"action":"receive","allowed_actions":[]}',
     b'{"action":"lookup","operation_id":"invalid"}', br'{"action":"lookup","operation_id":"\ud800"}',
+    b'{"action":"lookup","operation_id":"00000000000000000000000000000000"}',
     b'{"action":"lookup","operation_id":123}', b'{"action":"approve","revision":1,"digest":false}',
     b'{"action":"approve","revision":1,"digest":"invalid"}',
 ])
@@ -161,6 +164,30 @@ def test_duplicate_operation_cannot_query_a_real_pending_item(http):
     assert http.s.source.calls == [(http.s.tenant, http.uid, UUID(uid))]
 
 
+def test_ambiguous_retry_cannot_read_or_replace_an_existing_lookup_receipt(http):
+    http.approve()
+    http.act("owner", "process")
+    work, = http.operations()
+    operation = UUID(work["operation_id"])
+    http.s.source.receipts[operation] = TimeoutError()
+    body = {"action": "lookup", "operation_id": str(operation)}
+    headers = {**HEADERS, "If-Match": f'"{http.version()}"'}
+    path = f"{PATH}/{http.uid}/actions"
+    original = http.client.post(path, headers=headers, json=body)
+    assert original.status_code == 200 and original.headers["idempotency-replayed"] == "false"
+    before = http.effects()
+    with no_dispatch(http):
+        ambiguous = [*headers.items(), ("idempotency-key", "wire:other")]
+        rejected(http.client.post(path, headers=ambiguous, json=body), 422, "PRIVACY_PRECONDITION_INVALID")
+    replay = http.client.post(path, headers=headers, json=body)
+    assert replay.status_code == 200 and replay.json() == original.json()
+    assert replay.headers["etag"] == original.headers["etag"] == '"5"'
+    assert replay.headers["cache-control"] == original.headers["cache-control"] == "no-store"
+    assert replay.headers["idempotency-replayed"] == "true"
+    assert http.effects() == before
+    assert http.s.source.calls == [(http.s.tenant, http.uid, operation)]
+
+
 def fragmented_post(http, chunks, headers=HEADERS):
     # TestClient normally coalesces the upload. Supply ASGI frames to the same
     # isolated app, leaving Request.stream(), middleware and the router intact.
@@ -176,11 +203,14 @@ def fragmented_post(http, chunks, headers=HEADERS):
     return TestClient(transport).post(f"{PATH}/{http.uid}/actions", headers=headers, content=iter(()))
 
 
-def test_overflow_stops_before_reading_tail(http):
-    chunks = [RECEIVE.ljust(1024), b" ", b"unread"]
+@pytest.mark.parametrize("frames", [(RECEIVE.ljust(1024), b" "), (RECEIVE.ljust(1025),)])
+def test_overflow_stops_before_reading_tail(http, frames):
+    chunks = [*frames, b"unread"]
     with no_dispatch(http):
         rejected(fragmented_post(http, chunks))
         assert chunks == [b"unread"]
+    retry = http.client.post(f"{PATH}/{http.uid}/actions", headers=HEADERS, content=RECEIVE.ljust(1024))
+    assert retry.status_code == 200 and retry.headers["idempotency-replayed"] == "false"
 
 
 def test_exact_limit_includes_the_last_frame(http):
