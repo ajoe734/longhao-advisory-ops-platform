@@ -28,7 +28,7 @@ Scope note:
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import timedelta
 import json
 from pathlib import Path
@@ -55,9 +55,8 @@ from longhao_platform.types import utc_now  # noqa: E402
 from modules.decision.member_portfolio import MemberPortfolioBinding  # noqa: E402
 from modules.decision.research import MEMBER_REVIEW_SCOPE  # noqa: E402
 from modules.decision.synthetic import SyntheticMemberPortfolioLookup  # noqa: E402
-from modules.pantheon_intake.domain import canonical_hash, wire_time  # noqa: E402
 from qa.test_ux_v4_decision import (  # noqa: E402
-    CASES, action, event_from, identity, platform, post_event, sample_case,
+    CASES, action, identity, platform, post_event,
 )
 from qa.test_ux_v4_research import publish_decision  # noqa: E402
 
@@ -533,7 +532,7 @@ def test_valid_shared_research_reused_by_model_and_multiple_members_persists_acr
             case_validator.validate(reloaded.json())
 
 
-def test_model_scoped_decision_research_reusable_only_by_same_model_portfolio(platform):
+def test_model_scoped_decision_research_reusable_only_by_same_model_portfolio(platform, monkeypatch):
     client, world = platform
     now = utc_now()
     # Create a model-scoped report via the real research workbench + publication path.
@@ -547,53 +546,24 @@ def test_model_scoped_decision_research_reusable_only_by_same_model_portfolio(pl
         analyst_id=str(PERSONAS_BY_KEY["analyst"].id),
     )
     assert assigned.status_code == 200
-    # Register structured support scope on the workbench draft before publication-scope confirms it.
-    review_path = f"/api/v1/review-cases/{assigned.json()['review_case_id']}"
-    ws = client.get(review_path + "/research-workbench", headers=identity("analyst"))
-    assert ws.status_code == 200
-    formal_report = publish_decision(client, world, assigned.json(), SERVICE_CODE)
-    # Attach structured support-scope evidence to the formal report's manifest via a clean M07+M08 support asset
-    # OR prove that without support scope it stays excluded, and with support scope matching MODEL-SYN-01 only MODEL-SYN-01 sees it.
-    support_doc = _support_payload(
-        now,
-        direction="long",
-        supported_decision_types=["entry", "increase"],
-        policy_version="audience-ux4-v1",
-    )
+    # Supply a synthetic scope at the draft input, before the real M07 reviews,
+    # signature and M08 projection. Never rewrite a verified manifest in place.
     support_asset = world.register_asset(
         "model-scoped-support-scope",
-        content=json.dumps(support_doc, ensure_ascii=False, sort_keys=True),
+        content=json.dumps(_support_payload(now, policy_version="audience-ux4-v1")),
         classification="research_confidential",
-        asset_id=str(uuid4()),
     )
-    m07_repo = world.modules["M07"].repository
-    m08_repo = world.modules["M08"].repository
-    pub_row = next(
-        row for row in m08_repo.snapshot().publications.values()
-        if row.report_version_id == formal_report["id"]
-    )
-    # Mutate M07 version + signature + M08 verified_report + publication hashes in-test to simulate a formal
-    # model-scoped version that included the support-scope asset in its signed evidence bundle.
-    from modules.report_signature.domain import canonical_hash as m07_hash
+    reports = world.service("M07", "service")
+    create_version = reports.create_report_version
 
-    def attach_support_m07(state):
-        v = state.versions[(world.tenant_id, formal_report["id"])]
-        v.evidence_snapshot_asset_ids = sorted([*v.evidence_snapshot_asset_ids, support_asset.asset_id])
-        v.bundle_manifest["evidence_snapshot_asset_ids"] = list(v.evidence_snapshot_asset_ids)
-        v.bundle_manifest_sha256 = m07_hash(v.bundle_manifest)
-        sig = state.signatures[(world.tenant_id, v.signature_id)]
-        sig.bundle_sha256 = v.bundle_manifest_sha256
-        return v.bundle_manifest_sha256
+    def create_with_support(context, report_id, body, **kwargs):
+        if kwargs.get("research_intake_only"):
+            body = {**body, "evidence_snapshot_asset_ids": [*body["evidence_snapshot_asset_ids"], support_asset.asset_id]}
+        return create_version(context, report_id, body, **kwargs)
 
-    new_bundle_sha = m07_repo.atomic(attach_support_m07)
-
-    def attach_support_m08(state):
-        vr = state.verified_reports[(world.tenant_id, formal_report["id"])]
-        vr.bundle_manifest_sha256 = new_bundle_sha
-        pub = state.publications[(world.tenant_id, pub_row.id)]
-        pub.bundle_manifest_sha256 = new_bundle_sha
-
-    m08_repo.atomic(attach_support_m08)
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "create_report_version", create_with_support)
+        formal_report = publish_decision(client, world, assigned.json(), SERVICE_CODE)
 
     # Same model portfolio MODEL-SYN-01 CAN see and link it.
     same_model_opened = _open_decision_case(client, "model", instrument="2330", decision_type="increase")
@@ -621,6 +591,11 @@ def test_model_scoped_decision_research_reusable_only_by_same_model_portfolio(pl
     other_case_obj = deepcopy(origin_case_obj)
     other_case_obj.source = other_model
     assert inbox._find_research(other_case_obj, utc_now()) == []
+    linked = action(
+        client, same_model_opened, "link_research", actor="research-supervisor", report_version_id=formal_report["id"],
+    )
+    assert linked.status_code == 200
+    assert linked.json()["linked_research"]["report_version_id"] == formal_report["id"]
 
 
 @pytest.mark.parametrize("invalidation", [
@@ -1014,110 +989,49 @@ def test_conflicting_direction_keys_cannot_override_each_other(platform):
 
 def test_multi_instrument_report_requires_target_recommendation_publication(platform):
     client, world = platform
-    now = utc_now()
-    support_payload = _support_payload(now, direction="long", supported_decision_types=["entry", "increase"])
-    report = publish_research(CustomResearchSeeder(client, world, support_payload=support_payload), instrument="2330")
-
-    from modules.publication.ports import FrozenAudience
-
-    rec_2330_id = report["recommendation_version_id"]
-    pub_2330_id = report["publication_id"]
     rec_2317_id = str(uuid4())
-    series_2317_id = str(uuid4())
-    pub_2317_id = str(uuid4())
-    snap_2317_id = str(uuid4())
-    rec_ids = [rec_2317_id, rec_2330_id]
-    sorted_rec_ids = sorted(set(rec_ids))
+    other = {"market": "TWSE", "instrument_code": "2317", "instrument_type": "equity"}
 
-    def add_other_instrument_in_m07(state):
-        rep = state.reports[(world.tenant_id, report["report_id"])]
-        rep.instrument_refs = [
-            *rep.instrument_refs,
-            {"market": "TWSE", "instrument_code": "2317", "instrument_type": "equity"},
-        ]
-        ver = state.versions[(world.tenant_id, report["report_version_id"])]
-        ver.recommendation_version_ids = rec_ids
-        ver.bundle_manifest["recommendation_version_ids"] = sorted_rec_ids
-        new_manifest_sha = canonical_hash(ver.bundle_manifest)
-        ver.bundle_manifest_sha256 = new_manifest_sha
-        sig = state.signatures[(world.tenant_id, ver.signature_id)]
-        sig.bundle_sha256 = new_manifest_sha
+    class TwoInstrumentSeeder(CustomResearchSeeder):
+        def call(self, persona, method, path, body=None, **kwargs):
+            if method == "POST" and path == "/reports":
+                body = {**body, "instrument_refs": [*body["instrument_refs"], other]}
+            elif method == "POST" and path.startswith("/reports/") and path.endswith("/versions"):
+                ids = [*body["recommendation_version_ids"], rec_2317_id]
+                body = {**body, "recommendation_version_ids": ids,
+                        "channel_texts": [{**body["channel_texts"][0], "recommendation_version_ids": ids}]}
+            elif method == "POST" and path == "/recommendation-series":
+                self.other_series = super().call(persona, method, path, {**body, "instrument_ref": other}, **kwargs)
+            elif method == "POST" and path.startswith("/recommendation-series/") and path.endswith("/versions"):
+                super().call(
+                    persona, method, f"/recommendation-series/{self.other_series.body['id']}/versions",
+                    {**body, "client_version_id": rec_2317_id}, etag=self.other_series.etag,
+                )
+            return super().call(persona, method, path, body, **kwargs)
 
-    world.modules["M07"].repository.atomic(add_other_instrument_in_m07)
-    new_manifest_sha = world.modules["M07"].repository.snapshot().versions[
-        (world.tenant_id, report["report_version_id"])
-    ].bundle_manifest_sha256
+    report = publish_research(TwoInstrumentSeeder(client, world, support_payload=_support_payload(utc_now())))
+    repo = world.modules["M08"].repository
+    rec_key = world.tenant_id, report["recommendation_version_id"]
+    pubs = repo.snapshot().publications_by_version
+    pub_2330_id = pubs[rec_key]
+    assert pubs[world.tenant_id, rec_2317_id] != pub_2330_id
 
-    saved_pub_2330 = []
+    # Simulate the interval in which only 2317 has published. Both recommendations
+    # and the signed M07 bundle have been created by their normal command handlers.
+    def delay_target(state):
+        pub_id = state.publications_by_version.pop(rec_key)
+        return state.publications.pop((world.tenant_id, pub_id))
 
-    def publish_only_2317_in_m08(state):
-        vr = state.verified_reports[(world.tenant_id, report["report_version_id"])]
-        vr.bundle_manifest_sha256 = new_manifest_sha
-
-        ser_2330 = state.series[(world.tenant_id, report["series_id"])]
-        ser_2317 = replace(
-            ser_2330,
-            id=series_2317_id,
-            instrument_ref={"market": "TWSE", "instrument_code": "2317", "instrument_type": "equity"},
-            series_code=f"TWSE-2317-{series_2317_id[:8]}",
-            latest_version_id=rec_2317_id,
-        )
-        state.series[(world.tenant_id, series_2317_id)] = ser_2317
-        state.series_by_code[(world.tenant_id, ser_2317.series_code)] = series_2317_id
-
-        rec_2330 = state.versions[(world.tenant_id, rec_2330_id)]
-        rec_2317 = replace(rec_2330, id=rec_2317_id, series_id=series_2317_id)
-        state.versions[(world.tenant_id, rec_2317_id)] = rec_2317
-
-        pub_2330 = state.publications.pop((world.tenant_id, pub_2330_id))
-        state.publications_by_version.pop((world.tenant_id, rec_2330_id), None)
-        saved_pub_2330.append(pub_2330)
-
-        snap_2330 = state.snapshots[(world.tenant_id, pub_2330.audience_snapshot_id)]
-        policy_sha = world.modules["M07"].repository.snapshot().versions[
-            (world.tenant_id, report["report_version_id"])
-        ].audience_policy["audience_policy_sha256"]
-        snap_sha = canonical_hash(asdict(FrozenAudience("research", "", policy_sha, snap_2330.candidates)))
-        snap_2317 = replace(
-            snap_2330,
-            id=snap_2317_id,
-            publication_id=pub_2317_id,
-            snapshot_sha256=snap_sha,
-        )
-        state.snapshots[(world.tenant_id, snap_2317_id)] = snap_2317
-
-        pub_2317 = replace(
-            pub_2330,
-            id=pub_2317_id,
-            recommendation_version_id=rec_2317_id,
-            recommendation_version_ids=sorted_rec_ids,
-            bundle_manifest_sha256=new_manifest_sha,
-            audience_snapshot_id=snap_2317_id,
-            published_at=pub_2330.published_at + timedelta(seconds=10),
-            audience={**pub_2330.audience, "snapshot_sha256": snap_sha},
-        )
-        state.publications[(world.tenant_id, pub_2317_id)] = pub_2317
-        state.publications_by_version[(world.tenant_id, rec_2317_id)] = pub_2317_id
-
-    world.modules["M08"].repository.atomic(publish_only_2317_in_m08)
-
-    opened = _open_decision_case(client, "model", instrument="2330", decision_type="increase")
+    target = repo.atomic(delay_target)
+    opened = _open_decision_case(client, "model")
     assert opened.json()["formal_research"] == []
     _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
 
-    # Once 2330's own recommendation is also actively published with the updated manifest,
-    # find_shared/link_research binds to 2330's publication rather than 2317's.
-    def restore_2330_pub(state):
-        pub_2330 = saved_pub_2330[0]
-        updated_2330 = replace(
-            pub_2330,
-            recommendation_version_ids=sorted_rec_ids,
-            bundle_manifest_sha256=new_manifest_sha,
-        )
-        state.publications[(world.tenant_id, pub_2330_id)] = updated_2330
-        state.publications_by_version[(world.tenant_id, rec_2330_id)] = pub_2330_id
+    def restore_target(state):
+        state.publications[world.tenant_id, pub_2330_id] = target
+        state.publications_by_version[rec_key] = pub_2330_id
 
-    world.modules["M08"].repository.atomic(restore_2330_pub)
+    repo.atomic(restore_target)
     refreshed = client.get(f"{CASES}/{opened.json()['id']}", headers=identity("research-supervisor"))
     assert len(refreshed.json()["formal_research"]) == 1
     assert refreshed.json()["formal_research"][0]["publication_id"] == pub_2330_id
