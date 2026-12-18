@@ -91,7 +91,10 @@ def exercise(client, actors, width):
     pinned = dict(MOCK, as_of=restricted["period"]["as_of"])
     query(SERVICE, RECORDS, dict(pinned, group="online_model", offset="0"), 403)
     query(SERVICE, "service-economics", pinned, 403)
-    query("sales", "metrics", MOCK, 403).update(message="目前身分無權查看此資料。", tables=0, detail_requests=0)
+    page_denial = query("sales", "metrics", MOCK, 403)
+    del page_denial["code"]  # The page consumes only status. Check the problem in a separate GET.
+    page_denial.update(message="目前身分無權查看此資料。", tables=0, detail_requests=0)
+    query("sales", "metrics", MOCK, 403)
     after = counts()
     assert before == after
     return dict(width=width, height=900, locale="zh-TW", timezone="Asia/Taipei", brand="Google Chrome",
@@ -161,7 +164,7 @@ def test_synthetic_cost_and_denial_routes(tmp_path, analytics_observations):
     "period", "mode", "timezone", "as_of", "time_query", "metric_version", "source_version",
     "all_versions", "empty_records", "empty_sources", "source_revision", "future", "wrong_id", "group",
     "gap_zero", "gap_text", "gap_display", "mock_note", "economics", "numerator", "missing_ui", "editable",
-    "reused_png", "detail_request", "role", "restricted", "denied", "stale", "denial_message", "writes", "external", "outbox", "exit",
+    "reused_png", "detail_request", "role", "restricted", "denied", "stale", "denial_message", "error_code", "writes", "external", "outbox", "exit",
 ])
 def test_reject_analytics_evidence(tmp_path, analytics_observations, fault):
     context, rows, original = analytics_observations
@@ -169,7 +172,7 @@ def test_reject_analytics_evidence(tmp_path, analytics_observations, fault):
     codes = commands()
     check = trace["checks"][1]
     steps = check["steps"]
-    gap, money, summary, economics, drill, restricted, denied, _, sales = steps
+    gap, money, summary, economics, drill, restricted, denied, _, sales, problem = steps
     row = drill["records"][0]
     if fault == "sha":
         context = dict(context, product_sha="0" * 40)
@@ -256,6 +259,8 @@ def test_reject_analytics_evidence(tmp_path, analytics_observations, fault):
         sales["tables"] = 1
     elif fault == "denial_message":
         sales["message"] = ""
+    elif fault == "error_code":
+        problem["code"] = "UNAUTHORIZED"
     elif fault == "writes":
         check["write_requests"] = 1
     elif fault == "external":

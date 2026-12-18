@@ -109,12 +109,20 @@ async function analytics(page, trace, check, actors) {
     const params = Object.fromEntries(url.searchParams);
     assert.deepEqual(params, query);
     assert.equal(response.status(), status);
-    const body = await response.json();
     const step = { actor, path: url.pathname, query: params, status: response.status() };
     steps.push(step);
-    if (status === 403) step.code = denied(body);
-    else Object.assign(step, { period: body.period, mode: body.mode, metric_version: body.metric_version });
+    // useAnalytics throws on status 403 without consuming the body. Do not wait
+    // for Chrome to finish that stream. Check the problem via an independent GET.
+    if (status === 403) return { step };
+    const body = await response.json();
+    Object.assign(step, { period: body.period, mode: body.mode, metric_version: body.metric_version });
     return { body, step };
+  }
+
+  async function checkDenial(actor, path, query) {
+    check.stage = actor + "-" + path;
+    const body = await read(api + path + "?" + new URLSearchParams(query), actors[actor], 403);
+    steps.push({ actor, path: api + path, query, status: body.status, code: denied(body) });
   }
 
   async function apply(actor, filters) {
@@ -125,8 +133,10 @@ async function analytics(page, trace, check, actors) {
       [filters.period_start, filters.period_end, filters.mode]);
     const [summary, money] = await Promise.all([observe("metrics"),
       actor === finance ? observe("service-economics") : null, button(panel, "套用").press("Enter")]);
+    check.stage = actor + "-response";
     const { body, step } = await exchange(summary, actor, filters, actor === "sales" ? 403 : 200);
     if (actor === "sales") {
+      check.stage = "denied-alert";
       await exact(panel.getByRole("alert"), "目前身分無權查看此資料。");
       assert.equal(await panel.locator("table, .analytics-drill, .analytics-economics").count(), 0);
       step.message = await panel.getByRole("alert").locator("p").innerText();
@@ -235,16 +245,30 @@ async function analytics(page, trace, check, actors) {
   await cost.waitFor();
   const { pinned: restricted } = await apply(service, mock);
   // There is no UI action for this role. Verify both server boundaries with that same synthetic actor.
-  for (const [path, query] of [[records, { ...restricted, offset: "0", group }], ["service-economics", restricted]]) {
-    const body = await read(api + path + "?" + new URLSearchParams(query), actors[service], 403);
-    steps.push({ actor: service, path: api + path, query, status: 403, code: denied(body) });
-  }
+  await checkDenial(service, records, { ...restricted, offset: "0", group });
+  await checkDenial(service, "service-economics", restricted);
   check.stage = "denied";
   await identity.selectOption("sales");
   await panel.getByRole("alert").waitFor();
   await apply("sales", mock);
+  await checkDenial("sales", "metrics", mock);
+  check.stage = "denied-screenshot";
   await screenshot(page, check, "denied", panel.getByRole("alert"));
   assert.equal(page.url(), origin + trace.entry);
+}
+
+// Playwright's locator timeout does not cover response bodies. Bound each
+// viewport independently so a stalled exchange still leaves a failure trace.
+async function withinDeadline(operation) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new DOMException("viewport deadline", "TimeoutError")), 60000);
+  });
+  try {
+    return await Promise.race([operation, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function main() {
@@ -282,7 +306,7 @@ async function main() {
         check.stage = "before";
         check.before = await effects(actors, binding.tenant_id);
         check.started = new Date().toISOString();
-        await analytics(page, trace, check, actors);
+        await withinDeadline(analytics(page, trace, check, actors));
         check.stage = "viewport";
         const info = await page.evaluate(async () => ({
           width: innerWidth, height: innerHeight, locale: navigator.language,
@@ -307,9 +331,9 @@ async function main() {
         console.error("S21.4", width, check.stage, check.failure);
         process.exitCode = 1;
       } finally {
-        await context.close();
         trace.result = process.exitCode === 1 ? "FAIL" : "PASS";
         writeFileSync(join(output, "analytics.json"), JSON.stringify(trace, null, 2));
+        await context.close();
       }
     }
   } finally {

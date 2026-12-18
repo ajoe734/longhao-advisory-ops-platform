@@ -378,7 +378,7 @@ def audit_evidence(folder, context, trace, code, evidence):
 def analytics_steps(check):
     """Match exact requests, observations and records to the pinned synthetic December ledger."""
     steps = check["steps"]
-    require(isinstance(steps, list) and len(steps) == 9, "missing analytics assertions")
+    require(isinstance(steps, list) and len(steps) == 10, "missing analytics assertions")
     base = "/api/v1/analytics/"
     metric = "service_cost_per_customer"
     records = f"metrics/{metric}/records"
@@ -444,7 +444,9 @@ def analytics_steps(check):
                  can_drill=False, can_view_economics=False),
         rejection(service, records, dict(restricted, offset="0", group="online_model")),
         rejection(service, "service-economics", restricted),
-        rejection("sales", "metrics", mock, message="目前身分無權查看此資料。", tables=0, detail_requests=0),
+        dict(actor="sales", path=base + "metrics", query=mock, status=403,
+             message="目前身分無權查看此資料。", tables=0, detail_requests=0),
+        rejection("sales", "metrics", mock),
     ]
     for index, (actual, required) in enumerate(zip(steps, expected, strict=True)):
         require(same(actual, required), f"invalid analytics observation {index + 1} at {check['width']}")

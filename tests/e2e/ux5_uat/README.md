@@ -85,10 +85,10 @@ python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
 | 改為 `mock_reconciliation`，2026-12-01 起、2027-01-01 前 | 顯示固定測試資料提示。兩模式分別比對台北期間、畫面快照、`ux4-kpi-v2`、摘要與財務表。子查詢綁定完整 `as_of`。合成已關帳的總成本為 800.01，貢獻為 4,999.99 |
 | 點 `online_model` 的「查看分層來源」 | 明細回傳同一指標、期間、模式、快照與 `mock-three-service-chains-2026-12-v1`。核對分子 248.35、分母 2、每戶 124.175 元、兩個服務戶和四份分攤來源。逐筆核對頁面與原件的識別、時點及版本 |
 | 同頁切換 `service-agent` 再套用合成期間 | 成本分層彙總可見，沒有下鑽按鈕、舊明細、財務表或頁面自行發出的明細請求。另以同一客服身分對該快照直接 GET 明細及財務表，兩者均須 403、`ANALYTICS_ACCESS_DENIED` |
-| 同頁切換 `sales` 再查合成期間 | 工作頁 GET 摘要收到同一拒絕碼，顯示「目前身分無權查看此資料。」且沒有分析表格或明細請求 |
+| 同頁切換 `sales` 再查合成期間 | 工作頁 GET 摘要收到 403，顯示「目前身分無權查看此資料。」且沒有分析表格或明細請求。以同一身分及參數另 GET 核對 403 與拒絕碼 |
 
 - 瀏覽器只放行同源 GET，封鎖 WebSocket 與 service worker。核對寫請求、外站請求均為 0，核對平台管理員讀取的 outbox、已轉送事件、資產及待重試數前後一致。合成環境的讀取證據不涵蓋真實供應商。
-- `analytics.json` 只保留必要欄位、原始合成下鑽記錄及畫面斷言，不寫憑證或 headers。`receipt.analytics_evidence` 及 `analytics_steps` 重建每寬九次查詢與拒絕觀察，核對 `analytics-{gap,summary,drill,restricted,denied}-<width>.png` 的尺寸和 SHA256，拒絕同寬重用畫面。截圖遮住身分選單。操作失敗保留階段與可取得的 `analytics-failure-<width>.png`，繼續其他寬度。
+- `analytics.json` 只保留必要欄位、原始合成下鑽記錄及畫面斷言，不寫憑證或 headers。`receipt.analytics_evidence` 及 `analytics_steps` 重建每寬十次查詢與拒絕觀察，核對 `analytics-{gap,summary,drill,restricted,denied}-<width>.png` 的尺寸和 SHA256，拒絕同寬重用畫面。截圖遮住身分選單。每寬操作限時 60 秒。失敗保留階段與可取得的 `analytics-failure-<width>.png`，繼續其他寬度。
 - 候選 CI 的 `ux5-uat` 在字型檢查成功後獨立執行 `analytics`，即使先前探測失敗仍收證。run ID 為 `ci-<run_id>-<run_attempt>-analytics`。runner 和重驗任一非零均使工作失敗。同一 Actions artifact 收錄 `analytics.exit`、`analytics.log`、`analytics/receipt.json`、`analytics/analytics.json` 與上述截圖。以實際 checkout、run ID 和列印的收據雜湊重驗。
 - **回報 UX5-KPI，完整 UC-21-H 仍 BLOCKED。** 現有表單僅能選期間與模式，未提供設計中的同口徑群組比較、建立改善工作與派送缺口給資料責任人。完整成熟分母、個案到契約與交易追溯、改善後觀察期、客戶實績與正式成本來源均留給產品及母卡驗收。未選的正常與例外案例維持 NOT_RUN。Windows Edge 須另在授權桌面執行。
 
@@ -121,6 +121,12 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | CI 三寬與失敗傳遞 | B 的 [test_ci_integration.py](test_ci_integration.py) 16 通過，退出 0。接線前選 `-k 'one_candidate or probe_exit'` 有 4 失敗，接線後 7 通過。實跑 YAML Bash，驗缺 Node、runner／verifier 失敗與上傳清單。三個 .mjs 的 `node --check` 與 `--preflight` 通過。預載依賴缺 Playwright，隔離目錄使用 npm 離線快取 1.59.1 | 由同版 Actions 核對實際 Chrome、截圖、收據和 checkout |
 | 正式產品相容 | B 跑 `tests/modules/analytics qa/test_ux_v4_analytics.py qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py` 共 64 通過。隔離匯出首次複製展開了 .bin 連結，建置失敗。保留連結後 `npm run build --prefix apps/admin` 通過，有大檔提示。`node --test --test-concurrency=2 --test-reporter=tap tests/modules/analytics/*.test.mjs` 共 75 通過。無略過。文件、契約、SQL 語法及公開倉庫檢查通過 | 未修改產品、API、事件、權限、資料表、migration 或外部專案。無 PG 或真供應商實測 |
 | 獨審與母卡 | 最終候選、PR head、Antigravity2 獨審、必要 CI 與 merge SHA 由同卡交接及 GitHub bus 分別追蹤 | 合併後接回 UX5-UAT。Windows Edge、UC-21-H、正式成本與政策、全平台及外部驗收保留 |
+
+### 首輪授權 Chrome 實跑
+
+[草稿 PR #248](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/248) 的 [50189384166](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50189384166/job/154782456608) 實際 checkout `ee0a83c5fb848d0ac11776fef4e69e3e7b36d17c`。下載 [17179687945](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50189384166/artifacts/17179687945)，以 Actions 印出的 SHA256 重驗。S00.1 正例退出 0，故意負例退出 1，S20.1 退出 0。S21.4 收據 `4c5e1d867783a45ad55a6ec8e5838a88782d9b1ee6b5c5a1b418e37e732d25ac` 退出 2。1280 有缺口、摘要、下鑽及受限四圖，人工核對可讀。後續拒絕流程未完成，Node 300 秒逾時，0 案可計，1440／1600 未執行。離線步驟同 C，154 通過、1 失敗。Node／DOM 1,152 通過、0 略過。資料庫及契約工作成功。
+
+`AnalyticsWorkbench.useAnalytics` 收到 403 立即顯示拒絕，不讀回應本文。第一輪無法從圖檔判定確切卡點。後續探測分開驗瀏覽器請求、403 與畫面，以及獨立 GET 的錯誤碼。每寬單獨限時並於關閉上下文前保存觀察，避免整輪逾時丟失證據。結果須以新 SHA 確認。
 
 ## UX5-UAT-DEV-3 驗證紀錄
 
