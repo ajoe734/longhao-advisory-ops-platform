@@ -68,19 +68,24 @@ def _assessment(scope: VendorScope, terms: Terms | None) -> dict | None:
     return {"assessment_id": str(terms.assessment_id), "assessor_id": str(terms.assessor_id), **controls}
 
 
-def _submit(state: dict, scope: VendorScope, assessment: dict | None, actor_id: str) -> None:
-    revisions = state["revisions"]
-    material = scope.material()
+def _validate_submission(revisions: list, material: dict, assessment: dict | None) -> None:
     if revisions:
         prior = revisions[-1]
         previous = prior["scope"]
-        if scope.version < previous["version"] or (scope.version == previous["version"] and material != previous):
+        version = material["version"]
+        if version < previous["version"] or (version == previous["version"] and material != previous):
             raise PlatformError(412, "VENDOR_SCOPE_VERSION_CONFLICT")
         if material == previous and assessment == prior["assessment"]:
             raise PlatformError(409, "VENDOR_ALREADY_SUBMITTED")
         if assessment and any(r["assessment"] and r["assessment"]["assessment_id"] == assessment["assessment_id"]
                               for r in revisions):
             raise PlatformError(409, "VENDOR_ASSESSMENT_REUSED")
+
+
+def _submit(state: dict, scope: VendorScope, assessment: dict | None, actor_id: str) -> None:
+    revisions = state["revisions"]
+    material = scope.material()
+    _validate_submission(revisions, material, assessment)
     revision = len(revisions) + 1
     proposal = {"revision": revision, "scope": material, "assessment": assessment, "maker": actor_id}
     missing = [key for key in _CONTROLS if not assessment or assessment[key] is not True]
@@ -89,14 +94,19 @@ def _submit(state: dict, scope: VendorScope, assessment: dict | None, actor_id: 
     state["status"] = "pending" if missing else "review"
 
 
-def _approve(state: dict, command: Command, actor_id: str, now: str) -> None:
+def _validate_approval(state: dict, actor_id: str, payload: dict) -> None:
     proposal = state["revisions"][-1]
     if proposal["missing"]:
         raise PlatformError(409, "VENDOR_TERMS_INSUFFICIENT")
-    if state["status"] != "review" or command.payload != {"action": "approve", **proposal["target"]}:
+    if state["status"] != "review" or payload != {"action": "approve", **proposal["target"]}:
         raise PlatformError(409, "VENDOR_TARGET_MISMATCH")
     if len({actor_id, proposal["maker"], proposal["assessment"]["assessor_id"]}) != 3:
         raise PlatformError(403, "VENDOR_INDEPENDENT_APPROVAL_REQUIRED")
+
+
+def _approve(state: dict, command: Command, actor_id: str, now: str) -> None:
+    _validate_approval(state, actor_id, command.payload)
+    proposal = state["revisions"][-1]
     proposal["approval"] = {**proposal["target"], "actor_id": actor_id, "at": now}
     state["status"] = "approved"
 
@@ -268,7 +278,34 @@ class VendorGovernance:
                                  "correlation_id": str(command.correlation_id)})
         return HandlerResult(state, (PendingEvent(EVENT, summary),), summary, changed_fields=(action, "status"))
 
-    def _read(self, actor: Principal, uid: UUID, action: str) -> tuple[VendorScope, dict | None, int, str]:
+    def _allowed_actions(self, actor: Principal, scope: VendorScope, state: dict | None, status: str) -> list[str]:
+        # Only the next workbench command for this current proposal. Historical
+        # approvals still contribute obligations when execute starts an exit.
+        action = {"new": "submit", "review_required": "submit", "review": "approve",
+                  "approved": "begin_exit", "exiting": "check_exit"}.get(status)
+        if not action:
+            return []
+        try:
+            if action == "submit":
+                # Do not fetch a new assessment on behalf of a read-only actor.
+                self._authorize(actor, scope.engagement_id, action)
+                _validate_submission(state["revisions"] if state else [], scope.material(), self._terms(scope))
+            elif action == "approve":
+                target = state["revisions"][-1]["target"]
+                _validate_approval(state, str(actor.actor_id), {"action": action, **target})
+            elif action == "begin_exit":
+                if not state["revisions"][-1]["approval"]:
+                    return []
+            elif all(item["evidence_id"] for item in state["obligations"]):
+                return []
+            self._authorize(actor, scope.engagement_id, action)
+        except PlatformError as exc:
+            if exc.status not in (403, 409, 412):
+                raise
+            return []
+        return [action]
+
+    def _read(self, actor: Principal, uid: UUID, action: str) -> tuple[VendorScope, dict | None, int, str, list[str]]:
         scope = self._scope(actor, uid, action)
         row = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         state, version, status = None, 0, "new"
@@ -279,22 +316,30 @@ class VendorGovernance:
             _validate_scope(scope)
         elif status not in ("exiting", "exited") and not self._current(state["revisions"][-1], scope):
             status = "review_required"
+        # Keep the access port calls inside the source and version checks. GET
+        # eligible has its own authority and never probes command grants.
+        actions = self._allowed_actions(actor, scope, state, status) if action == "view" else []
         if self._scope(actor, uid, action) != scope:
             raise PlatformError(412, "VENDOR_SCOPE_CHANGED")
         if status in ("pending", "review", "approved") and self._terms(scope) != state["revisions"][-1]["assessment"]:
             status = "review_required"
-        latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
+            actions = []
+        # An unchanged version does not cover grant withdrawal or reassessment.
+        # Recheck only the previously offered command, after the projection reads.
+        if actions:
+            actions = self._allowed_actions(actor, scope, state, status)
         self._authorize(actor, uid, action)
+        latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         if (latest.version if latest else 0) != version:
             raise PlatformError(412, "STALE_AGGREGATE_VERSION")
-        return scope, state, version, status
+        return scope, state, version, status, actions
 
     def view(self, actor: Principal, uid: UUID) -> dict:
-        scope, state, version, status = self._read(actor, uid, "view")
+        scope, state, version, status, actions = self._read(actor, uid, "view")
         proposal = state["revisions"][-1] if status in ("pending", "review", "approved") else None
         obligations = state["obligations"] if state else []
         return {
-            "version": version, "status": status,
+            "version": version, "status": status, "allowed_actions": actions,
             "scope": scope.material(), "scope_digest": scope.digest,
             "target": proposal["target"] if proposal else None,
             "assessment": proposal["assessment"] if proposal else None,
@@ -304,7 +349,7 @@ class VendorGovernance:
 
     def eligible(self, actor: Principal, uid: UUID, *, revision: int, digest: str) -> bool:
         """Point-in-time test decision for this exact revision, never a reusable permission."""
-        _, state, _, status = self._read(actor, uid, "eligible")
+        _, state, _, status, _ = self._read(actor, uid, "eligible")
         if status != "approved" or type(revision) is not int:
             return False
         proposal = state["revisions"][-1]
