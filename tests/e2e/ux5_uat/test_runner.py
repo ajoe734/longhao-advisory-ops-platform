@@ -148,3 +148,43 @@ def browser_pair():
 
 if __name__ == "__main__":
     browser_pair()
+
+
+def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    context, rows = receipt.binding(head, head, "combined", "chrome", False)
+    context["selected"] = list(rows)
+    repo, output = tmp_path / "product", tmp_path / "evidence"
+    repo.mkdir()
+    output.mkdir()
+    observed = []
+    names = {"audit", "matching"}
+
+    @contextmanager
+    def fixture(root, env, commands):
+        assert {p.name for p in root.iterdir()} == {f"{name}-binding.json" for name in names}
+        for name in names:
+            assert receipt.decode((root / f"{name}-binding.json").read_bytes()) == context
+        yield "offline"
+        for name in names:
+            (root / f"{name}-world.json").write_text(name)
+        commands["fixture"] = 0
+
+    def dispatch(args, **kwargs):
+        probe = receipt.probes(context["selected"])[len(observed)]
+        assert args == ["node", receipt.HERE / probe.script, "offline", output]
+        assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
+        observed.append(probe.command)
+        return subprocess.CompletedProcess(args, int(probe.command == "matching"))
+
+    monkeypatch.setattr(run, "prepare", lambda *args: None)
+    monkeypatch.setattr(run, "fixture", fixture)
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    commands = {}
+    run.capture(repo, output, context, commands)
+    assert observed == ["browser", "matching", "audit", "analytics"]
+    assert commands == {"fixture": 0, "browser": 0, "matching": 1, "audit": 0, "analytics": 0}
+    for name in names:
+        assert (output / f"{name}-world.json").read_text() == name
