@@ -113,6 +113,46 @@ def test_platform_authentication_and_role_precede_key_error():
             assert repository.snapshot() == before
 
 
+def test_platform_accepts_original_asgi_casing_without_losing_key_fields():
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    app = create_app(runtime)
+    repository = existing_world(runtime).modules["M13"].repository
+
+    async def preserve_case(scope, receive, send):
+        # TestClient lowercases ASGI names. Restore only the casing on the wire.
+        if scope["type"] == "http":
+            keys = iter((b"Idempotency-Key", b"iDeMpOtEnCy-KeY"))
+            names = {b"authorization": b"Authorization", b"x-tenant-id": b"X-Tenant-Id"}
+            scope = dict(scope, headers=[
+                (next(keys) if name == b"idempotency-key" else names.get(name, name), value)
+                for name, value in scope["headers"]
+            ])
+        await app(scope, receive, send)
+
+    auth = [("Authorization", PERSONAS_BY_KEY["service-agent"].authorization)]
+    single = [("Idempotency-Key", KEY)]
+    before = repository.snapshot()
+    with TestClient(preserve_case) as client:
+        for headers, status, code in [
+            (DUPLICATE, 401, "AUTHENTICATION_REQUIRED"),
+            (auth + DUPLICATE + [("X-Tenant-Id", OTHER_TENANT)], 400, "UNTRUSTED_TENANT_HEADER"),
+            (auth + DUPLICATE, 422, "validation_failed"),
+        ]:
+            response = client.post(CASES, json=case_body(), headers=headers)
+            assert response.status_code == status and response.json()["code"] == code
+            assert repository.snapshot() == before
+        first = client.post(CASES, json=case_body(), headers=auth + single)
+        assert first.status_code == 201 and first.headers["Idempotency-Replayed"] == "false"
+        committed = repository.snapshot()
+        duplicate = client.post(CASES, json=case_body(), headers=auth + single + single)
+        assert duplicate.status_code == 422 and duplicate.json()["field_errors"][0]["field"] == "Idempotency-Key"
+        assert repository.snapshot() == committed
+    with TestClient(app) as client:
+        replay = client.post(CASES, json=case_body(), headers=auth + single)
+        assert replay.status_code == 201 and replay.headers["Idempotency-Replayed"] == "true"
+        assert replay.json() == first.json() and repository.snapshot() == committed
+
+
 @pytest.mark.parametrize("key", ["Aa._:-09", "X" * 128])
 def test_single_mixed_case_header_preserves_key_and_get_ignores_duplicates(m13, agent, key):
     with client_for(m13, agent) as client:
