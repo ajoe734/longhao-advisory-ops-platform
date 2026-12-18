@@ -70,7 +70,9 @@ class Http:
         return reply
 
     def read(self, who="owner", suffix=""):
+        before = self.case.read_snapshot()
         reply = self.get(who, suffix)
+        assert self.case.read_snapshot() == before
         assert reply.status_code == 200, reply.text
         assert reply.headers["cache-control"] == "no-store"
         value = reply.json()
@@ -137,6 +139,180 @@ def test_foreign_tenant_cannot_use_same_case_and_actor(http):
     assert case.store.aggregate(outsider.tenant_id, AGGREGATE, case.uid) is None
 
 
+def test_workbench_get_projects_current_grants_without_prefetch(http):
+    case = http.case
+    case.approve()
+    case.prove("verify", "passed")
+    view = http.read()
+    actions = ["assess", "contain", "investigation", "lookup", "preserve", "verify"]
+    assert view == {
+        "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
+        "deadline": "specified", "repair": "passed", "notification": "unknown", "complete": False,
+        "allowed_actions": actions,
+    }
+    case.source.grants.clear()
+    case.grant(case.owner, "view")
+    assert http.read() == {**view, "allowed_actions": []}
+    assert case.source.lookups == []
+
+
+def test_permission_errors_never_grant_or_expose_details(http, monkeypatch):
+    case = http.case
+    case.approve()
+    source = case.source
+    case.grant(case.owner, "notice")
+    allowed = source.allowed
+    notice, = source.facts.notices
+
+    def faulty(actor, uid, action):
+        if action == "investigation":
+            raise PlatformError(403, "restricted", str(source.facts.investigation_id))
+        if action == "notice":
+            raise TimeoutError(notice.content_sha256)
+        if action in ("lookup", "verify"):
+            return 1 if action == "lookup" else "true"
+        return allowed(actor, uid, action)
+
+    before = case.read_snapshot()
+    monkeypatch.setattr(source, "allowed", faulty)
+    general = http.get()
+    assert general.status_code == 200
+    assert general.json()["allowed_actions"] == ["assess", "contain", "preserve"]
+    for suffix in ("/investigation", f"/notices/{http.operation}"):
+        denied = http.get(suffix=suffix)
+        assert denied.status_code == 403 and denied.json()["title"] == "INCIDENT_ACCESS_DENIED"
+        for secret in (str(source.facts.investigation_id), notice.content_sha256, source.facts.digest):
+            assert secret not in general.text + denied.text
+    assert case.read_snapshot() == before
+
+
+def test_view_authority_failure_denies_entire_projection(http, monkeypatch):
+    case = http.case
+    before = case.read_snapshot()
+    checks = []
+
+    def unavailable(actor, uid, action):
+        checks.append(action)
+        raise RuntimeError(case.source.facts.digest)
+
+    monkeypatch.setattr(case.source, "allowed", unavailable)
+    reply = http.get()
+    assert reply.status_code == 403
+    assert checks == ["view"]
+    assert reply.json() == {"title": "INCIDENT_ACCESS_DENIED", "status": 403, "detail": ""}
+    assert case.read_snapshot() == before
+
+
+@pytest.mark.parametrize("revoked", ["view", "investigation", "lookup"])
+def test_revoke_while_projecting_permissions(http, monkeypatch, revoked):
+    case = http.case
+    allowed = case.source.allowed
+    initial = http.read()
+    before = case.read_snapshot()
+
+    def revoke(actor, uid, action):
+        result = allowed(actor, uid, action)
+        if action == "lookup":
+            case.source.grants.discard((actor, uid, revoked))
+        return result
+
+    monkeypatch.setattr(case.source, "allowed", revoke)
+    if revoked == "view":
+        reply = http.get()
+        assert reply.status_code == 403 and reply.json()["title"] == "INCIDENT_ACCESS_DENIED"
+        assert "allowed_actions" not in reply.json()
+    else:
+        initial["allowed_actions"].remove(revoked)
+        assert http.read() == initial
+    assert case.read_snapshot() == before
+
+
+@pytest.mark.parametrize("probe", [1, 2])
+@pytest.mark.parametrize("change", ["material", "version"])
+def test_change_during_permission_check(http, monkeypatch, probe, change):
+    case = http.case
+    allowed = case.source.allowed
+    checks = 0
+    expected = case.read_snapshot()
+
+    def advance(actor, uid, action):
+        nonlocal checks, expected
+        if action == "lookup":
+            checks += 1
+            if checks == probe:
+                if change == "version":
+                    case.act("assess")  # Interleave one real successful command.
+                    expected = case.read_snapshot()
+                else:
+                    case.source.facts = replace(case.source.facts, revision=2)
+        return allowed(actor, uid, action)
+
+    monkeypatch.setattr(case.source, "allowed", advance)
+    reply = http.get()
+    assert checks >= probe
+    assert reply.status_code == 412
+    assert reply.json()["title"] == ("STALE_AGGREGATE_VERSION" if change == "version" else "INCIDENT_MATERIAL_CHANGED")
+    assert "allowed_actions" not in reply.json() and "etag" not in reply.headers
+    assert case.read_snapshot() == expected
+
+
+@pytest.mark.parametrize("permission", ["view", "investigation", "notice", "lookup"])
+def test_revocation_during_aggregate_recheck(http, monkeypatch, permission):
+    case = http.case
+    case.approve()
+    case.grant(case.owner, "notice")
+    suffix = {"investigation": "/investigation", "notice": f"/notices/{http.operation}"}.get(permission, "")
+    initial = http.read(suffix=suffix)
+    before = case.read_snapshot()
+    aggregate = case.store.aggregate
+    reads = 0
+
+    def revoke_on_recheck(*args):
+        nonlocal reads
+        row = aggregate(*args)
+        reads += 1
+        if reads == 2:
+            case.source.grants.remove((case.owner, case.uid, permission))
+        return row
+
+    monkeypatch.setattr(case.store, "aggregate", revoke_on_recheck)
+    if permission == "lookup":
+        initial["allowed_actions"].remove("lookup")
+        assert http.read() == initial
+    else:
+        reply = http.get(suffix=suffix)
+        assert reply.status_code == 403
+        assert reply.json() == {"title": "INCIDENT_ACCESS_DENIED", "status": 403, "detail": ""}
+        assert "etag" not in reply.headers
+    assert case.read_snapshot() == before
+
+
+def test_version_change_during_final_view_authorization(http, monkeypatch):
+    case = http.case
+    allowed = case.source.allowed
+    checks = 0
+    final = expected = None
+
+    def advance(actor, uid, action):
+        nonlocal checks, expected
+        if action == "view":
+            checks += 1
+            if checks == final:
+                case.act("assess")
+                expected = case.read_snapshot()
+        return allowed(actor, uid, action)
+
+    monkeypatch.setattr(case.source, "allowed", advance)
+    # Locate the last view check with an identical GET, without fixing a call count.
+    assert http.read()["version"] == 0
+    final, checks = checks, 0
+    reply = http.get()
+    assert expected is not None and checks == final
+    assert reply.status_code == 412 and reply.json()["title"] == "STALE_AGGREGATE_VERSION"
+    assert "allowed_actions" not in reply.json() and "etag" not in reply.headers
+    assert case.read_snapshot() == expected
+
+
 def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
     case = http.case
     case.approve()
@@ -145,10 +321,12 @@ def test_investigation_not_disclosed_to_viewer_or_notice_reader(http):
     general = http.get("checker")
     assert general.status_code == 200
     assert set(general.json()) == {"version", "impact", "contained", "preserved", "approval",
-                                  "deadline", "repair", "notification", "complete"}
+                                  "deadline", "repair", "notification", "complete", "allowed_actions"}
+    assert general.json()["allowed_actions"] == ["approve"]
     denied = http.get("checker", "/investigation")
     assert denied.status_code == http.get("checker", notice).status_code == 403
     case.grant(case.checker, "notice")
+    assert http.read("checker") == {**general.json(), "allowed_actions": ["approve", "notice"]}
     package = http.get("checker", notice)
     facts = case.source.facts
     assert package.json() == {"content_sha256": facts.notices[0].content_sha256}
@@ -358,6 +536,36 @@ def test_original_timeout_replay_and_revocation(http):
     http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED", **request)
     http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED")
     assert source.lookups == [(case.tenant, case.uid, operation)] * 2
+
+
+def test_projected_action_cannot_authorize_a_command_or_its_replay(http):
+    case = http.case
+    case.approve()
+    view = http.read()
+    assert "lookup" in view["allowed_actions"]
+    body = {"action": "lookup", "operation_id": http.operation}
+    request = {"key": "lookup:original", "version": view["version"]}
+    grant = (case.owner, case.uid, "lookup")
+    case.source.grants.remove(grant)
+    assert "lookup" not in http.read()["allowed_actions"]
+    http.reject("owner", {**body, "allowed_actions": view["allowed_actions"]}, 422, "INCIDENT_INPUT_INVALID", **request)
+    http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED", **request)
+    assert case.source.lookups == []
+
+    case.source.grants.add(grant)
+    first = http.post("owner", body, **request)
+    assert first.status_code == 200 and first.headers["idempotency-replayed"] == "false"
+    assert first.headers["etag"] == '"5"'
+    case.source.grants.remove(grant)
+    http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED", **request)
+    case.source.grants.add(grant)
+    before = case.read_snapshot()
+    retry = http.post("owner", body, **request)
+    assert retry.json() == first.json() and retry.headers["idempotency-replayed"] == "true"
+    http.reject("owner", body, 412, "STALE_AGGREGATE_VERSION", version=view["version"])
+    http.reject("owner", {"action": "verify"}, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT", **request)
+    assert case.read_snapshot() == before
+    assert case.source.lookups == [(case.tenant, case.uid, UUID(http.operation))]
 
 
 def test_only_approved_original_is_read_and_receipt_must_match(http):

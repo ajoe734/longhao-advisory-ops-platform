@@ -101,7 +101,6 @@ test("1440 · filtered recovery queue opens S21.3 without prefetch and restores 
 });
 
 // Feed the built UI's wire requests to DEV-10 without a listening socket.
-// Only explicitly opted-in scenarios supplement GET with DEV-9's synthetic grants.
 const bridge = spawn("python3", ["-B", "-u", "-c", String.raw`
 import json, sys
 from dataclasses import replace
@@ -144,12 +143,7 @@ with TemporaryDirectory() as tmp:
             if r["method"] == "POST":
                 headers.update({"Content-Type": r["type"], "If-Match": r["etag"], "Idempotency-Key": r["key"]})
             resp = h.client.request(r["method"], r["url"], headers=headers, content=r.get("body"))
-            data = resp.json()
-            if args["grants"] and r["url"] == h.path and resp.status_code == 200:
-                actor = h.auth._principals[r["actor"]]
-                data["allowed_actions"] = sorted(action for a, uid, action in p.grants
-                    if a == actor and uid == case.uid and action != "view")
-            result = {"status": resp.status_code, "headers": dict(resp.headers), "data": data}
+            result = {"status": resp.status_code, "headers": dict(resp.headers), "data": resp.json()}
         else:
             actor = h.auth._principals[args.get("who", "owner")]
             case.grant(actor, *args.get("grant", []))
@@ -186,8 +180,8 @@ async function fixture(args = {}) {
   assert.ok(!done, "TestClient ended unexpectedly");
   return JSON.parse(value);
 }
-async function http(request, grants = true) {
-  const { status, headers, data } = await fixture({ request, grants });
+async function http(request) {
+  const { status, headers, data } = await fixture({ request });
   return Response.json(data, { status, headers });
 }
 async function open(t, start, respond = http) {
@@ -209,8 +203,9 @@ async function open(t, start, respond = http) {
   return { ...ui, ...info, query, ready, state, switchTo, posts: () => ui.requests.filter(r => r.method === "POST") };
 }
 
-test("unmodified DEV-10 general projection is read-only, no role-based access or prefetch", async t => {
-  const u = await open(t, "repaired", r => http(r, false));
+test("general GET enables authorized actions and becomes read-only after revocation at the same version", async t => {
+  const u = await open(t, "repaired");
+  const before = await fixture();
   await u.query("not-an-id");
   await until(() => u.find("#incident-error"));
   assert.equal(u.requests.length, 0);
@@ -218,10 +213,38 @@ test("unmodified DEV-10 general projection is read-only, no role-based access or
   await u.query();
   await u.ready(5);
   assert.match(u.text(), /驗證通過.*通知未知/);
+  for (const label of ["查閱受限調查", "查原通知回執", "記錄修復驗證"]) {
+    assert.equal(u.button(label)?.disabled, false, label);
+  }
+  assert.equal(u.button("查核定通知摘要"), undefined);
+  assert.ok(!u.text().includes(u.secret) && !u.text().includes(u.digest));
+  assert.equal(u.requests.length, 1);
+
+  await fixture({ revoke: ["assess", "contain", "investigation", "lookup", "preserve", "verify"] });
+  await u.query();
+  await u.ready(5);
+  assert.match(u.text(), /驗證通過.*通知未知.*未取得逐案操作權限/);
+  assert.equal(u.find(".work-detail button"), null);
+  assert.equal(u.find("#incident-operation"), null);
+  assert.deepEqual(u.requests.map(r => [r.actor, r.method, r.url, r.cache]),
+    Array(2).fill(["owner", "GET", prefix + u.id, "no-store"]));
+  assert.deepEqual(await fixture(), before);
+});
+
+test("legacy GET missing allowed_actions is read-only without role inference or prefetch", async t => {
+  const u = await open(t, "repaired", async r => {
+    const res = await http(r);
+    const data = await res.json();
+    delete data.allowed_actions;
+    return Response.json(data, { status: res.status, headers: res.headers });
+  });
+  await u.query();
+  await u.ready(5);
+  assert.match(u.text(), /驗證通過.*通知未知/);
   assert.match(u.text(), /未取得逐案操作權限/);
   assert.ok(!u.text().includes(u.secret) && !u.text().includes(u.digest));
   assert.equal(u.find(".work-detail button"), null);
-  assert.deepEqual(u.requests.map(r => r.url), [prefix + u.id]);
+  assert.deepEqual(u.requests.map(r => [r.method, r.url]), [["GET", prefix + u.id]]);
   assert.deepEqual((await fixture()).lookups, []);
 });
 
