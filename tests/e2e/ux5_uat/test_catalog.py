@@ -145,3 +145,177 @@ def test_catalog_real_http_and_browser_comparison(tmp_path, observations):
         }}'''
     subprocess.run(["node", "--input-type=module", "-e", script], check=True,
                    input=json.dumps(trace["checks"][0]["steps"]).encode())
+
+
+@pytest.mark.parametrize("index", range(17))
+def test_missing_catalog_step(tmp_path, observations, index):
+    context, rows, trace, world = observations
+    trace = deepcopy(trace)
+    trace["checks"][1]["steps"].pop(index)
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match="missing catalog assertions"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("field", ["模型", "法人", "Pool", "Agent", "策略類別", "市場", "目前版本", "來源快照版本",
+                                   "來源快照 SHA-256", "說明版本", "風險揭露版本", "風險等級",
+                                   "法人來源引用", "模型來源引用", "Agent來源引用", "Pool來源引用",
+                                   "風險快照來源引用", "績效快照來源引用"])
+def test_reject_stale_selection(tmp_path, observations, field):
+    context, rows, trace, world = observations
+    trace = deepcopy(trace)
+    steps = trace["checks"][0]["steps"]
+    steps[5]["fields"][field] = steps[3]["fields"][field] + " (stale)"
+    artifacts(tmp_path, trace, world)
+    with pytest.raises(ValueError, match="wrong catalog display"):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("fault", [
+    "run", "tool", "product", "selection", "world", "entry", "width", "trace_missing", "world_missing",
+    "png_missing", "png_reuse", "omitted_image", "duplicate", "replay", "old_list", "wrong_actor", "list",
+    "detail", "etag", "digest", "source", "description", "pressed", "reload", "denied", "leak", "clear",
+    "review", "request", "external", "asset", "event", "state", "audit", "missing_denial", "no_ingest",
+])
+def test_reject_catalog_evidence(tmp_path, observations, fault):
+    context, rows, original, originals = observations
+    trace, world = deepcopy(original), deepcopy(originals)
+    check = trace["checks"][-1]
+    steps = check["steps"]
+    if fault == "run":
+        trace["binding"]["run_id"] = "foreign"
+    elif fault == "tool":
+        world["binding"]["tool_sha"] = "0" * 40
+    elif fault == "product":
+        trace["binding"]["product_sha"] = "0" * 40
+    elif fault == "selection":
+        world["binding"]["selected"].append("S02.2")
+    elif fault == "world":
+        world["binding"]["run_id"] = "foreign"
+    elif fault == "entry":
+        trace["entry"] = "/admin/#/catalog"
+    elif fault == "width":
+        trace["checks"].pop()
+    elif fault == "omitted_image":
+        del check["screenshots"]["denied"]
+    elif fault == "duplicate":
+        steps[5] = steps[3]
+    elif fault == "replay":
+        steps[12] = steps[2]
+    elif fault == "old_list":
+        steps[10]["body"]["as_of"] = steps[0]["body"]["as_of"]
+    elif fault == "wrong_actor":
+        steps[0]["actor_id"] = receipt.CATALOG_SALES
+    elif fault == "list":
+        steps[6]["body"]["items"][1]["snapshot_version"] = 1
+    elif fault == "detail":
+        steps[4]["body"]["description_version"] = "description-v17"
+    elif fault == "etag":
+        steps[12]["etag"] = '"7"'
+    elif fault == "digest":
+        world["originals"][0]["body"]["source_snapshot_sha256"] = "f" * 64
+    elif fault == "source":
+        world["originals"][0]["source"]["performance_snapshot"]["return_bps"] += 1
+    elif fault == "description":
+        steps[5]["description"] = steps[3]["description"]
+    elif fault == "pressed":
+        steps[5]["pressed"] = ["true", "true"]
+    elif fault == "reload":
+        steps[11]["cleared"] = False
+    elif fault == "denied":
+        steps[14]["status"] = 200
+    elif fault == "leak":
+        steps[15]["body"]["model"] = steps[2]["body"]["portfolio_ref"]
+    elif fault == "clear":
+        steps[16]["cleared"] = False
+    elif fault == "review":
+        world["after"]["commands"].append("review_portfolio_catalog")
+    elif fault == "request":
+        check["write_requests"] = 1
+    elif fault == "external":
+        check["external_requests"] = 1
+    elif fault == "asset":
+        check["after"]["assets"] += 1
+    elif fault == "event":
+        world["after"]["events"].append("portfolio.catalog_reviewed")
+    elif fault == "state":
+        world["unchanged"] = False
+    elif fault == "audit":
+        world["audits"][1]["actor"] = receipt.CATALOG_OPERATOR
+    elif fault == "missing_denial":
+        world["audits"].pop()
+    elif fault == "no_ingest":
+        world["originals"].pop()
+    artifacts(tmp_path, trace, world)
+    if fault.endswith("_missing"):
+        name = {"trace_missing": "catalog.json", "world_missing": "catalog-world.json",
+                "png_missing": "catalog-switch-1600.png"}[fault]
+        (tmp_path / name).unlink()
+    if fault == "png_reuse":
+        (tmp_path / "catalog-switch-1600.png").write_bytes(image(1600, 1))
+        check["screenshots"]["switch"] = check["screenshots"]["initial"]
+        write_json(tmp_path / "catalog.json", trace)
+    with pytest.raises(ValueError):
+        receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+@pytest.mark.parametrize("outcome", ["partial", "failure", "missing"])
+def test_catalog_dispatch_and_cli(tmp_path, monkeypatch, observations, outcome):
+    """Keep real CLI selection, runner and verifier. Stand in only for build, listener and browser."""
+    context, rows, original, world = observations
+    head = context["tool_sha"]
+    folder = tmp_path / "output"
+    args = [str(folder), "--product-sha", head, "--tool-sha", head, "--run-id", "offline", "--case", SCREEN]
+    invoke = subprocess.run
+
+    @contextmanager
+    def fixture(repo, env, commands):
+        assert receipt.decode((repo / "catalog-binding.json").read_bytes()) == context
+        assert list(repo.glob('*-binding.json')) == [repo / 'catalog-binding.json']
+        yield "offline"
+        if outcome != "missing":
+            write_json(repo / "catalog-world.json", world)
+        commands["fixture"] = 0
+
+    def dispatch(command, **kwargs):
+        if command[0] != "node":
+            return invoke(command, **kwargs)
+        assert command == ["node", receipt.HERE / "catalog.mjs", "offline", folder]
+        assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=ENTRY, widths=receipt.WIDTHS)
+        trace = deepcopy(original)
+        if outcome == "failure":
+            trace["result"] = "FAIL"
+            trace["checks"][1].update(result="FAIL", stage="reload", failure="interaction",
+                                      screenshots={"failure": receipt.digest(image(1440, 0))})
+        artifacts(folder, trace)
+        return subprocess.CompletedProcess(command, int(outcome == "failure"))
+
+    monkeypatch.setattr(run, "prepare", lambda repo, ctx, log, env: log.update(dict.fromkeys(receipt.SETUP[:-1], 0)))
+    monkeypatch.setattr(run, "fixture", fixture)
+    monkeypatch.setattr(subprocess, "run", dispatch)
+    monkeypatch.setattr(sys, "argv", ["run.py", *args])
+    code = {"partial": 0, "failure": 1, "missing": 2}[outcome]
+    assert run.main() == code
+    raw = receipt.artifact(folder, "receipt.json")
+    report = receipt.decode(raw)
+    row, = [case for case in report["cases"] if case["case_id"] == SCREEN]
+    assert row["result"] == ("PASS", "FAIL", "BLOCKED")[code]
+    assert row["executed"] == int(code < 2) and row["skipped"] == 0
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    assert report["totals"]["NOT_RUN"] == 354
+    assert row["test_id"] == "catalog.mjs::catalog" and row["entry"] == ENTRY
+    verify = [sys.executable, receipt.HERE / "receipt.py", *args, "--receipt-sha256", receipt.digest(raw)]
+    assert invoke(verify).returncode == code
+    if code == 1:
+        assert row["reason"] == "1440 reload interaction" and "catalog-failure-1440.png" in row["evidence"]
+    if code == 0:
+        assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS)
+        assert invoke([*verify, "--require-full"]).returncode == 2
+        for change in (dict(executed=0), dict(skipped=1), dict(evidence={})):
+            with pytest.raises(ValueError, match="receipt differs"):
+                validate(folder, context, rows, [SCREEN], dict(report, cases=[
+                    dict(case, **change) if case is row else case for case in report["cases"]
+                ]))
+        (folder / "receipt.json").write_bytes(raw)
+        (folder / "catalog-world.json").unlink()
+        assert invoke(verify).returncode == 2

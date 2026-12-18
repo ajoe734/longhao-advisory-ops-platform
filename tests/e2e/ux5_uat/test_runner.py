@@ -160,8 +160,9 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     repo.mkdir()
     output.mkdir()
     observed = []
-    names = {p.command for p in receipt.probes(context["selected"]) if p.world}
-    assert names == {"audit", "matching", "member"}
+    active = list(receipt.PROBES.values())
+    names = {p.command for p in active if p.world}
+    assert {"catalog", "audit", "matching", "member"} <= names
 
     @contextmanager
     def fixture(root, env, commands):
@@ -174,7 +175,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
         commands["fixture"] = 0
 
     def dispatch(args, **kwargs):
-        probe = receipt.probes(context["selected"])[len(observed)]
+        probe = active[len(observed)]
         assert args == ["node", receipt.HERE / probe.script, "offline", output]
         assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
         observed.append(probe.command)
@@ -185,8 +186,9 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "run", dispatch)
     commands = {}
     run.capture(repo, output, context, commands)
-    assert observed == ["browser", "matching", "member", "audit", "analytics"]
-    assert commands == {"fixture": 0, "browser": 0, "matching": 1, "member": 0, "audit": 0, "analytics": 0}
+    assert observed == [p.command for p in active]
+    assert len(set(observed)) == len(active)
+    assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, "matching": 1}
     for name in names:
         assert (output / f"{name}-world.json").read_text() == name
 
@@ -196,6 +198,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     import test_analytics
     import test_audit
+    import test_catalog
     import test_matching
     import test_member
     from test_receipt import sample, validate, write_json
@@ -205,6 +208,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
                                      "--tool-sha", head, "--run-id", "combined"])
     _, context, rows, selected = receipt.arguments()
     active = receipt.probes(selected)
+    assert selected == list(rows) and active == list(receipt.PROBES.values())
     directory = tmp_path / "product"
     directory.mkdir()
     for probe in active:
@@ -223,6 +227,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
             }).json()["items"]
             assert sum(row["status"] == "completed" and row["title"].startswith("合成瀏覽器驗收案件 ")
                        for row in cases) == 12
+            catalog = [test_catalog.exercise(client, actors, worlds["catalog"], w) for w in receipt.WIDTHS]
             matching = [test_matching.exercise(client, worlds["matching"], w) for w in receipt.WIDTHS]
             member = [test_member.exercise(client, actors, worlds["member"], w) for w in receipt.WIDTHS]
             audit = [test_audit.format_check(w, *test_audit.exercise(client, worlds["audit"], f"合成抽樣 combined {w}"))
@@ -237,6 +242,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     _, _, codes = sample(tmp_path)
     for path in tmp_path.glob("*.json"):
         write_json(path, dict(receipt.decode(path.read_bytes()), binding=context))
+    test_catalog.artifacts(tmp_path, trace("catalog", catalog), worlds["catalog"].evidence(context))
     matching_world = worlds["matching"].evidence(context)
     test_matching.artifacts(tmp_path, trace("matching", matching), matching_world)
     test_member.artifacts(tmp_path, trace("member", member), worlds["member"].evidence(context))

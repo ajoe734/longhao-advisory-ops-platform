@@ -153,6 +153,18 @@ jobs:
           python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/member.log"
           sha=$(awk '/receipt SHA256/ {print $NF}' "$out/member.log")
           python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S02.1 Chrome catalog source and access probe
+        id: catalog
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/catalog.exit"' EXIT
+          args=("$out/catalog" --case S02.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-catalog")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/catalog.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/catalog.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
       - name: Check UX5 runner and receipts offline
         id: offline
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -211,6 +223,11 @@ jobs:
             ${{ runner.temp }}/ux5/member/member.json
             ${{ runner.temp }}/ux5/member/member-world.json
             ${{ runner.temp }}/ux5/member/member-*.png
+            ${{ runner.temp }}/ux5/catalog.log
+            ${{ runner.temp }}/ux5/catalog/receipt.json
+            ${{ runner.temp }}/ux5/catalog/catalog.json
+            ${{ runner.temp }}/ux5/catalog/catalog-world.json
+            ${{ runner.temp }}/ux5/catalog/catalog-*.png
   database-runtime-and-isolation:
     runs-on: ubuntu-latest
     services:
