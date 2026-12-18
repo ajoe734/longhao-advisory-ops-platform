@@ -137,6 +137,10 @@ async function refund(page, trace, check, actors, subject) {
     assert.equal(http.status, denied ? 403 : 200);
     const step = { phase, entry: page.url().slice(origin.length), http, actor_type: actor.actor_type, roles: actor.roles };
     assert.equal(step.entry, route);
+    if (phase === "initial" || phase === "reload") {
+      step.navigation = await page.evaluate(() => performance.getEntriesByType("navigation")[0].type);
+      assert.equal(step.navigation, phase === "initial" ? "navigate" : "reload");
+    }
     if (phase === "lookup") step.keys = keys;
     check.steps.push(step);
     await heading.waitFor();

@@ -56,6 +56,8 @@ def exercise(client, actors, world, width):
         step = dict(phase=phase, entry=ENTRY.replace(":id", world.identifier), http=http,
                     actor_type=actors[key]["actor_type"], roles=actors[key]["roles"],
                     view=receipt.refund_view(world.identifier, body))
+        if phase in ("initial", "reload"):
+            step["navigation"] = "navigate" if phase == "initial" else "reload"
         if phase == "lookup":
             step["keys"] = ["Tab", "Enter"]
         steps.append(step)
@@ -131,7 +133,10 @@ def test_unknown_refund_and_isolation(tmp_path, observations):
     assert all(r["result"] == "NOT_RUN" for r in report["cases"] if r["source"].get("flow_id") == "UC-16-C")
 
 
-@pytest.mark.parametrize("outcome,code", [("partial", 0), ("interaction", 1), ("no world", 2), ("no trace", 2)])
+@pytest.mark.parametrize("outcome,code", [
+    ("partial", 0), ("interaction", 1), ("no world", 2), ("no trace", 2), ("no reload", 2),
+    ("failed without state", 2), ("failed without count", 2), ("failed wrong version", 2),
+])
 def test_refund_cli(tmp_path, monkeypatch, observations, outcome, code):
     context, _, trace, world, _ = deepcopy(observations)
     head = context["product_sha"]
@@ -141,10 +146,18 @@ def test_refund_cli(tmp_path, monkeypatch, observations, outcome, code):
     def capture(repo, folder, binding, commands):
         assert binding == context
         commands.update(COMMANDS)
-        if outcome == "interaction":
+        if outcome == "no reload":
+            del trace["checks"][1]["steps"][2]["navigation"]
+        if outcome == "interaction" or outcome.startswith("failed "):
             trace["result"] = "FAIL"
             trace["checks"][1].update(result="FAIL", stage="lookup", failure="interaction")
             commands["refund"] = 1
+            if outcome == "failed without state":
+                del world["before"]["state"]
+            elif outcome == "failed without count":
+                del world["after"]["submit_calls"]
+            elif outcome == "failed wrong version":
+                world["after"]["version"] += 1
         artifacts(folder, trace, world)
         if outcome == "no world":
             (folder / "refund-world.json").unlink()
@@ -199,7 +212,7 @@ def test_refund_authority_required(tmp_path, observations, field, value):
 @pytest.mark.parametrize("fault", [
     "role", "route", "method", "path", "version", "etag", "payment", "id", "state", "action", "replay",
     "lookup", "link", "keyboard", "resubmit", "warning", "leak", "denial", "extra read", "write", "external",
-    "missing picture", "reused picture", "stale", "extra submit", "boolean",
+    "missing picture", "reused picture", "stale", "extra submit", "boolean", "navigation",
 ])
 def test_refund_rejects_even_rehashed_exchange(tmp_path, observations, fault):
     context, rows, trace, world, _ = deepcopy(observations)
@@ -211,6 +224,8 @@ def test_refund_rejects_even_rehashed_exchange(tmp_path, observations, fault):
         reload["roles"] = ["finance_checker"]
     elif fault == "route":
         reload["entry"] = ENTRY
+    elif fault == "navigation":
+        reload["navigation"] = "navigate"
     elif fault == "method":
         http["method"] = "POST"
     elif fault == "path":

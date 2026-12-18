@@ -1487,10 +1487,11 @@ def refund_evidence(folder, context, trace, code, evidence):
     require(same(world["binding"], context) and context["tenant_id"] == TENANT
             and context["provider_mode"] == "synthetic" and context["persistence_mode"] == "memory",
             "mixed refund world")
+    # A failed interaction still needs the original refund and both submission counts.
+    impact = refund_originals(world)
     failure = screen_evidence(folder, trace, code, evidence, "refund", set(REFUND_PHASES), ("read_requests",))
     if failure:
         return failure
-    impact = refund_originals(world)
     row = impact["refund"]
     identifier = row["id"]
     route = trace["entry"].replace(":id", identifier)
@@ -1543,6 +1544,8 @@ def refund_evidence(folder, context, trace, code, evidence):
                            etag=None if denied else f'"{row["version"]}"', correlation=cid, body=body)
             expected = dict(phase=phase, http=request, entry=route, actor_type="human",
                             roles=["sales" if denied else "finance_operator"], view=refund_view(identifier, body))
+            if phase in ("initial", "reload"):
+                expected["navigation"] = "navigate" if phase == "initial" else "reload"
             if phase == "lookup":
                 expected["keys"] = ["Tab", "Enter"]
             require(same(step, expected), "wrong refund identity, request, version or display")
