@@ -186,6 +186,23 @@ def test_permission_errors_never_grant_or_expose_details(http, monkeypatch):
     assert case.read_snapshot() == before
 
 
+def test_view_authority_failure_denies_entire_projection(http, monkeypatch):
+    case = http.case
+    before = case.read_snapshot()
+    checks = []
+
+    def unavailable(actor, uid, action):
+        checks.append(action)
+        raise RuntimeError(case.source.facts.digest)
+
+    monkeypatch.setattr(case.source, "allowed", unavailable)
+    reply = http.get()
+    assert reply.status_code == 403
+    assert checks == ["view"]
+    assert reply.json() == {"title": "INCIDENT_ACCESS_DENIED", "status": 403, "detail": ""}
+    assert case.read_snapshot() == before
+
+
 @pytest.mark.parametrize("revoked", ["view", "investigation", "lookup"])
 def test_revoke_while_projecting_permissions(http, monkeypatch, revoked):
     case = http.case
@@ -462,6 +479,36 @@ def test_original_timeout_replay_and_revocation(http):
     http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED", **request)
     http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED")
     assert source.lookups == [(case.tenant, case.uid, operation)] * 2
+
+
+def test_projected_action_cannot_authorize_a_command_or_its_replay(http):
+    case = http.case
+    case.approve()
+    view = http.read()
+    assert "lookup" in view["allowed_actions"]
+    body = {"action": "lookup", "operation_id": http.operation}
+    request = {"key": "lookup:original", "version": view["version"]}
+    grant = (case.owner, case.uid, "lookup")
+    case.source.grants.remove(grant)
+    assert "lookup" not in http.read()["allowed_actions"]
+    http.reject("owner", {**body, "allowed_actions": view["allowed_actions"]}, 422, "INCIDENT_INPUT_INVALID", **request)
+    http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED", **request)
+    assert case.source.lookups == []
+
+    case.source.grants.add(grant)
+    first = http.post("owner", body, **request)
+    assert first.status_code == 200 and first.headers["idempotency-replayed"] == "false"
+    assert first.headers["etag"] == '"5"'
+    case.source.grants.remove(grant)
+    http.reject("owner", body, 403, "INCIDENT_ACCESS_DENIED", **request)
+    case.source.grants.add(grant)
+    before = case.read_snapshot()
+    retry = http.post("owner", body, **request)
+    assert retry.json() == first.json() and retry.headers["idempotency-replayed"] == "true"
+    http.reject("owner", body, 412, "STALE_AGGREGATE_VERSION", version=view["version"])
+    http.reject("owner", {"action": "verify"}, 409, "IDEMPOTENCY_PAYLOAD_CONFLICT", **request)
+    assert case.read_snapshot() == before
+    assert case.source.lookups == [(case.tenant, case.uid, UUID(http.operation))]
 
 
 def test_only_approved_original_is_read_and_receipt_must_match(http):

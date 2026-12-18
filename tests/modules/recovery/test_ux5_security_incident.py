@@ -130,7 +130,7 @@ class Case:
     def read_snapshot(self):
         # No public receipt reader. Compare all tenants outside the request.
         return (deepcopy(self.store._aggregates), deepcopy(self.store._receipts),
-                self.store.audits(), self.store.outbox(), deepcopy(self.source.receipts), list(self.source.lookups))
+                self.store.audits(), self.store.outbox(), dict(self.source.receipts), list(self.source.lookups))
 
     def command(self, action, **fields):
         row = self.row()
