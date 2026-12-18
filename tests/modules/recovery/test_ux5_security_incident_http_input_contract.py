@@ -161,3 +161,66 @@ def test_exact_limit_commits_one_unknown_observation(approved, media):
     assert receipt.result.event_ids == (event.event_id,)
     assert receipt.result.response == event.payload == {"action": "lookup"}
     assert case.source.lookups == [*lookups, (case.tenant, case.uid, operation)]
+
+
+def test_query_free_reads_recheck_each_grant(approved):
+    case = approved.case
+    for suffix, grant in (("", "view"), ("/investigation", "investigation"),
+                          (f"/notices/{approved.operation}", "notice")):
+        before = case.read_snapshot()
+        allowed = approved.get(suffix=suffix)
+        assert allowed.status_code == 200 and allowed.headers["cache-control"] == "no-store"
+        case.source.grants.remove((case.owner, case.uid, grant))
+        denied = approved.get(suffix=suffix)
+        assert denied.status_code == 403 and denied.json()["title"] == "INCIDENT_ACCESS_DENIED"
+        assert case.source.facts.digest not in denied.text and "etag" not in denied.headers
+        assert case.read_snapshot() == before
+
+
+def test_only_valid_independent_approval_reaches_commit(http):
+    case = http.case
+    case.controls()
+    case.grant(case.owner, "approve")
+    body = {"action": "approve", "digest": case.source.facts.digest}
+    case.stage("approve", "approved", actor_id=case.owner.actor_id)
+    before = dict(case.store._receipts)
+    http.reject("owner", body, 403, "INCIDENT_INDEPENDENT_APPROVAL_REQUIRED")
+    assert case.store._receipts == before
+    case.stage("approve", "approved")
+    with no_dispatch(http):
+        rejected(http.post("checker", body, headers={"Content-Type": "text/plain"}))
+    http.act("approve", "checker", digest=body["digest"])
+    assert http.read()["approval"] == "approved"
+    assert case.history()[-1]["actor_id"] == str(case.checker.actor_id)
+    assert len(case.store._receipts) == len(case.store.outbox()) == 4
+    assert [audit.outcome for audit in case.store.audits()] == ["success"] * 3 + ["denied", "success"]
+    assert case.source.lookups == []
+
+
+def test_invalid_retry_cannot_reach_or_replace_an_existing_receipt(approved):
+    case = approved.case
+    operation = UUID(approved.operation)
+    case.source.receipts[operation] = TimeoutError()
+    url = approved.path + "/actions"
+    body = lookup_body(approved)
+    first = approved.client.post(url, headers=JSON_HEADERS, content=body)
+    assert first.status_code == 200 and first.headers["idempotency-replayed"] == "false"
+    assert approved.read()["notification"] == "unknown"
+    case.receipt("delivered")
+    approved.act("lookup", operation_id=approved.operation)
+    assert approved.read()["notification"] == "delivered"
+    assert case.source.lookups == [(case.tenant, case.uid, operation)] * 2
+    before = case.read_snapshot()
+    with no_dispatch(approved):
+        rejected(approved.client.post(url + "?action=lookup", headers=JSON_HEADERS, content=body))
+        rejected(approved.client.post(url, headers=HEADERS, content=body))
+        rejected(approved.client.post(url, headers=[*JSON_HEADERS.items(), ("content-type", "text/plain")],
+                                      content=body))
+    with patch.object(case.core, "execute", wraps=case.core.execute) as execute:
+        replay = approved.client.post(url, headers=JSON_HEADERS, content=body)
+        execute.assert_called_once()
+    assert replay.status_code == 200 and replay.json() == first.json()
+    assert replay.headers["etag"] == first.headers["etag"] == '"5"'
+    assert replay.headers["idempotency-replayed"] == "true"
+    assert replay.headers["cache-control"] == "no-store"
+    assert case.row().version == 6 and case.read_snapshot() == before
