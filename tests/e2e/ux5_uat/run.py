@@ -38,7 +38,7 @@ def build_fixture():
     return app
 
 
-def seeded_workbench(*, matching=False, member=False):
+def seeded_workbench(*, matching=False, member=False, delivery=False):
     """Compose the selected QA inputs before the single workbench bootstrap."""
     from contextlib import ExitStack
     from functools import partial
@@ -62,7 +62,18 @@ def seeded_workbench(*, matching=False, member=False):
     def remember(app, runtime):
         receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers,
                         "synthetic workbench required")
-        summary.update(seed_app(app, runtime))
+        if delivery:
+            # serve-workbench forces every send to time out. Use the existing
+            # synthetic channel for this seed only, as in UX4 manual_workbench.
+            from longhao_platform.synthetic_world import existing_world
+            from modules.legendflow_delivery.ports import FakeChannelSendPort
+
+            channel = existing_world(runtime).service("M09", "channel_send")
+            receipt.require(isinstance(channel, FakeChannelSendPort), "fake delivery channel required")
+            with patch.object(channel, "send", FakeChannelSendPort.send.__get__(channel)):
+                summary.update(seed_app(app, runtime))
+        else:
+            summary.update(seed_app(app, runtime))
         return summary
 
     def onboard_dedicated(seeder, config, actor, name, phone, **options):
@@ -398,6 +409,106 @@ async def observe_http(app, scope, receive, send, actor, observations, *, servic
     await app(scope, receive, observe)
 
 
+class DeliveryWorld:
+    """Seed one acknowledged callback before observation. Only observe App GETs thereafter."""
+
+    def __init__(self, app, summary):
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_seed import Seeder
+        from longhao_platform.synthetic_world import existing_world
+        from manual_scenarios import delivered_receipt
+        from modules.legendflow_delivery.domain import wire_time
+
+        self.app = app
+        self.state = app.state
+        runtime = self.state.runtime
+        world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT, "synthetic delivery fixture required")
+        self.store = runtime.store
+        self.repositories = {m: world.modules[m].repository for m in ("M08", "M09")}
+        self.actors = {p.authorization: (p.key, str(p.id)) for p in
+                       (PERSONAS_BY_KEY["service-agent"], PERSONAS_BY_KEY["sales"])}
+        research, = summary["research"]
+        with TestClient(app) as client:
+            seed = Seeder(client, world)
+            accepted, = seed.call("service-agent", "GET", "/deliveries").body["items"]
+            receipt.require(accepted["state"] == "accepted" and accepted["provider_message_ref"]
+                            and accepted["publication_id"] == research["publication_id"]
+                            and accepted["customer_id"] == summary["customers"][0]["customer_id"],
+                            "unexpected delivery subject")
+            callback = delivered_receipt(seed, accepted)
+
+        # Independently pin the signed channel, audience member and applied
+        # receipt. No bearer, signing key or webhook headers leave this setup.
+        tenant = world.tenant_id
+        m08, m09 = (repo.snapshot() for repo in self.repositories.values())
+        pub = m08.publications[tenant, research["publication_id"]]
+        report = world.modules["M07"].repository.read(lambda state: state.versions[tenant, research["report_version_id"]])
+        channel, = (c for c in report.channel_texts if c["channel"] == "legendflow")
+        row = m09.deliveries[tenant, accepted["id"]]
+        recipient = m08.recipients[tenant, row.recipient_id]
+        event = m09.receipts[tenant, callback["receipt"]]
+        receipt.require(pub.report_version_id == report.id and pub.signature_id == report.signature_id
+                        and pub.recommendation_version_ids == channel["recommendation_version_ids"]
+                        and row.rendered_sha256 == channel["body_sha256"] == receipt.digest(channel["body"].encode())
+                        and recipient.publication_id == row.publication_id == pub.id
+                        and recipient.snapshot_id == pub.audience_snapshot_id and recipient.customer_id == row.customer_id
+                        and recipient.entitlement_id == row.entitlement_id
+                        and recipient.entitlement_version == row.checked_entitlement_version
+                        and event.message_id == row.id and event.provider_event_id == callback["receipt_event"],
+                        "mixed signed publication, recipient or receipt")
+        self.publication = pub.to_api([])
+        self.delivery = dict(row.to_api([]), entitlement_id=row.entitlement_id,
+                             entitlement_version=row.checked_entitlement_version,
+                             replaces_delivery_id=row.replaces_delivery_id,
+                             receipts=[dict(id=event.id, event_id=event.provider_event_id, state=event.receipt_type,
+                                            asset_id=event.provider_receipt_asset_id, sha256=event.payload_sha256,
+                                            occurred_at=wire_time(event.provider_occurred_at),
+                                            received_at=wire_time(event.received_at), applied=event.applied)])
+        self.before = None
+        self.http = []
+        self.writes = 0
+
+    def snapshot(self):
+        states = {m: repo.snapshot() for m, repo in self.repositories.items()}
+        counts = {m: dict(commands=len(state.idempotency), outbox=len(state.outbox)) for m, state in states.items()}
+        counts["platform"] = dict(commands=len(self.store._receipts), outbox=len(self.store.outbox()))
+        return states, counts
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] == "http":
+            if scope["path"].startswith(("/api/v1/publications", "/api/v1/deliveries")):
+                # S08.1 runs last. Earlier --all probes may legitimately write.
+                if self.before is None:
+                    self.before, self.counts = self.snapshot()
+                if scope["method"] == "GET":
+                    actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
+                    return await observe_http(self.app, scope, receive, send, actor, self.http)
+            if self.before is not None and scope["method"] != "GET":
+                self.writes += 1
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        if self.before is None:
+            return dict(binding=binding, http=[])
+        after, counts = self.snapshot()
+        audits = {}
+        unchanged = True
+        for module, state in after.items():
+            before = self.before[module]
+            offset = len(before.audit_events)
+            unchanged &= replace(state, audit_events=state.audit_events[:offset]) == before
+            audits[module] = [dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
+                                   subject=a.aggregate_id, version=a.aggregate_version)
+                              for a in state.audit_events[offset:]]
+        return dict(binding=binding, publication=self.publication, delivery=self.delivery, http=self.http,
+                    audits=audits, unchanged=unchanged, before=self.counts, after=counts, writes=self.writes)
+
+
 class PeopleWorld:
     """Read the existing synthetic signer projection. No extra People setup commands."""
 
@@ -544,11 +655,14 @@ def build_worlds(directory):
 
             repository = catalog.CatalogRepository()
             setup.enter_context(patch.object(catalog, "CatalogRepository", lambda: repository))
-        if names & {"matching", "member", "service"}:
-            app, summary = seeded_workbench(matching="matching" in names, member="member" in names)
+        if names & {"matching", "member", "service", "delivery"}:
+            app, summary = seeded_workbench(matching="matching" in names, member="member" in names,
+                                           delivery="delivery" in names)
         else:
             app = build_fixture()
     worlds = {}
+    if "delivery" in names:
+        worlds["delivery"] = DeliveryWorld(app, summary)
     if "catalog" in names:
         worlds["catalog"] = CatalogWorld(app, repository)
     if "member" in names:
@@ -566,6 +680,9 @@ def build_worlds(directory):
         app = worlds["service"]
     if "people" in names:
         app = worlds["people"] = PeopleWorld(app)
+    if "delivery" in names:
+        worlds["delivery"].app = app
+        app = worlds["delivery"]
     receipt.require(worlds.keys() == names, "missing probe fixture")
     return app, worlds
 
