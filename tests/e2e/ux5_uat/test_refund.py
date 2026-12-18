@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -99,6 +100,10 @@ def observations(tmp_path_factory):
             roster = bootstrap["/internal/platform/dev-identities"]
             actors = {row["key"]: row for row in roster["items"]}
             roster["items"] = [dict(actors[k], authorization=k) for k in ("finance-operator", "sales")]
+            # Readiness and identity may resolve in either order. An anonymous
+            # refusal can never replace an authenticated GET.
+            startup = client.get(f"/api/v1/finance/refunds/{world.identifier}/impact")
+            assert startup.status_code == 401 and world.identifier not in startup.text and not world.http
             checks = [exercise(client, actors, world, width) for width in receipt.WIDTHS]
         source = world.evidence(context)
         trace = dict(binding=context, entry=ENTRY, platform="linux", os_version="offline",
@@ -124,6 +129,45 @@ def test_unknown_refund_and_isolation(tmp_path, observations):
     assert row["scope"] == "refund_unknown_read" and row["entry"] == ENTRY
     assert len(row["evidence"]) == 2 + len(IMAGES) * len(receipt.WIDTHS)
     assert all(r["result"] == "NOT_RUN" for r in report["cases"] if r["source"].get("flow_id") == "UC-16-C")
+
+
+@pytest.mark.parametrize("outcome,code", [("partial", 0), ("interaction", 1), ("no world", 2), ("no trace", 2)])
+def test_refund_cli(tmp_path, monkeypatch, observations, outcome, code):
+    context, _, trace, world, _ = deepcopy(observations)
+    head = context["product_sha"]
+    output = tmp_path / "output"
+    args = [str(output), "--case", SCREEN, "--product-sha", head, "--tool-sha", head, "--run-id", "offline"]
+
+    def capture(repo, folder, binding, commands):
+        assert binding == context
+        commands.update(COMMANDS)
+        if outcome == "interaction":
+            trace["result"] = "FAIL"
+            trace["checks"][1].update(result="FAIL", stage="lookup", failure="interaction")
+            commands["refund"] = 1
+        artifacts(folder, trace, world)
+        if outcome == "no world":
+            (folder / "refund-world.json").unlink()
+        if outcome == "no trace":
+            (folder / "refund.json").unlink()
+
+    monkeypatch.setattr(run, "capture", capture)
+    monkeypatch.setattr(sys, "argv", ["run.py", *args])
+    assert run.main() == code
+    raw = receipt.artifact(output, "receipt.json")
+    report = receipt.decode(raw)
+    row, = (r for r in report["cases"] if r["case_id"] == SCREEN)
+    assert row["result"] == ("PASS", "FAIL", "BLOCKED")[code] and row["skipped"] == 0
+    assert row["executed"] == int(code < 2) and bool(row["evidence"]) == (code < 2)
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    verify = [sys.executable, receipt.HERE / "receipt.py", *args, "--receipt-sha256", receipt.digest(raw)]
+    assert subprocess.run(verify).returncode == code
+    if code == 0:
+        assert subprocess.run([*verify, "--require-full"]).returncode == 2
+        for pin in ("--product-sha", "--tool-sha", "--run-id"):
+            altered = list(verify)
+            altered[altered.index(pin) + 1] = "3989e54b3e15bd662c4d34503ac71448c3d51934"
+            assert subprocess.run(altered).returncode == 2
 
 
 @pytest.mark.parametrize("field,value", [
@@ -253,6 +297,12 @@ for (const pair of [[initial, lookup], [reload, denied]]) {
         init.body || new Headers(init.headers).get("authorization") !== item.actor) {
       errors.push(path);
       throw Error("unexpected request");
+    }
+    // Hold the second response until React commits the loading state. A synchronous
+    // fetch stub can batch both updates and reuse the old StatePanel node.
+    if (item === lookup.http) {
+      for (let i = 0; i < 100 && !screen().querySelector('[data-state="loading"]'); i++) await delay(10);
+      if (!screen().querySelector('[data-state="loading"]')) errors.push("lookup did not reload");
     }
     const headers = { "X-Correlation-Id": item.correlation };
     if (item.etag) headers.ETag = item.etag;

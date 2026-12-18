@@ -381,7 +381,8 @@ class CatalogWorld:
                                                       at=a.recorded_at.isoformat()) for a in audits])
 
 
-async def observe_http(app, scope, receive, send, actor, observations, *, service=False, denied_reads=None):
+async def observe_http(app, scope, receive, send, actor, observations, *, service=False, denied_reads=None,
+                       anonymous_startup=None):
     """Bind browser JSON to the actual ASGI exchange without keeping authorization headers."""
     from datetime import UTC, datetime
     from starlette.datastructures import Headers
@@ -405,9 +406,17 @@ async def observe_http(app, scope, receive, send, actor, observations, *, servic
                     # HTTP observations only. A refused GET need not create a command-bus audit.
                     denied_reads.append(dict(operation=scope["route"].operation_id, actor=record["actor_id"],
                                              correlation=record["correlation"], code=record["body"]["code"]))
-                checksum = receipt.service_digest(record) if service else receipt.canonical(record)
-                observations.append(dict(at=datetime.now(UTC).isoformat(), correlation=record["correlation"],
-                                         sha256=checksum))
+                # Readiness can win the App's identity race on navigation or reload.
+                # Only an unauthenticated refusal on the original path is startup noise.
+                startup = (record["path"] == anonymous_startup and "authorization" not in Headers(scope=scope)
+                           and record["status"] == 401 and record["etag"] is None
+                           and record["body"].get("code") == "AUTHENTICATION_REQUIRED"
+                           and set(record["body"]) == {"type", "title", "status", "code", "detail",
+                                                       "correlation_id", "retryable"})
+                if not startup:
+                    checksum = receipt.service_digest(record) if service else receipt.canonical(record)
+                    observations.append(dict(at=datetime.now(UTC).isoformat(), correlation=record["correlation"],
+                                             sha256=checksum))
         await send(message)
 
     await app(scope, receive, observe)
@@ -498,7 +507,8 @@ class RefundWorld:
                     self.counts = self.facts(self.before)
                 actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
                 if scope["method"] == "GET":
-                    return await observe_http(self.app, scope, receive, send, actor, self.http)
+                    return await observe_http(self.app, scope, receive, send, actor, self.http,
+                                              anonymous_startup=f"/api/v1/finance/refunds/{self.identifier}/impact")
             if self.before is not None and scope["method"] != "GET":
                 self.writes += 1
         await self.app(scope, receive, send)

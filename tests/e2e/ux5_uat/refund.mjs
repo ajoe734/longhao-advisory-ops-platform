@@ -152,7 +152,9 @@ async function refund(page, trace, check, actors, subject) {
         original.refund.contract_id, original.customer_request_evidence_id]) assert.ok(!text.includes(value));
       await screenshot(page, check, phase, alert);
     } else {
-      for (const target of [warning, lookup, link, guidance]) await target.waitFor();
+      for (const target of [warning, lookup, link, guidance, warning.getByRole("heading"),
+        warning.locator("p").first(), warning.locator("p").last(), screen.getByText(subject.original_payment_id,
+          { exact: true })]) await target.waitFor();
       step.view = await screen.evaluate(readRefund);
       assertRefund(subject, http, step.view);
       original ??= http.body;
@@ -184,14 +186,15 @@ async function main() {
       const check = { width, steps: [], screenshots: {}, read_requests: 0, write_requests: 0, external_requests: 0 };
       trace.checks.push(check);
       let unhealthy = false;
+      const reads = [];
       await context.routeWebSocket("**/*", socket => { unhealthy = true; socket.close(); });
-      await context.route("**/*", async route => {
+      await context.route("**/*", route => {
         const request = route.request();
         const url = new URL(request.url());
         if (request.method() !== "GET") check.write_requests++;
         if (url.origin !== origin || url.username || url.password) check.external_requests++;
         if (check.external_requests || request.method() !== "GET") return route.abort();
-        if (url.pathname.startsWith("/api/v1/") && (await request.allHeaders()).authorization) check.read_requests++;
+        if (url.pathname.startsWith("/api/v1/")) reads.push(request);
         return route.continue();
       });
       const page = await context.newPage();
@@ -218,6 +221,13 @@ async function main() {
         Object.assign(check, { height: info.height, locale: info.locale, timezone: info.timezone, brand, version });
         check.stage = "effects";
         check.after = await effects(actors["platform-admin"], binding.tenant_id);
+        for (const request of reads) {
+          if ((await request.allHeaders()).authorization) check.read_requests++;
+          else {
+            assert.equal(request.url(), origin + "/api/v1/finance/refunds/" + subject.id + "/impact");
+            assert.equal((await request.response()).status(), 401);
+          }
+        }
         check.finished = new Date().toISOString();
         assert.deepEqual(check.after, check.before);
         assert.ok(!unhealthy && check.read_requests === 4 && !check.write_requests && !check.external_requests);
