@@ -1,7 +1,7 @@
 """Source-bound UX5 coverage and offline verification. No product acceptance authority."""
 import argparse
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -1099,6 +1099,155 @@ def service_evidence(folder, context, trace, code, evidence):
     return None
 
 
+PEOPLE_BASE = "/api/v1/people/staff"
+PEOPLE_HR = "2788005c-13d7-5767-b345-feea8b248ab1"
+PEOPLE_SIGNER = "0fac437b-eb5f-59aa-9d16-a77b3dc73c55"
+PEOPLE_PHASES = ("initial", "switch", "reload", "reselect", "denied")
+
+
+def people_view(directory, detail, phase):
+    """Reconstruct StaffDetail and the selected option independently of the DOM trace."""
+    def local(value):
+        if value is None:
+            return "—"
+        at = datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=8)))
+        period = "上午" if at.hour < 12 else "下午"
+        return f"{at.year}/{at.month}/{at.day}{period}{at.hour % 12 or 12}:{at.minute:02}:{at.second:02}"
+
+    staff, history, policy = detail["staff"], detail["history"], directory["policy"]
+    header = [staff["name"] + "・在職", f'人員ID{staff["staff_id"]}・版本{staff["revision"]}',
+              f'有效職務{"、".join(staff["roles"]) or "—"}・複核期限{local(staff["review_due_at"])}']
+    if not history:
+        header.append("目前沒有已記錄的異動。")
+    labels = {"qualification": "資格登錄", "training": "訓練紀錄", "review": "職權定期複核"}
+    summaries = [f'{labels[r["kind"]]}・已核准・{local(r["proposed_at"])}' for r in reversed(history)]
+    expanded = []
+    if history:
+        row = history[0 if phase == "switch" else 2]
+        expanded = [f'異動編號{row["id"]}・預定生效{local(row["effective_at"])}',
+                    f'提出人{row["maker_id"]}・證據{row["evidence_id"]}・{row["reason"]}',
+                    f'核決人{row["checker_id"]}・{local(row["decided_at"])}・{row["decision_reason"]}']
+        if phase == "switch":
+            expanded.extend(["憑證", row["details"]["credential_id"], "有效期限", row["details"]["valid_until"]])
+        else:
+            expanded.extend(["下次複核", row["details"]["review_due_at"]])
+    return dict(policy=f'公司制度{policy["status"]}・合成規則{policy["version"]}。',
+                pending=policy["pending_company_decisions"] if phase in ("reload", "reselect") else [],
+                options=[[r["staff_id"], r["name"] + "（在職）"] for r in directory["items"]],
+                selected=staff["staff_id"], header=header, summaries=summaries, expanded=expanded, forms=0)
+
+
+def people_originals(world, directory):
+    before = world["before"]
+    require(set(before) == {"people_commands", "platform_commands", "projection", "outbox"}
+            and all(type(before[key]) is int and before[key] >= 0
+                    for key in ("people_commands", "platform_commands", "outbox"))
+            and before["people_commands"] == 6 and re.fullmatch("[0-9a-f]{64}", before["projection"])
+            and same(before, world["after"]) and same(world["writes"], 0), "People command or projection changed")
+    policy, rows, history = directory["policy"], directory["items"], world["history"]
+    require(isinstance(rows, list) and isinstance(history, list)
+            and policy["status"] == "TBD" and policy["mode"] == "synthetic"
+            and policy["version"] == "ux4-people-synthetic-v1" and policy["pending_company_decisions"]
+            and [r["staff_id"] for r in rows] == world["directory"] == sorted(set(world["directory"]))
+            and all(r["employment"] == "active" for r in rows)
+            and {PEOPLE_HR, PEOPLE_SIGNER} <= set(world["directory"]), "invalid People directory")
+    first = rows[0]
+    signer = next(r for r in rows if r["staff_id"] == PEOPLE_SIGNER)
+    require(same(first, dict(staff_id="0b292c70-89e6-50dc-8eb8-42f63f2a0bc9", name="客戶作業員", employment="active",
+                             roles=["cms_operator"], revision=1, qualification_required=False, review_due_at=None))
+            and same(signer, dict(staff_id=PEOPLE_SIGNER, name="簽章分析師", employment="active",
+                                  roles=["analyst", "analyst_signer"], revision=7, qualification_required=True,
+                                  review_due_at=signer["review_due_at"])), "wrong People subjects")
+    require([r["kind"] for r in history] == ["qualification", "training", "review"]
+            and len({r["id"] for r in history}) == len({r["evidence_id"] for r in history}) == 3
+            and all(r["staff_id"] == PEOPLE_SIGNER and r["state"] == "approved" and same(r["revision"], 2)
+                    and r["policy_version"] == policy["version"] and r["checker_id"] == PEOPLE_HR
+                    and r["maker_id"] == "f2ef80ac-9cfb-5d42-b712-cab0668c6d2f"
+                    and datetime.fromisoformat(r["effective_at"]) <= datetime.fromisoformat(r["proposed_at"])
+                    <= datetime.fromisoformat(r["decided_at"]) for r in history), "invalid People approvals")
+    qualification, training, review = (r["details"] for r in history)
+    require(isinstance(qualification["credential_id"], str) and str(UUID(qualification["credential_id"])) == qualification["credential_id"]
+            and training["course_code"] == "analyst_report"
+            and qualification["valid_until"] == training["valid_until"] == review["review_due_at"]
+            == signer["review_due_at"], "mixed People eligibility")
+    return first, signer
+
+
+def people_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "people-world.json")
+    evidence["people-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed People world")
+    failure = screen_evidence(folder, trace, code, evidence, "people", set(PEOPLE_PHASES))
+    if failure:
+        return failure
+    require(all(isinstance(c["steps"], list) and len(c["steps"]) == len(PEOPLE_PHASES)
+                and all(isinstance(step, dict) and isinstance(step.get("http"), dict) for step in c["steps"])
+                for c in trace["checks"]), "missing People observations")
+    directory = trace["checks"][0]["steps"][0]["http"]["list"]["body"]
+    first, signer = people_originals(world, directory)
+    originals = iter(world["http"])
+    refusals = []
+    seen = set()
+    previous = max(datetime.fromisoformat(r["decided_at"]) for r in world["history"])
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(previous <= start < end < datetime.fromisoformat(signer["review_due_at"])
+                and same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "invalid People interval")
+        previous = end
+        last = start
+        for phase, step in zip(PEOPLE_PHASES, check["steps"], strict=True):
+            load = phase in ("initial", "reload")
+            denied = phase == "denied"
+            row = first if load else signer
+            http = step["http"]
+            requests = ("list", "detail") if load or denied else ("detail",)
+            require(http.keys() == set(requests), "missing People GET")
+            expected = dict(phase=phase, entry=trace["entry"], http=http)
+            for name in requests:
+                item = http[name]
+                cid = item["correlation"]
+                original = next(originals, None)
+                require(isinstance(original, dict) and isinstance(cid, str) and str(UUID(cid)) == cid and cid not in seen
+                        and original["correlation"] == cid and original["sha256"] == canonical(item),
+                        "replayed or altered People response")
+                seen.add(cid)
+                at = datetime.fromisoformat(original["at"])
+                require(last <= at < end + timedelta(milliseconds=1), "stale People response")
+                last = at
+                path = PEOPLE_BASE + ("/" + row["staff_id"] if name == "detail" else "")
+                etag = None
+                if denied:
+                    body = dict(type="https://example.invalid/problems/people_staff_required", title="PEOPLE_STAFF_REQUIRED",
+                                status=403, code="PEOPLE_STAFF_REQUIRED", retryable=False, correlation_id=cid,
+                                detail="此工作區只供有效人員使用。")
+                    refusals.append(dict(operation="list_people_staff" if name == "list" else "get_people_staff",
+                                         actor=OTHER_MEMBER, correlation=cid, code=body["code"]))
+                elif name == "list":
+                    body = directory
+                else:
+                    etag = f'"{row["revision"]}"'
+                    body = dict(staff=row, history=[] if load else world["history"], policy=directory["policy"],
+                                allowed_changes=[], can_review=True, effective_access=[])
+                require(same(item, dict(actor="member-a" if denied else "hr-supervisor",
+                                        actor_id=OTHER_MEMBER if denied else PEOPLE_HR, path=path, method="GET",
+                                        correlation=cid, status=403 if denied else 200, etag=etag, body=body)),
+                        "wrong People actor, version or response")
+            if denied:
+                expected.update(cleared=True, message="請洽授權人員接手。參考代碼：" + http["list"]["correlation"])
+            else:
+                if load:
+                    expected.update(navigation="navigate" if phase == "initial" else "reload")
+                expected.update(view=people_view(directory, http["detail"]["body"], phase))
+            require(same(step, expected), "wrong People selection or display")
+    # These GETs return correlated HTTP problems. They do not enter the
+    # platform command bus, so a new command-denial audit is unexpected too.
+    require(same(refusals, world["denied_reads"]), "missing or mixed People refusal")
+    require(not list(originals) and world["audits"] == [], "unexpected People HTTP or command audit")
+    return None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -1113,6 +1262,8 @@ PROBES = {
                    "analytics_cost_sources", analytics_evidence, same_revision=True),
     "S14.2": Probe("service.mjs", "service", "/admin/?as=service-agent#/support",
                    "service_case_read", service_evidence, same_revision=True, world=True),
+    "S19.1": Probe("people.mjs", "people", "/admin/?as=hr-supervisor#/admin/access",
+                   "people_qualification_read", people_evidence, same_revision=True, world=True),
 }
 
 

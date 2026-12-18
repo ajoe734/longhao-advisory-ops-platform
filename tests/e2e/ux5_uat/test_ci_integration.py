@@ -1,4 +1,5 @@
 """Exercise ci.yml's actual UX5 commands offline, without starting any listener."""
+from importlib import import_module
 import os
 import shutil
 import subprocess
@@ -259,17 +260,10 @@ case "$1" in
 esac
 """)
     python.chmod(0o755)
-    from test_analytics import IMAGES as analytics
-    from test_catalog import IMAGES as catalog
-    from test_matching import IMAGES as matching
-    from test_member import IMAGES as member
-    from test_service import IMAGES as service
-
     probe = receipt.PROBES[BROWSER_STEPS[step]]
-    states = {"matching": matching, "analytics": analytics, "audit": ("gap", "locked"),
-              "member": member, "catalog": catalog, "service": service}
+    states = ("gap", "locked") if step == "audit" else import_module(f"test_{step}").IMAGES
     result = shell(step, tmp_path, tmp_path, PROBE=probe.command, WORLD=str(int(probe.world)),
-                   STATES=" ".join(states[step]), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
+                   STATES=" ".join(states), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
                    GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
                    VERIFY_CODE=str(verifier), PIN="b" * 64)
     assert result.returncode == int((out / f"{step}.exit").read_text()) == (runner or verifier)
