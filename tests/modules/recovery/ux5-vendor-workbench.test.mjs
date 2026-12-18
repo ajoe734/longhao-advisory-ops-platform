@@ -15,7 +15,7 @@ const html = read("index.html");
 const script = read(html.match(/src="\/admin\/([^"]+)"/)[1]);
 const css = read(html.match(/href="\/admin\/([^"]+)"/)[1]);
 const prefix = "/api/v1/operations/vendor-engagements/";
-const identities = ["owner", "checker", "other"].map(key => ({
+const identities = ["owner", "checker", "other", "foreign"].map(key => ({
   key, actor_id: crypto.randomUUID(), actor_type: "human", label: key, group: "合成",
   roles: key === "checker" ? ["compliance_supervisor"] : ["contract_operator", "delivery_operator"],
   authorization: "synthetic-" + key,
@@ -101,8 +101,7 @@ test("1440 · filtered recovery queue opens S21.2 without prefetch and restores 
 });
 
 // Exercise the existing DEV-11 router, command bus, ownership checks and store.
-// The optional projection is a test double for the missing server capabilities,
-// derived from the fixture's per-person grants, never from admin role names.
+// Change synthetic inputs at the ports. The router owns the entire view.
 const bridge = spawn("python3", ["-B", "-u", "-c", String.raw`
 import json, sys
 from dataclasses import replace
@@ -127,6 +126,9 @@ with TemporaryDirectory() as tmp:
             client = TestClient(create_app(PlatformRuntime.bootstrap(config, discover_modules=False))) if mode == "shared" else h.client
             p = case.provider
             h.auth._principals["other"] = replace(case.owner, actor_id=uuid4())
+            foreign = replace(case.owner, tenant_id=uuid4())
+            h.auth._principals["foreign"] = foreign
+            case.grant(foreign, "view", "submit")
             if mode == "incomplete":
                 p.evaluate(incident=None, service_level=False)
             if mode == "review":
@@ -146,12 +148,7 @@ with TemporaryDirectory() as tmp:
             if r["method"] == "POST":
                 headers.update({"Content-Type": r["type"], "If-Match": r["etag"], "Idempotency-Key": r["key"]})
             response = client.request(r["method"], r["url"], headers=headers, content=r.get("body"))
-            data = response.json()
-            if args["project"] and response.status_code == 200 and r["url"] == h.path:
-                actor = h.auth._principals[r["actor"]]
-                data["allowed_actions"] = [a for a in ("submit","approve","begin_exit","check_exit")
-                                           if p.allowed(actor, case.uid, a)]
-            result = {"status": response.status_code, "headers": dict(response.headers), "data": data}
+            result = {"status": response.status_code, "headers": dict(response.headers), "body": response.text}
         else:
             if args.get("drift"):
                 p.source = replace(p.source, version=p.source.version+1, cost="2500.00", access_scope=("demo_export",))
@@ -160,11 +157,14 @@ with TemporaryDirectory() as tmp:
                 p.evaluate()
             if args.get("grant"):
                 case.grant(case.owner, args["grant"])
+            if args.get("checker_is_maker"):
+                h.auth._principals["checker"] = case.owner
             if args.get("other_check"):
                 case.grant(h.auth._principals["other"], "check_exit")
                 h.act(CHECK, "exiting", who="other")
             if args.get("revoke"):
-                p.grants.discard((case.owner, case.uid, args["revoke"]))
+                actor = h.auth._principals[args.get("who", "owner")]
+                p.grants.remove((actor, case.uid, args["revoke"]))
             if args.get("expire"):
                 h.auth._principals.pop("owner")
             if args.get("observe"):
@@ -195,16 +195,19 @@ async function fixture(args = {}) {
   return JSON.parse(value);
 }
 
-async function scenario(t, start = "new", project = true) {
+async function scenario(t, start = "new") {
   const id = await fixture({ start });
-  const transport = { project, after: (_request, response) => response };
+  const transport = {};
   const replies = [], posts = [];
   const app = await mount(t, async request => {
     if (request.method === "POST") posts.push(request);
     transport.before?.(request);
-    const response = await fixture({ request, project: transport.project });
-    replies.push(structuredClone(response));
-    const result = await transport.after(request, response);
+    const { body, status, headers } = await fixture({ request });
+    const response = { status, headers, data: JSON.parse(body) };
+    replies.push(response);
+    if (!transport.after) return new Response(body, { status, headers });
+    // Only fault and compatibility tests intercept the response.
+    const result = await transport.after(request, structuredClone(response));
     return Response.json(result.data, { status: result.status, headers: result.headers });
   });
   const { requests, find, button, text, click, enter } = app;
@@ -241,7 +244,7 @@ async function scenario(t, start = "new", project = true) {
 }
 
 test("shared App has no vendor route, input validated locally and a real 404 stays blocked", async t => {
-  const ui = await scenario(t, "shared", false);
+  const ui = await scenario(t, "shared");
   ui.type("../invalid");
   await ui.click("查詢供應商原案");
   await ui.alert("完整的案號");
@@ -255,33 +258,41 @@ test("shared App has no vendor route, input validated locally and a real 404 sta
   assert.equal(ui.find("#vendor-detail"), null);
 });
 
-test("unmodified DEV-11 and eligible=true grant no commands, real scope and context visible at 1440", async t => {
-  const ui = await scenario(t, "approved", false);
+test("legacy view missing allowed_actions stays read-only even when eligible=true at 1440", async t => {
+  const ui = await scenario(t, "approved");
+  ui.transport.after = (request, response) => {
+    if (request.url === prefix + ui.id) delete response.data.allowed_actions;
+    return response;
+  };
   await ui.query();
   await ui.detail("已核定");
   const { scope, target } = ui.replies[0].data;
+  assert.deepEqual(ui.replies[0].data.allowed_actions, ["begin_exit"]);
+  ui.transport.after = undefined;
   assert.equal(ui.find(".work-detail > .work-context").textContent.includes(scope.contract_version_id), true);
   assert.match(ui.find(".work-item").textContent, /fixture_analysis.*1250\.00.*demo_metrics.*demo_read/);
   assert.equal(ui.window.getComputedStyle(ui.find(".work-drawer")).display, "none");
   await ui.click("查核本版取用資格");
   await until(() => ui.text().includes("本次查核符合取用資格"));
   assert.equal(ui.requests[1].url, prefix + ui.id + "/eligible?revision=" + target.revision + "&digest=" + target.digest);
+  assert.deepEqual(ui.replies[1].data, { eligible: true });
   assert.match(ui.text(), /伺服器未提供逐案操作權限/);
   assert.equal(ui.find(".work-actions button"), null);
   assert.equal(ui.posts.length, 0);
 });
 
-test("no approval from read access, role, or missing/empty grants", async t => {
-  const ui = await scenario(t, "review", false);
+test("revoking approval for this case removes the command despite unchanged role and read access", async t => {
+  const ui = await scenario(t, "review");
   await ui.switchTo("checker");
   await ui.query();
   await ui.detail("待異人核定");
-  assert.equal(ui.button("核定本版方案"), undefined);
-  ui.transport.project = true;
-  ui.transport.after = (_, r) => { r.data.allowed_actions = []; return r; };
+  assert.deepEqual(ui.replies[0].data.allowed_actions, ["approve"]);
+  assert.ok(ui.button("核定本版方案"));
+  await fixture({ revoke: "approve", who: "checker" });
   await ui.query();
   await until(() => ui.text().includes("目前沒有符合條件的操作"));
-  assert.equal(ui.button("核定本版方案"), undefined);
+  assert.deepEqual(ui.replies[1].data, { ...ui.replies[0].data, allowed_actions: [] });
+  assert.ok(!ui.button("核定本版方案"));
   assert.equal(ui.posts.length, 0);
 });
 
@@ -402,7 +413,7 @@ test("first 503 offers a GET-only retry, invalid ETag never enables commands", a
   assert.deepEqual(ui.requests.map(r => r.method), ["GET", "GET", "GET"]);
 });
 
-test("401 on reload and 403 on new actor purge the entire case, no preloaded proof", async t => {
+test("401 on reload, 403 on new actor and cross-tenant 404 hide the entire case and proof", async t => {
   const ui = await scenario(t, "exited");
   await ui.query();
   await ui.detail("退出完成");
@@ -417,6 +428,13 @@ test("401 on reload and 403 on new actor purge the entire case, no preloaded pro
   await ui.query();
   await ui.alert("無權");
   assert.equal(ui.replies.at(-1).status, 403);
+  assert.equal(ui.find("#vendor-detail"), null);
+  await ui.switchTo("foreign");
+  await ui.query();
+  await ui.alert("查無原案");
+  assert.equal(ui.replies.at(-1).status, 404);
+  assert.equal(ui.replies.at(-1).data.code, "VENDOR_NOT_FOUND");
+  assert.ok(!ui.text().includes(proof) && !ui.text().includes(ui.id));
   assert.equal(ui.find("#vendor-detail"), null);
   assert.equal(ui.posts.length, 0);
 });
@@ -447,15 +465,27 @@ test("403 during check hides evidence even with an earlier explicit grant", asyn
   assert.deepEqual(await fixture(), { version: 3, events: 3, audits: 4, lookups: [], receipts: 3, external: [] });
 });
 
-test("server rejects same-maker approval even if a broad approval grant was projected", async t => {
+test("maker cannot approve, including when the authenticated principal changes after a checker read", async t => {
   const ui = await scenario(t, "review");
   await fixture({ grant: "approve" });
   await ui.query();
+  await ui.detail("待異人核定");
+  assert.deepEqual(ui.replies[0].data.allowed_actions, []);
+  assert.ok(!ui.button("核定本版方案"));
+  assert.equal(ui.posts.length, 0);
+  await ui.switchTo("checker");
+  await ui.query();
+  await ui.detail("待異人核定");
+  assert.deepEqual(ui.replies[1].data.allowed_actions, ["approve"]);
+  // The synthetic authenticator now resolves the next request to the maker.
+  await fixture({ checker_is_maker: true });
   await ui.click("核定本版方案");
   await ui.alert("須由不同人員");
   assert.equal(ui.replies.at(-1).status, 403);
+  assert.equal(ui.replies.at(-1).data.code, "VENDOR_INDEPENDENT_APPROVAL_REQUIRED");
+  assert.deepEqual(ui.writes(), [["checker", '"1"', { action: "approve", ...ui.replies[0].data.target }]]);
   assert.equal(ui.find("#vendor-detail"), null);
-  assert.equal((await fixture()).events, 1);
+  assert.deepEqual(await fixture(), { version: 1, events: 1, audits: 2, lookups: [], receipts: 1, external: [] });
 });
 
 test("412 on changed source at unchanged v0 compares digests, reload failure never retries POST", async t => {
@@ -469,7 +499,7 @@ test("412 on changed source at unchanged v0 compares digests, reload failure nev
   await ui.alert("服務暫時無法使用");
   assert.equal(ui.replies[1].status, 412);
   assert.equal(ui.posts.length, 1);
-  ui.transport.after = (_, r) => r;
+  ui.transport.after = undefined;
   await ui.click("重新載入");
   await ui.click("比較差異");
   await until(() => ui.button("確認目前版本"));
@@ -528,7 +558,7 @@ test("lost exit receipt survives navigation, exact replay cannot repeat a lookup
     await ui.detail("退出結果待核對");
     assert.ok(ui.text().includes(key));
   }
-  ui.transport.after = (_, r) => r;
+  ui.transport.after = undefined;
   await ui.click("以原鍵核對操作回執");
   await ui.detail("退出完成");
   assert.equal(ui.posts.length, 7);
@@ -549,7 +579,7 @@ test("unchanged read cannot unlock an unknown request, replay rechecks revoked g
   await ui.detail("退出查證中 · v3");
   assert.equal(ui.button("以原鍵核對操作回執"), undefined);
   assert.equal(ui.button("查證未完成項目"), undefined);
-  ui.transport.after = (_, r) => r;
+  ui.transport.after = undefined;
   await ui.click("查詢原筆");
   await ui.detail("退出查證中 · v4");
   const snapshot = await fixture({ revoke: "check_exit" });
@@ -571,14 +601,14 @@ test("confirmed receipt with failed subsequent read only retries GET", async t =
   await ui.alert("服務暫時無法使用");
   assert.match(ui.text(), /已收到回執/);
   assert.equal(ui.find("[data-state=unknown]"), null);
-  ui.transport.after = (_, r) => r;
+  ui.transport.after = undefined;
   await ui.click("重新載入");
   await ui.detail("待異人核定 · v1");
   assert.deepEqual(ui.requests.map(r => r.method), ["GET", "POST", "GET", "GET"]);
 });
 
 test("tampered terminal views never display completion without verified data and revocation per revision", async t => {
-  const ui = await scenario(t, "exited", false);
+  const ui = await scenario(t, "exited");
   for (const corrupt of [
     v => { v.obligations.pop(); },
     v => { v.obligations[1].evidence_id = null; },
@@ -597,7 +627,7 @@ test("tampered terminal views never display completion without verified data and
     await ui.alert("退出證明不完整");
     assert.doesNotMatch(ui.text(), /退出完成/);
   }
-  ui.transport.after = (_, r) => r;
+  ui.transport.after = undefined;
   await ui.query();
   await ui.detail("退出完成");
   assert.equal(ui.posts.length, 0);
