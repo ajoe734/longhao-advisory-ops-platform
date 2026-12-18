@@ -14,7 +14,8 @@ import pytest
 
 import receipt
 import run
-from test_receipt import png, validate, write_json
+from test_audit import artifacts as audit_artifacts, observations as audit_observations
+from test_receipt import png, sample as workbench, validate, write_json
 
 
 SCREEN = "S21.4"
@@ -327,3 +328,28 @@ def test_analytics_dispatch_and_recheck(tmp_path, monkeypatch, analytics_observa
         assert invoke([*verify, "--require-full"]).returncode == 2
         (folder / "analytics-denied-1600.png").unlink()
         assert invoke(verify).returncode == 2
+
+
+def test_all_probes_still_block_full_acceptance(tmp_path, analytics_observations, audit_observations):
+    context, rows, analytics = analytics_observations
+    _, _, audit, world = audit_observations
+    selected = list(rows)
+    binding = dict(context, selected=selected)
+    _, _, codes = workbench(tmp_path)
+    for path in tmp_path.glob("*.json"):
+        write_json(path, dict(receipt.decode(path.read_bytes()), binding=binding))
+    audit_artifacts(tmp_path, dict(audit, binding=binding), dict(world, binding=binding))
+    artifacts(tmp_path, dict(analytics, binding=binding))
+    codes.update(audit=0, analytics=0)
+    report = receipt.report(tmp_path, binding, rows, selected, codes)
+    assert report["totals"] == dict(PASS=3, FAIL=0, BLOCKED=352, NOT_RUN=0)
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    assert validate(tmp_path, binding, rows, selected, report)["exit_code"] == 2
+    for probe in receipt.probes(selected):
+        incomplete = dict(codes)
+        del incomplete[probe.command]
+        with pytest.raises(ValueError, match="missing or failed command"):
+            receipt.report(tmp_path, binding, rows, selected, incomplete)
+    write_json(tmp_path / "analytics.json", analytics)
+    with pytest.raises(ValueError, match="mixed browser run"):
+        receipt.report(tmp_path, binding, rows, selected, codes)
