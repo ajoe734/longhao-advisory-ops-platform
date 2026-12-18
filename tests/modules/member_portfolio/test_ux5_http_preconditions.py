@@ -102,7 +102,8 @@ def test_workspace_requires_one_strong_if_match(scenario, operation, history):
     assert saved[receipt_key].result.event_ids == (event.event_id,)
 
     reject((tag, tag), 422, "ETAG_INVALID")
-    reject((tag,), 404, "MEMBER_WORKSPACE_NOT_FOUND", other_tenant=True)
+    # The other tenant has no company approval, even with the original actor and key.
+    reject((tag,), 403, "COMPANY_CAPABILITY_NOT_APPROVED", other_tenant=True)
     reject((tag,), 412, "STALE_AGGREGATE_VERSION", request_key=str(uuid4()))
     reject((view.etag,), 409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
     replay = post(tag)
