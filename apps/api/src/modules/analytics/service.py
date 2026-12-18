@@ -232,17 +232,16 @@ class AnalyticsService:
     @staticmethod
     def _read(facts, principal, definition, period):
         data = facts.metric(str(principal.tenant_id), definition.id, period, principal)
-        rows, conflict = unique(tuple(row for row in data.samples if period.contains(row.at)), lambda row: row.id)
-        gaps = data.gaps
+        scoped = tuple(row for row in data.samples if period.contains(row.at))
+        rows, conflict = unique(scoped, lambda row: row.id)
+        # Check every in-period version before suppressing an incomplete cohort.
+        issues = []
         if conflict:
-            gaps += ("同一來源識別碼有不同樣本，待核對。",)
-            rows = []
-        invalid_evidence = any(not _valid_sample_evidence(row, period) for row in rows)
-        missing_group = definition.grouped and any(not row.group for row in rows)
-        if invalid_evidence:
-            gaps += (SOURCE_EVIDENCE_GAP,)
-        if missing_group:
-            gaps += ("來源、方案、版本或成熟分層欄位不完整。",)
-        if invalid_evidence or missing_group:
-            rows = []
-        return data, rows, tuple(dict.fromkeys(gaps))
+            issues.append("同一來源識別碼有不同樣本，待核對。")
+        if any(not _valid_sample_evidence(row, period) for row in scoped):
+            issues.append(SOURCE_EVIDENCE_GAP)
+        if definition.grouped and any(not row.group for row in scoped):
+            issues.append("來源、方案、版本或成熟分層欄位不完整。")
+        if issues:
+            return data, [], tuple(dict.fromkeys((*data.gaps, *issues)))
+        return data, rows, data.gaps

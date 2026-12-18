@@ -14,7 +14,6 @@ from longhao_platform import http as platform_http
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
 from longhao_platform.synthetic_world import existing_world
-from longhao_platform.types import PlatformError
 from modules.analytics.domain import Dataset, Evidence, Period, Sample
 from modules.analytics.mock_facts import VERSION, MockFacts
 from modules.analytics.service import AnalyticsService
@@ -118,10 +117,9 @@ def test_minimal_counterexample_post_cutoff_evidence_rejected_in_service_and_htt
     validate_contract("AnalyticsOverview", svc_overview)
     validate_contract("AnalyticsRecordResult", svc_detail)
     assert svc_overview["period"] == svc_detail["period"] == PERIOD.view()
-    assert_unavailable_summary_and_drill(svc_metric, svc_detail)
-
     _, _, _, client = make_http_app(monkeypatch, overrides)
     _, http_metric, http_detail = read_overview_and_records(client, "finance-operator", "automatic_reconciliation_rate")
+    assert (http_metric, http_detail) == (svc_metric, svc_detail)
     assert_unavailable_summary_and_drill(http_metric, http_detail)
 
 
@@ -142,6 +140,25 @@ def test_empty_or_partially_post_cutoff_evidence_rejected(monkeypatch, evidence)
     _, _, _, client = make_http_app(monkeypatch, overrides)
     _, metric, detail = read_overview_and_records(client, "finance-operator", "automatic_reconciliation_rate")
     assert_unavailable_summary_and_drill(metric, detail)
+
+
+def test_conflicting_replay_preserves_cutoff_gap_until_correction(monkeypatch):
+    key = "automatic_reconciliation_rate"
+    ref = Evidence("MOCK", "settlement_import", "import-1", CUTOFF, VERSION)
+    original = Sample("recon-1", CUTOFF, Decimal(1), Decimal(1), (ref,))
+    late = replace(original, evidence=(replace(ref, at=LATER),))
+    _, _, facts, client = make_http_app(monkeypatch, {})
+
+    for pair in ((original, late), (late, original)):
+        facts.overrides[key] = Dataset(VERSION, pair)
+        _, metric, detail = read_overview_and_records(client, "finance-operator", key)
+        assert_unavailable_summary_and_drill(metric, detail, ["同一來源識別碼有不同樣本，待核對。", GAP])
+
+    facts.overrides[key] = Dataset(VERSION, (original, original))
+    _, metric, detail = read_overview_and_records(client, "finance-operator", key)
+    assert (metric["state"], metric["numerator"], metric["denominator"], metric["gaps"]) == ("complete", "1", "1", [])
+    assert detail["total"] == 1
+    assert detail["records"][0]["sources"] == [ref.view(FINANCE.roles)]
 
 
 @pytest.mark.parametrize(
@@ -301,6 +318,14 @@ def test_grouped_metric_mixed_samples_withholds_all_groups_blocks_stale_drill_an
     assert s04_detail["total"] == 1
     assert s04_detail["records"][0]["sources"][0]["at"] == "2026-11-20T00:00:00Z"
 
+    facts.overrides["same_source_upgrade_rate"] = overrides["same_source_upgrade_rate"]
+    _, advanced, advanced_detail = read_overview_and_records(
+        client, "sales-supervisor", "same_source_upgrade_rate", as_of="2026-12-12T10:20:00.000001Z",
+    )
+    assert advanced == recovered
+    assert advanced_detail["total"] == 3
+    assert advanced_detail["records"][-1]["sources"][0]["at"] == "2026-12-12T10:20:00.000001Z"
+
 
 def test_role_tenant_isolation_and_zero_business_writes_via_http(monkeypatch):
     recon_late = Sample(
@@ -329,7 +354,7 @@ def test_role_tenant_isolation_and_zero_business_writes_via_http(monkeypatch):
             "Bearer synthetic-other-finance": replace(FINANCE, tenant_id=uuid4()),
         }
 
-    runtime, world, _, client = make_http_app(monkeypatch, overrides, authenticator=OtherTenantAuth())
+    runtime, world, facts, client = make_http_app(monkeypatch, overrides, authenticator=OtherTenantAuth())
     before_audits = runtime.store.audits()
     before_outbox = runtime.store.outbox()
     before_m14 = world.modules["M14"].repository.read(lambda state: deepcopy(state))
@@ -355,6 +380,9 @@ def test_role_tenant_isolation_and_zero_business_writes_via_http(monkeypatch):
     # Customer actor and forged X-Tenant-Id header are rejected.
     assert client.get(PATH + "/metrics", params=query, headers=auth("member-a")).status_code == 403
     assert client.get(PATH + "/metrics", params=query, headers={**auth("finance-operator"), "X-Tenant-Id": str(uuid4())}).status_code == 400
+    assert client.get(
+        PATH + "/metrics", params={**query, "as_of": "2026-12-12T10:20:00"}, headers=auth("finance-operator"),
+    ).status_code == 422
 
     # Foreign tenant finance principal cannot see primary tenant samples or source-evidence gaps.
     foreign_headers = {"Authorization": "Bearer synthetic-other-finance"}
@@ -370,14 +398,14 @@ def test_role_tenant_isolation_and_zero_business_writes_via_http(monkeypatch):
     assert foreign_records.json()["records"] == []
     assert foreign_records.json()["gaps"] == ["目前租戶未啟用合成對帳場景。"]
 
+    _, metric, detail = read_overview_and_records(client, "finance-operator", "automatic_reconciliation_rate")
+    assert_unavailable_summary_and_drill(metric, detail)
+    facts.overrides.clear()
+    _, metric, detail = read_overview_and_records(client, "finance-operator", "automatic_reconciliation_rate")
+    assert metric["state"] == "complete" and detail["total"] == 3
+
     # Read paths (valid, gap-blocked, 403, 400, cross-tenant) must produce zero business/audit/outbox writes.
     assert runtime.store.audits() == before_audits
     assert runtime.store.outbox() == before_outbox
     assert world.modules["M14"].repository.read(lambda state: state) == before_m14
     assert world.modules["M10"].repository.read(lambda state: state) == before_m10
-
-    # Sanity check that service constant matches test constant once patched.
-    from modules.analytics import service as analytics_service
-    assert getattr(analytics_service, "SOURCE_EVIDENCE_GAP", None) == GAP
-    with pytest.raises(PlatformError):
-        Period.parse(QUERY["period_start"], QUERY["period_end"], "2026-12-12T10:20:00", CUTOFF)
