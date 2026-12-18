@@ -5,7 +5,7 @@ from datetime import datetime
 import inspect
 import json
 from time import perf_counter
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 
 from .domain import ActorContext, DomainError, UnauthorizedError, ValidationError, new_id, wire_time
 from .service import ServiceCaseService, ServiceResponse
@@ -19,6 +19,24 @@ class ApiResponse:
     headers: dict[str, str] = field(default_factory=dict)
 
 
+class _InvalidJSON(DomainError):
+    status = 400
+    code = "invalid_json"
+
+
+def _reject_constant(_value: str) -> NoReturn:
+    # Python's decoder accepts NaN and +/-Infinity outside the JSON grammar.
+    raise ValueError("invalid JSON constant")
+
+
+def _decode_json(raw_body: bytes) -> object:
+    try:
+        return json.loads(raw_body, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise _InvalidJSON("request body must be valid JSON") from exc
+
+
+_UNSET = object()
 _IDEMPOTENT_OPERATIONS = {
     "create_service_case",
     "record_service_fulfillment",
@@ -46,13 +64,12 @@ class M13Controller:
         operation_id: str,
         context: ActorContext | None,
         *,
-        body: dict[str, Any] | None = None,
+        body: object = _UNSET,
         path: dict[str, str] | None = None,
         query: dict[str, Any] | None = None,
         headers: dict[str, str] | None = None,
         raw_body: bytes = b"",
     ) -> ApiResponse:
-        body = body or {}
         path = path or {}
         query = query or {}
         headers = {key.lower(): value for key, value in (headers or {}).items()}
@@ -64,6 +81,14 @@ class M13Controller:
         try:
             if context is None:
                 raise UnauthorizedError("no authenticated principal was supplied")
+            # The router supplies the original bytes. Direct callers can supply
+            # a decoded object, including {}, but explicit null is never omission.
+            if operation_id not in _JSON_OPERATIONS:
+                body = {}
+            elif body is _UNSET:
+                body = _decode_json(raw_body)
+            if not isinstance(body, dict):
+                raise ValidationError("request body must be an object")
             response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id, raw_body)
             if response.etag:
                 response_headers["ETag"] = response.etag
@@ -246,6 +271,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/webhooks/service-response-receipts", "receive_service_response_receipt"),
     ("POST", "/service-response-drafts/{draft_id}/approval", "approve_service_response_draft"),
 )
+_JSON_OPERATIONS = frozenset(operation for method, _, operation in ROUTES if method == "POST")
 
 
 def create_fastapi_router(
@@ -275,16 +301,9 @@ def create_fastapi_router(
             context = context_resolver(request)
             if inspect.isawaitable(context):
                 context = await context
-            raw_body = b""
-            request_body: dict[str, Any] = {}
-            if method not in {"GET", "HEAD"}:
-                try:
-                    raw_body = await request.body()
-                    request_body = json.loads(raw_body) if raw_body else {}
-                except Exception:  # FastAPI/Starlette raises different decode errors by version.
-                    request_body = {}
+            raw_body = await request.body() if context is not None and method == "POST" else b""
             result = controller.handle(
-                operation_id, context, body=request_body, path=dict(request.path_params),
+                operation_id, context, path=dict(request.path_params),
                 query=dict(request.query_params), headers=dict(request.headers), raw_body=raw_body,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
