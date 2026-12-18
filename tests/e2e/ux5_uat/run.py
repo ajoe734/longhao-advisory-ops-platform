@@ -366,6 +366,93 @@ class CatalogWorld:
                                                       at=a.recorded_at.isoformat()) for a in audits])
 
 
+async def observe_http(app, scope, receive, send, actor, observations, *, service=False):
+    """Bind browser JSON to the actual ASGI exchange without keeping authorization headers."""
+    from datetime import UTC, datetime
+    from starlette.datastructures import Headers
+
+    query = scope["query_string"].decode("ascii")
+    record = dict(actor=actor[0], actor_id=actor[1], method=scope["method"],
+                  path=scope["path"] + ("?" + query if query else ""))
+    body = bytearray()
+
+    async def observe(message):
+        if message["type"] == "http.response.start":
+            headers = Headers(raw=message["headers"])
+            record.update(status=message["status"], correlation=headers["x-correlation-id"], etag=headers.get("etag"))
+            if service:
+                record["block"] = headers.get("x-service-closure-block")
+        if message["type"] == "http.response.body":
+            body.extend(message["body"])
+            if not message.get("more_body"):
+                record["body"] = receipt.decode(bytes(body))
+                checksum = receipt.service_digest(record) if service else receipt.canonical(record)
+                observations.append(dict(at=datetime.now(UTC).isoformat(), correlation=record["correlation"],
+                                         sha256=checksum))
+        await send(message)
+
+    await app(scope, receive, observe)
+
+
+class PeopleWorld:
+    """Read the existing synthetic signer projection. No extra People setup commands."""
+
+    def __init__(self, app):
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+
+        self.app = app
+        self.state = app.state
+        runtime = self.state.runtime
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and existing_world(runtime).tenant_id == receipt.TENANT, "synthetic People fixture required")
+        self.store = runtime.store
+        self.repository = runtime.people.repository
+        self.actors = {p.authorization: (p.key, str(p.id)) for p in
+                       (PERSONAS_BY_KEY["hr-supervisor"], PERSONAS_BY_KEY["member-a"])}
+        projection = self.repository.read(receipt.TENANT)
+        self.history = [change.project() for change in projection.changes.values()]
+        self.directory = sorted(actor for tenant, actor in runtime.people.identities if tenant == receipt.TENANT)
+        self.before = None
+        self.http = []
+        self.writes = 0
+
+    def snapshot(self):
+        # The SQLite command ledger is independent of the platform command bus.
+        with self.repository._connect() as db:
+            commands, = db.execute("SELECT COUNT(*) FROM people_command").fetchone()
+            projection = db.execute("SELECT tenant, payload FROM staff_work_projection ORDER BY tenant").fetchall()
+        return dict(people_commands=commands, projection=receipt.canonical(projection),
+                    platform_commands=len(self.store._receipts), outbox=len(self.store.outbox()))
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        # In --all the preceding probes legitimately issue commands. Start at
+        # the first People GET, after fixture preparation and those interactions.
+        if scope["path"].startswith("/api/v1/people/"):
+            if self.before is None:
+                self.before = self.snapshot()
+                self.audit_start = len(self.store.audits())
+            actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
+            if scope["method"] == "GET":
+                return await observe_http(self.app, scope, receive, send, actor, self.http)
+        if self.before is not None and scope["method"] != "GET":
+            self.writes += 1
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        if self.before is None:
+            return dict(binding=binding, http=[])
+        audits = self.store.audits()[self.audit_start:]
+        return dict(binding=binding, directory=self.directory, history=self.history, http=self.http,
+                    before=self.before, after=self.snapshot(), writes=self.writes,
+                    audits=[dict(tenant=str(a.tenant_id), actor=str(a.actor_id), action=a.action,
+                                 outcome=a.outcome, correlation=str(a.correlation_id)) for a in audits])
+
+
 class ServiceWorld:
     """Observe the real M13 HTTP boundary without replacing requests or responses."""
 
@@ -402,7 +489,6 @@ class ServiceWorld:
         self.http = []
 
     async def __call__(self, scope, receive, send):
-        from datetime import UTC, datetime
         from starlette.datastructures import Headers
 
         if scope["type"] != "http" or not scope["path"].startswith("/api/v1/service-cases"):
@@ -416,25 +502,7 @@ class ServiceWorld:
         # Start the service interval with the first direct App request.
         if self.before is None:
             self.before = self.repository.snapshot()
-        query = scope["query_string"].decode("ascii")
-        record = dict(actor=actor[0], actor_id=actor[1], method=scope["method"],
-                      path=scope["path"] + ("?" + query if query else ""))
-        body = bytearray()
-
-        async def observe(message):
-            if message["type"] == "http.response.start":
-                headers = Headers(raw=message["headers"])
-                record.update(status=message["status"], correlation=headers["x-correlation-id"],
-                              etag=headers.get("etag"), block=headers.get("x-service-closure-block"))
-            if message["type"] == "http.response.body":
-                body.extend(message["body"])
-                if not message.get("more_body"):
-                    record["body"] = receipt.decode(bytes(body))
-                    self.http.append(dict(at=datetime.now(UTC).isoformat(), correlation=record["correlation"],
-                                          sha256=receipt.service_digest(record)))
-            await send(message)
-
-        await self.app(scope, receive, observe)
+        await observe_http(self.app, scope, receive, send, actor, self.http, service=True)
 
     @staticmethod
     def facts(state):
@@ -490,6 +558,8 @@ def build_worlds(directory):
         worlds["matching"] = matching
     if "service" in names:
         app = worlds["service"]
+    if "people" in names:
+        app = worlds["people"] = PeopleWorld(app)
     receipt.require(worlds.keys() == names, "missing probe fixture")
     return app, worlds
 
