@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { StatePanel } from "../../shell/states";
 import { PrivacyRequestsWorkbench } from "./PrivacyRequestsWorkbench";
+import { SecurityIncidentWorkbench } from "./SecurityIncidentWorkbench";
 import { VendorGovernanceWorkbench } from "./VendorGovernanceWorkbench";
 import { kinds, states } from "./api";
 import type { CaseDetail, Kind, Reason, RecoveryProblem, State, Summary, Versioned } from "./api";
@@ -12,6 +13,8 @@ import "./styles.css";
 
 const countStates = ["waiting", "unknown", "failed", "succeeded"] as const;
 const missing = "未取得";
+const modes = { privacy: "個資請求", incident: "資安事件", vendor: "供應商風險與合約" };
+type Mode = keyof typeof modes;
 
 function queuePosition(list: HTMLDivElement) {
   return { left: list.scrollLeft, top: list.scrollTop, x: window.scrollX, y: window.scrollY };
@@ -38,15 +41,14 @@ export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; r
 function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: string[]; fetcher: typeof fetch }) {
   const { api } = session;
   const available = kinds.filter((source) => readRoles[source].some((role) => roles.includes(role)));
-  const [mode, setMode] = useState<"privacy" | "vendor" | null>(null);
-  const privacyOpener = useRef<HTMLButtonElement>(null);
-  const vendorOpener = useRef<HTMLButtonElement>(null);
+  const [mode, setMode] = useState<Mode | null>(null);
+  const openers = useRef<Partial<Record<Mode, HTMLButtonElement | null>>>({});
   const restoreOpener = useRef<typeof mode>(null);
   useLayoutEffect(() => {
     if (!mode && restoreOpener.current) {
-      const opener = restoreOpener.current === "privacy" ? privacyOpener : vendorOpener;
+      const opener = openers.current[restoreOpener.current];
       restoreOpener.current = null;
-      opener.current?.focus();
+      opener?.focus();
     }
   }, [mode]);
   const [kind, setKind] = useState<Kind | "">("");
@@ -143,7 +145,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
     button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [selected, data.kind]);
 
-  function open(next: "privacy" | "vendor") {
+  function open(next: Mode) {
     returnId.current = null;
     refreshFocus.current = null;
     setSelected(null);
@@ -154,6 +156,7 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
     setMode(null);
   }
   if (mode === "privacy") return <PrivacyRequestsWorkbench fetcher={fetcher} roles={roles} onBack={back} />;
+  if (mode === "incident") return <SecurityIncidentWorkbench fetcher={fetcher} onBack={back} />;
   if (mode === "vendor") return <VendorGovernanceWorkbench fetcher={fetcher} onBack={back} />;
   const page = data.kind === "ready" ? data.value : null;
   return <div className="provider-recovery">
@@ -162,8 +165,9 @@ function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: s
       <p>依原筆簽章、投遞及退款追蹤供應商結果與待辦。</p>
       <div role="group" aria-label="切換工作頁"
         style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", marginTop: "var(--space-3)" }}>
-        <button type="button" className="worklist-reload" ref={privacyOpener} onClick={() => open("privacy")}>個資請求</button>
-        <button type="button" className="worklist-reload" ref={vendorOpener} onClick={() => open("vendor")}>供應商風險與合約</button>
+        {(Object.keys(modes) as Mode[]).map(key =>
+          <button type="button" className="worklist-reload" key={key} ref={node => { openers.current[key] = node; }}
+            onClick={() => open(key)}>{modes[key]}</button>)}
       </div>
     </header>
     {page && <dl className="recovery-counts" aria-label="篩選結果統計">
