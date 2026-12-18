@@ -16,7 +16,7 @@ from test_runner import browser_pair
 CI = yaml.load((receipt.ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
 SUITE = "tests/e2e/ux5_uat"
 JOB = CI["jobs"].get("ux5-uat", {})
-BROWSER_STEPS = {"audit": "S20.1", "analytics": "S21.4"}
+BROWSER_STEPS = {p.command: screen for screen, p in receipt.PROBES.items() if screen != receipt.SCREEN}
 STEPS = {step["id"]: step for step in JOB.get("steps", []) if "id" in step}
 
 
@@ -239,7 +239,9 @@ case "$1" in
   */run.py)
     mkdir "$2"
     touch "$2/receipt.json"
-    if [[ "$4" == "S20.1" ]]; then
+    if [[ "$4" == "S03.1" ]]; then
+      touch "$2"/{matching.json,matching-world.json} "$2"/matching-{result,reasons,reload,denied,failure}-{1280,1440,1600}.png
+    elif [[ "$4" == "S20.1" ]]; then
       touch "$2"/{audit.json,audit-world.json,audit-gap-1280.png,audit-locked-1600.png,audit-failure-1440.png}
     else
       touch "$2"/analytics.json "$2"/analytics-{gap,summary,drill,restricted,denied,failure}-{1280,1440,1600}.png
