@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 import inspect
@@ -36,6 +37,22 @@ def _decode_json(raw_body: bytes) -> object:
         raise _InvalidJSON("request body must be valid JSON") from exc
 
 
+def _request_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    # Starlette Headers.items() preserves every field, including identical repeats.
+    fields: dict[str, str] = {}
+    keys: list[str] = []
+    for name, value in headers.items():
+        name = name.lower()
+        if name == "idempotency-key":
+            keys.append(value)
+        else:
+            fields.setdefault(name, value)
+    # No unique key: use the existing missing-key path. Both command and webhook
+    # validators reject it in their original order, before any receipt lookup.
+    fields["idempotency-key"] = keys[0] if len(keys) == 1 else ""
+    return fields
+
+
 _UNSET = object()
 _IDEMPOTENT_OPERATIONS = {
     "create_service_case",
@@ -67,12 +84,12 @@ class M13Controller:
         body: object = _UNSET,
         path: dict[str, str] | None = None,
         query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
         raw_body: bytes = b"",
     ) -> ApiResponse:
         path = path or {}
         query = query or {}
-        headers = {key.lower(): value for key, value in (headers or {}).items()}
+        headers = _request_headers(headers or {})
         correlation_id = headers.get("x-correlation-id") or new_id()
         response_headers = {"X-Correlation-Id": correlation_id}
         if operation_id == "get_service_costs":
@@ -145,7 +162,7 @@ class M13Controller:
             return self.service.get_service_costs(
                 context, path.get("case_id", ""), revision=query.get("revision"), correlation_id=correlation_id,
             )
-        key = headers.get("idempotency-key", "")
+        key = headers["idempotency-key"]
         version = self._if_match(headers.get("if-match"))
         if operation_id == "create_service_case":
             return self.service.create_service_case(context, body, idempotency_key=key, correlation_id=correlation_id)
@@ -304,7 +321,7 @@ def create_fastapi_router(
             raw_body = await request.body() if context is not None and method == "POST" else b""
             result = controller.handle(
                 operation_id, context, path=dict(request.path_params),
-                query=dict(request.query_params), headers=dict(request.headers), raw_body=raw_body,
+                query=dict(request.query_params), headers=request.headers, raw_body=raw_body,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 
