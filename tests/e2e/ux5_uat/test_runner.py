@@ -163,7 +163,8 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     observed = []
     active = list(receipt.PROBES.values())
     names = {p.command for p in active if p.world}
-    assert "people" in names and "analytics" not in names
+    assert {"people", "delivery"} <= names and "analytics" not in names
+    assert active[-1].command == "delivery"
 
     @contextmanager
     def fixture(root, env, commands):
@@ -180,7 +181,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
         assert args == ["node", receipt.HERE / probe.script, "offline", output]
         assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
         observed.append(probe.command)
-        return subprocess.CompletedProcess(args, int(probe.command in ("matching", "service", "people")))
+        return subprocess.CompletedProcess(args, int(probe.command in ("matching", "service", "people", "delivery")))
 
     monkeypatch.setattr(run, "prepare", lambda *args: None)
     monkeypatch.setattr(run, "fixture", fixture)
@@ -189,7 +190,7 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     run.capture(repo, output, context, commands)
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
-    assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, "matching": 1, "service": 1, "people": 1}
+    assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, "matching": 1, "service": 1, "people": 1, "delivery": 1}
     for name in names:
         assert (output / f"{name}-world.json").read_text() == name
 
@@ -258,7 +259,7 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
     # A real assertion failure must outrank the unmapped rows even with --all.
-    for name in ("service", "people"):
+    for name in ("service", "people", "delivery"):
         failed = json.loads(json.dumps(traces[name]))
         failed["result"] = "FAIL"
         failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")

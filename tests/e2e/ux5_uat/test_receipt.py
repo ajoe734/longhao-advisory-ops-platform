@@ -197,6 +197,7 @@ def test_registry_and_negative_mode(monkeypatch):
     rows = receipt.ledger(receipt.sources())
     assert rows["S02.1"]["owner"] == "UX5-CATALOG"
     assert rows["S03.1"]["owner"] == "UX5-MATCH"
+    assert rows["S08.1"]["owner"] == "UX5-DELIVERY"
     assert rows["S09.1"]["owner"] == "UX5-MEMBER"
     assert rows["S14.2"]["owner"] == "UX5-SERVICE"
     assert rows["S19.1"]["owner"] == "UX5-PEOPLE"
@@ -208,7 +209,9 @@ def test_registry_and_negative_mode(monkeypatch):
         assert probe.test_id == f"{probe.command}.mjs::{probe.command if key != receipt.SCREEN else 'workbench'}"
         assert (receipt.HERE / probe.script).is_file()
     assert receipt.probes(["S19.1"])[0].test_id == "people.mjs::people"
-    unmapped = ["S19.2", "S19.3", "UC-19-A", "S14.1", "S14.3", "UC-14-A", "S02.2", "UC-02-A", "S09.2", "UC-09-A", "S03.2", "UC-03-A",
+    assert receipt.probes(["S08.1"])[0].test_id == "delivery.mjs::delivery"
+    unmapped = ["S08.2", "UC-08-A", "UC-08-B", "UC-08-C", "UC-08-D", "E2E-02", "E2E-07",
+                "S19.2", "S19.3", "UC-19-A", "S14.1", "S14.3", "UC-14-A", "S02.2", "UC-02-A", "S09.2", "UC-09-A", "S03.2", "UC-03-A",
                 "UX5-UC-20-A-N01", "S20.2", "UC-21-H"]
     assert receipt.probes(receipt.select(rows, unmapped)) == []
     head = receipt.git("rev-parse", "HEAD").decode().strip()

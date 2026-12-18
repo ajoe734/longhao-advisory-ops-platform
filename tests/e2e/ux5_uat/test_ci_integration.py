@@ -272,6 +272,7 @@ esac
     if not runner:
         assert calls[1] == calls[0].replace("/run.py", "/receipt.py") + " --receipt-sha256 " + "b" * 64
     assert f"--case {BROWSER_STEPS[step]} --channel chrome" in calls[0]
+    assert f"--product-sha {'a' * 40} --tool-sha {'a' * 40} --run-id ci-123-1-{step}" in calls[0]
     expected = {out / f"{step}.exit", out / f"{step}.log", *(out / step).iterdir()}
     (out / step / "network.json").touch()
     (out / step / "raw-headers.log").touch()
