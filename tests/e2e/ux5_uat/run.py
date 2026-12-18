@@ -309,14 +309,82 @@ class MemberWorld:
                     before=self.before, after=self.snapshot())
 
 
+class CatalogWorld:
+    """Keep the repository used by M05 registration. Only signed intake creates records."""
+
+    def __init__(self, app, repository):
+        from fastapi.testclient import TestClient
+        from qa.test_ux_v4_catalog import catalog_snapshot, ingest
+        from uuid import uuid4
+
+        config = app.state.runtime.config
+        receipt.require(config.environment == "test" and config.synthetic_providers and repository.is_fake,
+                        "synthetic catalog required")
+        self.repository = repository
+        with TestClient(app) as client:
+            # Different model, source, disclosure and client versions expose stale selections.
+            for version, name in ((4, "合成平衡模型"), (7, "合成成長模型")):
+                source = catalog_snapshot(str(uuid4()), source_version=version, label=name)
+                for kind, entity in source.items():
+                    if isinstance(entity, dict) and "source_ref" in entity:
+                        entity["source_ref"].update(external_id=f"synthetic-{kind}-{version}",
+                                                    version=f"ref-v{version}")
+                for kind in ("portfolio", "agent", "pool"):
+                    source[kind]["external_id"] = f"synthetic-{kind}-{version}"
+                if version == 7:
+                    source["portfolio"]["strategy_category"] = "growth"
+                    source["risk_snapshot"]["risk_level"] = "high"
+                source["client_description"].update(version=f"description-v{10 + version}",
+                                                    risk_disclosure_version=f"risk-v{20 + version}",
+                                                    text=f"{name}。會員自行決定是否採納。")
+                result = ingest(client, source, uuid4().hex)
+                receipt.require(result.status_code == 202 and result.json()["listing_state"] == "pending_product",
+                                "catalog intake failed")
+        self.before = repository.snapshot()
+
+    @staticmethod
+    def facts(store):
+        return dict(records=len(store.records), reviews=sum(len(r.reviews) for r in store.records.values()),
+                    commands=[key[2] for key in store.idempotency],
+                    events=[event.event_type for event in store.outbox.values()],
+                    audits=[a.action for a in store.audit_events if a.result != "denied"])
+
+    def evidence(self, binding):
+        after = self.repository.snapshot()
+        audits = after.audit_events[len(self.before.audit_events):]
+        # Compare every index, command receipt, immutable snapshot and outbox entry.
+        # Keep keys and credentials private. Only RBAC denials may extend the audit log.
+        unchanged = replace(after, audit_events=after.audit_events[:len(self.before.audit_events)]) == self.before
+        originals = []
+        for command in self.before.idempotency.values():
+            record = self.before.records[receipt.TENANT, command.response["id"]]
+            originals.append(dict(source=json.loads(json.dumps(record.snapshot, default=str)),
+                                  status=command.status, etag=command.etag, body=command.response))
+        return dict(binding=binding, originals=originals, before=self.facts(self.before), after=self.facts(after),
+                    unchanged=unchanged, audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action,
+                                                      result=a.result, reason=a.reason_code, record=a.aggregate_id,
+                                                      at=a.recorded_at.isoformat()) for a in audits])
+
+
 def build_worlds(directory):
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
     names = {probe.command for probe in receipt.PROBES.values()
              if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
-    if names & {"matching", "member"}:
-        app, summary = seeded_workbench(matching="matching" in names, member="member" in names)
-    else:
-        app = build_fixture()
+    with ExitStack() as setup:
+        if "catalog" in names:
+            from modules import catalog
+
+            repository = catalog.CatalogRepository()
+            setup.enter_context(patch.object(catalog, "CatalogRepository", lambda: repository))
+        if names & {"matching", "member"}:
+            app, summary = seeded_workbench(matching="matching" in names, member="member" in names)
+        else:
+            app = build_fixture()
     worlds = {}
+    if "catalog" in names:
+        worlds["catalog"] = CatalogWorld(app, repository)
     if "member" in names:
         worlds["member"] = MemberWorld(app, summary)
     if "audit" in names:

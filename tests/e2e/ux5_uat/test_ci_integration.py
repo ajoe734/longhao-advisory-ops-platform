@@ -39,6 +39,7 @@ def test_one_candidate_job_without_path_routing():
     for name, screen in BROWSER_STEPS.items():
         assert STEPS[name]["if"] == "${{ !cancelled() && steps.fonts.outcome == 'success' }}"
         assert list(STEPS).index("fonts") < list(STEPS).index("pair") < list(STEPS).index(name)
+        assert commands.count(f"--case {screen} --channel chrome") == 1
         assert f"--case {screen} --channel chrome" in STEPS[name]["run"]
     for step in ("offline", "dom"):
         assert STEPS[step]["if"] == "${{ !cancelled() && steps.dependencies.outcome == 'success' }}"
@@ -256,11 +257,13 @@ esac
 """)
     python.chmod(0o755)
     from test_analytics import IMAGES as analytics
+    from test_catalog import IMAGES as catalog
     from test_matching import IMAGES as matching
     from test_member import IMAGES as member
 
     probe = receipt.PROBES[BROWSER_STEPS[step]]
-    states = {"matching": matching, "analytics": analytics, "audit": ("gap", "locked"), "member": member}
+    states = {"matching": matching, "analytics": analytics, "audit": ("gap", "locked"),
+              "member": member, "catalog": catalog}
     result = shell(step, tmp_path, tmp_path, PROBE=probe.command, WORLD=str(int(probe.world)),
                    STATES=" ".join(states[step]), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
                    GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),

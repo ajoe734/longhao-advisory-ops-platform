@@ -292,7 +292,7 @@ def test_analytics_dispatch_and_recheck(tmp_path, monkeypatch, analytics_observa
 
     @contextmanager
     def fixture(repo, env, codes):
-        assert not (repo / "audit-binding.json").exists()
+        assert not list(repo.glob("*-binding.json"))
         yield "offline"
         codes["fixture"] = 0
 
