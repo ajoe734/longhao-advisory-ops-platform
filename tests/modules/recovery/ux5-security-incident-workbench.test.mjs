@@ -250,3 +250,498 @@ test("failure, invalid ETag, contradictory completion and unknown permissions re
   assert.equal(u.requests.length, 4);
   assert.equal(u.posts().length, 0);
 });
+
+async function investigate(u) {
+  await u.click("查閱受限調查");
+  await until(() => u.find("#incident-investigation"));
+}
+async function lookup(u, index = 0) {
+  change(u.find("#incident-operation"), u.operations[index]);
+  await u.click("查原通知回執");
+}
+
+test("known and unresolved dimensions coexist, restricted history stays out of the ordinary view", async t => {
+  const u = await open(t, "unknown");
+  await u.query();
+  await u.ready(3);
+  assert.match(u.text(), /範圍待查.*已有圍堵證明.*已有保全證明.*待核定.*期限待核定/);
+  assert.equal(u.requests.length, 1);
+  assert.ok(!u.text().includes(u.secret));
+  assert.equal(u.button("查核定通知摘要"), undefined);
+  await investigate(u);
+  assert.match(u.text(), /監控.*分級 high.*fixture-1.*fixture-class.*fixture-group.*待查範圍 · 人群、系統/);
+  assert.match(u.text(), /通知對象待判定.*評估與處置歷程.*已圍堵.*已保全/);
+  assert.ok(u.text().includes(u.secret));
+  assert.equal(u.button("核對原核定證明"), undefined);
+  assert.deepEqual(u.requests.map(r => r.url), [prefix + u.id, prefix + u.id + "/investigation"]);
+  await u.query();
+  await u.ready(3);
+  assert.ok(!u.text().includes(u.secret));
+  assert.equal(u.requests.length, 3);
+});
+
+test("notice-only access checks UUID, hides investigation and never records delivery", async t => {
+  const u = await open(t, "approved");
+  await u.switchTo("checker");
+  await u.query();
+  await u.ready(4);
+  assert.equal(u.button("查閱受限調查"), undefined);
+  assert.equal(u.button("查原通知回執"), undefined);
+  change(u.find("#incident-operation"), "bad");
+  await u.click("查核定通知摘要");
+  await until(() => u.find("#operation-error"));
+  assert.equal(u.document.activeElement, u.find("#incident-operation"));
+  assert.equal(u.requests.length, 1);
+  change(u.find("#incident-operation"), crypto.randomUUID());
+  await u.click("查核定通知摘要");
+  await u.state("failed");
+  assert.doesNotMatch(u.text(), /核定內容 SHA/);
+  await u.click("重新載入");
+  await u.ready(4);
+  change(u.find("#incident-operation"), u.operations[0]);
+  await u.click("查核定通知摘要");
+  await until(() => u.text().includes("a".repeat(64)));
+  assert.ok(!u.text().includes(u.secret) && !u.text().includes(u.digest));
+  assert.match(u.text(), /通知未知/);
+  assert.equal(u.requests.at(-1).url, prefix + u.id + "/notices/" + u.operations[0]);
+  change(u.find("#incident-operation"), crypto.randomUUID());
+  assert.doesNotMatch(u.text(), /核定內容 SHA/);
+  assert.equal(u.posts().length, 0);
+  assert.deepEqual((await fixture()).lookups, []);
+});
+
+test("assess and controls bind evidence to the original, handle cancellation, double click and rejected proof", async t => {
+  const u = await open(t, "new");
+  await u.query();
+  await u.ready(0);
+  assert.equal(u.button("記錄影響評估"), undefined);
+  await investigate(u);
+  const confirm = u.window.confirm;
+  u.window.confirm = () => false;
+  await u.click("記錄影響評估");
+  assert.equal(u.posts().length, 0);
+  u.window.confirm = confirm;
+  const submit = u.button("記錄影響評估");
+  submit.click();
+  submit.click();
+  await u.ready(1);
+  assert.equal(u.posts().length, 1);
+  assert.ok(u.prompts[0].includes(u.digest) && u.prompts[0].includes(u.id));
+  assert.equal(u.find("#incident-investigation"), null);
+  for (const [action, outcome, label, version] of [
+    ["contain", "contained", "記錄圍堵證明", 2], ["preserve", "preserved", "記錄保全證明", 3],
+  ]) {
+    await u.click(label);
+    await u.state("failed");
+    assert.equal((await fixture()).version, version - 1);
+    await fixture({ stage: [action, outcome] });
+    await u.click("重新載入");
+    await u.ready(version - 1);
+    await u.click(label);
+    await u.ready(version);
+    assert.equal(u.button(label), undefined);
+  }
+  assert.match(u.text(), /已有圍堵證明.*已有保全證明.*待核定/);
+  assert.deepEqual(u.posts().map(r => JSON.parse(r.body)), [
+    { action: "assess", digest: u.digest }, { action: "contain" }, { action: "contain" },
+    { action: "preserve" }, { action: "preserve" },
+  ]);
+  assert.deepEqual(u.posts().map(r => r.etag), ['"0"', '"1"', '"1"', '"2"', '"2"']);
+  assert.equal(new Set(u.posts().map(r => r.key)).size, 5);
+  for (const r of u.requests) {
+    assert.ok(r.actor === "owner" && !r.tenant && !r.correlation && r.cache === "no-store");
+    if (r.method === "POST") assert.ok(r.type === "application/json" && r.url === prefix + u.id + "/actions");
+  }
+  assert.deepEqual(await fixture(), { version: 3, events: 3, lookups: [], external: [] });
+});
+
+test("core rejects maker approval even with grant, checker reopens and binds original proof", async t => {
+  const u = await open(t, "controls");
+  await fixture({ grant: ["approve"], stage: ["approve", "approved"] });
+  await u.query();
+  await u.ready(3);
+  await investigate(u);
+  await u.click("核對原核定證明");
+  await u.state("denied");
+  assert.match(u.text(), /製單與核定須由不同人員/);
+  assert.ok(!u.text().includes(u.secret) && !u.text().includes(u.id));
+  await fixture({ who: "checker", grant: ["investigation"] });
+  await u.switchTo("checker");
+  await u.query();
+  await u.ready(3);
+  assert.equal(u.button("核對原核定證明"), undefined);
+  await investigate(u);
+  await u.click("核對原核定證明");
+  await u.ready(4);
+  assert.match(u.text(), /核定有效.*待驗證.*通知未知/);
+  assert.equal(u.posts().length, 2);
+  assert.deepEqual(JSON.parse(u.posts()[1].body), { action: "approve", digest: u.digest });
+  assert.equal(u.posts()[1].actor, "checker");
+  assert.equal(u.posts()[1].etag, '"3"');
+  assert.equal((await fixture()).events, 4);
+});
+
+test("failed repair, new verification, unknown, sent and delivered stay distinct through recheck", async t => {
+  const u = await open(t, "approved");
+  await u.query();
+  await u.ready(4);
+  await fixture({ stage: ["verify", "failed"] });
+  await u.click("記錄修復驗證");
+  await u.ready(5);
+  await u.state("returned");
+  await fixture({ stage: ["verify", "passed"] });
+  await u.click("記錄修復驗證");
+  await u.ready(6);
+  assert.match(u.text(), /驗證通過.*通知未知/);
+  assert.equal(u.button("查核定通知摘要"), undefined);
+  await u.click("查原通知回執");
+  await until(() => u.find("#operation-error"));
+  assert.equal(u.posts().length, 2);
+  for (const [observe, version, expected] of [[null, 7, "通知未知"], ["sent", 8, "已寄送，尚未送達"], ["delivered", 9, "已送達"]]) {
+    if (observe) await fixture({ observe });
+    await lookup(u);
+    await u.ready(version);
+    assert.ok(u.text().includes(expected));
+    assert.equal(u.text().includes("各軸均已核實"), version === 9);
+    assert.deepEqual(JSON.parse(u.posts().at(-1).body), { action: "lookup", operation_id: u.operations[0] });
+  }
+  await investigate(u);
+  assert.match(u.find("details").textContent, /失敗.*通過.*未知.*已寄送.*已送達/);
+  assert.deepEqual(await fixture(), { version: 9, events: 9, lookups: Array(3).fill(u.operations[0]), external: [] });
+  await fixture({ drift: true });
+  await u.query();
+  await u.ready(9);
+  assert.match(u.text(), /核定失效/);
+  assert.doesNotMatch(u.text(), /各軸均已核實|已送達/);
+  assert.equal(u.button("記錄修復驗證"), undefined);
+  assert.equal(u.button("查原通知回執"), undefined);
+  await investigate(u);
+  assert.match(u.text(), /fixture-new/);
+  await u.click("記錄影響評估");
+  await u.ready(10);
+  assert.match(u.text(), /待核實圍堵.*待核實保全.*待核定/);
+});
+
+test("different recipients stay partial, no automatic second lookup", async t => {
+  const u = await open(t, "multiple");
+  await u.query();
+  await u.ready(4);
+  await fixture({ observe: "delivered", index: 1 });
+  await lookup(u, 1);
+  await u.ready(5);
+  assert.match(u.text(), /部分完成，須逐筆核對/);
+  assert.doesNotMatch(u.text(), /各軸均已核實/);
+  assert.equal(u.posts().length, 1);
+  assert.deepEqual((await fixture()).lookups, [u.operations[1]]);
+});
+
+test("lost response after commit survives navigation, replays exact body only after GET and validates each receipt", async t => {
+  let writes = 0;
+  const u = await open(t, "repaired", async r => {
+    const res = await http(r);
+    if (r.method !== "POST") return res;
+    writes++;
+    if (writes === 1) throw new Error("lost response");
+    const data = await res.json();
+    if (writes === 2) data.incident_id = crypto.randomUUID();
+    if (writes === 3) data.action = "verify";
+    if (writes === 4) data.version++;
+    if (writes === 5) res.headers.set("ETag", '"8"');
+    if (writes === 6) res.headers.set("Idempotency-Replayed", "false");
+    if (writes === 7) res.headers.delete("Idempotency-Replayed");
+    return Response.json(data, { headers: res.headers });
+  });
+  await fixture({ observe: "delivered" });
+  await u.query();
+  await u.ready(5);
+  await lookup(u);
+  await u.state("unknown");
+  assert.equal(u.posts().length, 1);
+  assert.equal(u.button("以原鍵核對操作回執"), undefined);
+  await u.click("返回恢復清單");
+  await u.enter();
+  assert.equal(u.find("#incident-id").value, "");
+  assert.ok(!u.text().includes(u.operations[0]));
+  await u.click("帶入待核對案號 1");
+  assert.equal(u.find("#incident-id").value, u.id);
+  assert.equal(u.requests.length, 2);
+  for (let n = 1; n <= 7; n++) {
+    await u.state("unknown");
+    await u.click("查詢原筆");
+    await u.ready(6);
+    assert.equal(u.posts().length, n);
+    assert.equal(u.button("查原通知回執"), undefined);
+    assert.doesNotMatch(u.text(), /各軸均已核實|已核對操作回執/);
+    await u.click("以原鍵核對操作回執");
+  }
+  await u.ready(6);
+  assert.match(u.text(), /已核對操作回執.*各軸均已核實/);
+  assert.equal(writes, 8);
+  for (const post of u.posts()) assert.deepEqual(post, u.posts()[0]);
+  assert.deepEqual(await fixture(), { version: 6, events: 6, lookups: u.operations, external: [] });
+});
+
+test("lost request before commit cannot run on unchanged version, other writer advances, replay 412 requires comparison", async t => {
+  let lost = false;
+  const u = await open(t, "approved", r => {
+    if (r.method === "POST" && !lost) {
+      lost = true;
+      throw new Error("offline");
+    }
+    return http(r);
+  });
+  await u.query();
+  await u.ready(4);
+  await lookup(u);
+  await u.state("unknown");
+  await u.click("查詢原筆");
+  await u.ready(4);
+  assert.equal(u.button("以原鍵核對操作回執"), undefined);
+  assert.equal(u.button("查原通知回執"), undefined);
+  assert.deepEqual((await fixture()).lookups, []);
+  await fixture({ other_lookup: true, observe: "sent" });
+  await u.click("查詢原筆");
+  await u.ready(5);
+  await u.click("以原鍵核對操作回執");
+  await u.state("changed");
+  assert.match(u.text(), /您看的版本 v4.*目前版本 v5/);
+  assert.equal(u.button("確認目前版本"), undefined);
+  assert.equal(u.button("查原通知回執"), undefined);
+  await u.click("比較差異");
+  await until(() => u.text().includes("原操作 · 查原通知回執"));
+  assert.match(u.text(), /通知未知.*已寄送/);
+  await u.click("確認目前版本");
+  assert.deepEqual(u.requests.map(r => r.method), ["GET", "POST", "GET", "GET", "POST", "GET"]);
+  assert.deepEqual(u.posts()[1], u.posts()[0]);
+  assert.deepEqual(await fixture(), { version: 5, events: 5, lookups: u.operations, external: [] });
+  await lookup(u);
+  await u.ready(6);
+  assert.notEqual(u.posts()[2].key, u.posts()[0].key);
+  assert.equal(u.posts()[2].etag, '"5"');
+});
+
+test("412 material drift at v0 requires new restricted read, comparison, fresh confirmation and digest", async t => {
+  const u = await open(t, "new");
+  await u.query();
+  await u.ready(0);
+  await investigate(u);
+  await fixture({ drift: true });
+  await u.click("記錄影響評估");
+  await u.state("changed");
+  assert.equal(u.find("#incident-investigation"), null);
+  await u.click("比較差異");
+  await until(() => u.text().includes("尚未讀到差異"));
+  assert.ok(!u.text().includes(u.digest));
+  assert.equal(u.button("確認目前版本"), undefined);
+  await investigate(u);
+  await u.click("比較差異");
+  await until(() => u.text().includes("原材料摘要"));
+  assert.ok(u.text().includes(u.digest) && u.text().includes("fixture-new"));
+  await u.click("確認目前版本");
+  assert.equal(u.posts().length, 1);
+  await u.click("記錄影響評估");
+  await u.ready(1);
+  assert.notEqual(JSON.parse(u.posts()[1].body).digest, u.digest);
+  assert.notEqual(u.posts()[0].key, u.posts()[1].key);
+  assert.equal(u.prompts.length, 2);
+});
+
+test("first 412, failed comparison GET and unchanged GET keep controls locked until a later comparison", async t => {
+  let n = 0;
+  const u = await open(t, "approved", r => {
+    n++;
+    if (n === 2) return Response.json({ title: "STALE_AGGREGATE_VERSION" }, { status: 412 });
+    if (n === 3) return Response.json({}, { status: 503 });
+    return http(r);
+  });
+  await u.query();
+  await u.ready(4);
+  await lookup(u);
+  await u.state("failed");
+  await u.click("重新載入");
+  await u.state("changed");
+  await u.click("比較差異");
+  await until(() => u.text().includes("尚未讀到差異"));
+  assert.equal(u.button("確認目前版本"), undefined);
+  assert.equal(u.button("查原通知回執"), undefined);
+  await fixture({ other_lookup: true });
+  await u.query();
+  await u.state("changed");
+  await u.click("比較差異");
+  await u.click("確認目前版本");
+  await until(() => u.button("查原通知回執"));
+  assert.equal(u.posts().length, 1);
+});
+
+test("valid receipt plus failed or older reread retries only GET", async t => {
+  let n = 0, old;
+  const u = await open(t, "approved", async r => {
+    n++;
+    if (n === 3) return Response.json({}, { status: 503 });
+    if (n === 4) return old;
+    const response = await http(r);
+    if (n === 1) old = response.clone();
+    return response;
+  });
+  await u.query();
+  await u.ready(4);
+  await lookup(u);
+  for (let i = 0; i < 2; i++) {
+    await u.state("failed");
+    assert.match(u.text(), /已收到回執，待重查原案/);
+    assert.equal(u.button("以原鍵核對操作回執"), undefined);
+    await u.click("重新載入");
+  }
+  await u.ready(5);
+  assert.match(u.text(), /已核對操作回執.*通知未知/);
+  assert.equal(u.posts().length, 1);
+});
+
+for (const kind of ["investigation", "notice", "send"]) {
+  test(kind + " · revoked before server check clears all data, same actor can requery after regrant", async t => {
+    const u = await open(t, "approved");
+    await fixture({ grant: ["notice"] });
+    await u.query();
+    await u.ready(4);
+    await investigate(u);
+    const action = kind === "send" ? "lookup" : kind;
+    await fixture({ revoke: [action] });
+    if (kind === "investigation") await u.click("查閱受限調查");
+    if (kind === "notice") {
+      change(u.find("#incident-operation"), u.operations[0]);
+      await u.click("查核定通知摘要");
+    }
+    if (kind === "send") await lookup(u);
+    await u.state("denied");
+    assert.equal(u.find("#incident-id").value, "");
+    assert.equal(u.find("#incident-summary"), null);
+    assert.ok(!u.text().includes(u.secret) && !u.text().includes(u.operations[0]) && !u.text().includes(u.id));
+    await fixture({ grant: [action] });
+    await u.query();
+    await u.ready(4);
+    await investigate(u);
+    assert.ok(u.text().includes(u.secret));
+    assert.deepEqual((await fixture()).lookups, []);
+  });
+}
+
+test("revoked command cannot replay after lost response and refresh with reduced permissions", async t => {
+  const u = await open(t, "approved", async r => {
+    const res = await http(r);
+    if (r.method === "POST") throw new Error("lost");
+    return res;
+  });
+  await u.query();
+  await u.ready(4);
+  await lookup(u);
+  await u.state("unknown");
+  await fixture({ revoke: ["lookup"] });
+  await u.click("查詢原筆");
+  await u.ready(5);
+  assert.equal(u.button("以原鍵核對操作回執"), undefined);
+  assert.equal(u.button("記錄修復驗證"), undefined);
+  assert.equal(u.posts().length, 1);
+});
+
+test("inconsistent versions or mismatched restricted records fail closed and require a fresh explicit read", async t => {
+  let n = 0;
+  const u = await open(t, "approved", async r => {
+    const response = await http(r);
+    if (!r.url.endsWith("/investigation")) return response;
+    n++;
+    const data = await response.json();
+    if (n === 1) data.material.incident_id = crypto.randomUUID();
+    if (n === 2) data.revisions[0].material.tenant_id = crypto.randomUUID();
+    if (n === 3) data.repair = "passed";
+    return Response.json(data, { headers: response.headers });
+  });
+  await u.query();
+  for (let i = 0; i < 3; i++) {
+    await u.ready(4);
+    await u.click("查閱受限調查");
+    await u.state("failed");
+    assert.equal(u.find("#incident-summary"), null);
+    assert.ok(!u.text().includes(u.secret));
+    await u.click("重新載入");
+  }
+  await u.ready(4);
+  await investigate(u);
+  assert.equal(u.requests.length, 8);
+  assert.equal(u.posts().length, 0);
+});
+
+for (const kind of ["general", "investigation", "notice", "send"]) {
+  for (const target of ["case", "identity"]) {
+    test(kind + " late response cannot replace a new " + target + " or reuse the previous command", async t => {
+      const gate = Promise.withResolvers();
+      let held = false;
+      const other = crypto.randomUUID();
+      const u = await open(t, "approved", async r => {
+        if (r.url === prefix + other) return Response.json({
+          version: 0, impact: "unknown", contained: false, preserved: false, approval: "pending",
+          deadline: "pending_approval", repair: "unverified", notification: "pending_approval", complete: false,
+        }, { headers: { ETag: '"0"' } });
+        const response = await http(r);
+        if (!held && (kind === "general" || (kind === "investigation" && r.url.endsWith("/investigation"))
+          || (kind === "notice" && r.url.includes("/notices/")) || (kind === "send" && r.method === "POST"))) {
+          held = true;
+          await gate.promise; // deliberately ignore the abort signal
+        }
+        return response;
+      });
+      await fixture({ grant: ["notice"] });
+      await u.query();
+      if (kind !== "general") await u.ready(4);
+      if (kind === "investigation") await u.click("查閱受限調查");
+      if (kind === "notice") {
+        change(u.find("#incident-operation"), u.operations[0]);
+        await u.click("查核定通知摘要");
+      }
+      if (kind === "send") await lookup(u);
+      await until(() => held);
+      await u.state(kind === "send" ? "pending" : "loading");
+      if (target === "identity") {
+        await u.switchTo("foreign");
+        await u.query();
+        await u.state("denied");
+        assert.equal(u.button("帶入待核對案號 1"), undefined);
+      } else {
+        await u.query(other);
+        await u.ready(0);
+      }
+      const count = u.requests.length;
+      gate.resolve();
+      await delay(40);
+      assert.equal(u.requests.length, count);
+      assert.equal(u.find("#incident-id").value, target === "identity" ? "" : other);
+      assert.ok(!u.text().includes(u.secret) && !u.text().includes(u.id) && !u.text().includes("a".repeat(64)));
+      assert.doesNotMatch(u.text(), /原命令待核對|已核對操作回執|核定有效/);
+      assert.equal(u.posts().length, kind === "send" ? 1 : 0);
+      if (kind === "send" && target === "case") {
+        await u.click("帶入待核對案號 1");
+        await u.click("查詢原筆");
+        await u.ready(5);
+        await u.click("以原鍵核對操作回執");
+        await until(() => u.text().includes("已核對操作回執"));
+        assert.deepEqual(u.posts()[1], u.posts()[0]);
+        assert.deepEqual((await fixture()).lookups, u.operations);
+      }
+    });
+  }
+}
+
+test("the investigation timeline distinguishes repair failure from failed notification", async t => {
+  const u = await open(t, "approved");
+  await u.query();
+  await u.ready(4);
+  await fixture({ stage: ["verify", "failed"], observe: "failed" });
+  await u.click("記錄修復驗證");
+  await u.ready(5);
+  await lookup(u);
+  await u.ready(6);
+  await investigate(u);
+  const history = [...u.find("#incident-investigation").closest("section").querySelectorAll("ol li")];
+  assert.match(history.at(-2).textContent, /驗證失敗/);
+  assert.doesNotMatch(history.at(-2).textContent, /通知失敗/);
+  assert.match(history.at(-1).textContent, /通知失敗/);
+});
