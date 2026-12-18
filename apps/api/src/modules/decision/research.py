@@ -9,7 +9,7 @@ import json
 from typing import Any, Callable
 
 from longhao_platform.synthetic_identities import PERSONAS
-from longhao_platform.synthetic_world import SyntheticWorld
+from longhao_platform.synthetic_world import AssetRecord, SyntheticWorld
 from longhao_platform.types import PlatformError, Principal
 from modules.agora_review.domain import ActorContext as ReviewActor, DomainError as ReviewError
 from modules.pantheon_intake.domain import ActorContext, DomainError, canonical_hash, wire_time
@@ -23,12 +23,8 @@ MODEL_REVIEW_SCOPE = "decision_model_review"
 SUPPORT_SCOPE_KIND = "shared_research_support_scope"
 SUPPORT_SCOPE_SCHEMA_VERSION = "1.0"
 
-# Unresolved institutional rules recorded in docs/18-decision-register.md (BIZ-RES-01).
-# Missing or unverified support evidence stays ineligible rather than guessing thresholds.
-PENDING_POLICY_DECISIONS = (
-    "BIZ-RES-01: shared research assumption freshness & risk threshold policy "
-    "(TBD - pending research supervisor and compliance approval)",
-)
+# BIZ-RES-01 is pending. Use only explicit validity windows and risk disclosures
+# in this synthetic evidence format. Do not infer a company-wide freshness limit.
 
 _DECISION_TYPES = frozenset({"entry", "increase", "exit", "decrease", "rebalance"})
 _LONG_FORBIDDEN_DECISIONS = frozenset({"exit", "decrease"})
@@ -41,11 +37,9 @@ def _parse_utc(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def _instrument_matches(ref: Any, target: dict[str, Any]) -> bool:
@@ -120,30 +114,48 @@ def _valid_bundle_manifest(version: Any, signature: Any) -> bool:
     )
 
 
-def _extract_support_scope(evidence_assets: list[Any], target: dict[str, Any]) -> dict[str, Any] | None:
+def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Ambiguous support evidence")
+    return fields
+
+
+def _invalid_constant(value: str) -> None:
+    raise ValueError("Invalid JSON number")
+
+
+def _extract_support_scope(evidence_assets: list[AssetRecord], target: dict[str, Any]) -> dict[str, Any] | None:
     """Extract the single structured support-scope document for ``target``.
 
     Any malformed JSON tagged as ``SUPPORT_SCOPE_KIND`` or multiple conflicting
     support-scope documents for the same instrument fail closed.
     """
-    matches: list[dict[str, Any]] = []
+    match = None
     for asset in evidence_assets:
         text = asset.content.strip()
-        if not text.startswith("{"):
+        if not text.startswith("{") and SUPPORT_SCOPE_KIND not in text:
             continue
         try:
-            doc = json.loads(text)
-        except ValueError:
+            doc = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+        except (ValueError, RecursionError):
             if SUPPORT_SCOPE_KIND in text:
                 return None
             continue
-        if not isinstance(doc, dict) or doc.get("kind") != SUPPORT_SCOPE_KIND:
+        if not isinstance(doc, dict):
+            return None
+        if doc.get("kind") != SUPPORT_SCOPE_KIND:
             continue
-        if _instrument_matches(doc.get("instrument"), target):
-            matches.append(doc)
-    if len(matches) != 1:
-        return None
-    return matches[0]
+        instrument = doc.get("instrument")
+        if not isinstance(instrument, dict) or not all(
+            _non_empty_str(instrument.get(field)) for field in ("market", "instrument_code")
+        ):
+            return None
+        if _instrument_matches(instrument, target):
+            if match is not None:
+                return None
+            match = doc
+    return match
 
 
 def _support_scope_valid(
