@@ -163,3 +163,272 @@ test("a read observes the original case without unlocking it, then only an ident
   assert.match(document.body.textContent, /作業已記錄/);
   assert.ok(!button(work).matches(":disabled"));
 });
+
+test("each unknown response requires a new successful check, including after a failed or denied read", async t => {
+  const http = boundary();
+  http.respond = () => problem(408);
+  await mount(t, http);
+  await submit();
+  const first = original(http.posts);
+  assert.equal(button(replay), undefined);
+  await click(check);
+  assert.ok(button(replay));
+  for (const status of [503, 403]) {
+    http.detail = () => problem(status);
+    await click(check);
+    assert.equal(button(replay), undefined);
+    assert.equal(button(work), undefined);
+    assert.doesNotMatch(document.body.textContent, /合成拒絕|合成履約摘要/);
+    http.detail = null;
+    await click("重新整理");
+    assert.ok(button(work).matches(":disabled"));
+    assert.deepEqual(http.posts, [first]);
+  }
+  http.respond = () => problem(503);
+  await click(replay);
+  assert.equal(button(replay), undefined);
+  await click(check);
+  http.respond = () => Response.json({ id: "recorded" });
+  await click(replay);
+  assert.deepEqual(http.posts, [first, first, first]);
+  assert.equal(button(check), undefined);
+});
+
+test("revoked action, changed ownership and a new case version all block the original operation", async t => {
+  const http = boundary();
+  http.respond = () => problem(503);
+  await mount(t, http);
+  await submit();
+  const first = original(http.posts);
+  const initial = { ...http.state };
+  for (const [change, guidance] of [
+    [{ allowed_actions: ["add_case_interaction"] }, /權限.*核對/],
+    [{ tenant_id: "tenant-b" }, /歸屬.*核對/],
+    [{ customer_id: "customer-b" }, /歸屬.*核對/],
+    [{ version: 4 }, /原案.*v3.*v4.*核對/],
+  ]) {
+    Object.assign(http.state, initial, change);
+    await click(check);
+    assert.match(document.body.textContent, guidance);
+    assert.equal(button(replay), undefined);
+    assert.ok(button("附加於原案件").matches(":disabled"));
+    assert.deepEqual(http.posts, [first]);
+  }
+  await click("案件歷程");
+  await click("處理與履約");
+  assert.equal(button(replay), undefined);
+  assert.ok(button(work).matches(":disabled"));
+  assert.deepEqual(http.posts, [first]);
+});
+
+test("a late failure belongs to its original login and case even while another case has an unknown command", async t => {
+  const a = boundary();
+  const b = boundary();
+  const response = Promise.withResolvers();
+  a.respond = () => response.promise;
+  const render = await mount(t, a);
+  await submit();
+  const first = original(a.posts);
+  await render(otherId);
+  assert.equal(button(check), undefined);
+  assert.ok(!button(work).matches(":disabled"));
+  a.respond = () => problem(408);
+  await submit(work, { ...fields, summary: "另一案件" });
+  const second = a.posts[1];
+  assert.equal(second.caseId, otherId);
+  assert.notEqual(second.key, first.key);
+  await render(caseId, b.fetcher);
+  await act(async () => response.reject(new TypeError("late failure")));
+  assert.equal(button(check), undefined);
+  assert.equal(button(replay), undefined);
+  assert.doesNotMatch(document.body.textContent, /結果尚未確認|作業送出中|合成履約摘要/);
+  assert.ok(!button(work).matches(":disabled"));
+  assert.equal(b.posts.length, 0);
+  await render(otherId);
+  await click(check);
+  a.respond = () => Response.json({ id: "ok" });
+  await click(replay);
+  await render();
+  await click(check);
+  await click(replay);
+  assert.deepEqual(a.posts, [first, second, second, first]);
+  assert.equal(b.posts.length, 0);
+});
+
+test("double submit, unmount in flight and a pre-failure GET cannot bypass the lock", async t => {
+  const http = boundary();
+  const response = Promise.withResolvers();
+  http.respond = () => response.promise;
+  await mount(t, http);
+  const form = button(work).form;
+  for (const [name, value] of Object.entries(fields)) form.elements.namedItem(name).value = value;
+  await act(async () => { form.requestSubmit(); form.requestSubmit(); });
+  const first = original(http.posts);
+  await click("案件歷程");
+  await click("處理與履約");
+  assert.ok(button(work).matches(":disabled"));
+  await act(async () => response.resolve(problem(408)));
+  assert.equal(button(replay), undefined);
+  await click(check);
+  const retryResponse = Promise.withResolvers();
+  http.respond = () => retryResponse.promise;
+  const retry = button(replay);
+  await act(async () => { retry.click(); retry.click(); });
+  assert.deepEqual(http.posts, [first, first]);
+  await click("案件歷程");
+  await click("處理與履約");
+  assert.ok(button(work).matches(":disabled"));
+  http.state.version = 4;
+  await act(async () => retryResponse.resolve(Response.json({ id: "ok" })));
+  assert.match(document.body.textContent, /作業已記錄.*案件版本 v4/);
+  assert.ok(!button(work).matches(":disabled"));
+  assert.deepEqual(http.posts, [first, first]);
+});
+
+test("a known refusal releases the form, a corrected command succeeds and reloads the case", async t => {
+  const http = boundary();
+  http.respond = () => problem(422);
+  await mount(t, http);
+  await submit();
+  const first = original(http.posts);
+  assert.match(document.body.textContent, /合成拒絕/);
+  assert.equal(button(check), undefined);
+  assert.ok(!button(work).matches(":disabled"));
+  http.respond = () => {
+    http.state.version++;
+    return Response.json({ id: "ok" });
+  };
+  await submit(work, { ...fields, minutes: "45" });
+  assert.equal(http.posts.length, 2);
+  assert.notEqual(http.posts[1].key, first.key);
+  assert.equal(JSON.parse(http.posts[1].body).minutes_spent, 45);
+  assert.match(document.body.textContent, /作業已記錄.*案件版本 v4/);
+  assert.doesNotMatch(document.body.textContent, /合成拒絕/);
+});
+
+test("a fetcher change discards the old observation, a late read cannot grant another login a replay", async t => {
+  const http = boundary();
+  const next = boundary();
+  http.respond = () => problem(503);
+  const render = await mount(t, http);
+  await submit();
+  const first = original(http.posts);
+  const response = Promise.withResolvers();
+  http.detail = () => response.promise;
+  await click(check);
+  assert.equal(button(replay), undefined);
+  await render(caseId, next.fetcher);
+  await act(async () => response.resolve(Response.json({ ...http.state, id: caseId, subject: "舊資料" },
+    { headers: { ETag: '"3"' } })));
+  assert.equal(button(replay), undefined);
+  assert.equal(button(check), undefined);
+  assert.doesNotMatch(document.body.textContent, /舊資料/);
+  await submit();
+  const other = original(next.posts);
+  assert.notEqual(other.key, first.key);
+  http.detail = null;
+  await render();
+  await click(check);
+  http.respond = () => Response.json({ id: "ok" });
+  await click(replay);
+  assert.deepEqual(http.posts, [first, first]);
+  assert.deepEqual(next.posts, [other]);
+});
+
+for (const [action, label, resource, values] of [
+  ["add_case_interaction", "附加於原案件", "interactions", { occurred: fields.occurred, asset: serviceId, summary: "合成互動" }],
+  ["assign_service_case", "核對並指派", "assignment", { handler: serviceId, reason: "synthetic" }],
+  ["escalate_service_case", "交接原案件", "escalations", { due: fields.occurred, context: serviceId, reason: "synthetic" }],
+  ["draft_service_response", "建立草稿", "response-drafts", { refs: serviceId }],
+]) {
+  test(`${action} checks its own permission and replays the same original case, version, body and key`, async t => {
+    const http = boundary();
+    http.state.allowed_actions = [action];
+    http.respond = () => problem(408);
+    await mount(t, http);
+    await submit(label, values);
+    assert.equal(http.posts.length, 1);
+    const [first] = http.posts;
+    assert.equal(first.path, `/api/v1/service-cases/${caseId}/${resource}`);
+    assert.equal(first.ifMatch, '"3"');
+    assert.ok(first.key && first.body);
+    http.state.allowed_actions = ["record_service_fulfillment"];
+    await click(check);
+    assert.equal(button(replay), undefined);
+    assert.match(document.body.textContent, /沒有原操作權限/);
+    http.state.allowed_actions = [action];
+    await click(check);
+    http.respond = () => Response.json({ id: "ok" });
+    await click(replay);
+    assert.deepEqual(http.posts, [first, first]);
+    assert.match(document.body.textContent, /作業已記錄/);
+  });
+}
+
+test("draft approval rechecks the draft's own permission, version and content before identical replay", async t => {
+  const http = boundary();
+  const draft = {
+    id: "draft-1", case_id: caseId, tenant_id: http.state.tenant_id, version: 7,
+    text: "合成草稿", allowed_actions: ["approve_service_response_draft"],
+  };
+  const entry = { id: draft.id, record_type: "draft", draft };
+  http.workflow = [entry];
+  const posted = Promise.withResolvers();
+  http.respond = () => { posted.resolve(); return problem(503); };
+  await mount(t, http);
+  await submit("記錄覆核", { reason: "synthetic" });
+  await act(async () => posted.promise);
+  assert.equal(http.posts.length, 1);
+  const [first] = http.posts;
+  assert.equal(first.path, "/api/v1/service-response-drafts/draft-1/approval");
+  assert.equal(first.ifMatch, '"7"');
+  assert.ok(first.key);
+  const body = JSON.parse(first.body);
+  assert.match(body.draft_content_sha256, /^[0-9a-f]{64}$/);
+  assert.ok(body.valid_until);
+  for (const change of [{ version: 8 }, { allowed_actions: [] }, { text: "替換" }, { case_id: otherId }]) {
+    http.workflow = [{ ...entry, draft: { ...draft, ...change } }];
+    await click(check);
+    assert.equal(button(replay), undefined);
+    assert.match(document.body.textContent, /原草稿.*覆核權限/);
+  }
+  http.workflow = [entry];
+  await click(check);
+  http.respond = () => Response.json({ id: "ok" });
+  await click(replay);
+  assert.deepEqual(http.posts, [first, first]);
+});
+
+test("dispatch must still have the original approval and permission, without re-creating the request", async t => {
+  const http = boundary();
+  const approval = {
+    id: "approval-1", tenant_id: http.state.tenant_id, version: 1, decision: "approve", draft_id: "draft-1",
+    draft_content_sha256: "a".repeat(64), approval_mode: "human_reviewed", template_version: "manual",
+    valid_until: "2099-12-31T00:00:00Z",
+  };
+  const entry = { id: approval.id, record_type: "approval", approval };
+  http.state.allowed_actions = ["send_service_response"];
+  http.workflow = [entry];
+  http.respond = () => problem(408);
+  await mount(t, http);
+  await submit("排程已核准回覆", { binding: serviceId });
+  const [first] = http.posts;
+  assert.equal(first.path, `/api/v1/service-cases/${caseId}/responses`);
+  assert.equal(first.ifMatch, '"3"');
+  assert.equal(JSON.parse(first.body).approval_id, approval.id);
+  assert.ok(first.key);
+  http.workflow = [];
+  await click(check);
+  assert.equal(button(replay), undefined);
+  assert.match(document.body.textContent, /原核准紀錄.*回執/);
+  http.workflow = [entry];
+  http.state.allowed_actions = [];
+  await click(check);
+  assert.equal(button(replay), undefined);
+  http.state.allowed_actions = ["send_service_response"];
+  await click(check);
+  http.respond = () => Response.json({ id: "ok" }, { status: 202 });
+  await click(replay);
+  assert.deepEqual(http.posts, [first, first]);
+  assert.equal(document.querySelector('[role="status"]').textContent, "作業已記錄。");
+});
