@@ -5,16 +5,18 @@ sections. Synthetic identities only; in-process TestClient, no server started.
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from hashlib import sha256
 import json
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 
 pytest.importorskip("fastapi")
-pytest.importorskip("httpx")
+httpx = pytest.importorskip("httpx")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -27,10 +29,10 @@ from modules.ownership_pool.http import (
 )
 
 KEY = "claim_pool_customer:60000000-0000-0000-0000-000000000001"
-# Deliberately non-canonical: key order, spacing, escapes and trailing newline.
+# Deliberately non-canonical: key order, spacing and trailing newline.
 RAW = (
     '{ "reason_code" : "pool_claim",\n  "first_contact_due_at":"2027-01-02T10:30:00+08:00",'
-    f'"salesperson_id":"{SALES_A.upper()}" }}\n'
+    f'"salesperson_id":"{SALES_A}" }}\n'
 ).encode()
 
 
@@ -98,6 +100,33 @@ def test_public_post_stores_exact_received_bytes(m11, public, entry):
     assert receipt.claim_evidence.expected_version == entry.version
 
 
+def test_public_stream_limit_without_content_length(m11, public, entry):
+    # ASGITransport forwards each chunk. Stop at the first byte over the limit.
+    raw = RAW.ljust(CLAIM_BODY_MAX_BYTES)
+
+    async def chunks(overflow):
+        yield raw[:30]
+        yield raw[30:]
+        if overflow:
+            yield b" "
+            pytest.fail("oversized request was drained")
+
+    async def send(overflow):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=public.app), base_url="http://test") as client:
+            return await post(client, entry, raw=chunks(overflow))
+
+    before = m11["repository"].snapshot()
+    rejected = asyncio.run(send(True))
+    assert "content-length" not in rejected.request.headers
+    assert rejected.status_code == 413
+    assert m11["repository"].snapshot() == before
+    accepted = asyncio.run(send(False))
+    assert "content-length" not in accepted.request.headers
+    assert accepted.status_code == 201
+    receipt = m11["repository"].snapshot().idempotency[TENANT, SALES_A, "claim_pool_customer", KEY]
+    assert receipt.claim_evidence.raw_body == raw
+
+
 def test_public_post_replay_with_other_bytes_does_not_replace_original(m11, public, entry):
     assert post(public, entry).status_code == 201
     reformatted = json.dumps(json.loads(RAW)).encode()
@@ -123,20 +152,20 @@ BAD_POSTS = {
     "unquoted_etag": dict(headers={"If-Match": "1"}),
     "zero_etag": dict(headers={"If-Match": '"0"'}),
     "duplicate_idempotency_key": dict(headers={"Idempotency-Key": None}, extra=[("Idempotency-Key", KEY), ("Idempotency-Key", KEY)]),
-    "text_plain": dict(headers={"Content-Type": "text/plain"}),
-    "form_encoded": dict(headers={"Content-Type": "application/x-www-form-urlencoded"}),
-    "missing_content_type": dict(headers={"Content-Type": None}),
-    "latin1_charset": dict(headers={"Content-Type": "application/json; charset=latin-1"}),
-    "gzip": dict(headers={"Content-Encoding": "gzip"}),
-    "oversize": dict(raw=b'{"x":"' + b"a" * CLAIM_BODY_MAX_BYTES + b'"}'),
+    "text_plain": dict(status=415, headers={"Content-Type": "text/plain"}),
+    "form_encoded": dict(status=415, headers={"Content-Type": "application/x-www-form-urlencoded"}),
+    "missing_content_type": dict(status=415, headers={"Content-Type": None}),
+    "latin1_charset": dict(status=415, headers={"Content-Type": "application/json; charset=latin-1"}),
+    "gzip": dict(status=415, headers={"Content-Encoding": "gzip"}),
+    "oversize": dict(status=413, raw=b'{"x":"' + b"a" * CLAIM_BODY_MAX_BYTES + b'"}'),
     "invalid_utf8": dict(raw=b'{"salesperson_id":"\xff"}'),
     "utf8_bom": dict(raw=b"\xef\xbb\xbf" + RAW),
     "duplicate_fields": dict(raw=RAW.replace(b'"reason_code"', b'"reason_code":"x","reason_code"', 1)),
     "array_body": dict(raw=b"[]"),
     "empty_body": dict(raw=b""),
-    "charset_open_quote_only": dict(headers={"Content-Type": 'application/json; charset="utf-8'}),
-    "charset_close_quote_only": dict(headers={"Content-Type": 'application/json; charset=utf-8"'}),
-    "missing_if_match": dict(headers={"If-Match": None}),
+    "charset_open_quote_only": dict(status=415, headers={"Content-Type": 'application/json; charset="utf-8'}),
+    "charset_close_quote_only": dict(status=415, headers={"Content-Type": 'application/json; charset=utf-8"'}),
+    "missing_if_match": dict(status=428, headers={"If-Match": None}),
     "missing_idempotency_key": dict(headers={"Idempotency-Key": None}),
     "empty_idempotency_key": dict(headers={"Idempotency-Key": ""}),
     "huge_etag": dict(headers={"If-Match": '"' + "1" * 4301 + '"'}),
@@ -153,10 +182,19 @@ def test_public_post_rejects_before_any_side_effect(m11, public, entry, name):
     headers = {"Content-Type": "application/json", "Idempotency-Key": KEY, "If-Match": f'"{entry.version}"'}
     headers.update(case.get("headers", {}))
     headers = [(k, v) for k, v in headers.items() if v is not None] + case.get("extra", [])
-    response = public.post(
-        f"/api/v1/ownership/pool-entries/{entry.id}/claim", content=case.get("raw", RAW), headers=headers,
-    )
-    assert response.status_code in {413, 415, 422, 428}, (name, response.status_code, response.text)
+    service, restriction, repo = m11["service"], m11["restriction"], m11["repository"]
+    with (
+        patch.object(service, "claim_pool_customer", wraps=service.claim_pool_customer) as claim,
+        patch.object(restriction, "is_restricted", wraps=restriction.is_restricted) as check,
+        patch.object(repo, "atomic", wraps=repo.atomic) as transaction,
+    ):
+        response = public.post(
+            f"/api/v1/ownership/pool-entries/{entry.id}/claim", content=case.get("raw", RAW), headers=headers,
+        )
+    claim.assert_not_called()
+    check.assert_not_called()
+    transaction.assert_not_called()
+    assert response.status_code == case.get("status", 422), (name, response.status_code, response.text)
     assert response.headers["content-type"].startswith("application/problem+json")
     assert m11["repository"].snapshot() == before
 
@@ -198,6 +236,74 @@ def test_proposed_router_exposes_only_the_get(proposed):
     assert paths == {"/api/v1/ownership/pool-entries/{pool_entry_id}/claim-receipt": ["get"]}
 
 
+def test_shared_app_claim_and_isolated_get_recheck_live_access(monkeypatch):
+    """Only the in-process proposal uses GET. Both routers resolve the same synthetic staff."""
+    from longhao_platform.app import PlatformRuntime
+    from longhao_platform.contracts import PlatformConfig
+    from longhao_platform.http import create_app
+    from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+    from longhao_platform.synthetic_seed import Seeder, assign_owner
+    from longhao_platform.synthetic_world import existing_world
+    from modules.customer_identity_application.ports import VerifiedIdentity
+    from modules.ownership_pool.plugin import _context_resolver
+
+    monkeypatch.setenv("LONGHAO_DECISION_SQLITE_PATH", ":memory:")
+    monkeypatch.setenv("LONGHAO_M10_STATE_PATH", "")
+    runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
+    world = existing_world(runtime)
+
+    def snapshot():
+        return tuple(world.modules[name].repository.snapshot() for name in ("M10", "M11", "M12"))
+
+    with TestClient(create_app(runtime)) as client:
+        seed = Seeder(client, world)
+        policies = "/ownership/company-pool-policies"
+        draft = seed.call("sales-supervisor", "POST", policies, {"lapse_days": 7, "departure_immediate": True})
+        seed.call("sales-supervisor-2", "POST", f"{policies}/{draft.body['id']}/approval",
+                  {"decision": "approve"}, etag=draft.etag)
+        proof = seed.asset("synthetic claim identity")
+        seed.service("M01", "identity_provider").register(proof.asset_id, VerifiedIdentity(
+            "legendflow", "synthetic:claim", "https://legendflow.example.invalid", "longhao-ops",
+            seed.now, seed.now + timedelta(days=30), "aal2", "合成認領客戶", "claim@example.invalid",
+        ))
+        customer = seed.call("cms-operator", "POST", "/customers", {
+            "external_system": "legendflow", "verified_identity_proof_ref": proof.asset_id,
+            "display_name": "合成認領客戶", "marketing_source_ref": "campaign:synthetic-2026q4",
+        })
+        owner = assign_owner(seed, customer.body["id"], "sales-2")
+        released = seed.call("sales-supervisor", "POST", f"/ownership/assignments/{owner}/release",
+                             {"reason_code": "handoff"}, etag='"1"', expect=(201,))
+        entry = world.modules["M11"].repository.snapshot().pool_entries[world.tenant_id, released.body["id"]]
+        raw = RAW.replace(SALES_A.encode(), seed.actor("sales").upper().encode())
+        auth = {"Authorization": PERSONAS_BY_KEY["sales"].authorization}
+        assert post(client, entry, raw=raw, headers=auth).status_code == 201
+        assert get_receipt(client, entry, raw=raw, headers=auth).status_code == 404
+        assert not world.failures
+        committed = snapshot()
+        assert not committed[0].conversions and not committed[2].entries
+
+        isolated = FastAPI()
+        isolated.include_router(create_proposed_claim_receipt_router(
+            seed.service("M11", "service"), _context_resolver(runtime),
+        ), prefix="/api/v1")
+        with TestClient(isolated) as lookup:
+            def read(persona):
+                headers = {"Authorization": PERSONAS_BY_KEY[persona].authorization}
+                response = get_receipt(lookup, entry, raw=raw, headers=headers)
+                assert response.headers["Cache-Control"] == "no-store"
+                return response
+
+            assert read("sales-2").json() == {"kind": "unknown"}
+            assert read("sales-supervisor").status_code == 403
+            assert read("sales").json()["command"]["body"].encode() == raw
+            restriction = seed.service("M11", "restriction")
+            restriction.restrict(world.tenant_id, entry.customer_id)
+            assert read("sales").json() == {"kind": "unknown"}
+            restriction.clear(world.tenant_id, entry.customer_id)
+            assert read("sales").json()["kind"] == "accepted"
+            assert snapshot() == committed
+
+
 @pytest.mark.parametrize("override", [
     {"X-Original-Body-SHA256": sha256(b"other").hexdigest()},
     {"X-Original-Customer-Id": str(uuid4())},
@@ -224,16 +330,19 @@ def test_proposed_get_invalid_inputs_are_422_without_effect(m11, proposed, entry
     assert m11["repository"].snapshot() == before
 
 
-def test_proposed_get_duplicate_original_headers_rejected(m11, public, proposed, entry):
+@pytest.mark.parametrize("duplicate", ["X-Original-Idempotency-Key", "X-Original-If-Match"])
+def test_proposed_get_duplicate_original_headers_rejected(m11, public, proposed, entry, duplicate):
     assert post(public, entry).status_code == 201
     before = m11["repository"].snapshot()
     h = [
         ("X-Original-Customer-Id", entry.customer_id), ("X-Original-Idempotency-Key", KEY),
-        ("X-Original-Idempotency-Key", KEY), ("X-Original-If-Match", f'"{entry.version}"'),
+        ("X-Original-If-Match", f'"{entry.version}"'),
         ("X-Original-Body-SHA256", sha256(RAW).hexdigest()),
     ]
+    h.append((duplicate.lower(), dict(h)[duplicate]))
     response = proposed.get(f"/api/v1/ownership/pool-entries/{entry.id}/claim-receipt", headers=h)
     assert response.status_code == 422
+    assert response.headers["Cache-Control"] == "no-store"
     assert m11["repository"].snapshot() == before
 
 
@@ -395,7 +504,9 @@ def test_deep_nesting_is_422_with_zero_increment(m11, who, entry):
     assert m11["repository"].snapshot() == before
     # legal Unicode escapes remain accepted byte-for-byte
     escaped = RAW.replace(b'"pool_claim"', b'"pool_claim\\u00e9"')
-    assert post(client, entry, raw=escaped).status_code != 500
+    assert post(client, entry, raw=escaped).status_code == 201
+    receipt = m11["repository"].snapshot().idempotency[TENANT, SALES_A, "claim_pool_customer", KEY]
+    assert receipt.claim_evidence.raw_body == escaped
 
 
 def test_zero_padded_content_length_is_413_not_500(m11, who, entry):
