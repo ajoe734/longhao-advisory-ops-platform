@@ -27,6 +27,14 @@
 | 舊回應缺少權限或格式不符 | legacy GET missing、failure, invalid ETag、getIncident | 單獨反例從成功 GET 刪除權限欄，仍可見分軸狀態，但無按鈕、角色推定或預取。既有字串型別反例也維持唯讀 | I | 只在反例變造回應 |
 | 同版獨審、必要 CI 及接回母卡 | PR head、handoff 與 GitHub bus | 以 PR 本文及本卡 CANDIDATE_SHA 記錄完整候選。待 Antigravity2 同版獨審、必要 CI 和合併後接回 UX5-OPS W04 | 依候選紀錄核對 | 未計入母卡驗收 |
 
+## 同步 dev 後的重驗
+
+交審前 dev 合入 [#255](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/255)，只涉及 UAT 及 CI。本卡當時尚無 PR、鎖定候選或在跑的遠端 CI。以一般 merge 將 `49000e3c64c9b51f8b5b97fe570ce78ef1f5b070` 合入 `1040cfeea671a0901d93b0ca04add0f1cf90031f`，重驗版本為 `93ab9d7e7da461b72f2801b3953a498758e5affb`。後續僅補本文，完整交審 SHA 見 PR 與 handoff。
+
+- 依 I 重建並直接執行完整資安工作頁 32 過、核心及 HTTP 208 過、recovery 與 QA 569 過、recovery DOM 與返回焦點 126 過。各套件均 0 敗、0 略過、退出 0。包含關係同下表。舊補權路徑搜尋仍無命中。
+- `git diff --exit-code 1040cfee HEAD -- apps/admin apps/api tests/modules/recovery qa` 在重驗版本退出 0。先前與 b7d6563a 比對整個 recovery 目錄時差異僅本文，排除本文後程式和測試一致。相對 dev 只變更本卡五檔，`git diff --check origin/dev...HEAD` 退出 0。
+- 重跑下方契約、文件及公開庫檢查，均退出 0。契約與文件筆數相同，公開庫定向檢查涵蓋 1,687 檔。
+
 ## 本輪正式套件與呼叫端核對（I）
 
 程式及測試版本 `b7d6563ac2a025d8adc520ca4f9dae0cc96b3ceb`。從 `579d20d4` 到此版只變更工作頁測試。下列 Node 指令均執行已落地檔案。前輪透過 stdin 改寫測試的探針只供定位，未計入本輪結果。在 579d20d4 建置並執行 E 重現失敗。前端未變，沿用同份建置於本輪程式及測試版本重跑。新 checkout 可由下列建置指令開始。
