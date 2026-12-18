@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
 import { addDays, idempotencyKey } from "../../shell/runtime";
 import { CaseDecision, getCaseWithClosure } from "../service_cases/CaseDetail";
 import { M13ApiError } from "../service_cases/api";
@@ -7,17 +7,110 @@ import { ServiceWorkspaceApi, type PagePosition, type ServiceWorkspaceCase } fro
 import { CHANNELS, SERVICE_ORIGINS } from "./CaseIntake";
 import { ServiceCostEvidence } from "./ServiceCostEvidence";
 
-type Command = (key: string) => Promise<unknown>;
-type Execute = (command: Command) => void;
+type Command =
+  | { action: "add_case_interaction" | "escalate_service_case" | "assign_service_case" | "record_service_fulfillment" | "draft_service_response" }
+  | { action: "approve_service_response_draft"; draftId: string; draftVersion: number; text: string }
+  | { action: "send_service_response"; approvalVersion: number };
+type Execute = (command: Command, body: Record<string, unknown>) => void;
+type Original = Readonly<Command & {
+  caseId: string; tenantId: string; customerId: string | null; version: number; etag: string;
+  key: string; body: Readonly<Record<string, unknown>>;
+}>;
+type Pending = { phase: "sending" } | { phase: "unknown"; request: Original; refused?: number };
 type Snapshot = {
-  api: ServiceWorkspaceApi;
+  observed?: Pending;
   caseRow: Awaited<ReturnType<typeof getCaseWithClosure>>;
   contacts: Awaited<ReturnType<ServiceWorkspaceApi["interactions"]>>;
   workflow: Awaited<ReturnType<ServiceWorkspaceApi["workflow"]>>;
   fulfillments: Awaited<ReturnType<ServiceWorkspaceApi["fulfillments"]>>;
 };
-type Pending = { key: string; command: Command };
 type Pager = { position: PagePosition; first: () => void; next: (cursor: string, asOf: string) => void };
+
+// App memoizes authorizedFetch per login. Only unresolved commands survive leaving the work tab.
+type Result = { error?: string; reload?: boolean; notice?: string };
+type Session = {
+  id: number;
+  pending: Map<string, Pending>;
+  listeners: Set<(id: string, result: Result) => void>;
+};
+const sessions = new WeakMap<typeof fetch, Session>();
+let nextSession = 0;
+
+const ACTIONS = {
+  add_case_interaction: "附加互動", escalate_service_case: "交接原案件", assign_service_case: "指派承辦人",
+  record_service_fulfillment: "記錄實際履約", draft_service_response: "建立草稿",
+  approve_service_response_draft: "記錄覆核", send_service_response: "排程已核准回覆",
+};
+
+function workspaceFetch(fetcher: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const writing = init?.method === "POST";
+    const response = await fetcher(input, writing ? init : { ...init, cache: "no-store" });
+    // Both clients otherwise expose only the problem body's status, which a gateway can contradict.
+    if (writing && (response.status === 408 || response.status >= 500)) throw new Error("結果尚未確認");
+    return response;
+  };
+}
+
+function send(api: ServiceWorkspaceApi, request: Original) {
+  const { caseId, etag, body, key } = request;
+  switch (request.action) {
+    case "add_case_interaction": return api.cases.addInteraction(caseId, etag, body, key);
+    case "escalate_service_case": return api.cases.escalateCase(caseId, etag, body, key);
+    case "assign_service_case": return api.cases.assignCase(caseId, etag, body, key);
+    case "record_service_fulfillment": return api.recordFulfillment(caseId, etag, body, key);
+    case "draft_service_response": return api.cases.draftResponse(caseId, etag, body, key);
+    case "approve_service_response_draft": return api.cases.approveDraft(request.draftId, `"${request.draftVersion}"`, body, key);
+    case "send_service_response": return api.cases.sendResponse(caseId, etag, body, key);
+  }
+}
+
+function replayBlock(pending: Pending, snapshot: Snapshot) {
+  if (pending.phase !== "unknown" || snapshot.observed !== pending) return "請先重讀原案件，核對版本及操作權限。";
+  const { request } = pending;
+  const { caseRow, workflow } = snapshot;
+  const item: ServiceWorkspaceCase = caseRow.value;
+  if (item.id !== request.caseId || item.tenant_id !== request.tenantId || item.customer_id !== request.customerId)
+    return "案件歸屬已變更，請洽主管核對原案，勿重送。";
+  if (caseRow.etag !== request.etag)
+    return `原案 v${request.version}，目前 v${item.version}。請核對案件歷程及原筆紀錄，勿重送。`;
+  if (request.action === "approve_service_response_draft") {
+    const row = workflow.items.find(entry => entry.id === request.draftId);
+    const draft = row && "record_type" in row && row.record_type === "draft" && row.draft;
+    if (!draft || draft.id !== request.draftId || draft.case_id !== request.caseId || draft.tenant_id !== request.tenantId
+        || draft.version !== request.draftVersion || draft.text !== request.text
+        || !draft.allowed_actions.includes(request.action))
+      return "無法確認原草稿版本或覆核權限，請核對原草稿與覆核紀錄，勿重送。";
+  } else if (!item.allowed_actions.includes(request.action)) {
+    return "目前沒有原操作權限，請洽主管核對權限及原筆紀錄，勿重送。";
+  }
+  if (item.category === "complaint" || item.category === "research_question") {
+    const target = request.body.assignee_id ?? request.body.target_actor_id;
+    if (target && !item.eligible_handlers?.some(handler => handler.actor_id === target))
+      return "原承辦人已不在合資格名單，請洽主管核對資格及交接紀錄，勿重送。";
+  }
+  if (request.action === "send_service_response") {
+    const row = workflow.items.find(entry => entry.id === request.body.approval_id);
+    const approval = row && "record_type" in row && row.record_type === "approval" && row.approval;
+    if (!approval || approval.id !== request.body.approval_id || approval.tenant_id !== request.tenantId
+        || approval.version !== request.approvalVersion || approval.approval_mode !== request.body.approval_mode
+        || approval.template_version !== request.body.template_version
+        || approval.decision !== "approve" || approval.draft_id !== request.body.draft_id
+        || approval.draft_content_sha256 !== request.body.draft_content_sha256 || approval.valid_until !== request.body.valid_until)
+      return "無法確認原核准紀錄，請核對原草稿與通路回執，勿重送。";
+  }
+  if (request.action === "approve_service_response_draft" || request.action === "send_service_response") {
+    if (!(Date.parse(String(request.body.valid_until)) > Date.now()))
+      return "原請求已逾有效期限，請核對覆核紀錄與回執，勿重送。";
+    const publications = item.linked_publication_id ? [item.linked_publication_id] : [];
+    if (JSON.stringify(publications) !== JSON.stringify(request.body.publication_reference_ids))
+      return "案件引用已變更，請核對原發布版本與覆核紀錄，勿重送。";
+  }
+  if (pending.refused === 412) return "重送遭拒，原版本已失效。請洽主管核對案件歷程與原筆紀錄，勿重送。";
+  if (pending.refused === 401 || pending.refused === 403 || pending.refused === 404)
+    return "重送遭拒，請洽主管核對原筆紀錄與操作權限，勿重送。";
+  return "";
+}
 
 const OUTCOME = {
   research_explained: "已說明核准研究",
@@ -62,7 +155,7 @@ function toUtc(local: string) { return new Date(local).toISOString(); }
 
 function readable(error: unknown) {
   if (error instanceof M13ApiError && error.problem.status === 412) return "案件已更新，請核對新版本後再送出。";
-  return error instanceof Error ? error.message : "作業失敗，請重試。";
+  return error instanceof Error && error.message ? error.message : "作業失敗，請重試。";
 }
 
 async function hashText(text: string) {
@@ -70,63 +163,126 @@ async function hashText(text: string) {
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: string; fetcher: typeof fetch }) {
-  const api = useMemo(() => new ServiceWorkspaceApi(fetcher), [fetcher]);
+type WorkbenchProps = { caseId: string; fetcher: typeof fetch };
+
+export function ServiceFulfillmentWorkbench(props: WorkbenchProps) {
+  let session = sessions.get(props.fetcher);
+  if (!session) {
+    session = { id: ++nextSession, pending: new Map(), listeners: new Set() };
+    sessions.set(props.fetcher, session);
+  }
+  // Changing case or login discards the view, form values, pagination and prior results together.
+  return <CaseWorkbench key={session.id + ":" + props.caseId} {...props} session={session} />;
+}
+
+function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session: Session }) {
+  const transport = useMemo(() => workspaceFetch(fetcher), [fetcher]);
+  const api = useMemo(() => new ServiceWorkspaceApi(transport), [transport]);
   const contactPager = usePager();
   const workflowPager = usePager();
   const fulfillmentPager = usePager();
   const [revision, setRevision] = useState(0);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [loadError, setLoadError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [commandError, setCommandError] = useState("");
-  const [pending, setPending] = useState<Pending | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<Result>({});
+  const [pending, setPending] = useState(() => session.pending.get(caseId));
   const positions = [contactPager.position, workflowPager.position, fulfillmentPager.position] as const;
+
+  function refresh() {
+    setSnapshot(null);
+    setRevision(value => value + 1);
+  }
+
+  // A response may land after unmount or after another reader has opened this same case.
+  useLayoutEffect(() => {
+    function receive(id: string, outcome: Result) {
+      if (id !== caseId) return;
+      setPending(session.pending.get(id));
+      setResult(outcome);
+      if (outcome.reload) refresh();
+    }
+    session.listeners.add(receive);
+    return () => { session.listeners.delete(receive); };
+  }, [session, caseId]);
+
+  function update(attempt?: Pending, outcome: Result = {}) {
+    if (attempt) session.pending.set(caseId, attempt);
+    else session.pending.delete(caseId);
+    session.listeners.forEach(receive => receive(caseId, outcome));
+  }
 
   useEffect(() => {
     let active = true;
+    // A GET begun before the last uncertain outcome cannot authorize a replay.
+    const observed = session.pending.get(caseId);
     setLoadError("");
     setSnapshot(null);
-    Promise.all([getCaseWithClosure(fetcher, caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
+    Promise.all([getCaseWithClosure(transport, caseId), api.interactions(caseId, positions[0]), api.workflow(caseId, positions[1]), api.fulfillments(caseId, positions[2])])
       .then(([caseRow, contacts, workflow, fulfillments]) => {
-        if (active) setSnapshot({ api, caseRow, contacts, workflow, fulfillments });
+        if (!active) return;
+        // A malformed string also has .includes(), but cannot establish permission.
+        if (!Array.isArray(caseRow.value.allowed_actions) || workflow.items.some(entry =>
+          "record_type" in entry && entry.record_type === "draft" && !Array.isArray(entry.draft?.allowed_actions))) {
+          setLoadError("無法確認操作權限，請重新整理。");
+          return;
+        }
+        setSnapshot({ observed, caseRow, contacts, workflow, fulfillments });
       }, (error: unknown) => { if (active) setLoadError(readable(error)); });
     return () => { active = false; };
     // The position objects are stable until their own timeline is changed.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, caseId, revision, ...positions]);
+  }, [api, transport, caseId, session, revision, ...positions]);
 
-  const refresh = () => setRevision((value) => value + 1);
-  const execute = async ({ command, key }: Pending) => {
-    setBusy(true);
-    setCommandError("");
-    setNotice("");
-    try {
-      await command(key);
-      setPending(null);
-      setNotice("作業已記錄。");
-      refresh();
-    } catch (failure) {
-      if (failure instanceof M13ApiError && failure.problem.status < 500) {
-        setPending(null);
-        setCommandError(readable(failure));
-        if ([401, 403, 412].includes(failure.problem.status)) refresh();
-      } else {
-        setPending({ command, key });
-        setCommandError("結果尚未確認。請重讀案件或沿用原請求重試。");
-      }
-    } finally {
-      setBusy(false);
-    }
-  };
-  const run: Execute = (command) => void execute({ command, key: idempotencyKey("service_workspace") });
-
-  if (loadError) return <p role="alert">{loadError} <button onClick={refresh}>重新整理</button></p>;
-  // Hide the previous case and its financial evidence before the next load effect runs.
-  if (snapshot?.api !== api || snapshot.caseRow.value.id !== caseId) return <p role="status">正在載入案件及證據…</p>;
+  if (loadError) return <p role="alert">{pending ? "原請求結果尚未確認，請確認查閱權限後重新整理。" : loadError} <button onClick={refresh}>重新整理</button></p>;
+  if (!snapshot) return <p role="status">正在載入案件及證據…</p>;
   const { caseRow, contacts, workflow, fulfillments } = snapshot;
   const item: ServiceWorkspaceCase = caseRow.value;
+  const blocked = pending && replayBlock(pending, snapshot);
+
+  async function execute(request: Original, retry: boolean) {
+    try {
+      await send(api, request);
+      update(undefined, { notice: "作業已記錄。", reload: true });
+    } catch (failure) {
+      const status = failure instanceof M13ApiError ? failure.problem.status : undefined;
+      if (status && status >= 400 && status < 500 && status !== 408) {
+        const reload = [401, 403, 404, 412].includes(status);
+        if (!retry) {
+          update(undefined, { error: readable(failure), reload });
+          return;
+        }
+        // A refused retry alone cannot settle the original, possibly committed POST.
+        update({ phase: "unknown", request, refused: status }, {
+          error: reload ? undefined : "重送遭拒，請核對原筆紀錄與權限。", reload,
+        });
+        return;
+      }
+      update({ phase: "unknown", request });
+    }
+  }
+
+  const run: Execute = async (command, body) => {
+    if (session.pending.has(caseId)) return;
+    update({ phase: "sending" });
+    if (command.action === "approve_service_response_draft") {
+      try {
+        body = { ...body, draft_content_sha256: await hashText(command.text) };
+      } catch {
+        update(undefined, { error: "無法核對草稿內容，尚未送出覆核。" });
+        return;
+      }
+    }
+    await execute(Object.freeze({
+      ...command, caseId, tenantId: item.tenant_id, customerId: item.customer_id, version: item.version,
+      etag: caseRow.etag, key: idempotencyKey("service_workspace"), body: Object.freeze(body),
+    }), false);
+  };
+
+  function retry(attempt: Pending, current: Snapshot) {
+    if (attempt.phase !== "unknown" || session.pending.get(caseId) !== attempt || replayBlock(attempt, current)) return;
+    update({ phase: "sending" });
+    void execute(attempt.request, true);
+  }
 
   return <div className="ux-service-stack">
     <header>
@@ -137,13 +293,18 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
       {item.handoff_queue && <p>交接佇列 {queueLabel(item.handoff_queue)}</p>}
       {item.handoff_context_asset_id && <p>交接證據 {item.handoff_context_asset_id}</p>}
     </header>
-    {notice && <p role="status">{notice}</p>}
-    {commandError && <p role="alert">{commandError}</p>}
-    {pending && <div className="ux-service-actions">
-      <button disabled={busy} onClick={() => void execute(pending)}>重送原請求</button>
-      <button disabled={busy} onClick={() => { setPending(null); refresh(); }}>重讀原案件</button>
-    </div>}
-    <fieldset className="ux-service-stack ux-service-fieldset" disabled={busy || !!pending}>
+    {result.notice && <p role="status">{result.notice}</p>}
+    {result.error && <p role="alert">{result.error}</p>}
+    {pending?.phase === "sending" && <p role="status">作業送出中，請勿重複送出。</p>}
+    {pending?.phase === "unknown" && <aside role="alert">
+      <p>{ACTIONS[pending.request.action]}（原案 v{pending.request.version}）結果尚未確認。
+        {blocked || "版本及權限已核對，僅可沿用原請求重送。"}</p>
+      <div className="ux-service-actions">
+        <button onClick={refresh}>重讀原案件</button>
+        {!blocked && <button onClick={() => retry(pending, snapshot)}>重送原請求</button>}
+      </div>
+    </aside>}
+    <fieldset className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
       <section className="panel ux-service-stack">
         <h3>跨通路受理</h3>
         {contacts.items.length > 0 ? <ul className="ux-service-channels">
@@ -153,11 +314,11 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
           </li>)}
         </ul> : <p>目前沒有附加互動。</p>}
         <TimelinePaging label="互動分頁" next={contacts.next_cursor} asOf={contacts.as_of} pager={contactPager} />
-        {item.allowed_actions.includes("add_case_interaction") && <InteractionForm submit={(body) => run((key) => api.cases.addInteraction(caseId, caseRow.etag, body, key))} />}
+        {item.allowed_actions.includes("add_case_interaction") && <InteractionForm submit={(body) => run({ action: "add_case_interaction" }, body)} />}
       </section>
       <CaseHandoff item={item}
-        escalate={(body) => run((key) => api.cases.escalateCase(caseId, caseRow.etag, body, key))}
-        assign={(body) => run((key) => api.cases.assignCase(caseId, caseRow.etag, body, key))} />
+        escalate={(body) => run({ action: "escalate_service_case" }, body)}
+        assign={(body) => run({ action: "assign_service_case" }, body)} />
       <section className="panel ux-service-stack">
         <h3>實際履約</h3>
         {fulfillments.items.length ? <ol>{fulfillments.items.map((row) => <li key={row.id}>
@@ -167,13 +328,13 @@ export function ServiceFulfillmentWorkbench({ caseId, fetcher }: { caseId: strin
         </li>)}</ol> : <p>尚無履約紀錄。</p>}
         <TimelinePaging label="履約分頁" next={fulfillments.next_cursor} asOf={fulfillments.as_of} pager={fulfillmentPager} />
         {item.allowed_actions.includes("record_service_fulfillment") && <FulfillmentForm item={item}
-          submit={(body) => run((key) => api.recordFulfillment(caseId, caseRow.etag, body, key))} />}
+          submit={(body) => run({ action: "record_service_fulfillment" }, body)} />}
       </section>
       <ServiceCostEvidence api={api} serviceCase={item} />
-      <ResponseFlow api={api} caseId={caseId} item={item} etag={caseRow.etag}
+      <ResponseFlow api={api} item={item}
         workflow={workflow} pager={workflowPager} run={run} />
       <CaseDecision key={item.id + item.version} item={item} closure={caseRow.closure}
-        fetcher={fetcher} onReload={refresh} disabled={busy || !!pending} />
+        fetcher={fetcher} onReload={refresh} disabled={!!pending} />
     </fieldset>
   </div>;
 }
@@ -275,8 +436,8 @@ function FulfillmentForm({ item, submit }: { item: ServiceWorkspaceCase; submit:
   </form>;
 }
 
-function ResponseFlow({ api, caseId, item, etag, workflow, pager, run }: {
-  api: ServiceWorkspaceApi; caseId: string; item: ServiceWorkspaceCase; etag: string;
+function ResponseFlow({ api, item, workflow, pager, run }: {
+  api: ServiceWorkspaceApi; item: ServiceWorkspaceCase;
   workflow: Snapshot["workflow"]; pager: Pager; run: Execute;
 }) {
   const [receipt, setReceipt] = useState<ServiceResponse | null>(null);
@@ -284,17 +445,17 @@ function ResponseFlow({ api, caseId, item, etag, workflow, pager, run }: {
   const drafts = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "draft" ? [entry.draft] : []);
   const approvals = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "approval" && entry.approval.decision === "approve" ? [entry.approval] : []);
   const responses = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "response" ? [entry.response] : []);
-  const approvedPublications = item.linked_publication_id ? [item.linked_publication_id] : [];
+  const approvedPublications = Object.freeze(item.linked_publication_id ? [item.linked_publication_id] : []);
   const canSend = item.allowed_actions.includes("send_service_response");
   return <section className="panel ux-service-stack">
     <h3>回覆草稿、覆核與回執</h3>
     {item.allowed_actions.includes("draft_service_response") && <form className="ux-service-form" onSubmit={(event) => {
       const value = formReader(event);
       const body = {
-        knowledge_version: value("kb_version"), approved_source_refs: value("refs").split(/[\s,]+/).filter(Boolean),
+        knowledge_version: value("kb_version"), approved_source_refs: Object.freeze(value("refs").split(/[\s,]+/).filter(Boolean)),
         intent: value("intent"), requested_tone: "professional", model_policy_version: "local-drafting-v1",
       };
-      run((key) => api.cases.draftResponse(caseId, etag, body, key));
+      run({ action: "draft_service_response" }, body);
     }}>
       <label>知識版本<input name="kb_version" defaultValue="kb-2026.11" maxLength={80} required /></label>
       <label>核准來源 ID（用空白或逗號分隔）<input name="refs" required /></label>
@@ -314,11 +475,11 @@ function ResponseFlow({ api, caseId, item, etag, workflow, pager, run }: {
         if (draft.text === null) return;
         const text = draft.text;
         const expiry = addDays(1);
-        run(async (key) => api.cases.approveDraft(draft.id, `"${draft.version}"`, {
-          draft_content_sha256: await hashText(text), decision,
+        run({ action: "approve_service_response_draft", draftId: draft.id, draftVersion: draft.version, text }, {
+          decision,
           approval_mode: "human_reviewed", template_version: "manual", policy_version: "synthetic-m13-service-v1",
           reason_code: reason, publication_reference_ids: approvedPublications, valid_until: expiry,
-        }, key));
+        });
       }}>
         <label>覆核結果<select name="decision"><option value="approve">核准</option><option value="reject">退回</option></select></label>
         <label>覆核理由<input name="reason" maxLength={80} required /></label>
@@ -335,7 +496,7 @@ function ResponseFlow({ api, caseId, item, etag, workflow, pager, run }: {
         channel_binding_id: value("binding"), channel: value("channel"),
         publication_reference_ids: approvedPublications, valid_until: approval.valid_until,
       };
-      run((key) => api.cases.sendResponse(caseId, etag, body, key));
+      run({ action: "send_service_response", approvalVersion: approval.version }, body);
     }}>
       <label>核准紀錄<select name="approval" required>{approvals.map((row) => <option key={row.id} value={row.id}>草稿 {row.draft_id}</option>)}</select></label>
       <label>通路<select name="channel"><option value="email">電子郵件</option><option value="web">網站</option>
