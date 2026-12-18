@@ -6,14 +6,14 @@ UX5-ATTRIBUTION-DEV-3 接回 [UX5-ATTRIBUTION](../../../../project/ux-v5-workpac
 
 保留 [claim_pool_customer](../../../../api/openapi.yaml) 的 `POST /api/v1/ownership/pool-entries/{pool_entry_id}/claim`、`staffBearer`、sales 本人、`Idempotency-Key`、強 `If-Match` 和 `PoolClaimRequest` 三個欄位。201 仍回 `MaintenanceAssignment` 和指派 ETag。該 ETag 不能代替送出時的名單版本。
 
-- **DEV-4 已實作**：[M11 router](../../../../apps/api/src/modules/ownership_pool/http.py) 的正式認領 POST 以串流單次讀取（上限 `CLAIM_BODY_MAX_BYTES`＝16 KiB，413）原 bytes，僅接受 `application/json`（可帶 UTF-8 charset，415）且無壓縮編碼（415），再由 controller 對同一份 bytes 解碼一次並傳入 `service.raw_body`；`request.json()` 認領路徑已移除。重複標頭以 `, ` 合併而失敗於嚴格檢查，`If-Match` 須符合 `^"[1-9][0-9]*"$`。以下為原提案敘述：endpoint_for 原只調 `request.json()`。請限制大小與媒體型別，僅接受未壓縮 UTF-8 JSON，於解析前讀取 `raw = await request.body()`。從同一份 bytes 解碼一次給 controller，將 `raw_body=raw` 沿 `handle → _dispatch → claim_pool_customer` 傳入。其他呼叫端若無原始位元組，保留 `None`。禁止從 JSON、欄位順序、客戶端自報摘要或重播內容重建原證。
-- 對照 OpenAPI 要求 `If-Match` 完整符合 `^"[1-9][0-9]*"$`，拒絕重複 header 和非規範數字。現行 `_if_match` 只判正整數並轉 int，無法證明原 header 的字面格式。模組保存的是原 `expected_version`，回傳 `ifMatch` 為其規範強 ETag。
+- [M11 router](../../../../apps/api/src/modules/ownership_pool/http.py) 的正式認領 POST 先解析身分，再由 `_read_limited` 單次讀取 `request.stream()`。宣告長度超限或實收超過 16 KiB 即回 413，無 `Content-Length` 也在收取分段時檢查。`_claim_body` 僅接受未壓縮的 `application/json`（可帶 UTF-8 charset，其他格式回 415）。`parse_claim_json` 從收到的 bytes 解碼，`handle → _dispatch → service.claim_pool_customer` 傳遞同一份 `raw_body`。其他操作維持原解析方式。舊服務呼叫端若無原始位元組，保留 `None`。禁止從 JSON、欄位順序、客戶端自報摘要或重播內容重建原證。
+- 認領與隔離查原使用 `_strong_etag`，版本標頭須完整符合 OpenAPI 的 `^"[1-9][0-9]*"$`。重複值以 `, ` 合併後無法通過檢查。其他操作沿用 `_if_match`。模組保存原 `expected_version`，查原回傳的 `ifMatch` 為該版本的規範強 ETag。
 - [服務](../../../../apps/api/src/modules/ownership_pool/service.py) 對提供的 bytes 重驗 UTF-8、唯一欄名及解析值相符。矛盾或格式無效時拒絕，422 並保留拒絕稽核。無 bytes 的舊呼叫仍可認領，但該收據無法確認精確本文。歷史收據不回填。
 - [既有冪等契約 §5.2](../../../../docs/09-api-events.md) 保持不變。鍵的範圍是 tenant、actor、operation、key。指紋仍為 `canonical_hash({"pool_entry_id": pool_entry_id, **body})`。同鍵同解析值即使換版本或排版仍重播，不能取代首筆證據。不同指紋仍為 409 `idempotency_conflict`。現有 POST 命中時在 `mutate` 的離職、CAS、限制重查前返回，未命中會寫入。禁止以 POST 查原。若要將版本或字節差異改為 409，或改變重播授權順序，須另由 steward 評估既有呼叫者、歷史鍵與雙版本相容性。
 
 ## 2　建議新增唯讀操作
 
-`GET /api/v1/ownership/pool-entries/{pool_entry_id}/claim-receipt`，operationId `lookup_claim_receipt`。交由 steward 在 `api/build_contracts.py` 登錄，產生 OpenAPI、目錄與 RBAC，並接上 M11 的 ROUTES、controller、platform router 及 typed client。禁止 GET body、URL 帶鍵或原本文、共用快取、透過命令 bus 取號、miss fallback 或 worker tick。
+`GET /api/v1/ownership/pool-entries/{pool_entry_id}/claim-receipt`，operationId `lookup_claim_receipt`。DEV-4 的隔離 router 經 `M11Controller._lookup_claim_receipt` 轉接現有服務。正式發布仍須由 steward 在 `api/build_contracts.py` 登錄，產生 OpenAPI、目錄與 RBAC，並接上 M11 的 ROUTES、platform router 及 typed client。禁止 GET body、URL 帶鍵或原本文、共用快取、透過命令 bus 取號、miss fallback 或 worker tick。
 
 | 輸入 | 來源與型別 | 對應模組參數 |
 | --- | --- | --- |
