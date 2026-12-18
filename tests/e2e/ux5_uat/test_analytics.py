@@ -66,7 +66,7 @@ def exercise(client, actors, width):
                 step.update(segment=segment, display="124.175 元", buttons=4 if actor == FINANCE else 0)
                 if actor == SERVICE:
                     assert not body["can_view_economics"] and not cost["can_drill"]
-                    step.update(details=0)
+                    step.update(details=0, detail_requests=0)
         elif route == "service-economics":
             step.update({k: body[k] for k in ("period", "mode", "metric_version", "state", "close_state",
                                              "gaps", "total_cost", "contribution")})
@@ -90,14 +90,14 @@ def exercise(client, actors, width):
     pinned = dict(MOCK, as_of=restricted["period"]["as_of"])
     query(SERVICE, RECORDS, dict(pinned, group="online_model", offset="0"), 403)
     query(SERVICE, "service-economics", pinned, 403)
-    query("sales", "metrics", MOCK, 403).update(message="目前身分無權查看此資料。", tables=0)
+    query("sales", "metrics", MOCK, 403).update(message="目前身分無權查看此資料。", tables=0, detail_requests=0)
     after = counts()
     assert before == after
     return dict(width=width, height=900, locale="zh-TW", timezone="Asia/Taipei", brand="Google Chrome",
                 version="133.0.1.2", result="PASS", steps=steps, before=before, after=after,
                 started=started, finished=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
                 write_requests=0, external_requests=0,
-                screenshots=dict.fromkeys(IMAGES, receipt.digest(png(width))))
+                screenshots={name: receipt.digest(png(width, i)) for i, name in enumerate(IMAGES)})
 
 
 @pytest.fixture(scope="module")
@@ -129,8 +129,8 @@ def analytics_observations():
 def artifacts(folder, trace):
     write_json(folder / "analytics.json", trace)
     for check in trace["checks"]:
-        for state in check["screenshots"]:
-            (folder / f"analytics-{state}-{check['width']}.png").write_bytes(png(check["width"]))
+        for i, state in enumerate(check["screenshots"]):
+            (folder / f"analytics-{state}-{check['width']}.png").write_bytes(png(check["width"], i))
 
 
 def commands():
@@ -160,7 +160,7 @@ def test_synthetic_cost_and_denial_routes(tmp_path, analytics_observations):
     "period", "mode", "timezone", "as_of", "time_query", "metric_version", "source_version",
     "all_versions", "empty_records", "empty_sources", "source_revision", "future", "wrong_id", "group",
     "gap_zero", "gap_text", "gap_display", "mock_note", "economics", "numerator", "missing_ui", "editable",
-    "role", "restricted", "denied", "stale", "denial_message", "writes", "external", "outbox", "exit",
+    "reused_png", "detail_request", "role", "restricted", "denied", "stale", "denial_message", "writes", "external", "outbox", "exit",
 ])
 def test_reject_analytics_evidence(tmp_path, analytics_observations, fault):
     context, rows, original = analytics_observations
@@ -241,6 +241,10 @@ def test_reject_analytics_evidence(tmp_path, analytics_observations, fault):
         del summary["snapshot_visible"]
     elif fault == "editable":
         drill["editable"] = 1
+    elif fault == "detail_request":
+        restricted["detail_requests"] = 1
+    elif fault == "reused_png":
+        check["screenshots"]["drill"] = check["screenshots"]["gap"]
     elif fault == "role":
         restricted["actor"] = FINANCE
     elif fault == "restricted":
@@ -260,6 +264,8 @@ def test_reject_analytics_evidence(tmp_path, analytics_observations, fault):
     elif fault == "exit":
         codes["analytics"] = 1
     artifacts(tmp_path, trace)
+    if fault == "reused_png":
+        (tmp_path / "analytics-drill-1440.png").write_bytes((tmp_path / "analytics-gap-1440.png").read_bytes())
     if fault in ("missing_file", "empty_file", "missing_png", "empty_png"):
         path = tmp_path / ("analytics.json" if fault.endswith("file") else "analytics-drill-1440.png")
         if fault.startswith("missing"):

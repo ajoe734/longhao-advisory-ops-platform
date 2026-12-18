@@ -84,6 +84,12 @@ async function analytics(page, trace, check, actors) {
   const drill = panel.getByRole("region", { name: "指標來源紀錄" });
   const groupRow = cost.getByRole("listitem").filter({ hasText: group });
   const { steps } = check;
+  // Count requests from the page separately from the explicit negative API checks below.
+  let detailRequests = 0;
+  page.on("request", request => {
+    const path = new URL(request.url()).pathname;
+    if (path === api + records || path === api + "service-economics") detailRequests++;
+  });
   const formatTime = at => page.evaluate(value => new Intl.DateTimeFormat("zh-TW", {
     timeZone: "Asia/Taipei", dateStyle: "short", timeStyle: "medium",
   }).format(new Date(value)), at);
@@ -125,6 +131,8 @@ async function analytics(page, trace, check, actors) {
       assert.equal(await panel.locator("table, .analytics-drill, .analytics-economics").count(), 0);
       step.message = await panel.getByRole("alert").locator("p").innerText();
       step.tables = await panel.getByRole("table").count();
+      step.detail_requests = detailRequests;
+      assert.equal(step.detail_requests, 0);
       return;
     }
 
@@ -144,6 +152,7 @@ async function analytics(page, trace, check, actors) {
       mock_label: await panel.getByRole("note").count() });
     const pinned = { ...filters, as_of: period.as_of };
     if (money) {
+      check.stage = isMock ? "mock-economics" : "gap-economics";
       const child = await exchange(money, actor, pinned);
       const data = child.body;
       assert.deepEqual(data.period, period);
@@ -157,6 +166,7 @@ async function analytics(page, trace, check, actors) {
       Object.assign(child.step, { state: data.state, gaps: data.gaps, close_state: data.close_state,
         total_cost: data.total_cost, contribution: data.contribution, contributions, gaps_visible: true });
     }
+    check.stage = actor === service ? "restricted" : isMock ? "cost" : "gap";
     if (!isMock) {
       await exact(source, "尚缺完整成本清冊及可核對的同期有效服務戶。");
       step.display = await cost.locator("td").first().locator(":scope > strong").innerText();
@@ -172,6 +182,8 @@ async function analytics(page, trace, check, actors) {
       step.buttons = await cost.getByRole("button").count();
       if (actor === service) {
         assert.equal(step.buttons, 0);
+        step.detail_requests = detailRequests;
+        assert.equal(step.detail_requests, 0);
         step.details = await panel.locator(".analytics-drill, .analytics-economics").count();
         assert.equal(step.details, 0);
         assert.equal(await panel.getByText("shared-study-1", { exact: true }).count(), 0);
@@ -198,6 +210,7 @@ async function analytics(page, trace, check, actors) {
   assert.deepEqual(body.period, summary.period);
   assert.equal(body.metric_version, summary.metric_version);
   assert.equal(body.source_version, summary.source_version);
+  assert.equal(body.mode, summary.mode);
   assert.equal(body.metric, metric);
   assert.equal(body.records.length, 1);
   const row = body.records[0];
@@ -216,6 +229,7 @@ async function analytics(page, trace, check, actors) {
   await screenshot(page, check, "drill", drill);
 
   check.stage = "restricted";
+  detailRequests = 0;
   await identity.selectOption(service);
   await drill.waitFor({ state: "detached" });
   await cost.waitFor();

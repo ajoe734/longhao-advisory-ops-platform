@@ -440,11 +440,11 @@ def analytics_steps(check):
                  contributions=["4,999.99", "351.65", "1,561.67", "3,086.67"]),
         response(finance, records, mock, mock_time, metric=metric, source_version=version, records=[original],
                  total=1, next_offset=None, gaps=[], visible_ids=source_ids, editable=0),
-        response(service, "metrics", mock, service_time, **segmented, buttons=0, details=0,
+        response(service, "metrics", mock, service_time, **segmented, buttons=0, details=0, detail_requests=0,
                  can_drill=False, can_view_economics=False),
         rejection(service, records, dict(restricted, offset="0", group="online_model")),
         rejection(service, "service-economics", restricted),
-        rejection("sales", "metrics", mock, message="目前身分無權查看此資料。", tables=0),
+        rejection("sales", "metrics", mock, message="目前身分無權查看此資料。", tables=0, detail_requests=0),
     ]
     for index, (actual, required) in enumerate(zip(steps, expected, strict=True)):
         require(same(actual, required), f"invalid analytics observation {index + 1} at {check['width']}")
@@ -470,7 +470,8 @@ def analytics_evidence(folder, context, trace, code, evidence):
                     "invalid analytics failure")
             failures.append(f"{width} {check['stage']} {check['failure']}")
             continue
-        require(check["result"] == "PASS" and images.keys() == states and set(check) == {
+        require(check["result"] == "PASS" and images.keys() == states
+                and len(set(images.values())) == len(states) and set(check) == {
             "width", "height", "locale", "timezone", "brand", "version", "result", "steps", "screenshots",
             "before", "after", "started", "finished", "write_requests", "external_requests",
         }, "invalid analytics check")

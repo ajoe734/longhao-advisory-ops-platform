@@ -39,7 +39,7 @@ def test_ledger_drift():
         receipt.decode('{"result":"FAIL","result":"PASS"}')
 
 
-def png(width):
+def png(width, shade=0):
     """Generate a blank PNG in memory for file integrity tests, never retained as UAT evidence."""
     import struct
     import zlib
@@ -48,7 +48,7 @@ def png(width):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
 
     header = struct.pack(">IIBBBBB", width, 900, 8, 0, 0, 0, 0)
-    pixels = zlib.compress(bytes((1 + width) * 900))
+    pixels = zlib.compress((b"\0" + bytes([shade]) * width) * 900)
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
 
 
