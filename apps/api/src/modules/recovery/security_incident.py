@@ -244,16 +244,18 @@ class SecurityIncidents:
                              revision["history"][0]["at"])
         return all(approval[k] == value for k, value in expected.items())
 
-    def _recheck(self, actor: Principal, action: str, facts: Impact, revision: dict | None) -> bool:
-        """Check material on both sides of the final decision read, including read-only use."""
+    def _check_material(self, actor: Principal, action: str, facts: Impact) -> None:
         if self._facts(actor, facts.incident_id, action) != facts:
             raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
+
+    def _recheck(self, actor: Principal, action: str, facts: Impact, revision: dict | None) -> bool:
+        """Check material on both sides of the final decision read, including read-only use."""
+        self._check_material(actor, action, facts)
         approval = _last(revision, "approve") if revision else None
         if not approval:
             return False
         live = self._live(facts, revision, approval)
-        if self._facts(actor, facts.incident_id, action) != facts:
-            raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
+        self._check_material(actor, action, facts)
         return live
 
     def _record(self, revisions: list[dict], facts: Impact, actor: Principal, command: Command,
@@ -326,17 +328,18 @@ class SecurityIncidents:
         version = row.version if row else 0
         revisions = row.state["revisions"] if row else []
         revision = revisions[-1] if revisions else None
-        current = revision if revision and revision["digest"] == facts.digest else None
+        approval = _last(revision, "approve") if revision and revision["digest"] == facts.digest else None
+        live = approval and self._live(facts, revision, approval)
         # Restricted reads have their own authority and never probe other actions.
         grants = []
         if action == "view":
             grants = [name for name in _WORKBENCH_ACTIONS if self._allowed(actor, uid, name)]
-        approved = self._recheck(actor, action, facts, current)
-        if grants or approved:
+        approved = self._recheck(actor, action, facts, revision if live else None)
+        if grants:
             # Neither revocation nor material drift needs to advance the aggregate.
             # Only retain grants seen on both sides of the evidence read.
             grants = [name for name in grants if self._allowed(actor, uid, name)]
-            approved = self._recheck(actor, action, facts, current if approved else None)
+            self._check_material(actor, action, facts)
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
         if (latest.version if latest else 0) != version:
