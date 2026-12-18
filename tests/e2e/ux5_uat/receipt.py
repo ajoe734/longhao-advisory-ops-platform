@@ -1414,6 +1414,146 @@ def delivery_evidence(folder, context, trace, code, evidence):
     return None
 
 
+REFUND_PHASES = ("initial", "lookup", "reload", "denied")
+FINANCE_OPERATOR = "21d700ea-4060-54df-a142-90a34fbdd373"
+FINANCE_CHECKER = "e5c4b37e-e5f5-557f-a546-c1d709ec0c85"
+
+
+def refund_view(identifier, body):
+    """Reconstruct RefundDetails and its StatePanel from the original M14 response."""
+    view = dict(heading=["退款 " + identifier], buttons=[["重查進度", False]], forms=0,
+                fields=[], links=[], unknown=[], payment=[])
+    if "refund" not in body:
+        return dict(view, guidance=[f'操作失敗：{body["code"]}：{body["detail"]}（{body["correlation_id"]}）'])
+    row, source = body["refund"], body["source"]
+    payment = source["original_payment"]
+    contract = row["contract_id"]
+    view["buttons"].append(["查詢原筆", False])
+    return dict(view,
+                fields=["外部結果未知，待查原單", "500 TWD ／ 500 TWD",
+                        f'{row["prepared_by"]} ／ {row["approved_by"]}', row["original_payment_id"], "— ／ 待確認",
+                        body["customer_request_evidence_id"], "、".join(body["approval_evidence_asset_ids"]), "—", "—"],
+                unknown=["結果未知", f'原請求 {identifier}・送出 未提供・負責 {row["prepared_by"]}・最後查詢 未提供',
+                         "外部是否已發生尚未確定，確認未成立前不可重送。請查核原付款。"],
+                links=[["前往作業與事件查原單", "#/operations/jobs"], [contract, "#/contracts/" + contract]],
+                payment=[f'{source["payment_id"]} · paid · {payment["amount"]} {payment["currency"]}'],
+                guidance=["請先核對原退款結果，無法在此重複送出。"])
+
+
+def refund_problem(status, correlation):
+    if status == 403:
+        code, title, detail = "forbidden", "Forbidden", "actor role is not permitted for this operation"
+    else:
+        code, title, detail = "resource_not_found", "Resource Not Found", "refund was not found"
+    return dict(type="https://problems.example.invalid/m14/" + code, title=title, detail=detail, status=status,
+                instance="urn:longhao:correlation:" + correlation, correlation_id=correlation, code=code,
+                retryable=False, field_errors=[], current_version=None)
+
+
+def refund_originals(world):
+    impact = world["impact"]
+    row, source = impact["refund"], impact["source"]
+    identifier, payment = row["id"], row["original_payment_id"]
+    invoice = source["invoice"]
+    ids = [identifier, payment, row["customer_id"], row["contract_id"], invoice["id"],
+           impact["customer_request_evidence_id"], *impact["approval_evidence_asset_ids"]]
+    require(len(ids) == len(set(ids)) == 7 and all(isinstance(i, str) and str(UUID(i)) == i for i in ids)
+            and invoice["tenant_id"] == row["tenant_id"] == TENANT
+            and invoice["contract_id"] == row["contract_id"] and invoice["customer_id"] == row["customer_id"]
+            and source["payment_id"] == payment and source["payment_state"] == "paid"
+            and source["original_payment"] == invoice["total_amount"]
+            and source["refunded"] == dict(amount="0", currency="TWD")
+            and row["prepared_by"] == FINANCE_OPERATOR and row["approved_by"] == FINANCE_CHECKER
+            and row["requested_amount"] == row["approved_amount"] == dict(amount="500", currency="TWD")
+            and row["state"] == "reconciliation_required" and same(row["version"], 6)
+            and row["allowed_actions"] == [] and row["confirmed_at"] is row["provider_refund_ref"] is None
+            and impact["journal"] is impact["provider_receipt_asset_id"] is impact["allocation_snapshot_id"] is None
+            and impact["policy_status"] == "TBD" and impact["refund_policy_version"] == "synthetic-finance-ux4",
+            "invalid original refund, approval or payment")
+    before = world["before"]
+    counts = {key: before[key] for key in ("commands", "outbox", "refunds", "journals")}
+    expected = dict(counts, id=identifier, original_payment_id=payment, version=row["version"], state=row["state"],
+                    key_sha256=digest(("ux4-finance-" + identifier).encode()), submit_calls=1, total_submit_calls=1)
+    require(all(type(n) is int and n > 0 for n in counts.values())
+            and same(before, expected) and same(world["after"], expected) and world["unchanged"] is True
+            and same(world["writes"], 0), "refund changed or provider resubmitted")
+    return impact
+
+
+def refund_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "refund-world.json")
+    evidence["refund-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT
+            and context["provider_mode"] == "synthetic" and context["persistence_mode"] == "memory",
+            "mixed refund world")
+    failure = screen_evidence(folder, trace, code, evidence, "refund", set(REFUND_PHASES), ("read_requests",))
+    if failure:
+        return failure
+    impact = refund_originals(world)
+    row = impact["refund"]
+    identifier = row["id"]
+    route = trace["entry"].replace(":id", identifier)
+    base = "/api/v1/finance/refunds/" + identifier
+    seen = set()
+
+    def unique(value):
+        require(isinstance(value, str) and str(UUID(value)) == value and value not in seen, "stale refund reference")
+        seen.add(value)
+        return value
+
+    # Sales cannot read the impact. A finance principal from another tenant cannot
+    # read either representation, even with the correct ID. Reject any extra fields.
+    require(len(world["denials"]) == 3, "missing refund refusal")
+    for item, (status, path) in zip(world["denials"], [(403, base + "/impact"), (404, base), (404, base + "/impact")]):
+        tenant = item["tenant"]
+        other = status == 404
+        require((tenant != TENANT and str(UUID(tenant)) == tenant) if other else tenant == TENANT,
+                "wrong denial tenant")
+        expected = dict(tenant=tenant, method="GET", path=path, actor=FINANCE_OPERATOR if other else SALES_ACTOR,
+                        roles=["finance_operator" if other else "sales"], status=status, etag=None,
+                        correlation=unique(item["correlation"]),
+                        body=refund_problem(status, unique(item["body"]["correlation_id"])))
+        require(same(item, expected), "unexpected refund data or refusal")
+
+    originals = iter(world["http"])
+    last = datetime.fromisoformat(row["updated_at"])
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(last <= start < end and same(check["before"], check["after"])
+                and same(check["before"], trace["checks"][0]["before"])
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [4, 0, 0])
+                and isinstance(check["steps"], list) and len(check["steps"]) == len(REFUND_PHASES),
+                "wrong refund interval, requests or steps")
+        last = start
+        for step, phase in zip(check["steps"], REFUND_PHASES, strict=True):
+            original = next(originals, None)
+            http = step["http"]
+            cid = unique(http["correlation"])
+            require(original and original["correlation"] == cid and original["sha256"] == canonical(http),
+                    "missing or altered refund HTTP")
+            at = datetime.fromisoformat(original["at"])
+            require(last <= at < end + timedelta(milliseconds=1), "stale refund HTTP")
+            last = at
+            denied = phase == "denied"
+            body = refund_problem(403, unique(http["body"]["correlation_id"])) if denied else impact
+            request = dict(actor="sales" if denied else "finance-operator",
+                           actor_id=SALES_ACTOR if denied else FINANCE_OPERATOR, method="GET",
+                           path=base if denied else base + "/impact", status=403 if denied else 200,
+                           etag=None if denied else f'"{row["version"]}"', correlation=cid, body=body)
+            expected = dict(phase=phase, http=request, entry=route, actor_type="human",
+                            roles=["sales" if denied else "finance_operator"], view=refund_view(identifier, body))
+            if phase == "lookup":
+                expected["keys"] = ["Tab", "Enter"]
+            require(same(step, expected), "wrong refund identity, request, version or display")
+        last = end
+    audit = dict(actor=FINANCE_OPERATOR, tenant=TENANT, action="m14.get_refund_impact",
+                 result="success", subject=identifier)
+    require(not list(originals) and same(world["audits"], [audit] * (3 * len(WIDTHS))),
+            "unexpected refund HTTP or read audits")
+    return None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -1430,6 +1570,8 @@ PROBES = {
                    "service_case_read", service_evidence, same_revision=True, world=True),
     "S19.1": Probe("people.mjs", "people", "/admin/?as=hr-supervisor#/admin/access",
                    "people_qualification_read", people_evidence, same_revision=True, world=True),
+    "S16.2": Probe("refund.mjs", "refund", "/admin/?as=finance-operator#/finance/refunds/:id",
+                   "refund_unknown_read", refund_evidence, same_revision=True, world=True),
     "S08.1": Probe("delivery.mjs", "delivery", "/admin/?as=service-agent#/publications/synthetic-id",
                    "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
 }
