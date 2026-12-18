@@ -1,8 +1,8 @@
-# UX5 工作台、適合度匹配、會員專屬工作區、稽核與經營分析探測、逐案收據與候選 CI
+# UX5 瀏覽器探測、逐案收據與候選 CI
 
 `UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。`UX5-UAT-DEV-3` 接回 UX5-UAT W01、W03 與 [UX5-AUDIT W01、W05](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4。`UX5-UAT-DEV-4` 接回 UX5-UAT W01、W03、PREP W01–W03 及 [UX5-KPI W01、W04](../../../project/ux-v5-workpackets/UX5-KPI.md) 的成本缺口、分層下鑽及授權檢查。
 
-`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S03.1 適合度匹配、S09.1 會員專屬工作區、S20.1 母體與鎖樣、S21.4 經營分析五個局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
+`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S02.1 目錄來源、S03.1 適合度匹配、S09.1 會員專屬工作區、S20.1 母體與鎖樣、S21.4 經營分析六個局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
 ## 離線檢查
 
@@ -13,6 +13,7 @@ export PYTHONPATH=.:apps/api/src LONGHAO_DECISION_SQLITE_PATH=:memory:
 python3 -m pytest -q tests/e2e/ux5_uat --tb=short
 python3 -m pytest -q qa/test_ux_v5_foundation.py tests/e2e/ux4_uat/test_bound_receipts.py --tb=short
 node --check tests/e2e/ux5_uat/browser.mjs
+node --check tests/e2e/ux5_uat/catalog.mjs
 node --check tests/e2e/ux5_uat/matching.mjs
 node --check tests/e2e/ux5_uat/member.mjs
 node --check tests/e2e/ux5_uat/audit.mjs
@@ -47,10 +48,35 @@ $Product = $Tool
 python tests/e2e/ux5_uat/test_runner.py artifacts/ux5-edge --product-sha $Product --tool-sha $Tool --run-id edge-01 --channel msedge
 ```
 
-- `test_runner.py` 作為程式執行才會跑兩次 `run.py`。各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--negative` 只允許單選 S00.1。`--all` 在同一合成世界執行五項探測。五項都成功時仍有 350 案受阻，退出 2。
+- `test_runner.py` 作為程式執行才會跑兩次 `run.py`。各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--negative` 只允許單選 S00.1。`--all` 在同一合成世界將每個已登錄探測各執行一次。目前六項都成功時仍有 349 案受阻，退出 2。
 - `run.fixture` 載入產品版 UX4 `build_fixture("smoke")` 與 `apps/admin/tests/serve-workbench.py`。服務只監聽本輪的 127.0.0.1 動態埠。核對 test、synthetic、14 個模組、`/internal/platform/dev-identities`、`/internal/platform/world` 與 `synthetic_identities.SYNTHETIC_TENANT_ID`。合成 tenant 固定，每輪以 run ID 和程序隔離。無自訂產品 URL。
 - 以 `/admin/?as=service-agent#/work` 進入 `App.tsx` 的 Workbench。在 1280、1440、1600 × 900、zh-TW、Asia/Taipei 選「近期完成」並搜尋合成案件。比對畫面與客服身分 `GET /api/v1/work-items` 讀到的 12 個 support 原件。平台管理員只讀事件轉送數與 outbox 筆數，核對前後一致及頁面寫請求為零。未驗任何業務命令、真 provider 呼叫或持久化。
 - 正例必須退出 0 且三個寬度一致。負例在首個寬度取得同樣 12 筆後故意期待 13，必須退出 1、留下 FAIL 與 `completed-count`。雙例程式核對兩次收據、校驗器及 runner 退出碼，其他失敗原因均不能通過。缺瀏覽器或依賴會中止，沒有 DOM 替代。
+
+### S02.1 模型目錄詳情與來源核對
+
+`UX5-UAT-DEV-7` 接回 [UX5-UAT W01、W03](../../../project/ux-v5-workpackets/UX5-UAT.md) 與 [UX5-CATALOG W01](../../../project/ux-v5-workpackets/UX5-CATALOG.md) 的[來源核對](../../../docs/ux-v5/text/S02_1.txt)。僅在可啟動合成工作台的隔離環境執行。兩個 SHA 均使用受驗 checkout 的完整 40 碼，使用新目錄和唯一 run ID。
+
+```bash
+args=(artifacts/ux5-catalog --case S02.1 --channel chrome --product-sha "$TOOL" --tool-sha "$TOOL" --run-id catalog-01)
+python3 "$U/run.py" "${args[@]}"
+# RECEIPT_SHA256 請取自該輪執行紀錄
+python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
+```
+
+[CatalogWorld](run.py) 在選到 S02.1 時才保留 M05 註冊使用的記憶體 repository，以 [catalog_snapshot、ingest](../../../qa/test_ux_v4_catalog.py) 簽章送兩個合成模型至正式 intake。兩筆均待產品核對，紀錄版次 1、來源版次 7／4、對客說明版次 17／14。準備階段至此結束。拒讀角色依 [RBAC](../../../config/rbac-matrix.csv) 的 `list_portfolio_catalog`、`get_portfolio_catalog` 及 [M05 的 _require_staff](../../../apps/api/src/modules/catalog/service.py) 選定。業務員 `sales` 是已登入員工，沒有四種允許角色。
+
+| 每寬操作 | [catalog.mjs](catalog.mjs) 與 [catalog_evidence](receipt.py) 保留與核對的證據 |
+|---|---|
+| `/admin/?as=product-operator#/catalog` | App → UX4-02・M05 → PortfolioCatalogScreen → FetchCatalogApi.list → CatalogWorkbench。觀察授權 GET 清單，核對兩列名稱、代號、策略、市場、快照與上架版次及未選中狀態 |
+| 依次聚焦兩列「核對詳情」並按 Enter | PortfolioSourceDetails 使用同一份清單的選中列。探測另以相同身分 GET 該筆 ID 核對整筆內容與強 ETag。比對可見模型、法人、Pool、Agent、策略、風險、來源摘要、六組來源引用及版次、對客說明與揭露版本。一次只選中一列 |
+| 按「重新載入」後重選第二列，整頁重載後重選第一列 | 各自等待新清單，確認舊詳情與按鈕選取已清空，再選取及讀回。核對每輪清單時間、HTTP 追蹤碼及來源原件 |
+| 同頁切換至 `sales` | 清單及同筆詳情各 403、`forbidden`，拒讀畫面對應當輪 problem 的追蹤碼，無殘留清單、詳情、操作或來源資料。M05 每寬只新增兩筆對應的拒讀稽核 |
+| 查閱副作用 | 瀏覽器只放行同源 GET，封鎖 WebSocket 和 service worker。驗寫入及外站請求均為 0，平台事件轉送、outbox、資產、待重試數不變。核對 M05 整庫前後差異，保留兩筆收件，審查與新增業務命令均為 0 |
+
+候選 CI 的 `catalog` 步驟使用 `ci-<run_id>-<run_attempt>-catalog`。同輪保留 `catalog.exit`、`catalog.log` 和 `catalog/` 下的 `receipt.json`、`catalog.json`、`catalog-world.json`、`catalog-{list,initial,switch,refresh,reload,denied}-<width>.png`。每寬 1280、1440、1600 × 900 各有 17 筆觀察和 6 張遮住身分選單的畫面。失敗時保留階段和可取得的 `failure` 截圖。收據重算來源 SHA-256、原件和圖檔摘要，拒絕缺漏或跨輪混用。禁止保存憑證及原始授權標頭。
+
+**接回 UX5-CATALOG**　保留資金持有法人說明、績效口徑、展示權利、說明改版、上架審查及服務影響等完整驗收。本探測只讀取所選來源，未執行 S02.2 或核准發布。未變更產品、權限、共用契約、migration 或正式設定。未連接 Pantheon、LegendFlow 或 Agora/Servant。Windows Edge 實機、89 子流程、199 例外、60 畫面、7 條 E2E 與外部驗收仍由母卡處理。
 
 ### S03.1 投資屬性與模型匹配結果
 
@@ -158,6 +184,33 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | 2 | 有 BLOCKED、缺依賴、無效證據或參數錯誤。無可信版本、選案或可用輸出目錄時直接拒絕，不寫收據 |
 
 `receipt.json` 保存來源與 fixture 雜湊、命令退出碼、逐列 SHA、run/tenant、test ID、入口、實跑與略過數、結果、原因與證據 SHA256。未接線列保留空 test ID 與入口。每個 test 跨寬度只算一次。`browser.json` 是去識別的操作與斷言紀錄，`work-<width>.png` 和 `effects-<width>.json` 是對應的截圖與副作用核對。保留整個輸出目錄和獨立的收據雜湊。校驗器重建每列並比對，不信任傳入總數。雜湊無法證明操作者或業務正確性，須獨審畫面。不得上傳含 headers 或憑證的原始網路紀錄。
+
+## UX5-UAT-DEV-7 驗證紀錄
+
+分支 `codex/ux5-uat-dev-7`。起始工作樹為 `5a5aae3d32c4c87e1b01957b1d33c0cb9eb5a917`，正常 fetch 後以 `git merge --ff-only origin/dev` 採用 [DEV-6 #260](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/260) 的 `7d81cee87a658070d787ef7479bbbbff3f90f0ec`，`git merge-base --is-ancestor 7d81cee87a658070d787ef7479bbbbff3f90f0ec HEAD` 退出 0。Supervisor 派工的 Codex owner、隔離工作樹及唯一執行中的同卡 worker 已比對，首輪沒有待修審查。Antigravity2 僅任獨審。完整候選 SHA 以本卡 handoff 與 PR head 為準。
+
+已核對 Catalog 七次交付的邊界。沿用 [#137 同筆互斥](../../modules/catalog/ux5-review-inflight.md)、[#170 同來源比較](../../modules/catalog/ux5-source-revision-comparison.md) 與 [#216 詳情](../../modules/catalog/ux5-source-details.md) 的列身分及失效規則。未觸發 [#219 審查確認](../../modules/catalog/ux5-review-confirmation.md)、[#223 影響預覽](../../modules/catalog/ux5-service-impact.md)、[#226 影響查詢](../../../database/proposals/ux-v5/catalog/service-impact-http-contract.md) 或 [#247 審查前提](../../modules/catalog/ux5-review-preconditions.md)。僅沿用 #247 測試的 repository 觀察方式。沒有替換正式請求、授權、回應或資料寫入方法。
+
+| 驗收項與觸發情境 | 版本、定位與結果 |
+|---|---|
+| S02.1 登錄與入口 | 基準的 `test_workbench_fixture_without_listener` 1 通過。對 `receipt.probes(receipt.select(receipt.ledger(receipt.sources()), ["S02.1"]))` 斷言長度 1，實得空、退出 1。修後 `test_registry_and_negative_mode`、`test_catalog_dispatch_and_cli` 驗正式入口、同版選案、退出 0／1／2，S02.2 和 UC-02 流程無連帶通過 |
+| 來源與版次 | `4fefa066a8da48d3eaaef7c584fc536d6ad78d53` 首次跑 `test_catalog_real_http_and_browser_comparison` 時，校驗器比對收件欄位漏列 source，合法原件被拒，退出 1。`3f4f4c2d717d2963ddd8c33aa0a24f18c5d196c8` 補入原件後，原樣本重驗及新測試世界重跑成功。Node 以 TestClient 原件呼叫 `assertCatalog`，錯誤來源版次、說明版次均拒絕 |
+| 換列、重查、拒讀與零業務寫入 | `test_catalog.exercise` 驗三輪清單、四次單筆與清單及單筆拒讀，前後比對真實記憶體狀態。每寬的 17 步逐一刪除、改欄位、重播、換版、少稽核、增命令／事件、缺原件或缺圖均有反例。離線顯示樣本與 PNG 只測格式 |
+| 共選與 CI | `3f4f4c2d` 新登錄後，舊 `test_registered_worlds_share_the_capture_contract` 與 `test_one_candidate_job_without_path_routing` 各失敗 1 項，退出 1。修後兩項通過。`test_runner.py` 核對登錄順序、每項只派一次，並在同一 TestClient 用正式 `--all` 回放。分析單選檢查無任何多餘的世界綁定 |
+| 三寬畫面、同版原件、獨審及 CI | [ci.yml](../../../.github/workflows/ci.yml) 在同一候選 checkout 執行原五項及 S02.1。原件、SHA-256、退出碼與失敗訊息由 Actions 保存。實際 Chrome、同 SHA 獨審、CI 與後續整合狀態見本卡 PR 和 candidate lifecycle。VM 未啟動服務、瀏覽器或資料庫 |
+
+程式及接線受驗版為 `ec22d35f908eb3e368d71bb88af0cb4dbcc1397b`。以下命令在 repo 根目錄執行，Python 測試使用 `PYTHONPATH=.:apps/api/src`、`LONGHAO_DECISION_SQLITE_PATH=:memory:`。所有列均退出 0、失敗及略過皆 0。Starlette TestClient 有一則 httpx 棄用警告。
+
+| 命令 | 實際結果 |
+|---|---|
+| `python3 -m pytest -q -rs --tb=short tests/e2e/ux5_uat/test_catalog.py` | 75 通過，含真實 HTTP 和 Node 斷言。全目錄另重跑同一檔 |
+| `python3 -m pytest -q -rs --tb=short tests/e2e/ux5_uat --junitxml="$out/ux5.xml"` | 347 通過。全選樣本 6 PASS、349 BLOCKED，收據退出 2，維持 PARTIAL／NOT_RUN |
+| `python3 -m pytest -q -rs --tb=short tests/e2e/ux5_uat/test_ci_integration.py` | 25 通過，包含命令失敗、缺依賴、驗證失敗和上傳路徑限制 |
+| `python3 -m pytest -q -rs --tb=short qa/test_ux_v4_catalog.py tests/modules/catalog` | 87 通過 |
+| `node --test --test-concurrency=1 tests/modules/catalog/*.test.mjs` | 72 通過，含正式 App 的 DOM 案例 |
+| 逐檔 `node --check`、`python3 scripts/validate_contracts.py`、`git diff --check 7d81cee8..HEAD` | 六份腳本、240 operations、407 schemas、64 事件及差異檢查通過 |
+
+VM 共用套件目錄缺 Playwright，`node tests/e2e/ux5_uat/catalog.mjs --preflight` 首次退出 2。在暫存根目錄放同版 `apps/admin/package.json`，以 `PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --ignore-scripts --no-audit --no-fund --no-package-lock playwright@1.59.1` 安裝指定套件，從該目錄執行同一腳本絕對路徑加 `--preflight` 退出 0。這項檢查只驗套件載入。
 
 ## UX5-UAT-DEV-6 驗證紀錄
 
