@@ -1,6 +1,7 @@
 """UC-21-D synthetic projections on the real bus, store and schema validator."""
 import json
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from threading import Barrier
@@ -125,6 +126,11 @@ class Case:
 
     def snapshot(self):
         return self.row(), self.store.audits(), self.store.outbox()
+
+    def read_snapshot(self):
+        # No public receipt reader. Compare all tenants outside the request.
+        return (deepcopy(self.store._aggregates), deepcopy(self.store._receipts),
+                self.store.audits(), self.store.outbox(), dict(self.source.receipts), list(self.source.lookups))
 
     def command(self, action, **fields):
         row = self.row()
@@ -430,6 +436,77 @@ def test_original_lookup_rejects_rewritten_or_older_observations(case):
     assert case.view()["notification"] == "sent"
 
 
+def test_view_only_projects_explicit_grants_for_this_actor_tenant_and_case(case, monkeypatch):
+    def unexpected_command(*args, **kwargs):
+        pytest.fail("a view must not dispatch a command")
+
+    monkeypatch.setattr(case.bus, "execute", unexpected_command)
+    case.grant(case.owner, "notice", "approve", "send", "close")
+    peer = replace(case.owner, actor_id=uuid4())
+    foreign = replace(case.owner, tenant_id=uuid4())
+    case.grant(peer, "view")
+    case.grant(foreign, "view", "verify")
+    original = case.source.facts
+    other = uuid4()
+    case.source.grants.update({(peer, other, "view"), (peer, other, "preserve")})
+    before = case.read_snapshot()
+    assert case.view()["allowed_actions"] == [
+        "approve", "assess", "contain", "investigation", "lookup", "notice", "preserve", "verify",
+    ]
+    assert case.core.view(peer, case.uid)["allowed_actions"] == []
+    with pytest.raises(PlatformError, match="INCIDENT_NOT_FOUND"):
+        case.core.view(foreign, case.uid)
+    case.source.facts = replace(original, tenant_id=foreign.tenant_id)
+    assert case.core.view(foreign, case.uid)["allowed_actions"] == ["verify"]
+    case.source.facts = replace(original, incident_id=other)
+    assert case.core.view(peer, other)["allowed_actions"] == ["preserve"]
+    assert case.read_snapshot() == before
+
+
+def test_restricted_reads_never_probe_other_permissions(case, monkeypatch):
+    case.approve()
+    case.grant(case.owner, "notice")
+    allowed = case.source.allowed
+    checks = []
+
+    def track(actor, uid, action):
+        checks.append(action)
+        return allowed(actor, uid, action)
+
+    monkeypatch.setattr(case.source, "allowed", track)
+    before = case.read_snapshot()
+    assert "allowed_actions" not in case.core.investigation(case.owner, case.uid)
+    assert set(checks) == {"investigation"}
+    checks.clear()
+    notice, = case.source.facts.notices
+    assert case.core.approved_notice(case.owner, case.uid, notice.operation_id) == {
+        "content_sha256": notice.content_sha256,
+    }
+    assert set(checks) == {"notice"}
+    assert case.read_snapshot() == before
+
+
+def test_grant_withdrawn_during_approval_recheck_is_not_offered(case, monkeypatch):
+    case.approve()
+    evidence = case.source.evidence
+    reads = 0
+
+    def revoke(*args):
+        nonlocal reads
+        reads += 1
+        if reads == 2:
+            case.source.grants.remove((case.owner, case.uid, "lookup"))
+        return evidence(*args)
+
+    monkeypatch.setattr(case.source, "evidence", revoke)
+    before = case.read_snapshot()
+    view = case.view()
+    assert reads == 2 and view["approval"] == "approved"
+    assert "lookup" not in view["allowed_actions"]
+    assert "verify" in view["allowed_actions"]
+    assert case.read_snapshot() == before
+
+
 def test_restricted_information_never_leaves_investigation(case):
     viewer = Principal(uuid4(), case.tenant, "fixture-service", frozenset({"service_agent"}))
     case.grant(viewer, "view", "notice")
@@ -451,6 +528,7 @@ def test_restricted_information_never_leaves_investigation(case):
     assert projected == {
         "version": 5, "impact": "known", "contained": True, "preserved": True, "approval": "approved",
         "repair": "unverified", "deadline": "specified", "notification": "delivered", "complete": False,
+        "allowed_actions": ["notice"],
     }
     package = case.core.approved_notice(viewer, case.uid, notice.operation_id)
     assert package == {"content_sha256": notice.content_sha256}

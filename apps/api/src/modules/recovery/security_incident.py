@@ -7,7 +7,9 @@ from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from longhao_platform.bus import CommandBus, HandlerSpec
-from longhao_platform.types import Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
+from longhao_platform.types import (
+    AggregateRecord, Command, CommandResult, HandlerResult, PendingEvent, PlatformError, Principal, utc_now,
+)
 
 from .security_incident_ports import (
     Evidence, Impact, IncidentAccess, IncidentEvidence, IncidentReceipts, Notice, Receipt,
@@ -21,6 +23,7 @@ _FIELDS = {
     "assess": {"action", "digest"}, "contain": {"action"}, "preserve": {"action"},
     "approve": {"action", "digest"}, "verify": {"action"}, "lookup": {"action", "operation_id"},
 }
+_WORKBENCH_ACTIONS = tuple(sorted((*_FIELDS, "investigation", "notice")))
 _OUTCOMES = {
     "contain": ("contained",), "preserve": ("preserved",), "approve": ("approved",),
     "verify": ("passed", "failed"),
@@ -29,6 +32,11 @@ _OUTCOMES = {
 
 def _hash(value: str) -> bool:
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def _check_version(row: AggregateRecord | None, expected: int) -> None:
+    if (row.version if row else 0) != expected:
+        raise PlatformError(412, "STALE_AGGREGATE_VERSION")
 
 
 def _action(command: Command) -> str:
@@ -181,10 +189,19 @@ class SecurityIncidents:
         self._dispatch = str(uuid4())
         bus.register(HandlerSpec(COMMAND, AGGREGATE, "M14", frozenset({self._dispatch}), self._handle))
 
-    def _authorize(self, actor: Principal, uid: UUID, action: str) -> None:
+    def _allowed(self, actor: Principal, uid: UUID, action: str) -> bool:
         if (actor.enabled is not True or actor.actor_type != "human" or not actor.roles
                 or not all(isinstance(x, UUID) for x in (actor.actor_id, actor.tenant_id, uid))
-                or self.access is None or self.access.allowed(actor, uid, action) is not True):
+                or self.access is None):
+            return False
+        try:
+            return self.access.allowed(actor, uid, action) is True
+        except Exception:
+            # Never forward access-provider details or treat a failed check as a grant.
+            return False
+
+    def _authorize(self, actor: Principal, uid: UUID, action: str) -> None:
+        if not self._allowed(actor, uid, action):
             raise PlatformError(403, "INCIDENT_ACCESS_DENIED")
 
     def _facts(self, actor: Principal, uid: UUID, action: str) -> Impact:
@@ -234,16 +251,18 @@ class SecurityIncidents:
                              revision["history"][0]["at"])
         return all(approval[k] == value for k, value in expected.items())
 
-    def _recheck(self, actor: Principal, action: str, facts: Impact, revision: dict | None) -> bool:
-        """Check material on both sides of the final decision read, including read-only use."""
+    def _check_material(self, actor: Principal, action: str, facts: Impact) -> None:
         if self._facts(actor, facts.incident_id, action) != facts:
             raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
+
+    def _recheck(self, actor: Principal, action: str, facts: Impact, revision: dict | None) -> bool:
+        """Check material on both sides of the final decision read, including read-only use."""
+        self._check_material(actor, action, facts)
         approval = _last(revision, "approve") if revision else None
         if not approval:
             return False
         live = self._live(facts, revision, approval)
-        if self._facts(actor, facts.incident_id, action) != facts:
-            raise PlatformError(412, "INCIDENT_MATERIAL_CHANGED")
+        self._check_material(actor, action, facts)
         return live
 
     def _record(self, revisions: list[dict], facts: Impact, actor: Principal, command: Command,
@@ -318,12 +337,25 @@ class SecurityIncidents:
         revision = revisions[-1] if revisions else None
         approval = _last(revision, "approve") if revision and revision["digest"] == facts.digest else None
         live = approval and self._live(facts, revision, approval)
+        # Restricted reads have their own authority and never probe other actions.
+        grants = []
+        if action == "view":
+            grants = [name for name in _WORKBENCH_ACTIONS if self._allowed(actor, uid, name)]
         approved = self._recheck(actor, action, facts, revision if live else None)
+        # The store read can block. Reauthorize before releasing any case data.
         latest = self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid)
         self._authorize(actor, uid, action)
-        if (latest.version if latest else 0) != version:
-            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
-        return {"version": version, **_axes(facts, revision, approved)}, facts, revisions
+        _check_version(latest, version)
+        summary = {"version": version, **_axes(facts, revision, approved)}
+        if action == "view":
+            if grants:
+                # A grant can disappear during either the evidence or the case read.
+                grants = [name for name in grants if self._allowed(actor, uid, name)]
+                self._check_material(actor, action, facts)
+            # A command can commit while the projection checks are in flight.
+            _check_version(self.bus.store.aggregate(actor.tenant_id, AGGREGATE, uid), version)
+            summary["allowed_actions"] = grants
+        return summary, facts, revisions
 
     def view(self, actor: Principal, uid: UUID) -> dict:
         summary, _, _ = self._read(actor, uid, "view")
