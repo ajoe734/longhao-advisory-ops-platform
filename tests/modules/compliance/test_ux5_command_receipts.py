@@ -379,6 +379,61 @@ def test_missing_or_contradictory_execution_evidence(platform, committed_command
     assert not unexpected, f"{len(unexpected)} unexpected receipts: {unexpected}"
 
 
+def test_execution_evidence_bound_to_original_command(platform, committed_commands, monkeypatch):
+    _, runtime = platform
+    service = _lookup_service(runtime)
+    unexpected = []
+    for record in committed_commands:
+        _, op, _, version, _, payload, _ = record
+        if op not in (SUBMIT, DECIDE, POLICY_DECIDE, USE):
+            continue
+        accepted = _lookup_record(service, record)
+        assert accepted["kind"] == "accepted"
+        (_, current, present), (_, response, original) = _receipt_snapshots(runtime.store, record)
+
+        def check(rows, field, value):
+            with monkeypatch.context() as patch:
+                for item in rows:
+                    patch.setitem(item, field, value)
+                if _lookup_record(service, record) != {"kind": "unknown"}:
+                    unexpected.append((op, version, field, len(rows)))
+            assert _lookup_record(service, record) == accepted
+
+        check([original], "state", "draft")
+        if op != POLICY_DECIDE:
+            check([response], "updated_at", "2000-01-01T00:00:00Z")
+        if op == SUBMIT:
+            check([present, original], "submitted_at", "2000-01-01T00:00:00Z")
+            continue
+        if op == USE:
+            entries = [current["uses"][0], response["uses"][0]]
+            for field, wrong in (("id", str(uuid4())), ("placement_ref", "other"), ("cost_twd_cents", 0),
+                                 ("source_ref", "other"), ("mode", "other"), ("policy_versions", None),
+                                 ("used_at", None), ("approval_evidence", entries[0]["evidence"])):
+                check(entries, field, wrong)
+            check([entries[0]], "conversions", 0)
+        else:
+            if op == DECIDE:
+                index = 1 if payload["decision"] == "withdraw" else 0
+                entries = [row["decisions"][index] for row in (present, original)]
+            else:
+                entries = [row["decision"] for row in (present, original)]
+                check([present], "document", "disclosure")
+            check(entries, "reason", "另一筆決定")
+            check(entries, "at", "invalid")
+            check(entries, "decision", "approve" if payload["decision"] == "return" else "return")
+            if payload["decision"] == "approve":
+                check([present], "effective_at", None)
+        check(entries, "actor_id", str(uuid4()))
+        check(entries, "evidence", None)
+        attachments = [entry["evidence"] for entry in entries]
+        check(attachments, "asset_id", str(uuid4()))
+        check(attachments, "sha256", None)
+        check([attachments[0]], "sha256", "0" * 64)
+        check([attachments[1]], "label", "變更附件標籤")
+    assert not unexpected, str(unexpected)
+
+
 def test_wrong_object_operation_version_or_payload_returns_unknown_without_writes(platform):
     client, runtime = platform
     service = _lookup_service(runtime)
