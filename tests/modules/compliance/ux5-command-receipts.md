@@ -34,7 +34,7 @@
 | 查無或缺證保持未知且不觸發命令執行 | `service.py::lookup_command_receipt`；`store.py::receipt` | 舊版若重送 `execute()` 會寫入收據／稽核／outbox → 修正版對未提交鍵、409/412 失敗鍵、缺欄／無效格式鍵維持 `unknown` 且 spy 確認 `store.execute` 零呼叫 | 同上 `test_failed_commands_remain_unknown_and_never_execute` 通過（exit 0） | 記憶體單元 spy 驗證未呼叫 `store.execute`；HTTP route 層級尚未新增查原端點 |
 | 查核前後業務狀態與原收據及稽核與outbox增量均為零 | `store.py::receipt`（只取 `_lock` 讀取並深拷貝）；`service.py::lookup_command_receipt`（拒絕不寫 `record_denial`） | 舊版依賴 POST 重送有寫入風險 → 修正版以 `_snapshot` 比對 `_aggregates`、`_receipts`、`_audits`、`_outbox`、`_inbox` 全體快照在正負向、撤權與並行讀取前後均零增量 | `test_ux5_command_receipts.py` 全 8 例含 `_assert_zero_delta` 及 `test_concurrent_receipt_reads_and_write_atomicity` 通過（exit 0） | 未含 PostgreSQL RLS / DB 連線或跨程序記憶體測試 |
 | 回傳資料無可變參照且歷史結果不得授予目前操作權限 | `store.py::_lookup_receipt_locked`（`copy.deepcopy`）；`service.py::lookup_command_receipt`（`allowed_actions = []`） | 舊版無隔離輸出 → 修正版竄改回傳巢狀欄位與 `store.receipt()` 回傳均不影響底層資料與後續 canonical replay；歷史核准與撤回前收據的 `allowed_actions` 皆為 `[]` | `test_deep_copy_immutability_and_allowed_actions_isolation`、`test_store_receipt_uses_existing_ledger_and_fails_closed_on_corruption` 通過（exit 0） | 畫面 `apps/admin` 接線待依提案實作，本卡未改前端 |
-| 同候選完成回歸與獨立審查及完整 CI | 本分支候選提交與 PR | 原版重跑結果見下表，退修與本輪 12 例見文末。最終 SHA、完整命令結果見 PR 與 handoff。 | 由 Codex2 獨審，GitHub bus 記錄同版 CI 和合併證據。 | 交審時不得推定核准、合併或母卡驗收。 |
+| 同候選完成回歸與獨立審查及完整 CI | 本分支候選提交與 PR | 原版重跑結果見下表，兩輪退修與回歸見文末。最終 SHA、完整命令結果見 PR 與 handoff。 | 由 Codex2 獨審，GitHub bus 記錄同版 CI 和合併證據。 | 交審時不得推定核准、合併或母卡驗收。 |
 
 ## 原分支接手重跑與候選檢查命令
 
@@ -60,7 +60,7 @@
 
 同步未改法遵實作及案例。以 [PR #214](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/214) 及 handoff 的最終 SHA 查閱同步後本機重跑、完整 CI 與獨審紀錄。合併後的母卡驗收另計。
 
-## Codex2 退修與本輪驗證（§0.7）
+## Codex2 第一次退修的新增版次驗證（§0.7）
 
 Codex2 於 2026-12-19 22:32 UTC 退回 [PR #214](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/214) 的 `b6d084d853f8a9286384c37192d7e0f60b05ef8d`（基準 `1655fc684ba181d263b225b89002ddeeb2c1ed8e`，generation `040afa3604354e90af7d53a43344415f`）。當時九例通過，但 [契約 §2 步驟 4](../../../database/proposals/ux-v5/compliance/command-receipt-contract.md) 要求缺證維持未知。原查核只確認同一人曾建立任一版，其他版次可能掩蓋原版缺證。
 
@@ -84,3 +84,38 @@ Codex2 於 2026-12-19 22:32 UTC 退回 [PR #214](https://github.com/ajoe734/long
 | 相容性 | 以共用 Python 依次執行 `scripts/validate_contracts.py`、`scripts/validate_docs.py`、`scripts/check_public_repository.py`，再執行上方 Git 檢查 | 全部退出 0。契約 240 個操作、407 個 schema、64 個事件。未改 API、RBAC、事件或 migration。 |
 
 前一代 CI 及開發中提交的結果僅供追溯。本輪需由 Codex2 對新候選獨審，GitHub bus 另記同候選 CI 和合併。PG 收據、整頁恢復與母卡 UC-18 的外部驗收仍待接回。
+
+## Codex2 第二次退修的執行證據（§0.7）
+
+Codex2 於 2026-12-19 23:36 UTC 退回 [PR #214](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/214) 的 `b2094ed1b0845c4d91e02c5f408f3bbb8be42f7c`（generation `4168fbdf3e7f482fa9ebf1bcf73fdbf5`）。前輪新增版次三種命令已通過獨審回歸。本次另四種命令只核對目標版本、摘要及建立者，請求指紋未涵蓋執行結果。分支 `codex/ux5-compliance-dev-4` 與 `dev` 的共同基準仍為 `5bc6052808ab6ee6e9b8cd279c5efcc885616d31`。
+
+### 最小重現與修正邊界
+
+沿用 [專項](test_ux5_command_receipts.py) 的 `committed_commands`，以正式 HTTP 寫入和 `_commit_http` 建立七種命令。取 `DECIDE`、`expected_version=6` 的原核准，只將歷史回應 `versions[2].decisions[0].decision` 改為 `return`，以原人、原鍵、原本文查核。舊版會回 `accepted` 並帶出相反決定。單改當前聚合同樣誤受理。預期兩者都只回 `{"kind":"unknown"}`。
+
+[法遵服務](../../../apps/api/src/modules/compliance/service.py) 的 `lookup_command_receipt` 仍先查當下角色、租戶、物件及獨立核決資格。`InMemoryAtomicStore.receipt` 在同一把鎖內取得當前聚合深複本、核對收據鍵與原命令指紋，再回傳歷史結果深複本。`matches_object` 由歷史回應定位當筆，比對原命令及當前保留的不可變欄位。未改平台鎖、授權、寫入 handler、指紋或重播。附件與登入使用合成來源，查原服務的附件 port 沒有連接供應者。
+
+以下使用上方專項命令加 `-k '<篩選式>' -vv`。新增案例每次查原均由 `_lookup_record` 比對聚合、收據、稽核、outbox、inbox 五份快照，還原測試變動後重查合法收據。
+
+| 觸發情境 | 原始碼依據及修正 | 舊版重現 → 修正版結果 |
+| --- | --- | --- |
+| Codex2 的 28 個單側缺證或相反結果 | `_submit` 的送審時間與歷史更新時間相同。`_matches_decision` 依 `_decide`、`_policy_decide` 定位該次退回、核准或撤回，核對決定、本人、理由、附件、時間與歷史結果。`_matches_use` 依 `_use` 定位最後追加的使用紀錄，在當前同一位置比對完整資料與唯一使用 ID。 | `273484267df579d0cf69deb8e8a142ac681e0031` 僅改測試，`contradictory_execution or all_seven` 得 1 通過、4 失敗，退出 1。送審 8、素材核決 12、使用 4、制度核決 4 全部誤受理。修正後 28 處均未知，合法七命令仍可查，分組結果見下。 |
+| 兩份快照同遭替換，或單側缺少凍結證據 | 比對原命令的操作人、決定、理由、附件 UUID、使用位置與金額。另查 `_matches_asset` 的摘要和標籤、時間、核准附件、來源與模式。 | `346131184b20b6f0ac4d488b468c155369931b22` 只加測試，`bound_to_original_command` 在舊產品碼失敗，退出 1。下列使用紀錄組合重跑時通過。 |
+| 多筆使用中，將當前制度引用的第 1 版改成布林值，或兩份快照同時移除必要引用 | `_valid_policy_references` 依 `policy.DOCUMENTS` 核對新服務的四種文件、正整數版號和摘要。每筆保留原引用，無須重查今天有效的制度。 | `bac66f703440d5d2ca8a99a56d8c64eaa309715a` 的 `multiple_uses` 得兩次 `accepted`，1 失敗，退出 1。修正 `497b07999b4f76af62d4381c1d50fd160d19f156` 同命令 1 通過，退出 0。三次使用經契約退回與核准新版後各引用第 1、1、3 版。後續素材改版仍可查原，使用 ID 重複、紀錄換位與布林計數均拒絕，第一筆原鍵重播無增量。 |
+
+- `5c1dde0565289d3ed35f8aa80e48e165866be94a` 執行 `all_seven or (contradictory_execution and not record_compliance_material_use)`，4 通過，退出 0。
+- `a525847d56361762be016da4bf7e6128f65d8a6f` 執行 `record_compliance_material_use or bound_to_original_command or all_seven`，3 通過，退出 0。兩次分組均無跳過。
+
+### 交審回歸
+
+產品及測試提交 `497b07999b4f76af62d4381c1d50fd160d19f156`，共用 Python 3.12.3、pytest 9.2.0、Node 22.23.5。下表接續上方「原交付驗收條目對照」，本輪僅補強查原邏輯及證據。
+
+| 驗收範圍 | 命令與結果 | 邊界 |
+| --- | --- | --- |
+| 七命令、錯物件／操作／版次／本文、跨人跨租戶、撤權、缺證、並行與零寫入、深複本及權限隔離 | 上方「專項測試」命令加 `--durations=5`，18 通過，0 失敗，0 跳過，退出 0 | 含前三種新增版次回歸與本次四種命令。重播測試另走原 POST，查原本身不執行命令。 |
+| 法遵與平台、跨模組交易 | 上方「合規與平台交易回歸」命令加 `--durations=5`，50 通過（含專項 18），0 失敗，0 跳過，退出 0 | 兩組均有既有 OpenTelemetry、Starlette TestClient 棄用警告。 |
+| 既有畫面失聯、撤回、制度改版與權限狀態 | `npm run build --prefix apps/admin` 及 `node --test --test-concurrency=2 --test-reporter=tap tests/modules/compliance/*.test.mjs`，建置成功，31 通過，0 失敗，0 跳過，均退出 0 | 主 JS 超過 500 kB 警告。JSDOM 與模擬 HTTP，未在 VM 啟動伺服器或瀏覽器。 |
+| 契約相容與變更範圍 | 共用 Python 執行 `scripts/validate_contracts.py`、`scripts/validate_docs.py`、`scripts/check_public_repository.py`，以及 `git diff --check origin/dev...HEAD`、24 筆 `git show --format= --check` 均退出 0 | 240 操作、407 schema、64 事件，正例 447、反例 475。未改共用契約、RBAC 或 migration。 |
+| 同候選獨審及完整 CI | 文件提交後以 handoff 的完整 SHA 對照 PR head、Codex2 獨審和 GitHub bus 的同代 CI、合併紀錄 | 先前候選或開發中提交的 CI 不計入本次驗收。 |
+
+本卡只驗證記憶體內可相互核對的命令與執行證據。原附件內容、HTTP 原始 bytes、PG 持久收據、新查原路由、整頁恢復、瀏覽器與完整 UC-18 外部驗收均未在此卡驗證。母卡接回位置沿用[契約提案 §4](../../../database/proposals/ux-v5/compliance/command-receipt-contract.md)。

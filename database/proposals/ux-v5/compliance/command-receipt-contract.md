@@ -35,7 +35,11 @@ UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與
   4. 最後依 `(tenant_id, actor_id, m14.<op>, idempotency_key)` 核對 `command_fingerprint(command)` 與結果一致性。每個法遵命令產生一個事件。收據缺少有效事件 ID、指定版次缺少建立者或摘要、制度文件無對應版本時均維持未知。
      - `CREATE`、`REVISE`、`PROPOSE` 由歷史回應的最後一筆確定新增版次。制度看板先依 `service_scope` 和 `document` 定位唯一文件。聚合版本會因送審或核決增加，不能用來推算文件版號。
      - 查核以同一把鎖取得的兩份深複本比對歷史和目前的同一版。新增版次須有相同的正整數版號、本人建立紀錄、原命令欄位與凍結附件。依 `_revise` 或 `_propose` 的欄位重算版次摘要，素材另核對 UTF-8 內文與附件摘要。提案可明確未附送件回執（`filing_receipt_asset_id: null`）。查核不重讀附件供應者。
-     - 其餘四個命令直接核對本文指定的 `revision` 和 `revision_sha256`。兩份快照的該版建立者須一致，素材版次也須屬於原素材建立者。核決仍須符合獨立覆核。後續改版或撤回可以改變目前狀態，舊收據只證明原命令曾提交。
+     - 其餘四個命令直接核對本文指定的 `revision` 和 `revision_sha256`。兩份快照的該版建立者須一致，素材版次也須屬於原素材建立者。核決仍須符合獨立覆核。請求指紋只涵蓋命令，因此還要核對下列執行證據。任一側缺證、同筆證據不同或結果與命令矛盾，均回傳 `unknown`。
+     - `SUBMIT` 的歷史版次須為 `submitted`。該版的 `submitted_at` 須為有效 UTC 時間，與歷史回應的 `updated_at` 及當前該版的送審時間相同。
+     - `DECIDE` 採原版次的最後一筆歷史核決，退回或核准為第一筆，撤回為第二筆。`POLICY_DECIDE` 採該文件該版的 `decision`。核對歷史結果狀態、原決定、理由、本人、核決時間與原附件 UUID，目前同一位置須完整保有該筆核決及附件摘要與標籤。素材核決時間須與歷史 `updated_at` 相同，兩種核准均須對應同版 `effective_at`。
+     - `USE` 採歷史 `uses` 最後一筆，核對當前同一位置的完整紀錄。由素材 UUID 與正規化附件 UUID 依 `_use` 重算唯一使用 ID。核對原本文各欄（含數字型別）、本人、合成模式、使用時間、來源、核准及使用附件。既有服務的制度引用為空，兩種新服務各須保有四份不同文件的正整數版號與摘要。沿用當時凍結的引用，不查今天的制度看板。
+     - 當前物件的狀態、最後更新時間及陣列長度可因後續核准、撤回、使用或改版而變動。舊收據只證明原命令曾提交。這項比對依賴既有記憶體快照，沒有外部簽章或原附件內容的獨立驗證。
 - **回應契約（`Cache-Control: no-store`）**：
   - `200 {"kind": "accepted", "command": {...}, "receipt": {...}, "result": {...}}`：
     - `command` 含 `name`、`operation`、`aggregate_type`、`aggregate_id`、`tenant_id`、`actor_id`、`idempotency_key`、`expected_version`、`command_fingerprint`、`fingerprint_basis: "canonical_command_json"`。
