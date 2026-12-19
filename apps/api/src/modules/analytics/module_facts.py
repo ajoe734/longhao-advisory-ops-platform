@@ -502,9 +502,11 @@ class ModuleFacts:
     def _unit_cost(state, tenant, period, statement):
         from .service import CATEGORIES, allocate, period_costs
 
-        costs, conflict = period_costs(statement.costs, period)
+        costs, gap = period_costs(statement.costs, period)
         version = statement.version
-        if (conflict or {c.category for c in costs} != set(CATEGORIES)
+        if gap:
+            return Dataset(version, gaps=(gap,))
+        if ({c.category for c in costs} != set(CATEGORIES)
                 or any(c.currency != "TWD" or not period.contains(c.at) for c in statement.costs)):
             return Dataset(version, gaps=("期間成本來源不完整或相互衝突。",))
         try:
