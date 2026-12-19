@@ -33,6 +33,9 @@ UX5-COMPLIANCE-DEV-4 接回 **UX5-COMPLIANCE**（UC-18-A、UC-18-B、UC-18-C 與
   2. 驗證 `actor_type == "human"`、帳號啟用中、當下角色涵蓋該命令（`withdraw` 須具備 `compliance_supervisor`）。未登入回 `401`；撤權／離職／非 human／僅 `internal_auditor` 回 `403`。
   3. 驗證輸入欄位與 `expected_version` 範圍，接著在同一個 store read lock 內核對租戶、聚合存在、版本 `>= expected_version + 1`、以及當下物件讀取／操作資格（`CREATE`/`REVISE`/`SUBMIT` 須仍為素材建立者；`DECIDE` 與 `POLICY_DECIDE` 須非目標版次建立者）。
   4. 最後依 `(tenant_id, actor_id, m14.<op>, idempotency_key)` 核對 `command_fingerprint(command)` 與結果一致性。每個法遵命令產生一個事件。收據缺少有效事件 ID、指定版次缺少建立者或摘要、制度文件無對應版本時均維持未知。
+     - `CREATE`、`REVISE`、`PROPOSE` 由歷史回應的最後一筆確定新增版次。制度看板先依 `service_scope` 和 `document` 定位唯一文件。聚合版本會因送審或核決增加，不能用來推算文件版號。
+     - 查核以同一把鎖取得的兩份深複本比對歷史和目前的同一版。新增版次須有相同的正整數版號、本人建立紀錄、原命令欄位與凍結附件。依 `_revise` 或 `_propose` 的欄位重算版次摘要，素材另核對 UTF-8 內文與附件摘要。提案可明確未附送件回執（`filing_receipt_asset_id: null`）。查核不重讀附件供應者。
+     - 其餘四個命令直接核對本文指定的 `revision` 和 `revision_sha256`。兩份快照的該版建立者須一致，素材版次也須屬於原素材建立者。核決仍須符合獨立覆核。後續改版或撤回可以改變目前狀態，舊收據只證明原命令曾提交。
 - **回應契約（`Cache-Control: no-store`）**：
   - `200 {"kind": "accepted", "command": {...}, "receipt": {...}, "result": {...}}`：
     - `command` 含 `name`、`operation`、`aggregate_type`、`aggregate_id`、`tenant_id`、`actor_id`、`idempotency_key`、`expected_version`、`command_fingerprint`、`fingerprint_basis: "canonical_command_json"`。
