@@ -752,6 +752,42 @@ def test_post_listing_invalidation_rejects_link_research_with_zero_handoff_side_
     assert refreshed.json()["formal_research"] == []
 
 
+@pytest.mark.parametrize("when", ["after_expiry", "before_first_lookup"])
+def test_reregistered_evidence_cannot_extend_a_signed_assumption(platform, when):
+    client, world = platform
+    now = utc_now()
+    payload = _support_payload(now, assumption_valid_until_offset=timedelta(minutes=10))
+    report = publish_research(CustomResearchSeeder(client, world, support_payload=payload))
+    version_id = report["report_version_id"]
+    inbox = world.service("M05", "delivery_decisions")
+    if when == "after_expiry":
+        listed = _open_decision_case(client, "model")
+        assert [row["report_version_id"] for row in listed.json()["formal_research"]] == [version_id]
+        path = f"{CASES}/{listed.json()['id']}"
+        inbox._clock = lambda: now + timedelta(minutes=15)
+        assert client.get(path, headers=identity("research-supervisor")).json()["formal_research"] == []
+
+    version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, version_id]
+    asset_id, = version.evidence_snapshot_asset_ids
+    original = world.assets[asset_id]
+    doc = json.loads(original.content)
+    doc["assumptions"][0]["valid_until"] = iso(now + timedelta(days=5))
+    replacement = world.register_asset(original.label, asset_id=asset_id, content=json.dumps(doc))
+    assert replacement.sha256 != original.sha256
+    assert world.service("M07", "service").assets.sha256_of(world.tenant_id, asset_id) == replacement.sha256
+
+    if when == "after_expiry":
+        opened = client.get(path, headers=identity("research-supervisor"))
+    else:
+        opened = _open_decision_case(client, "model")
+    _assert_link_rejected_no_side_effects(client, world, opened, version_id)
+    assert opened.json()["formal_research"] == []
+    supplemented = action(client, opened, "supplement", actor="research-supervisor")
+    assert supplemented.status_code == 200
+    assert supplemented.json()["state"] == "handed_off"
+    assert supplemented.json()["linked_research"] is None
+
+
 def test_cross_tenant_and_private_member_research_isolation_and_tampered_asset(platform):
     client, world = platform
     now = utc_now()
@@ -1006,6 +1042,24 @@ def test_conflicting_direction_keys_cannot_override_each_other(platform):
     opened = _open_decision_case(client, "model")
     assert opened.json()["formal_research"] == []
     _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
+
+
+def test_escaped_support_kind_cannot_hide_conflicting_direction_keys(platform):
+    client, world = platform
+    now = utc_now()
+    opposite = json.dumps(_support_payload(now, direction="short"))
+    escaped = opposite.replace("shared_research_support_scope", r"\u0073hared_research_support_scope")
+    ambiguous = '{"direction":"long",' + escaped[1:]
+    report = publish_research(
+        CustomResearchSeeder(client, world, support_payload=_support_payload(now), extra_support_payload=ambiguous),
+    )
+    opened = _open_decision_case(client, "model")
+    _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
+    assert opened.json()["formal_research"] == []
+    supplemented = action(client, opened, "supplement", actor="research-supervisor")
+    assert supplemented.status_code == 200
+    assert supplemented.json()["state"] == "handed_off"
+    assert supplemented.json()["linked_research"] is None
 
 
 def test_multi_instrument_report_requires_target_recommendation_publication(platform):
