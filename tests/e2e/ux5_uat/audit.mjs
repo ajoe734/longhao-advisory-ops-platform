@@ -50,6 +50,21 @@ async function screenshot(page, check, state) {
   check.screenshots[state] = createHash("sha256").update(png).digest("hex");
 }
 
+export async function observe(page, url, method, trigger) {
+  const [response] = await Promise.all([
+    page.waitForResponse(r => r.url() === url && r.request().method() === method),
+    trigger(),
+  ]);
+  return response;
+}
+
+export function verifyReload(locked, read) {
+  assert.deepEqual(read.body, locked.body);
+  assert.equal(read.body.state, "evidence_ready");
+  read.step.pack_sha256 = read.body.evidence_pack.sha256;
+  assert.deepEqual(read.body.evidence_pack.sample_ids, read.body.samples.map(s => s.id));
+}
+
 async function audit(page, trace, check, actors) {
   const { width, steps } = check;
   const scope = JSON.parse(readFileSync("audit-scope.json", "utf8"));
@@ -78,10 +93,7 @@ async function audit(page, trace, check, actors) {
     const method = expectedVersion === undefined ? "GET" : "POST";
     check.stage = action;
     delete check.http;
-    const [response] = await Promise.all([
-      page.waitForResponse(r => r.url() === origin + path && r.request().method() === method),
-      trigger(),
-    ]);
+    const response = await observe(page, origin + path, method, trigger);
     const req = response.request();
     const headers = await req.allHeaders();
     check.http = response.status();
@@ -213,10 +225,7 @@ async function audit(page, trace, check, actors) {
   const locked = await exchange("lock", base + "/evidence-pack", () => button(seal, sealButton).click(), 200, 5);
   await version(6);
   const read = await exchange("reload", base, refresh, 200);
-  assert.deepEqual(read.body, locked.body);
-  assert.equal(read.body.state, "evidence_ready");
-  read.step.pack_sha256 = read.body.evidence_pack.sha256;
-  assert.deepEqual(read.body.evidence_pack.sample_ids, read.body.samples.map(s => s.id));
+  verifyReload(locked, read);
   await workspace.getByText(read.step.pack_sha256, { exact: true }).waitFor();
   assert.equal(await button(workspace, sampleButton).count() + await button(workspace, sealButton).count(), 0);
   check.stage = "original";
@@ -297,7 +306,7 @@ async function main() {
   }
 }
 
-main().catch(() => {
+if (import.meta.main) main().catch(() => {
   console.error("S20.1 setup or capture failed. Check the synthetic fixture, Playwright and browser channel.");
   process.exitCode = 2;
 });
