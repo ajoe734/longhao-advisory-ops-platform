@@ -214,17 +214,22 @@ class AnalyticsService:
         all_categories = {cost.category for cost, _ in allocations}
         if not set(CATEGORIES) <= all_categories:
             gaps.append("五類必要成本尚未完整歸集。")
-        missing_income = set(CHAINS) - {row.chain for row in ledger if row.kind == "recognized"}
-        if missing_income:
-            blocked["recognized"].update(missing_income)
+        income_chains = {row.chain for row in ledger if row.kind == "recognized"}
+        missing_income = set(CHAINS) - income_chains
         if missing_income or "recognized" not in inputs.complete_ledger_kinds:
             gaps.append("三條服務鏈須各有收入認列證據，零收入也需明確記錄。")
         complete = not gaps and currency is not None and "recognized" in inputs.complete_ledger_kinds
+        # A chain with no postings cannot supply a zero. Other posted income is
+        # still verifiable unless an in-period document was rejected.
+        available = set(inputs.complete_ledger_kinds).difference(blocked)
+        if not income_chains:
+            available.discard("recognized")
         consolidated = {
             kind: decimal_wire(sum((row.amount for row in ledger if row.kind == kind), ZERO))
-            if currency is not None and kind in inputs.complete_ledger_kinds and kind not in blocked else None
+            if currency is not None and kind in available else None
             for kind in KINDS
         }
+        blocked["recognized"].update(missing_income)
         chains = []
         for chain in CHAINS:
             own = [row for row in ledger if row.chain == chain]
