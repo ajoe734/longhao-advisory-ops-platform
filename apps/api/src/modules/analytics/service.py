@@ -16,6 +16,7 @@ from .domain import (
 VERSION = "ux4-kpi-v2"
 KINDS = ("receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid")
 CATEGORIES = ("shared_research", "ai", "data", "labor", "fulfilment")
+SOURCE_EVIDENCE_GAP = "樣本缺少截止前有效來源證據，待核對。"
 T = TypeVar("T")
 
 
@@ -82,6 +83,12 @@ def summarize(rows: list[Sample], gaps: tuple[str, ...]) -> dict:
             "observations": len(rows), "pending": pending, "gaps": [] if count else ["該期間沒有可用分母。"]}
 
 
+def _valid_sample_evidence(sample: Sample, period: Period) -> bool:
+    return bool(sample.evidence) and all(
+        ref.at.tzinfo is not None and ref.at <= period.as_of for ref in sample.evidence
+    )
+
+
 class AnalyticsService:
     def __init__(self, live: Facts, mock: Facts, *, clock=utc_now):
         self.adapters = dict(zip(SCENARIOS, (live, mock), strict=True))
@@ -128,7 +135,7 @@ class AnalyticsService:
         entries = [{
             "id": row.id, "at": wire(row.at), "numerator": decimal_wire(row.numerator),
             "denominator": decimal_wire(row.denominator), "group": row.group, "state": row.state,
-            "sources": [ref.view(principal.roles) for ref in row.evidence if ref.at <= period.as_of],
+            "sources": [ref.view(principal.roles) for ref in row.evidence],
         } for row in rows[offset:offset + limit]]
         return {**envelope, "metric": metric_id, "source_version": data.version,
                 "records": entries, "gaps": list(gaps), "total": len(rows),
@@ -225,11 +232,16 @@ class AnalyticsService:
     @staticmethod
     def _read(facts, principal, definition, period):
         data = facts.metric(str(principal.tenant_id), definition.id, period, principal)
-        rows, conflict = unique(tuple(row for row in data.samples if period.contains(row.at)), lambda row: row.id)
-        gaps = data.gaps
+        scoped = tuple(row for row in data.samples if period.contains(row.at))
+        rows, conflict = unique(scoped, lambda row: row.id)
+        # Check every in-period version before suppressing an incomplete cohort.
+        issues = []
         if conflict:
-            gaps += ("同一來源識別碼有不同樣本，待核對。",)
-            rows = []
-        if definition.grouped and any(not row.group for row in rows):
-            return data, [], (*gaps, "來源、方案、版本或成熟分層欄位不完整。")
-        return data, rows, gaps
+            issues.append("同一來源識別碼有不同樣本，待核對。")
+        if any(not _valid_sample_evidence(row, period) for row in scoped):
+            issues.append(SOURCE_EVIDENCE_GAP)
+        if definition.grouped and any(not row.group for row in scoped):
+            issues.append("來源、方案、版本或成熟分層欄位不完整。")
+        if issues:
+            return data, [], tuple(dict.fromkeys((*data.gaps, *issues)))
+        return data, rows, data.gaps
