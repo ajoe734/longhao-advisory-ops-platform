@@ -70,3 +70,104 @@ def assert_gap(result, gap=GAP):
 
 def test_empty_labor_version():
     assert_gap(snapshot(with_labor(replace(LABOR, evidence=replace(LABOR.evidence, version="")))))
+
+
+@pytest.mark.parametrize("changes", [
+    {"module": " "}, {"resource": "\t"}, {"id": ""}, {"id": None},
+    {"version": "  "}, {"version": None}, {"at": None},
+    {"at": NOW.replace(tzinfo=None)}, {"at": NOW + timedelta(microseconds=1)},
+])
+def test_unproven_source_preserves_independent_ledger(changes):
+    bad = replace(LABOR, evidence=replace(LABOR.evidence, **changes))
+    result = snapshot(with_labor(bad))
+    assert_gap(result)
+    assert result[0]["consolidated"] == snapshot(COSTS)[0]["consolidated"]
+
+
+def test_missing_document_cannot_introduce_a_foreign_currency():
+    assert_gap(snapshot(with_labor(replace(LABOR, evidence=None, currency="USD"))))
+
+
+@pytest.mark.parametrize("amount", [Decimal("170"), Decimal("0")])
+def test_cutoff_same_instant_replayed_once_and_zero_is_proven(amount):
+    row = replace(LABOR, amount=amount, evidence=replace(LABOR.evidence, at=NOW))
+    replay = replace(row, id="reimport", evidence=replace(row.evidence, at=NOW.astimezone(TAIPEI)))
+    single = snapshot(with_labor(row))
+    assert snapshot(with_labor(row, replay)) == snapshot(with_labor(replay, row)) == single
+    economy, metric, detail = single
+    assert economy["state"] == "complete" and economy["cost_totals"]["labor"] == str(amount)
+    assert economy["contribution"] == ("4999.99" if amount else "5169.99")
+    assert sum(item["category"] == "labor" for item in economy["allocations"]) == 1
+    assert metric["state"] == "segmented" and detail["total"] == 3
+    for record in detail["records"]:
+        sources = [s for s in record["sources"] if s["id"] == LABOR.evidence.id]
+        assert len(sources) == int(record["group"] != "online_model")
+
+
+@pytest.mark.parametrize("other", [
+    replace(LABOR, id="alias", amount=Decimal("1")),
+    replace(LABOR, id="alias", evidence=replace(LABOR.evidence, version="changed")),
+    replace(LABOR, evidence=replace(LABOR.evidence, id="different-document")),
+    replace(LABOR, evidence=replace(LABOR.evidence, at=None)),
+    replace(LABOR, id="alias", evidence=replace(LABOR.evidence, version="")),
+])
+def test_reversing_disputed_imports_never_restores_costs(other):
+    result = snapshot(with_labor(LABOR, other))
+    assert snapshot(with_labor(other, LABOR)) == result
+    gap = GAP if not other.evidence.at or not other.evidence.version else "同一來源識別碼出現不同金額或歸屬，待對帳。"
+    assert_gap(result, gap)
+
+
+def test_http_evidence_recovery_permissions_and_tenant_isolation(monkeypatch):
+    class OtherTenant(SyntheticAuthenticator):
+        _principals = {**SyntheticAuthenticator._principals,
+                       "Bearer synthetic-foreign": replace(FINANCE, tenant_id=uuid4())}
+
+    runtime = PlatformRuntime.bootstrap(authenticator=OtherTenant())
+    world = existing_world(runtime)
+    facts = LocalCosts(TENANT)
+    monkeypatch.setattr(platform_http, "MockFacts", lambda tenant: facts)
+    client = TestClient(platform_http.create_app(runtime))
+    query = {**QUERY, "as_of": AS_OF}
+    routes = ("/service-economics", "/metrics", DETAIL)
+
+    def reads(mode):
+        economy, overview, detail = (read(client, path, "finance-operator", **{**query, "mode": mode})
+                                     for path in routes)
+        assert economy["period"] == overview["period"] == detail["period"] == PERIOD.view()
+        return economy, index(overview)[METRIC], detail
+
+    def state():
+        return (runtime.store.audits(), runtime.store.outbox(),
+                world.modules["M14"].repository.read(lambda data: data),
+                world.modules["M10"].repository.read(lambda data: data))
+
+    before = deepcopy(state())
+    baseline = reads(QUERY["mode"])
+    assert baseline[0]["contribution"] == "4999.99"
+    facts.costs = with_labor(replace(LABOR, evidence=replace(LABOR.evidence, version="")))
+    assert_gap(reads(QUERY["mode"]))
+    for route in routes:
+        path = PATH + route
+        assert client.get(path, params=query, headers=auth("member-a")).status_code == 403
+        forged = {**auth("finance-operator"), "X-Tenant-Id": str(uuid4())}
+        assert client.get(path, params=query, headers=forged).status_code == 400
+        foreign = client.get(path, params=query, headers={"Authorization": "Bearer synthetic-foreign"})
+        assert foreign.status_code == 200 and GAP not in foreign.text
+        data = foreign.json()
+        if route == DETAIL:
+            assert data["records"] == []
+        elif route == "/metrics":
+            assert index(data)[METRIC]["groups"] == []
+        else:
+            assert data["entries"] == data["allocations"] == [] and data["consolidated"]["recognized"] is None
+
+    statement = CostStatement(TENANT, PERIOD.start, PERIOD.end, NOW, "local-v1", frozenset(), facts.costs)
+    world.modules["M14"].services["analytics_cost_statement"] = statement
+    economy, metric, detail = reads("module_data")
+    assert GAP in economy["gaps"] and economy["contribution"] is None and not economy["allocations"]
+    assert metric["gaps"] == detail["gaps"] == [GAP]
+    assert metric["state"] == "unavailable" and detail["records"] == []
+    facts.costs = COSTS
+    assert reads(QUERY["mode"]) == baseline
+    assert state() == before
