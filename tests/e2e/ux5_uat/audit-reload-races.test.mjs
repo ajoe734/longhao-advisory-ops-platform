@@ -258,6 +258,28 @@ test("headers and click completion alone cannot finish a read", async () => {
   assert.deepEqual(page.eventNames(), []);
 });
 
+test("arm reload only after the post-seal plan GET starts, without waiting for its headers", async () => {
+  const page = new EventEmitter();
+  const lock = { url: () => seal, method: () => "POST" };
+  const auto = { url: () => plan, method: () => "GET" };
+  const response = { request: () => lock, status: () => 200, ok: () => true, json: async () => sealed };
+  const observed = observe(page, seal, "POST", () => {
+    page.emit("request", { url: () => seal, method: () => "GET" });
+    page.emit("request", lock);
+    page.emit("request", auto); // A plan read before the lock response cannot be its follow-up.
+    page.emit("response", response);
+    page.emit("request", { url: () => list, method: () => "GET" });
+    page.emit("request", { url: () => plan, method: () => "POST" });
+  }, { autoRead: plan });
+  let completed = false;
+  const result = observed.then(value => { completed = true; return value; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(completed, false);
+  page.emit("request", { ...auto });
+  assert.equal((await result).response, response);
+  assert.deepEqual(page.eventNames(), []);
+});
+
 for (const event of ["requestfailed", "close", "crash", "click error", "timeout"]) {
   test("observer cleans up on " + event, async t => {
     const page = new EventEmitter();
