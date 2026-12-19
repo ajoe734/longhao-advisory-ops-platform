@@ -53,11 +53,12 @@ def assert_invalid_payload(post, service, body):
         patch.object(service, "_command", wraps=service._command) as transaction,
     ):
         response = post(body)
-    after = service.repository.snapshot()
-    assert (response.status_code, response.headers.get("Idempotency-Replayed"),
-            staff.call_count, member.call_count, transaction.call_count, after == before) == (
-        422, None, 0, 0, 0, True,
-    )
+    assert response.status_code == 422, body
+    staff.assert_not_called()
+    member.assert_not_called()
+    transaction.assert_not_called()
+    assert service.repository.snapshot() == before
+    assert "Idempotency-Replayed" not in response.headers
     assert "ETag" not in response.headers
     assert response.headers["Content-Type"] == "application/problem+json"
     assert response.json() == {
@@ -65,37 +66,66 @@ def assert_invalid_payload(post, service, body):
         "title": "matching_invalid_payload", "status": 422, "code": "matching_invalid_payload",
         "detail": "請提供 JSON 物件。", "correlation_id": response.headers["X-Correlation-Id"],
         "retryable": False,
-    }
+    }, body
 
 
 @pytest.mark.parametrize("existing", [False, True], ids=["fresh", "receipt"])
-@pytest.mark.parametrize("mode,body", [
-    ("staff", b'{"action":"evaluate","action":"evaluate"}'),
-    ("staff", b'{"action":"request_clarification","action":"evaluate"}'),
-    ("staff", b'{"action":"evaluate","action":"request_clarification"}'),
-    ("staff", rb'{"action":"evaluate","\u0061ction":"evaluate"}'),
-    ("member", b'{"action":"select","action":"select","portfolio_refs":["model-a"]}'),
-    ("member", b'{"action":"decline","action":"resume","portfolio_refs":[]}'),
-    ("member", b'{"action":"resume","action":"decline","portfolio_refs":[]}'),
-    ("member", rb'{"\u0061ction":"decline","portfolio_refs":["model-a"],"action":"select"}'),
-    ("member", b'{"action":"select","portfolio_refs":["model-a"],"portfolio_refs":["model-a"]}'),
-    ("member", b'{"action":"select","portfolio_refs":["model-a"],"portfolio_refs":["model-b"]}'),
-    ("member", b'{"action":"select","portfolio_refs":["model-b"],"portfolio_refs":["model-a"]}'),
-    ("member", rb'{"action":"select","portfolio_refs":["model-a"],"portfolio\u005frefs":["model-a"]}'),
+@pytest.mark.parametrize("mode,bodies", [
+    ("staff", (
+        b'{"action":"evaluate","action":"evaluate"}',
+        b'{"action":"request_clarification","action":"evaluate"}',
+        b'{"action":"evaluate","action":"request_clarification"}',
+        rb'{"action":"evaluate","\u0061ction":"evaluate"}',
+    )),
+    ("member", (
+        b'{"action":"select","action":"select","portfolio_refs":["model-a"]}',
+        b'{"action":"decline","action":"resume","portfolio_refs":[]}',
+        b'{"action":"resume","action":"decline","portfolio_refs":[]}',
+        rb'{"\u0061ction":"decline","portfolio_refs":["model-a"],"action":"select"}',
+        b'{"action":"select","portfolio_refs":["model-a"],"portfolio_refs":["model-a"]}',
+        b'{"action":"select","portfolio_refs":["model-a"],"portfolio_refs":["model-b"]}',
+        b'{"action":"select","portfolio_refs":["model-b"],"portfolio_refs":["model-a"]}',
+        rb'{"action":"select","portfolio_refs":["model-a"],"portfolio\u005frefs":["model-a"]}',
+    )),
 ])
-def test_duplicate_members_never_dispatch(command, body, existing):
+def test_duplicate_members_never_dispatch(command, bodies, existing):
     post, service, _ = command
     if existing:
         first = post()
         assert first.status_code == 200 and first.headers["Idempotency-Replayed"] == "false"
-    assert_invalid_payload(post, service, body)
+    for body in bodies:
+        assert_invalid_payload(post, service, body)
 
 
 @pytest.mark.parametrize("mode", ["staff", "member"])
 def test_invalid_json_and_non_objects_keep_the_payload_error(command):
     post, service, _ = command
-    for body in (b'{"action":', b'[]', b'null', b'{"action":{"x":1,"x":2}}'):
+    for body in (b'{"action":', b'[]', b'null', b'{"x":1,"x":2}', b'{"action":{"x":1,"x":2}}'):
         assert_invalid_payload(post, service, body)
+
+
+def test_authorization_and_headers_take_precedence_over_duplicate_members(scenario):
+    client, world, summary = scenario
+    repository = world.service("M03", "matching").repository
+    before = repository.snapshot()
+    key = ("Idempotency-Key", KEY)
+    version = ("If-Match", '"1"')
+    for url, actor, other, denied in (
+        (staff_path(summary["customers"][1]) + "/evaluations", REVIEWER, "member-a", "matching_staff_required"),
+        (MEMBER + "/selection", "member-a", REVIEWER, "matching_member_required"),
+    ):
+        for persona, fields, status, code in (
+            (None, [], 401, "AUTHENTICATION_REQUIRED"),
+            (other, [], 403, denied),
+            (actor, [key, key, version], 422, "matching_invalid_idempotency_key"),
+            (actor, [key], 428, "matching_version_required"),
+            (actor, [key, version, version], 422, "matching_invalid_version"),
+        ):
+            headers = list(auth(persona).items()) if persona else []
+            response = client.post(url, headers=[*headers, ("Content-Type", "application/json"), *fields],
+                                   content=b'{"action":"decline","action":"evaluate"}')
+            assert (response.status_code, response.json()["code"]) == (status, code)
+            assert repository.snapshot() == before
 
 
 @pytest.mark.parametrize("mode,ambiguous,escaped", [
