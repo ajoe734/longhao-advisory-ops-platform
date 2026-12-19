@@ -113,9 +113,10 @@ function transport(t) {
       },
       async finish(value) {
         done = true;
-        mark(value ? "body" : "cancelled");
+        mark(value instanceof Error ? "failed" : value ? "body" : "cancelled");
         await act(async () => {
-          if (value) body.resolve(JSON.stringify(value));
+          if (value instanceof Error) body.reject(value);
+          else if (value) body.resolve(JSON.stringify(value));
           else {
             page.emit("requestfailed", request);
             body.reject(init.signal.reason);
@@ -154,30 +155,36 @@ function assertSealed() {
   assert.equal(document.querySelectorAll('details[id^="audit-sample-"]').length, 3);
 }
 
-for (const order of ["normal", "cancelled body", "late buffered body"]) {
-  test("seal v5 and reload v6: " + order, async t => {
-    const { api, app, page, take, events } = transport(t);
-    await act(async () => app.render(createElement(AuditWorkbench, { api })));
-    await take(list).reply(workspace(ready));
-    await click("合成抽樣 · 年度 · 取證中");
-    await take(plan).reply(ready);
-    document.querySelector('[name="note"]').value = sealed.evidence_pack.note;
+async function sealPlan(t) {
+  const { api, app, page, take, events } = transport(t);
+  await act(async () => app.render(createElement(AuditWorkbench, { api })));
+  await take(list).reply(workspace(ready));
+  await click("合成抽樣 · 年度 · 取證中");
+  await take(plan).reply(ready);
+  document.querySelector('[name="note"]').value = sealed.evidence_pack.note;
+  const locked = await observe(page, seal, "POST", async () => {
     await click("封存證據包");
     const lock = take(seal);
     assert.match(lock.init.headers["Idempotency-Key"], /^uc20:[\da-f-]{36}$/);
     lock.headers();
     assert.match(text(), /計畫版本 5 · 取證中/);
     await lock.finish(sealed);
-    assertSealed();
-    events.push("UI.v6");
-    await take(list).reply(workspace(sealed));
-    const auto = take(plan);
+  }, { autoRead: plan });
+  assertSealed();
+  events.push("UI.v6");
+  await take(list).reply(workspace(sealed));
+  return { page, take, events, locked, auto: take(plan) };
+}
+
+for (const order of ["normal", "cancelled body", "late buffered body", "old headers after new start"]) {
+  test("seal v5 and reload v6: " + order, async t => {
+    const { page, take, events, locked, auto } = await sealPlan(t);
     if (order === "normal") await auto.reply(sealed);
 
     let fresh;
     const observed = observe(page, plan, "GET", async () => {
       // The auto response arrives as Playwright prepares the click.
-      if (order !== "normal") auto.headers();
+      if (order === "cancelled body" || order === "late buffered body") auto.headers();
       await click("重新載入");
       assert.ok(auto.init.signal.aborted);
       assert.doesNotMatch(text(), /計畫版本|證據包封存/);
@@ -185,6 +192,11 @@ for (const order of ["normal", "cancelled body", "late buffered body"]) {
       await take(list).reply(workspace(sealed));
       fresh = take(plan);
       if (order === "cancelled body") await auto.finish(null);
+      if (order === "old headers after new start") {
+        await auto.reply(ready);
+        assert.match(text(), /載入計畫中/);
+        assert.doesNotMatch(text(), /計畫版本 5/);
+      }
       await fresh.reply(sealed);
       assertSealed();
       events.push("UI.reloaded.v6");
@@ -194,10 +206,85 @@ for (const order of ["normal", "cancelled body", "late buffered body"]) {
     });
     const { response, body } = await observed;
     const read = { body, step: {} };
-    verifyReload({ body: sealed }, read);
+    verifyReload(locked, read);
     assert.equal(read.body.version, 6);
     assert.equal(read.step.pack_sha256, sealed.evidence_pack.sha256);
     assert.notEqual(response.request(), auto.request, "the auto GET cannot stand in for the manual GET");
     assert.equal(response.request(), fresh.request);
+    assert.deepEqual(events.filter(e => e.endsWith(".parsed")), ["POST3.parsed", "plan7.parsed"]);
   });
 }
+
+test("a failed manual body stays failed even when the old v6 body succeeds", async t => {
+  const { page, take, events, auto } = await sealPlan(t);
+  const check = {};
+  const started = Promise.withResolvers();
+  const observation = observe(page, plan, "GET", async () => {
+    auto.headers();
+    await click("重新載入");
+    started.resolve();
+  }, { check });
+  await Promise.race([started.promise, observation]);
+  assert.ok(auto.init.signal.aborted);
+  await take(list).reply(workspace(sealed));
+  const fresh = take(plan);
+  fresh.headers();
+  const failure = new Error("合成明細本文讀取失敗");
+  const rejected = assert.rejects(observation, failure);
+  await fresh.finish(failure);
+  await rejected;
+  assert.equal(check.http, 200);
+  await auto.finish(sealed);
+  assert.match(document.querySelector('[role="alert"]').textContent, /合成明細本文讀取失敗.*重新載入計畫/);
+  assert.doesNotMatch(text(), /計畫版本|證據包封存|選樣並保存取證工時/);
+  events.push("UI.detailError");
+});
+
+test("headers and click completion alone cannot finish a read", async () => {
+  const page = new EventEmitter();
+  const request = { url: () => plan, method: () => "GET" };
+  const body = Promise.withResolvers();
+  const response = { request: () => request, status: () => 200, json: () => body.promise };
+  const read = observe(page, plan, "GET", () => {
+    page.emit("request", request);
+    page.emit("response", response);
+  });
+  let completed = false;
+  const result = read.then(value => { completed = true; return value; });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(completed, false);
+  body.resolve(sealed);
+  assert.deepEqual(await result, { response, body: sealed });
+  assert.deepEqual(page.eventNames(), []);
+});
+
+for (const event of ["requestfailed", "close", "crash", "click error", "timeout"]) {
+  test("observer cleans up on " + event, async t => {
+    const page = new EventEmitter();
+    const request = { url: () => plan, method: () => "GET" };
+    const other = () => {};
+    page.on("request", other);
+    if (event === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] });
+    const read = observe(page, plan, "GET", () => {
+      if (event === "click error") throw new Error("click failed");
+      page.emit("request", request);
+      if (event === "timeout") t.mock.timers.tick(15000);
+      else page.emit(event, request);
+    });
+    const expected = { requestfailed: /request failed/, "click error": /click failed/, timeout: { name: "TimeoutError" } };
+    await assert.rejects(read, expected[event] ?? /page unavailable/);
+    assert.deepEqual(page.eventNames(), ["request"]);
+    assert.deepEqual(page.listeners("request"), [other]);
+  });
+}
+
+test("reject changed originals, mismatched sample order, non-v6 and reopened sampling", () => {
+  const altered = structuredClone(sealed);
+  altered.samples[0].source_sha256 = "f".repeat(64);
+  assert.throws(() => verifyReload({ body: sealed }, { body: altered, step: {} }), assert.AssertionError);
+  const reversed = structuredClone(sealed);
+  reversed.evidence_pack.sample_ids.reverse();
+  for (const body of [reversed, { ...sealed, version: 5 }, { ...sealed, allowed_actions: ["sample_audit_evidence"] }]) {
+    assert.throws(() => verifyReload({ body }, { body: structuredClone(body), step: {} }), assert.AssertionError);
+  }
+});
