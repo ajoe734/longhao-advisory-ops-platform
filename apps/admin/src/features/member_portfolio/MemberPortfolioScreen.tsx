@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { idempotencyKey } from "../../shell/runtime";
+import { StatePanel } from "../../shell/states";
 import { MemberPortfolioApi, MemberWorkspaceError } from "./api";
+import { ReportEvidencePanel, useReportEvidence } from "./ReportEvidencePanel";
 import type { AdoptionStatus, DecisionReference, Purpose, WithdrawableAuthorization, WithdrawalPage, Workspace, WorkspaceState, WorkspaceSummary } from "./types";
 import "./styles.css";
 
@@ -151,8 +153,11 @@ function contractOfSlotKey(key: string): string {
 
 type Settlement = { command: Mutation; outcome: Extract<Outcome, { kind: "ok" } | { kind: "conflict" }> };
 
+type SourceDraft = { version: number; source: string; advisor: string };
+type SourceEditor = { draft?: SourceDraft; edit: (next: SourceDraft) => void };
 type Verification = { attemptedFloor: number; current?: Pick<Workspace, "version" | "authorization"> };
 type SessionState = {
+  sourceDraftByContract: Record<string, SourceDraft>;
   pendingBySlot: Record<string, Mutation>;
   busyBySlot: Record<string, boolean>;
   settlementBySlot: Record<string, Settlement>;
@@ -195,6 +200,7 @@ function canAutoRead(state: SessionState, id: string, command?: Mutation) {
 // so a remount never sees an unlocked slot before its receipt or version floor.
 class ContractSession {
   private state: SessionState = {
+    sourceDraftByContract: {},
     pendingBySlot: {}, busyBySlot: {}, settlementBySlot: {}, staleByContract: {},
     observedByContract: {}, verificationByContract: {}, deniedByContract: {},
     authEpoch: 0, listRevision: 0, ownershipEpoch: 0,
@@ -218,6 +224,13 @@ class ContractSession {
     if (version > (observed[id] ?? 0)) this.patch({ observedByContract: { ...observed, [id]: version } });
   }
 
+  setSourceDraft(id: string, draft?: SourceDraft) {
+    const sourceDraftByContract = { ...this.state.sourceDraftByContract };
+    if (draft) sourceDraftByContract[id] = draft;
+    else delete sourceDraftByContract[id];
+    this.patch({ sourceDraftByContract });
+  }
+
   // A previous visit or a read started before the receipt cannot establish
   // current authorization, even at the same aggregate version.
   private invalidateChecks(ids: string[], deny = false) {
@@ -237,7 +250,7 @@ class ContractSession {
 
   expireLogin() {
     this.invalidateChecks(Object.keys(this.generations), true);
-    this.patch({ authEpoch: this.state.authEpoch + 1 });
+    this.patch({ authEpoch: this.state.authEpoch + 1, sourceDraftByContract: {} });
   }
 
   async run(api: MemberPortfolioApi, id: string, command: Mutation) {
@@ -277,9 +290,12 @@ class ContractSession {
     }
     const pendingBySlot = { ...state.pendingBySlot };
     delete pendingBySlot[key];
+    // Retire the draft with its bind receipt, even if the form has unmounted.
+    const sourceDraftByContract = { ...state.sourceDraftByContract };
+    if (outcome.kind === "ok" && command.path === "/portfolio") delete sourceDraftByContract[id];
     const stale = outcome.kind === "ok" || outcome.status === 412;
     this.patch({
-      busyBySlot, pendingBySlot,
+      busyBySlot, pendingBySlot, sourceDraftByContract,
       settlementBySlot: { ...state.settlementBySlot, [key]: { command, outcome } },
       staleByContract: stale ? { ...state.staleByContract, [id]: Math.max(state.staleByContract[id] ?? -1, command.version) } : state.staleByContract,
       observedByContract: outcome.kind === "ok"
@@ -301,6 +317,7 @@ class ContractSession {
       // An ordinary stale read can support a locked comparison, but cannot
       // establish access again after a denial.
       if (generation !== this.generations[id]) throw new Error("Superseded workspace read");
+      if (data.contract_id !== id) throw new Error("Unexpected workspace contract");
       if (data.version < requiredVersion(this.state, id)) {
         if (this.state.deniedByContract[id]) throw new Error("Workspace access unverified");
         this.noteAttempt(id, autoFloor ?? requiredVersion(this.state, id));
@@ -398,7 +415,7 @@ export function MemberPortfolioScreen({ fetcher, showWithdrawal }: { fetcher: ty
     <h1 id="member-workspace-heading">會員專屬 Portfolio</h1>
     {contract
       ? <WorkspaceDetail key={contract}
-          api={api} contract={contract} session={session} state={state}
+          api={api} fetcher={fetcher} contract={contract} session={session} state={state}
           onBack={() => { setContract(null); refreshPage(); }} />
       : <>
         <CommandResults api={api} session={session} state={state} visibleRows={currentPage?.items} />
@@ -560,8 +577,9 @@ function withdrawalMessage(state: SessionState, contractId: string, settlement: 
     };
 }
 
-function CommandResults({ api, session, state, contract, execute, visibleRows }: SessionProps & {
+function CommandResults({ api, session, state, contract, execute, visibleRows, canBind }: SessionProps & {
   visibleRows?: WorkspaceSummary[];
+  canBind?: boolean;
   contract?: string; execute?: (command: Mutation) => void;
 }) {
   const matches = (key: string) => !contract || contractOfSlotKey(key) === contract;
@@ -577,7 +595,9 @@ function CommandResults({ api, session, state, contract, execute, visibleRows }:
         return <li key={key}>
           {state.busyBySlot[key] ? <p role="status">{label} · 送出中，請稍候…</p> : <>
             <p role="alert">{label} · {!contract && isWithdrawal(command) ? "尚無法確認撤回結果，可重送原請求。" : UNKNOWN_RESULT_TEXT}</p>
-            <button aria-label={`重送原請求 · ${label}`} onClick={() => execute ? execute(command) : void session.run(api, id, command)}>重送原請求</button>
+            {command.path === "/portfolio" && !canBind
+              ? <p>{contract ? "請重讀資料以核對來源綁定權限。" : "請先開啟契約並核對來源綁定權限。"}</p>
+              : <button aria-label={`重送原請求 · ${label}`} onClick={() => execute ? execute(command) : void session.run(api, id, command)}>重送原請求</button>}
           </>}
         </li>;
       })}
@@ -599,8 +619,8 @@ function CommandResults({ api, session, state, contract, execute, visibleRows }:
   </section>;
 }
 
-function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps & {
-  contract: string; onBack: () => void;
+function WorkspaceDetail({ api, fetcher, session, state, contract, onBack }: SessionProps & {
+  fetcher: typeof fetch; contract: string; onBack: () => void;
 }) {
   const read = useMemo(() => () => session.read(api, contract), [api, contract, session]);
   const [view, refresh] = useMemberResource(session, read);
@@ -611,6 +631,9 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
   const pending = keys.some(key => state.pendingBySlot[key]);
   const locked = view.kind === "ready" && view.data.version < requiredVersion(state, contract);
   const uncertain = view.kind === "ready" && withdrawalUnverified(state, contract, view.data.version);
+  const canBind = view.kind === "ready" && !state.deniedByContract[contract] && !locked && !uncertain
+    && view.data.allowed_actions.includes("bind_member_portfolio_source");
+  const draft = canBind ? state.sourceDraftByContract[contract] : undefined;
   const execute = async (command: Mutation) => {
     const outcome = await session.run(api, contract, command);
     if (!outcome || outcome.kind === "unknown") return;
@@ -620,19 +643,27 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
 
   return <div className="member-workspace">
     <button onClick={onBack} className="member-back" disabled={busy}>返回契約清單</button>
+    {draft && !pending && <div className="member-actions">
+      <span role="status">返回清單或切換工作區會保留本次登入的來源草稿。</span>
+      <button onClick={() => session.setSourceDraft(contract)}>捨棄來源草稿</button>
+    </div>}
     <h2 tabIndex={-1} ref={heading}>契約 {contract}</h2>
-    <CommandResults api={api} session={session} state={state} contract={contract} execute={execute} />
+    <CommandResults api={api} session={session} state={state} contract={contract} execute={execute} canBind={canBind} />
     {pending && <button onClick={refresh}>重讀資料</button>}
     {uncertain && <p role="alert">撤回後的授權、來源與決策待核對。</p>}
     {locked && <p role="alert">工作區已更新。請重新讀取最新版本後再送出。 <button onClick={refresh}>重新讀取最新版本</button></p>}
     {state.deniedByContract[contract] && <p role="alert">
-      無法檢視此工作區。請確認使用身分及契約。{!pending && <button onClick={refresh}>重試</button>}
+      無法檢視此工作區。{view.kind === "failed" && view.error instanceof MemberWorkspaceError && view.error.status === 401
+        ? "請重新登入後再試。" : "請確認使用身分及契約。"}{!pending && <button onClick={refresh}>重試</button>}
     </p>}
     {view.kind === "loading" && <p role="status">載入工作區…</p>}
     {view.kind === "failed" && !state.deniedByContract[contract] && <p role="alert">{loadError(view.error)} <button onClick={refresh}>重試</button></p>}
     {view.kind === "ready" && !state.deniedByContract[contract] && <WorkspaceContent
       key={view.data.version}
       data={view.data}
+      fetcher={fetcher}
+      onExpired={() => session.expireLogin()}
+      sourceEditor={canBind ? { draft, edit: next => session.setSourceDraft(contract, next) } : undefined}
       stale={locked || uncertain}
       reportingPending={reportingUnverified(state, contract, view.data.version, view.data.authorization?.scopes ?? [])}
       disabled={pending || locked}
@@ -643,12 +674,40 @@ function WorkspaceDetail({ api, session, state, contract, onBack }: SessionProps
   </div>;
 }
 
-function WorkspaceContent({ data, stale, reportingPending, disabled, submit }: {
+function SourceBindingForm({ data, draft, disabled, edit, submit }: SourceEditor & {
+  data: Workspace; disabled: boolean; submit: (body: object) => void;
+}) {
+  if (draft && draft.version !== data.version) {
+    return <StatePanel kind="changed" viewed={String(draft.version)} current={String(data.version)}
+      differences={<dl className="member-fields">
+        <div><dt>草稿來源快照 ID</dt><dd>{draft.source || "未填寫"}</dd></div>
+        <div><dt>目前來源快照 ID</dt><dd>{data.portfolio?.source_snapshot_id ?? "未關聯"}</dd></div>
+        <div><dt>草稿顧問 ID</dt><dd>{draft.advisor || "未填寫"}</dd></div>
+        <div><dt>目前顧問 ID</dt><dd>{data.portfolio?.advisor_id ?? "未指派"}</dd></div>
+      </dl>}
+      reapplyValid={disabled ? undefined : () => edit({ ...draft, version: data.version })}
+    />;
+  }
+  const { version } = data;
+  const { source, advisor } = draft ?? { source: "", advisor: data.portfolio?.advisor_id ?? "" };
+  const canSubmit = !disabled && !!source.trim() && !!advisor.trim();
+  return <form className="lookup" onSubmit={event => {
+    event.preventDefault();
+    if (canSubmit) submit({ source_snapshot_id: source.trim(), advisor_id: advisor.trim() });
+  }}>
+    <label>已驗證來源快照 ID<input value={source} onChange={event => edit({ version, source: event.target.value, advisor })} required disabled={disabled} /></label>
+    <label>指派顧問 ID<input value={advisor} onChange={event => edit({ version, source, advisor: event.target.value })} required disabled={disabled} /></label>
+    <button type="submit" disabled={!canSubmit}>儲存來源與 Agent 關聯</button>
+  </form>;
+}
+
+function WorkspaceContent({ data, fetcher, onExpired, sourceEditor, stale, reportingPending, disabled, submit }: {
+  fetcher: typeof fetch; onExpired: () => void;
+  sourceEditor?: SourceEditor;
   data: Workspace; stale: boolean; reportingPending: boolean; disabled: boolean; submit: (path: string, body: object) => void;
 }) {
   const [reporting, setReporting] = useState(data.authorization?.scopes.includes(REPORTING) ?? false);
-  const [source, setSource] = useState("");
-  const [advisor, setAdvisor] = useState(data.portfolio?.advisor_id ?? "");
+  const evidence = useReportEvidence(fetcher, stale ? null : data, onExpired);
   const updateAuthorization = (scopes: Purpose[]) => submit("/authorization", {
     scopes, policy_version: data.policy_version, policy_sha256: data.policy_sha256,
   });
@@ -702,20 +761,14 @@ function WorkspaceContent({ data, stale, reportingPending, disabled, submit }: {
           {row.bound_at}・{row.source_ref}・{row.agent_ref}・Profile {row.profile_version}
         </li>)}</ul>
       </details>}
-      {data.allowed_actions.includes("bind_member_portfolio_source") && <form className="lookup" onSubmit={(event) => {
-        event.preventDefault();
-        submit("/portfolio", { source_snapshot_id: source.trim(), advisor_id: advisor.trim() });
-      }}>
-        <label>已驗證來源快照 ID<input value={source} onChange={(event) => setSource(event.target.value)} required disabled={disabled} /></label>
-        <label>指派顧問 ID<input value={advisor} onChange={(event) => setAdvisor(event.target.value)} required disabled={disabled} /></label>
-        <button type="submit" disabled={disabled || !source.trim() || !advisor.trim()}>儲存來源與 Agent 關聯</button>
-      </form>}
+      {sourceEditor && <SourceBindingForm {...sourceEditor} data={data} disabled={disabled}
+        submit={body => submit("/portfolio", body)} />}
     </section>
     <section className="panel member-workspace">
       <h3>專屬決策與採納回報</h3>
       {stale && <p>請重新讀取以核對目前決策。</p>}
       {!stale && !data.decisions.length && <p>目前沒有可檢視的專屬決策。</p>}
-      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row}
+      {!stale && data.decisions.map((row) => <DecisionCard key={row.decision_id} row={row} evidence={evidence}
         canReport={!!row.publication_id && data.allowed_actions.includes("report_member_portfolio_adoption")}
         disabled={disabled}
         submit={(body) => submit(`/decisions/${encodeURIComponent(row.decision_id)}/adoption-reports`, body)} />)}
@@ -733,7 +786,8 @@ function WorkspaceContent({ data, stale, reportingPending, disabled, submit }: {
   </>;
 }
 
-function DecisionCard({ row, canReport, disabled, submit }: {
+function DecisionCard({ row, evidence, canReport, disabled, submit }: {
+  evidence: ReturnType<typeof useReportEvidence>;
   row: DecisionReference; canReport: boolean; disabled: boolean; submit: (body: object) => void;
 }) {
   const [adoption, setAdoption] = useState<AdoptionStatus>("adopted");
@@ -742,8 +796,7 @@ function DecisionCard({ row, canReport, disabled, submit }: {
   return <article className="member-decision">
     <h4>決策 {row.decision_id}</h4>
     <p>決策時間 {row.decided_at}</p>
-    <p>{row.research_kind === "shared" ? "共用研究" : row.research_kind === "supplemental" ? "個別補充分析" : "待研究關聯"}
-      {row.report_version_id && `・報告版本 ${row.report_version_id}`}</p>
+    <ReportEvidencePanel row={row} evidence={evidence} />
     <p>{ADOPTION[row.adoption_status]}・{EXECUTION[row.execution_status]}</p>
     {canReport && <form className="lookup" onSubmit={(event) => {
       event.preventDefault();

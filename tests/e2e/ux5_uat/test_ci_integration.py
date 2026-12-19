@@ -1,4 +1,5 @@
 """Exercise ci.yml's actual UX5 commands offline, without starting any listener."""
+from importlib import import_module
 import os
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from test_runner import browser_pair
 CI = yaml.load((receipt.ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
 SUITE = "tests/e2e/ux5_uat"
 JOB = CI["jobs"].get("ux5-uat", {})
+BROWSER_STEPS = {p.command: screen for screen, p in receipt.PROBES.items() if screen != receipt.SCREEN}
 STEPS = {step["id"]: step for step in JOB.get("steps", []) if "id" in step}
 
 
@@ -33,7 +35,15 @@ def test_one_candidate_job_without_path_routing():
         assert commands.count(entry) == 1
     assert all("continue-on-error" not in s for s in JOB["steps"])
     assert "if" not in STEPS["pair"]
-    for step in ("offline", "dom"):
+    for script in ("run.py", "receipt.py"):
+        assert commands.count(f"{SUITE}/{script}") == len(BROWSER_STEPS)
+    for name, screen in BROWSER_STEPS.items():
+        assert STEPS[name]["if"] == "${{ !cancelled() && steps.fonts.outcome == 'success' }}"
+        assert list(STEPS).index("fonts") < list(STEPS).index("pair") < list(STEPS).index(name)
+        assert commands.count(f"--case {screen} --channel chrome") == 1
+        assert f"--case {screen} --channel chrome" in STEPS[name]["run"]
+    assert list(STEPS).index("admin") < list(STEPS).index("offline") < list(STEPS).index("dom")
+    for step in ("admin", "offline", "dom"):
         assert STEPS[step]["if"] == "${{ !cancelled() && steps.dependencies.outcome == 'success' }}"
 
 
@@ -71,7 +81,7 @@ def test_checkout_and_pair_across_tool_product_and_mixed_commits(tmp_path):
         return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
     git("init", "-q")
-    for src in [*receipt.HERE.glob("*.py"), receipt.HERE / "browser.mjs", receipt.ROOT / receipt.FIXTURE,
+    for src in [*receipt.HERE.glob("*.py"), *receipt.HERE.glob("*.mjs"), receipt.ROOT / receipt.FIXTURE,
                 *(receipt.PLAN / name for name in receipt.SOURCES)]:
         dest = root / src.relative_to(receipt.ROOT)
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -108,6 +118,18 @@ def test_checkout_and_pair_across_tool_product_and_mixed_commits(tmp_path):
         assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
         assert "BLOCKED" in (out / "pair.log").read_text()
         assert uploads(temp) == {out / "revisions.txt", out / "pair.exit", out / "pair.log", folder / "receipt.json"}
+        for name, screen in BROWSER_STEPS.items():
+            result = shell(name, root, temp, **env)
+            assert result.returncode == 2 and (out / f"{name}.exit").read_text().strip() == "2"
+            report = receipt.decode((out / name / "receipt.json").read_bytes())
+            assert report["selected"] == [screen] and report["problem"] == "Node and npm required"
+            assert report["binding"]["product_sha"] == report["binding"]["tool_sha"] == head
+            assert report["binding"]["run_id"] == f"ci-123-{attempt}-{name}"
+            assert report["binding"]["channel"] == "chrome"
+            row = next(r for r in report["cases"] if r["case_id"] == screen)
+            assert row["test_id"] == f"{name}.mjs::{name}" and row["result"] == "BLOCKED" and not row["executed"]
+            assert "BLOCKED" in (out / f"{name}.log").read_text()
+            assert {out / f"{name}.exit", out / f"{name}.log", out / name / "receipt.json"} <= uploads(temp)
     assert shell("revision", root, tmp_path, UX5_SHA=base).returncode != 0
 
 
@@ -185,6 +207,8 @@ def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome)
     npm = tmp_path / "npm"
     npm.write_text('#!/bin/sh\necho "$*" >> "$RUNNER_TEMP/npm.txt"\n')
     npm.chmod(0o755)
+    install = shell("admin", root, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert install.returncode == int((out / "admin.exit").read_text()) == 0
     paths = ["apps/admin/tests/" + name for name in (
         "foundation.test.mjs", "member-portfolio-client.test.mjs", "aml-status-export.test.mjs",
         "workbench-return-focus.mjs", "recovery-return-focus.mjs", "research-revision-validation.mjs",
@@ -204,3 +228,52 @@ def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome)
         assert result.stdout.count(f"# Subtest: {name}\n") == 1
     assert f"# skipped {int(outcome == 'skip')}\n" in result.stdout
     assert f"# fail {int(outcome == 'fail')}\n" in result.stdout
+
+
+@pytest.mark.parametrize("runner,verifier", [(1, 0), (0, 2), (0, 0)])
+@pytest.mark.parametrize("step", BROWSER_STEPS)
+def test_probe_exit_and_artifact_allowlist(tmp_path, runner, verifier, step):
+    """Exercise the actual shell with stand-in exit codes and files, without browser credit."""
+    out = tmp_path / "ux5"
+    out.mkdir()
+    python = tmp_path / "python3"
+    python.write_text("""#!/bin/bash
+set -eu
+echo "$*" >> "$RUNNER_TEMP/calls"
+case "$1" in
+  */run.py)
+    mkdir "$2"
+    touch "$2/receipt.json"
+    touch "$2/$PROBE.json"
+    if [[ "$WORLD" == 1 ]]; then touch "$2/$PROBE-world.json"; fi
+    for state in $STATES failure; do
+      touch "$2/$PROBE-$state-"{1280,1440,1600}.png
+    done
+    echo "receipt SHA256 $PIN"
+    exit "$RUNNER_CODE"
+    ;;
+  */receipt.py)
+    [[ "${*: -2}" == "--receipt-sha256 $PIN" ]]
+    exit "$VERIFY_CODE"
+    ;;
+  *) exit 3 ;;
+esac
+""")
+    python.chmod(0o755)
+    probe = receipt.PROBES[BROWSER_STEPS[step]]
+    states = ("gap", "locked") if step == "audit" else import_module(f"test_{step}").IMAGES
+    result = shell(step, tmp_path, tmp_path, PROBE=probe.command, WORLD=str(int(probe.world)),
+                   STATES=" ".join(states), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
+                   GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
+                   VERIFY_CODE=str(verifier), PIN="b" * 64)
+    assert result.returncode == int((out / f"{step}.exit").read_text()) == (runner or verifier)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert len(calls) == (1 if runner else 2)
+    if not runner:
+        assert calls[1] == calls[0].replace("/run.py", "/receipt.py") + " --receipt-sha256 " + "b" * 64
+    assert f"--case {BROWSER_STEPS[step]} --channel chrome" in calls[0]
+    assert f"--product-sha {'a' * 40} --tool-sha {'a' * 40} --run-id ci-123-1-{step}" in calls[0]
+    expected = {out / f"{step}.exit", out / f"{step}.log", *(out / step).iterdir()}
+    (out / step / "network.json").touch()
+    (out / step / "raw-headers.log").touch()
+    assert uploads(tmp_path) == expected

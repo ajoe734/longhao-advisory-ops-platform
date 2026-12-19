@@ -1,5 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { StatePanel } from "../../shell/states";
+import { PrivacyRequestsWorkbench } from "./PrivacyRequestsWorkbench";
+import { SecurityIncidentWorkbench } from "./SecurityIncidentWorkbench";
+import { VendorGovernanceWorkbench } from "./VendorGovernanceWorkbench";
 import { kinds, states } from "./api";
 import type { CaseDetail, Kind, Reason, RecoveryProblem, State, Summary, Versioned } from "./api";
 import {
@@ -10,6 +13,8 @@ import "./styles.css";
 
 const countStates = ["waiting", "unknown", "failed", "succeeded"] as const;
 const missing = "未取得";
+const modes = { privacy: "個資請求", incident: "資安事件", vendor: "供應商風險與合約" };
+type Mode = keyof typeof modes;
 
 function queuePosition(list: HTMLDivElement) {
   return { left: list.scrollLeft, top: list.scrollTop, x: window.scrollX, y: window.scrollY };
@@ -30,12 +35,22 @@ export function RecoveryLink({ kind, roles }: { kind: Kind; roles?: string[] }) 
 
 export function RecoveryWorkbench({ fetcher, roles }: { fetcher: typeof fetch; roles: string[] }) {
   const session = sessionFor(fetcher);
-  return <Inbox key={session.id} session={session} roles={roles} />;
+  return <Inbox key={session.id} session={session} roles={roles} fetcher={fetcher} />;
 }
 
-function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }) {
+function Inbox({ session, roles, fetcher }: { session: RecoverySession; roles: string[]; fetcher: typeof fetch }) {
   const { api } = session;
   const available = kinds.filter((source) => readRoles[source].some((role) => roles.includes(role)));
+  const [mode, setMode] = useState<Mode | null>(null);
+  const openers = useRef<Partial<Record<Mode, HTMLButtonElement | null>>>({});
+  const restoreOpener = useRef<typeof mode>(null);
+  useLayoutEffect(() => {
+    if (!mode && restoreOpener.current) {
+      const opener = openers.current[restoreOpener.current];
+      restoreOpener.current = null;
+      opener?.focus();
+    }
+  }, [mode]);
   const [kind, setKind] = useState<Kind | "">("");
   const [state, setState] = useState<State | "">("");
   const [query, setQuery] = useState("");
@@ -60,6 +75,7 @@ function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }
     setRevision((current) => current + 1);
   }, []);
   const load = useCallback((signal: AbortSignal) => {
+    if (mode) return Promise.resolve(null);
     const params = new URLSearchParams();
     if (kind) params.set("kind", kind);
     if (state) params.set("state", state);
@@ -67,7 +83,7 @@ function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }
     const cursor = cursors.at(-1);
     if (cursor) params.set("after", cursor);
     return api.list(params, signal);
-  }, [api, kind, state, search, cursors, revision]);
+  }, [api, kind, state, search, cursors, revision, mode]);
   const data = useRecoveryData(load);
 
   useLayoutEffect(() => {
@@ -129,13 +145,33 @@ function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }
     button.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }, [selected, data.kind]);
 
+  function open(next: Mode) {
+    returnId.current = null;
+    refreshFocus.current = null;
+    setSelected(null);
+    setMode(next);
+  }
+  function back() {
+    restoreOpener.current = mode;
+    setMode(null);
+  }
+  if (mode === "privacy") return <PrivacyRequestsWorkbench fetcher={fetcher} roles={roles} onBack={back} />;
+  if (mode === "incident") return <SecurityIncidentWorkbench fetcher={fetcher} onBack={back} />;
+  if (mode === "vendor") return <VendorGovernanceWorkbench fetcher={fetcher} onBack={back} />;
+  const page = data.kind === "ready" ? data.value : null;
   return <div className="provider-recovery">
     <header>
       <h2 ref={title} tabIndex={-1}>系統異常與安全恢復中心</h2>
       <p>依原筆簽章、投遞及退款追蹤供應商結果與待辦。</p>
+      <div role="group" aria-label="切換工作頁"
+        style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", marginTop: "var(--space-3)" }}>
+        {(Object.keys(modes) as Mode[]).map(key =>
+          <button type="button" className="worklist-reload" key={key} ref={node => { openers.current[key] = node; }}
+            onClick={() => open(key)}>{modes[key]}</button>)}
+      </div>
     </header>
-    {data.kind === "ready" && <dl className="recovery-counts" aria-label="篩選結果統計">
-      {countStates.map((status) => <div key={status}><dt>{stateLabel[status]}</dt><dd>{data.value.counts[status]}</dd></div>)}
+    {page && <dl className="recovery-counts" aria-label="篩選結果統計">
+      {countStates.map((status) => <div key={status}><dt>{stateLabel[status]}</dt><dd>{page.counts[status]}</dd></div>)}
     </dl>}
     <section ref={queue} className="panel" aria-labelledby="recovery-queue">
       <h3 id="recovery-queue">異常佇列</h3>
@@ -160,12 +196,12 @@ function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }
       </form>
       {data.kind === "loading" && <p ref={loading} tabIndex={-1} role="status">載入異常佇列中…</p>}
       {data.kind === "error" && <p role="alert">{errorText(data.error)}</p>}
-      {data.kind === "ready" && <>
-        {data.value.items.length > 0 ? <div ref={list} className="recovery-scroll">
+      {page && <>
+        {page.items.length > 0 ? <div ref={list} className="recovery-scroll">
           <table className="data" aria-label="外部 provider 異常">
             <thead><tr><th scope="col">原物件</th><th scope="col">Provider</th><th scope="col">結果</th>
               <th scope="col">等待時間</th><th scope="col">最後回執</th></tr></thead>
-            <tbody>{data.value.items.map((row) => <tr key={`${row.kind}:${row.id}`}>
+            <tbody>{page.items.map((row) => <tr key={`${row.kind}:${row.id}`}>
               <th scope="row"><button type="button" id={rowId(row)} className="recovery-link" aria-expanded={selected?.id === row.id && selected.kind === row.kind}
                 onClick={() => {
                   returnId.current = null;
@@ -181,8 +217,8 @@ function Inbox({ session, roles }: { session: RecoverySession; roles: string[] }
         </div> : <p role="status">目前沒有符合條件的案件。</p>}
         <div className="recovery-pagination">
           {cursors.length > 0 && <button id="recovery-prev" type="button" onClick={() => setCursors(cursors.slice(0, -1))}>上一頁</button>}
-          {data.value.next_after && <button id="recovery-next" type="button" onClick={() => {
-            const next = data.value.next_after;
+          {page.next_after && <button id="recovery-next" type="button" onClick={() => {
+            const next = page.next_after;
             if (next) setCursors([...cursors, next]);
           }}>下一頁</button>}
         </div>

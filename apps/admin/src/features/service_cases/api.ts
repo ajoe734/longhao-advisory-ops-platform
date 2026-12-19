@@ -1,4 +1,7 @@
-import type { ApiProblem, CaseInteraction, CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ResponseDraft, ServiceCase, ServiceResponse, ServiceResponseApproval } from "./types";
+import type {
+  ApiProblem, CaseInteraction, CaseInteractionTimelineItem, CaseResponseTimelineItem, Page, ResponseDraft,
+  ServiceCase, ServiceCosts, ServiceResponse, ServiceResponseApproval,
+} from "./types";
 
 export class M13ApiError extends Error {
   constructor(public readonly problem: ApiProblem) {
@@ -15,6 +18,7 @@ export interface Versioned<T> {
 export interface M13Api {
   listCases(params?: { state?: string; cursor?: string; limit?: number; asOf?: string }): Promise<Page<ServiceCase>>;
   getCase(caseId: string): Promise<Versioned<ServiceCase>>;
+  getServiceCosts(caseId: string, revision?: string): Promise<ServiceCosts>;
   listCaseInteractions(caseId: string, params?: { cursor?: string; limit?: number; asOf?: string }): Promise<Page<CaseInteractionTimelineItem>>;
   listCaseResponses(caseId: string, params?: { cursor?: string; limit?: number; asOf?: string }): Promise<Page<CaseResponseTimelineItem>>;
   createCase(body: Record<string, unknown>, key: string): Promise<Versioned<ServiceCase>>;
@@ -37,6 +41,9 @@ export class FetchM13Api implements M13Api {
     return this.query<Page<ServiceCase>>("/service-cases", params);
   }
   getCase(caseId: string) { return this.versioned<ServiceCase>(`/service-cases/${encodeURIComponent(caseId)}`); }
+  getServiceCosts(caseId: string, revision?: string) {
+    return this.query<ServiceCosts>(`/service-cases/${encodeURIComponent(caseId)}/costs`, { revision }, { cache: "no-store" });
+  }
   listCaseInteractions(caseId: string, params: { cursor?: string; limit?: number; asOf?: string } = {}) {
     return this.query<Page<CaseInteractionTimelineItem>>(`/service-cases/${encodeURIComponent(caseId)}/interactions`, params);
   }
@@ -71,10 +78,10 @@ export class FetchM13Api implements M13Api {
     return this.command<ServiceCase>("POST", `/service-cases/${encodeURIComponent(caseId)}/reopen`, body, key, etag);
   }
 
-  private async query<T>(path: string, values: Record<string, unknown>): Promise<T> {
+  private async query<T>(path: string, values: Record<string, unknown>, options?: Pick<RequestInit, "cache">): Promise<T> {
     const query = new URLSearchParams();
     Object.entries(values).forEach(([name, value]) => value !== undefined && query.set(name === "asOf" ? "as_of" : name, String(value)));
-    const response = await this.fetcher(`${this.baseUrl}${path}${query.size ? `?${query}` : ""}`, { credentials: "same-origin" });
+    const response = await this.fetcher(`${this.baseUrl}${path}${query.size ? `?${query}` : ""}`, { credentials: "same-origin", ...options });
     return this.read<T>(response);
   }
 

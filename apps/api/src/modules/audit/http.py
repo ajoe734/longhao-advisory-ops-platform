@@ -17,7 +17,7 @@ from .evidence import AUDITOR, OWNER, M14AuditEvidence
 from .service import APPROVE, CREATE, FINDING, PLAN, REMEDIATE, REPORT, REVIEW, SAMPLE, SEAL, WORKPAPER, AuditService
 
 _NAMESPACE = UUID("efd46e1a-84a8-4b73-9bc2-233ee67dad81")
-_ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
+_ETAG = re.compile(rb'^"([1-9][0-9]{0,17})"$')
 
 
 @lru_cache(maxsize=1)
@@ -61,13 +61,21 @@ async def _request_body(request: Request, name: str) -> dict:
 
 
 def _expected_version(request: Request) -> int:
-    raw = request.headers.get("if-match")
-    if raw is None:
+    values = [value for name, value in request.headers.raw if name.lower() == b"if-match"]
+    if not values:
         raise PlatformError(428, "AUDIT_IF_MATCH_REQUIRED")
-    match = _ETAG.fullmatch(raw)
+    match = _ETAG.fullmatch(values[0]) if len(values) == 1 else None
     if match is None:
         raise PlatformError(422, "AUDIT_ETAG_INVALID")
     return int(match[1])
+
+
+def _idempotency_key(request: Request) -> str:
+    values = [value for name, value in request.headers.raw if name.lower() == b"idempotency-key"]
+    if len(values) > 1:
+        raise PlatformError(428, "IDEMPOTENCY_KEY_REQUIRED")
+    # The command store still validates missing and malformed single keys.
+    return values[0].decode("latin-1") if values else ""
 
 
 def register(runtime) -> None:
@@ -76,8 +84,15 @@ def register(runtime) -> None:
     audit = AuditService(runtime, M14AuditEvidence(world))
 
     def actor(request: Request, allowed=AUDITOR):
+        # Preserve first-value auth semantics without collapsing command keys or
+        # looking up mixed-case ASGI names through Starlette's lowercase index.
+        headers = {}
+        for name, value in request.headers.items():
+            name = name.lower()
+            if name != "idempotency-key":
+                headers.setdefault(name, value)
         principal = runtime.authenticator.authenticate(PlatformRequest(
-            request.method, request.url.path, dict(request.headers),
+            request.method, request.url.path, headers,
         ))
         runtime.require_roles(principal, allowed)
         if principal.actor_type != "human":
@@ -96,13 +111,13 @@ def register(runtime) -> None:
     async def mutate(request, name, schema, *, plan_id=None, finding_id=None, status=200):
         owner = name == REMEDIATE
         principal = actor(request, OWNER if owner else AUDITOR)
-        key = request.headers.get("idempotency-key", "")
-        if name == CREATE:
-            plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:{key}")
-            version = 0
-        else:
+        version = 0
+        if name != CREATE:
             audit.check_access(principal, plan_id, finding_id, owner=owner)
             version = _expected_version(request)
+        key = _idempotency_key(request)
+        if name == CREATE:
+            plan_id = uuid5(_NAMESPACE, f"{principal.tenant_id}:{principal.actor_id}:{key}")
         body = await _request_body(request, schema)
         if finding_id is not None:
             body["finding_id"] = str(finding_id)
@@ -142,7 +157,7 @@ def register(runtime) -> None:
 
     @router.get("/plans/{plan_id}/samples/{sample_id}/evidence", operation_id="read_audit_sample_evidence")
     def source_snapshot(request: Request, plan_id: UUID, sample_id: UUID):
-        return audit.read_evidence(actor(request), plan_id, sample_id)
+        return audit.read_evidence(actor(request), plan_id, sample_id, request.state.correlation_id)
 
     @router.post("/plans/{plan_id}/evidence-pack", operation_id=SEAL)
     async def seal(request: Request, plan_id: UUID):

@@ -1,11 +1,16 @@
 """Source-bound UX5 coverage and offline verification. No product acceptance authority."""
 import argparse
+from collections.abc import Callable
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import NamedTuple
+from uuid import NAMESPACE_URL, UUID, uuid5
+from zlib import crc32
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -15,8 +20,11 @@ DESIGN = "e6860703a5c3fa1743d0031928b95c8d03653df6"
 FIXTURE = "apps/admin/tests/serve-workbench.py"
 TENANT = "3e624789-e990-5c6b-bf39-82de2afce2c8"
 SCREEN = "S00.1"
-ENTRY = "/admin/?as=service-agent#/work"
 WIDTHS = [1280, 1440, 1600]
+ASSESSMENT_FIELDS = ("id", "tenant_id", "customer_id", "version", "state", "questionnaire_version", "rule_version")
+AUDIT_POLICY = {"method": "sha256-rank-v1", "seed": "synthetic-ux5", "size": 3}
+SOURCE_FIELDS = ("id", "aggregate_type", "aggregate_id", "occurred_at", "action", "outcome", "classification")
+SNAPSHOT_FIELDS = (*SOURCE_FIELDS, "actor_id", "correlation_id", "evidence_asset_ids", "before_sha256", "after_sha256")
 
 
 def require(condition, message):
@@ -85,7 +93,7 @@ def ledger(raw):
 
     require(len(flow["flows"]) == flow["normal_case_count"] == flow["flow_count"] == 89
             and sum(len(item["exception_cases"]) for item in flow["flows"]) == flow["exception_count"] == 199
-            and len(screen["screens"]) == screen["screen_mode_count"] == 60 and SCREEN in rows
+            and len(screen["screens"]) == screen["screen_mode_count"] == 60 and PROBES.keys() <= rows.keys()
             and len(ids) == 7 and len(rows) == 355, "incomplete ledger")
     return rows
 
@@ -112,7 +120,7 @@ def binding(product_sha, tool_sha, run_id, channel, negative):
     require(channel in ("chrome", "msedge") and type(negative) is bool, "invalid browser mode")
     raw = sources()
     paths = {HERE / name: (HERE / name).read_bytes()
-             for name in ("receipt.py", "browser.mjs", "run.py", "test_runner.py")}
+             for name in ("receipt.py", "run.py", "test_runner.py", *(p.script for p in PROBES.values()))}
     paths.update({PLAN / name: data for name, data in raw.items()})
     for path, data in paths.items():
         expected = git("show", f"{tool_sha}:{path.relative_to(ROOT).as_posix()}")
@@ -125,8 +133,42 @@ def binding(product_sha, tool_sha, run_id, channel, negative):
     return context, ledger(raw)
 
 
-TEST_ID = "browser.mjs::workbench"
-COMMANDS = ("archive", "install", "build", "playwright", "fixture", "browser")
+SETUP = ("archive", "install", "build", "playwright", "fixture")
+
+
+class Probe(NamedTuple):
+    script: str
+    name: str
+    entry: str
+    scope: str
+    validate: Callable
+    same_revision: bool = False
+    world: bool = False
+
+    @property
+    def command(self):
+        return Path(self.script).stem
+
+    @property
+    def test_id(self):
+        return f"{self.script}::{self.name}"
+
+
+def probes(selected):
+    return [probe for key, probe in PROBES.items() if key in selected]
+
+
+def validate_selection(context, selected):
+    require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
+    require(context.get("selected", selected) == selected, "mixed selection")
+    if any(probe.same_revision for probe in probes(selected)):
+        require(re.fullmatch("[a-f0-9]{40}", context["product_sha"]) and context["product_sha"] == context["tool_sha"]
+                and context.get("selected") == selected,
+                "probe requires the same revision and selection")
+
+
+def same(left, right):
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
 
 
 def artifact(folder, name):
@@ -136,42 +178,68 @@ def artifact(folder, name):
     return path.read_bytes()
 
 
-def browser_evidence(folder, context, code):
-    raw = artifact(folder, "browser.json")
+def screenshot(folder, image, width):
+    png = artifact(folder, image)
+    require(png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") and
+            png[16:24] == width.to_bytes(4) + (900).to_bytes(4)
+            and png.endswith(b"IEND\xaeB`\x82"), f"invalid screenshot {image}")
+    offset = 8
+    pixels = 0
+    while offset < len(png):
+        length = int.from_bytes(png[offset:offset + 4])
+        end = offset + 8 + length
+        require(end + 4 <= len(png) and crc32(png[offset + 4:end]) == int.from_bytes(png[end:end + 4]),
+                f"corrupt screenshot {image}")
+        if png[offset + 4:offset + 8] == b"IDAT":
+            pixels += length
+        offset = end + 4
+    require(pixels > 0, f"empty screenshot {image}")
+    return digest(png)
+
+
+def browser_evidence(folder, context, probe, code):
+    name = f"{probe.command}.json"
+    raw = artifact(folder, name)
     trace = decode(raw)
-    evidence = {"browser.json": digest(raw)}
+    evidence = {name: digest(raw)}
     edge = context["channel"] == "msedge"
-    require(trace["binding"] == context and trace["entry"] == ENTRY, "mixed browser run or entry")
+    require(same(trace["binding"], context) and trace["entry"] == probe.entry, "mixed browser run or entry")
     require(trace["platform"] in ("win32", "darwin", "linux") and trace["os_version"]
             and (not edge or trace["platform"] == "win32") and trace["headed"] is edge,
             "invalid browser platform")
     require((trace["result"], code) in (("PASS", 0), ("FAIL", 1)), "browser exit mismatch")
     checks = trace["checks"]
-    reason = trace.get("reason")
     require(isinstance(checks, list) and len(checks) <= len(WIDTHS), "invalid checks")
     if code == 0:
-        require(not context["negative"] and not reason and len(checks) == len(WIDTHS), "incomplete smoke")
-    elif reason == "completed-count":
+        require(not context["negative"] and not trace.get("reason") and len(checks) == len(WIDTHS),
+                "incomplete probe")
+    for i, check in enumerate(checks):
+        require(check["width"] == WIDTHS[i] and type(check["width"]) is int, "unexpected width")
+        if code == 0 or trace.get("reason") == "completed-count":
+            require(check["height"] == 900 and check["locale"] == "zh-TW"
+                    and check["timezone"] == "Asia/Taipei"
+                    and check["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
+                    and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", check["version"])
+                    and check["version"] == checks[0]["version"], "invalid browser observations")
+    reason = probe.validate(folder, context, trace, code, evidence)
+    return trace["result"], reason, evidence
+
+
+def workbench_evidence(folder, context, trace, code, evidence):
+    checks = trace["checks"]
+    reason = trace.get("reason")
+    if reason == "completed-count":
         require(checks, "count assertion never reached")
-    else:
+    elif code:
         require(reason == "workbench-interaction", "unknown failure")
 
     for i, check in enumerate(checks):
         width = WIDTHS[i]
-        require(check["width"] == width and check["height"] == 900 and check["locale"] == "zh-TW"
-                and check["timezone"] == "Asia/Taipei" and check["role"] == "service-agent"
-                and check["filter"] == "completed" and check["search"] == "合成瀏覽器驗收案件"
-                and check["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
-                and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", check["version"])
-                and check["version"] == checks[0]["version"], "invalid interaction trace")
-
+        require(check["role"] == "service-agent" and check["filter"] == "completed"
+                and check["search"] == "合成瀏覽器驗收案件", "invalid interaction trace")
         image, effects = f"work-{width}.png", f"effects-{width}.json"
-        png = artifact(folder, image)
-        require(png.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR") and
-                png[16:24] == width.to_bytes(4) + (900).to_bytes(4)
-                and png.endswith(b"IEND\xaeB\x60\x82"), f"invalid screenshot {image}")
         data = artifact(folder, effects)
-        evidence.update({image: digest(png), effects: digest(data)})
+        evidence.update({image: screenshot(folder, image, width), effects: digest(data)})
         side = decode(data)
         expected = 13 if context["negative"] else 12
         require(side["binding"] == context and side["width"] == width and check["expected"] == expected
@@ -188,19 +256,1342 @@ def browser_evidence(folder, context, code):
                     and side["write_requests"] == 0 and all(type(before[k]) is int and before[k] >= 0
                     for k in ("outbox", "relayed_events")), "side effect assertion")
             require((len(ids) == expected) == (code == 0), "count assertion mismatch")
-    return trace["result"], reason, evidence
+    return reason
+
+
+LEAD = "c3601c02-757f-5217-8e71-5f75cebff2e9"
+REVIEWER = "f0450806-07e0-5931-b40d-1fd3acd5d570"
+GAP = "母體筆數不足以按規則抽樣。請核對來源範圍與抽樣數量。確認後請按「重新載入」核對計畫。"
+
+
+def canonical(value):
+    return digest(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode())
+
+
+def audit_plan(check, context, world, proofs):
+    """Reconstruct the scoped manifest, ranking and pack digest from original records."""
+    plan_id = check["plan_id"]
+    plan = world["plans"][plan_id]
+    scope = world["scope"]
+    approval = plan["approval"]
+    require(isinstance(plan_id, str) and str(UUID(plan_id)) == plan_id and plan["title"] == f"合成抽樣 {context['run_id']} {check['width']}"
+            and plan["state"] == "evidence_ready" and plan["version"] == 6
+            and plan["tenant_id"] == context["tenant_id"] == TENANT and plan["lead_id"] == LEAD
+            and plan["reviewer_id"] == approval["actor_id"] == REVIEWER
+            and approval["scope_sha256"] == canonical(scope), "invalid approved plan")
+    sources = world["originals"]
+    ids = [r["id"] for r in sources]
+    require(ids == sorted(set(ids)) and [r["outcome"] for r in sources] == ["success", "failed", "denied"],
+            "missing or duplicate source")
+    manifest = []
+    steps = [
+        dict(action="create", actor="internal-auditor", status=201, expected_version=0, version=1),
+        dict(action="approve", actor="audit-reviewer", status=200, expected_version=1, version=2),
+        dict(action="initial", actor="internal-auditor", status=200, ids=ids[:2]),
+        dict(action="reject", actor="internal-auditor", status=409, expected_version=2,
+             source_id=ids[0], code="AUDIT_POPULATION_INSUFFICIENT", message=GAP),
+        dict(action="unchanged", actor="internal-auditor", status=200, version=2),
+        dict(action="supplement", actor="internal-auditor", status=200, ids=ids),
+    ]
+    samples = plan["samples"]
+    originals = []
+    for i, (row, sample) in enumerate(zip(sources, samples, strict=True)):
+        snapshot = {k: row[k] for k in SNAPSHOT_FIELDS}
+        sha = canonical(snapshot)
+        require(isinstance(row["id"], str) and str(UUID(row["id"])) == row["id"] and row["classification"] == "internal"
+                and row["actor_id"] == LEAD and row["aggregate_type"] == "control_exception"
+                and scope["scopes"] == [dict(aggregate_type="control_exception", aggregate_id=row["aggregate_id"])]
+                and scope["period_start"] <= row["occurred_at"][:10] < scope["period_end"]
+                and datetime.fromisoformat(row["occurred_at"]) <= datetime.fromisoformat(approval["at"])
+                <= datetime.fromisoformat(sample["captured_at"])
+                and type(row["version"]) is int and row["version"] == 1, "invalid source or snapshot time")
+        manifest.append(dict(id=row["id"], version=row["version"], outcome=row["outcome"], source_sha256=sha))
+        require(isinstance(sample["id"], str) and str(UUID(sample["id"])) == sample["id"] and sample["captured_by"] == LEAD
+                and sample["collection_minutes"] == 10 and sample["selection_reason"] == "合成選樣"
+                and sample["source_sha256"] == sha and same(sample["snapshot"], snapshot)
+                and same(sample["source"], {k: row[k] for k in SOURCE_FIELDS}), "sample differs from original")
+        steps.append(dict(action="sample", actor="internal-auditor", status=201, expected_version=i + 2,
+                          version=i + 3, source_id=row["id"], sample_id=sample["id"], source_sha256=sha))
+        originals.append(dict(action="original", actor="internal-auditor", status=200, sample_id=sample["id"],
+                              readonly=True, snapshot=dict(snapshot, source_sha256=sha, captured_at=sample["captured_at"])))
+
+    def declaration(count, revision):
+        return dict(complete=True, count=count, source_version=revision, tenant_id=TENANT,
+                    as_of=approval["at"], scope_sha256=canonical(scope), manifest_sha256=canonical(manifest[:count]),
+                    outcomes=["denied", "failed", "success"])
+
+    full = declaration(3, "synthetic-controls-v2")
+    require(same(proofs, [declaration(2, "synthetic-controls-v1")] + [full] * 4), "source proof mismatch")
+    population = dict(full, scope=scope, manifest=manifest, outcome_counts={"success": 1, "failed": 1, "denied": 1})
+    require(same(plan["population"], population), "population mismatch")
+
+    def rank(key):
+        return canonical(dict(id=key, seed=AUDIT_POLICY["seed"], manifest_sha256=full["manifest_sha256"])), key
+
+    lock = dict(policy=AUDIT_POLICY, selection_version=3, lock_version=6,
+                population_sha256=canonical(population), source_ids=sorted(ids, key=rank))
+    require(same(plan["sample_lock"], lock), "stored lock mismatch")
+    pack = dict(plan["evidence_pack"])
+    sha = pack.pop("sha256")
+    sample_ids = [s["id"] for s in samples]
+    require(len(set(sample_ids)) == 3 and pack["sample_ids"] == sample_ids and pack["prepared_by"] == LEAD
+            and pack["scope_sha256"] == canonical(scope) and pack["collection_minutes"] == 30
+            and sha == canonical(dict(pack=pack, sample_lock=lock, sources=[m["source_sha256"] for m in manifest])),
+            "evidence pack mismatch")
+    steps.extend([dict(action="lock", actor="internal-auditor", status=200, expected_version=5, version=6),
+                  dict(action="reload", actor="internal-auditor", status=200, version=6, pack_sha256=sha)])
+    require(same(check["steps"], steps + originals), "missing or mixed audit assertions")
+
+
+def audit_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "audit-world.json")
+    evidence["audit-world.json"] = digest(raw)
+    world = decode(raw)
+    checks = trace["checks"]
+    require(same(world["binding"], context) and len(checks) == len(WIDTHS)
+            and set(trace) == {"binding", "entry", "platform", "os_version", "headed", "checks", "result"},
+            "mixed audit world or incomplete trace")
+    failures = []
+    for check in checks:
+        width = check["width"]
+        images = check["screenshots"]
+        require(isinstance(images, dict) and images.keys() <= {"gap", "locked", "failure"}, "invalid screenshots")
+        for state in images:
+            name = f"audit-{state}-{width}.png"
+            evidence[name] = screenshot(folder, name, width)
+            require(images[state] == evidence[name], "audit screenshot mismatch")
+        if check["result"] == "FAIL":
+            require(code == 1 and check["stage"] and check["failure"], "invalid audit failure")
+            failures.append(f"{width} {check['stage']} {check['failure']}")
+        else:
+            require(check["result"] == "PASS" and set(images) == {"gap", "locked"}
+                    and set(check) == {"width", "height", "locale", "timezone", "brand", "version", "steps",
+                                       "screenshots", "plan_id", "result"}, "invalid audit observation")
+    if code:
+        require(failures, "missing audit failure")
+        return ", ".join(failures)
+    require(len(world["plans"]) == len(WIDTHS) and set(world["plans"]) == {c["plan_id"] for c in checks}
+            and len(world["proofs"]) == 5 * len(WIDTHS), "mixed plans or missing proofs")
+    for i, check in enumerate(checks):
+        audit_plan(check, context, world, world["proofs"][5 * i:5 * (i + 1)])
+    return None
+
+
+def analytics_steps(check):
+    """Match exact requests, observations and records to the pinned synthetic December ledger."""
+    steps = check["steps"]
+    require(isinstance(steps, list) and len(steps) == 10, "missing analytics assertions")
+    base = "/api/v1/analytics/"
+    metric = "service_cost_per_customer"
+    records = f"metrics/{metric}/records"
+    finance, service = "finance-operator", "service-agent"
+    gap = dict(period_start="2026-11-02", period_end="2026-12-01", mode="module_data")
+    mock = dict(period_start="2026-12-01", period_end="2027-01-01", mode="mock_reconciliation")
+
+    def instant(value):
+        require(isinstance(value, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", value),
+                "invalid analytics time")
+        return datetime.fromisoformat(value)
+
+    gap_time, mock_time, service_time = (steps[i]["period"]["as_of"] for i in (0, 2, 5))
+    source_time = "2026-12-02T01:00:00Z"
+    require(instant(check["started"]) <= instant(gap_time) < instant(mock_time) < instant(service_time)
+            <= instant(check["finished"]) and instant(source_time) <= instant(mock_time),
+            "analytics snapshot outside run or out of order")
+
+    def response(actor, path, filters, timestamp, **fields):
+        query = dict(filters)
+        if path != "metrics":
+            query["as_of"] = timestamp
+        if path == records:
+            query.update(offset="0", group="online_model")
+        period = dict(start=filters["period_start"], end=filters["period_end"], timezone="Asia/Taipei", as_of=timestamp)
+        return dict(actor=actor, path=base + path, query=query, status=200, period=period,
+                    mode=filters["mode"], metric_version="ux4-kpi-v2", **fields)
+
+    def rejection(actor, path, query, **fields):
+        return dict(actor=actor, path=base + path, query=query, status=403, code="ANALYTICS_ACCESS_DENIED", **fields)
+
+    version = "mock-three-service-chains-2026-12-v1"
+    # Fixed controls from MockFacts.ACTIVE_CUSTOMERS and COSTS, independent of the recorded totals.
+    source_ids = ["model-1", "model-2", "shared-study-1", "ai-invoice-1", "data-license-1", "platform-invoice-1"]
+    refs = [dict(module="MOCK", resource="active_service_customer" if i < 2 else "cost_input",
+                 id=key, at=source_time, version=version, link=None) for i, key in enumerate(source_ids)]
+    amounts = dict(numerator="248.35", denominator="2")
+    original = dict(id="service-cost-online_model", at=source_time, group="online_model", state="observed",
+                    sources=refs, **amounts)
+    segment = dict(key="online_model", value="124.175", state="complete", observations=1, pending=0, gaps=[], **amounts)
+    summary = dict(id=metric, value=None, numerator=None, denominator=None, snapshot_visible=True)
+    segmented = dict(**summary, source_version=version, state="segmented", segment=segment,
+                     display="124.175 元", gaps=[], mock_label=1)
+    unavailable = "不可計算"
+    money_gaps = steps[1]["gaps"]
+    require(isinstance(money_gaps, list) and "尚缺同期間成本及有效服務戶清冊。" in money_gaps
+            and "五類必要成本尚未完整歸集。" in money_gaps
+            and all(isinstance(g, str) and g.strip() for g in money_gaps), "missing finance gap")
+    restricted = dict(mock, as_of=service_time)
+    expected = [
+        response(finance, "metrics", gap, gap_time, **summary, state="unavailable", display=unavailable,
+                 source_version="m13-fulfillment-v1", gaps=["尚缺完整成本清冊及可核對的同期有效服務戶。"],
+                 gaps_visible=True, mock_label=0, can_drill=True, can_view_economics=True),
+        response(finance, "service-economics", gap, gap_time, state="unavailable", close_state=None,
+                 gaps=money_gaps, gaps_visible=True, total_cost=None, contribution=None, contributions=[unavailable] * 4),
+        response(finance, "metrics", mock, mock_time, **segmented, buttons=4, can_drill=True, can_view_economics=True),
+        response(finance, "service-economics", mock, mock_time, state="complete", close_state="mock_closed",
+                 gaps=[], gaps_visible=True, total_cost="800.01", contribution="4999.99",
+                 contributions=["4,999.99", "351.65", "1,561.67", "3,086.67"]),
+        response(finance, records, mock, mock_time, metric=metric, source_version=version, records=[original],
+                 total=1, next_offset=None, gaps=[], visible_ids=source_ids, editable=0),
+        response(service, "metrics", mock, service_time, **segmented, buttons=0, details=0, detail_requests=0,
+                 can_drill=False, can_view_economics=False),
+        rejection(service, records, dict(restricted, offset="0", group="online_model")),
+        rejection(service, "service-economics", restricted),
+        dict(actor="sales", path=base + "metrics", query=mock, status=403,
+             message="目前身分無權查看此資料。", tables=0, detail_requests=0),
+        rejection("sales", "metrics", mock),
+    ]
+    for index, (actual, required) in enumerate(zip(steps, expected, strict=True)):
+        require(same(actual, required), f"invalid analytics observation {index + 1} at {check['width']}")
+
+
+def screen_evidence(folder, trace, code, evidence, name, states, extra=()):
+    checks = trace["checks"]
+    require(len(checks) == len(WIDTHS)
+            and set(trace) == {"binding", "entry", "platform", "os_version", "headed", "checks", "result"},
+            f"incomplete {name} trace")
+    failures = []
+    for check in checks:
+        width = check["width"]
+        images = check["screenshots"]
+        require(isinstance(images, dict) and images.keys() <= states | {"failure"}, f"invalid {name} images")
+        for state, sha in images.items():
+            path = f"{name}-{state}-{width}.png"
+            evidence[path] = screenshot(folder, path, width)
+            require(sha == evidence[path], f"{name} screenshot mismatch")
+        if check["result"] == "FAIL":
+            require(code == 1 and check["stage"] and check["failure"] in ("timeout", "interaction"),
+                    f"invalid {name} failure")
+            failures.append(f"{width} {check['stage']} {check['failure']}")
+            continue
+        require(check["result"] == "PASS" and images.keys() == states
+                and len(set(images.values())) == len(states) and set(check) == {
+            "width", "height", "locale", "timezone", "brand", "version", "result", "steps", "screenshots",
+            "before", "after", "started", "finished", "write_requests", "external_requests", *extra,
+        }, f"invalid {name} check")
+        before = check["before"]
+        require(set(before) == {"outbox", "relayed_events", "assets", "pending_retries"}
+                and all(type(x) is int and x >= 0 for x in before.values()), f"invalid {name} counters")
+    if code:
+        require(failures, f"missing {name} failure")
+        return ", ".join(failures)
+    return None
+
+
+def analytics_evidence(folder, context, trace, code, evidence):
+    failure = screen_evidence(folder, trace, code, evidence, "analytics",
+                              {"gap", "summary", "drill", "restricted", "denied"})
+    for check in trace["checks"]:
+        if check["result"] == "PASS":
+            require(same(check["before"], check["after"])
+                    and same([check["write_requests"], check["external_requests"]], [0, 0]),
+                    "unexpected analytics side effect")
+            analytics_steps(check)
+    return failure
+
+
+# Independent controls for qa.test_ux_v4_matching.catalog with US restricted.
+MODELS = (
+    ("model-a", "低風險模型", "eligible", "meets_versioned_rules", "符合資格", "符合該次評估規則"),
+    ("model-b", "平衡模型", "eligible", "meets_versioned_rules", "符合資格", "符合該次評估規則"),
+    ("model-review", "待確認模型", "needs_review", "fixed_offer_unavailable", "需釐清", "固定方案或上架版本待確認"),
+    ("model-foreign", "跨境模型", "excluded", "market_restricted", "已排除", "市場受限制"),
+    ("model-paused", "已暫停模型", "excluded", "listing_unavailable", "已排除", "型錄未開放新訂閱"),
+)
+
+
+def matching_views(world):
+    """Rebuild the stale seed and the only new evaluation from the fixed inputs."""
+    subject = world["assessment"]
+    customer, assessment = subject["customer_id"], subject["id"]
+    require(str(UUID(customer)) == customer and str(UUID(assessment)) == assessment and customer != assessment
+            and same(subject, dict(customer_id=customer, id=assessment, tenant_id=TENANT, state="suitable", version=1,
+                                   questionnaire_version="m03-suitability-questionnaire-v1",
+                                   rule_version="m03-suitability-rule-v1")), "wrong matching subject")
+    first = world["commands"][0]["view"]
+    require(isinstance(first["history"], list) and len(first["history"]) == 2, "missing matching history")
+    old_at, at = first["history"][1]["evaluated_at"], first["evaluated_at"]
+    risk = world["risk_at"]
+    prior_at, updated_at, risk_at, ready_at = map(datetime.fromisoformat, (old_at, at, risk, world["profile_ready_at"]))
+    require(prior_at < ready_at <= updated_at, "wrong matching Profile time")
+    if "S09.1" in world["binding"]["selected"]:
+        require(risk_at <= prior_at, "shared matching catalog must predate both assessments")
+    else:
+        require(ready_at <= risk_at <= updated_at, "wrong matching source time")
+    rule = "synthetic-match-v1"
+    prior = dict(evaluation_version=1, evaluated_at=old_at, state="needs_review", rule_version=rule)
+    latest = dict(evaluation_version=2, evaluated_at=at, state="eligible", rule_version=rule)
+    common = dict(assessment_ref=assessment, profile_version="1:4:m03-suitability-rule-v1",
+                  handoff_id=None, declined=False, clarification_requested=False)
+    stale = dict(common, **prior, version=2, stale=True, reason="evaluation_stale", candidates=[], history=[prior],
+                 cohort=f"{old_at[:7]}/{rule}")
+    offer = dict(offer_version="fixed-v1", service_name="模型研究訂閱", billing_interval="year",
+                 amount="1500.00", currency="TWD", term_months=12)
+    candidates = [
+        dict(portfolio_ref=ref, name=name, state=state, reason=reason, listing_version=1, description_version="desc-1",
+             description=("核准的通用說明甲", "核准的通用說明乙")[i] if i < 2 else "通用說明",
+             market="US" if ref == "model-foreign" else "TW", risk_level="moderate" if ref == "model-b" else "low",
+             risk_as_of=risk, offer=offer if state == "eligible" else None)
+        for i, (ref, name, state, reason, _, _) in enumerate(MODELS)]
+    current = dict(common, **latest, version=3, stale=False, reason="eligible_listings", candidates=candidates,
+                   history=[latest, prior], cohort=f"{at[:7]}/{rule}")
+    return stale, current
+
+
+def matching_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "matching-world.json")
+    evidence["matching-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed matching world")
+    failure = screen_evidence(folder, trace, code, evidence, "matching",
+                              {"result", "reasons", "reload", "denied"}, ("committed",))
+    if failure:
+        return failure
+
+    count = len(WIDTHS)
+    before = dict(version=2, runs=1, receipts=0, activity=1, audits=1, outbox=1, handoffs=0, clarifications=0)
+    after = dict(before, version=3, runs=2, receipts=count, activity=count + 1, audits=count + 1, outbox=count + 1)
+    require(same(world["before"], before) and same(world["counts"], after)
+            and all(isinstance(world[key], list) and len(world[key]) == count for key in ("commands", "audits", "events")),
+            "missing or duplicate matching effects")
+    stale, view = matching_views(world)
+    subject = world["assessment"]
+    reviewer, actor_id = "suitability-reviewer", "3ba11226-c035-595a-a650-055fb80ddeda"
+    assessment = f"/api/v1/suitability-assessments/{subject['id']}"
+    staff = f"/api/v1/customers/{subject['customer_id']}/portfolio-matching"
+    entry = trace["entry"].replace(":id", subject["id"])
+    opened = dict(actor=reviewer, method="GET", path=assessment, status=200, etag='"1"', assessment=subject,
+                  entry=entry, lookup="")
+    display = dict(profile=f"Profile 版本 {view['profile_version']} · 評估 2",
+                   fields={"客戶 ID": subject["customer_id"], "目前匹配資料版本": "3",
+                           "Profile 版本": view["profile_version"], "適合度評估引用": subject["id"],
+                           "評估版本": "2", "規則版本": view["rule_version"]},
+                   visible=[[name, label] for _, name, _, _, label, _ in MODELS],
+                   reasons=[[ref, f"{label} · {reason}"] for ref, _, _, _, label, reason in MODELS])
+    denied = dict(actor="sales", method="GET", status=403)
+    payload = dict(action="evaluate", actor_id=actor_id, purpose="suitability_review",
+                   evaluation_version=2, rule_version=view["rule_version"])
+    previous = None
+    relay_start, relay = world["relay_start"], world["relay"]
+    require(type(relay_start) is int and relay_start >= 0 and isinstance(relay, list), "invalid matching relay")
+    keys, correlations = set(), set()
+    for i, check in enumerate(trace["checks"]):
+        command, audit, event = (world[key][i] for key in ("commands", "audits", "events"))
+        key, correlation = command["key_sha256"], audit["correlation"]
+        require(re.fullmatch("[a-f0-9]{64}", key) and key not in keys and str(UUID(correlation)) == correlation
+                and correlation not in correlations, "duplicate matching command")
+        keys.add(key)
+        correlations.add(correlation)
+        require(same(command, dict(actor_id=actor_id, mode="staff", key_sha256=key, action=["evaluate"], view=view))
+                and same(audit, dict(correlation=correlation, actor_id=actor_id, action="m03.evaluate_portfolio_matching",
+                                     version=3, reason="evaluate", result="succeeded"))
+                and same(event, dict(correlation=correlation, sequence=i + 2, version=3,
+                                     type="portfolio_matching.action_recorded", payload=payload)),
+                "wrong matching original")
+        initial = view if i else stale
+        read = dict(actor=reviewer, method="GET", path=staff, status=200)
+        expected = [
+            opened, dict(read, etag=f'"{initial["version"]}"', view=initial),
+            dict(actor=reviewer, method="POST", path=staff + "/evaluations", status=200, request={"action": "evaluate"},
+                 if_match=f'"{initial["version"]}"', etag='"3"', replayed="false", key_sha256=key,
+                 correlation=correlation, view=view),
+            display, opened, dict(read, etag='"3"', view=view), display,
+            dict(denied, path=assessment, code="forbidden", message="此評估不存在或不在你的授權範圍。",
+                 matching_requests=0, cleared=True),
+            dict(denied, path=staff, code="matching_staff_required"),
+        ]
+        require(same(check["steps"], expected), f"invalid matching assertions at {check['width']}")
+        baseline = check["before"]
+        committed = check["committed"]
+        start, end = baseline["relayed_events"], committed["relayed_events"]
+        require(type(end) is int and relay_start <= start < end <= relay_start + len(relay)
+                and (same(previous, baseline) if i else start == relay_start)
+                and same(committed, dict(baseline, relayed_events=end)) and same(check["after"], committed)
+                and same([check["write_requests"], check["external_requests"]], [1, 0]),
+                "unexpected matching side effect")
+        # POST advances the shared synthetic workers. Only independently correlated
+        # M09 delivery retries may accompany the one matching event in this interval.
+        interval = relay[start - relay_start:end - relay_start]
+        matching = dict(type=event["type"], aggregate="portfolio_matching", correlation=correlation)
+        require(interval.count(matching) == 1 and all(
+            row == matching or (row["type"] == "delivery.status_changed" and row["aggregate"] == "delivery"
+                                and str(UUID(row["correlation"])) == row["correlation"] != correlation)
+            for row in interval), "unexpected matching relay")
+        previous = committed
+        start, end = (datetime.fromisoformat(check[key]) for key in ("started", "finished"))
+        require(start <= end and (i or start <= datetime.fromisoformat(view["evaluated_at"]) <= end),
+                "wrong matching evaluation time")
+    return None
+
+
+MEMBER = "070fbe32-6f45-569e-850f-92d727ca8b74"
+OTHER_MEMBER = "c2679725-0804-54b9-9665-40b373afcdca"
+MEMBER_POLICY = "親帶專屬投組僅使用已授權的會員資料提供建議。執行回報為會員自行提供的證據。"
+
+
+def member_originals(world):
+    """Reconcile the immutable source, live M02 authority, aggregate and two setup transactions."""
+    snapshot = world["before"]
+    require(same(snapshot, world["after"]), "member state changed during reads")
+    authority = snapshot["authority"]
+    contract, entitlement = world["contract"], world["entitlement"]
+    cid, customer = contract["id"], contract["customer_id"]
+    require(same(contract, dict(tenant_id=TENANT, id=cid, customer_id=customer, state="effective",
+                                version=2, services=["MEMBER_PORTFOLIO"]))
+            and same(entitlement, dict(tenant_id=TENANT, id=authority["entitlement_id"], customer_id=customer,
+                                       contract_id=cid, state="active", version=2, service_code="MEMBER_PORTFOLIO",
+                                       valid_from=entitlement["valid_from"], valid_until=authority["entitlement_valid_until"])),
+            "invalid member contract or entitlement")
+    ref = str(uuid5(NAMESPACE_URL, f"longhao:member-portfolio:{TENANT}:{cid}"))
+    profile = authority["profile_version"]
+    source = snapshot["state"]["portfolio"]
+    auth, = snapshot["state"]["authorizations"]
+    policy = dict(policy_version="synthetic-member-portfolio-v1", policy_sha256=digest(MEMBER_POLICY.encode()))
+    require(type(profile) is int and profile > 0 and same(authority, dict(
+        tenant_id=TENANT, contract_id=cid, customer_id=customer, member_id=MEMBER, member_portfolio_ref=ref,
+        entitlement_id=entitlement["id"], entitlement_version=entitlement["version"],
+        entitlement_valid_until=entitlement["valid_until"], profile_version=profile, authorization_version=1,
+        authorization_record_id=auth["id"], authorization_id=auth["analysis_grant_id"],
+        agent_ref="synthetic-member-agent-01", source_snapshot_id=world["source_id"],
+        source_as_of=source["source_as_of"], source_valid_until=source["source_valid_until"], bound_at=source["bound_at"],
+    )), "wrong member authority")
+    require(same(auth, dict(**policy, id=auth["id"], member_id=MEMBER, version=1, profile_version=profile,
+                            recorded_at=auth["recorded_at"], analysis_grant_id=auth["analysis_grant_id"],
+                            scopes=["member_portfolio_analysis"])), "wrong member consent")
+    require(same(source, dict(member_portfolio_ref=ref, authorization_id=auth["analysis_grant_id"],
+                              profile_version=profile, advisor_id="633175c8-2ba7-5d54-ac72-2989a984b7f5",
+                              source_snapshot_id=world["source_id"], source_kind="authorized_member_snapshot",
+                              source_ref="synthetic-holdings-17", agent_ref=authority["agent_ref"],
+                              investment_condition_ref="synthetic-investment-context-01",
+                              source_sha256=digest(b"synthetic holding source"), source_as_of=authority["source_as_of"],
+                              source_received_at=source["source_received_at"], bound_at=authority["bound_at"],
+                              source_valid_until=authority["source_valid_until"])), "wrong member source")
+    require(same(snapshot["state"], dict(authorizations=[auth], portfolio=source, source_history=[source],
+                                         adoption_reports=[])) and same(snapshot["version"], 2),
+            "wrong member aggregate")
+    ids = [cid, customer, entitlement["id"], auth["id"], auth["analysis_grant_id"], world["source_id"]]
+    setup = [("set_member_portfolio_authorization", MEMBER, "authorization"),
+             ("bind_member_portfolio_source", "23700cca-193b-5e8c-826d-3c93a28fc4d6", "portfolio")]
+    for i, ((action, actor, change), command, audit, event) in enumerate(zip(
+            setup, snapshot["commands"], snapshot["audits"], snapshot["events"], strict=True), 1):
+        ids.extend([event["id"], audit["correlation"]])
+        require(same(command, dict(action=action, actor=actor, version=i, events=[event["id"]],
+                                   response=dict(contract_id=cid, version=i + 1, adoption_report_id=None)))
+                and same(audit, dict(action=action, actor=actor, outcome="success", correlation=audit["correlation"]))
+                and same(event, dict(type="member_portfolio.changed", id=event["id"], version=i,
+                                     payload=dict(change=change, contract_id=cid), correlation=audit["correlation"])),
+                "wrong member setup transaction")
+    require(len(set(ids)) == len(ids) and all(isinstance(x, str) and str(UUID(x)) == x for x in ids),
+            "invalid member originals")
+    summary = dict(contract_id=cid, customer_id=customer, member_portfolio_ref=ref, version=3, status="active")
+    view = dict(**summary, **policy, policy_status="TBD", policy_text=MEMBER_POLICY, authorization=auth,
+                authorization_history=[auth], portfolio=source, source_history=[source], entitlement_id=entitlement["id"],
+                entitlement_valid_until=entitlement["valid_until"], decisions=[], adoption_reports=[],
+                allowed_actions=["set_member_portfolio_authorization"])
+    return summary, view, policy
+
+
+def member_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "member-world.json")
+    evidence["member-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed member world")
+    failure = screen_evidence(folder, trace, code, evidence, "member", {"list", "initial", "reload", "denied"})
+    if failure:
+        return failure
+    summary, view, policy = member_originals(world)
+    auth, source = view["authorization"], view["portfolio"]
+    cid = summary["contract_id"]
+    base = "/api/v1/member-portfolio-workspaces"
+    detail = base + "/" + cid
+    withdrawal = base + "/withdrawable-authorizations"
+    owner = dict(actor="member-b", actor_id=MEMBER, method="GET", status=200)
+    other = dict(actor="member-a", actor_id=OTHER_MEMBER, method="GET")
+    purpose = dict(contract_id=cid, version=3, authorization_version=1, scopes=auth["scopes"])
+    fields = {"授權用途": "專屬投組分析", "政策版次": policy["policy_version"], "授權版本": "1",
+              "授權 Profile 版本": str(auth["profile_version"]), "最近變更": auth["recorded_at"],
+              "Member Portfolio reference": summary["member_portfolio_ref"], "Pantheon Agent reference": source["agent_ref"],
+              "會員持倉來源": "會員授權來源・" + source["source_ref"], "投資條件引用": source["investment_condition_ref"],
+              "資料時點": source["source_as_of"], "來源收件時間": source["source_received_at"],
+              "關聯時間": source["bound_at"], "來源效期": source["source_valid_until"]}
+    steps = []
+    for phase in ("initial", "reload"):
+        steps.extend([
+            dict(owner, path=base, etag=None, body=dict(items=[summary], next_cursor=None)),
+            dict(owner, path=withdrawal, etag=None, body=dict(items=[purpose], next_cursor=None, **policy)),
+            dict(phase=phase, entry=trace["entry"], contract=cid, status="專屬投組可使用",
+                 grant=f"契約 {cid} · 授權第 1 版 · 專屬投組分析"),
+            dict(owner, path=detail, etag='"3"', body=view),
+            dict(phase=phase, heading=f"契約 {cid}", status="專屬投組可使用・工作區版本 3",
+                 valid_until=view["entitlement_valid_until"], fields=fields, reporting=False),
+        ])
+    steps.extend([
+        dict(other, path=base, status=200, etag=None, body=dict(items=[], next_cursor=None)),
+        dict(other, path=withdrawal, status=200, etag=None, body=dict(items=[], next_cursor=None, **policy)),
+        dict(other, path=detail, status=404, code="MEMBER_WORKSPACE_NOT_FOUND", empty="目前沒有可檢視的親帶契約。",
+             cleared=True, detail_requests=0),
+    ])
+    instant = datetime.fromisoformat
+    previous = instant(source["bound_at"])
+    require(instant(world["entitlement"]["valid_from"]) <= instant(auth["recorded_at"])
+            <= instant(source["source_received_at"]) <= previous
+            and instant(source["source_as_of"]) <= instant(source["source_received_at"]), "invalid member chronology")
+    for check in trace["checks"]:
+        require(same(check["steps"], steps), f"invalid member assertions at {check['width']}")
+        require(same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "unexpected member side effect")
+        end = instant(check["finished"])
+        require(previous <= instant(check["started"]) <= end < min(instant(source["source_valid_until"]),
+                                                                  instant(view["entitlement_valid_until"])),
+                "expired member evidence")
+        previous = end
+    return None
+
+
+CATALOG_REFS = {"legal_entity": "法人", "pool": "Pool", "agent": "Agent", "portfolio": "模型",
+                "risk_snapshot": "風險快照", "performance_snapshot": "績效快照"}
+CATALOG_OPERATOR = "990b3073-6cc1-577a-8540-852be56e0fc4"
+CATALOG_SALES = SALES_ACTOR = "3c4e11d4-71ff-5c5f-be11-d4133354d779"
+
+
+def catalog_originals(world):
+    """Recompute M05's canonical source digest and reconcile the two signed intake receipts."""
+    facts = dict(records=2, reviews=0, commands=["ingest_portfolio_catalog_snapshot"] * 2,
+                 events=["portfolio.catalog_snapshot_received"] * 2, audits=["catalog.ingest_snapshot"] * 2)
+    require(world["unchanged"] is True and same(world["before"], facts) and same(world["after"], facts),
+            "catalog business state changed")
+    rows, identifiers = [], set()
+    for original, (version, name) in zip(world["originals"], ((4, "合成平衡模型"), (7, "合成成長模型")), strict=True):
+        source, body = original["source"], original["body"]
+        for key in (source["external_event_id"], body["id"]):
+            require(isinstance(key, str) and str(UUID(key)) == key and key not in identifiers, "invalid catalog original")
+            identifiers.add(key)
+        sha = digest(json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+        refs = {kind: dict(kind=kind, system="pantheon", external_id=f"synthetic-{kind}-{version}",
+                           version=f"ref-v{version}") for kind in CATALOG_REFS}
+        require(same({kind: source[kind]["source_ref"] for kind in refs}, refs)
+                and same(source["external_version"], version)
+                and source["pool"]["capital_owner"] == "pantheon_investment_company"
+                and source["pool"]["member_assets_included"] is False and source["portfolio"]["portfolio_kind"] == "model"
+                and source["portfolio"]["display_name"] == name
+                and all(source[k]["external_id"] == refs[k]["external_id"] for k in ("portfolio", "pool", "agent"))
+                and same(source["client_description"], dict(version=f"description-v{version + 10}",
+                         risk_disclosure_version=f"risk-v{version + 20}", text=f"{name}。會員自行決定是否採納。")),
+                "wrong catalog source")
+        description = source["client_description"]
+        expected = dict(id=body["id"], tenant_id=TENANT, version=1, created_at=body["created_at"],
+                        updated_at=body["updated_at"], listing_state="pending_product", integrity_codes=[],
+                        published_listing_version=None, reviews=[], allowed_actions=[], snapshot_version=version,
+                        source_snapshot_sha256=sha, source_refs=refs, portfolio_name=name,
+                        portfolio_ref=source["portfolio"]["external_id"], pool_ref=source["pool"]["external_id"],
+                        pool_legal_entity_name=source["legal_entity"]["legal_name"], agent_ref=source["agent"]["external_id"],
+                        strategy_category=source["portfolio"]["strategy_category"], market=source["portfolio"]["market"],
+                        risk_level=source["risk_snapshot"]["risk_level"], risk_as_of=source["risk_snapshot"]["as_of"],
+                        source_occurred_at=datetime.fromisoformat(source["source_occurred_at"]).isoformat(
+                            timespec="microseconds").replace("+00:00", "Z"),
+                        description_version=description["version"], client_description=description["text"],
+                        risk_disclosure_version=description["risk_disclosure_version"],
+                        **{"performance_" + k: source["performance_snapshot"][k] for k in
+                           ("as_of", "period_start", "period_end", "return_bps", "verified")})
+        require(same(original, dict(source=source, body=expected, status=202, etag='"1"')), "different catalog intake")
+        rows.append(dict(body, allowed_actions=["product_verified", "request_changes", "pause"]))
+    return rows[::-1]  # list_staff orders these two model identifiers descending.
+
+
+def catalog_fields(row):
+    fields = {"模型": f'{row["portfolio_name"]}（{row["portfolio_ref"]}）', "法人": row["pool_legal_entity_name"],
+              "Pool": row["pool_ref"], "Agent": row["agent_ref"], "策略類別": row["strategy_category"],
+              "市場": row["market"], "上架狀態": "待產品核對", "目前版本": "v1", "已發布上架版本": "目前未上架",
+              "來源快照版本": f'v{row["snapshot_version"]}', "來源快照 SHA-256": row["source_snapshot_sha256"],
+              "說明版本": row["description_version"], "風險揭露版本": row["risk_disclosure_version"],
+              "風險等級": {"moderate": "中", "high": "高"}[row["risk_level"]]}
+    for kind, label in CATALOG_REFS.items():
+        ref = row["source_refs"][kind]
+        fields[label + "來源引用"] = f'pantheon／{kind}／{ref["external_id"]}／版本 {ref["version"]}'
+    return fields
+
+
+def catalog_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "catalog-world.json")
+    evidence["catalog-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed catalog world")
+    failure = screen_evidence(folder, trace, code, evidence, "catalog",
+                              {"list", "initial", "switch", "refresh", "reload", "denied"})
+    if failure:
+        return failure
+    rows = catalog_originals(world)
+    models = [dict(model=r["portfolio_name"] + " · ".join([r["strategy_category"], r["market"], r["portfolio_ref"]]),
+                   versions=f'v{r["snapshot_version"]}／目前未上架') for r in rows]
+    base = "/api/v1/catalog/portfolios"
+    correlations = set()
+    audits = iter(world["audits"])
+    instant = datetime.fromisoformat
+    previous = max(instant(r["updated_at"]) for r in rows)
+    for check in trace["checks"]:
+        require(same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "unexpected catalog effects")
+        start = instant(check["started"])
+        # Browser timestamps have millisecond precision, M05 records microseconds.
+        end = instant(check["finished"]) + timedelta(milliseconds=1)
+        require(previous <= start < end, "invalid catalog interval")
+        require(isinstance(check["steps"], list) and len(check["steps"]) == 17, "missing catalog assertions")
+        steps = iter(check["steps"])
+
+        def take():
+            step = next(steps, None)
+            require(isinstance(step, dict), "missing catalog assertion")
+            return step
+
+        def exchange(actual, path, body, etag=None, denied=False):
+            correlation = actual["correlation"]
+            require(isinstance(correlation, str) and str(UUID(correlation)) == correlation
+                    and correlation not in correlations, "replayed catalog HTTP")
+            correlations.add(correlation)
+            actor, actor_id = ("sales", CATALOG_SALES) if denied else ("product-operator", CATALOG_OPERATOR)
+            require(same(actual, dict(actor=actor, actor_id=actor_id, method="GET", path=path, etag=etag,
+                                      status=403 if denied else 200, body=body, correlation=correlation)),
+                    "wrong catalog HTTP original")
+
+        for phase, index in (("initial", 0), ("switch", 1), ("refresh", 1), ("reload", 0)):
+            if phase != "switch":
+                # Keep the server's as_of for each real list GET. A switch uses the prior list.
+                listing = take()
+                at = listing["body"]["as_of"]
+                require(max(start, previous) <= instant(at) < end and instant(at) > previous, "stale catalog list")
+                previous = instant(at)
+                exchange(listing, base, dict(items=rows, as_of=at, total_estimate=2, next_cursor=None))
+                require(same(take(), dict(phase=phase, entry=trace["entry"], models=models,
+                                          pressed=["false", "false"], cleared=True)), "stale catalog selection")
+            row = rows[index]
+            exchange(take(), base + "/" + row["id"], row, '"1"')
+            require(same(take(), dict(phase=phase, fields=catalog_fields(row), description=row["client_description"],
+                                      pressed=["false", "true"] if index else ["true", "false"])),
+                    "wrong catalog display")
+
+        for path, operation in ((base, "list"), (base + "/" + rows[0]["id"], "get")):
+            refusal = take()
+            cid = refusal["body"]["correlation_id"]
+            require(isinstance(cid, str) and str(UUID(cid)) == cid, "invalid catalog problem")
+            problem = dict(type="https://problems.example.invalid/catalog/forbidden", title="Forbidden",
+                           detail="principal is not allowed to access the portfolio catalogue", code="forbidden",
+                           instance="urn:longhao:correlation:" + cid, correlation_id=cid, status=403,
+                           retryable=False, field_errors=[], current_version=None)
+            exchange(refusal, path, problem, denied=True)
+            if operation == "list":
+                message = "沒有此型錄工作區權限。 追蹤碼：" + cid
+            audit = next(audits, None)
+            require(audit and previous <= instant(audit["at"]) < end and same(audit, dict(
+                tenant=TENANT, actor=CATALOG_SALES, action=f"catalog.{operation}_portfolio_catalog",
+                result="denied", record=None, reason="forbidden", at=audit["at"])), "missing catalog denial audit")
+            previous = instant(audit["at"])
+        require(same(take(), dict(cleared=True, message=message)) and not list(steps), "catalog not cleared")
+        previous = instant(check["finished"])
+    require(not list(audits), "unexpected catalog audit")
+    return None
+
+
+def service_digest(exchange):
+    return digest(json.dumps(exchange, sort_keys=True, allow_nan=False).encode())
+
+
+SERVICE_AGENT = "9bcee7e0-5886-55b0-912b-441d98ff7cb9"
+SERVICE_BASE = "/api/v1/service-cases"
+SERVICE_READS = {"queue": "list_service_cases", "detail": "get_service_case",
+                 "interactions": "list_case_interactions", "responses": "list_case_responses",
+                 "fulfillments": "list_service_fulfillments"}
+
+
+def service_cases(world):
+    facts = dict(commands=dict(create_service_case=15, assign_service_case=13, add_case_interaction=13,
+                               resolve_service_case=12, draft_service_response=1, approve_service_response_draft=1,
+                               send_service_response=1),
+                 cases=15, interactions=13, resolutions=12, dispatches=1, attempts=1, outbox=28)
+    require(world["unchanged"] is True and all(same(world[k], facts) for k in ("fixture", "before", "after")),
+            "service business effects")
+    initial, other = world["cases"]
+    source = world["source"]
+    ids = [initial["id"], other["id"], *(source[k] for k in ("customer", "contract", "note", "draft", "response"))]
+    require(all(isinstance(k, str) and str(UUID(k)) == k for k in ids) and len(set(ids)) == len(ids),
+            "mixed service fixture")
+    for row, subject, state, version, assignee, contract in (
+        (initial, "合成客服受理", "new", 2, None, source["contract"]),
+        (other, "帳單與服務期間", "assigned", 3, SERVICE_AGENT, None),
+    ):
+        expected = dict(tenant_id=TENANT, customer_id=source["customer"], version=version, state=state,
+                        subject=subject, assignee_id=assignee, work_queue="support", intake_channel="web",
+                        category="billing", priority="normal", linked_contract_id=contract,
+                        linked_publication_id=None, linked_refund_id=None)
+        require(same({k: row[k] for k in expected}, expected), "wrong service fixture version or identity")
+    return initial, other
+
+
+def service_fields(row, tab, http):
+    assignee = row["assignee_id"]
+    if tab == "queue":
+        return dict(cells=[row["subject"], "web", "客戶 …" + row["customer_id"][-6:], "billing", "normal",
+                           row["resolution_due_at"], "承辦 …" + assignee[-6:] if assignee else "未指派", "待受理"])
+    version = f'案件版本 v{row["version"]}'
+    contract = row["linked_contract_id"]
+    if tab == "work":
+        header = [row["subject"], "行政客服與申訴・" + ("已指派" if assignee else "新受理"),
+                  f'承辦人 {assignee or "未指派"}・首次回應期限 {row["first_response_due_at"]}']
+        if contract:
+            header.append("關聯契約 " + contract)
+        return dict(header=header, version=version)
+    notes = ["尚無互動紀錄。"]
+    responses = ["尚無回覆流程紀錄。"]
+    if contract:
+        note, = http["interactions"]["body"]["items"]
+        notes = [f'web · internal · {note["occurred_at"]}', "內部筆記：核對合成契約期間"]
+    else:
+        draft, approval, dispatch = http["responses"]["body"]["items"]
+        responses = [draft["occurred_at"] + " · 回覆草稿", "狀態：drafted",
+                     approval["occurred_at"] + " · 草稿核定", "approve · human_reviewed",
+                     dispatch["occurred_at"] + " · email 回覆", "送達狀態：accepted"]
+    return dict(header=[row["subject"], f'{row["id"]} · {row["state"]} · normal'], version=version,
+                refs=["契約：" + (contract or "（未揭露或未連結）"), "研究引用：（未揭露或未連結）",
+                      "退款：（尚未由 M14 確認）"], notes=notes, responses=responses,
+                close_disabled=True, reopen_disabled=True)
+
+
+def service_timeline(row, source, http):
+    notes = http["interactions"]["body"]["items"]
+    responses = http["responses"]["body"]["items"]
+    if row["linked_contract_id"]:
+        note, = notes
+        require(not responses and note["case_id"] == row["id"] and note["id"] == source["note"]
+                and note["tenant_id"] == TENANT and note["recorded_by"] == SERVICE_AGENT
+                and note["channel"] == "web" and note["direction"] == "internal"
+                and note["summary"] == "核對合成契約期間", "mixed service interaction")
+    else:
+        draft, approval, dispatch = responses
+        require(not notes and [i["record_type"] for i in responses] == ["draft", "approval", "response"]
+                and all(i["id"] == i[i["record_type"]]["id"] and i[i["record_type"]]["tenant_id"] == TENANT
+                        for i in responses), "mixed service workflow")
+        d, a, r = draft["draft"], approval["approval"], dispatch["response"]
+        require(d["case_id"] == r["case_id"] == row["id"] and d["state"] == "drafted"
+                and d["id"] == a["draft_id"] == r["draft_id"] == source["draft"]
+                and r["id"] == source["response"] and a["id"] == r["approval_id"]
+                and a["decision"] == "approve" and a["approval_mode"] == "human_reviewed"
+                and r["state"] == "accepted" and r["channel"] == "email"
+                and r["sent_at"] is None and r["delivered_at"] is None, "mixed service response")
+
+
+def service_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "service-world.json")
+    evidence["service-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed service world")
+    failure = screen_evidence(folder, trace, code, evidence, "service",
+                              {"queue", "initial", "switch", "reload", "denied"})
+    if failure:
+        return failure
+    initial, other = service_cases(world)
+    # The outer HTTP middleware sets its own correlation header. M13's
+    # problem ID is independent. Match each App response to the server copy.
+    originals = iter(world["http"])
+    seen = set()
+    audits = []
+    pages = {}
+    previous = max(datetime.fromisoformat(r["updated_at"]) for r in (initial, other))
+    for check in trace["checks"]:
+        require(same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "unexpected service effects")
+        start = datetime.fromisoformat(check["started"])
+        end = datetime.fromisoformat(check["finished"])
+        require(previous <= start < end, "invalid service interval")
+        previous = end
+        require(isinstance(check["steps"], list), "missing service steps")
+        steps = iter(check["steps"])
+
+        def visit(phase, tab, row, refusal=None):
+            step = next(steps, None)
+            require(isinstance(step, dict) and step["phase"] == phase, "missing service assertion")
+            http = step["http"]
+            route = trace["entry"]
+            if tab == "queue":
+                paths = {"queue": SERVICE_BASE + "?limit=25&queue=support"}
+            else:
+                route += "/" + row["id"]
+                base = SERVICE_BASE + "/" + row["id"]
+                limit = 25 if tab == "work" else 50
+                paths = dict(detail=base, interactions=f"{base}/interactions?limit={limit}",
+                             responses=f"{base}/responses?limit={limit}")
+                if tab == "work":
+                    paths["fulfillments"] = base + "/fulfillments?limit=25"
+            require(isinstance(http, dict) and http.keys() == paths.keys(), "missing service HTTP")
+            # One concurrent group per user action. Completion order within the group is immaterial.
+            batch = {}
+            for _ in paths:
+                original = next(originals, None)
+                require(isinstance(original, dict), "missing service original")
+                at = datetime.fromisoformat(original["at"])
+                require(start <= at < end + timedelta(milliseconds=1), "stale service original")
+                batch[original["correlation"]] = original
+            for name, path in paths.items():
+                item = http[name]
+                cid = item["correlation"]
+                require(isinstance(cid, str) and str(UUID(cid)) == cid and cid not in seen and cid in batch
+                        and batch[cid]["sha256"] == service_digest(item), "replayed or altered service HTTP")
+                seen.add(cid)
+                detail = not refusal and name == "detail"
+                actor, actor_id = ("sales", SALES_ACTOR) if refusal else ("service-agent", SERVICE_AGENT)
+                body = item["body"]
+                expected = dict(actor=actor, actor_id=actor_id, method="GET", path=path, body=body,
+                                status=403 if refusal else 200, correlation=cid,
+                                etag=f'"{row["version"]}"' if detail else None, block="notice_required" if detail else None)
+                require(same(item, expected), "wrong service HTTP identity, route or ETag")
+                if refusal:
+                    problem = body["correlation_id"]
+                    require(isinstance(problem, str) and str(UUID(problem)) == problem and problem not in seen
+                            and same(body, dict(type="https://problems.example.invalid/m13/forbidden", title="Forbidden",
+                                                status=403, code="forbidden", retryable=False, field_errors=[],
+                                                current_version=None, detail="actor cannot read this service workspace",
+                                                correlation_id=problem, instance="urn:longhao:correlation:" + problem)),
+                            "invalid service denial")
+                    seen.add(problem)
+                    continue
+                audits.append(dict(actor=SERVICE_AGENT, tenant=TENANT, action="m13." + SERVICE_READS[name],
+                                   case=None if tab == "queue" else row["id"], result="succeeded",
+                                   version=None if tab == "queue" else row["version"]))
+                if detail:
+                    require(same(body, row), "service detail differs from fixture")
+                    continue
+                items = body["items"]
+                at = datetime.fromisoformat(body["as_of"])
+                require(isinstance(items, list) and start <= at <= datetime.fromisoformat(batch[cid]["at"])
+                        and same(body, dict(items=items, next_cursor=None, total_estimate=len(items), as_of=body["as_of"])),
+                        "invalid service page")
+                key = (name, None if name == "queue" else row["id"])
+                require(same(pages.setdefault(key, items), items), "changed service timeline or queue")
+                if name == "queue":
+                    require(len(items) == len({r["id"] for r in items}) == world["fixture"]["cases"]
+                            and all(any(same(r, case) for r in items) for case in (initial, other)),
+                            "mixed service queue")
+                if name == "fulfillments":
+                    require(not items, "unexpected service fulfillment")
+            if not refusal and tab != "queue":
+                service_timeline(row, world["source"], http)
+            fields = dict(cleared=True, message=refusal) if refusal else service_fields(row, tab, http)
+            require(same(step, dict(phase=phase, entry=route, http=http, **fields)), "wrong service display")
+
+        for phase, row in (("initial", initial), ("switch", other), ("reload", other)):
+            if phase != "reload":
+                visit("queue-" + phase, "queue", row)
+            visit("work-" + phase, "work", row)
+            visit(phase, "history", row)
+        visit("denied-work", "work", other, "actor cannot read this service workspace")
+        visit("denied", "history", other, "此案件不存在或尚未完成身份驗證，無法顯示契約／付款細節。")
+        visit("denied-queue", "queue", None, "此佇列不在你的授權範圍。")
+        require(not list(steps), "unexpected service assertion")
+    require(not list(originals) and sorted(map(service_digest, audits)) == sorted(map(service_digest, world["audits"])),
+            "unexpected service HTTP or read audits")
+    return None
+
+
+PEOPLE_BASE = "/api/v1/people/staff"
+PEOPLE_HR = "2788005c-13d7-5767-b345-feea8b248ab1"
+PEOPLE_SIGNER = "0fac437b-eb5f-59aa-9d16-a77b3dc73c55"
+PEOPLE_PHASES = ("initial", "switch", "reload", "reselect", "denied")
+
+
+def people_view(directory, detail, phase):
+    """Reconstruct StaffDetail and the selected option independently of the DOM trace."""
+    def local(value):
+        if value is None:
+            return "—"
+        at = datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=8)))
+        period = "上午" if at.hour < 12 else "下午"
+        return f"{at.year}/{at.month}/{at.day}{period}{at.hour % 12 or 12}:{at.minute:02}:{at.second:02}"
+
+    staff, history, policy = detail["staff"], detail["history"], directory["policy"]
+    header = [staff["name"] + "・在職", f'人員ID{staff["staff_id"]}・版本{staff["revision"]}',
+              f'有效職務{"、".join(staff["roles"]) or "—"}・複核期限{local(staff["review_due_at"])}']
+    if not history:
+        header.append("目前沒有已記錄的異動。")
+    labels = {"qualification": "資格登錄", "training": "訓練紀錄", "review": "職權定期複核"}
+    summaries = [f'{labels[r["kind"]]}・已核准・{local(r["proposed_at"])}' for r in reversed(history)]
+    expanded = []
+    if history:
+        row = history[0 if phase == "switch" else 2]
+        expanded = [f'異動編號{row["id"]}・預定生效{local(row["effective_at"])}',
+                    f'提出人{row["maker_id"]}・證據{row["evidence_id"]}・{row["reason"]}',
+                    f'核決人{row["checker_id"]}・{local(row["decided_at"])}・{row["decision_reason"]}']
+        if phase == "switch":
+            expanded.extend(["憑證", row["details"]["credential_id"], "有效期限", row["details"]["valid_until"]])
+        else:
+            expanded.extend(["下次複核", row["details"]["review_due_at"]])
+    return dict(policy=f'公司制度{policy["status"]}・合成規則{policy["version"]}。',
+                pending=policy["pending_company_decisions"] if phase in ("reload", "reselect") else [],
+                options=[[r["staff_id"], r["name"] + "（在職）"] for r in directory["items"]],
+                selected=staff["staff_id"], header=header, summaries=summaries, expanded=expanded, forms=0)
+
+
+def people_originals(world, directory):
+    before = world["before"]
+    require(set(before) == {"people_commands", "platform_commands", "projection", "outbox"}
+            and all(type(before[key]) is int and before[key] >= 0
+                    for key in ("people_commands", "platform_commands", "outbox"))
+            and before["people_commands"] == 6 and re.fullmatch("[0-9a-f]{64}", before["projection"])
+            and same(before, world["after"]) and same(world["writes"], 0), "People command or projection changed")
+    policy, rows, history = directory["policy"], directory["items"], world["history"]
+    require(isinstance(rows, list) and isinstance(history, list)
+            and policy["status"] == "TBD" and policy["mode"] == "synthetic"
+            and policy["version"] == "ux4-people-synthetic-v1" and policy["pending_company_decisions"]
+            and [r["staff_id"] for r in rows] == world["directory"] == sorted(set(world["directory"]))
+            and all(r["employment"] == "active" for r in rows)
+            and {PEOPLE_HR, PEOPLE_SIGNER} <= set(world["directory"]), "invalid People directory")
+    first = rows[0]
+    signer = next(r for r in rows if r["staff_id"] == PEOPLE_SIGNER)
+    require(same(first, dict(staff_id="0b292c70-89e6-50dc-8eb8-42f63f2a0bc9", name="客戶作業員", employment="active",
+                             roles=["cms_operator"], revision=1, qualification_required=False, review_due_at=None))
+            and same(signer, dict(staff_id=PEOPLE_SIGNER, name="簽章分析師", employment="active",
+                                  roles=["analyst", "analyst_signer"], revision=7, qualification_required=True,
+                                  review_due_at=signer["review_due_at"])), "wrong People subjects")
+    require([r["kind"] for r in history] == ["qualification", "training", "review"]
+            and len({r["id"] for r in history}) == len({r["evidence_id"] for r in history}) == 3
+            and all(r["staff_id"] == PEOPLE_SIGNER and r["state"] == "approved" and same(r["revision"], 2)
+                    and r["policy_version"] == policy["version"] and r["checker_id"] == PEOPLE_HR
+                    and r["maker_id"] == "f2ef80ac-9cfb-5d42-b712-cab0668c6d2f"
+                    and datetime.fromisoformat(r["effective_at"]) <= datetime.fromisoformat(r["proposed_at"])
+                    <= datetime.fromisoformat(r["decided_at"]) for r in history), "invalid People approvals")
+    qualification, training, review = (r["details"] for r in history)
+    require(isinstance(qualification["credential_id"], str) and str(UUID(qualification["credential_id"])) == qualification["credential_id"]
+            and training["course_code"] == "analyst_report"
+            and qualification["valid_until"] == training["valid_until"] == review["review_due_at"]
+            == signer["review_due_at"], "mixed People eligibility")
+    return first, signer
+
+
+def people_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "people-world.json")
+    evidence["people-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed People world")
+    failure = screen_evidence(folder, trace, code, evidence, "people", set(PEOPLE_PHASES))
+    if failure:
+        return failure
+    require(all(isinstance(c["steps"], list) and len(c["steps"]) == len(PEOPLE_PHASES)
+                and all(isinstance(step, dict) and isinstance(step.get("http"), dict) for step in c["steps"])
+                for c in trace["checks"]), "missing People observations")
+    directory = trace["checks"][0]["steps"][0]["http"]["list"]["body"]
+    first, signer = people_originals(world, directory)
+    originals = iter(world["http"])
+    refusals = []
+    seen = set()
+    previous = max(datetime.fromisoformat(r["decided_at"]) for r in world["history"])
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(previous <= start < end < datetime.fromisoformat(signer["review_due_at"])
+                and same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["write_requests"], check["external_requests"]], [0, 0]), "invalid People interval")
+        previous = end
+        last = start
+        for phase, step in zip(PEOPLE_PHASES, check["steps"], strict=True):
+            load = phase in ("initial", "reload")
+            denied = phase == "denied"
+            row = first if load else signer
+            http = step["http"]
+            requests = ("list", "detail") if load or denied else ("detail",)
+            require(http.keys() == set(requests), "missing People GET")
+            expected = dict(phase=phase, entry=trace["entry"], http=http)
+            for name in requests:
+                item = http[name]
+                cid = item["correlation"]
+                original = next(originals, None)
+                require(isinstance(original, dict) and isinstance(cid, str) and str(UUID(cid)) == cid and cid not in seen
+                        and original["correlation"] == cid and original["sha256"] == canonical(item),
+                        "replayed or altered People response")
+                seen.add(cid)
+                at = datetime.fromisoformat(original["at"])
+                require(last <= at < end + timedelta(milliseconds=1), "stale People response")
+                last = at
+                path = PEOPLE_BASE + ("/" + row["staff_id"] if name == "detail" else "")
+                etag = None
+                if denied:
+                    body = dict(type="https://example.invalid/problems/people_staff_required", title="PEOPLE_STAFF_REQUIRED",
+                                status=403, code="PEOPLE_STAFF_REQUIRED", retryable=False, correlation_id=cid,
+                                detail="此工作區只供有效人員使用。")
+                    refusals.append(dict(operation="list_people_staff" if name == "list" else "get_people_staff",
+                                         actor=OTHER_MEMBER, correlation=cid, code=body["code"]))
+                elif name == "list":
+                    body = directory
+                else:
+                    etag = f'"{row["revision"]}"'
+                    body = dict(staff=row, history=[] if load else world["history"], policy=directory["policy"],
+                                allowed_changes=[], can_review=True, effective_access=[])
+                require(same(item, dict(actor="member-a" if denied else "hr-supervisor",
+                                        actor_id=OTHER_MEMBER if denied else PEOPLE_HR, path=path, method="GET",
+                                        correlation=cid, status=403 if denied else 200, etag=etag, body=body)),
+                        "wrong People actor, version or response")
+            if denied:
+                expected.update(cleared=True, message="請洽授權人員接手。參考代碼：" + http["list"]["correlation"])
+            else:
+                if load:
+                    expected.update(navigation="navigate" if phase == "initial" else "reload")
+                expected.update(view=people_view(directory, http["detail"]["body"], phase))
+            require(same(step, expected), "wrong People selection or display")
+    # These GETs return correlated HTTP problems. They do not enter the
+    # platform command bus, so a new command-denial audit is unexpected too.
+    require(same(refusals, world["denied_reads"]), "missing or mixed People refusal")
+    require(not list(originals) and world["audits"] == [], "unexpected People HTTP or command audit")
+    return None
+
+
+DELIVERY_PHASES = ("publication", "deliveries", "receipt", "denied", "failed", "retry")
+PUBLICATIONS = "/api/v1/publications"
+DELIVERIES = "/api/v1/deliveries?limit=50"
+
+
+def delivery_view(phase, pub, row, problem=None):
+    """Derive the six screen observations from the pinned repository records."""
+    def local(value):
+        at = datetime.fromisoformat(value).astimezone(timezone(timedelta(hours=8)))
+        period = "上午" if at.hour < 12 else "下午"
+        return f"{at.year}/{at.month}/{at.day}{period}{at.hour % 12 or 12}:{at.minute:02}:{at.second:02}GMT+8"
+
+    if phase == "publication":
+        audience = pub["audience"]
+        return dict(id=pub["id"], status=["已發布"], audience=["符合1人·停止0"], disabled=[False, True, True],
+                    snapshot=[f'發布版本{pub["version"]}', f'報告版本{pub["report_version_id"]}',
+                              f'簽署{pub["signature_id"]}', f'快照{pub["audience_snapshot_id"]}',
+                              f'{audience["rule_version"]}·{audience["snapshot_sha256"]}'])
+    if phase == "denied":
+        return dict(records=0, alert=["此區內容需要授權角色", "請洽授權人員接手。參考代碼：" + problem])
+    if phase == "failed":
+        return dict(records=0, alert=["交付清單載入失敗", "此區資料無法取得。參考代碼：ui_unexpected_error（unknown）", "重新載入"])
+
+    customer = row["customer_id"]
+    delivery = f'交付{row["id"]}·v{row["version"]}'
+    view = dict(context=["發布" + pub["id"], "共1筆·未知0·失敗0·停止0·受理1·送出0·已送達1·已讀回執0"],
+                filter=customer[:8] if phase == "retry" else "",
+                table=[pub["id"] + delivery, customer[:8] + "…" + customer[-4:], row["channel"], "已送達",
+                       local(row["accepted_at"]), "未提供", local(row["delivered_at"]), "未提供",
+                       row["provider_message_ref"], "—", "查看原始回執與對帳"],
+                selected="false", header=[], receipts=[], actions=[], reasons=0)
+    if phase == "receipt":
+        event = row["receipts"][0]
+        view.update(selected="true", actions=[["查詢供應商並對帳", True]], header=[
+            "逐會員交付與原始證據", f'會員{customer}·{row["channel"]}', f'發布{pub["id"]}·報告版本{pub["report_version_id"]}',
+            delivery + "·內容SHA-256" + row["content_sha256"],
+            f'權益{row["entitlement_id"]}·快照版本{row["entitlement_version"]}・權益判定{row["last_entitlement_decision_id"]}',
+            f'已送達·嘗試紀錄1次（含查詢）・供應商識別碼{row["provider_message_ref"]}·更新{local(row["updated_at"])}',
+        ], receipts=[
+            "delivered·已套用", f'發生{local(event["occurred_at"])}·收件{local(event["received_at"])}',
+            f'回執{event["id"]}·事件{event["event_id"]}', f'原始資產{event["asset_id"]}·SHA-256{event["sha256"]}',
+        ])
+    return view
+
+
+def delivery_originals(world):
+    before = world["before"]
+    require(world["unchanged"] is True and same(world["writes"], 0) and same(before, world["after"])
+            and same(before, dict(M08=dict(commands=2, outbox=1), M09=dict(commands=2, outbox=3),
+                                  platform=before["platform"]))
+            and set(before["platform"]) == {"commands", "outbox"}
+            and all(type(v) is int and v >= 0 for v in before["platform"].values()), "unexpected delivery effects")
+    pub, row = world["publication"], world["delivery"]
+    require(pub["tenant_id"] == row["tenant_id"] == TENANT and row["publication_id"] == pub["id"]
+            and pub["state"] == "published" and pub["audience"]["kind"] == "research"
+            and pub["audience"]["rule_version"] == "subscription:v1"
+            and same([pub["version"], pub["recipient_count"], pub["audience"]["stopped"], pub["allowed_actions"]],
+                     [1, 1, 0, []]), "wrong publication version or audience")
+    require(same([row[k] for k in ("version", "state", "channel", "entitlement_version", "attempt_count",
+                                   "sent_at", "read_at", "read_capability", "last_error_code",
+                                   "replaces_delivery_id", "allowed_actions")],
+                 [3, "delivered", "legendflow", 2, 1, None, None, "supported", None, None, []])
+            and row["provider_message_ref"].startswith("synthetic-" + pub["id"] + ":")
+            and isinstance(row["receipts"], list) and len(row["receipts"]) == 1, "wrong delivery or missing receipt")
+    event = row["receipts"][0]
+    ids = [pub["id"], pub["signature_id"], pub["report_version_id"], pub["audience_snapshot_id"],
+           row["id"], row["customer_id"], row["entitlement_id"], row["last_entitlement_decision_id"],
+           event["id"], event["asset_id"], event["event_id"]]
+    require(all(isinstance(v, str) and str(UUID(v)) == v for v in ids) and len(set(ids)) == len(ids)
+            and all(re.fullmatch("[a-f0-9]{64}", v) for v in (
+                pub["audience"]["snapshot_sha256"], pub["bundle_manifest_sha256"], row["content_sha256"])),
+            "invalid delivery identifiers or digests")
+    occurred = datetime.fromisoformat(event["occurred_at"])
+    payload = dict(event_id=event["event_id"], delivery_id=row["id"], provider_message_ref=row["provider_message_ref"],
+                   provider_status="delivered", provider_occurred_at=occurred.isoformat().replace("+00:00", "Z"),
+                   provider_receipt_asset_id=event["asset_id"])
+    require(event["applied"] is True and event["state"] == "delivered" and event["sha256"] == canonical(payload)
+            and event["occurred_at"] == row["delivered_at"] and event["received_at"] == row["updated_at"]
+            and datetime.fromisoformat(pub["published_at"]) <= datetime.fromisoformat(row["accepted_at"])
+            <= occurred <= datetime.fromisoformat(event["received_at"]), "wrong delivery callback")
+    return pub, row
+
+
+def delivery_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "delivery-world.json")
+    evidence["delivery-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT, "mixed delivery world")
+    failure = screen_evidence(folder, trace, code, evidence, "delivery", set(DELIVERY_PHASES), ("read_requests",))
+    if failure:
+        return failure
+    pub, row = delivery_originals(world)
+    route = trace["entry"].split("#")[0] + "#/deliveries?publication=" + pub["id"]
+    originals = iter(world["http"])
+    seen = set()
+    previous = datetime.fromisoformat(row["updated_at"])
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(previous <= start < end < datetime.fromisoformat(pub["valid_until"])
+                and same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [6, 0, 0]),
+                "invalid delivery interval")
+        previous = end
+        last = start
+        require(isinstance(check["steps"], list) and len(check["steps"]) == len(DELIVERY_PHASES),
+                "missing delivery steps")
+        for step, phase in zip(check["steps"], DELIVERY_PHASES, strict=True):
+            require(isinstance(step, dict) and isinstance(step.get("http"), dict), "missing delivery observation")
+            item = step["http"]
+            denied = phase == "denied"
+            path = {"publication": PUBLICATIONS + "?limit=50", "receipt": PUBLICATIONS + "/" + pub["id"]}.get(
+                phase, DELIVERIES)
+            request = dict(actor="sales" if denied else "service-agent", actor_id=SALES_ACTOR if denied else SERVICE_AGENT,
+                           path=path, method="GET")
+            expected = dict(phase=phase, http=request, entry=trace["entry"] if phase == "publication" else route,
+                            actor_type="human", roles=["sales" if denied else "service_agent"])
+            problem = None
+            if phase == "failed":
+                # Browser abort, no provider or ASGI response to count.
+                request.update(transport="aborted")
+            else:
+                cid = item["correlation"]
+                original = next(originals, None)
+                require(isinstance(original, dict) and isinstance(cid, str) and str(UUID(cid)) == cid and cid not in seen
+                        and original["correlation"] == cid and original["sha256"] == canonical(item),
+                        "missing, replayed or altered delivery HTTP")
+                seen.add(cid)
+                at = datetime.fromisoformat(original["at"])
+                require(last <= at < end + timedelta(milliseconds=1), "stale delivery response")
+                body = item["body"]
+                etag = None
+                if denied:
+                    # M09 supplies the displayed reference. Platform middleware sets a separate header.
+                    problem = body["correlation_id"]
+                    require(isinstance(problem, str) and str(UUID(problem)) == problem and problem not in seen,
+                            "invalid delivery refusal reference")
+                    seen.add(problem)
+                    body = dict(type="https://problems.example.invalid/m09/forbidden", title="Forbidden", status=403,
+                                detail="actor is not authorized for this operation", instance="urn:longhao:correlation:" + problem,
+                                code="forbidden", correlation_id=problem, retryable=False, field_errors=[], current_version=None)
+                elif phase == "receipt":
+                    body = pub
+                    etag = f'"{pub["version"]}"'
+                else:
+                    require(last <= datetime.fromisoformat(body["as_of"]) <= at, "stale delivery list")
+                    body = dict(items=[pub if phase == "publication" else row], next_cursor=None,
+                                total_estimate=1, as_of=body["as_of"])
+                last = at
+                request.update(status=403 if denied else 200, correlation=cid, etag=etag, body=body)
+            if phase in ("denied", "failed"):
+                expected.update(cleared=True)
+            else:
+                expected.update(key="Enter")
+                if phase == "deliveries":
+                    expected.update(traversal="Tab")
+            expected.update(view=delivery_view(phase, pub, row, problem))
+            require(same(step, expected), "wrong delivery request, identity, version, keyboard or display")
+
+    audit = dict(actor=SERVICE_AGENT, tenant=TENANT, result="succeeded", subject=None, version=None)
+    expected = dict(M08=[dict(audit, action="m08.list_publications"),
+                         dict(audit, action="m08.get_publication", subject=pub["id"], version=pub["version"])] * len(WIDTHS),
+                    M09=[dict(audit, action="list_deliveries")] * (2 * len(WIDTHS)))
+    require(not list(originals) and same(world["audits"], expected), "unexpected delivery HTTP or read audits")
+    return None
+
+
+REFUND_PHASES = ("initial", "lookup", "reload", "denied")
+FINANCE_OPERATOR = "21d700ea-4060-54df-a142-90a34fbdd373"
+FINANCE_CHECKER = "e5c4b37e-e5f5-557f-a546-c1d709ec0c85"
+
+
+def refund_view(identifier, body):
+    """Reconstruct RefundDetails and its StatePanel from the original M14 response."""
+    view = dict(heading=["退款 " + identifier], buttons=[["重查進度", False]], forms=0,
+                fields=[], links=[], unknown=[], payment=[])
+    if "refund" not in body:
+        return dict(view, guidance=[f'操作失敗：{body["code"]}：{body["detail"]}（{body["correlation_id"]}）'])
+    row, source = body["refund"], body["source"]
+    payment = source["original_payment"]
+    contract = row["contract_id"]
+    view["buttons"].append(["查詢原筆", False])
+    return dict(view,
+                fields=["外部結果未知，待查原單", "500 TWD ／ 500 TWD",
+                        f'{row["prepared_by"]} ／ {row["approved_by"]}', row["original_payment_id"], "— ／ 待確認",
+                        body["customer_request_evidence_id"], "、".join(body["approval_evidence_asset_ids"]), "—", "—"],
+                unknown=["結果未知", f'原請求 {identifier}・送出 未提供・負責 {row["prepared_by"]}・最後查詢 未提供',
+                         "外部是否已發生尚未確定，確認未成立前不可重送。請查核原付款。"],
+                links=[["前往作業與事件查原單", "#/operations/jobs"], [contract, "#/contracts/" + contract]],
+                payment=[f'{source["payment_id"]} · paid · {payment["amount"]} {payment["currency"]}'],
+                guidance=["請先核對原退款結果，無法在此重複送出。"])
+
+
+def refund_problem(status, correlation):
+    if status == 403:
+        code, title, detail = "forbidden", "Forbidden", "actor role is not permitted for this operation"
+    else:
+        code, title, detail = "resource_not_found", "Resource Not Found", "refund was not found"
+    return dict(type="https://problems.example.invalid/m14/" + code, title=title, detail=detail, status=status,
+                instance="urn:longhao:correlation:" + correlation, correlation_id=correlation, code=code,
+                retryable=False, field_errors=[], current_version=None)
+
+
+def refund_originals(world):
+    impact = world["impact"]
+    row, source = impact["refund"], impact["source"]
+    identifier, payment = row["id"], row["original_payment_id"]
+    invoice = source["invoice"]
+    ids = [identifier, payment, row["customer_id"], row["contract_id"], invoice["id"],
+           impact["customer_request_evidence_id"], *impact["approval_evidence_asset_ids"]]
+    require(len(ids) == len(set(ids)) == 7 and all(isinstance(i, str) and str(UUID(i)) == i for i in ids)
+            and invoice["tenant_id"] == row["tenant_id"] == TENANT
+            and invoice["contract_id"] == row["contract_id"] and invoice["customer_id"] == row["customer_id"]
+            and source["payment_id"] == payment and source["payment_state"] == "paid"
+            and source["original_payment"] == invoice["total_amount"]
+            and source["refunded"] == dict(amount="0", currency="TWD")
+            and row["prepared_by"] == FINANCE_OPERATOR and row["approved_by"] == FINANCE_CHECKER
+            and row["requested_amount"] == row["approved_amount"] == dict(amount="500", currency="TWD")
+            and row["state"] == "reconciliation_required" and same(row["version"], 6)
+            and row["allowed_actions"] == [] and row["confirmed_at"] is row["provider_refund_ref"] is None
+            and impact["journal"] is impact["provider_receipt_asset_id"] is impact["allocation_snapshot_id"] is None
+            and impact["policy_status"] == "TBD" and impact["refund_policy_version"] == "synthetic-finance-ux4",
+            "invalid original refund, approval or payment")
+    before = world["before"]
+    counts = {key: before[key] for key in ("commands", "outbox", "refunds", "journals")}
+    expected = dict(counts, id=identifier, original_payment_id=payment, version=row["version"], state=row["state"],
+                    key_sha256=digest(("ux4-finance-" + identifier).encode()), submit_calls=1, total_submit_calls=1)
+    require(all(type(n) is int and n > 0 for n in counts.values())
+            and same(before, expected) and same(world["after"], expected) and world["unchanged"] is True
+            and same(world["writes"], 0), "refund changed or provider resubmitted")
+    return impact
+
+
+def refund_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "refund-world.json")
+    evidence["refund-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT
+            and context["provider_mode"] == "synthetic" and context["persistence_mode"] == "memory",
+            "mixed refund world")
+    # A failed interaction still needs the original refund and both submission counts.
+    impact = refund_originals(world)
+    failure = screen_evidence(folder, trace, code, evidence, "refund", set(REFUND_PHASES), ("read_requests",))
+    if failure:
+        return failure
+    row = impact["refund"]
+    identifier = row["id"]
+    route = trace["entry"].replace(":id", identifier)
+    base = "/api/v1/finance/refunds/" + identifier
+    seen = set()
+
+    def unique(value):
+        require(isinstance(value, str) and str(UUID(value)) == value and value not in seen, "stale refund reference")
+        seen.add(value)
+        return value
+
+    # Sales cannot read the impact. A finance principal from another tenant cannot
+    # read either representation, even with the correct ID. Reject any extra fields.
+    require(len(world["denials"]) == 3, "missing refund refusal")
+    for item, (status, path) in zip(world["denials"], [(403, base + "/impact"), (404, base), (404, base + "/impact")]):
+        tenant = item["tenant"]
+        other = status == 404
+        require((tenant != TENANT and str(UUID(tenant)) == tenant) if other else tenant == TENANT,
+                "wrong denial tenant")
+        expected = dict(tenant=tenant, method="GET", path=path, actor=FINANCE_OPERATOR if other else SALES_ACTOR,
+                        roles=["finance_operator" if other else "sales"], status=status, etag=None,
+                        correlation=unique(item["correlation"]),
+                        body=refund_problem(status, unique(item["body"]["correlation_id"])))
+        require(same(item, expected), "unexpected refund data or refusal")
+
+    originals = iter(world["http"])
+    last = datetime.fromisoformat(row["updated_at"])
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(last <= start < end and same(check["before"], check["after"])
+                and same(check["before"], trace["checks"][0]["before"])
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [4, 0, 0])
+                and isinstance(check["steps"], list) and len(check["steps"]) == len(REFUND_PHASES),
+                "wrong refund interval, requests or steps")
+        last = start
+        for step, phase in zip(check["steps"], REFUND_PHASES, strict=True):
+            original = next(originals, None)
+            http = step["http"]
+            cid = unique(http["correlation"])
+            require(original and original["correlation"] == cid and original["sha256"] == canonical(http),
+                    "missing or altered refund HTTP")
+            at = datetime.fromisoformat(original["at"])
+            require(last <= at < end + timedelta(milliseconds=1), "stale refund HTTP")
+            last = at
+            denied = phase == "denied"
+            body = refund_problem(403, unique(http["body"]["correlation_id"])) if denied else impact
+            request = dict(actor="sales" if denied else "finance-operator",
+                           actor_id=SALES_ACTOR if denied else FINANCE_OPERATOR, method="GET",
+                           path=base if denied else base + "/impact", status=403 if denied else 200,
+                           etag=None if denied else f'"{row["version"]}"', correlation=cid, body=body)
+            expected = dict(phase=phase, http=request, entry=route, actor_type="human",
+                            roles=["sales" if denied else "finance_operator"], view=refund_view(identifier, body))
+            if phase in ("initial", "reload"):
+                expected["navigation"] = "navigate" if phase == "initial" else "reload"
+            if phase == "lookup":
+                expected["keys"] = ["Tab", "Enter"]
+            require(same(step, expected), "wrong refund identity, request, version or display")
+        last = end
+    audit = dict(actor=FINANCE_OPERATOR, tenant=TENANT, action="m14.get_refund_impact",
+                 result="success", subject=identifier)
+    require(not list(originals) and same(world["audits"], [audit] * (3 * len(WIDTHS))),
+            "unexpected refund HTTP or read audits")
+    return None
+
+
+PROBES = {
+    SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
+    "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
+                   "catalog_source_read", catalog_evidence, same_revision=True, world=True),
+    "S03.1": Probe("matching.mjs", "matching", "/admin/?as=suitability-reviewer#/suitability/assessments/:id",
+                   "matching_evaluation_reasons", matching_evidence, same_revision=True, world=True),
+    "S09.1": Probe("member.mjs", "member", "/admin/?as=member-b#/entitlements",
+                   "member_workspace_read", member_evidence, same_revision=True, world=True),
+    "S20.1": Probe("audit.mjs", "audit", "/admin/?as=internal-auditor#/audit/evidence",
+                   "audit_population_lock", audit_evidence, same_revision=True, world=True),
+    "S21.4": Probe("analytics.mjs", "analytics", "/admin/?as=finance-operator#/crm/funnel",
+                   "analytics_cost_sources", analytics_evidence, same_revision=True),
+    "S14.2": Probe("service.mjs", "service", "/admin/?as=service-agent#/support",
+                   "service_case_read", service_evidence, same_revision=True, world=True),
+    "S19.1": Probe("people.mjs", "people", "/admin/?as=hr-supervisor#/admin/access",
+                   "people_qualification_read", people_evidence, same_revision=True, world=True),
+    "S16.2": Probe("refund.mjs", "refund", "/admin/?as=finance-operator#/finance/refunds/:id",
+                   "refund_unknown_read", refund_evidence, same_revision=True, world=True),
+    "S08.1": Probe("delivery.mjs", "delivery", "/admin/?as=service-agent#/publications/synthetic-id",
+                   "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
+}
 
 
 def report(folder, context, rows, selected, commands, problem=None):
     """Rebuild every row from the trusted catalog and the probe's raw observations."""
     require(selected and select(rows, selected) == selected, "invalid selection")
-    require(not context["negative"] or selected == [SCREEN], "negative requires S00.1 alone")
-    require(set(commands) <= set(COMMANDS) and all(type(c) is int for c in commands.values()),
+    validate_selection(context, selected)
+    active = probes(selected)
+    expected = (set(SETUP) | {p.command for p in active}) if active else set()
+    require(set(commands) <= expected and all(type(c) is int for c in commands.values()),
             "invalid command log")
-    if problem:
+    if problem is not None:
         require(isinstance(problem, str) and problem.strip(), "missing failure reason")
-    elif SCREEN in selected:
-        require(set(commands) == set(COMMANDS) and all(commands[k] == 0 for k in COMMANDS[:-1]),
+    elif active:
+        require(set(commands) == expected and all(commands[k] == 0 for k in SETUP),
                 "missing or failed command")
     else:
         require(not commands, "unexpected commands")
@@ -208,7 +1599,7 @@ def report(folder, context, rows, selected, commands, problem=None):
     cases = []
     identity = {k: context[k] for k in ("product_sha", "tool_sha", "run_id", "tenant_id")}
     for key, source in rows.items():
-        probe = key == SCREEN
+        probe = PROBES.get(key)
         state, reason, evidence = "NOT_RUN", "not selected", {}
         if key in selected:
             state, reason = "BLOCKED", "no registered browser test"
@@ -216,16 +1607,16 @@ def report(folder, context, rows, selected, commands, problem=None):
                 if problem:
                     reason = problem
                 else:
-                    state, reason, evidence = browser_evidence(folder, context, commands["browser"])
+                    state, reason, evidence = browser_evidence(folder, context, probe, commands[probe.command])
         cases.append(dict(case_id=key, source=source, **identity,
-                          test_id=TEST_ID if probe else None, entry=ENTRY if probe else None,
-                          scope="workbench_smoke" if probe else "unmapped",
+                          test_id=probe.test_id if probe else None, entry=probe.entry if probe else None,
+                          scope=probe.scope if probe else "unmapped",
                           executed=int(state in ("PASS", "FAIL")), skipped=0, result=state,
                           reason=reason, evidence=evidence))
 
     totals = {state: sum(row["result"] == state for row in cases)
               for state in ("PASS", "FAIL", "BLOCKED", "NOT_RUN")}
-    # The only registered probe covers a small part of S00.1. Never promote it to a screen pass.
+    # No registered probe grants a complete screen or acceptance pass.
     outcome = "FAIL" if totals["FAIL"] else "BLOCKED" if totals["BLOCKED"] else "PARTIAL"
     return dict(schema="UX5-UAT/1", binding=context, selected=selected, commands=commands, problem=problem,
                 cases=cases, totals=totals, coverage="PARTIAL", acceptance="NOT_RUN", result=outcome,
@@ -238,8 +1629,7 @@ def verify(folder, expected_digest, context, rows, selected):
     recorded = decode(raw)
     expected = report(folder, context, rows, selected, recorded["commands"], recorded["problem"])
     # A closed comparison also rejects missing/duplicate rows, extra keys, skips and bool-as-int.
-    require(json.dumps(expected, sort_keys=True, allow_nan=False) ==
-            json.dumps(recorded, sort_keys=True, allow_nan=False), "receipt differs from ledger or evidence")
+    require(same(expected, recorded), "receipt differs from ledger or evidence")
     return expected
 
 
@@ -260,7 +1650,8 @@ def arguments(offline=False):
     args = parser.parse_args()
     context, rows = binding(args.product_sha, args.tool_sha, args.run_id, args.channel, args.negative)
     selected = list(rows) if args.all else select(rows, args.case or [SCREEN])
-    require(not args.negative or selected == [SCREEN], "negative requires S00.1 alone")
+    context["selected"] = selected
+    validate_selection(context, selected)
     return args, context, rows, selected
 
 

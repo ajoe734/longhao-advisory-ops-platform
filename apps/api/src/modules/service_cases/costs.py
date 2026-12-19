@@ -10,6 +10,7 @@ from typing import Callable, Iterable, TypeVar
 from .domain import ConflictError, DependencyUnavailableError, NotFoundError, ServiceCase, canonical_hash, wire_time
 from .fulfillment import FulfillmentRecord
 from .ports import ActivityCost, FinanceCostPort, FinanceCosts, LaborRate
+from .repository import StoreState
 
 
 T = TypeVar("T")
@@ -215,21 +216,14 @@ def _calculate(case: ServiceCase, work: tuple[FulfillmentRecord, ...], facts: Fi
 
 
 class CostEvidence:
-    """Rebuild a prior read from immutable M13 work and the exact financial inputs.
+    """Read and validate cost evidence within one M13 repository transaction."""
 
-    This local index is scoped to the service instance. Reads are serialized by
-    the M13 repository transaction. No calculated amounts are posted or cached.
-    """
-
-    def __init__(self) -> None:
-        self._snapshots: dict[tuple[str, str, str], FinanceCosts] = {}
-        self._heads: dict[tuple[str, str, str], tuple[int, int, str]] = {}
-        self._finance_version: dict[str, int] = {}
-        self._membership: dict[tuple[str, str], tuple[int, set[str], bool]] = {}
+    def __init__(self, state: StoreState) -> None:
+        self._state = state
 
     def _remember(self, case: ServiceCase, revision: str, facts: FinanceCosts, items: list[dict]) -> None:
         tenant = case.tenant_id
-        if facts.version < self._finance_version.get(tenant, 0):
+        if facts.version < self._state.cost_finance_versions.get(tenant, 0):
             raise _conflict()
         # A revision can cover many cases. Pin both the response for a given
         # work set and the common source across otherwise independent lookups.
@@ -238,7 +232,7 @@ class CostEvidence:
         def check(kind: str, source: str, version: int, content: dict | None) -> None:
             key = (tenant, kind, source)
             digest = canonical_hash([facts.currency, content])
-            previous = self._heads.get(key)
+            previous = self._state.cost_source_heads.get(key)
             if previous:
                 last_snapshot, last_version, last_digest = previous
                 if (version < last_version or (version == last_version and digest != last_digest)
@@ -266,7 +260,7 @@ class CostEvidence:
         changes = {}
         for key, activities in memberships.items():
             complete = key in requested and facts.complete is True
-            prior = self._membership.get((tenant, key))
+            prior = self._state.cost_memberships.get((tenant, key))
             if prior and prior[0] == facts.version:
                 _, known, was_complete = prior
                 if (complete and known - activities) or (was_complete and activities - known):
@@ -275,18 +269,18 @@ class CostEvidence:
                 complete = complete or was_complete
             changes[tenant, key] = (facts.version, activities, complete)
 
-        self._heads.update(pending)
-        self._membership.update(changes)
-        self._finance_version[tenant] = facts.version
-        self._snapshots[tenant, case.id, revision] = facts
+        self._state.cost_source_heads.update(pending)
+        self._state.cost_memberships.update(changes)
+        self._state.cost_finance_versions[tenant] = facts.version
+        self._state.cost_snapshots[tenant, case.id, revision] = facts
 
     def query(self, case: ServiceCase, rows: list[FulfillmentRecord], port: FinanceCostPort | None,
-              lookup: Callable[[str], FulfillmentRecord | None], revision: str | None) -> dict:
+              revision: str | None) -> dict:
         work = _unique(rows, lambda row: row.id)
         if revision is not None:
             if not isinstance(revision, str) or not re.fullmatch("[0-9a-f]{64}", revision):
                 raise NotFoundError("cost revision was not found")
-            facts = self._snapshots.get((case.tenant_id, case.id, revision))
+            facts = self._state.cost_snapshots.get((case.tenant_id, case.id, revision))
             if facts is None:
                 raise NotFoundError("cost revision was not found")
             wanted = {ref.fulfillment_id for ref in facts.targets}
@@ -301,7 +295,7 @@ class CostEvidence:
                 raise _conflict()
         if revision is None:
             facts = _read(port, case.tenant_id, work)
-        result = _calculate(case, work, facts, lookup)
+        result = _calculate(case, work, facts, lambda key: self._state.fulfillments.get((case.tenant_id, key)))
         if facts is None:
             return {**result, "revision": None}
         digest = canonical_hash([asdict(facts), result])

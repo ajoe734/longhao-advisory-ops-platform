@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import datetime
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from longhao_platform.bus import HandlerSpec
 from longhao_platform.types import Command, HandlerResult, PendingEvent, PlatformError, Principal, utc_now
@@ -133,10 +133,11 @@ class AuditService:
             raise PlatformError(409, "AUDIT_SCOPE_APPROVAL_REQUIRED")
         return self.evidence.page(actor, record, cursor, limit, correlation)
 
-    def read_evidence(self, actor: Principal, plan_id: UUID, sample_id: UUID) -> dict:
+    def read_evidence(self, actor: Principal, plan_id: UUID, sample_id: UUID, correlation: str | None = None) -> dict:
         record = self._record(actor, plan_id)
         _plan_visibility(record, actor)
         sample = _item(record["samples"], str(sample_id), "AUDIT_SAMPLE_NOT_FOUND")
+        self.evidence.require_source_access(actor, record, sample["snapshot"], correlation or str(uuid4()))
         return {**sample["snapshot"], "source_sha256": sample["source_sha256"], "captured_at": sample["captured_at"]}
 
     def _view(self, record: dict, actor: Principal) -> dict:

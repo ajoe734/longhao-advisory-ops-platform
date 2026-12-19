@@ -169,7 +169,6 @@ class ServiceCaseService:
         self.qualifications = qualifications
         self.service_evidence = service_evidence
         self.finance_costs = finance_costs
-        self._cost_evidence = CostEvidence()
         self.refund_outcomes = refund_outcomes
         self.technical_results = technical_results
         self.contact_evidence = contact_evidence
@@ -563,9 +562,7 @@ class ServiceCaseService:
 
         def query(state: StoreState) -> ServiceResponse:
             case, rows = self._fulfillment_rows(state, context, case_id, self._clock())
-            data = self._cost_evidence.query(
-                case, rows, self.finance_costs, lambda key: state.fulfillments.get((context.tenant_id, key)), revision,
-            )
+            data = CostEvidence(state).query(case, rows, self.finance_costs, revision)
             self._audit(state, context, "get_service_costs", "service_case", case.id, case.version, correlation_id, "succeeded")
             return ServiceResponse(data)
 

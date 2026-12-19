@@ -55,6 +55,15 @@ export function FindingHistory({ finding }: { finding: Finding }) {
   </>;
 }
 
+// Compare the returned metadata with the locked sample. The digest is supplied by the server.
+function matchesSample(sample: Sample, snapshot: Snapshot) {
+  return snapshot?.id === sample.source.id
+    && snapshot.aggregate_type === sample.source.aggregate_type
+    && snapshot.aggregate_id === sample.source.aggregate_id
+    && snapshot.source_sha256 === sample.source_sha256
+    && snapshot.captured_at === sample.captured_at;
+}
+
 function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sample: Sample }) {
   const [{ snapshot, loading, error }, setRead] = useState<{ snapshot?: Snapshot; loading?: boolean; error?: string }>({});
   const request = useRef<AbortController | null>(null);
@@ -68,7 +77,10 @@ function SampleEvidence({ api, base, sample }: { api: AuditApi; base: string; sa
     setRead({ loading: true });
     try {
       const data = await api.get<Snapshot>(`${base}/samples/${sample.id}/evidence`, controller.signal);
-      if (!controller.signal.aborted) setRead({ snapshot: data });
+      if (controller.signal.aborted) return;
+      setRead(matchesSample(sample, data)
+        ? { snapshot: data }
+        : { error: "原始證據與鎖定樣本不符，無法顯示。請按「唯讀查看原始證據」重新查詢。" });
     } catch (failure) {
       if (!controller.signal.aborted) {
         setRead({ error: failure instanceof Error && failure.message ? failure.message : "證據暫時無法載入。" });
@@ -127,7 +139,7 @@ export function PlanDetail({ api, plan, owners, onSave }: { api: AuditApi; plan:
     <h4>證據索引與工時</h4>
     {!plan.samples.length && <p>尚未選樣。</p>}
     {plan.samples.map((row) => <SampleEvidence api={api} base={base} sample={row}
-      key={`${row.id}:${row.source.id}:${row.source_sha256}`} />)}
+      key={[row.id, row.source.id, row.source.aggregate_type, row.source.aggregate_id, row.source_sha256, row.captured_at].join(":")} />)}
     {plan.evidence_pack && <dl>
       <dt>取證工時／範圍提出至證據可查耗時</dt>
       <dd>{plan.evidence_pack.collection_minutes} 分鐘／{plan.evidence_pack.elapsed_seconds} 秒</dd>

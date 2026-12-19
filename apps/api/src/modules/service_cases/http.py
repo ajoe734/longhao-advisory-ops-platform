@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 import inspect
 import json
 from time import perf_counter
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 
 from .domain import ActorContext, DomainError, UnauthorizedError, ValidationError, new_id, wire_time
 from .service import ServiceCaseService, ServiceResponse
@@ -19,6 +20,40 @@ class ApiResponse:
     headers: dict[str, str] = field(default_factory=dict)
 
 
+class _InvalidJSON(DomainError):
+    status = 400
+    code = "invalid_json"
+
+
+def _reject_constant(_value: str) -> NoReturn:
+    # Python's decoder accepts NaN and +/-Infinity outside the JSON grammar.
+    raise ValueError("invalid JSON constant")
+
+
+def _decode_json(raw_body: bytes) -> object:
+    try:
+        return json.loads(raw_body, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise _InvalidJSON("request body must be valid JSON") from exc
+
+
+def _request_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    # Starlette Headers.items() preserves every field, including identical repeats.
+    fields: dict[str, str] = {}
+    keys: list[str] = []
+    for name, value in headers.items():
+        name = name.lower()
+        if name == "idempotency-key":
+            keys.append(value)
+        else:
+            fields.setdefault(name, value)
+    # No unique key: use the existing missing-key path. Both command and webhook
+    # validators reject it in their original order, before any receipt lookup.
+    fields["idempotency-key"] = keys[0] if len(keys) == 1 else ""
+    return fields
+
+
+_UNSET = object()
 _IDEMPOTENT_OPERATIONS = {
     "create_service_case",
     "record_service_fulfillment",
@@ -46,23 +81,32 @@ class M13Controller:
         operation_id: str,
         context: ActorContext | None,
         *,
-        body: dict[str, Any] | None = None,
+        body: object = _UNSET,
         path: dict[str, str] | None = None,
         query: dict[str, Any] | None = None,
-        headers: dict[str, str] | None = None,
+        headers: Mapping[str, str] | None = None,
         raw_body: bytes = b"",
     ) -> ApiResponse:
-        body = body or {}
         path = path or {}
         query = query or {}
-        headers = {key.lower(): value for key, value in (headers or {}).items()}
+        headers = _request_headers(headers or {})
         correlation_id = headers.get("x-correlation-id") or new_id()
+        response_headers = {"X-Correlation-Id": correlation_id}
+        if operation_id == "get_service_costs":
+            response_headers["Cache-Control"] = "private, no-store"
         started = perf_counter()
         try:
             if context is None:
                 raise UnauthorizedError("no authenticated principal was supplied")
+            # The router supplies the original bytes. Direct callers can supply
+            # a decoded object, including {}, but explicit null is never omission.
+            if operation_id not in _JSON_OPERATIONS:
+                body = {}
+            elif body is _UNSET:
+                body = _decode_json(raw_body)
+            if not isinstance(body, dict):
+                raise ValidationError("request body must be an object")
             response = self._dispatch(operation_id, context, body, path, query, headers, correlation_id, raw_body)
-            response_headers = {"X-Correlation-Id": correlation_id}
             if response.etag:
                 response_headers["ETag"] = response.etag
             if operation_id == "get_service_case":
@@ -95,7 +139,7 @@ class M13Controller:
                 "current_version": exc.current_version,
             }
             result = ApiResponse(
-                exc.status, problem, {"X-Correlation-Id": correlation_id, "Content-Type": "application/problem+json"},
+                exc.status, problem, {**response_headers, "Content-Type": "application/problem+json"},
             )
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
@@ -113,7 +157,12 @@ class M13Controller:
         correlation_id: str,
         raw_body: bytes = b"",
     ) -> ServiceResponse:
-        key = headers.get("idempotency-key", "")
+        # Module-only read. The evidence revision is independent of the case ETag.
+        if operation_id == "get_service_costs":
+            return self.service.get_service_costs(
+                context, path.get("case_id", ""), revision=query.get("revision"), correlation_id=correlation_id,
+            )
+        key = headers["idempotency-key"]
         version = self._if_match(headers.get("if-match"))
         if operation_id == "create_service_case":
             return self.service.create_service_case(context, body, idempotency_key=key, correlation_id=correlation_id)
@@ -239,6 +288,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/webhooks/service-response-receipts", "receive_service_response_receipt"),
     ("POST", "/service-response-drafts/{draft_id}/approval", "approve_service_response_draft"),
 )
+_JSON_OPERATIONS = frozenset(operation for method, _, operation in ROUTES if method == "POST")
 
 
 def create_fastapi_router(
@@ -265,20 +315,20 @@ def create_fastapi_router(
 
     def endpoint_for(operation_id: str, method: str) -> Callable[..., Any]:
         async def endpoint(request: Request) -> JSONResponse:
-            context = context_resolver(request)
+            # The platform resolver converts headers to a single-value mapping.
+            # Give it lowercase ASGI names for lookup and keep command keys on
+            # the original request, which also owns the webhook body stream.
+            auth_headers = [
+                (name.lower(), value) for name, value in request.headers.raw
+                if name.lower() != b"idempotency-key"
+            ]
+            context = context_resolver(Request({**request.scope, "headers": auth_headers}))
             if inspect.isawaitable(context):
                 context = await context
-            raw_body = b""
-            request_body: dict[str, Any] = {}
-            if method not in {"GET", "HEAD"}:
-                try:
-                    raw_body = await request.body()
-                    request_body = json.loads(raw_body) if raw_body else {}
-                except Exception:  # FastAPI/Starlette raises different decode errors by version.
-                    request_body = {}
+            raw_body = await request.body() if context is not None and method == "POST" else b""
             result = controller.handle(
-                operation_id, context, body=request_body, path=dict(request.path_params),
-                query=dict(request.query_params), headers=dict(request.headers), raw_body=raw_body,
+                operation_id, context, path=dict(request.path_params),
+                query=dict(request.query_params), headers=request.headers, raw_body=raw_body,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 

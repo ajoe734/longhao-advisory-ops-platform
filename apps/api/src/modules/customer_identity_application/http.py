@@ -13,6 +13,8 @@ from .telemetry import M01Telemetry
 
 
 _IF_MATCH_RE = re.compile(r'^"[1-9][0-9]*"$')
+_REGISTRATION_LIST = "list_legendflow_registrations"
+_REGISTRATION_QUERY = {"state", "customer_id", "has_open_correction", "cursor", "limit"}
 
 
 @dataclass(frozen=True)
@@ -91,7 +93,8 @@ class M01Controller:
             )
             self.telemetry.observe_request(operation_id, exc.code, perf_counter() - started)
             if exc.status == 503:
-                self.telemetry.dependency_failure("identity_provider")
+                dependency = "registration_source" if operation_id == _REGISTRATION_LIST else "identity_provider"
+                self.telemetry.dependency_failure(dependency)
             return result
 
     def _dispatch(
@@ -104,6 +107,9 @@ class M01Controller:
         headers: dict[str, str],
         correlation_id: str,
     ) -> ServiceResponse:
+        # Proposed read only. Keep it out of ROUTES until the contract is approved.
+        if operation_id == _REGISTRATION_LIST:
+            return self._list_registrations(context, query, correlation_id)
         key = headers.get("idempotency-key", "")
         version = self._if_match(headers.get("if-match"))
         if operation_id == "create_customer":
@@ -171,6 +177,38 @@ class M01Controller:
                 context, path["registration_id"], body, expected_version=version, idempotency_key=key, correlation_id=correlation_id,
             )
         raise ValidationError("unknown operation_id", code="operation_not_found")
+
+    def _list_registrations(
+        self, context: ActorContext, query: dict[str, Any], correlation_id: str,
+    ) -> ServiceResponse:
+        if query.keys() - _REGISTRATION_QUERY:
+            raise ValidationError("unsupported registration query parameter", field_name="query")
+        for name, value in query.items():
+            if not isinstance(value, str):
+                raise ValidationError("expected a single query string value", field_name=name)
+
+        customer_id = query.get("customer_id")
+        if customer_id is not None and not re.fullmatch(
+            r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}", customer_id,
+        ):
+            raise ValidationError("customer_id must be a UUID", field_name="customer_id")
+        correction = query.get("has_open_correction")
+        if correction not in (None, "true", "false"):
+            raise ValidationError("expected true or false", field_name="has_open_correction")
+        limit = query.get("limit", "50")
+        if not re.fullmatch(r"[1-9][0-9]{0,2}", limit):
+            raise ValidationError("expected a positive decimal page size", field_name="limit")
+
+        # M01 owns authorization, state values, page bounds and signed cursor validation.
+        return self.service.list_legendflow_registrations(
+            context,
+            state_filter=query.get("state"),
+            customer_id=customer_id,
+            has_open_correction=None if correction is None else correction == "true",
+            cursor=query.get("cursor"),
+            limit=int(limit),
+            correlation_id=correlation_id,
+        )
 
     @staticmethod
     def _if_match(value: str | None) -> int | None:
@@ -257,12 +295,19 @@ def create_fastapi_router(
                     request_body = await request.json()
                 except Exception:  # FastAPI/Starlette raises different decode errors by version.
                     request_body = {}
+            query: dict[str, Any] = dict(request.query_params)
+            if operation_id == _REGISTRATION_LIST:
+                # A plain dict would silently accept the last occurrence of a filter.
+                for name in _REGISTRATION_QUERY & query.keys():
+                    values = request.query_params.getlist(name)
+                    if len(values) > 1:
+                        query[name] = values
             result = controller.handle(
                 operation_id,
                 context,
                 body=request_body,
                 path=dict(request.path_params),
-                query=dict(request.query_params),
+                query=query,
                 headers=dict(request.headers),
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)

@@ -89,6 +89,7 @@ jobs:
           trap 'echo "$?" > "$RUNNER_TEMP/ux5/install.exit"' EXIT
           python3 -m pip install -r requirements-dev.txt -e apps/api
       - name: Provide Traditional Chinese glyphs for Chrome screenshots
+        id: fonts
         run: |
           set -euo pipefail
           trap 'echo "$?" > "$RUNNER_TEMP/ux5/fonts.exit"' EXIT
@@ -104,6 +105,121 @@ jobs:
           python3 tests/e2e/ux5_uat/test_runner.py "$out/pair" \
             --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA" --channel chrome \
             --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" | tee "$out/pair.log"
+      - name: Run and verify the S20.1 Chrome population and sample lock probe
+        id: audit
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/audit.exit"' EXIT
+          args=("$out/audit" --case S20.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-audit")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/audit.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/audit.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S21.4 Chrome cost and source drill-down probe
+        id: analytics
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/analytics.exit"' EXIT
+          args=("$out/analytics" --case S21.4 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-analytics")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/analytics.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/analytics.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S03.1 Chrome matching and reviewer isolation probe
+        id: matching
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/matching.exit"' EXIT
+          args=("$out/matching" --case S03.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-matching")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/matching.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/matching.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S09.1 Chrome member workspace and account isolation probe
+        id: member
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/member.exit"' EXIT
+          args=("$out/member" --case S09.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-member")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/member.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/member.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S02.1 Chrome catalog source and access probe
+        id: catalog
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/catalog.exit"' EXIT
+          args=("$out/catalog" --case S02.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-catalog")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/catalog.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/catalog.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S14.2 Chrome service case history and access probe
+        id: service
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/service.exit"' EXIT
+          args=("$out/service" --case S14.2 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-service")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/service.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/service.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S19.1 Chrome staff qualifications and access probe
+        id: people
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/people.exit"' EXIT
+          args=("$out/people" --case S19.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-people")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/people.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/people.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S08.1 Chrome publication and member receipt probe
+        id: delivery
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/delivery.exit"' EXIT
+          args=("$out/delivery" --case S08.1 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-delivery")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/delivery.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/delivery.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Run and verify the S16.2 Chrome unknown refund and read-only reload probe
+        id: refund
+        if: ${{ !cancelled() && steps.fonts.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/ux5"
+          trap 'echo "$?" > "$out/refund.exit"' EXIT
+          args=("$out/refund" --case S16.2 --channel chrome --product-sha "$UX5_SHA" --tool-sha "$UX5_SHA"
+                --run-id "ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-refund")
+          python3 tests/e2e/ux5_uat/run.py "${args[@]}" | tee "$out/refund.log"
+          sha=$(awk '/receipt SHA256/ {print $NF}' "$out/refund.log")
+          python3 tests/e2e/ux5_uat/receipt.py "${args[@]}" --receipt-sha256 "$sha"
+      - name: Install admin dependencies for mounted App and DOM checks
+        id: admin
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          trap 'echo "$?" > "$RUNNER_TEMP/ux5/admin.exit"' EXIT
+          npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund
       - name: Check UX5 runner and receipts offline
         id: offline
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
@@ -119,7 +235,6 @@ jobs:
         run: |
           set -euo pipefail
           trap 'echo "$?" > "$RUNNER_TEMP/ux5/dom.exit"' EXIT
-          npm install --prefix apps/admin --ignore-scripts --no-audit --no-fund
           npm run build --prefix apps/admin
           node --test --test-concurrency=2 --test-reporter=tap \
             apps/admin/tests/*.test.mjs apps/admin/tests/workbench-return-focus.mjs \
@@ -143,6 +258,50 @@ jobs:
             ${{ runner.temp }}/ux5/pair/*/browser.json
             ${{ runner.temp }}/ux5/pair/*/work-*.png
             ${{ runner.temp }}/ux5/pair/*/effects-*.json
+            ${{ runner.temp }}/ux5/audit.log
+            ${{ runner.temp }}/ux5/audit/receipt.json
+            ${{ runner.temp }}/ux5/audit/audit.json
+            ${{ runner.temp }}/ux5/audit/audit-world.json
+            ${{ runner.temp }}/ux5/audit/audit-*.png
+            ${{ runner.temp }}/ux5/analytics.log
+            ${{ runner.temp }}/ux5/analytics/receipt.json
+            ${{ runner.temp }}/ux5/analytics/analytics.json
+            ${{ runner.temp }}/ux5/analytics/analytics-*.png
+            ${{ runner.temp }}/ux5/matching.log
+            ${{ runner.temp }}/ux5/matching/receipt.json
+            ${{ runner.temp }}/ux5/matching/matching.json
+            ${{ runner.temp }}/ux5/matching/matching-world.json
+            ${{ runner.temp }}/ux5/matching/matching-*.png
+            ${{ runner.temp }}/ux5/member.log
+            ${{ runner.temp }}/ux5/member/receipt.json
+            ${{ runner.temp }}/ux5/member/member.json
+            ${{ runner.temp }}/ux5/member/member-world.json
+            ${{ runner.temp }}/ux5/member/member-*.png
+            ${{ runner.temp }}/ux5/catalog.log
+            ${{ runner.temp }}/ux5/catalog/receipt.json
+            ${{ runner.temp }}/ux5/catalog/catalog.json
+            ${{ runner.temp }}/ux5/catalog/catalog-world.json
+            ${{ runner.temp }}/ux5/catalog/catalog-*.png
+            ${{ runner.temp }}/ux5/service.log
+            ${{ runner.temp }}/ux5/service/receipt.json
+            ${{ runner.temp }}/ux5/service/service.json
+            ${{ runner.temp }}/ux5/service/service-world.json
+            ${{ runner.temp }}/ux5/service/service-*.png
+            ${{ runner.temp }}/ux5/people.log
+            ${{ runner.temp }}/ux5/people/receipt.json
+            ${{ runner.temp }}/ux5/people/people.json
+            ${{ runner.temp }}/ux5/people/people-world.json
+            ${{ runner.temp }}/ux5/people/people-*.png
+            ${{ runner.temp }}/ux5/delivery.log
+            ${{ runner.temp }}/ux5/delivery/receipt.json
+            ${{ runner.temp }}/ux5/delivery/delivery.json
+            ${{ runner.temp }}/ux5/delivery/delivery-world.json
+            ${{ runner.temp }}/ux5/delivery/delivery-*.png
+            ${{ runner.temp }}/ux5/refund.log
+            ${{ runner.temp }}/ux5/refund/receipt.json
+            ${{ runner.temp }}/ux5/refund/refund.json
+            ${{ runner.temp }}/ux5/refund/refund-world.json
+            ${{ runner.temp }}/ux5/refund/refund-*.png
   database-runtime-and-isolation:
     runs-on: ubuntu-latest
     services:
