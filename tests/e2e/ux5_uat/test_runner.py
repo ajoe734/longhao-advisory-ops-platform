@@ -1,4 +1,5 @@
 """Socket-free checks of the real fixture, capture failure paths and browser assertion."""
+from importlib import import_module
 import json
 import os
 import socket
@@ -76,20 +77,23 @@ def test_isolated_environment(monkeypatch):
     assert "LONGHAO_TEST_DATABASE_URL" not in env and "NODE_OPTIONS" not in env
 
 
-def test_missing_node_is_blocked(tmp_path, monkeypatch):
+@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2"])
+def test_missing_node_is_blocked(tmp_path, monkeypatch, screen):
     monkeypatch.setattr(run.shutil, "which", lambda _: None)
     rows = receipt.ledger(receipt.sources())
-    context = dict(product_sha="a" * 40, tool_sha="b" * 40, run_id="fixture", tenant_id=receipt.TENANT,
+    context = dict(product_sha="a" * 40, tool_sha="a" * 40, run_id="fixture", tenant_id=receipt.TENANT,
                    negative=False, channel="chrome")
     output = tmp_path / "blocked"
-    assert run.collect(output, context, rows, ["S00.1"]) == 2
+    assert run.collect(output, context, rows, [screen]) == 2
     recorded = json.loads((output / "receipt.json").read_bytes())
     assert recorded["exit_code"] == 2 and recorded["result"] == "BLOCKED"
     assert recorded["problem"] == "Node and npm required"
     assert recorded["totals"]["PASS"] == 0
-    assert all(not case["executed"] for case in recorded["cases"])
+    assert all(not case["executed"] and not case["evidence"] for case in recorded["cases"])
+    assert [r["case_id"] for r in recorded["cases"] if r["result"] == "BLOCKED"] == [screen]
+    assert recorded["acceptance"] == "NOT_RUN" and list(output.iterdir()) == [output / "receipt.json"]
     with pytest.raises(FileExistsError):
-        run.collect(output, context, rows, ["S00.1"])
+        run.collect(output, context, rows, [screen])
 
 
 def test_unmapped_cli_roundtrip(tmp_path):
@@ -160,7 +164,10 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     repo.mkdir()
     output.mkdir()
     observed = []
-    names = {"audit", "matching"}
+    active = list(receipt.PROBES.values())
+    names = {p.command for p in active if p.world}
+    assert {"people", "delivery", "refund"} <= names and "analytics" not in names
+    assert active[-1].command == "delivery"
 
     @contextmanager
     def fixture(root, env, commands):
@@ -173,18 +180,108 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
         commands["fixture"] = 0
 
     def dispatch(args, **kwargs):
-        probe = receipt.probes(context["selected"])[len(observed)]
+        probe = active[len(observed)]
         assert args == ["node", receipt.HERE / probe.script, "offline", output]
         assert receipt.decode(kwargs["input"]) == dict(binding=context, entry=probe.entry, widths=receipt.WIDTHS)
         observed.append(probe.command)
-        return subprocess.CompletedProcess(args, int(probe.command == "matching"))
+        return subprocess.CompletedProcess(args, int(probe.command in failures))
 
     monkeypatch.setattr(run, "prepare", lambda *args: None)
     monkeypatch.setattr(run, "fixture", fixture)
     monkeypatch.setattr(subprocess, "run", dispatch)
+    failures = {"matching", "service", "people", "delivery", "refund"}
     commands = {}
     run.capture(repo, output, context, commands)
-    assert observed == ["browser", "matching", "audit", "analytics"]
-    assert commands == {"fixture": 0, "browser": 0, "matching": 1, "audit": 0, "analytics": 0}
+    assert observed == [p.command for p in active]
+    assert len(set(observed)) == len(active)
+    assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, **dict.fromkeys(failures, 1)}
     for name in names:
         assert (output / f"{name}-world.json").read_text() == name
+
+
+def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
+    """Replay every probe's HTTP checks in one workbench. UI/PNG samples only test the format."""
+    from fastapi.testclient import TestClient
+    from test_receipt import sample, validate, write_json
+
+    head = receipt.git("rev-parse", "HEAD").decode().strip()
+    monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--all", "--product-sha", head,
+                                     "--tool-sha", head, "--run-id", "combined"])
+    _, context, rows, selected = receipt.arguments()
+    active = receipt.probes(selected)
+    assert selected == list(rows) and active == list(receipt.PROBES.values())
+    directory = tmp_path / "product"
+    directory.mkdir()
+    for probe in active:
+        if probe.world:
+            write_json(directory / f"{probe.command}-binding.json", context)
+    monkeypatch.chdir(receipt.ROOT)
+    monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
+    monkeypatch.syspath_prepend(str(receipt.ROOT))
+    with patch.dict(os.environ, run.environment(), clear=True), \
+            patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
+        app, worlds = run.build_worlds(directory)
+        with TestClient(app) as client:
+            actors = {row["key"]: row for row in client.get("/internal/platform/dev-identities").json()["items"]}
+            cases = client.get("/api/v1/work-items", headers={
+                "Authorization": actors["service-agent"]["authorization"],
+            }).json()["items"]
+            assert sum(row["status"] == "completed" and row["title"].startswith("合成瀏覽器驗收案件 ")
+                       for row in cases) == 12
+            traces = {}
+            for probe in active:
+                if probe.command == "browser":
+                    continue  # Workbench HTTP assertion above, sample() writes its format examples.
+                name = probe.command
+                module = import_module(f"test_{name}")
+                world = worlds.get(name)
+                checks = []
+                for width in receipt.WIDTHS:
+                    if name == "audit":
+                        result = module.exercise(client, world, f"合成抽樣 combined {width}")
+                        check = module.format_check(width, *result)
+                    elif name == "matching":
+                        check = module.exercise(client, world, width)
+                    else:
+                        check = module.exercise(client, actors, world, width)
+                    checks.append(check)
+                traces[name] = dict(binding=context, entry=probe.entry, platform="linux", os_version="offline",
+                                    headed=False, checks=checks, result="PASS")
+
+    _, _, codes = sample(tmp_path)
+    for path in tmp_path.glob("*.json"):
+        write_json(path, dict(receipt.decode(path.read_bytes()), binding=context))
+    originals = {name: world.evidence(context) for name, world in worlds.items()}
+    for name, trace in traces.items():
+        extra = [originals[name]] if name in originals else []
+        import_module(f"test_{name}").artifacts(tmp_path, trace, *extra)
+    codes.update({p.command: 0 for p in active})
+    report = receipt.report(tmp_path, context, rows, selected, codes)
+    assert {r["case_id"] for r in report["cases"] if r["result"] == "PASS"} == receipt.PROBES.keys()
+    assert report["totals"] == dict(PASS=len(active), BLOCKED=len(rows) - len(active), FAIL=0, NOT_RUN=0)
+    assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+    checked = validate(tmp_path, context, rows, selected, report)
+    assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
+    # A real assertion failure must outrank the unmapped rows even with --all.
+    for name in ("service", "people", "refund", "delivery"):
+        failed = json.loads(json.dumps(traces[name]))
+        failed["result"] = "FAIL"
+        failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
+        write_json(tmp_path / f"{name}.json", failed)
+        failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
+        assert failure["totals"]["FAIL"] == 1 and failure["totals"]["PASS"] == len(active) - 1
+        assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
+        write_json(tmp_path / f"{name}.json", traces[name])
+    for command in codes:
+        incomplete = dict(codes)
+        del incomplete[command]
+        with pytest.raises(ValueError, match="missing or failed command"):
+            validate(tmp_path, context, rows, selected, dict(report, commands=incomplete))
+    for change in (dict(run_id="other"), dict(product_sha="0" * 40), dict(tool_sha="0" * 40)):
+        write_json(tmp_path / "matching-world.json", dict(originals["matching"], binding=dict(context, **change)))
+        with pytest.raises(ValueError, match="mixed matching world"):
+            validate(tmp_path, context, rows, selected, report)
+    write_json(tmp_path / "matching-world.json", originals["matching"])
+    write_json(tmp_path / "analytics.json", dict(traces["analytics"], binding=dict(context, selected=["S21.4"])))
+    with pytest.raises(ValueError, match="mixed browser run"):
+        receipt.report(tmp_path, context, rows, selected, codes)

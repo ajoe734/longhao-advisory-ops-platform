@@ -1,7 +1,7 @@
 """UC-13-B internal fixed-fee forecasts. No customer data or command ports."""
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from decimal import Context, Decimal, Inexact, localcontext
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, Inexact, localcontext
 import re
 from typing import Literal, get_args
 
@@ -9,6 +9,10 @@ from typing import Literal, get_args
 CostKind = Literal["on_renewal", "already_weighted", "contact", "shared_fixed", "other_unconditional"]
 Source = Literal["verified_customer", "self_reported", "pool", "model", "unknown"]
 Purpose = Literal["commercial_assessment", "other", "unknown"]
+
+# Bound extra zero padding from compact exponents such as 1E-1000000000.
+# The coefficient is already present in memory and gets its full precision.
+_MAX_IMPLICIT_ZEROS = 1_000_000
 
 
 def _require_label(name: str, value: str) -> None:
@@ -141,6 +145,15 @@ def _forecast(scenario: Scenario) -> Forecast:
     return Forecast(scenario, q * (fee - conditional) - outside_q, ())
 
 
+def _probability_places(q: Decimal | None) -> int:
+    if q is None or q.is_zero():
+        return 0
+    # For 0 < q < 1, fractional places are leading zeros plus coefficient
+    # digits. For q == 1 this conservatively includes the units digit.
+    leading_zeros = max(0, -q.adjusted() - 1)
+    return min(leading_zeros, _MAX_IMPLICIT_ZEROS) + len(q.as_tuple().digits)
+
+
 def assess(*, original: Scenario, proposal: Scenario, evidence: Evidence, policy_version: str) -> Assessment:
     """Compare fixed service terms only. Versions convey no approval authority."""
     if not isinstance(original, Scenario) or not isinstance(proposal, Scenario) or not isinstance(evidence, Evidence):
@@ -151,12 +164,20 @@ def assess(*, original: Scenario, proposal: Scenario, evidence: Evidence, policy
         raise ValueError("currency mismatch")
     _require_label("policy version", policy_version)
 
-    # Never round forecasts or let the caller's settlement precision change a comparison.
-    with localcontext(Context(prec=50)) as context:
+    # Each fee or cost is Money(14+6 digits), with weight at most one.
+    # Allow carries from every term on both sides and align the finer scale.
+    terms = 2 + len(original.costs) + len(proposal.costs)
+    places = max(_probability_places(original.retention_probability),
+                 _probability_places(proposal.retention_probability))
+    precision = 14 + 6 + len(str(terms)) + places
+    with localcontext(Context(prec=precision, Emin=MIN_EMIN, Emax=MAX_EMAX)) as context:
         context.traps[Inexact] = True
-        baseline, offer = _forecast(original), _forecast(proposal)
-        delta = None
-        if baseline.expected_contribution is not None and offer.expected_contribution is not None:
-            delta = offer.expected_contribution - baseline.expected_contribution
+        try:
+            baseline, offer = _forecast(original), _forecast(proposal)
+            delta = None
+            if baseline.expected_contribution is not None and offer.expected_contribution is not None:
+                delta = offer.expected_contribution - baseline.expected_contribution
+        except Inexact as exc:
+            raise ValueError("exact assessment exceeds decimal expansion budget") from exc
     return Assessment(original=baseline, proposal=offer, delta=delta,
                       evidence=evidence, policy_version=policy_version)

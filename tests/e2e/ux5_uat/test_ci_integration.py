@@ -1,4 +1,5 @@
 """Exercise ci.yml's actual UX5 commands offline, without starting any listener."""
+from importlib import import_module
 import os
 import shutil
 import subprocess
@@ -39,8 +40,10 @@ def test_one_candidate_job_without_path_routing():
     for name, screen in BROWSER_STEPS.items():
         assert STEPS[name]["if"] == "${{ !cancelled() && steps.fonts.outcome == 'success' }}"
         assert list(STEPS).index("fonts") < list(STEPS).index("pair") < list(STEPS).index(name)
+        assert commands.count(f"--case {screen} --channel chrome") == 1
         assert f"--case {screen} --channel chrome" in STEPS[name]["run"]
-    for step in ("offline", "dom"):
+    assert list(STEPS).index("admin") < list(STEPS).index("offline") < list(STEPS).index("dom")
+    for step in ("admin", "offline", "dom"):
         assert STEPS[step]["if"] == "${{ !cancelled() && steps.dependencies.outcome == 'success' }}"
 
 
@@ -204,6 +207,8 @@ def test_offline_commands_propagate_failures_and_reject_skips(tmp_path, outcome)
     npm = tmp_path / "npm"
     npm.write_text('#!/bin/sh\necho "$*" >> "$RUNNER_TEMP/npm.txt"\n')
     npm.chmod(0o755)
+    install = shell("admin", root, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    assert install.returncode == int((out / "admin.exit").read_text()) == 0
     paths = ["apps/admin/tests/" + name for name in (
         "foundation.test.mjs", "member-portfolio-client.test.mjs", "aml-status-export.test.mjs",
         "workbench-return-focus.mjs", "recovery-return-focus.mjs", "research-revision-validation.mjs",
@@ -239,13 +244,11 @@ case "$1" in
   */run.py)
     mkdir "$2"
     touch "$2/receipt.json"
-    if [[ "$4" == "S03.1" ]]; then
-      touch "$2"/{matching.json,matching-world.json} "$2"/matching-{result,reasons,reload,denied,failure}-{1280,1440,1600}.png
-    elif [[ "$4" == "S20.1" ]]; then
-      touch "$2"/{audit.json,audit-world.json,audit-gap-1280.png,audit-locked-1600.png,audit-failure-1440.png}
-    else
-      touch "$2"/analytics.json "$2"/analytics-{gap,summary,drill,restricted,denied,failure}-{1280,1440,1600}.png
-    fi
+    touch "$2/$PROBE.json"
+    if [[ "$WORLD" == 1 ]]; then touch "$2/$PROBE-world.json"; fi
+    for state in $STATES failure; do
+      touch "$2/$PROBE-$state-"{1280,1440,1600}.png
+    done
     echo "receipt SHA256 $PIN"
     exit "$RUNNER_CODE"
     ;;
@@ -257,7 +260,10 @@ case "$1" in
 esac
 """)
     python.chmod(0o755)
-    result = shell(step, tmp_path, tmp_path, PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
+    probe = receipt.PROBES[BROWSER_STEPS[step]]
+    states = ("gap", "locked") if step == "audit" else import_module(f"test_{step}").IMAGES
+    result = shell(step, tmp_path, tmp_path, PROBE=probe.command, WORLD=str(int(probe.world)),
+                   STATES=" ".join(states), PATH=f"{tmp_path}:{os.environ['PATH']}", UX5_SHA="a" * 40,
                    GITHUB_RUN_ID="123", GITHUB_RUN_ATTEMPT="1", RUNNER_CODE=str(runner),
                    VERIFY_CODE=str(verifier), PIN="b" * 64)
     assert result.returncode == int((out / f"{step}.exit").read_text()) == (runner or verifier)
@@ -266,6 +272,7 @@ esac
     if not runner:
         assert calls[1] == calls[0].replace("/run.py", "/receipt.py") + " --receipt-sha256 " + "b" * 64
     assert f"--case {BROWSER_STEPS[step]} --channel chrome" in calls[0]
+    assert f"--product-sha {'a' * 40} --tool-sha {'a' * 40} --run-id ci-123-1-{step}" in calls[0]
     expected = {out / f"{step}.exit", out / f"{step}.log", *(out / step).iterdir()}
     (out / step / "network.json").touch()
     (out / step / "raw-headers.log").touch()

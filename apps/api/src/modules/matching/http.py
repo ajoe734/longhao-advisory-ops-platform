@@ -35,9 +35,10 @@ def _positive(value):
 
 
 async def _command(request):
-    key = request.headers.get("Idempotency-Key", "")
-    if not re.fullmatch(r"[A-Za-z0-9._:-]{8,128}", key):
+    keys = [value for name, value in request.headers.raw if name.lower() == b"idempotency-key"]
+    if len(keys) != 1 or not re.fullmatch(rb"[A-Za-z0-9._:-]{8,128}", keys[0]):
         raise PlatformError(422, "matching_invalid_idempotency_key", "重試鍵格式錯誤。")
+    key = keys[0].decode("ascii")
     etags = request.headers.getlist("If-Match")
     if not etags or etags == [""]:
         raise PlatformError(428, "matching_version_required", "請提供畫面載入時的版本。")

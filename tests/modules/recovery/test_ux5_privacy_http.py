@@ -3,6 +3,7 @@
 An isolated FastAPI app, fake ports and a proposal-only EventCatalog. No shared app,
 route, OpenAPI, RBAC or public event registry is touched.
 """
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
@@ -84,7 +85,11 @@ class Http:
         return self.act("owner", "lookup", operation_id=str(key))
 
     def effects(self):
-        return self.s.effects()
+        # The in-memory store has no public receipt reader. Compare all tenants
+        # and keep denial audits distinct from successful business changes.
+        store = self.s.store
+        return (deepcopy(store._aggregates), deepcopy(store._receipts), store.outbox(),
+                [a for a in store.audits() if a.outcome == "success"])
 
     def reject(self, who, body, status, code, **kw):
         before = self.effects()
@@ -120,6 +125,27 @@ def test_full_flow_through_http_matches_core(http):
     assert http.get("owner").json() == http.s.core.view(http.s.owner, http.uid)
     history = http.s.record().state["history"]
     assert len(history) == len(http.s.store.audits()) == len(http.s.store.outbox()) == 8
+
+
+@pytest.mark.parametrize("endpoint", ["view", "case", "command", "replay"])
+def test_privacy_success_is_never_stored(http, endpoint):
+    original = http.post("owner", {"action": "receive"}, key="privacy:read", version=0)
+    assert original.status_code == 200
+    before = http.effects()
+    if endpoint == "view":
+        response = http.get("owner")
+    elif endpoint == "case":
+        response = http.get("service", "/case")
+    elif endpoint == "replay":
+        response = http.post("owner", {"action": "receive"}, key="privacy:read", version=0)
+        assert response.json() == original.json()
+    else:
+        response = original
+    assert response.status_code == 200
+    assert response.headers.get("cache-control") == "no-store"
+    assert response.headers.get("etag") == (None if endpoint == "case" else '"1"')
+    assert response.headers.get("idempotency-replayed") == {"command": "false", "replay": "true"}.get(endpoint)
+    assert http.effects() == before and not http.s.source.calls
 
 
 def test_authentication_comes_from_the_authenticator_only(http):
@@ -181,8 +207,9 @@ def test_preconditions_and_identifiers_are_required(http):
     assert http.s.record() is None and not http.s.store.outbox()
     assert http.client.get(f"{PATH}/not-a-uuid", headers={"Authorization": "token-owner"}).status_code == 422
     big = http.client.post(f"{PATH}/{http.uid}/actions", content=b" " * 2000,
-                           headers={"Authorization": "token-owner", "If-Match": '"0"', "Idempotency-Key": "http:oversize"})
-    assert big.status_code == 422
+                           headers={"Authorization": "token-owner", "If-Match": '"0"', "Idempotency-Key": "http:oversize",
+                                    "Content-Type": "application/json"})
+    assert big.status_code == 422 and big.json()["title"] == "PRIVACY_INPUT_INVALID"
 
 
 def test_supplement_then_refresh_keeps_received_time(http):

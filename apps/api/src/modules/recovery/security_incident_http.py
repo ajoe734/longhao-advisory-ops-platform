@@ -17,6 +17,7 @@ from .security_incident import AGGREGATE, COMMAND, SecurityIncidents
 
 INCIDENT_PATH = "/operations/security-incidents"
 MAX_BODY = 1024
+JSON_TYPE = re.compile(r'application/json(?:[ \t]*;[ \t]*charset[ \t]*=[ \t]*(?:utf-8|"utf-8"))?', re.I | re.ASCII)
 
 
 def _id(value: str) -> UUID:
@@ -35,6 +36,9 @@ def _headers(request: Request) -> tuple[int, str]:
             or not re.fullmatch(r'"(0|[1-9][0-9]{0,17})"', versions[0])
             or not IDEMPOTENCY_PATTERN.fullmatch(keys[0])):
         raise PlatformError(422, "INCIDENT_PRECONDITION_INVALID", "操作版號或冪等鍵格式不正確。")
+    types = request.headers.getlist("content-type")
+    if len(types) != 1 or not JSON_TYPE.fullmatch(types[0].strip(" \t")):
+        raise PlatformError(422, "INCIDENT_INPUT_INVALID", "操作內容須使用 UTF-8 JSON。")
     return int(versions[0][1:-1]), keys[0]
 
 
@@ -52,7 +56,7 @@ async def _payload(request: Request) -> dict:
             raise PlatformError(422, "INCIDENT_INPUT_INVALID", "操作內容超出允許容量。")
         raw.extend(chunk)
     try:
-        fields = json.loads(raw.decode(), object_pairs_hook=_unique_fields)
+        fields = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
         # Match the entire wire shape. Never drop nulls, coerce values or replace an original ID.
         match fields:
             case {"action": "assess" | "approve", "digest": str(digest)} if len(fields) == 2:
@@ -80,27 +84,33 @@ def _response(value: dict, *, replayed: bool | None = None) -> JSONResponse:
 def create_security_incident_router(authenticator: Authenticator, incidents: SecurityIncidents) -> APIRouter:
     router = APIRouter(prefix=INCIDENT_PATH, tags=["M14"])
 
-    def principal(request: Request) -> Principal:
+    def context(request: Request, incident_id: str) -> tuple[Principal, UUID]:
         if len(request.headers.getlist("authorization")) > 1:
             raise PlatformError(401, "AUTHENTICATION_REQUIRED")
-        return authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
+        actor = authenticator.authenticate(PlatformRequest(request.method, request.url.path, dict(request.headers)))
+        # No query grammar on these routes, even for fragments discarded by a query parser.
+        if request.scope.get("query_string"):
+            raise PlatformError(422, "INCIDENT_INPUT_INVALID", "此路徑不接受查詢參數。")
+        return actor, _id(incident_id)
 
     @router.get("/{incident_id}", operation_id="get_security_incident")
     def view(request: Request, incident_id: str):
-        return _response(incidents.view(principal(request), _id(incident_id)))
+        actor, uid = context(request, incident_id)
+        return _response(incidents.view(actor, uid))
 
     @router.get("/{incident_id}/investigation", operation_id="get_security_incident_investigation")
     def investigation(request: Request, incident_id: str):
-        return _response(incidents.investigation(principal(request), _id(incident_id)))
+        actor, uid = context(request, incident_id)
+        return _response(incidents.investigation(actor, uid))
 
     @router.get("/{incident_id}/notices/{operation_id}", operation_id="get_security_incident_approved_notice")
     def approved_notice(request: Request, incident_id: str, operation_id: str):
-        return _response(incidents.approved_notice(principal(request), _id(incident_id), _id(operation_id)))
+        actor, uid = context(request, incident_id)
+        return _response(incidents.approved_notice(actor, uid, _id(operation_id)))
 
     @router.post("/{incident_id}/actions", operation_id="act_on_security_incident")
     async def act(request: Request, incident_id: str):
-        actor = principal(request)
-        uid = _id(incident_id)
+        actor, uid = context(request, incident_id)
         version, key = _headers(request)
         fields = await _payload(request)
         correlation = getattr(request.state, "correlation_id", None)
