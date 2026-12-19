@@ -628,6 +628,106 @@ def test_cross_actor_cross_tenant_and_role_revocation_deny_without_writes(multi_
     _assert_zero_delta(runtime.store, before_revoked)
 
 
+@pytest.mark.parametrize("operation", [CREATE, REVISE, PROPOSE])
+def test_appended_revision_requires_its_own_evidence_in_both_snapshots(platform, monkeypatch, operation):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    if operation == PROPOSE:
+        actor = _auth(runtime, REVIEWER)
+        kind, aggregate_id = POLICY, actor.tenant_id
+        selector = {"service_scope": "model_signal_subscription", "document": "contract"}
+        payload = {
+            **selector, "change_summary": "合成初版", "applicability": "全體",
+            "system_impact": "無", "filing_note": "尚未送件",
+            "document_asset_id": asset(client, "制度", REVIEWER)["asset_id"],
+            "training_asset_id": asset(client, "訓練", REVIEWER)["asset_id"],
+            "filing_receipt_asset_id": None,
+        }
+        key, original = _commit_http(client, runtime, "/policies/versions", payload, REVIEWER, version=1)
+        expected, revision = 0, 1
+    else:
+        actor = _auth(runtime, MARKETING)
+        payload = draft(client, "原始素材")
+        key, original = _commit_http(client, runtime, "/materials", payload, MARKETING)
+        kind, aggregate_id = MATERIAL, UUID(original["id"])
+        path = f"/materials/{aggregate_id}/versions"
+        revised_payload = draft(client, "修訂素材")
+        revised_key, revised = _commit_http(client, runtime, path, revised_payload, MARKETING, version=1)
+        expected, revision = 0, 1
+        if operation == REVISE:
+            payload, key, original = revised_payload, revised_key, revised
+            expected, revision = 1, 2
+
+    def document(state):
+        if kind == MATERIAL:
+            return state
+        return next(line for line in state["lines"]
+                    if line["service_scope"] == selector["service_scope"] and line["document"] == selector["document"])
+
+    def lookup():
+        before = _snapshot(runtime.store)
+        result = service.lookup_command_receipt(
+            actor, operation=operation, aggregate_id=aggregate_id, expected_version=expected,
+            idempotency_key=key, payload=payload,
+        )
+        _assert_zero_delta(runtime.store, before)
+        return result
+
+    accepted = lookup()
+    assert accepted["kind"] == "accepted"
+    assert accepted["result"] == {**original, "allowed_actions": []}
+    aggregate = runtime.store._aggregates[actor.tenant_id, kind, aggregate_id]
+    receipt = runtime.store._receipts[actor.tenant_id, actor.actor_id, f"m14.{operation}", key]
+    unexpected = []
+
+    def expect_unknown(source, defect):
+        result = lookup()
+        if result != {"kind": "unknown"}:
+            unexpected.append((source, defect, result["kind"]))
+
+    for source, state in (("aggregate", aggregate.state), ("receipt", receipt.result.response)):
+        rows = document(state)["versions"]
+        row = rows[revision - 1]
+        assert row["revision"] == revision
+        for field, wrong in (("revision_sha256", "0" * 64), ("created_by", str(uuid4())), ("revision", True)):
+            with monkeypatch.context() as patch:
+                patch.delitem(row, field)
+                expect_unknown(source, f"missing {field}")
+                patch.setitem(row, field, wrong)
+                expect_unknown(source, f"changed {field}")
+            assert lookup() == accepted
+        with monkeypatch.context() as patch:
+            patch.setitem(row, "revision", revision + 1)
+            expect_unknown(source, "wrong revision number")
+        with monkeypatch.context() as patch:
+            patch.setitem(document(state), "versions", rows[:revision - 1] + rows[revision:])
+            expect_unknown(source, "missing row")
+        assert lookup() == accepted
+    with monkeypatch.context() as patch:
+        for state in (aggregate.state, receipt.result.response):
+            patch.setitem(document(state)["versions"][revision - 1], "revision_sha256", "0" * 64)
+        expect_unknown("both", "same incorrect digest")
+    assert lookup() == accepted
+
+    # The original receipt must still select its own revision after another append.
+    if operation == PROPOSE:
+        decision = {
+            **selector, **target(document(original)["versions"][0]), "decision": "return", "reason": "補正",
+            "evidence_asset_id": asset(client, "退回", SUPERVISOR)["asset_id"],
+        }
+        _commit_http(client, runtime, "/policies/decisions", decision, SUPERVISOR, version=2)
+        _commit_http(client, runtime, "/policies/versions", {**payload, "change_summary": "補正"}, REVIEWER, version=3)
+    else:
+        _commit_http(client, runtime, path, draft(client, "後續素材"), MARKETING, version=2)
+    assert lookup() == accepted
+    current = runtime.store._aggregates[actor.tenant_id, kind, aggregate_id]
+    with monkeypatch.context() as patch:
+        patch.delitem(document(current.state)["versions"][revision - 1], "created_by")
+        expect_unknown("aggregate", "missing original maker after later revision")
+    assert lookup() == accepted
+    assert not unexpected, str(unexpected)
+
+
 def test_missing_decision_evidence_stays_unknown_without_writes(platform, monkeypatch):
     client, runtime = platform
     service = _lookup_service(runtime)
