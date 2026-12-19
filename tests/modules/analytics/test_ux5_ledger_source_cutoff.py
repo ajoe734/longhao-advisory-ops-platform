@@ -1,15 +1,21 @@
 """UC-21-H / S21.4: only ledger sources known at the snapshot can support a flow."""
+from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
+from uuid import uuid4
 
 import pytest
+from fastapi.testclient import TestClient
 
+from longhao_platform import http as platform_http
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from longhao_platform.synthetic_world import existing_world
 from modules.analytics.domain import Period, wire
 from modules.analytics.mock_facts import MockFacts
 from modules.analytics.service import KINDS, AnalyticsService
-from qa.test_ux_v4_analytics import QUERY
+from qa.test_ux_v4_analytics import PATH, QUERY, auth, read, response_contract
 
 
 FINANCE = PERSONAS_BY_KEY["finance-operator"].principal()
@@ -154,3 +160,83 @@ def test_one_settlement_can_support_both_net_and_fee():
     data = economics(ledger)
     assert data["state"] == "complete" and data["consolidated"] == economics(LEDGER)["consolidated"]
     assert {entry["kind"] for entry in data["entries"] if entry["source"]["id"] == net.id} == {"settled", "psp_fee"}
+
+
+def test_late_unassigned_source_cannot_be_attributed_to_any_chain():
+    data = economics((*LEDGER, replace(LATE_INCOME, id="unknown", chain=None,
+                                      evidence=replace(LATE_INCOME.evidence, id="unknown"))))
+    assert data["gaps"] == [GAP] and data["consolidated"]["recognized"] is None
+    assert all(chain["flows"]["recognized"] is None for chain in data["chains"])
+    assert data["entries"] == economics(LEDGER)["entries"]
+
+
+def test_http_cutoff_repair_snapshot_advance_authorization_and_read_only(monkeypatch):
+    class OtherTenantAuth(SyntheticAuthenticator):
+        _principals = {
+            **SyntheticAuthenticator._principals,
+            "Bearer synthetic-other-finance": replace(FINANCE, tenant_id=uuid4()),
+        }
+
+    runtime = PlatformRuntime.bootstrap(authenticator=OtherTenantAuth())
+    world = existing_world(runtime)
+    late = replace(LATE_INCOME, evidence=replace(LATE_INCOME.evidence, link="/finance/revenue",
+                                                link_roles=frozenset({"finance_operator"})))
+    facts = LocalLedger(with_income(late, late))
+    # Inject only the synthetic adapter and clock. Keep the module_data adapter and the real router.
+    monkeypatch.setattr(platform_http, "AnalyticsService",
+                        lambda live, mock: AnalyticsService(live, facts, clock=lambda: LATER))
+    client = TestClient(platform_http.create_app(runtime))
+    repo = world.modules["M14"].repository
+    before = repo.read(deepcopy)
+    audits, outbox = runtime.store.audits(), runtime.store.outbox()
+    route = "/service-economics"
+    query = {**QUERY, "as_of": "2026-12-12T18:20:00+08:00"}
+
+    denied = read(client, route, "finance-operator", **query)
+    assert denied == economics(facts.ledger)
+    assert denied["period"] == PERIOD.view() and denied["state"] == "unavailable"
+    assert denied["consolidated"]["recognized"] is denied["contribution"] is None
+    assert GAP in denied["gaps"] and denied["entries"] == economics(with_income())["entries"]
+    assert denied["consolidated"]["collected"] == "10200"
+
+    def assert_restored(data, expected_time, link):
+        assert data["state"] == "complete" and data["gaps"] == []
+        assert data["consolidated"]["recognized"] == "5800"
+        assert data["total_cost"] == "800.01" and data["contribution"] == "4999.99"
+        assert len(data["entries"]) == len(LEDGER) and len(data["allocations"]) == 5
+        entry, = [entry for entry in data["entries"] if entry["source"]["id"] == late.evidence.id]
+        assert entry["source"]["at"] == wire(expected_time) and entry["source"]["link"] == link
+
+    advanced = read(client, route, "finance-checker", **QUERY, as_of=wire(LATER))
+    assert advanced["period"]["as_of"] == wire(LATER)
+    assert_restored(advanced, LATER, None)
+    assert read(client, route, "finance-operator", **query) == denied
+    repaired = replace(late, evidence=replace(late.evidence, at=CUTOFF))
+    facts.ledger = with_income(repaired, repaired)
+    restored = read(client, route, "finance-operator", **query)
+    assert restored["period"] == denied["period"]
+    assert_restored(restored, CUTOFF, "/finance/revenue")
+    assert read(client, route, "finance-operator", **query) == restored
+
+    # No synthetic fallback in module_data or when the login belongs to another tenant.
+    live = read(client, route, "finance-operator", **{**query, "mode": "module_data"})
+    assert live["state"] == "unavailable" and live["entries"] == [] and live["contribution"] is None
+    facts.ledger = with_income(late, late)
+    url = PATH + route
+    foreign = client.get(url, params=query, headers={"Authorization": "Bearer synthetic-other-finance"})
+    assert foreign.status_code == 200
+    data = foreign.json()
+    response_contract().evolve(schema={"$ref": "#/components/schemas/AnalyticsEconomics"}).validate(data)
+    assert data["entries"] == data["allocations"] == [] and GAP not in data["gaps"]
+    assert data["consolidated"]["recognized"] is data["contribution"] is None
+    assert client.get(url, params=query).status_code == 401
+    for actor in ("internal-auditor", "marketing", "member-a"):
+        response = client.get(url, params=query, headers=auth(actor))
+        assert response.status_code == 403 and "entries" not in response.json()
+    forged = {**auth("finance-operator"), "X-Tenant-Id": str(uuid4())}
+    assert client.get(url, params=query, headers=forged).status_code == 400
+    for invalid in ("2026-12-12T10:20:00", wire(LATER + timedelta(microseconds=1))):
+        response = client.get(url, params={**query, "as_of": invalid}, headers=auth("finance-operator"))
+        assert response.status_code == 422 and response.json()["code"] == "ANALYTICS_PERIOD_INVALID"
+    assert repo.read(lambda state: state) == before
+    assert runtime.store.audits() == audits and runtime.store.outbox() == outbox
