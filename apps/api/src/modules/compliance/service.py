@@ -111,6 +111,10 @@ def _recorded_at(value: Any) -> bool:
         return False
 
 
+def _valid_digest(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
 def _matches_asset(evidence: Any, asset_id: Any) -> bool:
     if not isinstance(evidence, Mapping) or not isinstance(asset_id, str):
         return False
@@ -120,8 +124,7 @@ def _matches_asset(evidence: Any, asset_id: Any) -> bool:
         return False
     return (
         evidence.get("asset_id") == canonical_id
-        and isinstance(evidence.get("sha256"), str)
-        and re.fullmatch(r"[a-f0-9]{64}", evidence["sha256"]) is not None
+        and _valid_digest(evidence.get("sha256"))
         and isinstance(evidence.get("label"), str)
         and 1 <= len(evidence["label"]) <= 160
     )
@@ -131,8 +134,11 @@ def _matches_decision(
     op: str, body: dict, actor_id: str, response: Mapping, original: Mapping, present: Mapping,
 ) -> bool:
     decision = body.get("decision")
+    outcome = {"approve": "approved", "return": "returned", "withdraw": "withdrawn"}
+    if not isinstance(decision, str) or decision not in outcome or original.get("state") != outcome[decision]:
+        return False
     if op == POLICY_DECIDE:
-        if decision not in ("approve", "return") or any(
+        if decision == "withdraw" or any(
             row.get(field) != body[field] for row in (original, present) for field in ("service_scope", "document")
         ):
             return False
@@ -149,26 +155,44 @@ def _matches_decision(
         ):
             return False
         entry, current = history[index], now[index]
-        if decision == "withdraw":
-            if response.get("effective_revision") is not None:
-                return False
-        elif decision == "approve" and response.get("effective_revision") != body["revision"]:
+        if decision == "withdraw" and ("effective_revision" not in response or response["effective_revision"] is not None):
+            return False
+        if decision == "approve" and (
+            type(response.get("effective_revision")) is not int or response["effective_revision"] != body["revision"]
+        ):
             return False
 
-    outcome = {"approve": "approved", "return": "returned", "withdraw": "withdrawn"}
-    if not isinstance(entry, Mapping) or entry != current or decision not in outcome:
+    if not isinstance(entry, Mapping) or entry != current:
         return False
     at = entry.get("at")
     return (
-        original.get("state") == outcome[decision]
-        and entry.get("decision") == decision
+        entry.get("decision") == decision
         and entry.get("actor_id") == actor_id
-        and entry.get("reason") == body.get("reason")
+        and isinstance(entry.get("reason"), str) and entry["reason"] == body.get("reason")
         and _matches_asset(entry.get("evidence"), body.get("evidence_asset_id"))
         and _recorded_at(at)
         and (op == POLICY_DECIDE or at == response.get("updated_at"))
         and (decision != "approve" or at == original.get("effective_at") == present.get("effective_at"))
     )
+
+
+def _valid_policy_references(scope: Any, refs: Any) -> bool:
+    # Validate the frozen references, never today's effective policy versions.
+    if scope == "existing_services":
+        return refs == []
+    if not isinstance(scope, str) or scope not in policy.SERVICES or not isinstance(refs, list):
+        return False
+    remaining = set(policy.DOCUMENTS)
+    for ref in refs:
+        if (
+            not isinstance(ref, Mapping)
+            or not isinstance(ref.get("document"), str) or ref["document"] not in remaining
+            or type(ref.get("revision")) is not int or ref["revision"] < 1
+            or not _valid_digest(ref.get("revision_sha256"))
+        ):
+            return False
+        remaining.remove(ref["document"])
+    return not remaining
 
 
 def _matches_use(
@@ -177,7 +201,10 @@ def _matches_use(
     # _use appends exactly one record. Later uses and withdrawals must not
     # displace that record or substitute another use of the same revision.
     history = response.get("uses")
-    if not isinstance(history, list) or not history or not isinstance(current_uses, list) or len(current_uses) < len(history):
+    if (
+        not isinstance(history, list) or not history
+        or not isinstance(current_uses, list) or len(current_uses) < len(history)
+    ):
         return False
     use = history[-1]
     current = current_uses[len(history) - 1]
@@ -202,21 +229,23 @@ def _matches_use(
     approval = use.get("approval_evidence")
     if not isinstance(approval, Mapping) or not _matches_asset(approval, approval.get("asset_id")):
         return False
-    for row in (original, present):
+    for row, entry in ((original, use), (present, current)):
         decisions = row.get("decisions")
         if (
             not isinstance(decisions, list) or not decisions or not isinstance(decisions[0], Mapping)
             or decisions[0].get("decision") != "approve" or decisions[0].get("evidence") != approval
             or row.get("source_ref") != use.get("source_ref")
             or any(row.get(field) != body.get(field) for field in SCOPE_FIELDS)
+            or row.get("service_scope") != original.get("service_scope")
+            or not _valid_policy_references(row.get("service_scope"), entry.get("policy_versions"))
         ):
             return False
     return (
-        original.get("state") == "approved" and response.get("effective_revision") == body["revision"]
+        original.get("state") == "approved" and type(response.get("effective_revision")) is int
+        and response["effective_revision"] == body["revision"]
         and use.get("actor_id") == actor_id and use.get("mode") == "synthetic"
         and _recorded_at(use.get("used_at")) and use["used_at"] == response.get("updated_at")
         and isinstance(use.get("source_ref"), str) and bool(use["source_ref"])
-        and isinstance(use.get("policy_versions"), list)
     )
 
 
