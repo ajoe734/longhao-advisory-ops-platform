@@ -162,7 +162,8 @@ def test_compliance_receipt_lookup_reproduces_read_only_gap(platform):
     _assert_zero_delta(runtime.store, before)
 
 
-def test_all_seven_compliance_commands_verified_read_only_with_zero_writes(platform):
+@pytest.fixture
+def committed_commands(platform):
     client, runtime = platform
     service = _lookup_service(runtime)
     marketing = _auth(runtime, MARKETING)
@@ -265,10 +266,16 @@ def test_all_seven_compliance_commands_verified_read_only_with_zero_writes(platf
         client, runtime, "/policies/decisions", policy_decide_payload, SUPERVISOR, version=2,
     )
     records.append((supervisor, POLICY_DECIDE, supervisor.tenant_id, 1, policy_decide_key, policy_decide_payload, policy_approved))
+    return records
+
+
+def test_all_seven_compliance_commands_verified_read_only_with_zero_writes(platform, committed_commands):
+    client, runtime = platform
+    service = _lookup_service(runtime)
 
     # Verify every historical receipt survives later transitions and keeps zero writes.
     before_lookups = _snapshot(runtime.store)
-    for actor, op, agg_id, expected_ver, key, payload, expected_response in records:
+    for actor, op, agg_id, expected_ver, key, payload, expected_response in committed_commands:
         # Both bare operation name & m14-prefixed name, UUID & str aggregate_id, and reordered dict keys work.
         reordered_payload = dict(reversed(list(payload.items())))
         for op_name, agg_ref in ((op, agg_id), (f"m14.{op}", str(agg_id))):
@@ -302,9 +309,74 @@ def test_all_seven_compliance_commands_verified_read_only_with_zero_writes(platf
     _assert_zero_delta(runtime.store, before_lookups)
 
     # Canonical replay via HTTP POST still works unchanged after read-only lookups.
+    _, _, _, _, create_key, create_payload, created = committed_commands[0]
     replay = write(client, "/materials", create_payload, MARKETING, key=create_key)
     assert replay.status_code == 201 and replay.headers["Idempotency-Replayed"] == "true"
     assert replay.json() == created
+
+
+def _receipt_snapshots(store, record):
+    actor, op, aggregate_id, _, key, payload, _ = record
+    kind = POLICY if op == POLICY_DECIDE else MATERIAL
+    current = store._aggregates[actor.tenant_id, kind, aggregate_id].state
+    historical = store._receipts[actor.tenant_id, actor.actor_id, f"m14.{op}", key].result.response
+    for source, state in (("aggregate", current), ("receipt", historical)):
+        document = state
+        if kind == POLICY:
+            document = next(line for line in state["lines"]
+                            if all(line[k] == payload[k] for k in ("service_scope", "document")))
+        yield source, state, document["versions"][payload["revision"] - 1]
+
+
+def _lookup_record(service, record):
+    actor, op, aggregate_id, version, key, payload, _ = record
+    before = _snapshot(service.store)
+    found = service.lookup_command_receipt(
+        actor, operation=op, aggregate_id=aggregate_id, expected_version=version,
+        idempotency_key=key, payload=payload,
+    )
+    _assert_zero_delta(service.store, before)
+    return found
+
+
+@pytest.mark.parametrize("operation", [SUBMIT, DECIDE, USE, POLICY_DECIDE])
+def test_missing_or_contradictory_execution_evidence(platform, committed_commands, monkeypatch, operation):
+    _, runtime = platform
+    service = _lookup_service(runtime)
+    unexpected = []
+    records = [record for record in committed_commands if record[1] == operation]
+    assert records
+    for record in records:
+        _, _, _, version, _, payload, _ = record
+        accepted = _lookup_record(service, record)
+        assert accepted["kind"] == "accepted"
+        for source, state, row in _receipt_snapshots(runtime.store, record):
+            if operation == SUBMIT:
+                container, field, wrong = row, "submitted_at", None
+            elif operation == USE:
+                container, field, wrong = state, "uses", []
+            else:
+                opposite = "approve" if payload["decision"] == "return" else "return"
+                if operation == POLICY_DECIDE:
+                    container, field = row, "decision"
+                    wrong = {**row[field], "decision": opposite}
+                else:
+                    container, field = row, "decisions"
+                    wrong = copy.deepcopy(row[field])
+                    index = 1 if payload["decision"] == "withdraw" else 0
+                    assert wrong[index]["decision"] == payload["decision"]
+                    wrong[index]["decision"] = opposite
+            for defect in ("missing", "contradictory"):
+                with monkeypatch.context() as patch:
+                    if defect == "missing":
+                        patch.delitem(container, field)
+                    else:
+                        patch.setitem(container, field, wrong)
+                    result = _lookup_record(service, record)
+                    if result != {"kind": "unknown"}:
+                        unexpected.append((version, source, defect, result["kind"]))
+                assert _lookup_record(service, record) == accepted
+    assert not unexpected, f"{len(unexpected)} unexpected receipts: {unexpected}"
 
 
 def test_wrong_object_operation_version_or_payload_returns_unknown_without_writes(platform):
