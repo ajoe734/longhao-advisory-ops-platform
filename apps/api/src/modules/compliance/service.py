@@ -87,7 +87,12 @@ def _matches_appended_revision(
         if any(original[key] != value or present[key] != value for key, value in fields.items()):
             return False
         if op != PROPOSE:
-            fields["content_sha256"] = fields.pop("content_evidence")["sha256"]
+            content = original["content"]
+            if not isinstance(content, str) or present["content"] != content:
+                return False
+            fields["content_sha256"] = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            if fields.pop("content_evidence")["sha256"] != fields["content_sha256"]:
+                return False
         digest = _digest(fields)
         return original["revision_sha256"] == present["revision_sha256"] == digest
     except (KeyError, TypeError, ValueError):
@@ -258,12 +263,14 @@ class ComplianceService:
                 versions = state.get("versions")
             if not isinstance(versions, list) or not 1 <= len(versions) <= version:
                 return False
+            if not historical:
+                # Retain the detached aggregate from the same lock for comparison
+                # with the receipt, including the maker of an explicit target.
+                current_versions = versions
             if op in {CREATE, REVISE, PROPOSE}:
                 if historical:
                     return _matches_appended_revision(op, payload_dict, str(actor.actor_id), current_versions, versions)
-                # Only an eligibility check before reading the receipt. Retain the
-                # detached snapshot from the same lock for the exact comparison.
-                current_versions = versions
+                # Only an eligibility check before reading the receipt.
                 return any(isinstance(row, Mapping) and row.get("created_by") == str(actor.actor_id) for row in versions)
 
             # A missing maker cannot establish independence. Match the immutable
@@ -274,10 +281,13 @@ class ComplianceService:
             row = versions[revision - 1]
             if (
                 not isinstance(row, Mapping)
-                or row.get("revision") != revision
+                or type(row.get("revision")) is not int
+                or row["revision"] != revision
                 or not row.get("revision_sha256")
                 or row["revision_sha256"] != payload_dict.get("revision_sha256")
                 or not isinstance(row.get("created_by"), str)
+                or (not is_policy and row["created_by"] != state.get("created_by"))
+                or (historical and row["created_by"] != current_versions[revision - 1]["created_by"])
             ):
                 return False
             try:
