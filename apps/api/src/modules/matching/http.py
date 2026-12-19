@@ -1,4 +1,5 @@
 """Purpose-bound M03 staff routes and member self-service routes."""
+import json
 import re
 from uuid import UUID
 
@@ -34,6 +35,15 @@ def _positive(value):
     return int(value)
 
 
+def _unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise ValueError("duplicate JSON member")
+        fields[name] = value
+    return fields
+
+
 async def _command(request):
     keys = [value for name, value in request.headers.raw if name.lower() == b"idempotency-key"]
     if len(keys) != 1 or not re.fullmatch(rb"[A-Za-z0-9._:-]{8,128}", keys[0]):
@@ -46,7 +56,7 @@ async def _command(request):
         raise PlatformError(422, "matching_invalid_version", "版本格式錯誤。")
     expected = int(etags[0][1:-1])
     try:
-        payload = await request.json()
+        payload = json.loads(await request.body(), object_pairs_hook=_unique_fields)
     except ValueError as exc:
         raise PlatformError(422, "matching_invalid_payload", "請提供 JSON 物件。") from exc
     if not isinstance(payload, dict):
