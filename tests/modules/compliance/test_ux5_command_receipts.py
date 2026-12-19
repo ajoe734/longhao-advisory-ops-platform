@@ -664,11 +664,11 @@ def test_appended_revision_requires_its_own_evidence_in_both_snapshots(platform,
         return next(line for line in state["lines"]
                     if line["service_scope"] == selector["service_scope"] and line["document"] == selector["document"])
 
-    def lookup():
+    def lookup(*, version=expected, original_key=key, body=payload):
         before = _snapshot(runtime.store)
         result = service.lookup_command_receipt(
-            actor, operation=operation, aggregate_id=aggregate_id, expected_version=expected,
-            idempotency_key=key, payload=payload,
+            actor, operation=operation, aggregate_id=aggregate_id, expected_version=version,
+            idempotency_key=original_key, payload=body,
         )
         _assert_zero_delta(runtime.store, before)
         return result
@@ -680,8 +680,8 @@ def test_appended_revision_requires_its_own_evidence_in_both_snapshots(platform,
     receipt = runtime.store._receipts[actor.tenant_id, actor.actor_id, f"m14.{operation}", key]
     unexpected = []
 
-    def expect_unknown(source, defect):
-        result = lookup()
+    def expect_unknown(source, defect, **proof):
+        result = lookup(**proof)
         if result != {"kind": "unknown"}:
             unexpected.append((source, defect, result["kind"]))
 
@@ -702,6 +702,10 @@ def test_appended_revision_requires_its_own_evidence_in_both_snapshots(platform,
         with monkeypatch.context() as patch:
             patch.setitem(document(state), "versions", rows[:revision - 1] + rows[revision:])
             expect_unknown(source, "missing row")
+        if operation == PROPOSE:
+            with monkeypatch.context() as patch:
+                patch.setitem(state, "lines", [*state["lines"], copy.deepcopy(document(state))])
+                expect_unknown(source, "ambiguous policy line")
         assert lookup() == accepted
     with monkeypatch.context() as patch:
         for state in (aggregate.state, receipt.result.response):
@@ -716,7 +720,16 @@ def test_appended_revision_requires_its_own_evidence_in_both_snapshots(platform,
             "evidence_asset_id": asset(client, "退回", SUPERVISOR)["asset_id"],
         }
         _commit_http(client, runtime, "/policies/decisions", decision, SUPERVISOR, version=2)
-        _commit_http(client, runtime, "/policies/versions", {**payload, "change_summary": "補正"}, REVIEWER, version=3)
+        next_payload = {**payload, "change_summary": "補正"}
+        next_key, next_board = _commit_http(client, runtime, "/policies/versions", next_payload, REVIEWER, version=3)
+        # Board version 4, command expected_version 2, document revision 2.
+        next_proof = dict(version=2, original_key=next_key, body=next_payload)
+        assert lookup(**next_proof)["result"] == {**next_board, "allowed_actions": []}
+        second = runtime.store._receipts[actor.tenant_id, actor.actor_id, f"m14.{PROPOSE}", next_key]
+        with monkeypatch.context() as patch:
+            patch.delitem(document(second.result.response)["versions"][1], "created_by")
+            expect_unknown("receipt", "missing second proposal maker", **next_proof)
+        assert lookup(**next_proof)["kind"] == "accepted"
     else:
         _commit_http(client, runtime, path, draft(client, "後續素材"), MARKETING, version=2)
     assert lookup() == accepted

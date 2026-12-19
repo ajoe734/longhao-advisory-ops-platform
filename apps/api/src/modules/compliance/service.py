@@ -45,6 +45,55 @@ def _digest(data: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+def _matches_appended_revision(
+    op: str, payload: dict, actor_id: str, current: list, historical: list,
+) -> bool:
+    # _revise and _propose append one row. Other commands advance the aggregate
+    # version without changing the revision count of this material/document.
+    revision = len(historical)
+    if not 1 <= revision <= len(current) or (op == CREATE and revision != 1) or (op == REVISE and revision < 2):
+        return False
+    original = historical[-1]
+    present = current[revision - 1]
+    for row in (original, present):
+        if (
+            not isinstance(row, Mapping)
+            or type(row.get("revision")) is not int
+            or row["revision"] != revision
+            or row.get("created_by") != actor_id
+        ):
+            return False
+    if original.get("state") != ("submitted" if op == PROPOSE else "draft"):
+        return False
+
+    # Rebuild the handler's digest from the original command and frozen evidence.
+    # Never query the asset provider or include mutable review state.
+    fields = {**payload, "revision": revision}
+    assets = {
+        "document_asset_id": "document_evidence",
+        "training_asset_id": "training_evidence",
+        "filing_receipt_asset_id": "filing_receipt",
+    } if op == PROPOSE else {"content_asset_id": "content_evidence"}
+    try:
+        for field, name in assets.items():
+            asset_id = fields.pop(field)
+            evidence = original[name]
+            if asset_id is None and field == "filing_receipt_asset_id":
+                if evidence is not None:
+                    return False
+            elif not isinstance(asset_id, str) or evidence["asset_id"] != str(UUID(asset_id)):
+                return False
+            fields[name] = evidence
+        if any(original[key] != value or present[key] != value for key, value in fields.items()):
+            return False
+        if op != PROPOSE:
+            fields["content_sha256"] = fields.pop("content_evidence")["sha256"]
+        digest = _digest(fields)
+        return original["revision_sha256"] == present["revision_sha256"] == digest
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def _target(rows: list[dict], body: dict) -> dict:
     revision = body["revision"]
     if revision > len(rows):
@@ -179,7 +228,10 @@ class ComplianceService:
             payload=payload_dict,
         )
 
-        def matches_object(state: Mapping[str, Any], version: int) -> bool:
+        current_versions: list = []
+
+        def matches_object(state: Mapping[str, Any], version: int, *, historical: bool = False) -> bool:
+            nonlocal current_versions
             # The public policy board starts at 1 before the first command.
             if type(state.get("version")) is not int or state["version"] != version + int(is_policy):
                 return False
@@ -189,25 +241,29 @@ class ComplianceService:
                 document = payload_dict.get("document")
                 if not isinstance(lines, list) or not isinstance(service_scope, str) or not isinstance(document, str):
                     return False
-                line = next(
-                    (
-                        item for item in lines
-                        if isinstance(item, Mapping)
-                        and item.get("service_scope") == service_scope
-                        and item.get("document") == document
-                    ),
-                    None,
-                )
-                versions = line.get("versions") if line is not None else None
+                matches = [
+                    item for item in lines
+                    if isinstance(item, Mapping)
+                    and item.get("service_scope") == service_scope
+                    and item.get("document") == document
+                ]
+                if len(matches) != 1:
+                    return False
+                versions = matches[0].get("versions")
             else:
                 if state.get("id") != str(target_id) or state.get("tenant_id") != str(actor.tenant_id):
                     return False
                 if op in {CREATE, REVISE, SUBMIT} and state.get("created_by") != str(actor.actor_id):
                     return False
                 versions = state.get("versions")
-            if not isinstance(versions, list) or not versions:
+            if not isinstance(versions, list) or not 1 <= len(versions) <= version:
                 return False
             if op in {CREATE, REVISE, PROPOSE}:
+                if historical:
+                    return _matches_appended_revision(op, payload_dict, str(actor.actor_id), current_versions, versions)
+                # Only an eligibility check before reading the receipt. Retain the
+                # detached snapshot from the same lock for the exact comparison.
+                current_versions = versions
                 return any(isinstance(row, Mapping) and row.get("created_by") == str(actor.actor_id) for row in versions)
 
             # A missing maker cannot establish independence. Match the immutable
@@ -251,7 +307,7 @@ class ComplianceService:
         if (
             result is None
             or len(result.event_ids) != 1
-            or not matches_object(result.response, result.version)
+            or not matches_object(result.response, result.version, historical=True)
         ):
             return unknown
 
