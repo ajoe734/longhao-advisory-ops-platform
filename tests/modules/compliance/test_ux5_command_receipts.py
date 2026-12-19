@@ -706,11 +706,22 @@ def test_appended_revision_requires_its_own_evidence_in_both_snapshots(platform,
             with monkeypatch.context() as patch:
                 patch.setitem(state, "lines", [*state["lines"], copy.deepcopy(document(state))])
                 expect_unknown(source, "ambiguous policy line")
+        else:
+            with monkeypatch.context() as patch:
+                patch.delitem(row, "content")
+                expect_unknown(source, "missing material content")
+                patch.setitem(row, "content", "與凍結的附件摘要不符")
+                expect_unknown(source, "changed material content")
         assert lookup() == accepted
     with monkeypatch.context() as patch:
         for state in (aggregate.state, receipt.result.response):
             patch.setitem(document(state)["versions"][revision - 1], "revision_sha256", "0" * 64)
         expect_unknown("both", "same incorrect digest")
+    if kind == MATERIAL:
+        with monkeypatch.context() as patch:
+            for state in (aggregate.state, receipt.result.response):
+                patch.setitem(state["versions"][revision - 1], "content", "兩份快照相同但與附件不符")
+            expect_unknown("both", "same incorrect material content")
     assert lookup() == accepted
 
     # The original receipt must still select its own revision after another append.
@@ -774,11 +785,19 @@ def test_missing_decision_evidence_stays_unknown_without_writes(platform, monkey
         with monkeypatch.context() as patch:
             patch.delitem(aggregate.state["versions"][0], field)
             incomplete[field] = lookup()
+    for source, state in (("aggregate", aggregate.state), ("receipt", receipt.result.response)):
+        for field, wrong in (("revision", True), ("created_by", str(uuid4()))):
+            with monkeypatch.context() as patch:
+                patch.setitem(state["versions"][0], field, wrong)
+                incomplete[f"{source}.{field}"] = lookup()
+            assert lookup()["kind"] == "accepted"
     with monkeypatch.context() as patch:
         patch.setattr(receipt, "result", replace(receipt.result, event_ids=()))
         incomplete["event_ids"] = lookup()
     assert {field: result["kind"] for field, result in incomplete.items()} == {
         "created_by": "unknown", "revision_sha256": "unknown", "event_ids": "unknown",
+        "aggregate.revision": "unknown", "receipt.revision": "unknown",
+        "aggregate.created_by": "unknown", "receipt.created_by": "unknown",
     }
     assert all(result == {"kind": "unknown"} for result in incomplete.values())
     assert lookup()["kind"] == "accepted"
