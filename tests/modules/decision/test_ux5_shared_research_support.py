@@ -394,9 +394,12 @@ def test_missing_or_incomplete_support_scope_stays_ineligible_and_preserves_supp
     report = publish_research(seeder, instrument="2330")
     actor = "analyst" if decision_kind == "member" else "research-supervisor"
     opened = _open_decision_case(client, decision_kind, instrument="2330", decision_type="increase", actor=actor)
-    assert opened.json()["formal_research"] == []
-    _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"], actor=actor)
+    _assert_unavailable_then_supplement(client, world, opened, report["report_version_id"], actor=actor)
 
+
+def _assert_unavailable_then_supplement(client, world, opened, version_id, *, actor="research-supervisor"):
+    _assert_link_rejected_no_side_effects(client, world, opened, version_id, actor=actor)
+    assert opened.json()["formal_research"] == []
     supplemented = action(client, opened, "supplement", actor=actor, reason="缺可核實支持範圍，改走補研")
     assert supplemented.status_code == 200, supplemented.text
     assert supplemented.json()["state"] == "handed_off"
@@ -780,12 +783,31 @@ def test_reregistered_evidence_cannot_extend_a_signed_assumption(platform, when)
         opened = client.get(path, headers=identity("research-supervisor"))
     else:
         opened = _open_decision_case(client, "model")
-    _assert_link_rejected_no_side_effects(client, world, opened, version_id)
-    assert opened.json()["formal_research"] == []
-    supplemented = action(client, opened, "supplement", actor="research-supervisor")
-    assert supplemented.status_code == 200
-    assert supplemented.json()["state"] == "handed_off"
-    assert supplemented.json()["linked_research"] is None
+    _assert_unavailable_then_supplement(client, world, opened, version_id)
+
+
+def test_missing_evidence_at_freeze_cannot_be_backfilled_at_lookup(platform):
+    client, world = platform
+
+    class MissingAtFreezeSeeder(CustomResearchSeeder):
+        def call(self, persona, method, path, body=None, **kwargs):
+            if path.endswith("/freeze"):
+                version_id = path.split("/")[-2]
+                version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, version_id]
+                asset_id, = version.evidence_snapshot_asset_ids
+                # M07 still has the ID and digest, but the bytes are unavailable
+                # until after freeze. A later read cannot establish the original.
+                evidence = world.assets.pop(asset_id)
+                try:
+                    return super().call(persona, method, path, body, **kwargs)
+                finally:
+                    world.assets[asset_id] = evidence
+            return super().call(persona, method, path, body, **kwargs)
+
+    report = publish_research(MissingAtFreezeSeeder(client, world, support_payload=_support_payload(utc_now())))
+    assert report["stage"] == "published"
+    opened = _open_decision_case(client, "model")
+    _assert_unavailable_then_supplement(client, world, opened, report["report_version_id"])
 
 
 def test_cross_tenant_and_private_member_research_isolation_and_tampered_asset(platform):
@@ -1054,12 +1076,7 @@ def test_escaped_support_kind_cannot_hide_conflicting_direction_keys(platform):
         CustomResearchSeeder(client, world, support_payload=_support_payload(now), extra_support_payload=ambiguous),
     )
     opened = _open_decision_case(client, "model")
-    _assert_link_rejected_no_side_effects(client, world, opened, report["report_version_id"])
-    assert opened.json()["formal_research"] == []
-    supplemented = action(client, opened, "supplement", actor="research-supervisor")
-    assert supplemented.status_code == 200
-    assert supplemented.json()["state"] == "handed_off"
-    assert supplemented.json()["linked_research"] is None
+    _assert_unavailable_then_supplement(client, world, opened, report["report_version_id"])
 
 
 def test_multi_instrument_report_requires_target_recommendation_publication(platform):
