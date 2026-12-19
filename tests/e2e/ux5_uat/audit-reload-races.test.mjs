@@ -77,14 +77,6 @@ function transport(t) {
   const commands = [];
   const events = [];
   t.after(() => t.diagnostic(events.join(" → ")));
-  page.waitForResponse = match => new Promise(resolve => {
-    function receive(response) {
-      if (!match(response)) return;
-      page.off("response", receive);
-      resolve(response);
-    }
-    page.on("response", receive);
-  });
 
   let sequence = 0;
   const api = new AuditApi((path, init) => {
@@ -96,8 +88,13 @@ function transport(t) {
     const body = Promise.withResolvers();
     const request = { url: () => path, method: () => method };
     // Deliver headers to both consumers before completing either JSON read.
-    const response = { url: request.url, request: () => request, status: () => 200,
-      json: async () => { mark("probe"); return JSON.parse(await body.promise); } };
+    const response = { url: request.url, request: () => request, status: () => 200, ok: () => true,
+      json: async () => {
+        mark("probe");
+        const result = JSON.parse(await body.promise);
+        mark("parsed");
+        return result;
+      } };
     let done = false;
     init.signal?.addEventListener("abort", () => { if (!done) mark("abort"); });
     queue.push({
@@ -119,7 +116,10 @@ function transport(t) {
         mark(value ? "body" : "cancelled");
         await act(async () => {
           if (value) body.resolve(JSON.stringify(value));
-          else body.reject(init.signal.reason);
+          else {
+            page.emit("requestfailed", request);
+            body.reject(init.signal.reason);
+          }
         });
       },
       async reply(value) {
@@ -139,6 +139,7 @@ function transport(t) {
   const app = createRoot(document.querySelector("main"));
   t.after(async () => {
     await act(async () => app.unmount());
+    assert.deepEqual(page.eventNames(), []);
     assert.deepEqual(queue.map(r => r.path), []);
     assert.deepEqual(commands, [["POST", seal, '"5"', { note: sealed.evidence_pack.note }]]);
   });
@@ -173,6 +174,7 @@ for (const order of ["normal", "cancelled body", "late buffered body"]) {
     const auto = take(plan);
     if (order === "normal") await auto.reply(sealed);
 
+    let fresh;
     const observed = observe(page, plan, "GET", async () => {
       // The auto response arrives as Playwright prepares the click.
       if (order !== "normal") auto.headers();
@@ -181,7 +183,7 @@ for (const order of ["normal", "cancelled body", "late buffered body"]) {
       assert.doesNotMatch(text(), /計畫版本|證據包封存/);
       events.push("UI.loading");
       await take(list).reply(workspace(sealed));
-      const fresh = take(plan);
+      fresh = take(plan);
       if (order === "cancelled body") await auto.finish(null);
       await fresh.reply(sealed);
       assertSealed();
@@ -189,13 +191,13 @@ for (const order of ["normal", "cancelled body", "late buffered body"]) {
       if (order === "late buffered body") await auto.finish(sealed);
       assertSealed();
       assert.equal(fresh.init.signal.aborted, false);
-      return fresh;
     });
-    const response = await observed;
-    const read = { body: await response.json(), step: {} };
+    const { response, body } = await observed;
+    const read = { body, step: {} };
     verifyReload({ body: sealed }, read);
     assert.equal(read.body.version, 6);
     assert.equal(read.step.pack_sha256, sealed.evidence_pack.sha256);
     assert.notEqual(response.request(), auto.request, "the auto GET cannot stand in for the manual GET");
+    assert.equal(response.request(), fresh.request);
   });
 }

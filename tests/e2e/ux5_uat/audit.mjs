@@ -9,6 +9,7 @@ import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [origin, output] = process.argv.slice(2);
+const timeout = 15000;
 const api = "/api/v1/audit/plans";
 const lead = "internal-auditor";
 const reviewer = "audit-reviewer";
@@ -50,17 +51,51 @@ async function screenshot(page, check, state) {
   check.screenshots[state] = createHash("sha256").update(png).digest("hex");
 }
 
-export async function observe(page, url, method, trigger) {
-  const [response] = await Promise.all([
-    page.waitForResponse(r => r.url() === url && r.request().method() === method),
-    trigger(),
-  ]);
-  return response;
+// A response event only means headers arrived. An earlier GET may reach that
+// point during the click, or be aborted while its body is still in flight.
+export async function observe(page, url, method, trigger, { check = {}, autoRead } = {}) {
+  const received = Promise.withResolvers();
+  const automatic = Promise.withResolvers();
+  const failure = Promise.withResolvers();
+  let request;
+  function start(req) {
+    if (!request && req.url() === url && req.method() === method) request = req;
+    // savedPlan starts a read of its own. See its start before arming reload,
+    // without waiting for its body or consuming it as the manual read.
+    if (request && req.url() === autoRead && req.method() === "GET") automatic.resolve();
+  }
+  function receive(response) {
+    if (response.request() !== request) return;
+    check.http = response.status();
+    received.resolve(response);
+  }
+  function failed(req) {
+    if (req === request) failure.reject(new Error("Audit request failed"));
+  }
+  const closed = () => failure.reject(new Error("Audit page unavailable"));
+  const listeners = { request: start, response: receive, requestfailed: failed, close: closed, crash: closed };
+  for (const [event, handler] of Object.entries(listeners)) page.on(event, handler);
+  const timer = setTimeout(() => failure.reject(new DOMException("Audit exchange timed out", "TimeoutError")), timeout);
+  try {
+    const read = received.promise.then(async response => {
+      const body = await response.json();
+      if (autoRead && response.ok()) await automatic.promise;
+      return { response, body };
+    });
+    const [result] = await Promise.race([Promise.all([read, trigger()]), failure.promise]);
+    return result;
+  } finally {
+    clearTimeout(timer);
+    for (const [event, handler] of Object.entries(listeners)) page.off(event, handler);
+  }
 }
 
 export function verifyReload(locked, read) {
   assert.deepEqual(read.body, locked.body);
+  assert.equal(read.body.version, 6);
   assert.equal(read.body.state, "evidence_ready");
+  assert.ok(!read.body.allowed_actions.includes("sample_audit_evidence"));
+  assert.ok(!read.body.allowed_actions.includes("seal_audit_evidence_pack"));
   read.step.pack_sha256 = read.body.evidence_pack.sha256;
   assert.deepEqual(read.body.evidence_pack.sample_ids, read.body.samples.map(s => s.id));
 }
@@ -93,12 +128,12 @@ async function audit(page, trace, check, actors) {
     const method = expectedVersion === undefined ? "GET" : "POST";
     check.stage = action;
     delete check.http;
-    const response = await observe(page, origin + path, method, trigger);
+    const { response, body } = await observe(page, origin + path, method, trigger, {
+      check, autoRead: action === "lock" ? origin + base : undefined,
+    });
     const req = response.request();
     const headers = await req.allHeaders();
-    check.http = response.status();
     assert.equal(headers.authorization, actors[actor].authorization);
-    const body = await response.json();
     if (response.status() !== status && typeof body.code === "string" && /^[A-Z_]{1,80}$/.test(body.code)) {
       check.code = body.code;
     }
@@ -226,6 +261,7 @@ async function audit(page, trace, check, actors) {
   await version(6);
   const read = await exchange("reload", base, refresh, 200);
   verifyReload(locked, read);
+  await version(6);
   await workspace.getByText(read.step.pack_sha256, { exact: true }).waitFor();
   assert.equal(await button(workspace, sampleButton).count() + await button(workspace, sealButton).count(), 0);
   check.stage = "original";
@@ -279,7 +315,7 @@ async function main() {
         return route.abort();
       });
       const page = await context.newPage();
-      page.setDefaultTimeout(15000);
+      page.setDefaultTimeout(timeout);
       page.on("pageerror", () => { unhealthy = true; });
       page.on("crash", () => { unhealthy = true; });
       const check = { width, steps: [], screenshots: {} };
