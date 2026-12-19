@@ -171,6 +171,55 @@ def _matches_decision(
     )
 
 
+def _matches_use(
+    cmd: Command, actor_id: str, response: Mapping, current_uses: Any, original: Mapping, present: Mapping,
+) -> bool:
+    # _use appends exactly one record. Later uses and withdrawals must not
+    # displace that record or substitute another use of the same revision.
+    history = response.get("uses")
+    if not isinstance(history, list) or not history or not isinstance(current_uses, list) or len(current_uses) < len(history):
+        return False
+    use = history[-1]
+    current = current_uses[len(history) - 1]
+    if not isinstance(use, Mapping) or use != current:
+        return False
+    body = cmd.payload
+    if not _matches_asset(use.get("evidence"), body.get("evidence_asset_id")):
+        return False
+    use_id = str(uuid5(cmd.aggregate_id, f"synthetic-use:{use['evidence']['asset_id']}"))
+    if use.get("id") != use_id or any(
+        sum(isinstance(item, Mapping) and item.get("id") == use_id for item in records) != 1
+        for records in (history, current_uses)
+    ):
+        return False
+
+    # Python equality alone conflates JSON booleans and integer counts.
+    for field, value in body.items():
+        if field != "evidence_asset_id" and any(
+            type(entry.get(field)) is not type(value) or entry[field] != value for entry in (use, current)
+        ):
+            return False
+    approval = use.get("approval_evidence")
+    if not isinstance(approval, Mapping) or not _matches_asset(approval, approval.get("asset_id")):
+        return False
+    for row in (original, present):
+        decisions = row.get("decisions")
+        if (
+            not isinstance(decisions, list) or not decisions or not isinstance(decisions[0], Mapping)
+            or decisions[0].get("decision") != "approve" or decisions[0].get("evidence") != approval
+            or row.get("source_ref") != use.get("source_ref")
+            or any(row.get(field) != body.get(field) for field in SCOPE_FIELDS)
+        ):
+            return False
+    return (
+        original.get("state") == "approved" and response.get("effective_revision") == body["revision"]
+        and use.get("actor_id") == actor_id and use.get("mode") == "synthetic"
+        and _recorded_at(use.get("used_at")) and use["used_at"] == response.get("updated_at")
+        and isinstance(use.get("source_ref"), str) and bool(use["source_ref"])
+        and isinstance(use.get("policy_versions"), list)
+    )
+
+
 def _target(rows: list[dict], body: dict) -> dict:
     revision = body["revision"]
     if revision > len(rows):
@@ -306,9 +355,10 @@ class ComplianceService:
         )
 
         current_versions: list = []
+        current_uses = None
 
         def matches_object(state: Mapping[str, Any], version: int, *, historical: bool = False) -> bool:
-            nonlocal current_versions
+            nonlocal current_versions, current_uses
             # The public policy board starts at 1 before the first command.
             if type(state.get("version")) is not int or state["version"] != version + int(is_policy):
                 return False
@@ -339,6 +389,7 @@ class ComplianceService:
                 # Retain the detached aggregate from the same lock for comparison
                 # with the receipt, including the maker of an explicit target.
                 current_versions = versions
+                current_uses = state.get("uses")
             if op in {CREATE, REVISE, PROPOSE}:
                 if historical:
                     return _matches_appended_revision(op, payload_dict, str(actor.actor_id), current_versions, versions)
@@ -382,7 +433,7 @@ class ComplianceService:
                 )
             if op in {DECIDE, POLICY_DECIDE}:
                 return _matches_decision(op, payload_dict, str(actor.actor_id), state, row, present)
-            return True
+            return op == USE and _matches_use(lookup_cmd, str(actor.actor_id), state, current_uses, row, present)
 
         def can_read_object(agg: AggregateRecord | None) -> bool:
             return (
