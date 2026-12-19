@@ -34,13 +34,21 @@ def unique(rows: tuple[T, ...], identity: Callable[[T], object]) -> tuple[list[T
     return list(found.values()), conflict
 
 
-def _valid_ledger_evidence(ref: Evidence, period: Period) -> bool:
-    return (isinstance(ref, Evidence)
-            and all(isinstance(field, str) and field.strip() for field in (ref.module, ref.resource, ref.id, ref.version))
+def _ledger_source(ref: Evidence) -> tuple[str, str, str] | None:
+    if not isinstance(ref, Evidence):
+        return None
+    key = (ref.module, ref.resource, ref.id)
+    return key if all(isinstance(field, str) and field.strip() for field in key) else None
+
+
+def _valid_ledger_revision(ref: Evidence, period: Period) -> bool:
+    return (isinstance(ref.version, str) and bool(ref.version.strip())
             and isinstance(ref.at, datetime) and ref.at.utcoffset() is not None and ref.at <= period.as_of)
 
 
-def _period_ledger(rows: tuple[LedgerRow, ...], period: Period):
+def _period_ledger(
+    rows: tuple[LedgerRow, ...], period: Period,
+) -> tuple[list[LedgerRow], dict[str, set[str]], bool, bool]:
     # Business time selects the period. Check every version before collapsing
     # replays, even when a conflicting row would otherwise hide a late source.
     by_id = {}
@@ -52,19 +60,18 @@ def _period_ledger(rows: tuple[LedgerRow, ...], period: Period):
         key = (row.kind, row.id)
         if by_id.setdefault(key, row) != row:
             conflicting_ids.add(key)
-        ref = row.evidence
         # A settlement can support both the net payment and its fee.
-        source = (ref.module, ref.resource, ref.id) if isinstance(ref, Evidence) else (row.id,)
-        documents[row.kind, source].append(row)
+        documents[row.kind, _ledger_source(row.evidence)].append(row)
 
     ledger = []
     blocked = defaultdict(set)
     conflict = missing = False
-    for versions in documents.values():
+    for (_, source), versions in documents.items():
         first = versions[0]
-        unproven = any(not _valid_ledger_evidence(row.evidence, period) for row in versions)
-        disputed = any((row.kind, row.id) in conflicting_ids or (row.id != first.id and replace(row, id=first.id) != first)
-                       for row in versions)
+        unproven = source is None or any(not _valid_ledger_revision(row.evidence, period) for row in versions)
+        # An import can assign a new row ID to the same source document.
+        changed = source is not None and any(replace(row, id=first.id) != first for row in versions[1:])
+        disputed = changed or any((row.kind, row.id) in conflicting_ids for row in versions)
         if unproven or disputed:
             missing |= unproven
             conflict |= disputed
@@ -190,7 +197,9 @@ class AnalyticsService:
         ledger, blocked, ledger_conflict, evidence_gap = _period_ledger(inputs.ledger, period)
         costs, cost_conflict = period_costs(inputs.costs, period)
         gaps = list(inputs.gaps)
-        if ledger_conflict or cost_conflict:
+        if ledger_conflict:
+            gaps.append("同一來源識別碼出現不同財務紀錄，待對帳。")
+        if cost_conflict:
             gaps.append("同一來源識別碼出現不同金額或歸屬，待對帳。")
         if evidence_gap:
             gaps.append(LEDGER_EVIDENCE_GAP)
