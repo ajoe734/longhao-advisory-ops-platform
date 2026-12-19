@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import replace
+from datetime import datetime
 from decimal import Decimal
 from typing import Callable, TypeVar
 
@@ -10,13 +11,14 @@ from longhao_platform.types import PlatformError, Principal
 
 from .domain import (
     BY_ID, CHAINS, DEFINITIONS, ECON_ROLES, EVIDENCE_ROLES, SCENARIOS, ZERO,
-    CostInput, Dataset, Facts, Period, Sample, decimal_wire, utc_now, wire,
+    CostInput, Dataset, Evidence, Facts, LedgerRow, Period, Sample, decimal_wire, utc_now, wire,
 )
 
 VERSION = "ux4-kpi-v2"
 KINDS = ("receivable", "collected", "settled", "psp_fee", "prepaid", "recognized", "refunded", "commission_paid")
 CATEGORIES = ("shared_research", "ai", "data", "labor", "fulfilment")
 SOURCE_EVIDENCE_GAP = "樣本缺少截止前有效來源證據，待核對。"
+LEDGER_EVIDENCE_GAP = "財務紀錄缺少截止前有效來源證據，相關金額不可計算。"
 T = TypeVar("T")
 
 
@@ -30,6 +32,47 @@ def unique(rows: tuple[T, ...], identity: Callable[[T], object]) -> tuple[list[T
         else:
             found[key] = row
     return list(found.values()), conflict
+
+
+def _valid_ledger_evidence(ref: Evidence, period: Period) -> bool:
+    return (isinstance(ref, Evidence)
+            and all(isinstance(field, str) and field.strip() for field in (ref.module, ref.resource, ref.id, ref.version))
+            and isinstance(ref.at, datetime) and ref.at.utcoffset() is not None and ref.at <= period.as_of)
+
+
+def _period_ledger(rows: tuple[LedgerRow, ...], period: Period):
+    # Business time selects the period. Check every version before collapsing
+    # replays, even when a conflicting row would otherwise hide a late source.
+    by_id = {}
+    conflicting_ids = set()
+    documents = defaultdict(list)
+    for row in rows:
+        if not period.contains(row.at):
+            continue
+        key = (row.kind, row.id)
+        if by_id.setdefault(key, row) != row:
+            conflicting_ids.add(key)
+        ref = row.evidence
+        # A settlement can support both the net payment and its fee.
+        source = (ref.module, ref.resource, ref.id) if isinstance(ref, Evidence) else (row.id,)
+        documents[row.kind, source].append(row)
+
+    ledger = []
+    blocked = defaultdict(set)
+    conflict = missing = False
+    for versions in documents.values():
+        first = versions[0]
+        unproven = any(not _valid_ledger_evidence(row.evidence, period) for row in versions)
+        disputed = any((row.kind, row.id) in conflicting_ids or (row.id != first.id and replace(row, id=first.id) != first)
+                       for row in versions)
+        if unproven or disputed:
+            missing |= unproven
+            conflict |= disputed
+            for row in versions:
+                blocked[row.kind].update((row.chain,) if row.chain in CHAINS else CHAINS)
+        else:
+            ledger.append(first)
+    return ledger, blocked, conflict, missing
 
 
 def period_costs(inputs, period):
@@ -144,11 +187,13 @@ class AnalyticsService:
     def economics(self, principal: Principal, start, end, mode, as_of) -> dict:
         facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
         inputs = facts.economy(str(principal.tenant_id), period)
-        ledger, ledger_conflict = unique(tuple(row for row in inputs.ledger if period.contains(row.at)), lambda row: (row.kind, row.id))
+        ledger, blocked, ledger_conflict, evidence_gap = _period_ledger(inputs.ledger, period)
         costs, cost_conflict = period_costs(inputs.costs, period)
         gaps = list(inputs.gaps)
         if ledger_conflict or cost_conflict:
             gaps.append("同一來源識別碼出現不同金額或歸屬，待對帳。")
+        if evidence_gap:
+            gaps.append(LEDGER_EVIDENCE_GAP)
         currency_set = {row.currency for row in ledger} | {row.currency for row in costs}
         currency = next(iter(currency_set)) if len(currency_set) == 1 else None
         if len(currency_set) > 1:
@@ -170,22 +215,24 @@ class AnalyticsService:
         if not set(CATEGORIES) <= all_categories:
             gaps.append("五類必要成本尚未完整歸集。")
         missing_income = set(CHAINS) - {row.chain for row in ledger if row.kind == "recognized"}
+        if missing_income:
+            blocked["recognized"].update(missing_income)
         if missing_income or "recognized" not in inputs.complete_ledger_kinds:
             gaps.append("三條服務鏈須各有收入認列證據，零收入也需明確記錄。")
         complete = not gaps and currency is not None and "recognized" in inputs.complete_ledger_kinds
-        currency_ok = currency is not None and not ledger_conflict
         consolidated = {
             kind: decimal_wire(sum((row.amount for row in ledger if row.kind == kind), ZERO))
-            if currency_ok and kind in inputs.complete_ledger_kinds else None for kind in KINDS
+            if currency is not None and kind in inputs.complete_ledger_kinds and kind not in blocked else None
+            for kind in KINDS
         }
         chains = []
         for chain in CHAINS:
             own = [row for row in ledger if row.chain == chain]
-            attributable = currency_ok and (not any(row.chain is None for row in ledger) or bool(own))
+            attributable = currency is not None and (not any(row.chain is None for row in ledger) or bool(own))
             flows = {
                 kind: decimal_wire(sum((row.amount for row in own if row.kind == kind), ZERO))
                 if attributable and kind in inputs.complete_ledger_kinds
-                and not (kind == "recognized" and chain in missing_income) and not any(
+                and chain not in blocked.get(kind, ()) and not any(
                     row.chain is None and row.kind == kind for row in ledger
                 ) else None for kind in KINDS
             }
@@ -211,7 +258,7 @@ class AnalyticsService:
                 "cost_totals": cost_totals, "total_cost": decimal_wire(total_cost),
                 "contribution": decimal_wire(contribution),
                 "entries": [{"kind": row.kind, "chain": row.chain, "amount": decimal_wire(row.amount),
-                             "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger] if not ledger_conflict else [],
+                             "currency": row.currency, "source": row.evidence.view(principal.roles)} for row in ledger],
                 "allocations": [{"category": cost.category, "source_cost": decimal_wire(cost.amount), "currency": cost.currency,
                                  "shares": [{"chain": chain, "amount": decimal_wire(amount), "weight": dict(cost.weights)[chain]}
                                             for chain, amount in shares.items()],
