@@ -354,10 +354,12 @@ def _publication_for_target(
 class SyntheticResearch:
     def __init__(self, world: SyntheticWorld) -> None:
         self.world = world
-        # M07 signs the ordered asset IDs. Both synthetic asset stores can be
-        # overwritten, so pin their digests before signing, never on first GET.
+        # M07 signs the ordered asset IDs. Both synthetic stores can change.
+        # Pin digests at freeze and require the same bytes at verification.
         self._frozen_evidence: dict[tuple[str, str, str], tuple[str, ...]] = {}
+        self._signed_evidence: dict[tuple[str, str, str, str], tuple[str, ...]] = {}
         world.on("report.version_frozen", self._pin_evidence)
+        world.on("report.signature_verified", self._pin_evidence)
 
     def _pin_evidence(self, world: SyntheticWorld, event: dict[str, Any]) -> None:
         tenant = world.tenant_id
@@ -368,16 +370,23 @@ class SyntheticResearch:
         version = self._read_repo("M07", lambda state: state.versions.get((tenant, version_id)))
         if (
             version is None or (version.tenant_id, version.id) != (tenant, version_id)
-            or version.status != "ready_to_sign" or version.version != event["aggregate_version"]
+            or version.version != event["aggregate_version"]
             or version.bundle_manifest_sha256 != payload["bundle_manifest_sha256"]
             or canonical_hash(version.bundle_manifest) != version.bundle_manifest_sha256
             or version.bundle_manifest.get("evidence_snapshot_asset_ids") != version.evidence_snapshot_asset_ids
         ):
             return
-        evidence = self._shared_evidence(version)
-        if evidence:
-            key = tenant, version_id, version.bundle_manifest_sha256
-            self._frozen_evidence.setdefault(key, tuple(asset.sha256 for asset in evidence))
+        key = tenant, version_id, version.bundle_manifest_sha256
+        digests = tuple(asset.sha256 for asset in self._shared_evidence(version))
+        if event["event_type"] == "report.version_frozen":
+            if version.status == "ready_to_sign" and digests:
+                self._frozen_evidence.setdefault(key, digests)
+        elif version.status == "signed" and version.signature_id == payload["signature_id"]:
+            # Consume the freeze once. A late or replayed event cannot establish
+            # a missing snapshot from whatever is in the registry at that time.
+            frozen = self._frozen_evidence.pop(key, None)
+            if frozen and frozen == digests:
+                self._signed_evidence.setdefault((*key, version.signature_id), frozen)
 
     def _shared_asset(self, asset_id: str) -> AssetRecord | None:
         row = self.world.assets.get(asset_id)
@@ -533,9 +542,11 @@ class SyntheticResearch:
             report_asset = self._shared_asset(version.report_asset_id)
             if report_asset is None or report_asset.sha256 != version.report_content_sha256 or not report_asset.content.strip():
                 continue
-            frozen = self._frozen_evidence.get((tenant, version.id, version.bundle_manifest_sha256))
+            signed = self._signed_evidence.get((tenant, version.id, version.bundle_manifest_sha256, version.signature_id))
+            if not signed:
+                continue
             evidence_assets = self._shared_evidence(version)
-            if not frozen or tuple(asset.sha256 for asset in evidence_assets) != frozen:
+            if tuple(asset.sha256 for asset in evidence_assets) != signed:
                 continue
             doc = _extract_support_scope(evidence_assets, target)
             if (

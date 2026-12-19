@@ -786,17 +786,20 @@ def test_reregistered_evidence_cannot_extend_a_signed_assumption(platform, when)
     _assert_unavailable_then_supplement(client, world, opened, version_id)
 
 
-def test_missing_evidence_at_freeze_cannot_be_backfilled_at_lookup(platform):
+@pytest.mark.parametrize("stage", ["freeze", "signature_verification"])
+def test_missing_evidence_cannot_be_backfilled_at_lookup(platform, stage):
     client, world = platform
 
-    class MissingAtFreezeSeeder(CustomResearchSeeder):
+    class MissingEvidenceSeeder(CustomResearchSeeder):
         def call(self, persona, method, path, body=None, **kwargs):
-            if path.endswith("/freeze"):
-                version_id = path.split("/")[-2]
+            freezing = stage == "freeze" and path.endswith("/freeze")
+            verifying = stage == "signature_verification" and path == "/webhooks/analyst-signatures"
+            if freezing or verifying:
+                version_id = path.split("/")[-2] if freezing else body["report_version_id"]
                 version = world.modules["M07"].repository.snapshot().versions[world.tenant_id, version_id]
                 asset_id, = version.evidence_snapshot_asset_ids
                 # M07 still has the ID and digest, but the bytes are unavailable
-                # until after freeze. A later read cannot establish the original.
+                # during this step. A later read cannot establish the original.
                 evidence = world.assets.pop(asset_id)
                 try:
                     return super().call(persona, method, path, body, **kwargs)
@@ -804,7 +807,7 @@ def test_missing_evidence_at_freeze_cannot_be_backfilled_at_lookup(platform):
                     world.assets[asset_id] = evidence
             return super().call(persona, method, path, body, **kwargs)
 
-    report = publish_research(MissingAtFreezeSeeder(client, world, support_payload=_support_payload(utc_now())))
+    report = publish_research(MissingEvidenceSeeder(client, world, support_payload=_support_payload(utc_now())))
     assert report["stage"] == "published"
     opened = _open_decision_case(client, "model")
     _assert_unavailable_then_supplement(client, world, opened, report["report_version_id"])
