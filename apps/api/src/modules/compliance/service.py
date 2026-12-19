@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+from datetime import datetime
 from functools import partial
 from typing import Any, Mapping
 from uuid import UUID, uuid5
@@ -97,6 +99,76 @@ def _matches_appended_revision(
         return original["revision_sha256"] == present["revision_sha256"] == digest
     except (KeyError, TypeError, ValueError):
         return False
+
+
+def _recorded_at(value: Any) -> bool:
+    """Accept the UTC timestamps written by _at, including whole seconds."""
+    if not isinstance(value, str) or not value.endswith("Z"):
+        return False
+    try:
+        return datetime.fromisoformat(value).isoformat().replace("+00:00", "Z") == value
+    except ValueError:
+        return False
+
+
+def _matches_asset(evidence: Any, asset_id: Any) -> bool:
+    if not isinstance(evidence, Mapping) or not isinstance(asset_id, str):
+        return False
+    try:
+        canonical_id = str(UUID(asset_id))
+    except ValueError:
+        return False
+    return (
+        evidence.get("asset_id") == canonical_id
+        and isinstance(evidence.get("sha256"), str)
+        and re.fullmatch(r"[a-f0-9]{64}", evidence["sha256"]) is not None
+        and isinstance(evidence.get("label"), str)
+        and 1 <= len(evidence["label"]) <= 160
+    )
+
+
+def _matches_decision(
+    op: str, body: dict, actor_id: str, response: Mapping, original: Mapping, present: Mapping,
+) -> bool:
+    decision = body.get("decision")
+    if op == POLICY_DECIDE:
+        if decision not in ("approve", "return") or any(
+            row.get(field) != body[field] for row in (original, present) for field in ("service_scope", "document")
+        ):
+            return False
+        entry = original.get("decision")
+        current = present.get("decision")
+    else:
+        # A withdrawal appends to the approval. The last historical decision
+        # must still occupy its original slot, even if it is no longer last.
+        history, now = original.get("decisions"), present.get("decisions")
+        index = 1 if decision == "withdraw" else 0
+        if (
+            not isinstance(history, list) or len(history) != index + 1
+            or not isinstance(now, list) or len(now) <= index
+        ):
+            return False
+        entry, current = history[index], now[index]
+        if decision == "withdraw":
+            if response.get("effective_revision") is not None:
+                return False
+        elif decision == "approve" and response.get("effective_revision") != body["revision"]:
+            return False
+
+    outcome = {"approve": "approved", "return": "returned", "withdraw": "withdrawn"}
+    if not isinstance(entry, Mapping) or entry != current or decision not in outcome:
+        return False
+    at = entry.get("at")
+    return (
+        original.get("state") == outcome[decision]
+        and entry.get("decision") == decision
+        and entry.get("actor_id") == actor_id
+        and entry.get("reason") == body.get("reason")
+        and _matches_asset(entry.get("evidence"), body.get("evidence_asset_id"))
+        and _recorded_at(at)
+        and (op == POLICY_DECIDE or at == response.get("updated_at"))
+        and (decision != "approve" or at == original.get("effective_at") == present.get("effective_at"))
+    )
 
 
 def _target(rows: list[dict], body: dict) -> dict:
@@ -294,10 +366,22 @@ class ComplianceService:
                 maker = UUID(row["created_by"])
             except ValueError:
                 return False
-            if op in {DECIDE, POLICY_DECIDE}:
-                return maker != actor.actor_id
+            if op in {DECIDE, POLICY_DECIDE} and maker == actor.actor_id:
+                return False
+            if op == SUBMIT and maker != actor.actor_id:
+                return False
+            if not historical:
+                return True
+
+            present = current_versions[revision - 1]
             if op == SUBMIT:
-                return maker == actor.actor_id
+                at = row.get("submitted_at")
+                return (
+                    row.get("state") == "submitted" and _recorded_at(at)
+                    and at == state.get("updated_at") == present.get("submitted_at")
+                )
+            if op in {DECIDE, POLICY_DECIDE}:
+                return _matches_decision(op, payload_dict, str(actor.actor_id), state, row, present)
             return True
 
         def can_read_object(agg: AggregateRecord | None) -> bool:
