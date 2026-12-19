@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+import re
 from typing import Any, Callable
 
 from longhao_platform.synthetic_identities import PERSONAS
@@ -132,6 +133,14 @@ def _invalid_constant(_value: str) -> None:
     raise ValueError("Invalid JSON number")
 
 
+def _mentions_support_kind(text: str) -> bool:
+    # A broken document (including a truncated array) may still contain the
+    # ASCII tag as JSON Unicode escapes. Use this hint only for rejection.
+    if "\\u" in text:
+        text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m[1], 16)), text)
+    return SUPPORT_SCOPE_KIND in text
+
+
 def _extract_support_scope(evidence_assets: list[AssetRecord], target: dict[str, Any]) -> dict[str, Any] | None:
     """Extract the single structured support-scope document for ``target``.
 
@@ -141,15 +150,15 @@ def _extract_support_scope(evidence_assets: list[AssetRecord], target: dict[str,
     match = None
     for asset in evidence_assets:
         text = asset.content.strip()
-        if not text.startswith("{") and SUPPORT_SCOPE_KIND not in text:
+        if not text.startswith("{"):
+            if _mentions_support_kind(text):
+                return None
             continue
         try:
             doc = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
         except (ValueError, RecursionError):
-            if SUPPORT_SCOPE_KIND in text:
-                return None
-            continue
-        if not isinstance(doc, dict):
+            # Duplicate keys can occur before the decoder reaches "kind".
+            # Never infer an unrelated attachment from a failed object parse.
             return None
         if doc.get("kind") != SUPPORT_SCOPE_KIND:
             continue

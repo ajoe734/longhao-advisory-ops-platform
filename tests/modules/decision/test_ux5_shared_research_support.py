@@ -1042,7 +1042,8 @@ def test_link_research_auth_expected_version_idempotency_and_outbox_rollback(pla
 @pytest.mark.parametrize("malformed_sibling", [
     '{"kind": "shared_research_support_scope", "instrument": {"market": "TWSE", "instrument_code": "2330"}',
     '[{"kind":"shared_research_support_scope","direction":"short"}',
-], ids=["truncated_object", "truncated_array"])
+    r'[{"k\u0069nd":"shared\u005Fresearch_support_scope","direction":"short"}',
+], ids=["truncated_object", "truncated_array", "escaped_truncated_array"])
 def test_malformed_support_scope_fails_closed_even_with_valid_sibling(platform, malformed_sibling):
     client, world = platform
     now = utc_now()
@@ -1077,6 +1078,25 @@ def test_escaped_support_kind_cannot_hide_conflicting_direction_keys(platform):
     )
     opened = _open_decision_case(client, "model")
     _assert_unavailable_then_supplement(client, world, opened, report["report_version_id"])
+
+
+@pytest.mark.parametrize("attachment", [
+    {"kind": "analyst_note", "summary": "一般研究附件"},
+    '[{"kind":"reference","source":"valuation"}]',
+    "[附註] 估值資料",
+], ids=["object", "array", "text"])
+def test_valid_escaped_scope_and_ordinary_attachments_remain_linkable(platform, attachment):
+    client, world = platform
+    payload = json.dumps(_support_payload(utc_now())).replace('"kind": "shared', r'"k\u0069nd": "\u0073hared')
+    report = publish_research(
+        CustomResearchSeeder(client, world, support_payload=payload, extra_support_payload=attachment),
+    )
+    opened = _open_decision_case(client, "model")
+    match, = opened.json()["formal_research"]
+    assert match["report_version_id"] == report["report_version_id"]
+    linked = action(client, opened, "link_research", actor="research-supervisor", report_version_id=report["report_version_id"])
+    assert linked.status_code == 200
+    assert linked.json()["linked_research"] == match
 
 
 def test_multi_instrument_report_requires_target_recommendation_publication(platform):
