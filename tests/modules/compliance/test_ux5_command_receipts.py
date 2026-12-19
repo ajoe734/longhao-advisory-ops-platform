@@ -434,6 +434,78 @@ def test_execution_evidence_bound_to_original_command(platform, committed_comman
     assert not unexpected, str(unexpected)
 
 
+def test_multiple_uses_keep_their_own_policy_references_after_replacement(platform, committed_commands, monkeypatch):
+    client, runtime = platform
+    service = _lookup_service(runtime)
+    marketer, supervisor = _auth(runtime, MARKETING), _auth(runtime, SUPERVISOR)
+    template = next(record[5] for record in committed_commands if record[1] == PROPOSE)
+    decisions = [record for record in committed_commands if record[1] == POLICY_DECIDE]
+
+    def revise_policy(document, decision):
+        version = decisions[-1][-1]["version"]
+        proposal = {**template, "document": document, "change_summary": f"合成修訂 {version}"}
+        _, board = _commit_http(client, runtime, "/policies/versions", proposal, REVIEWER, version=version)
+        selector = {"service_scope": template["service_scope"], "document": document}
+        line = next(line for line in board["lines"] if all(line[k] == v for k, v in selector.items()))
+        body = {
+            **selector, **target(line["versions"][-1]), "decision": decision, "reason": "合成制度覆核",
+            "evidence_asset_id": asset(client, f"合成制度核決 {version}", SUPERVISOR)["asset_id"],
+        }
+        key, saved = _commit_http(client, runtime, "/policies/decisions", body, SUPERVISOR, version=version + 1)
+        decisions.append((supervisor, POLICY_DECIDE, supervisor.tenant_id, version, key, body, saved))
+
+    for document in ("business_plan_v25", "internal_control", "disclosure"):
+        revise_policy(document, "approve")
+    _, material = _commit_http(client, runtime, "/materials", draft(client, scope=template["service_scope"]), MARKETING)
+    material_id = UUID(material["id"])
+    path = f"/materials/{material_id}"
+    row = material["versions"][0]
+    _commit_http(client, runtime, path + "/submissions", target(row), MARKETING, version=1)
+    approval = {**target(row), "decision": "approve", "reason": "合成使用",
+                "evidence_asset_id": asset(client, "合成使用核准", REVIEWER)["asset_id"]}
+    _commit_http(client, runtime, path + "/decisions", approval, REVIEWER, version=2)
+    uses = []
+    for version in (3, 4, 5):
+        if version == 4:
+            revise_policy("contract", "return")
+        if version == 5:
+            revise_policy("contract", "approve")
+        body = use(client, row, opportunities=1, conversions=0)
+        key, saved = _commit_http(client, runtime, path + "/uses", body, MARKETING, version=version)
+        uses.append((marketer, USE, material_id, version, key, body, saved))
+    _commit_http(client, runtime, path + "/versions", draft(client, "後續素材"), MARKETING, version=6)
+    current = runtime.store._aggregates[marketer.tenant_id, MATERIAL, material_id].state
+    references = [entry["policy_versions"] for entry in current["uses"]]
+    assert [next(ref["revision"] for ref in refs if ref["document"] == "contract") for refs in references] == [1, 1, 3]
+    for record in decisions + uses:
+        assert _lookup_record(service, record)["result"] == {**record[-1], "allowed_actions": []}
+
+    _, _, _, version, key, body, saved = uses[0]
+    before = _snapshot(runtime.store)
+    replay = write(client, path + "/uses", body, MARKETING, version=version, key=key)
+    assert replay.headers["Idempotency-Replayed"] == "true" and replay.json() == saved
+    _assert_zero_delta(runtime.store, before)
+
+    _, (_, response, _) = _receipt_snapshots(runtime.store, uses[0])
+    with monkeypatch.context() as patch:
+        patch.setitem(current["uses"][0], "opportunities", True)
+        assert _lookup_record(service, uses[0]) == {"kind": "unknown"}
+    with monkeypatch.context() as patch:
+        patch.setitem(current, "uses", [current["uses"][1], *current["uses"][1:]])
+        assert _lookup_record(service, uses[0]) == {"kind": "unknown"}
+        assert _lookup_record(service, uses[1]) == {"kind": "unknown"}
+    with monkeypatch.context() as patch:
+        patch.setitem(references[0][0], "revision", True)
+        invalid_revision = _lookup_record(service, uses[0])
+    with monkeypatch.context() as patch:
+        for state in (current, response):
+            patch.setitem(state["uses"][0], "policy_versions", [])
+        missing_refs = _lookup_record(service, uses[0])
+    assert _lookup_record(service, uses[0])["kind"] == "accepted"
+    assert [invalid_revision["kind"], missing_refs["kind"]] == ["unknown", "unknown"]
+    assert invalid_revision == missing_refs == {"kind": "unknown"}
+
+
 def test_wrong_object_operation_version_or_payload_returns_unknown_without_writes(platform):
     client, runtime = platform
     service = _lookup_service(runtime)
