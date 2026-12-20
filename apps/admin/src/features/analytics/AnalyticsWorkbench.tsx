@@ -91,13 +91,13 @@ function ledgerCurrencyMatches(data: Economics) {
   return data.currency === "TWD" && data.entries.every(row => row.currency === data.currency);
 }
 
-function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck | { mismatch: string } {
-  if (!authorized) return "unchecked";
-  if (result.kind === "loading") return "pending";
-  if (result.kind === "error") return result.forbidden ? "restricted" : "failed";
+function checkCosts(authorized: boolean, result: Load<Economics>): { checked: CostCheck; mismatch?: string } {
+  if (!authorized) return { checked: "unchecked" };
+  if (result.kind === "loading") return { checked: "pending" };
+  if (result.kind === "error") return { checked: result.forbidden ? "restricted" : "failed" };
   // A revenue gap also nulls cost totals. Allocations still identify the cost categories.
   const data = result.value;
-  if (!ledgerCurrencyMatches(data) || data.allocations.some(row => row.currency !== data.currency)) return "currencyGap";
+  if (!ledgerCurrencyMatches(data) || data.allocations.some(row => row.currency !== data.currency)) return { checked: "currencyGap" };
   // Only compare reported amounts. An absent share contributes nothing to a
   // verified category, but an absent display value must stay unavailable.
   const differs = (value: Amount, expected: bigint) => isAmount(value) && costCents(value) !== expected;
@@ -105,7 +105,7 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck | {
   const categories = new Map<string, { total: bigint; shares: Map<string, bigint> }>();
   for (const row of data.allocations) {
     const allocation = verifiedAllocation(row);
-    if (!allocation) return "allocationGap";
+    if (!allocation) return { checked: "allocationGap" };
     const category = categories.get(row.category) ?? { total: 0n, shares: new Map<string, bigint>() };
     category.total += allocation.total;
     for (const [id, cents] of allocation.shares) {
@@ -114,28 +114,32 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck | {
     }
     categories.set(row.category, category);
   }
+  if (Object.keys(costLabels).some(key => !categories.has(key))) return { checked: "missing" };
+  // A ledger gap can disable the statement without invalidating independent
+  // unit-cost observations. Still flag inconsistent figures on the statement.
+  const mismatch = (field: string): { checked: CostCheck; mismatch: string } => ({
+    checked: data.state === "unavailable" ? "complete" : "allocationGap", mismatch: field,
+  });
   let grandTotal = 0n;
-  for (const [category, label] of Object.entries(costLabels)) {
-    const verified = categories.get(category);
-    if (!verified) return "missing";
-    const { total: categoryTotal, shares } = verified;
+  for (const [category, { total: categoryTotal, shares }] of categories) {
+    const label = costLabels[category];
     grandTotal += categoryTotal;
-    if (differs(data.cost_totals[category], categoryTotal)) return { mismatch: `全體 · ${label}` };
+    if (differs(data.cost_totals[category], categoryTotal)) return mismatch(`全體 · ${label}`);
     for (const chain of data.chains) {
       if (differs(chain.costs[category], shares.get(chain.id) ?? 0n)) {
-        return { mismatch: `${chainLabels[chain.id]} · ${label}` };
+        return mismatch(`${chainLabels[chain.id]} · ${label}`);
       }
     }
   }
-  if (differs(data.total_cost, grandTotal)) return { mismatch: "全體 · 總服務成本" };
+  if (differs(data.total_cost, grandTotal)) return mismatch("全體 · 總服務成本");
   for (const chain of data.chains) {
     if (differs(chain.total_cost, chainTotals.get(chain.id) ?? 0n)) {
-      return { mismatch: `${chainLabels[chain.id]} · 總服務成本` };
+      return mismatch(`${chainLabels[chain.id]} · 總服務成本`);
     }
   }
   // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
-  return data.state === "complete" && Object.keys(costLabels).some(key => !isAmount(data.cost_totals[key]))
-    ? "incompleteTotals" : "complete";
+  const incomplete = data.state === "complete" && Object.keys(costLabels).some(key => !isAmount(data.cost_totals[key]));
+  return { checked: incomplete ? "incompleteTotals" : "complete" };
 }
 
 // Both adapters emit one observed unit-cost sample per service chain. Compare
@@ -328,7 +332,8 @@ function summarizeEconomics(data: Economics, costs: CostCheck, mismatch?: string
       chain.flows.recognized, hasRecognition(chain.id), chain.contribution) })),
   ];
   const incomplete = contributions.some(item => item.value === null);
-  const status = mismatch ? `不可計算（分攤金額不一致：${mismatch}）` : state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
+  const status = mismatch ? `不可計算（分攤金額不一致：${mismatch}）`
+    : state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
   const gap = costs === "incompleteTotals" ? labels.missing : state !== "complete" || incomplete ? status : null;
   return { state, contributions, status, gap };
 }
@@ -410,8 +415,7 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if ((summary && !selection) || result.kind === "error" ||
         (drill.result.kind === "error" && drill.result.forbidden)) saved[side] = undefined;
   }, [summary, selection, result, drill.result, saved, side]);
-  const check = checkCosts(!!summary?.can_view_economics, economicsResult);
-  const checked = typeof check === "string" ? check : "allocationGap";
+  const { checked, mismatch } = checkCosts(!!summary?.can_view_economics, economicsResult);
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
   const conflict = summary && (disputed === summary ||
@@ -424,7 +428,7 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   const costs = conflict ? "conflict" : checked;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
-    economics: economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs, typeof check === "string" ? undefined : check.mismatch) : undefined,
+    economics: economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs, mismatch) : undefined,
     result, column: summary && { data: summary, costs, onSelect: setSelection },
     selection: showDrill, setSelection, drill, conflict, costs, economicsResult,
     retryEconomics: () => setEconRetry(n => n + 1),

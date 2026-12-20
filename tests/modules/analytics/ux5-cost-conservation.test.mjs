@@ -16,10 +16,11 @@ const [bundle] = await require("vite").build({
 const script = bundle.output.find(item => item.type === "chunk").code;
 
 const cutoff = "2026-12-20T03:30:00.123456Z";
-const identities = ["finance-operator", "delivery-operator", "sales-supervisor"].map((key, i) => ({
+const identities = ["finance-operator", "delivery-operator"].map((key, i) => ({
   key, label: key, group: "合成測試", roles: [key.replace("-", "_")], actor_type: "human",
   actor_id: "00000000-0000-4000-8000-00000000000" + i, authorization: "Bearer synthetic-" + key,
 }));
+
 async function until(check) {
   for (let i = 0; i < 300; i++) {
     if (check()) return;
@@ -105,3 +106,73 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     assert.equal(v.reads.length, 2);
   });
 }
+
+for (const [field, change, location] of [
+  ["category total", d => { d.cost_totals.ai = "10.01"; }, "全體 · AI"],
+  ["grand total", d => { d.total_cost = "49.99"; }, "全體 · 總服務成本"],
+  ["chain total", d => { d.chains[0].total_cost = "0"; }, "線上訂閱 · 總服務成本"],
+  ["positive share reported as zero", d => { d.chains[0].costs.data = "0"; }, "線上訂閱 · 資料"],
+  ["balanced chain swap", d => {
+    d.chains[0].costs.labor = "9";
+    d.chains[1].costs.labor = "1";
+    d.chains[0].total_cost = "49";
+    d.chains[1].total_cost = "1";
+  }, "線上訂閱 · 人工"],
+  ["missing field plus contradiction", d => {
+    d.cost_totals.ai = null;
+    d.chains[0].costs.fulfilment = "10.001";
+  }, "線上訂閱 · 履約"],
+]) {
+  test("rejects " + field, async t => {
+    const data = statement();
+    change(data);
+    const v = await mount(t, data);
+    rejected(v);
+    assert.ok(v.find(".analytics-economics p").textContent.includes(location));
+  });
+}
+
+test("multiple sources, exact cents beyond Number precision, explicit zero and one-cent mismatch", async t => {
+  const data = statement();
+  const ai = data.allocations[1];
+  ai.source_cost = ai.shares[0].amount = "0";
+  data.cost_totals.ai = data.chains[0].costs.ai = "0";
+  data.allocations.push({ ...ai, category: "labor", source: { ...ai.source, id: "extra" },
+    source_cost: "9007199254740993.01", shares: [{ chain: chains[0], amount: "9007199254740993.01", weight: 1 }] });
+  data.cost_totals.labor = data.chains[0].costs.labor = "9007199254741003.01";
+  data.total_cost = data.chains[0].total_cost = "9007199254741033.01";
+  data.contribution = data.chains[0].contribution = "-" + data.total_cost;
+  const v = await mount(t, data);
+  assert.deepEqual(v.cells("AI"), ["0", "0", "0", "0"]);
+  assert.equal(v.cells("服務貢獻")[0], "-9,007,199,254,741,033.01");
+  data.total_cost = "9007199254741033.02";
+  v.button("套用").click();
+  await until(() => v.find(".analytics-economics p")?.textContent.includes("分攤金額不一致"));
+  rejected(v);
+});
+
+test("missing cells remain absent and only dependent contributions are withheld", async t => {
+  const data = statement();
+  data.cost_totals.ai = null;
+  data.chains[1].total_cost = null;
+  const v = await mount(t, data);
+  assert.deepEqual(v.cells("AI"), ["—", "10", "0", "0"]);
+  assert.deepEqual(v.cells("總服務成本"), ["50", "50", "—", "0"]);
+  assert.deepEqual(v.cells("服務貢獻"), ["不可計算", "-50", "不可計算", "0"]);
+});
+
+test("switching identity drops finance evidence and its open gap", async t => {
+  const v = await mount(t, statement("999", "4995"));
+  rejected(v);
+  v.button("查資料缺口").click();
+  const panel = '.analytics section[aria-label="資料缺口"]';
+  await until(() => v.find(panel));
+  const select = v.find(".identity select");
+  select.value = "delivery-operator";
+  select.dispatchEvent(new v.window.Event("change", { bubbles: true }));
+  await until(() => !v.find(panel) && v.button("查資料缺口"));
+  v.button("查資料缺口").click();
+  await until(() => v.find(panel)?.textContent.includes("沒有可核對的指標"));
+  assert.doesNotMatch(v.find(".analytics").textContent, /分攤金額不一致|cost-v1|三條服務鏈的收入與成本/);
+  assert.equal(v.reads.length, 1);
+});
