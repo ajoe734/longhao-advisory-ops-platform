@@ -76,8 +76,11 @@ class SplitCosts(Costs):
         rows[-2] = replace(rows[-2], numerator=Decimal("4.99" if self.size == 40 else "2.49"),
                            denominator=Decimal(2 if self.size == 40 else 1))
         rows[-1] = replace(rows[-1], group="online_model", numerator=Decimal("0.01"))
-        if getattr(self, "guided_only", False):
+        if self.variant == "guided_only":
             rows.pop()
+        elif self.variant == "hidden_guided":
+            rows.append(replace(rows[0], id="hidden-guided", numerator=Decimal(0),
+                                detail_roles=frozenset({self.hidden_role})))
         return replace(d, samples=tuple(rows))
 
 class HouseholdCosts(Costs):
@@ -99,9 +102,11 @@ def samples(actor, hidden_role, parent=False, split=False, households=False):
     out = {}
     for size in (40, 41 if split or households else 50):
         facts.size, facts.hidden_role = size, hidden_role
+        facts.variant = None
         overview = checked("Overview", service.view(p, *args))
         if split:
-            out[f"known{size}"] = json.loads(json.dumps(overview))
+            if size == 40:
+                out["known40"] = json.loads(json.dumps(overview))
             m = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
             m["groups"][0]["observations"] = None
             checked("Overview", overview)
@@ -116,9 +121,15 @@ def samples(actor, hidden_role, parent=False, split=False, households=False):
         out[str(size)] = dict(overview=overview,
             economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
             pages=[checked("RecordResult", page) for page in pages])
-        if split and size == 41:
-            facts.guided_only = True
-            out["guided"] = dict(out["41"], overview=checked("Overview", service.view(p, *args)))
+        if split:
+            # Both variants keep the same authorized rows as the original pages.
+            facts.variant = "hidden_guided" if size == 40 else "guided_only"
+            alternate = checked("Overview", service.view(p, *args))
+            assert pages == [service.records(p, "service_cost_per_customer", *args, None, offset, 20) for offset in (0,20)]
+            if size == 40:
+                out["known41"] = alternate
+            else:
+                out["guided"] = dict(out["41"], overview=alternate)
         if households:
             if size == 40:
                 short = json.loads(json.dumps(overview))
