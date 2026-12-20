@@ -102,6 +102,28 @@ export function matchesRevenue(view, rows, row, problems, lookup) {
   });
 }
 
+export function checkAnalytics(http, denied) {
+  const [, overview, ledger] = http;
+  const url = new URL(overview.path, "https://example.invalid");
+  const query = new URLSearchParams({
+    period_start: url.searchParams.get("period_start"), period_end: url.searchParams.get("period_end"),
+    mode: "module_data",
+  });
+  assert.equal(overview.path, metrics + "?" + query);
+  if (denied) {
+    assert.equal(overview.body.code, "ANALYTICS_ACCESS_DENIED");
+    assert.equal(ledger, undefined);
+    return;
+  }
+  assert.equal(overview.body.can_view_economics, true);
+  assert.equal(overview.body.mode, "module_data");
+  query.set("as_of", overview.body.period.as_of);
+  assert.equal(ledger.path, economics + "?" + query);
+  assert.deepEqual(ledger.body.period, overview.body.period);
+  assert.equal(ledger.body.metric_version, overview.body.metric_version);
+  assert.equal(ledger.body.mode, overview.body.mode);
+}
+
 async function press(page, button, key) {
   assert.ok(await button.evaluate(node => node === document.activeElement && !node.disabled));
   const observed = await button.evaluateHandle(node => {
@@ -153,6 +175,7 @@ async function revenue(page, trace, check, actors) {
         path: response.url().slice(origin.length), status: response.status(), etag: headers.etag ?? null,
         correlation: headers["x-correlation-id"], body: await response.json() });
     }
+    if (phase === "list" || phase === "denied") checkAnalytics(http, denied);
     if (phase === "list") {
       rows = http[0].body.items;
       assert.equal(rows.length, 2);
@@ -172,7 +195,7 @@ async function revenue(page, trace, check, actors) {
     })));
     const view = await screen.evaluate(readRevenue, denied);
     if (!matchesRevenue(view, denied ? [] : rows, row, problems, lookup)) check.failures.push(phase);
-    check.steps.push({ phase, http, keys: keys instanceof Array ? keys : [], view,
+    check.steps.push({ phase, http, keys: Array.isArray(keys) ? keys : [], view,
       roles: actor.roles, actor_type: actor.actor_type });
     await panel.evaluate(node => node.scrollIntoView({ block: "center" }));
     const box = await panel.boundingBox();
@@ -213,7 +236,7 @@ export function allowRequest(request, origin, entry, check) {
   if (url.pathname.startsWith("/api/")) {
     check.read_requests++;
     return url.href === origin + list || [metrics, economics].includes(url.pathname) ||
-      check.steps[0]?.http[0].body.items.some(row => url.href === origin + base + "/" + row.id);
+      Boolean(check.steps[0]?.http[0].body.items.some(row => url.href === origin + base + "/" + row.id));
   }
   return url.href === origin + entry.split("#")[0] || url.pathname.startsWith("/admin/assets/") ||
     ["/favicon.ico", "/health/ready", "/internal/platform/dev-identities"].includes(url.pathname) && !url.search;

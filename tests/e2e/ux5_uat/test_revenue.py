@@ -142,7 +142,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { readRevenue, matchesRevenue, allowRequest } from "./tests/e2e/ux5_uat/revenue.mjs";
+import { readRevenue, matchesRevenue, allowRequest, checkAnalytics } from "./tests/e2e/ux5_uat/revenue.mjs";
 const { trace, bootstrap } = JSON.parse(readFileSync(0, "utf8"));
 const root = resolve("apps/admin");
 const require = createRequire(resolve(root, "package.json"));
@@ -151,6 +151,16 @@ const { build } = require("vite");
 const { output } = await build({ root, configFile: false, logLevel: "error", build: { write: false } });
 const script = output.find(file => file.isEntry).code;
 const origin = "https://example.invalid";
+for (const [method, url] of [
+  ["POST", origin + "/api/v1/finance/revenue-runs"],
+  ["GET", origin + "/api/v1/finance/payments"],
+  ["GET", origin + "/api/v1/analytics/metrics/other/records"],
+  ["GET", "https://other.invalid/api/v1/analytics/metrics"],
+]) {
+  const check = { steps: [], write_requests: 0, external_requests: 0, read_requests: 0 };
+  assert.equal(allowRequest({ method: () => method, url: () => url }, origin, trace.entry, check), false);
+  assert.equal(check.write_requests + check.external_requests + check.read_requests, 1);
+}
 const views = [];
 for (const check of trace.checks) {
   const { window } = new JSDOM('<div id="root"></div>', { url: origin + trace.entry,
@@ -184,6 +194,12 @@ for (const check of trace.checks) {
     for (const step of check.steps) {
       const { phase, http } = step;
       const denied = phase.startsWith("denied");
+      if (phase === "list" || phase === "denied") checkAnalytics(http, denied);
+      if (phase === "list") {
+        const mixed = structuredClone(http);
+        mixed[2].path += "&as_of=other";
+        assert.throws(() => checkAnalytics(mixed, false));
+      }
       const row = rows.find(r => r.state === phase);
       const lookup = phase === "denied_detail" ? posted.id : "";
       const previous = screen();
