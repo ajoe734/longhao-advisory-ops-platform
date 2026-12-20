@@ -242,3 +242,40 @@ test("a shorter document limits restoration to the new bottom", async t => {
   await until(() => v.text().includes("assignment"));
   assert.deepEqual(v.calls, [105]);
 });
+
+test("single period reopens the matching finance details after a delayed economics read", async t => {
+  let returning = false;
+  const gate = Promise.withResolvers();
+  const v = await mount(t, async ({ path }, data) => {
+    if (path === "metrics") return { ...data, can_view_economics: true };
+    assert.equal(path, "service-economics");
+    if (returning) await gate.promise;
+    return {
+      period: data.period, mode: data.mode, metric_version: data.metric_version,
+      currency: "TWD", policy_state: "TBD", close_state: "mock_closed", state: "incomplete",
+      gaps: [], consolidated: { settled: "8" }, chains: [], allocations: [],
+      cost_totals: {}, total_cost: null, contribution: null,
+      entries: [{ kind: "settled", amount: "8", currency: "TWD", source: {
+        id: "ledger", at: data.period.start + "T01:00:00Z", module: "M14",
+        resource: "settlement_import", version: "v1", link: "/finance/reconciliation",
+      } }],
+    };
+  }, "finance-operator", "/finance/revenue");
+  const anchor = () => v.find(".analytics-economics details a");
+  await until(anchor);
+  const calls = [];
+  Object.defineProperty(v.window, "scrollY", { value: 490, configurable: true });
+  v.window.scrollTo = ({ top }) => calls.push([top, anchor().closest("details").open]);
+  anchor().closest("details").open = true;
+  anchor().click();
+  await until(() => !v.find(".analytics"));
+  returning = true;
+  Object.defineProperty(v.window, "scrollY", { value: 0 });
+  v.window.history.back();
+  await until(() => v.find(".analytics table"));
+  assert.deepEqual(calls, []);
+  gate.resolve();
+  await until(anchor);
+  assert.ok(v.window.document.activeElement === anchor());
+  assert.deepEqual(calls, [[490, true]]);
+});

@@ -49,7 +49,7 @@ export function useSourceReturn(view: View, settled: boolean) {
   const link = useRef<HTMLAnchorElement>(null);
   const cancelled = useRef(false);
   useLayoutEffect(() => {
-    view.returnTo = undefined;
+    if (view.returnTo === destination) view.returnTo = undefined;
     if (!destination || cancelled.current) return;
     if (document.activeElement !== document.body) {
       cancelled.current = true;
