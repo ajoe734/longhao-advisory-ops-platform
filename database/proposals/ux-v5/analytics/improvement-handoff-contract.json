@@ -4,9 +4,28 @@
   "parent": "UX5-KPI",
   "step": "UC-21-H/04",
   "entry": "modules.analytics.improvement_handoff.ImprovementHandoff",
-  "transport": null,
+  "transport": {
+    "task": "UX5-KPI-DEV-20",
+    "status": "module_http_only",
+    "auth": "Depends(authenticate) supplies Principal. No query parameters, client identity or port fields.",
+    "body": "application/json object, all input fields required, extra fields forbidden including nested selection",
+    "success": "200 application/json",
+    "errors": {
+      "format": "application/problem+json via PlatformError. FastAPI request parsing failures use its standard 422 JSON detail.",
+      "400": ["UNTRUSTED_TENANT_HEADER"],
+      "401": ["AUTHENTICATION_REQUIRED"],
+      "403": ["ANALYTICS_ACCESS_DENIED", "IMPROVEMENT_SOURCE_DENIED"],
+      "409": ["IMPROVEMENT_SOURCE_CHANGED"],
+      "422": ["IMPROVEMENT_INVALID", "ANALYTICS_PERIOD_INVALID"],
+      "target": "Propagate target PlatformError including authorization, expected version and key conflicts."
+    },
+    "pending": ["central OpenAPI/catalog/RBAC", "UI transport", "authorized durable M10/M13 ports"]
+  },
   "mode": "module_data",
   "preview": {
+    "method": "POST",
+    "path": "/api/v1/analytics/improvements/preview",
+    "operationId": "preview_analytics_improvement",
     "input": ["metric", "group", "record_id", "start", "end", "as_of"],
     "period": "Asia/Taipei [start,end), canonical UTC as_of from AnalyticsService",
     "returns": ["selection", "metric_version", "source_version", "rule_versions", "unit", "value", "numerator", "denominator", "evidence", "fingerprint"],
@@ -14,6 +33,16 @@
     "evidence": ["module", "resource", "id", "version", "at"]
   },
   "submit": {
+    "method": "POST",
+    "path": "/api/v1/analytics/improvements/submit",
+    "operationId": "submit_analytics_improvement",
+    "selection": "same object as preview input",
+    "returns": ["state", "work_id"],
+    "states": {
+      "not_connected": "No configured target. work_id is null.",
+      "unknown": "Uncertain lookup, execution or receipt. work_id is null. Resubmit the identical request and key to look up first.",
+      "confirmed": "Matching receipt. work_id is a nonblank string."
+    },
     "input": ["selection", "fingerprint", "module", "owner_id", "problem", "measure", "target", "observe_from", "observe_until", "expected_version", "idempotency_key"],
     "extra_fields": "forbid",
     "owner_id": "nonzero canonical UUID, target must authorize assignee",
