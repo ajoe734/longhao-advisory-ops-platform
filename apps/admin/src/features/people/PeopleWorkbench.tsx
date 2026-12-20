@@ -1,5 +1,5 @@
-import { useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { useDraft } from "../../shell/drafts";
+import { useContext, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Drafts, useDraft } from "../../shell/drafts";
 import { attachSyntheticEvidence, type DevIdentity } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
 import {
@@ -238,7 +238,15 @@ function sameView(draft: StaffDraft, view: StaffView) {
 // One shell draft for the login. A single leave decision covers all open and
 // collapsed forms for this person, but a type switch only replaces the proposal.
 function useStaffDrafts(session: PeopleSession) {
-  const [saved, save] = useDraft(`people:${session.id}`);
+  const key = `people:${session.id}`;
+  const shell = useContext(Drafts);
+  const [saved, save] = useDraft(key);
+  useLayoutEffect(() => {
+    // A hash-only remount renders before the previous useDraft cleanup asks
+    // whether to keep edits. Consume that handoff after cleanup, before any GET resolves.
+    const kept = shell?.get(key);
+    if (kept) save(kept);
+  }, [shell, key]);
   const entries = useMemo<StaffDraft[]>(() => saved ? JSON.parse(saved) : [], [saved]);
   const [forms] = useState(() => new Map<HTMLFormElement, ReturnType<typeof draftKey>>());
 
@@ -328,9 +336,9 @@ function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
   const [selected, setSelected] = useState<ChangeKind | null>(null);
   const [invalidScope, setInvalidScope] = useState("");
   const allowed = result.kind === "ready" ? allowedChanges(result.value) : [];
-  const saved = result.kind === "ready" && drafts.entries.find(row => sameView(row, result.value) &&
-    allowed.some(item => item === row.purpose));
-  const kind = selected && allowed.includes(selected) ? selected : (saved && allowed.find(item => item === saved.purpose)) || allowed[0];
+  const saved = result.kind === "ready" ? drafts.entries.find(row => sameView(row, result.value) &&
+    allowed.some(item => item === row.purpose)) : undefined;
+  const kind = selected && allowed.includes(selected) ? selected : allowed.find(item => item === saved?.purpose) ?? allowed[0];
   useLayoutEffect(() => {
     if (result.kind !== "ready") return;
     const view = result.value;

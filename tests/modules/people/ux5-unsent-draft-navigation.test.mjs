@@ -370,3 +370,82 @@ test("same login route remount obeys the shared keep and discard prompt", async 
   assert.equal(prompts.length, 2);
   assert.equal(window.sessionStorage.length, 0);
 });
+
+test("only an explicit submit writes the restored proposal, unknown envelope survives navigation intact", async t => {
+  const { window, model, proposal, visit, posts, prompts, find } = await mount(t);
+  fill(proposal(), { reason: "核對原命令", effective_at: effective, evidence_id: id(41) });
+  proposal().querySelector("[value=analyst]").click();
+  await visit(B);
+  await visit(A);
+  assert.equal(posts.length, 0);
+  assert.equal(proposal().checkValidity(), false);
+  fill(proposal(), { evidence_id: id(42) });
+  assert.ok(proposal().checkValidity());
+  model.expectedPosts = 1;
+  proposal().requestSubmit();
+  await until(() => find('[data-state="unknown"]'));
+  const [request] = posts;
+  assert.equal(request.url, staffPath(A) + "/changes");
+  assert.equal(request.version, '"3"');
+  assert.match(request.key, /^people:/);
+  assert.deepEqual(JSON.parse(request.body), { kind: "transfer", effective_at: "2026-12-20T00:00:00.000Z",
+    reason: "核對原命令", evidence_id: id(42), details: { roles: ["analyst"] } });
+  const storage = window.sessionStorage;
+  assert.equal(storage.length, 1);
+  const key = storage.key(0);
+  const original = storage.getItem(key);
+  assert.equal(JSON.parse(original).body, request.body);
+  await visit(B);
+  assert.equal(find('[data-state="unknown"]'), null);
+  fill(proposal(), { reason: "乙保留" });
+  await visit(A);
+  await until(() => find('[data-state="unknown"]')?.textContent.includes(request.key));
+  assert.equal(proposal().elements.reason.value, "");
+  assert.ok(proposal().querySelector("[type=submit]").disabled);
+  await visit(B);
+  assert.equal(proposal().elements.reason.value, "乙保留");
+  assert.equal(prompts.length, 2, "the submitted command is never offered as an unsent draft");
+  assert.deepEqual(Object.entries(storage), [[key, original]]);
+});
+
+test("a verified return submits only its own reason once and never repopulates the cleared form", async t => {
+  const { model, posts, visit, decision, find, window } = await mount(t);
+  fill(decision(id(10)), { reason: "請補件" });
+  await visit(B);
+  await visit(A);
+  assert.equal(posts.length, 0);
+  model.expectedPosts = 1;
+  model.post = () => {
+    const view = model[staffPath(A)];
+    const receipt = { ...view.history[0], revision: 2, state: "returned", checker_id: operator.actor_id,
+      decision_reason: "請補件", decided_at: at };
+    view.staff = { ...A, revision: 4 };
+    view.history[0] = receipt;
+    return Response.json(receipt);
+  };
+  decision(id(10)).querySelector("[value=return]").click();
+  await until(() => find(".panel.people-stack")?.textContent.includes("退回原因已記錄。"));
+  assert.equal(posts[0].url, "/api/v1/people/changes/" + id(10) + "/decision");
+  assert.equal(posts[0].version, '"1"');
+  assert.deepEqual(JSON.parse(posts[0].body), { decision: "return", reason: "請補件" });
+  assert.equal(decision(id(10)), null);
+  assert.equal(window.sessionStorage.length, 0);
+  await visit(B);
+  model[staffPath(A)] = detail(A, 10);
+  await visit(A);
+  assert.equal(decision(id(10)).elements.reason.value, "");
+});
+
+test("a rejected command leaves its editable inputs available for a confirmed switch", async t => {
+  const { model, visit, proposal, find, window } = await mount(t);
+  model.post = () => new Response(null, { status: 422 });
+  model.expectedPosts = 1;
+  fill(proposal(), { reason: "待修正", evidence_id: id(44), effective_at: effective });
+  proposal().requestSubmit();
+  await until(() => find(".panel.people-stack [role=alert]"));
+  assert.equal(window.sessionStorage.length, 0);
+  await visit(B);
+  await visit(A);
+  assert.equal(proposal().elements.reason.value, "待修正");
+  assert.equal(proposal().elements.evidence_id.value, "");
+});
