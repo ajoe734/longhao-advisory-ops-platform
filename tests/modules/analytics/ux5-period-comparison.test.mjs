@@ -554,3 +554,48 @@ if (process.env.GITHUB_ACTIONS === "true" && process.env.UX5_SHA && process.env.
     }, null, 2));
   });
 }
+
+test("a placeholder shared by both responses is not a verified source version", async t => {
+  const view = await mount(t, (_, data) => {
+    data.metrics[0].source_version = "TBD";
+    return data;
+  });
+  await view.compare();
+  await until(() => view.find(".analytics-comparison"));
+  assert.match(view.text(), /不可比.*來源版本/);
+  assert.doesNotMatch(view.text(), /百分點/);
+});
+
+test("a complete-looking group cannot hide missing observations from the parent list", async t => {
+  const view = await mount(t, ({ params }, data) => {
+    assigned(data);
+    if (params.as_of) data.metrics[0].observations++;
+    return data;
+  }, "sales-supervisor");
+  await view.compare();
+  await until(() => view.find(".analytics-comparison"));
+  assert.match(view.text(), /不可比.*母體/);
+  assert.doesNotMatch(view.text(), /百分點/);
+});
+
+test("late financial denial cannot overwrite the next comparison or its cost evidence", async t => {
+  const pending = Promise.withResolvers();
+  let blocked;
+  const view = await mount(t, (request, data) => {
+    if (!blocked && request.path === "service-economics" && request.params.period_end === dates[3]) {
+      blocked = request;
+      return pending.promise;
+    }
+    return financialResponse(request, data);
+  });
+  await view.compare();
+  await until(() => blocked);
+  view.button("比較同口徑群組").click();
+  const table = ".analytics-periods .analytics-economics table";
+  await until(() => view.window.document.querySelectorAll(table).length === 2);
+  assert.ok(blocked.signal.aborted);
+  pending.resolve(new Response(null, { status: 403 }));
+  await delay(20);
+  assert.equal(view.window.document.querySelectorAll(table).length, 2);
+  assert.doesNotMatch(view.text(), /無權|權限不足|重試/);
+});

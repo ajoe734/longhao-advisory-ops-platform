@@ -6,9 +6,13 @@ export function trusted<T>(state: string, value: T | null): T | null {
   return state === "complete" || state === "partial" ? value : null;
 }
 
+function hasVersion(value: string | null) {
+  return Boolean(value?.trim() && !/^(TBD|unknown|N\/A)$/i.test(value.trim()));
+}
+
 function metricState(metric: Metric, row: Summary, costs: CostCheck): string {
   if (metric.state === "restricted" || row.state === "restricted") return "restricted";
-  if (!metric.source_version?.trim()) return "unversioned";
+  if (!hasVersion(metric.source_version)) return "unversioned";
   if (metric.state === "unavailable") return metric.state;
   if (metric.unit === "TWD" && (row.state === "complete" || row.state === "partial") && costs !== "complete") {
     // Summary access is independent of financial detail access and drill permission.
@@ -84,7 +88,7 @@ function Source({ column, metric, group, state, period }: {
   column: Column; metric: Metric; group?: Group; state: string; period?: string;
 }) {
   if (state === "restricted") return null;
-  const drill = metric.can_drill && state !== "unversioned" &&
+  const drill = metric.can_drill && state !== "unversioned" && (!group || !!group.key.trim()) &&
     !(column.costs === "conflict" && metric.id === "service_cost_per_customer");
   return <>
     {(!group || period) && <small>{metric.source}{metric.source_version?.trim() && " · " + metric.source_version}</small>}
@@ -120,32 +124,61 @@ export function MetricRows(column: Column) {
   </table></div>;
 }
 
-type Entry = { metric: Metric; group?: Group };
+type Entry = { metric: Metric; group?: Group; populationGap?: boolean };
+
+function populationMatches(metric: Metric) {
+  // AnalyticsService.view partitions all observations (including pending and
+  // unsuccessful assignments) before suppressing the segmented parent value.
+  for (const field of ["observations", "pending"] as const) {
+    let count = 0;
+    for (const group of metric.groups) {
+      const n = group[field];
+      if (n === null || !Number.isSafeInteger(n) || n < 0) return false;
+      count += n;
+    }
+    if (!Number.isSafeInteger(count) || count !== metric[field]) return false;
+  }
+  return true;
+}
 
 function indexRows(data: Metrics) {
   const rows = new Map<string, Entry>();
   for (const metric of data.metrics) {
     rows.set(metric.id, { metric });
     if (metric.state === "restricted") continue;
-    for (const group of metric.groups) rows.set(JSON.stringify([metric.id, group.key]), { metric, group });
+    const populationGap = metric.state === "segmented" && !populationMatches(metric);
+    for (const group of metric.groups) rows.set(JSON.stringify([metric.id, group.key]), { metric, group, populationGap });
   }
   return rows;
 }
 
-function evidenceGap(column: Column, { metric, group }: Entry) {
+// Only _assigned checks the rule and maturity of every M10 assignment.
+// Match the unmodified six-part cohort_key, including assignment month.
+function matureAssignments(data: Metrics, metric: Metric, group: Group) {
+  if (data.mode !== "module_data" || metric.source_version !== "m10-source-generation-v1" ||
+      metric.state !== "segmented" || metric.unit !== "ratio" ||
+      !["same_source_upgrade_rate", "rule_conversion_rate"].includes(metric.id)) return false;
+  const fields = group.key.split("／");
+  if (fields.length !== 6 || fields.some(field => !field.trim())) return false;
+  const [source = "", offer = "", rule = "", month = ""] = fields;
+  return /^S0[1-7]$/.test(source) && (metric.id !== "same_source_upgrade_rate" || /^S0[34]$/.test(source)) &&
+    /^[^@]+@[^@]+$/.test(offer) && /^[1-9]\d*$/.test(rule) && /^\d{4}-(?:0[1-9]|1[0-2])$/.test(month) &&
+    month >= data.period.start.slice(0, 7) && month + "-01" < data.period.end;
+}
+
+function evidenceGap(column: Column, { metric, group, populationGap }: Entry) {
   const row = group ?? metric;
   const state = metricState(metric, row, column.costs);
   if (state === "restricted") return "權限不足";
-  if (state === "unversioned" || !metric.source_version?.trim()) return "缺少來源版本";
+  if (state === "unversioned") return "缺少來源版本";
   if (row.state === "partial" || (row.pending ?? 0) > 0) return "仍有待結果樣本，僅供觀察";
   if (row.gaps.length || metric.gaps.length) return row.gaps[0] || metric.gaps[0] || "來源有缺口";
   if (state === "segmented") return "請核對各分層";
+  if (populationGap) return "分層與母體觀測數或待結果筆數不符";
   if (metric.unit === "TWD" || metric.id === "service_cost_per_customer") {
     if (column.costs === "unchecked") return "無權核對財務來源";
     if (state !== "complete") return labels[state] ?? "成本缺證";
-    // AnalyticsEconomics.policy_state is only TBD. A statement version or
-    // mock_closed cannot stand in for an approved allocation policy version.
-    return "成本分攤政策版本待核定";
+    return null;
   }
   if (metric.unit !== "minutes" && metric.unit !== "ratio") return "無法確認單位";
   if (state !== "complete" || row.pending !== 0 || !Number.isSafeInteger(row.observations) || !row.observations ||
@@ -161,19 +194,11 @@ function evidenceGap(column: Column, { metric, group }: Entry) {
   if (2n * (residual < 0n ? -residual : residual) > denominator + (metric.unit === "minutes" ? scale : 0n)) {
     return "數值與分子、分母不符";
   }
-  if (group || metric.groups.length || metric.id === "same_source_upgrade_rate" || metric.id === "rule_conversion_rate" ||
-      metric.id === "renewal_rate" || metric.id === "recommendation_acceptance_rate") {
-    // Only _assigned supplies a checked rule and a maturity cutoff for every
-    // assignment. Keep all six cohort_key fields, including the assignment month.
-    const month = group?.key.split("／")[3];
-    const { start, end } = column.data.period;
-    if (!group || !month || month < start.slice(0, 7) || month + "-01" >= end ||
-        !group.key.split("／").every(field => field.trim()) || metric.state !== "segmented" || column.data.mode !== "module_data" ||
-        !["same_source_upgrade_rate", "rule_conversion_rate"].includes(metric.id) ||
-        metric.source_version !== "m10-source-generation-v1" ||
-        !/^S0[1-7]／[^／@]+@[^／@]+／[1-9]\d*／\d{4}-(?:0[1-9]|1[0-2])／[^／]+／[^／]+$/.test(group.key) ||
-        (metric.id === "same_source_upgrade_rate" && !/^S0[34]／/.test(group.key)) ||
-        denominator !== BigInt(row.observations) * scale) return "無法確認來源、方案、規則與群組成熟度";
+  if (group || metric.groups.length || ["same_source_upgrade_rate", "rule_conversion_rate",
+      "renewal_rate", "recommendation_acceptance_rate"].includes(metric.id)) {
+    if (!group || !matureAssignments(column.data, metric, group) || denominator !== BigInt(row.observations) * scale) {
+      return "無法確認來源、方案、規則與群組成熟度";
+    }
   }
   return null;
 }
@@ -197,6 +222,7 @@ function periodGap(a: Metrics["period"], b: Metrics["period"]) {
 
 function difference(analysis: Column, baseline: Column, periodIssue: string | null, a?: Entry, b?: Entry) {
   if (!a || !b) return "不可比 · " + (a ? "基準" : "分析") + "期間缺少相同指標或分層";
+  if (!hasVersion(analysis.data.metric_version) || !hasVersion(baseline.data.metric_version)) return "不可比 · 缺少指標口徑版本";
   if (analysis.data.metric_version !== baseline.data.metric_version) return "不可比 · 指標口徑版本不同";
   const left = a.metric, right = b.metric;
   if (left.state === "restricted" || right.state === "restricted") return "不可比 · 權限不足";
@@ -207,6 +233,9 @@ function difference(analysis: Column, baseline: Column, periodIssue: string | nu
   const currentGap = evidenceGap(analysis, a);
   const baseGap = evidenceGap(baseline, b);
   if (currentGap || baseGap) return "不可比 · " + (currentGap ? "分析期間" + currentGap : "基準期間" + baseGap);
+  // AnalyticsEconomics.policy_state is only TBD. A statement version or
+  // mock_closed cannot stand in for an approved allocation policy version.
+  if (left.unit === "TWD" || left.id === "service_cost_per_customer") return "不可比 · 成本分攤政策版本待核定";
   if (periodIssue) return "不可比 · " + periodIssue;
   const current = (a.group ?? left).value, base = (b.group ?? right).value;
   if (!isAmount(current) || !isAmount(base)) return "不可比 · 缺少數值";
@@ -220,7 +249,7 @@ function Cell({ column, entry, period }: { column: Column; entry?: Entry; period
   const state = metricState(metric, group ?? metric, column.costs);
   return <td>
     <Value metric={metric} row={group ?? metric} state={state} compare />
-    {state !== "complete" && state !== "restricted" && trusted(state, (group ?? metric).value) !== null && <small>{labels[state]}</small>}
+    {state === "partial" && <small>{labels[state]}</small>}
     <Source column={column} metric={metric} group={group} state={state} period={period} />
   </td>;
 }
@@ -238,7 +267,9 @@ export function AnalyticsComparison({ analysis, baseline }: { analysis: Column; 
         const a = current.get(key), b = previous.get(key);
         const { metric, group } = (a ?? b)!;
         return <tr key={key}>
-          <th scope="row">{metric.title}<small>{group ? group.key : metric.formula}</small></th>
+          <th scope="row">{metric.title}<small>{group ? group.key : metric.formula}</small>
+            {a && b && a.metric.formula !== b.metric.formula && <small>基準期公式 · {b.metric.formula}</small>}
+          </th>
           <Cell column={analysis} entry={a} period="分析期" />
           <Cell column={baseline} entry={b} period="基準期" />
           <td>{difference(analysis, baseline, periodIssue, a, b)}</td>
