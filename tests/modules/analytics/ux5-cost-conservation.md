@@ -279,3 +279,25 @@ node --test --test-name-pattern='customer counts' tests/modules/analytics/ux5-co
 本輪驗證於 `d0c0087724f441c4c288ea25bdb36a517376c8ab`，與定稿僅差本文件。戶數專測重跑 42 過，退出 0。依本文第 155–174 行命令，analytics UX5 全套 578 過，另跑成本專測 398 過，2,451 份合成回應通過 OpenAPI 驗證。兩份 TAP 均 0 敗、0 取消、0 略過，並行 shell 退出 0，未單獨保存這兩個程序的退出碼。涵蓋雙入口 10/999、單側矛盾、明確零、缺值、重讀與身分切換。兩份 tsconfig 的 tsc、Vite 8.3.8 記憶體建置（230 模組）與 git diff --check 均退出 0。
 
 交審前 origin/dev `f799236bb96951b6e6c0c30e7d64d753aa8140dc` 相對共同基準未改本卡路徑，PR #308 可合併。驗證後僅補本文，候選完整 SHA 依本文開頭命令與 handoff 核對。無 API、migration、樣式或正式設定變動。VM 未執行瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 與合併，UX5-KPI 保留正式來源、政策及營運驗收。
+
+## PR #308 Codex 退修｜同組當頁已納入戶數上限
+
+共同 dev 基準 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `4b1008093f0366be7bc301e35dffaaf5bd646481` → `b48b948bc78bf244ee8dc457d36d8215017e77e4`。在後者的 App 上先提交反例 `b4c488ee21fdf1698973bf0ec0ab9884e734f32f`，再於 `0102c1755d499a9b72ae885f4481b4c47649fe9c` 修正。Node v22.23.5，沿用本專測 mount，在 jsdom 掛正式 App，僅模擬合成 GET。每例涵蓋 /crm/funnel 與 /finance/revenue，財務先到及開明細後到。
+
+```sh
+node --test --test-name-pattern='group count limit' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+修前 32 過、28 敗，退出 1。修後 60 過、0 敗，退出 0。兩次均 0 取消、0 略過。
+
+| Codex 退修及修前實測 | 修後畫面與重讀 |
+| --- | --- |
+| record 8 敗、whole 8 敗。親帶完整 2 戶，分組觀測 2、父層 4 或兩者 null，分組頁和整體頁均可列 313.33 / 3，未提供重新核對。 | 16 例均顯示成本來源不一致，隱藏明細，四欄總成本為破折號、貢獻不可計算，保留認列 5,800。改回 2 戶，點重新核對成本並重開來源，恢復 313.33 / 2、每戶 156.665 元、總成本 800.01、貢獻 4,999.99。 |
+| zero duplicate 12 敗。觀測 1、2 或 null，完整 2 戶卻列兩筆已納入 0 / 2，金額小計仍是零，未提供重新核對。 | 12 例同樣遮蔽並保留認列 0。移除 extra 並回復 total 後重新核對及開來源，恢復單筆 0 / 2、每戶 0 元、總成本 50、貢獻 -50。 |
+| 合法對照修前修後均過 | 單筆零成本及 extra 為 diagnostic 共 24 例維持原值，另 8 例部分頁 313.33 / 1 未超過 2 戶，維持完整組商數，均無重核。 |
+
+依據 api/openapi.yaml 的 AnalyticsMetric、AnalyticsRecord 及 apps/api/src/modules/analytics/service.py 的 summarize、overview、records。完整組加總同批樣本，segmented 父層無分母，明細受角色及分頁限制。AnalyticsWorkbench.tsx 的 usePeriod → costConflict 原僅按鏈累計金額，按頁核對父層戶數。新增 countsByChain 只累計同組當頁 observed 的有效正整數戶數，超過完整組可用分母即拒算，不依賴觀測筆數或金額。保留單一觀測等值、父層兩個獨立上限、缺值隔離與非成本路徑。
+
+在上述修正提交依本文第 155–174 行命令執行。UX5 全套 638 過，另跑成本專測 458 過，兩者皆退出 0、0 敗、0 取消、0 略過。專測 2,835 份合成回應經 test_ux5_snapshot_consistency.py 驗證符合 OpenAPI。雙入口 10/999、正常分攤、真零、缺值、單一觀測及父層獨立上限均通過。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false（230 模組）與 git diff --check 均退出 0。
+
+交審前 origin/dev `f799236bb96951b6e6c0c30e7d64d753aa8140dc` 相對共同基準未動本卡三個路徑。修正後僅補本文，候選 SHA 依本文開頭命令與 handoff 核對。無 API、migration、樣式、權限或正式設定變動。VM 未跑瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 及合併。正式來源、政策及營運驗收仍由 UX5-KPI 接回兩入口。
