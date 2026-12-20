@@ -271,7 +271,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
 }
 
 export function sameEvidence(left: Evidence, right: Evidence) {
-  return left.asset_id === right.asset_id && left.sha256 === right.sha256;
+  return left.asset_id === right.asset_id && left.sha256 === right.sha256 && left.label === right.label;
 }
 
 export function value(data: FormData, key: string): string {
