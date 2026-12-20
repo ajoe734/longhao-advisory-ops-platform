@@ -110,9 +110,18 @@ const uuid = (value: unknown): value is string => typeof value === "string"
   && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(value);
 const hex = (bytes: Uint8Array) => Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
 const digest = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-const recorded = (value: unknown) => typeof value === "string" && value.endsWith("Z") && Number.isFinite(Date.parse(value));
 const evidence = (item?: Evidence) => !!item && uuid(item.asset_id) && digest(item.sha256)
   && typeof item.label === "string" && !!item.label.trim();
+
+// Match service.py::_recorded_at. Python omits zero microseconds. Round-trip
+// only whole seconds so Date cannot normalize invalid days or truncate evidence.
+function recorded(value: unknown) {
+  if (typeof value !== "string" || value.startsWith("0000")) return false;
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{6}))?Z$/.exec(value);
+  if (!match || match[2] === "000000") return false;
+  const seconds = new Date(match[1] + "Z");
+  return Number.isFinite(seconds.getTime()) && seconds.toISOString() === match[1] + ".000Z";
+}
 
 function completeRevision(row: Revision) {
   return Number.isSafeInteger(row?.revision) && row.revision > 0 && digest(row.revision_sha256)
