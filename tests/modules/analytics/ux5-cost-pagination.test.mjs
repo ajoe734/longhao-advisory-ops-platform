@@ -63,9 +63,12 @@ def checked(name, value):
     Draft202012Validator({"components":doc["components"], "$ref":"#/components/schemas/Analytics"+name}).validate(value)
     return value
 class SplitCosts(Costs):
+    online = Decimal("0.01")
+    guided_weight = 1999
+
     def economy(self, tenant, period):
         d = super().economy(tenant, period)
-        return replace(d, costs=tuple(replace(c, weights=(("guided_member",1999),("online_model",1)))
+        return replace(d, costs=tuple(replace(c, weights=(("guided_member",self.guided_weight),("online_model",1)))
             if c.category == "shared_research" else c for c in d.costs))
 
     def metric(self, tenant, identifier, period, principal):
@@ -73,15 +76,19 @@ class SplitCosts(Costs):
         if identifier != "service_cost_per_customer":
             return d
         rows = [replace(r, numerator=Decimal("2.50")) for r in d.samples]
-        rows[-2] = replace(rows[-2], numerator=Decimal("4.99" if self.size == 40 else "2.49"),
+        rows[-2] = replace(rows[-2], numerator=Decimal("5" if self.size == 40 else "2.50") - self.online,
                            denominator=Decimal(2 if self.size == 40 else 1))
-        rows[-1] = replace(rows[-1], group="online_model", numerator=Decimal("0.01"))
+        rows[-1] = replace(rows[-1], group="online_model", numerator=self.online)
         if self.variant == "guided_only":
             rows.pop()
         elif self.variant == "hidden_guided":
             rows.append(replace(rows[0], id="hidden-guided", numerator=Decimal(0),
                                 detail_roles=frozenset({self.hidden_role})))
         return replace(d, samples=tuple(rows))
+
+class ZeroOnlineCosts(SplitCosts):
+    online = Decimal(0)
+    guided_weight = 19999
 
 class HouseholdCosts(Costs):
     def economy(self, tenant, period):
@@ -95,9 +102,9 @@ class HouseholdCosts(Costs):
         return replace(d, samples=tuple(replace(r, numerator=Decimal("0.41" if i < 40 else "0"))
                                         for i, r in enumerate(d.samples)))
 
-def samples(actor, hidden_role, parent=False, split=False, households=False):
+def samples(actor, hidden_role, parent=False, split=None, households=False):
     p = PERSONAS_BY_KEY[actor].principal()
-    facts = (HouseholdCosts if households else SplitCosts if split else Costs)(str(p.tenant_id))
+    facts = (HouseholdCosts if households else split or Costs)(str(p.tenant_id))
     service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("${cutoff}"))
     out = {}
     for size in (40, 41 if split or households else 50):
@@ -109,6 +116,8 @@ def samples(actor, hidden_role, parent=False, split=False, households=False):
                 out["known40"] = json.loads(json.dumps(overview))
             m = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
             m["groups"][0]["observations"] = None
+            if split is ZeroOnlineCosts:
+                m["groups"][1]["observations"] = None
             checked("Overview", overview)
         if parent:
             # view normally segments this metric. Exercise the complete parent allowed by OpenAPI.
@@ -121,6 +130,8 @@ def samples(actor, hidden_role, parent=False, split=False, households=False):
         out[str(size)] = dict(overview=overview,
             economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
             pages=[checked("RecordResult", page) for page in pages])
+        if split is ZeroOnlineCosts:
+            continue
         if split:
             # Both variants keep the same authorized rows as the original pages.
             facts.variant = "hidden_guided" if size == 40 else "guided_only"
@@ -139,6 +150,14 @@ def samples(actor, hidden_role, parent=False, split=False, households=False):
                 unknown = json.loads(json.dumps(short))
                 next(m for m in unknown["metrics"] if m["id"] == "service_cost_per_customer")["observations"] = None
                 out["unknown"] = dict(out["40"], overview=checked("Overview", unknown))
+                fewer = json.loads(json.dumps(overview))
+                parent_metric = next(m for m in fewer["metrics"] if m["id"] == "service_cost_per_customer")
+                merged = replace(d.samples[-2], numerator=Decimal("0.82"), denominator=Decimal(2))
+                parent_metric.update(summarize([*d.samples[:-2], merged], d.gaps))
+                out["excess"] = dict(out["40"], overview=checked("Overview", fewer))
+                cheaper = json.loads(json.dumps(pages))
+                cheaper[1]["records"][-1]["numerator"] = "0.40"
+                out["excess cent"] = dict(out["excess"], pages=[checked("RecordResult", page) for page in cheaper])
                 missing = json.loads(json.dumps(pages))
                 missing[1]["records"][-1]["denominator"] = ""
                 out["missing"] = dict(out["40"], pages=[checked("RecordResult", page) for page in missing])
@@ -164,11 +183,13 @@ def samples(actor, hidden_role, parent=False, split=False, households=False):
 out = samples("finance-operator", "service_supervisor")
 out["supervisor"] = samples("service-supervisor", "finance_operator")
 out["parent"] = samples("service-supervisor", "finance_operator", parent=True)
-out["finance-operator"] = samples("finance-operator", "service_supervisor", split=True)
-out["service-supervisor"] = samples("service-supervisor", "finance_operator", split=True)
+out["finance-operator"] = samples("finance-operator", "service_supervisor", split=SplitCosts)
+out["service-supervisor"] = samples("service-supervisor", "finance_operator", split=SplitCosts)
 extra = json.loads(json.dumps(out["service-supervisor"]["40"]["pages"]))
 extra[1]["records"][-2]["numerator"] = "5"
 out["extraOnline"] = [checked("RecordResult", page) for page in extra]
+out["zero"] = {actor: samples(actor, hidden, split=ZeroOnlineCosts)
+               for actor, hidden in [("finance-operator", "service_supervisor"), ("service-supervisor", "finance_operator")]}
 out["households"] = {actor: samples(actor, hidden, parent=True, households=True)
                      for actor, hidden in [("finance-operator", "service_supervisor"), ("service-supervisor", "finance_operator")]}
 print(json.dumps(out))
@@ -457,25 +478,33 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
   for (const actor of ["service-supervisor", "finance-operator"]) {
     const finance = actor === "finance-operator";
     for (const late of finance ? [false, true] : [false]) {
-      for (const scenario of ["39+1", "40/41", "absent", "known count", "amount only", "count only"]) {
+      for (const scenario of ["39+1", "40/41", "absent", "known count", "amount only", "count only",
+          "zero online absent", "zero online 39+1", "zero online 40/41", "zero online unknown"]) {
         if (finance && scenario === "count only") continue; // isolate count evidence from ledger comparisons
         test(`${route} segmented coverage ${actor} ${scenario}, late ${late}`, async t => {
-          const split = fixtures[actor];
-          const data = structuredClone(split[scenario === "40/41" ? 41 : 40]);
+          const zero = scenario.startsWith("zero online");
+          const split = zero ? fixtures.zero[actor] : fixtures[actor];
+          const subset = scenario.endsWith("40/41");
+          const data = structuredClone(split[subset ? 41 : 40]);
           const metric = costMetric(data);
           assert.equal(metric.state, "segmented");
-          assert.equal(metric.observations, scenario === "40/41" ? 41 : 40);
+          assert.equal(metric.observations, subset ? 41 : 40);
           assert.deepEqual(metric.groups.map(g => [g.key, g.state, g.observations]),
-            [["guided_member", "complete", null], ["online_model", "complete", 1]]);
-          const reject = !["39+1", "40/41"].includes(scenario);
-          if (reject) data.pages = structuredClone(split[41].pages);
+            [["guided_member", "complete", null], ["online_model", "complete", zero ? null : 1]]);
+          const unknown = scenario === "zero online unknown";
+          const reject = !scenario.endsWith("39+1") && !subset && !unknown;
+          if (zero) {
+            assert.deepEqual(metric.groups.map(g => [+g.numerator, +g.denominator]), [[100, 40], [0, 1]]);
+            if (unknown) metric.groups[1].denominator = null;
+          }
+          if (reject || unknown) data.pages = structuredClone(split[41].pages);
           if (scenario === "known count") metric.groups[0].observations = 39;
           if (scenario === "amount only") metric.groups[1].observations = null;
           if (scenario === "count only") Object.assign(metric.groups[1], { numerator: "0", value: "0" });
           const records = data.pages.flatMap(page => page.records);
           assert.equal(new Set(records.map(r => r.id)).size, 40);
           assert.ok(records.every(r => r.state === "observed" && r.id.trim()));
-          assert.equal(records.filter(r => r.group === "guided_member").length, scenario === "39+1" ? 39 : 40);
+          assert.equal(records.filter(r => r.group === "guided_member").length, scenario.endsWith("39+1") ? 39 : 40);
           assert.equal(data.pages[1].total, 40);
           assert.equal(data.pages[1].next_offset, null);
           const gate = Promise.withResolvers();
@@ -513,7 +542,8 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             await v.click("下一頁");
           }
           assert.ok(!v.conflict() && v.rows().length === 20);
-          assert.deepEqual(groupValues(), ["2.49975 元", "0.01 元"]);
+          if (unknown) assert.equal(groupValues()[0], "2.5 元");
+          else assert.deepEqual(groupValues(), zero ? ["2.5 元", "0 元"] : ["2.49975 元", "0.01 元"]);
           assert.equal(v.reads.filter(r => r.mode === "mock_reconciliation" && r.pathname.endsWith("/metrics")).length,
             reject ? 2 : 1);
           if (finance) assert.equal(v.amount("服務貢獻"), "5,700");
@@ -528,13 +558,14 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
   for (const actor of ["service-supervisor", "finance-operator"]) {
     const finance = actor === "finance-operator";
     for (const late of finance ? [false, true] : [false]) {
-      for (const scenario of ["group short", "guided", "parent short", "40", "41", "unknown", "missing"]) {
+      for (const scenario of ["group short", "guided", "parent short", "parent excess", "parent excess cent", "40", "41", "unknown", "missing"]) {
         test(`${route} exact coverage ${actor} ${scenario}, late ${late}`, async t => {
           const grouped = scenario === "group short" || scenario === "guided";
           const cases = grouped ? fixtures[actor] : fixtures.households[actor];
           const valid = cases[grouped ? "guided" : 40];
-          const reject = scenario.endsWith("short");
-          const data = structuredClone(grouped ? valid : cases[reject ? "short" : scenario]);
+          const excess = scenario.startsWith("parent excess");
+          const reject = excess || scenario.endsWith("short");
+          const data = structuredClone(grouped ? valid : cases[scenario.replace("parent ", "")]);
           if (scenario === "group short") data.pages = structuredClone(cases[40].pages);
           const metric = costMetric(data);
           const rows = data.pages.flatMap(p => p.records);
@@ -542,7 +573,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           assert.ok(rows.every(r => r.id.trim() && r.state === "observed" && r.group));
           assert.equal(data.pages[1].total, 40);
           assert.equal(data.pages[1].next_offset, null);
-          assert.equal(metric.observations, scenario === "unknown" ? null : scenario === "41" ? 41 : 40);
+          assert.equal(metric.observations, excess ? 39 : scenario === "unknown" ? null : scenario === "41" ? 41 : 40);
           if (grouped) {
             assert.equal(metric.state, "segmented");
             assert.deepEqual(metric.groups.map(g => [g.key, g.state, g.observations, +g.denominator, +g.numerator]),
@@ -552,8 +583,8 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             assert.equal(metric.state, "complete");
             assert.deepEqual(metric.groups, []);
             assert.equal(+metric.numerator, 16.4);
-            assert.equal(+metric.denominator, ["40", "missing"].includes(scenario) ? 40 : 41);
-            assert.ok(rows.every(r => +r.numerator === 0.41));
+            assert.equal(+metric.denominator, excess || ["40", "missing"].includes(scenario) ? 40 : 41);
+            assert.ok(rows.every((r, i) => +r.numerator === (scenario.endsWith("cent") && i === 39 ? 0.40 : 0.41)));
             assert.equal(rows.filter(r => +r.denominator === 1).length, scenario === "missing" ? 39 : 40);
           }
           const gate = Promise.withResolvers();
@@ -571,7 +602,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             assert.ok(v.conflict(), "visible rows " + v.rows()?.length + ", cost " + v.amount("總服務成本"));
             assert.ok(!v.rows() && !v.open());
             assert.match(table(), /成本來源不一致，待核對/);
-            assert.doesNotMatch(table(), /2\.49975 元|0\.4 元/);
+            assert.doesNotMatch(table(), /2\.49975 元|0\.41? 元/);
             if (finance) {
               assert.equal(v.amount("已認列收入"), "5,800");
               assert.equal(v.amount("總服務成本"), "—");
@@ -612,7 +643,9 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
   for (const actor of ["service-supervisor", "finance-operator"]) {
     for (const size of [40, 41]) {
       test(`${route} exact coverage ${actor} known 39+1 of ${size}`, async t => {
-        const split = fixtures[actor];
+        const zero = scenario.startsWith("zero online");
+          const split = zero ? fixtures.zero[actor] : fixtures[actor];
+          const subset = scenario.endsWith("40/41");
         const data = { ...split[40], overview: split["known" + size] };
         assert.equal(costMetric(data).groups[0].observations, size - 1);
         const v = await mount(t, route, data, undefined, actor);
