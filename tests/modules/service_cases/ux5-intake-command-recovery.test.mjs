@@ -172,3 +172,48 @@ for (const change of ["unmount", "replace"]) {
     });
   }
 }
+
+test("queue remount restores consent evidence only for the original API without auto-replay", async t => {
+  const http = provider(() => problem(503), () => success(true));
+  const ui = await mount(t, http);
+  const origin = ui.host.querySelector("select");
+  await act(async () => {
+    origin.value = "consented_event_followup";
+    origin.dispatchEvent(new window.Event("change", { bubbles: true }));
+  });
+  const fields = {
+    customer: "00000000-0000-4000-8000-000000000002",
+    consent: "00000000-0000-4000-8000-000000000003",
+    source: "00000000-0000-4000-8000-000000000004",
+    priority: "urgent", channel: "phone",
+  };
+  for (const [name, value] of Object.entries(fields)) ui.field(name).value = value;
+  await ui.submit();
+  await ui.render(null);
+  await ui.render();
+  assert.equal(http.posts.length, 1);
+  assert.deepEqual(http.reads, []);
+  assert.equal(ui.host.querySelector("select").value, "consented_event_followup");
+  for (const [name, value] of Object.entries(fields)) {
+    assert.equal(ui.field(name).value, value);
+    assert.ok(ui.field(name).disabled);
+  }
+  assert.equal(ui.field("subject").value, "合成案件");
+  assert.equal(ui.field("description").value, "合成摘要");
+  const button = ui.host.querySelector("button");
+  assert.equal(button.textContent, "重送原請求");
+  ui.host.querySelector("details").open = true;
+  await act(async () => button.click());
+  assert.equal(http.posts.length, 2);
+  assert.deepEqual(http.posts[1], http.posts[0]);
+  const body = JSON.parse(http.posts[1].body);
+  assert.equal(body.contact_consent_id, fields.consent);
+  assert.equal(body.original_content_asset_id, fields.source);
+  assert.equal(body.customer_id, fields.customer);
+  assert.equal(body.service_origin, "consented_event_followup");
+  assert.equal(window.location.hash, "#/support/" + id);
+  await ui.render(null);
+  await ui.render();
+  assert.equal(ui.field("subject").value, "");
+  assert.equal(ui.field("subject").disabled, false);
+});
