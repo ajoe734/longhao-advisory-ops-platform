@@ -322,8 +322,10 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         const gate = Promise.withResolvers();
         const v = await mount(t, route, data, gate.promise, actor);
         await v.click("查看每戶服務成本來源", () => v.rows()?.length === 20);
-        await v.click("下一頁", () => v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38"));
-        await v.click("下一頁", () => v.rows()?.length === 1 && v.rows()[0].textContent.includes("customer-39"));
+        await v.click("下一頁", () => (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")) || v.conflict());
+        assert.ok(!v.conflict(), `${route} ${actor} bothForward raised false conflict during late finance`);
+        await v.click("下一頁", () => (v.rows()?.length === 1 && v.rows()[0].textContent.includes("customer-39")) || v.conflict());
+        assert.ok(!v.conflict(), `${route} ${actor} bothForward raised false conflict at offset 40`);
         v.button("收合來源紀錄").click();
         await until(() => !v.rows());
         gate.resolve();
@@ -376,8 +378,10 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           noFinance();
         }
         await v.click("查看每戶服務成本來源", () => v.rows()?.length === 20);
-        await v.click("下一頁", () => v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38"));
-        await v.click("下一頁", () => v.rows()?.length === 1 && v.rows()[0].textContent.includes("customer-39"));
+        await v.click("下一頁", () => (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")) || v.conflict());
+        assert.ok(!v.conflict(), `${route} ${actor} ${variant} failed reread with equivalent Z pages`);
+        await v.click("下一頁", () => (v.rows()?.length === 1 && v.rows()[0].textContent.includes("customer-39")) || v.conflict());
+        assert.ok(!v.conflict(), `${route} ${actor} ${variant} double-counted after reread`);
         assert.ok(!v.conflict());
         assert.match(v.metricText(), /2\.5 元/);
         if (finance) {
@@ -407,8 +411,9 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     v.button("套用").click();
     await until(() => v.ready() && v.open());
     await v.click("查看每戶服務成本來源", () => v.rows()?.length === 20);
-    await v.click("下一頁", () => v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38"));
-    await v.click("下一頁", () => v.rows()?.length === 1 && v.rows()[0].textContent.includes("customer-39"));
+    await v.click("下一頁", () => (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")) || v.conflict());
+    assert.ok(!v.conflict(), `${route} identity switch recovery failed with equivalent Z pages`);
+    await v.click("下一頁", () => (v.rows()?.length === 1 && v.rows()[0].textContent.includes("customer-39")) || v.conflict());
     assert.ok(!v.conflict());
   });
 
@@ -422,15 +427,21 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     assert.ok(!v.conflict() && v.ready());
 
     // Record 1 µs after snapshot cutoff is rejected by useDrill.
+    const alert0 = v.find(".analytics-drill [role=alert]");
     Object.assign(data, buildData("finance-operator", "recordAfterCutoff"));
-    v.button("重試").click();
-    await until(() => v.find(".analytics-drill [role=alert]")?.textContent.includes("期間或快照"));
+    await v.click("重試", () => {
+      const next = v.find(".analytics-drill [role=alert]");
+      return next && next !== alert0 && next.textContent.includes("期間或快照");
+    });
     assert.ok(!v.conflict() && v.ready());
 
     // Source 1 µs after snapshot cutoff is rejected by useDrill.
+    const alert1 = v.find(".analytics-drill [role=alert]");
     Object.assign(data, buildData("finance-operator", "sourceAfterCutoff"));
-    v.button("重試").click();
-    await until(() => v.find(".analytics-drill [role=alert]")?.textContent.includes("期間或快照"));
+    await v.click("重試", () => {
+      const next = v.find(".analytics-drill [role=alert]");
+      return next && next !== alert1 && next.textContent.includes("期間或快照");
+    });
     assert.ok(!v.conflict() && v.ready());
 
     // New snapshot (+1 µs on as_of) with Taipei midnight boundary equivalent Z timestamps succeeds.
