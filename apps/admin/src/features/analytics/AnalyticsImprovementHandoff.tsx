@@ -25,7 +25,8 @@ export type ImprovementPort = {
 function bind(view: PeriodResult) {
   const { selection, drill, column } = view;
   if (!column || !selection?.group || drill.result.kind !== "ready") return;
-  const { metric } = selection;
+  const metric = column.data.metrics.find(item => item.id === selection.metric.id);
+  if (!metric) return;
   const { period, metric_version, mode } = column.data;
   const group = metric.groups.find(g => g.key === selection.group);
   const page = drill.result.value;

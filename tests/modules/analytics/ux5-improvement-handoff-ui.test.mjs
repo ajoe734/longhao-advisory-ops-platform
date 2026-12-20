@@ -38,7 +38,7 @@ async function until(check) {
   }
   assert.fail(String(check));
 }
-async function mount(t, port, cost, { compare = false, drillOnly = false } = {}) {
+async function mount(t, port, cost, { compare = false, drillOnly = false, summaryOnly = false } = {}) {
   const { window } = new JSDOM('<div id="root"></div>', {
     url: "https://example.invalid/admin/#/crm/funnel", runScripts: "outside-only", pretendToBeVisual: true,
   });
@@ -105,6 +105,7 @@ async function mount(t, port, cost, { compare = false, drillOnly = false } = {})
     await until(() => window.document.querySelectorAll(".analytics-drill tbody").length === 2);
   } else {
     await click("套用");
+    if (summaryOnly) return { find, button };
     await click("查看分層來源");
   }
   await until(() => find(".analytics-drill tbody"));
@@ -241,8 +242,8 @@ test("承接版本改變拒絕舊鍵重播", async t => {
   assert.equal(sent.length, 1);
 });
 
-test("M13 使用正式 AnalyticsService 與 DEV-18 預覽，合成帳務與承接，金額可大於一", async t => {
-  const cost = JSON.parse(execFileSync("python3", ["-c", `
+function costFixture() {
+  return JSON.parse(execFileSync("python3", ["-c", `
 import json
 from datetime import datetime
 from dataclasses import replace
@@ -275,6 +276,32 @@ print(json.dumps(dict(overview=overview, ledger=service.economics(p, *args, cuto
     page=service.records(p, metric, *args, cutoff, group, 0, 20),
     source=ImprovementHandoff(service).preview(p, selection).model_dump())))
 `], { env: { ...process.env, PYTHONPATH: "apps/api/src", PYTHONDONTWRITEBYTECODE: "1" } }));
+}
+
+test("不可計算分層的零分母保留明細但不能提案", async t => {
+  const cost = costFixture();
+  cost.overview.metrics[0].groups[0].denominator = "0";
+  const { find, button, sent } = await mount(t, {}, cost, { drillOnly: true });
+  const row = button("查看分層來源").closest("tr");
+  assert.match(row.textContent, /不可計算/);
+  assert.match(row.textContent, /缺少有效的分子、戶數或金額/);
+  assert.equal(!!button("提出改善"), false);
+  assert.equal(find('select[name="record"]'), null);
+  assert.equal(sent.length, 0);
+});
+
+test("不可計算分層的三位小數分子觸發成本衝突並停用下鑽與提案", async t => {
+  const cost = costFixture();
+  cost.overview.metrics[0].groups[0].numerator = "120.555";
+  const { find, button } = await mount(t, {}, cost, { summaryOnly: true });
+  await until(() => button("重新核對成本"));
+  assert.match(find('[role="alert"]').textContent, /成本來源不一致/);
+  assert.equal(button("查看分層來源"), undefined);
+  assert.equal(button("提出改善"), undefined);
+});
+
+test("M13 使用正式 AnalyticsService 與 DEV-18 預覽，合成帳務與承接，金額可大於一", async t => {
+  const cost = costFixture();
   const { click, edit, form, sent } = await mount(t, { submit: () => ({ state: "not_connected" }) }, cost);
   edit('[name="target"]', "120.55");
   await click("核對改善來源");
