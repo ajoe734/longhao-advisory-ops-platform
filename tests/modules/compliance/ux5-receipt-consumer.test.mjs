@@ -425,3 +425,36 @@ test("no verified identity projection leaves the key isolated and never trusts t
   assert.equal(ui.uploads.length, 1);
   assert.doesNotMatch(ui.text(), /原命令已確認/);
 });
+
+test("a temporary 404 on normal reload must not discard an unknown policy command", async t => {
+  const ui = await mount(t, policyDecide);
+  ui.model.current = () => new Response(null, { status: 404 });
+  await ui.click("重新載入");
+  await until(() => ui.find('[data-state="denied"]'));
+  assert.doesNotMatch(ui.text(), /原制度|uc18:/);
+  ui.model.current = policyDecide.view;
+  await ui.click("重新載入");
+  await until(() => ui.button(policyDecide.label));
+  assert.ok(ui.text().includes(ui.posts[0].key));
+  assert.ok(ui.button(policyDecide.label).matches(":disabled"));
+  assert.equal(ui.queries.length, 0);
+  assert.equal(ui.posts.length, 1);
+});
+
+test("an older accepted lookup arriving after a reload cannot unlock a newer unknown query", async t => {
+  const ui = await mount(t, policyDecide);
+  const late = Promise.withResolvers();
+  const proof = accepted(policyDecide, ui.posts[0]);
+  ui.model.lookup = () => late.promise;
+  await ui.click("查詢原筆");
+  await until(() => ui.queries.length === 1);
+  await ui.click("重新載入");
+  await until(() => ui.button("查詢原筆"));
+  await stillUnknown(ui, () => Response.json({ kind: "unknown" }));
+  const before = ui.reads.length;
+  late.resolve(Response.json(proof));
+  await delay(30);
+  assert.equal(ui.reads.length, before);
+  assert.ok(ui.text().includes(ui.posts[0].key));
+  assert.doesNotMatch(ui.text(), /原命令已確認/);
+});
