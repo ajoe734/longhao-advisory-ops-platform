@@ -38,7 +38,7 @@ def build_fixture():
     return app
 
 
-def seeded_workbench(*, matching=False, member=False, delivery=False, refund=False):
+def seeded_workbench(*, matching=False, member=False, delivery=False, finance=False):
     """Compose the selected QA inputs before the single workbench bootstrap."""
     from contextlib import ExitStack
     from functools import partial
@@ -56,7 +56,7 @@ def seeded_workbench(*, matching=False, member=False, delivery=False, refund=Fal
     if member:
         authority.approve(DEDICATED_MEMBER_PORTFOLIO, CUSTOMER_DISPLAY, SERVICE_ACTIVATION)
     bootstrap = partial(PlatformRuntime.bootstrap, company_approvals=authority)
-    if refund:
+    if finance:
         from qa.test_ux_v4_finance import TwoTenantAuthenticator
 
         bootstrap = partial(bootstrap, authenticator=TwoTenantAuthenticator())
@@ -583,29 +583,100 @@ class ResearchWorld:
                                  subject=a.aggregate_id, version=a.aggregate_version) for a in reports.audit_events])
 
 
-class RefundWorld:
-    """Create one timed-out M14 refund. Observe the original, never execute from the UI."""
+class FinanceWorld:
+    """Observe M14 in the shared workbench, after all synthetic setup commands."""
 
-    def __init__(self, app, summary, directory):
-        from fastapi.testclient import TestClient
+    def __init__(self, app):
         from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
-        from longhao_platform.synthetic_seed import Seeder
         from longhao_platform.synthetic_world import existing_world
         from modules.finance_control.ports import FakeRefundProvider
-        from qa.test_ux_v4_finance import approve_and_send, refund_body
 
         self.app, self.state = app, app.state
         runtime = self.state.runtime
-        world = existing_world(runtime)
-        self.provider = world.service("M14", "refund_provider")
-        service = world.service("M14", "service")
+        self.world = existing_world(runtime)
+        self.provider = self.world.service("M14", "refund_provider")
+        service = self.world.service("M14", "service")
         receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
-                        and world.tenant_id == receipt.TENANT and type(self.provider) is FakeRefundProvider
-                        and service.refund_provider is self.provider and not self.provider.submit_calls,
-                        "isolated synthetic refund provider required")
+                        and self.world.tenant_id == receipt.TENANT and type(self.provider) is FakeRefundProvider
+                        and service.refund_provider is self.provider, "isolated synthetic refund provider required")
         self.repository = service.repository
         self.actors = {p.authorization: (p.key, str(p.id)) for p in
                        (PERSONAS_BY_KEY["finance-operator"], PERSONAS_BY_KEY["sales"])}
+        self.before = self.end = None
+        self.http = []
+        self.denied_reads = []
+        self.writes = 0
+
+    @staticmethod
+    def check_access(client, runtime, path, attempts):
+        """Capture resolved principals from the real authenticator, without storing credentials."""
+        from unittest.mock import patch
+
+        authenticate = runtime.authenticator.authenticate
+        denials = []
+
+        def observe(request):
+            principal = authenticate(request)
+            record.update(actor=str(principal.actor_id), tenant=str(principal.tenant_id), roles=sorted(principal.roles))
+            return principal
+
+        with patch.object(runtime.authenticator, "authenticate", observe):
+            for key, suffix in attempts:
+                record = {}
+                response = client.get(path + suffix, headers={"Authorization": "Bearer synthetic-" + key})
+                record.update(path=response.request.url.path, method=response.request.method,
+                              status=response.status_code, body=response.json(), etag=response.headers.get("etag"),
+                              correlation=response.headers["x-correlation-id"])
+                denials.append(record)
+        return denials
+
+    def begin(self):
+        self.before = self.repository.snapshot()
+        self.counts = self.facts(self.before)
+
+    def audit(self, event):
+        return dict(actor=event.actor_id, tenant=event.tenant_id, action=event.action,
+                    result=event.outcome, subject=event.aggregate_id)
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+
+        if scope["type"] == "http":
+            if scope["path"].startswith(self.prefix):
+                if self.before is None:
+                    self.begin()
+                actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
+                if scope["method"] == "GET":
+                    return await observe_http(self.app, scope, receive, send, actor, self.http,
+                                              denied_reads=self.denied_reads, anonymous_startup=self.startup)
+            if self.before is not None and scope["method"] != "GET":
+                self.writes += 1
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        if self.before is None:
+            return dict(binding=binding, http=[])
+        after = self.end or self.repository.snapshot()
+        offset = len(self.before.audit_events)
+        return dict(binding=binding, denials=self.denials, http=self.http, **self.originals,
+                    before=self.counts, after=self.facts(after), writes=self.writes,
+                    unchanged=replace(after, audit_events=after.audit_events[:offset]) == self.before,
+                    audits=[self.audit(event) for event in after.audit_events[offset:]])
+
+
+class RefundWorld(FinanceWorld):
+    """Create one timed-out M14 refund. Observe the original, never execute from the UI."""
+
+    prefix = "/api/v1/finance/refunds"
+
+    def __init__(self, app, summary, directory):
+        from fastapi.testclient import TestClient
+        from longhao_platform.synthetic_seed import Seeder
+        from qa.test_ux_v4_finance import approve_and_send, refund_body
+
+        super().__init__(app)
+        runtime, world = self.state.runtime, self.world
+        receipt.require(not self.provider.submit_calls, "unexpected prior refund")
         entry, = (row for row in summary["customers"] if row["member"] == "member-a")
         self.payment_id = entry["payment_id"]
         with TestClient(app) as client:
@@ -620,35 +691,13 @@ class RefundWorld:
                             and row.provider_idempotency_key == self.key and self.provider.submit_calls == [self.key]
                             and original.etag == f'"{row.version}"' and self.impact["refund"] == row.to_api([])
                             and self.impact["source"] == payment, "wrong original refund or submission")
-            self.denials = self.check_access(client, runtime, "/api/v1" + path)
+            self.denials = self.check_access(client, runtime, "/api/v1" + path, (
+                ("sales", "/impact"), ("other-finance", ""), ("other-finance", "/impact"),
+            ))
         subject = dict(id=row.id, original_payment_id=row.original_payment_id, version=row.version)
         (directory / "refund-subject.json").write_text(json.dumps(subject), encoding="utf-8")
-        self.before = None
-        self.http = []
-        self.writes = 0
-
-    @staticmethod
-    def check_access(client, runtime, path):
-        """Capture resolved principals from the real authenticator, without storing credentials."""
-        from unittest.mock import patch
-
-        authenticate = runtime.authenticator.authenticate
-        denials = []
-
-        def observe(request):
-            principal = authenticate(request)
-            record.update(actor=str(principal.actor_id), tenant=str(principal.tenant_id), roles=sorted(principal.roles))
-            return principal
-
-        with patch.object(runtime.authenticator, "authenticate", observe):
-            for key, suffix in (("sales", "/impact"), ("other-finance", ""), ("other-finance", "/impact")):
-                record = {}
-                response = client.get(path + suffix, headers={"Authorization": "Bearer synthetic-" + key})
-                record.update(path=response.request.url.path, method=response.request.method,
-                              status=response.status_code, body=response.json(), etag=response.headers.get("etag"),
-                              correlation=response.headers["x-correlation-id"])
-                denials.append(record)
-        return denials
+        self.startup = f"{self.prefix}/{self.identifier}/impact"
+        self.originals = dict(impact=self.impact)
 
     def facts(self, state):
         row = state.refunds[receipt.TENANT, self.identifier]
@@ -658,32 +707,58 @@ class RefundWorld:
                     submit_calls=calls.count(self.key), total_submit_calls=len(calls), commands=len(state.idempotency),
                     refunds=len(state.refunds), journals=len(state.journals), outbox=len(state.outbox))
 
-    async def __call__(self, scope, receive, send):
-        from starlette.datastructures import Headers
 
-        if scope["type"] == "http":
-            if scope["path"].startswith("/api/v1/finance/refunds"):
-                if self.before is None:
-                    self.before = self.repository.snapshot()
-                    self.counts = self.facts(self.before)
-                actor = self.actors.get(Headers(scope=scope).get("authorization"), (None, None))
-                if scope["method"] == "GET":
-                    return await observe_http(self.app, scope, receive, send, actor, self.http,
-                                              anonymous_startup=f"/api/v1/finance/refunds/{self.identifier}/impact")
-            if self.before is not None and scope["method"] != "GET":
-                self.writes += 1
-        await self.app(scope, receive, send)
+class ReconciliationWorld(FinanceWorld):
+    """Use the unmatched settlement already imported by synthetic_seed.finance_operations."""
 
-    def evidence(self, binding):
-        if self.before is None:
-            return dict(binding=binding, http=[])
-        after = self.repository.snapshot()
-        offset = len(self.before.audit_events)
-        return dict(binding=binding, impact=self.impact, denials=self.denials, http=self.http,
-                    before=self.counts, after=self.facts(after), writes=self.writes,
-                    unchanged=replace(after, audit_events=after.audit_events[:offset]) == self.before,
-                    audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.outcome,
-                                 subject=a.aggregate_id) for a in after.audit_events[offset:]])
+    prefix = "/api/v1/finance/reconciliation-items"
+    startup = prefix + "?limit=30"
+
+    def __init__(self, app, summary, refund):
+        from fastapi.testclient import TestClient
+        from unittest.mock import Mock
+
+        super().__init__(app)
+        self.refund = refund
+        self.store = self.state.runtime.store
+        self.import_id = summary["finance"]["settlement_import_id"]
+        state = self.repository.snapshot()
+        item, = state.reconciliation_items.values()
+        self.identifier = item.id
+        batch = state.settlement_imports[receipt.TENANT, self.import_id]
+        asset = self.world.assets[batch.statement_asset_id]
+        receipt.require(batch.statement_sha256 == asset.sha256 == receipt.digest(asset.content.encode())
+                        and batch.exception_count == 1 and batch.status == "exceptions",
+                        "missing synthetic settlement or attachment")
+        with TestClient(app) as client:
+            self.denials = self.check_access(client, self.state.runtime, self.prefix,
+                                             [("other-finance", f"/{item.id}/source")])
+        # The fake records submissions only. Observe actual lookups as well.
+        self.provider.query = Mock(wraps=self.provider.query)
+        source = dict(item=item.to_api([]), statement_line=item.source_line,
+                      original_payment=None, resolution_evidence_asset_id=item.resolution_evidence_asset_id)
+        self.originals = dict(source=source,
+                              batch=dict(id=batch.id, asset=asset.asset_id, sha256=asset.sha256,
+                                         ref=batch.batch_ref, date=batch.settlement_date.isoformat()),
+                              denied_reads=self.denied_reads)
+
+    def begin(self):
+        super().begin()
+        # In --all the refund probe precedes this one. The identical snapshot
+        # closes its audit interval before the first reconciliation read.
+        if self.refund:
+            self.refund.end = self.before
+
+    def audit(self, event):
+        return dict(super().audit(event), id=event.id, at=event.occurred_at.isoformat())
+
+    def facts(self, state):
+        return dict(commands=len(state.idempotency), payments=len(state.payments), refunds=len(state.refunds),
+                    journals=len(state.journals), imports=len(state.settlement_imports),
+                    items=len(state.reconciliation_items), outbox=len(state.outbox),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()),
+                    platform_audits=len(self.store.audits()), submit_calls=len(self.provider.submit_calls),
+                    query_calls=self.provider.query.call_count)
 
 
 class DeliveryWorld:
@@ -936,9 +1011,10 @@ def build_worlds(directory):
 
             repository = catalog.CatalogRepository()
             setup.enter_context(patch.object(catalog, "CatalogRepository", lambda: repository))
-        if names & {"matching", "member", "service", "delivery", "refund"}:
+        finance = names & {"refund", "reconciliation"}
+        if finance or names & {"matching", "member", "service", "delivery"}:
             app, summary = seeded_workbench(matching="matching" in names, member="member" in names,
-                                           delivery="delivery" in names, refund="refund" in names)
+                                           delivery="delivery" in names, finance=bool(finance))
         else:
             app = build_fixture()
     worlds = {}
@@ -954,6 +1030,8 @@ def build_worlds(directory):
         worlds["service"] = ServiceWorld(app, summary)
     if "refund" in names:
         worlds["refund"] = RefundWorld(app, summary, directory)
+    if "reconciliation" in names:
+        worlds["reconciliation"] = ReconciliationWorld(app, summary, worlds.get("refund"))
     if "matching" in names:
         # Finish setup commands first. Writes advance the synthetic refresh worker.
         matching = MatchingWorld((app, summary))
@@ -962,7 +1040,7 @@ def build_worlds(directory):
     if "people" in names:
         worlds["people"] = PeopleWorld(app)
     # Wrap only after all setup commands have finished in the shared workbench.
-    for name in ("service", "people", "refund", "delivery"):
+    for name in ("service", "people", "refund", "reconciliation", "delivery"):
         if name in worlds:
             worlds[name].app = app
             app = worlds[name]

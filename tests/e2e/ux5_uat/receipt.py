@@ -1441,11 +1441,11 @@ def refund_view(identifier, body):
                 guidance=["請先核對原退款結果，無法在此重複送出。"])
 
 
-def refund_problem(status, correlation):
+def finance_problem(status, correlation, resource="refund"):
     if status == 403:
         code, title, detail = "forbidden", "Forbidden", "actor role is not permitted for this operation"
     else:
-        code, title, detail = "resource_not_found", "Resource Not Found", "refund was not found"
+        code, title, detail = "resource_not_found", "Resource Not Found", resource + " was not found"
     return dict(type="https://problems.example.invalid/m14/" + code, title=title, detail=detail, status=status,
                 instance="urn:longhao:correlation:" + correlation, correlation_id=correlation, code=code,
                 retryable=False, field_errors=[], current_version=None)
@@ -1481,13 +1481,39 @@ def refund_originals(world):
     return impact
 
 
-def refund_evidence(folder, context, trace, code, evidence):
-    raw = artifact(folder, "refund-world.json")
-    evidence["refund-world.json"] = digest(raw)
+def finance_world(folder, context, evidence, name):
+    path = f"{name}-world.json"
+    raw = artifact(folder, path)
+    evidence[path] = digest(raw)
     world = decode(raw)
     require(same(world["binding"], context) and context["tenant_id"] == TENANT
             and context["provider_mode"] == "synthetic" and context["persistence_mode"] == "memory",
-            "mixed refund world")
+            f"mixed {name} world")
+    return world
+
+
+def finance_reference(seen, value):
+    require(isinstance(value, str) and str(UUID(value)) == value and value not in seen, "stale finance reference")
+    seen.add(value)
+    return value
+
+
+def finance_denials(world, attempts, seen, resource):
+    require(len(world["denials"]) == len(attempts), "missing finance refusal")
+    for item, (status, path) in zip(world["denials"], attempts, strict=True):
+        tenant = item["tenant"]
+        other = status == 404
+        require((isinstance(tenant, str) and tenant != TENANT and str(UUID(tenant)) == tenant) if other else tenant == TENANT,
+                "wrong denial tenant")
+        expected = dict(tenant=tenant, method="GET", path=path, actor=FINANCE_OPERATOR if other else SALES_ACTOR,
+                        roles=["finance_operator" if other else "sales"], status=status, etag=None,
+                        correlation=finance_reference(seen, item["correlation"]),
+                        body=finance_problem(status, finance_reference(seen, item["body"]["correlation_id"]), resource))
+        require(same(item, expected), "unexpected finance data or refusal")
+
+
+def refund_evidence(folder, context, trace, code, evidence):
+    world = finance_world(folder, context, evidence, "refund")
     # A failed interaction still needs the original refund and both submission counts.
     impact = refund_originals(world)
     failure = screen_evidence(folder, trace, code, evidence, "refund", set(REFUND_PHASES), ("read_requests",))
@@ -1499,24 +1525,7 @@ def refund_evidence(folder, context, trace, code, evidence):
     base = "/api/v1/finance/refunds/" + identifier
     seen = set()
 
-    def unique(value):
-        require(isinstance(value, str) and str(UUID(value)) == value and value not in seen, "stale refund reference")
-        seen.add(value)
-        return value
-
-    # Sales cannot read the impact. A finance principal from another tenant cannot
-    # read either representation, even with the correct ID. Reject any extra fields.
-    require(len(world["denials"]) == 3, "missing refund refusal")
-    for item, (status, path) in zip(world["denials"], [(403, base + "/impact"), (404, base), (404, base + "/impact")]):
-        tenant = item["tenant"]
-        other = status == 404
-        require((tenant != TENANT and str(UUID(tenant)) == tenant) if other else tenant == TENANT,
-                "wrong denial tenant")
-        expected = dict(tenant=tenant, method="GET", path=path, actor=FINANCE_OPERATOR if other else SALES_ACTOR,
-                        roles=["finance_operator" if other else "sales"], status=status, etag=None,
-                        correlation=unique(item["correlation"]),
-                        body=refund_problem(status, unique(item["body"]["correlation_id"])))
-        require(same(item, expected), "unexpected refund data or refusal")
+    finance_denials(world, [(403, base + "/impact"), (404, base), (404, base + "/impact")], seen, "refund")
 
     originals = iter(world["http"])
     last = datetime.fromisoformat(row["updated_at"])
@@ -1531,14 +1540,14 @@ def refund_evidence(folder, context, trace, code, evidence):
         for step, phase in zip(check["steps"], REFUND_PHASES, strict=True):
             original = next(originals, None)
             http = step["http"]
-            cid = unique(http["correlation"])
+            cid = finance_reference(seen, http["correlation"])
             require(original and original["correlation"] == cid and original["sha256"] == canonical(http),
                     "missing or altered refund HTTP")
             at = datetime.fromisoformat(original["at"])
             require(last <= at < end + timedelta(milliseconds=1), "stale refund HTTP")
             last = at
             denied = phase == "denied"
-            body = refund_problem(403, unique(http["body"]["correlation_id"])) if denied else impact
+            body = finance_problem(403, finance_reference(seen, http["body"]["correlation_id"])) if denied else impact
             request = dict(actor="sales" if denied else "finance-operator",
                            actor_id=SALES_ACTOR if denied else FINANCE_OPERATOR, method="GET",
                            path=base if denied else base + "/impact", status=403 if denied else 200,
@@ -1556,6 +1565,177 @@ def refund_evidence(folder, context, trace, code, evidence):
     require(not list(originals) and same(world["audits"], [audit] * (3 * len(WIDTHS))),
             "unexpected refund HTTP or read audits")
     return None
+
+
+RECONCILIATION_PHASES = ("list", "source", "linked", "reload", "denied")
+RECONCILIATION_BASE = "/api/v1/finance/reconciliation-items"
+RECONCILIATION_LIST = RECONCILIATION_BASE + "?limit=30"
+
+
+def reconciliation_view(phase, source, problems):
+    """Reconstruct UI-28, including the empty payment lookup and both denial alerts."""
+    def money(value):
+        return value["amount"] + " " + value["currency"]
+
+    item = source["item"]
+    denied = phase == "denied"
+    alerts = [f'操作失敗：{p["code"]}：{p["detail"]}（{p["correlation_id"]}）' for p in problems]
+    view = dict(heading=["PSP 與銀行差異"], headers=[], rows=[], title=[], fields=[], sha256=[],
+                buttons=[["查詢", False], ["重新整理", False]], inputs=[["id", ""]], forms=1,
+                records=0, hidden=0, alerts=alerts, deniedText=None)
+    if denied:
+        view["deniedText"] = "收款與對帳退款案件收入認列月結與匯出獎金調整原付款 ID查詢PSP 與銀行差異重新整理" + "".join(alerts)
+        return view
+    view.update(headers=["差異", "應收", "實收", "狀態", "明細"], records=1,
+                rows=[[item["difference_type"], money(item["expected_amount"]), money(item["actual_amount"]),
+                       item["state"], "查看來源"]])
+    view["buttons"].append(["查看來源", False])
+    if phase == "list":
+        return view
+    line = source["statement_line"]
+    return dict(view, records=3, title=["差異 " + item["id"], f'狀態 {item["state"]} · 覆核人 尚未覆核'],
+                fields=[["PSP／批次", line["provider"] + " · " + line["batch_ref"]],
+                        ["PSP 原交易", line["provider_transaction_ref"]],
+                        ["銀行入帳", line["settlement_date"] + " · " + line["bank_line_ref"]],
+                        ["清算總額／費用／淨額", " ／ ".join(money(line[k]) for k in ("gross", "fee", "net"))],
+                        ["清算附件及 SHA-256", line["statement_asset_id"] + line["statement_sha256"]]],
+                sha256=[line["statement_sha256"]])
+
+
+def reconciliation_original(world, selected):
+    """Anchor the browser reads in the workbench's M14 import, item and original attachment."""
+    source, batch = world["source"], world["batch"]
+    item = source["item"]
+    ids = [item["id"], item["settlement_id"], batch["id"], batch["asset"]]
+    date = batch["date"]
+    require(len(set(ids)) == 4 and all(isinstance(i, str) and str(UUID(i)) == i for i in ids)
+            and datetime.fromisoformat(date).date().isoformat() == date
+            and batch["ref"] == "settle-" + date.replace("-", "")
+            and batch["sha256"] == digest(f"synthetic settlement statement {date}".encode()),
+            "invalid settlement batch or attachment")
+
+    def twd(amount):
+        return dict(amount=str(amount), currency="TWD")
+
+    row = dict(id=item["id"], tenant_id=TENANT, version=1, created_at=item["created_at"],
+               updated_at=item["created_at"], allowed_actions=[], settlement_id=item["settlement_id"],
+               payment_id=None, difference_type="unmatched_settlement", expected_amount=twd(0),
+               actual_amount=twd(1200), state="open", owner_id=None, resolved_by=None)
+    line = dict(import_id=batch["id"], provider="synthetic_payment_provider", batch_ref=batch["ref"],
+                settlement_date=date, statement_asset_id=batch["asset"], statement_sha256=batch["sha256"],
+                provider_transaction_ref="ptx-unknown01", bank_line_ref="bank-line-0002",
+                gross=row["actual_amount"], fee=twd(24), net=twd(1176))
+    require(same(source, dict(item=row, statement_line=line, original_payment=None, resolution_evidence_asset_id=None)),
+            "wrong reconciliation original, version or settlement line")
+    before = world["before"]
+    counts = {k: before[k] for k in ("commands", "payments", "journals", "outbox",
+                                     "platform_commands", "platform_outbox", "platform_audits")}
+    prior = int("S16.2" in selected)
+    expected = dict(counts, items=1, imports=1, refunds=1 + prior, submit_calls=prior, query_calls=0)
+    require(all(type(v) is int and v >= 0 for v in counts.values())
+            and all(counts[k] > 0 for k in ("commands", "payments", "journals", "outbox"))
+            and same(before, expected) and same(world["after"], expected)
+            and world["unchanged"] is True and same(world["writes"], 0),
+            "reconciliation business state, audit prefix, outbox or provider changed")
+    return source
+
+
+def reconciliation_reads(step, paths, source, samples, seen, audits, denied_reads, start, end):
+    """Validate the two independent GETs without imposing a completion order on them."""
+    problems, actions = [], set()
+    denied = step["phase"] == "denied"
+    for http, target in zip(step["http"], paths, strict=True):
+        cid = finance_reference(seen, http["correlation"])
+        require(cid in samples and samples[cid][0] == canonical(http), "mixed reconciliation HTTP")
+        listing = target == RECONCILIATION_LIST
+        action = "list_reconciliation_items" if listing else "get_reconciliation_source"
+        etag = None
+        if denied:
+            body = finance_problem(403, finance_reference(seen, http["body"]["correlation_id"]))
+            problems.append(body)
+            denied_reads.append(dict(operation=action, actor=SALES_ACTOR, correlation=cid, code="forbidden"))
+        else:
+            actions.add("m14." + action)
+            if listing:
+                stamp = http["body"]["as_of"]
+                require(start <= datetime.fromisoformat(stamp) <= samples[cid][1], "stale list")
+                body = dict(items=[source["item"]], total_estimate=1, next_cursor=None, as_of=stamp)
+            else:
+                body, etag = source, f'"{source["item"]["version"]}"'
+        expected = dict(actor="sales" if denied else "finance-operator",
+                        actor_id=SALES_ACTOR if denied else FINANCE_OPERATOR, method="GET",
+                        path=target, status=403 if denied else 200, etag=etag, correlation=cid, body=body)
+        require(same(http, expected), "wrong reconciliation HTTP, identity or version")
+    while actions:
+        audit = next(audits, None)
+        require(audit and audit["action"] in actions, "unexpected reconciliation read audit")
+        action = audit["action"]
+        actions.remove(action)
+        audit_id = finance_reference(seen, audit["id"])
+        # M14 list-level audit records self-reference their event ID.
+        subject = audit_id if action == "m14.list_reconciliation_items" else source["item"]["id"]
+        require(start <= datetime.fromisoformat(audit["at"]) <= end + timedelta(milliseconds=1)
+                and same(audit, dict(id=audit_id, at=audit["at"], actor=FINANCE_OPERATOR, tenant=TENANT,
+                                     action=action, result="success", subject=subject)), "wrong reconciliation audit")
+    return problems
+
+
+def reconciliation_evidence(folder, context, trace, code, evidence):
+    world = finance_world(folder, context, evidence, "reconciliation")
+    source = reconciliation_original(world, context["selected"])
+    item = source["item"]
+    path = f'{RECONCILIATION_BASE}/{item["id"]}/source'
+    queue = RECONCILIATION_LIST
+    seen = set()
+    finance_denials(world, [(404, path)], seen, "reconciliation item")
+    screen_evidence(folder, trace, code, evidence, "reconciliation", set(RECONCILIATION_PHASES),
+                    ("read_requests", "failures"), measured=True)
+    originals = iter(world["http"])
+    audits = iter(world["audits"])
+    denied_reads, failures = [], []
+    last = datetime.fromisoformat(item["created_at"])
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(last <= start < end and same(check["before"], check["after"])
+                and same(check["before"], trace["checks"][0]["before"])
+                and check["before"]["assets"] > 0 and check["before"]["relayed_events"] > 0
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [8, 0, 0])
+                and isinstance(check["steps"], list) and len(check["steps"]) == len(RECONCILIATION_PHASES),
+                "wrong reconciliation interval, requests or steps")
+        last, mismatches = start, []
+        for step, phase in zip(check["steps"], RECONCILIATION_PHASES, strict=True):
+            paths = {"list": [queue], "source": [path]}.get(phase, [queue, path])
+            entry = trace["entry"] + ("?item=" + item["id"] if len(paths) == 2 else "")
+            expected = dict(phase=phase, entry=entry, actor_type="human", http=step["http"], view=step["view"],
+                            roles=["sales" if phase == "denied" else "finance_operator"])
+            if phase in ("list", "reload"):
+                expected["navigation"] = "navigate" if phase == "list" else "reload"
+            if phase == "source":
+                expected["keys"] = ["Tab", "Enter"]
+            require(same(step, expected) and isinstance(step["http"], list), "wrong reconciliation role, route or key")
+            samples = {}
+            for _ in paths:
+                record = next(originals, None)
+                require(record, "missing reconciliation HTTP")
+                at = datetime.fromisoformat(record["at"])
+                require(last <= at <= end + timedelta(milliseconds=1), "stale reconciliation HTTP")
+                last = at
+                samples[record["correlation"]] = (record["sha256"], at)
+            problems = reconciliation_reads(step, paths, source, samples, seen, audits, denied_reads, start, end)
+            view = reconciliation_view(phase, source, problems)
+            require(isinstance(step["view"], dict) and step["view"].keys() == view.keys(),
+                    "missing reconciliation observation")
+            if not same(step["view"], view):
+                mismatches.append(phase)
+        require(same(check["failures"], mismatches) and check["result"] == ("FAIL" if mismatches else "PASS"),
+                "incorrect reconciliation display verdict")
+        failures.extend(f'{check["width"]} {phase}' for phase in mismatches)
+        last = end
+    require(not list(originals) and not list(audits)
+            and sorted(world["denied_reads"], key=canonical) == sorted(denied_reads, key=canonical),
+            "extra reconciliation HTTP or audit, or missing refusal")
+    require(code == int(bool(failures)), "reconciliation failure or exit code mismatch")
+    return ", ".join(failures) or None
 
 
 RESEARCH_PHASES = ("empty", "unverified")
@@ -1672,6 +1852,8 @@ PROBES = {
                    "people_qualification_read", people_evidence, same_revision=True, world=True),
     "S16.2": Probe("refund.mjs", "refund", "/admin/?as=finance-operator#/finance/refunds/:id",
                    "refund_unknown_read", refund_evidence, same_revision=True, world=True),
+    "S15.1": Probe("reconciliation.mjs", "reconciliation", "/admin/?as=finance-operator#/finance/reconciliation",
+                   "reconciliation_source_read", reconciliation_evidence, same_revision=True, world=True),
     "S08.1": Probe("delivery.mjs", "delivery", "/admin/?as=service-agent#/publications/synthetic-id",
                    "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
     "S07.1": Probe("research.mjs", "research", "/admin/?as=analyst-signer#/report-versions/:id/sign",

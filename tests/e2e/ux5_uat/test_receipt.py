@@ -17,6 +17,7 @@ def test_real_selection():
 
 
 @pytest.mark.parametrize("screen,owner,command,unmapped", [
+    ("S15.1", "UX5-LEDGER", "reconciliation", ["UC-15-A", "S15.2", "S15.3", "E2E-03"]),
     ("S16.2", "UX5-REFUND", "refund", ["UC-16-C", "S16.1", "S16.3", "E2E-05", "E2E-07"]),
     ("S07.1", "UX5-RESEARCH", "research", ["UC-07-A", "UC-07-B", "UC-07-C", "UC-07-D", "S07.2", "E2E-02"]),
 ])
