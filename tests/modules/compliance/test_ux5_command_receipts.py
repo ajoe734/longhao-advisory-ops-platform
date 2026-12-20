@@ -339,6 +339,34 @@ def _lookup_record(service, record):
     return found
 
 
+@pytest.mark.parametrize("operation,version", [
+    (DECIDE, 6), (SUBMIT, 2), (SUBMIT, 5), (DECIDE, 3), (DECIDE, 8), (USE, 7), (POLICY_DECIDE, 1),
+])
+def test_target_revision_content_matches_command_digest(platform, committed_commands, monkeypatch, operation, version):
+    _, runtime = platform
+    service = _lookup_service(runtime)
+    record = next(r for r in committed_commands if r[1] == operation and r[3] == version)
+    accepted = _lookup_record(service, record)
+    assert accepted["kind"] == "accepted"
+    unexpected = []
+    for source, _, row in _receipt_snapshots(runtime.store, record):
+        field, replacement = "content", "不同的合成內容"
+        if operation == POLICY_DECIDE:
+            field = "document_evidence"
+            replacement = {**row[field], "sha256": "0" * 64}
+        for defect in ("missing", "replaced"):
+            with monkeypatch.context() as patch:
+                if defect == "missing":
+                    patch.delitem(row, field)
+                else:
+                    patch.setitem(row, field, replacement)
+                result = _lookup_record(service, record)
+                if result != {"kind": "unknown"}:
+                    unexpected.append((source, field, defect, result["kind"]))
+            assert _lookup_record(service, record) == accepted
+    assert not unexpected, str(unexpected)
+
+
 @pytest.mark.parametrize("operation", [SUBMIT, DECIDE, USE, POLICY_DECIDE])
 def test_missing_or_contradictory_execution_evidence(platform, committed_commands, monkeypatch, operation):
     _, runtime = platform
