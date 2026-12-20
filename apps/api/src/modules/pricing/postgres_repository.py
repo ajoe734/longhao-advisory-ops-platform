@@ -32,6 +32,10 @@ def _unavailable() -> PlatformError:
     return PlatformError(503, "QUOTE_PERSISTENCE_UNAVAILABLE", retryable=True)
 
 
+class _StaleSnapshot(Exception):
+    """The key was not reserved and no matching receipt is visible."""
+
+
 class PostgresQuoteRepository:
     def __init__(self, dsn: str, *, audit_chain: AuditChain):
         if not dsn.strip() or not callable(getattr(audit_chain, "lock_prior_hash", None)):
@@ -83,9 +87,9 @@ class PostgresQuoteRepository:
                 with self._transaction(principal, quote_id, write=True) as tx:
                     result = apply(tx)
                 return result
-            except (SerializationFailure, DeadlockDetected):
-                # PostgreSQL has aborted the transaction. Re-run live scope and
-                # evidence checks with the original key, even for a commit abort.
+            except (SerializationFailure, DeadlockDetected, _StaleSnapshot):
+                # The transaction has rolled back and its connection is closed.
+                # Re-run live scope and evidence checks with the original key.
                 continue
             except psycopg.Error:
                 # Unknown commit outcome: the caller can retry only the original key.
@@ -136,13 +140,16 @@ class _Transaction:
             if (row[0] if row else 0) != cmd.expected_version:
                 raise PlatformError(412, "STALE_AGGREGATE_VERSION")
             return None
+        if inserted.rowcount != 0:
+            raise _unavailable()
         previous = self.db.execute("""
             SELECT request_sha256, redacted_response, completed_at FROM core.idempotency_record
             WHERE tenant_id=%s AND idempotency_key=%s
               AND operation IN ('create_quote','revise_quote','decide_quote','receive_quote_receipt')
         """, (self.tenant, cmd.idempotency_key)).fetchone()
-        if not previous:
-            raise _unavailable()
+        if previous is None:
+            # Re-reading in the same SERIALIZABLE snapshot cannot reveal the winner.
+            raise _StaleSnapshot()
         if previous[0] != fingerprint:
             raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
         result = previous[1]
