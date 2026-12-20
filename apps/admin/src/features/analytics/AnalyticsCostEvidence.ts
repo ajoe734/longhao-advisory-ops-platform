@@ -1,4 +1,5 @@
 import { useLayoutEffect, useState } from "react";
+import { isAmount } from "./AnalyticsComparison";
 import { sameUtcInstant } from "./AnalyticsTime";
 import type { Metrics, RecordPage } from "./AnalyticsWorkbench";
 
@@ -10,9 +11,28 @@ type Evidence = {
   conflict: boolean;
 };
 
+// AnalyticsRecord requires strings of at most 120 characters. Compare the
+// nonnegative cost fields at decimal_wire precision without rounding either row.
+function costUnits(value: Row["numerator"]) {
+  if (!isAmount(value) || value.length > 120 || value.startsWith("-")) return null;
+  const [whole, fraction = ""] = value.split(".");
+  return BigInt(whole + fraction.padEnd(6, "0"));
+}
+
+function sameDecimal(a: Row["numerator"], b: Row["numerator"]) {
+  const units = costUnits(a);
+  return units !== null && units === costUnits(b);
+}
+
+// A missing customer count stays missing on reread. Preserve the empty
+// denominator so costConflict still excludes it from count reconciliation.
+function sameDenominator(a: Row["denominator"], b: Row["denominator"]) {
+  return (a === "" && b === "") || sameDecimal(a, b);
+}
+
 function sameRecord(a: Row, b: Row) {
   return sameUtcInstant(a.at, b.at) && a.group === b.group && a.state === b.state &&
-    a.numerator === b.numerator && a.denominator === b.denominator &&
+    sameDecimal(a.numerator, b.numerator) && sameDenominator(a.denominator, b.denominator) &&
     a.sources.length === b.sources.length && a.sources.every((ref, i) => {
       const other = b.sources[i]!;
       return ref.module === other.module && ref.resource === other.resource && ref.id === other.id &&
@@ -31,7 +51,8 @@ export function useCostEvidence(summary: Metrics | undefined, page: RecordPage |
     let conflict = false;
     for (const row of page.records) {
       const prior = records.get(row.id);
-      if (!row.id.trim() || (prior && !sameRecord(prior, row))) {
+      // Even a first occurrence reaches customerCount, which expects a wire string.
+      if (!row.id.trim() || typeof row.denominator !== "string" || (prior && !sameRecord(prior, row))) {
         conflict = true;
         break;
       }
