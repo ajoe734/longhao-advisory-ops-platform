@@ -257,3 +257,21 @@ node --test --test-name-pattern='unit cost (group|parent)' tests/modules/analyti
 定稿沿用本文第 155–174 行命令，全部退出 0。analytics ux5 全套 536 過、0 敗、0 略過，涵蓋 10/999、正常與零分攤、收入缺口下獨立 153.33、暫估、明細與版本矛盾、重讀及權限切換。另跑專測 356 過、0 敗、0 略過，2,189 份回應經 test_ux5_snapshot_consistency.py 檢查符合 OpenAPI。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false 與 git diff --check 通過。
 
 交審前 origin/dev `2bb295a138696cceedfc9bafd0a9d7270c44284f` 相對共同基準只動 matching 與 tests/e2e/ux5_uat，PR 可合併。實作定稿後只補本文件，完整候選 SHA 依本文開頭命令及 handoff 核對。無樣式、授權、契約、migration 或正式設定變動。依 VM 限制未啟動服務、瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 與合併，兩入口回接 UX5-KPI 正式來源及營運外驗。
+
+## PR #308 Codex 退修｜每戶服務成本的有效戶數
+
+共同基準 dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `31f4fc22056f4336347a12e9d11b72e03cc0c647` → `4b1008093f0366be7bc301e35dffaaf5bd646481`。後者已通過單列商數核對。這次在同份快照保留正確商數，只改摘要或來源戶數。測試提交 `4a167c66afa8d5cb7c02590d662ee331a8880e85` 保留受退 App。Node v22.23.5，兩入口 /crm/funnel、/finance/revenue 用 mount 載入正式 App 與 jsdom，僅替換合成 GET。
+
+```sh
+node --test --test-name-pattern='customer counts' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+修前 24 過、18 敗、0 略過，退出 1。首修 `92dbbe9be7aa9747cf614f353688b3e48bad8d95` 同命令 42 過、0 敗、0 略過，退出 0。首輪 tsc 報 TS2345，split 取首元素可能為 undefined。定稿 `ba6e783d9894d2c5b7780f585aeaf8177359c9b1` 在 customerCount 驗證後沿用去除小數尾零的寫法。
+
+依據為 api/openapi.yaml 的 AnalyticsMetric、AnalyticsRecord 與 apps/api/src/modules/analytics/service.py 的 summarize、overview、records。分子與戶數來自相同樣本，明細依角色及頁面篩選。module_facts.py 與 mock_facts.py 都按鏈產生一筆成本樣本。AnalyticsWorkbench.tsx 的 usePeriod 仍以可讀財務的相同快照呼叫 costConflict，與 unitCostIssue 共用正整數戶數判讀。
+
+| 觸發與舊版缺陷 | 修改邊界與雙入口回歸 |
+| --- | --- |
+| 分組與來源 12 敗。親帶摘要 313.33 / 1 對唯一明細 313.33 / 2，或摘要 313.33 / 2 對分組及整體頁 313.33 / 3，財務先到或晚到皆無重新核對 | 單一觀測的完整分組與同組 observed 比較有效戶數。2.000000 等於 2，兩側同為 3 時保留 104.443333 元。分組缺分母時隱藏該商數，保留獨立成本與明細。 |
+| 父層 6 敗。800.01 / 1 與完整三組 2、2、1 戶直接並列，移除分組後仍可與當頁 5 戶並列 | 完整父層的有效戶數分別限制完整分組合計與當頁 observed 合計。兩視圖不相加，部分頁毋須等於全表，diagnostic 不計入。800.01 / 5 保留 160.002 元。 |
+| 共同拒算與恢復 | 沿用「成本來源不一致」，隱藏錯值與錯配明細，總成本顯示破折號，貢獻不可計算，保留已認列收入 5,800。點「重新核對成本」後重開來源，恢復正確商數、總成本 800.01 與貢獻 4,999.99。 |
