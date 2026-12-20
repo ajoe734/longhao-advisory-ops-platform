@@ -228,3 +228,62 @@ test("only the identified eligible model supports a mixed result", async t => {
   assert.match(drawer.querySelector("dl + h3 + p").textContent, /^符合資格/);
   assert.match(button(ui.panel(), /^第 1 次/).textContent, /符合資格/);
 });
+
+const run4 = { evaluation_version: 4, evaluated_at: current.evaluated_at, rule_version: current.rule_version, state: "eligible" };
+const history = [run4, firstRun];
+const snapshot = (run, fields = {}) => ({ ...current, ...run, history, candidates: [{ ...eligible, ...fields }] });
+const runLabel = (ui, version) => button(ui.panel(), new RegExp(`^第 ${version} 次`)).textContent.split(" · ")[1];
+
+async function switchRun(ui, historical) {
+  button(ui.panel(), historical ? /^第 1 次/ : "回目前版本").click();
+  await until(() => button(ui.panel(), historical ? /^第 1 次/ : "回目前版本")?.disabled);
+}
+
+for (const [scenario, missing, fields] of [
+  ["historical blank market", 1, { market: " " }],
+  ["current empty portfolio reference", 4, { portfolio_ref: "" }],
+]) {
+  test(`switching runs preserves the evidence verdict for ${scenario}`, async t => {
+    const ui = await mount(t, ({ url }) => {
+      const run = url === path(customer) ? run4 : firstRun;
+      return Response.json(snapshot(run, run.evaluation_version === missing ? fields : {}));
+    });
+    const reads = [path(customer)];
+    const visit = async historical => {
+      await switchRun(ui, historical);
+      reads.push(path(customer) + (historical ? "?evaluation_version=1" : ""));
+    };
+    if (missing === 1) await visit(true);
+    const labels = [runLabel(ui, missing)];
+    await visit(missing === 4);
+    labels.push(runLabel(ui, missing));
+    await visit(missing === 1);
+    labels.push(runLabel(ui, missing));
+    assert.deepEqual(labels, ["依據不足", "依據不足", "依據不足"]);
+    assert.equal(runLabel(ui, missing === 1 ? 4 : 1), "符合資格");
+    assert.deepEqual(ui.requests.map(r => [r.method, r.url]), reads.map(url => ["GET", url]));
+  });
+}
+
+test("summary-only eligibility stays neutral across customer and reviewer changes", async t => {
+  const ui = await mount(t, ({ url }) => Response.json(snapshot(url.includes("?") ? firstRun : run4)));
+  const checkSummary = () => {
+    assert.equal(runLabel(ui, 1), "待查看依據");
+    assert.equal(runLabel(ui, 4), "符合資格");
+  };
+  checkSummary();
+  await switchRun(ui, true);
+  assert.equal(runLabel(ui, 1), "符合資格");
+  ui.lookup(other);
+  await until(() => button(ui.panel(), "回目前版本")?.disabled);
+  checkSummary();
+  await switchRun(ui, true);
+  const previous = ui.panel();
+  const select = ui.document.querySelector(".identity select");
+  select.value = "second";
+  select.dispatchEvent(new ui.window.Event("change", { bubbles: true }));
+  await until(() => ui.panel() && ui.panel() !== previous);
+  ui.lookup(other);
+  await until(() => button(ui.panel(), "回目前版本")?.disabled);
+  checkSummary();
+});
