@@ -4,6 +4,37 @@
 
 基準已有 DEV-3（#234）、DEV-4（#237）、DEV-5（#271）。修改前以 `git diff --exit-code` 比 DEV-3 遠端 `4826158ded532ac83a8c24517afea4e320ac97bd` 的 commands.py、repository.py 及 DEV-5 遠端 `04adc4e8aa001b1cf8dca4fcb9ee4db405b4827c` 的 assessment.py 均無差異。原 pricing 177 例通過。搜尋 QuoteCommands、SQLiteQuoteRepository 及 pricing.repository 的 Python 呼叫端，正式組裝仍缺，現有 [HTTP router](../../../apps/api/src/modules/pricing/http.py) 由外部注入命令，SQLite 的組裝在 [DEV-3 測試](test_ux5_quote_commands.py)。基準缺 PG adapter 及可執行 DDL，無舊 PG 行為可比較。
 
+## PR #347 第二輪退修｜已保留的同租戶鍵在舊快照查無收據
+
+Antigravity 於 2026-12-20 23:22 UTC 退回 `8b0724811d5b6e9b1ec3d6ddf8eaf4b7cca4cf50`，generation `6074ef70c721490a803a653909ef3ec8`，Finding 1 對應驗收 3。[該版 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50690807051/job/156417428208) 的 pricing 200 過、0 略，未測下述交錯次序。分支基準 `fc17fafbc751ddc89afdda33d33844ee240643b6`。
+
+[HTTP submit](../../../apps/api/src/modules/pricing/http.py) 以認證的 Principal 呼叫 [QuoteCommands.execute](../../../apps/api/src/modules/pricing/commands.py)。每次 apply 依序執行 `load`、`_scope`、`replay`，重播優先於版本拒絕。[PG adapter](../../../apps/api/src/modules/pricing/postgres_repository.py) 的 `_Transaction.replay` 在保留鍵影響零列、查不到同租戶命令時拋出內部 `_StaleSnapshot`。`PostgresQuoteRepository.write` 與 40001、40P01 共用三次嘗試上限。先回滾、關閉連線，再用新交易及原鍵重查歸屬與指紋。其他資料庫錯誤仍直接回 503。
+
+[測試](test_ux5_quote_persistence.py) 的 `test_same_key_committed_after_load` 用正式 0001–0004 與報價提案，先為同租戶加入 4,096 筆合成鍵並 ANALYZE。B 在 load 後進入 scope，此時用另一連線執行 A 至提交才讓 B 繼續。A 在原角色與 RLS 下用相同 SQL 和參數對收據 UPDATE 執行 EXPLAIN，斷言有 Index Scan。兩條路徑都檢查授權參數、前次連線關閉、原結果和事件 ID 或精確錯誤碼，以及六表筆數。
+
+| 情境 | 舊程式加新測試 | 修正後 |
+|---|---|---|
+| concurrent，無故障注入 | 四例均過，**未重現自然競爭回 503**。 | 同內容重播原結果，換 terms_ref、跨操作修訂均回 409 IDEMPOTENCY_PAYLOAD_CONFLICT，重試前撤權回 404 QUOTE_NOT_FOUND。四例各查兩次 scope。 |
+| zero_rows，相同交錯，僅在 B 的首次交易用 BEFORE INSERT 觸發器略過保留鍵，B 仍實際查詢舊快照 | 四例均回 503 QUOTE_PERSISTENCE_UNAVAILABLE。重播失敗位置為舊版 replay 第 145 行。 | 四例均與 concurrent 的預期結果一致。沒有第二份報價異動、稽核或 outbox。 |
+| `test_missing_reservation_retry_is_bounded`，每次略過保留鍵且無勝方 | 僅一次即 503，連線數斷言 1 ≠ 3。 | 三次各用新連線，最後 503，六表零寫入。 |
+| `test_visible_invalid_receipt_fails_without_retry`，已可見且指紋相同，缺 completed_at 或 aggregate_id 不符 | 兩例均過。 | 維持一次即 503，無額外寫入。 |
+
+[PostgreSQL 16 隔離層級說明](https://www.postgresql.org/docs/16/transaction-iso.html#XACT-READ-COMMITTED) 將不可見衝突直接略過的情形列於 Read Committed。[PG 16 執行器](https://github.com/postgres/postgres/blob/REL_16_STABLE/src/backend/executor/nodeModifyTable.c) 中 DO NOTHING 也會經 ExecCheckTIDVisible 檢查交易快照，對其他交易的不可見列可報序列化失敗。這次沒有採集自然競爭的 SQLSTATE。可確認的修復範圍是零列且查無收據的重試處理，觸發器只在隔離測試庫注入。
+
+### 重現與修正證據
+
+兩個 hosted run 的 dev 父版都是 `94902a37075efab31073bcced7b8c42e54d0339a`。Python 3.12.16、psycopg 3.3.9、一般 PostgreSQL 16+。以下沿用「命令與執行版」的 A–D 及 H。H 的 pricing 分組結果來自 contracts-and-documentation 的 Module test suites。
+
+| PR head 與實際 checkout | H 結果 |
+|---|---|
+| [僅加測試](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50694464593/job/156428975156) `4ffc915cbd8e1eeb7c0f4b8cf4315f7d9185dcac`，checkout `cd279975cb4bcfd13472346536a75d14f15be9c3` | 退出 1，206 過、5 敗、0 略、2 警告。失敗均列於上表的注入情境。 |
+| [修復檢查點](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50694642254/job/156429525522) `01aa20f1e1f43422dbe8151c9d7972f3e2fddfc1`，checkout `f5f13d0c4a309c6a6c68ea9ec7e54836db68f178` | 退出 0，**211 過、0 略**、2 警告。含一般 PG 32 例，涵蓋下列驗收 1–6 的原 21 例、自然競爭 4 例、零列注入 5 例及異常收據 2 例。三個 job 均成功。 |
+
+- `git diff --stat cd279975 f5f13d0c` 只有 postgres_repository.py，兩版測試相同。兩次各以 `git diff --exit-code` 比對 PR head 與 checkout 的 pricing 程式、測試、核心 migration 和報價提案，均退出 0。
+- 本機替身探測以 MagicMock 取代 psycopg.connect，兩次角色查詢各回真、load 查無報價、保留鍵零列、查無收據。呼叫正式 execute，斷言三次 scope 和三次關閉。4ffc915c 只嘗試一次，斷言退出 1。01aa20f1 三次後 503，退出 0。可重跑的資料庫故障案例見上表 test_missing_reservation_retry_is_bounded。
+- 01aa20f1 的 A 為 2 過、32 略，B 為 179 過、32 略，C 為 5 過。D 的契約 240 操作、407 schema、64 事件，SQL 7 檔、文件 224 案、公開庫 1878 檔及 diff 檢查均退出 0。DEV-5 的 assessment.py 與 04adc4e8 相同。DEV-3 的 SQLite、命令契約、報價 DDL 與退修版相同。本輪只改 PG adapter、回歸測試與本紀錄。
+- 本紀錄提交後，最終候選 SHA 和[同版 CI](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/347/checks) 由 UX5-PRICING-DEV-6 的 handoff 記錄。用 `gh run list --commit "$CANDIDATE_SHA" --event pull_request` 核對 head，再由 `gh run view "$RUN_ID" --job "$JOB_ID" --log` 查 H 的 checkout 及 pricing 分組。獨審、合併與原卡外部驗收分開記錄。
+
 ## PR #347 首輪 CI 失敗與修復
 
 退回依據為 [原候選 CI 的 pricing 分組](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50684771670/job/156398234925)。原候選 `3c12575ddc677873340b0b196b82d79b69f035bf`，實際 checkout `faa4c43176ef011197648c2ee4b6956840bcb36a`，H 退出 1，197 passed、2 failed、2 teardown errors。原分支正常合併該次 CI 的 dev 基準 `fc17fafbc751ddc89afdda33d33844ee240643b6`，提交 `c932ef1b2aa50a41e494179df826f26444e4751d` 與失敗 checkout 的 `git diff --exit-code` 退出 0。
@@ -15,7 +46,7 @@
 
 [修復檢查點 H](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50688072809/job/156408672359) 的 head 為 `57c5a9f9fe1bfe7bed3e6a03d992fd262a0c4b23`，checkout 為 `6117f0d62fa1547fabfa3a9e69f05eea5fb672c6`，其 dev 父版為 `4b53c3bc116ac461697e3e91cfceb185825a53b9`。兩版的 pricing 程式、測試及 database 目錄比對無差異。Python 3.12.16、psycopg 3.3.9，pricing 退出 0，**200 passed、0 skipped**，含一般 PostgreSQL 16+ 的 21 例，兩則棄用警告。三個 job 均成功。此處保留修復檢查點的證據，交審版另依 PR head 核對。
 
-## 逐項驗證
+## 首輪修復檢查點逐項驗證
 
 下列 A 至 D 是本機命令。H 是既有 hosted workflow 的模組測試。一般 PostgreSQL 21 例在本機全部 **SKIP**，在修復檢查點 H 全部通過。新測試均在 [test_ux5_quote_persistence.py](test_ux5_quote_persistence.py)。替身僅用於上游原件、授權、平台稽核鏈頭及指定的連線失敗，不替代成功路徑中的 SQL、交易或領域判定。
 
