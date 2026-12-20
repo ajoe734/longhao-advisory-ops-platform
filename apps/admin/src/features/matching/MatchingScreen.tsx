@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ActionError, describe, type ScreenProps } from "../../screens/common";
 import { StatePanel } from "../../shell/states";
 import { fetchDevIdentities, idempotencyKey } from "../../shell/runtime";
-import { ClarificationDrawer, historyLabel, labels, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
+import { ClarificationDrawer, historyLabel, marketRisk, resultLabel, reasonText, timestamp } from "./ClarificationDrawer";
 
 export type MatchingState = "eligible" | "needs_review" | "excluded" | "no_match";
 
@@ -154,13 +154,59 @@ function denied(response: Response) {
   return [401, 403, 404].includes(response.status);
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function nullableString(value: unknown) {
+  return value === null || typeof value === "string";
+}
+
+function evaluationState(value: unknown) {
+  return value === "eligible" || value === "needs_review" || value === "no_match";
+}
+
+function validRun(row: unknown): row is MatchingRun {
+  return isRecord(row) && positiveInteger(row.evaluation_version) && evaluationState(row.state)
+    && typeof row.evaluated_at === "string" && typeof row.rule_version === "string";
+}
+
+function validOffer(offer: unknown): offer is Candidate["offer"] {
+  return offer === null || (isRecord(offer) && typeof offer.offer_version === "string"
+    && typeof offer.service_name === "string" && positiveInteger(offer.term_months)
+    && typeof offer.amount === "string" && typeof offer.currency === "string"
+    && (offer.billing_interval === "month" || offer.billing_interval === "year" || offer.billing_interval === "one_time"));
+}
+
+// Evidence quality (including unknown risk codes and incomplete display text)
+// belongs to resultLabel. Only reject malformed projection fields here.
+function validCandidate(row: unknown): row is Candidate {
+  return isRecord(row) && typeof row.portfolio_ref === "string" && positiveInteger(row.listing_version)
+    && typeof row.name === "string" && typeof row.market === "string" && typeof row.risk_level === "string"
+    && typeof row.risk_as_of === "string" && typeof row.description_version === "string"
+    && typeof row.description === "string" && typeof row.reason === "string"
+    && (row.state === "eligible" || row.state === "needs_review" || row.state === "excluded")
+    && validOffer(row.offer);
+}
+
+function validView(data: unknown): data is MatchingView {
+  return isRecord(data) && positiveInteger(data.version) && evaluationState(data.state)
+    && (data.evaluation_version === null || positiveInteger(data.evaluation_version))
+    && nullableString(data.evaluated_at) && nullableString(data.rule_version) && typeof data.reason === "string"
+    && typeof data.declined === "boolean" && nullableString(data.handoff_id)
+    && nullableString(data.profile_version) && nullableString(data.assessment_ref) && nullableString(data.cohort)
+    && typeof data.stale === "boolean" && typeof data.clarification_requested === "boolean"
+    && Array.isArray(data.candidates) && data.candidates.every(validCandidate)
+    && Array.isArray(data.history) && data.history.every(validRun);
+}
+
 async function readView(response: Response): Promise<MatchingView> {
-  const data: MatchingView = await response.json();
-  if (response.status !== 200 || !Number.isSafeInteger(data?.version) || data.version < 1
-    || !Object.hasOwn(labels, data.state) || typeof data.stale !== "boolean"
-    || typeof data.clarification_requested !== "boolean"
-    || !(data.evaluation_version === null || Number.isSafeInteger(data.evaluation_version) && data.evaluation_version > 0)
-    || !Array.isArray(data.candidates) || !Array.isArray(data.history)) throw new Error("INVALID_MATCHING_VIEW");
+  const data: unknown = await response.json();
+  if (response.status !== 200 || !validView(data)) throw new Error("INVALID_MATCHING_VIEW");
   return data;
 }
 
