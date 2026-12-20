@@ -67,3 +67,17 @@ node --test --test-name-pattern='service supervisor' tests/modules/analytics/ux5
 ```
 
 測試準備期間，bdfcb717 的 Python fixture 讀不到 size，退出 1。6673c902 將參數置於 facts 後提早 return，50 筆對照缺失，2 過、6 敗，退出 1。aa57337b 移出迴圈後才採計上述重現。版本同上，Node v22.23.5、Python 3.12.3。
+
+### 本輪回歸與待協調項
+
+產品與專測均為 `44a89916dd4e084506f743646a9b05f1eec077b1`，後續僅更新本文。A 56 過（含 F），C 105 過，D 33 過及 1 則既有 Starlette 棄用警告，E、G 均通過，以上退出 0。B 退出 1，成本守恆 570 過，快照 74 過、1 敗。各批 0 略過、0 取消。未啟動伺服器、瀏覽器或外部整合。原表相容性及驗收界線不變。
+
+唯一失敗為 `tests/modules/analytics/ux5-snapshot-consistency.test.mjs:539–571` 的分層錯誤重試。首讀 online_model 正確拒絕。重試 guided_member 時，544 行完整群組為 1 筆、626.66 元、2 戶，recordsPage 卻給 2 筆互異 observed、各 1 元 1 戶。service.py 的 summarize 以 len(rows) 計算 observations，records 之後才按角色過濾。兩筆已超過群組總觀測數，觸發 costConflict 的 part.rows > expected。568 行要求顯示「共 2 筆授權紀錄」且後續不得有警示，與拒算衝突。舊版因 can_view_economics=false 跳過此核對。
+
+H 僅在記憶體將此例摘要對齊既有兩筆明細並調整 stdin 相對路徑，保留分層錯誤、重試、資料契約與全部斷言。退出 0，75 過、0 敗、0 略過。此定位結果不計入 B。原檔在 write_scopes 外，未修改。請 Supervisor 協調該測試的維護者修正測資或明確核定調整範圍，再重跑 B。保留觀測上限，未交候選，獨審、必要 CI 與合併待續。
+
+```bash
+# H
+set -o pipefail
+sed 's|../../../apps/admin/|./apps/admin/|;s|new URL("../../../",|new URL("./",|;544s/value: "313.33", numerator: "626.66", denominator: "2", observations: 1/value: "1", numerator: "2", denominator: "2", observations: 2/' tests/modules/analytics/ux5-snapshot-consistency.test.mjs | PYTHONDONTWRITEBYTECODE=1 node --input-type=module
+```
