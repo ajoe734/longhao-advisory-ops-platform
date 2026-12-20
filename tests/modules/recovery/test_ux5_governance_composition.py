@@ -228,3 +228,56 @@ def test_two_apps_race_for_version_zero(sources, proposal_config):
             assert stale.status_code == 412 and stale.json()["code"] == "STALE_AGGREGATE_VERSION"
             assert runtime.store.aggregate(SYNTHETIC_TENANT_ID, module.AGGREGATE, uid).version == 1
     assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 3
+
+
+@pytest.mark.parametrize("missing", [
+    dict(incident_receipts=None, privacy_receipts=None, vendor_receipts=None),
+    dict(incident_evidence=None, privacy_originals=None, vendor_assessments=None),
+    dict(incident_receipts=object(), privacy_receipts=object(), vendor_scopes=object()),
+])
+def test_incomplete_adapters_close_even_the_first_command(sources, proposal_config, missing):
+    runtime = sources.bootstrap(proposal_config, **missing)
+    with TestClient(create_app(runtime)) as client:
+        for root, uid, name, _, body in sources.cases:
+            response = post(client, f"{root}/{uid}", auth(name), body)
+            assert response.status_code == 403, response.text
+    assert [a.outcome for a in runtime.store.audits()] == ["denied"] * 3
+    assert not runtime.store._receipts and not runtime.store.outbox()
+
+
+def test_authority_outage_does_not_leak_provider_details(sources, proposal_config, monkeypatch):
+    def unavailable(*args):
+        raise TimeoutError("internal access projection")
+
+    monkeypatch.setattr(sources, "allowed", unavailable)
+    runtime = sources.bootstrap(proposal_config)
+    with TestClient(create_app(runtime), raise_server_exceptions=False) as client:
+        for root, uid, name, _, body in sources.cases:
+            response = post(client, f"{root}/{uid}", auth(name), body)
+            assert response.status_code == 403 and "internal access projection" not in response.text
+    assert [a.outcome for a in runtime.store.audits()] == ["denied"] * 3
+    assert not runtime.store._receipts and not runtime.store.outbox()
+
+
+def test_client_claims_never_replace_server_evidence_and_lost_original_blocks_replay(sources, proposal_config):
+    runtime = sources.bootstrap(proposal_config)
+    with TestClient(create_app(runtime)) as client:
+        path = f"{INCIDENT}/{sources.incident.facts.incident_id}"
+        assert client.get(path + "?unused=1", headers=auth(REVIEWER)).status_code == 422
+        assert post(client, path, {**auth(REVIEWER), "Content-Type": "text/plain"},
+                    sources.cases[0][-1]).status_code == 422
+        for root, uid, name, _, body in sources.cases:
+            path = f"{root}/{uid}"
+            assert post(client, path, {**auth(name), "X-Tenant-Id": str(uuid4())}, body).status_code == 400
+            for field in ("tenant_id", "allowed_actions", "approved", "receipt", "verified"):
+                assert post(client, path, auth(name), {**body, field: True}).status_code == 422
+        assert not runtime.store.audits() and not runtime.store.outbox() and not runtime.store._receipts
+        for root, uid, name, _, body in sources.cases:
+            assert post(client, f"{root}/{uid}", auth(name), body).status_code == 200
+        sources.incident.facts = sources.privacy.original = sources.vendor.source = None
+        for root, uid, name, _, body in sources.cases:
+            path = f"{root}/{uid}"
+            assert client.get(path, headers=auth(name)).status_code == 404
+            assert post(client, path, auth(name), body).status_code == 404
+            assert post(client, path, auth(name), body, key="new-key-2", version=1).status_code == 404
+    assert len(runtime.store.audits()) == len(runtime.store.outbox()) == len(runtime.store._receipts) == 3
