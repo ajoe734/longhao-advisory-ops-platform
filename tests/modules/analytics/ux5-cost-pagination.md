@@ -1,0 +1,38 @@
+# UX5-KPI-DEV-13 · S21.4 跨頁來源成本
+
+接回 UX5-KPI 的 UI-21 `/crm/funnel` 與 UI-30 `/finance/revenue`，共用 AnalyticsWorkbench 的單期與雙期來源核對。保留 DEV-12 #308 與原卡候選。基準與同步時的 origin/dev 均為 `723698e80e39266ba5c0df249bea68774b44b00f`。無前輪退修。
+
+## 版本與重現
+
+- 僅新增測試的 `eb970c1a14134a70f06f8675df44542365b3a4ee` 使用基準產品碼。執行下方 A，退出 1，0 過、2 敗、0 略過。兩入口翻到 offset 20 後都得到 `120 > 100, displayed total 100`。
+- 產品修正 `4c97eb27dde871c836d225f7ef4a48fb6bec44e0` 重跑 A，退出 0，2 過、0 敗、0 略過。之後只增加測試與本文。測試定稿 `bb67b66181b3b4e71c0a72b9a2907918e74d7b8a`。含本文的最終完整 SHA 由本卡 handoff、PR head 與同版 CI 記錄。
+- `tests/modules/analytics/ux5-cost-pagination.test.mjs` 以 Vite write:false 建置正式 main.tsx，jsdom 操作 App。攔截合成 GET，核對身分、as_of、offset。Python Costs 只替換 MockFacts 輸入，正式 AnalyticsService.view、economics、records 產生五類各 20 元、40 筆各 2.50 元，或 50 筆各 2 元而財務角色只看得到 40 筆。兩種輸出及把第一種兩頁各 20 筆分子改成 3 元的反例，均以 api/openapi.yaml 的 AnalyticsOverview、AnalyticsEconomics、AnalyticsRecordResult 驗證。反例保留互異 ID、客戶與成本來源、時點、版本。矛盾由測試注入，並非宣稱正式服務產生錯帳。
+
+## 逐項證據
+
+| 觸發與驗收 | 正式路徑與行為 | 驗證 |
+| --- | --- | --- |
+| 兩頁各未超額，合計超額 | apps/admin/src/features/analytics/AnalyticsWorkbench.tsx 的 usePeriod 只把累積 Map 傳給 costConflict。移除可選 page、當頁過濾與當頁小計，無替代入口。DrillRecords 換頁及重試都經 useDrill 驗證。 | A 修前雙敗，修後拒算，隱藏來源，成本顯示破折號、貢獻不可計算，已認列收入保留。 |
+| 財務晚到、收合或重訪 | 同目錄 AnalyticsCostEvidence.ts 的 useCostEvidence 在顯示前納入新頁，layout effect 保留已提交的讀取。依 ID 去重，sameRecord 逐欄核對時間、狀態、群組、分子分母與來源。衝突不覆蓋資料。 | A 先後到、來回翻頁、相同 ID 重疊、金額／來源版本／狀態改變及開啟缺口後仍阻擋。 |
+| 正負一分、診斷與合法子集 | 只加總 observed 的分與戶數。沿用群組觀測數或 fullParent 的唯一可歸屬觀測條件。授權 total 與 next_offset 不參與完整判定。 | A 100.01 超額、完整 99.99 拒算、群組數未知但父層完整仍拒算。兩者未知、40/50 授權子集與 999 元診斷列均可讀。 |
+| 身分、套用、比較與重讀 | Results 各側獨立 usePeriod，以每次授權 GET 解析出的摘要物件隔離。useDrill 先核期間、模式、快照、版本、分層與時間。reload 重建兩側，不把資料寫入導覽記憶。 | A 切換受限身分再切回、同查詢套用、快照差一微秒、來源改版、比較兩側同快照、錯版重試、重新核對成本後再翻頁。 |
+| 相容性與驗收界線 | 僅上述兩份前端、專測與本文。未改 DEV-12 測試、API、授權、DB、事件或政策，無 migration 或新增正式設定。記憶體用量隨該次已讀 ID 與來源數增加。 | B–E 驗證本機回歸。Codex 同 SHA 獨審、必要 hosted CI 與合併由候選流程接續。Windows 實機畫面、營運與外部驗收留在母卡，未啟動本機伺服器或外部整合。 |
+
+## 實跑命令
+
+Node v22.23.5，Python 3.12.3，從 repository 根目錄執行。
+
+```bash
+D=tests/modules/analytics
+# A
+node --test $D/ux5-cost-pagination.test.mjs
+# B
+NODE_OPTIONS=--max-old-space-size=6144 node --test --test-concurrency=1 $D/ux5-{cost-conservation,snapshot-consistency}.test.mjs
+# C
+node --test --test-concurrency=1 $D/ux5-{cohort-filter,data-gaps,identity-readiness,navigation-context,navigation-scroll,period-comparison,query-draft}.test.mjs
+# D
+PYTHONPATH=.:apps/api/src python3 -m pytest -q $D/test_ux5_{cost_completeness,cost_source_evidence,snapshot_consistency}.py
+# E
+npm --prefix apps/admin run typecheck
+git diff --check origin/dev...HEAD
+```
