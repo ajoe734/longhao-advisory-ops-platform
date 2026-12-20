@@ -24,9 +24,15 @@ function sameDecimal(a: Row["numerator"], b: Row["numerator"]) {
   return units !== null && units === costUnits(b);
 }
 
+// A missing customer count stays missing on reread. Preserve the empty
+// denominator so costConflict still excludes it from count reconciliation.
+function sameDenominator(a: Row["denominator"], b: Row["denominator"]) {
+  return (a === "" && b === "") || sameDecimal(a, b);
+}
+
 function sameRecord(a: Row, b: Row) {
   return sameUtcInstant(a.at, b.at) && a.group === b.group && a.state === b.state &&
-    sameDecimal(a.numerator, b.numerator) && sameDecimal(a.denominator, b.denominator) &&
+    sameDecimal(a.numerator, b.numerator) && sameDenominator(a.denominator, b.denominator) &&
     a.sources.length === b.sources.length && a.sources.every((ref, i) => {
       const other = b.sources[i]!;
       return ref.module === other.module && ref.resource === other.resource && ref.id === other.id &&

@@ -164,6 +164,7 @@ const equivalents = {
   numerator: [{}, { numerator: "2.50" }],
   denominator: [{}, { denominator: "1.000" }],
   both: [{}, padded],
+  missingCount: [{ denominator: "" }, { denominator: "", numerator: "2.50" }],
   zero: [{ numerator: "0" }, { numerator: "0.000000" }],
 };
 
