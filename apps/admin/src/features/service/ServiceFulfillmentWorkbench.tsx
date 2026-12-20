@@ -148,14 +148,11 @@ function useWorkspaceDrafts(key: string, snapshot: Snapshot | null) {
     return stored && stored.owner === owner ? stored.edits : {};
   }, [saved, owner]);
 
-  function persist(next: Edits) {
-    save(Object.keys(next).length ? JSON.stringify({ owner, edits: next }) : "");
-  }
-
-  function capture(submitted?: string) {
+  function capture(submitted?: string, changed?: HTMLFormElement) {
     if (!fieldset.current || fieldset.current.disabled) return;
     const next = { ...edits };
-    for (const form of fieldset.current.querySelectorAll<HTMLFormElement>("form[data-draft]")) {
+    const forms = changed ? [changed] : fieldset.current.querySelectorAll<HTMLFormElement>("form[data-draft]");
+    for (const form of forms) {
       const purpose = form.dataset.draft!;
       delete next[purpose];
       if (purpose === submitted) continue;
@@ -167,7 +164,7 @@ function useWorkspaceDrafts(key: string, snapshot: Snapshot | null) {
       }
       if (Object.keys(values).length) next[purpose] = values;
     }
-    persist(next);
+    save(Object.keys(next).length ? JSON.stringify({ owner, edits: next }) : "");
   }
 
   useLayoutEffect(() => {
@@ -181,12 +178,20 @@ function useWorkspaceDrafts(key: string, snapshot: Snapshot | null) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [snapshot]);
-  return { fieldset, capture, edits };
+  function onChange(event: FormEvent<HTMLFieldSetElement>) {
+    const form = (event.target as Element).closest<HTMLFormElement>("form[data-draft]");
+    if (form) capture(undefined, form);
+  }
+  return { fieldset, capture, edits, onChange };
 }
 
 function usePager(beforePage: () => void): Pager {
   const [position, setPosition] = useState<PagePosition>({});
-  return { position, first: () => { beforePage(); setPosition({}); }, next: (cursor, asOf) => { beforePage(); setPosition({ cursor, asOf }); } };
+  function move(next: PagePosition) {
+    beforePage();
+    setPosition(next);
+  }
+  return { position, first: () => move({}), next: (cursor, asOf) => move({ cursor, asOf }) };
 }
 
 function TimelinePaging({ label, next, asOf, pager }: { label: string; next: string | null; asOf: string; pager: Pager }) {
@@ -360,7 +365,7 @@ function CaseWorkbench({ caseId, fetcher, session }: WorkbenchProps & { session:
         {!blocked && <button onClick={() => retry(pending, snapshot)}>重送原請求</button>}
       </div>
     </aside>}
-    <fieldset ref={drafts.fieldset} onChange={() => drafts.capture()} className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
+    <fieldset ref={drafts.fieldset} onChange={drafts.onChange} className="ux-service-stack ux-service-fieldset" disabled={!!pending}>
       <section className="panel ux-service-stack">
         <h3>跨通路受理</h3>
         {contacts.items.length > 0 ? <ul className="ux-service-channels">
@@ -470,7 +475,11 @@ function CaseHandoff({ item, escalate, assign }: {
 
 function FulfillmentForm({ item, initial, submit }: { initial?: Record<string, string>; item: ServiceWorkspaceCase; submit: (body: Record<string, unknown>) => void }) {
   const defaultOutcome = item.category === "research_question" ? "research_explained" : "request_addressed";
-  const [outcome, setOutcome] = useState(initial?.outcome ?? defaultOutcome);
+  const [outcome, setOutcome] = useState<keyof typeof OUTCOME>(() => {
+    const saved = initial?.outcome;
+    return saved && Object.hasOwn(OUTCOME, saved) && saved !== "research_explained"
+      ? saved as keyof typeof OUTCOME : defaultOutcome;
+  });
   return <form data-draft="record_service_fulfillment" className="ux-service-form" onSubmit={(event) => {
     const value = formReader(event);
     submit({
@@ -495,10 +504,13 @@ function reviewKey(id: string, version: number) {
   return JSON.stringify(["review", id, version]);
 }
 
+function approvedRows(workflow: Snapshot["workflow"]) {
+  return workflow.items.flatMap(entry =>
+    "record_type" in entry && entry.record_type === "approval" && entry.approval.decision === "approve" ? [entry.approval] : []);
+}
+
 function dispatchKey(workflow: Snapshot["workflow"]) {
-  return JSON.stringify(["dispatch", ...workflow.items.flatMap(entry =>
-    "record_type" in entry && entry.record_type === "approval" && entry.approval.decision === "approve"
-      ? [[entry.approval.id, entry.approval.version]] : [])]);
+  return JSON.stringify(["dispatch", ...approvedRows(workflow).map(row => [row.id, row.version])]);
 }
 
 function ResponseFlow({ api, item, workflow, pager, run }: {
@@ -533,7 +545,7 @@ function ResponseFlow({ api, item, workflow, pager, run }: {
 
   const receipt = lookup?.status === "ready" ? lookup.receipt : null;
   const drafts = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "draft" ? [entry.draft] : []);
-  const approvals = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "approval" && entry.approval.decision === "approve" ? [entry.approval] : []);
+  const approvals = approvedRows(workflow);
   const responses = workflow.items.flatMap((entry) => "record_type" in entry && entry.record_type === "response" ? [entry.response] : []);
   const approvedPublications = Object.freeze(item.linked_publication_id ? [item.linked_publication_id] : []);
   const canSend = item.allowed_actions.includes("send_service_response");
