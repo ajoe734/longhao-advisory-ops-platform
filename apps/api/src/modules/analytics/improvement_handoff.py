@@ -157,7 +157,7 @@ class ImprovementHandoff:
                          for ref in rows[selected.record_id]["sources"])
         rules = {ref.version for ref in evidence if ref.module == "M10" and ref.resource == "source_generation"}
         if selected.metric == "service_cost_per_customer":
-            rules = {metric["source_version"]}  # versioned cost statement
+            rules = {overview["metric_version"]}  # computation rule, separate from statement version
         if not rules:
             raise _stale()
         data = dict(selection=selected.model_dump(), metric_version=overview["metric_version"],
