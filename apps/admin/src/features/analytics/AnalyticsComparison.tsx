@@ -39,7 +39,7 @@ export const labels: Record<string, string> = {
   missing: "不可計算（成本缺類）", failed: "成本核對失敗", checking: "成本待核對", pending: "待結果", observed: "已納入", excluded: "已排除", diagnostic: "來源觀測",
 };
 export function Gaps({ gaps }: { gaps: string[] }) {
-  return gaps.length > 0 ? <ul>{gaps.map((gap) => <li key={gap}>{gap}</li>)}</ul> : null;
+  return gaps.length > 0 ? <ul>{gaps.map((gap, index) => <li key={index}>{gap}</li>)}</ul> : null;
 }
 
 // domain.decimal_wire is fixed point, rounded to six places. Never coerce a ledger
@@ -143,7 +143,7 @@ function populationMatches(metric: Metric) {
   return true;
 }
 
-function indexRows(data: Metrics) {
+export function indexRows(data: Metrics) {
   const rows = new Map<string, Entry>();
   for (const metric of data.metrics) {
     rows.set(metric.id, { metric });
@@ -154,20 +154,31 @@ function indexRows(data: Metrics) {
   return rows;
 }
 
-function evidenceGap(column: Column, { metric, group, populationGap }: Entry) {
+// Comparison takes the first blocker in its established order. The gap view
+// also needs concurrent issues and every original message at its own level.
+export function evidence(column: Column, { metric, group, populationGap }: Entry) {
   const row = group ?? metric;
   const state = metricState(metric, row, column.costs);
-  if (state === "restricted") return "權限不足";
-  if (state === "unversioned") return "缺少來源版本";
-  if (row.state === "partial" || (row.pending ?? 0) > 0) return "仍有待結果樣本，僅供觀察";
-  if (row.gaps.length || metric.gaps.length) return row.gaps[0] || metric.gaps[0] || "來源有缺口";
-  if (state === "segmented") return "請核對各分層";
-  if (populationGap) return "分層與母體觀測數或待結果筆數不符";
+  if (state === "restricted") return { state, reason: labels.restricted, issues: ["權限不足"], gaps: [] };
+  const issues: string[] = [];
+  if (state === "unversioned") issues.push("缺少來源版本");
+  if (row.state === "partial" || (row.pending ?? 0) > 0) issues.push("仍有待結果樣本，僅供觀察");
+  const raw = row.gaps.length || metric.gaps.length ? row.gaps[0] || metric.gaps[0] || "來源有缺口" : null;
+  const reason = issues[0] ?? raw ?? (state === "segmented" ? "請核對各分層" : null);
+  if (populationGap) issues.push("分層與母體觀測數或待結果筆數不符");
   if (metric.unit === "TWD" || metric.id === "service_cost_per_customer") {
-    if (column.costs === "unchecked") return "無權核對財務來源";
-    if (state !== "complete") return labels[state] ?? "成本缺證";
-    return null;
+    if (column.costs === "unchecked") issues.push("無權核對財務來源");
+    else if (state !== "complete" && state !== "segmented" && state !== "unversioned") {
+      issues.push(labels[state] ?? "成本缺證");
+    }
+  } else if (row.state !== "segmented" && state !== "unversioned" && row.state !== "partial") {
+    const issue = sampleGap(column, metric, group, row, state);
+    if (issue) issues.push(issue);
   }
+  return { state, reason: reason ?? issues[0], issues, gaps: row.gaps };
+}
+
+function sampleGap(column: Column, metric: Metric, group: Group | undefined, row: Summary, state: string) {
   if (metric.unit !== "minutes" && metric.unit !== "ratio") return "無法確認單位";
   if (state !== "complete" || row.pending !== 0 || !Number.isSafeInteger(row.observations) || !row.observations ||
       row.observations < 0 || !isAmount(row.denominator) || units(row.denominator) <= 0n) return "成熟樣本或分母不足";
@@ -218,8 +229,8 @@ function difference(analysis: Column, baseline: Column, periodIssue: string | nu
   if (!left.source.trim() || !left.formula.trim() || !left.denominator_label.trim() ||
       left.source !== right.source || left.formula !== right.formula || left.denominator_label !== right.denominator_label ||
       left.unit !== right.unit) return "不可比 · 來源、公式、分母或單位不一致";
-  const currentGap = evidenceGap(analysis, a);
-  const baseGap = evidenceGap(baseline, b);
+  const currentGap = evidence(analysis, a).reason;
+  const baseGap = evidence(baseline, b).reason;
   if (currentGap || baseGap) return "不可比 · " + (currentGap ? "分析期間" + currentGap : "基準期間" + baseGap);
   // AnalyticsEconomics.policy_state is only TBD. A statement version or
   // mock_closed cannot stand in for an approved allocation policy version.
