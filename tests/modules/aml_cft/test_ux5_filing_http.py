@@ -1,20 +1,20 @@
-"""S17.3 via an isolated M04 router. No registration in the shared App."""
+"""S17.3 HTTP contract with a deterministic service fixture and native registration."""
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 import yaml
 
-from longhao_platform.app import SyntheticAuthenticator
-from longhao_platform.types import PlatformError, Principal
-from modules.aml_cft import http
-from modules.aml_cft.plugin import _context_resolver
+from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
+from longhao_platform.contracts import PlatformConfig
+from longhao_platform.http import create_app
+from longhao_platform.types import Principal
+from modules.aml_cft import http, plugin
 
 from conftest import AUDITOR, EVIDENCE_2, OFFICER, OFFICER_B, OTHER_TENANT, SALES_ACTOR, SUPERVISOR, TENANT
 from test_ux5_filing_lifecycle import DRAFT, case_id as case_id, flow as flow
@@ -53,17 +53,17 @@ def filing(flow, monkeypatch, schemas):
         "audit": replace(officer, actor_id=UUID(AUDITOR), subject="audit", roles=frozenset({"internal_auditor"})),
         "other": replace(officer, tenant_id=UUID(OTHER_TENANT)),
     }
-    resolve = _context_resolver(SimpleNamespace(authenticator=auth))
-    app = FastAPI()
-    # Only this router sees the proposed operation IDs, only during construction.
+    runtime = PlatformRuntime.bootstrap(
+        PlatformConfig(environment="test", synthetic_providers=False), authenticator=auth, discover_modules=False,
+    )
+    # Keep the deterministic clock and failure-injecting provider from the lifecycle fixture.
     with monkeypatch.context() as patch:
-        patch.setattr(http, "ROUTES", PROPOSED)
-        router = http.create_fastapi_router(flow.service, resolve)
-    app.include_router(router, prefix="/api/v1")
-    with TestClient(app) as client:
+        patch.setattr(plugin, "AmlCftService", lambda *args, **kwargs: flow.service)
+        plugin.register(runtime)
+    with TestClient(create_app(runtime)) as client:
         yield SimpleNamespace(
             client=client, url="/api/v1" + PATH.format(aml_case_id=flow.case),
-            identities=auth._principals, flow=flow, schemas=schemas, resolve=resolve,
+            identities=auth._principals, flow=flow, schemas=schemas,
         )
 
 
@@ -111,7 +111,9 @@ def send(filing, who, body=None, etag=None, key=None, *, status=200, code=None,
 
     data = response.json()
     assert response.status_code == status, data.get("code")
-    assert response.headers["x-correlation-id"] == correlation
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-correlation-id"] != correlation
+    correlation = response.headers["x-correlation-id"]
     if code:
         filing.schemas["Problem"].validate(data)
         assert response.headers["content-type"] == "application/problem+json"
@@ -311,7 +313,7 @@ def test_server_identity_rechecked_before_read_replay_or_lookup(filing, pending)
     flow.check(["accepted"], 4, 1, rejected=9, receipts=1, reads=1, lookups=int(pending))
 
 
-def test_default_router_and_time_boxed_audit_grant_do_not_expose_filing(filing):
+def test_case_and_time_boxed_audit_grant_do_not_expose_filing(filing):
     flow = filing.flow
     body = approved_submission(filing)
     result = send(filing, "maker", body, '"3"', "submit-1", submit=True,
@@ -320,32 +322,25 @@ def test_default_router_and_time_boxed_audit_grant_do_not_expose_filing(filing):
         flow.supervisor, flow.case, AUDITOR, reason_code="scheduled_internal_audit",
         expires_at=flow.m04["clock"]() + timedelta(hours=1),
     )
-    default_app = FastAPI()
-    default_app.include_router(http.create_fastapi_router(flow.service, filing.resolve), prefix="/api/v1")
-    with TestClient(default_app) as client:
-        before = flow.repo.snapshot()
-        assert client.get(filing.url, headers={"Authorization": "maker"}).status_code == 404
-        assert client.post(filing.url, headers={"Authorization": "maker"}, json=DRAFT).status_code == 404
-        assert flow.repo.snapshot() == before
-        case = client.get(filing.url.removesuffix("/filing"), headers={"Authorization": "audit"})
-        assert case.status_code == 200 and case.json()["id"] == flow.case
-        for private in ("合成申報", "合成核決理由", result["submission_id"], result["receipt"]["receipt_id"]):
-            assert private not in case.text
+    case = filing.client.get(filing.url.removesuffix("/filing"), headers={"Authorization": "audit"})
+    assert case.status_code == 200 and case.json()["id"] == flow.case
+    for private in ("合成申報", "合成核決理由", result["submission_id"], result["receipt"]["receipt_id"]):
+        assert private not in case.text
     send(filing, "audit", status=403, code="forbidden")
     flow.check(["accepted"], 4, 1, reads=1, rejected=1, receipts=1)
 
 
 def test_authenticator_rejects_untrusted_tenant_and_disabled_identity(filing):
-    # No shared App exception middleware here. The real resolver fails before dispatch.
     before = filing.flow.repo.snapshot()
     filing.identities["disabled"] = replace(filing.identities["maker"], enabled=False)
     for headers, status in (
         ({}, 401), ({"Authorization": "unknown"}, 401), ({"Authorization": "disabled"}, 403),
         ({"Authorization": "other", "X-Tenant-Id": TENANT}, 400),
     ):
-        with pytest.raises(PlatformError) as error:
-            filing.client.get(filing.url, headers=headers)
-        assert error.value.status == status
+        response = filing.client.get(filing.url, headers=headers)
+        assert response.status_code == status
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["correlation_id"] == response.headers["x-correlation-id"]
         assert filing.flow.repo.snapshot() == before
     filing.flow.check([], 0, 0)
 

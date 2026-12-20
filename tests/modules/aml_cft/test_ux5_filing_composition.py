@@ -6,18 +6,16 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID, uuid4
+from uuid import uuid4
 
-from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, FormatChecker
 import pytest
 
 from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import EventCatalog, PlatformConfig
-from longhao_platform.http import create_app
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import PlatformError
-from modules.aml_cft import http, plugin
+from modules.aml_cft import plugin
 from modules.aml_cft.domain import (
     ActorContext,
     DependencyUnavailableError,
@@ -614,7 +612,7 @@ def test_synthetic_filing_rejects_disallowed_environments(bad_env):
         SyntheticFilingProvider(environment=bad_env)  # type: ignore[arg-type]
 
 
-def test_environment_guards_disabled_mode_and_unpublished_routes(monkeypatch):
+def test_environment_guards_disabled_mode(monkeypatch):
     with pytest.raises(PlatformError, match="SYNTHETIC_PROVIDER_FORBIDDEN"):
         PlatformConfig(environment="production", synthetic_providers=True, allow_missing_modules=False)
 
@@ -729,20 +727,4 @@ def test_environment_guards_disabled_mode_and_unpublished_routes(monkeypatch):
             FakeApplicationAccess(),
             filing_provider=NonFakeChannel(),
             environment="test",
-        )
-
-    # Formal HTTP routes stay unpublished without monkeypatching ROUTES.
-    assert all("/filing" not in path for _, path, _ in http.ROUTES)
-    composed = _bootstrap_m04("test")
-    with TestClient(create_app(composed.runtime)) as client:
-        case_id, _, _ = _open_case(composed, _actors(composed.tenant_id))
-        auth_header = {"Authorization": "Bearer synthetic-aml-officer"}
-        assert client.get(f"/api/v1/aml/cases/{case_id}/filing", headers=auth_header).status_code == 404
-        assert (
-            client.post(
-                f"/api/v1/aml/cases/{case_id}/filing",
-                headers={**auth_header, "If-Match": '"1"', "Idempotency-Key": "unpub-001"},
-                json={"action": "draft", "content": "x", "restricted_evidence_ids": [str(UUID(int=1))]},
-            ).status_code
-            == 404
         )
