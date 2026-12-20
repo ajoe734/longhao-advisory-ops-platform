@@ -49,3 +49,9 @@ python3 scripts/validate_contracts.py # C
 - 我的工作 work_items.py 待加入 M01 來源，以相同 principal 綁定租戶，僅傳原篩選及游標，核對 as_of、循環與上限，409 重查，撤權清頁，確認分流、負責人和期限。
 - Customer360Screen 尚由人員輸入 ID。待帶入 customer_id、id、version，重讀詳情核對歸屬與版本。顯示載入、空頁、拒絕、503 待查、409 清頁重載、新版差異及草稿保留，換帳清頁。validated 不代表人工核對。更正沿用 S01.2。
 - 無 migration。正式 PostgreSQL／RLS、併發與跨程序續頁、正式身分和游標金鑰待驗。LegendFlow 為 NOT_CONNECTED。未做瀏覽器、E2E、營運驗收或外部操作，保留原卡 operational_acceptance_sha、ux_v5_acceptance_report。
+
+## 同步 dev 後復驗
+
+本輪 run `codex-20261220T132208Z-e32543b5`。本機與遠端原 head 均為 `a4cbd22b493c67a4013d707444ee98c60912eb31`，未有 PR、候選或分支 CI。合併 base `dac24ebf229b048770623fa69f708bcbf0e7cbbb` 後，實跑及推送 head `bfc340731f20f5eb43494bafd16ed78c0fc9c5f1`。相對 base 僅本卡六檔，`git diff --check origin/dev HEAD` 通過。
+
+沿用上列命令。M 退出 1，128 通過、2 失敗、0 略過。仍只有上列第 40 行多出清單操作及第 47 行預期 404 實得 200。F、N 各退出 0，分別 13、49 通過，均 0 失敗、0 略過。T、C 各退出 0，中央契約數量不變。兩個舊測試仍在 write_scopes 外，待 Supervisor 協調後更新及重跑。未交審。
