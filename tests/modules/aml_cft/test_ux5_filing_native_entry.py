@@ -32,3 +32,76 @@ def test_native_filing_entry(entry, method):
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
     assert entry.repository.snapshot().audit_events[-1].correlation_id == response.headers["x-correlation-id"]
+
+
+def test_native_recovery_and_correction(entry, schemas):
+    provider = entry.filing_provider
+    issuer = entry.runtime.base_authenticator
+    maker = issuer._principals["Bearer synthetic-aml-officer"]
+    # Instance-local synthetic credentials, resolved by the normal authorization stack.
+    issuer._principals = {
+        **issuer._principals,
+        "Bearer synthetic-foreign": replace(maker, tenant_id=uuid4()),
+    }
+
+    def request(role, body=None, version=None, key=None, *, status=200, replay=False, audits=1):
+        before = len(entry.repository.snapshot().audit_events)
+        client_id = str(uuid4())
+        headers = {"Authorization": f"Bearer synthetic-{role}", "X-Correlation-Id": client_id}
+        if body is None:
+            response = entry.client.get(entry.url, headers=headers)
+        else:
+            schemas["AmlFilingCommand"].validate(body)
+            headers.update({"If-Match": f'"{version}"', "Idempotency-Key": key})
+            response = entry.client.post(entry.url, headers=headers, json=body)
+        assert response.status_code == status
+        assert response.headers["cache-control"] == "no-store"
+        correlation = response.headers["x-correlation-id"]
+        assert UUID(correlation) != UUID(client_id)
+        records = entry.repository.snapshot().audit_events[before:]
+        assert [record.correlation_id for record in records] == [correlation] * audits
+        data = response.json()
+        if status >= 400:
+            schemas["Problem"].validate(data)
+            assert data["correlation_id"] == correlation
+            assert "合成" not in response.text and "receipt" not in response.text
+        else:
+            schemas["AmlFilingHistory" if body is None else "AmlFilingSummary"].validate(data)
+            assert response.headers["etag"] == f'"{data["version"]}"'
+            if body is not None:
+                assert response.headers["idempotency-replayed"] == str(replay).lower()
+        return data
+
+    officer, supervisor = "aml-officer", "aml-supervisor"
+    draft = request(officer, entry.draft, 1, "draft-01")
+    assert draft["state"] == "draft"
+    decision = review(draft)
+    assert request(supervisor, decision, 1, "stale-01", status=412)["current_version"] == 2
+    request(officer, decision, 2, "self-001", status=403)
+    approved = request(supervisor, decision, 2, "review-1")
+    assert approved["state"] == "approved"
+    original = (submission(approved), 3, "submit-1")
+    provider.outcome = "correction_required"
+    provider.failure_mode = "lost_response"
+    pending = request(officer, *original, status=202)
+    assert pending["state"] == "pending" and pending["receipt"] is None
+    for role, status in (("sales", 403), ("foreign", 404)):
+        for args in ((), original):
+            denied = request(role, *args, status=status)
+            assert pending["submission_id"] not in str(denied)
+    assert provider.lookups == ()
+    provider.failure_mode = "lookup_unknown"
+    assert request(officer, *original, status=202, replay=True, audits=0) == pending
+    provider.failure_mode = None
+    saved = request(officer, *original, replay=True)
+    assert saved["state"] == "correction_required"
+    assert saved["submission_id"] == pending["submission_id"]
+    correction = {**entry.draft, "action": "correct", "correction_of": 1, "content": "合成補正"}
+    revised = request(officer, correction, 5, "correct-2")
+    assert revised["revision"] == 2 and revised["approval_sha256"] is None
+    assert request(officer, *original, replay=True, audits=0) == saved
+    first, second = request(supervisor)["revisions"]
+    assert first["document"]["maker_id"] != first["decision"]["reviewer_id"]
+    assert second["document"]["original_receipt_id"] == saved["receipt"]["receipt_id"]
+    assert provider.lookups == ((entry.tenant_id, pending["submission_id"]),) * 2
+    assert len(provider.submissions) == 1
