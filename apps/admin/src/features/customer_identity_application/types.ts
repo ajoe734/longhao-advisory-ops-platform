@@ -103,6 +103,21 @@ export interface LegendFlowRegistration {
   open_corrections?: OpenCorrection[];
 }
 
+export type LegendFlowRegistrationSummary = Pick<LegendFlowRegistration,
+  "id" | "customer_id" | "version" | "event_id" | "event_version" | "answers_version"
+  | "submission_state" | "state" | "occurred_at" | "created_at"
+> & { has_open_correction?: boolean };
+
+export interface RegistrationQuery {
+  state?: LegendFlowRegistrationState;
+  customerId?: string;
+  hasOpenCorrection?: boolean;
+  cursor?: string;
+  limit?: number;
+}
+
+export type RegistrationPage = Omit<Page<LegendFlowRegistrationSummary>, "total_estimate">;
+
 export interface OpenCorrection {
   request: RegistrationCorrectionRequest;
   job_id: string | null;

@@ -107,7 +107,6 @@ class M01Controller:
         headers: dict[str, str],
         correlation_id: str,
     ) -> ServiceResponse:
-        # Proposed read only. Keep it out of ROUTES until the contract is approved.
         if operation_id == _REGISTRATION_LIST:
             return self._list_registrations(context, query, correlation_id)
         key = headers.get("idempotency-key", "")
@@ -255,6 +254,7 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/customers/{customer_id}/consents", "record_consent"),
     ("GET", "/customers/{customer_id}/360", "get_customer_360"),
     ("POST", "/webhooks/legendflow/registrations", "receive_legendflow_registration"),
+    ("GET", "/legendflow/registrations", _REGISTRATION_LIST),
     ("GET", "/legendflow/registrations/{registration_id}", "get_legendflow_registration"),
     ("POST", "/legendflow/registrations/{registration_id}/correction-requests", "request_legendflow_correction"),
 )
@@ -295,8 +295,13 @@ def create_fastapi_router(
                     request_body = await request.json()
                 except Exception:  # FastAPI/Starlette raises different decode errors by version.
                     request_body = {}
+            headers = dict(request.headers)
             query: dict[str, Any] = dict(request.query_params)
             if operation_id == _REGISTRATION_LIST:
+                # The platform generates this ID and overwrites the response header.
+                correlation_id = getattr(request.state, "correlation_id", None)
+                if correlation_id:
+                    headers["x-correlation-id"] = correlation_id
                 # A plain dict would silently accept the last occurrence of a filter.
                 for name in _REGISTRATION_QUERY & query.keys():
                     values = request.query_params.getlist(name)
@@ -308,7 +313,7 @@ def create_fastapi_router(
                 body=request_body,
                 path=dict(request.path_params),
                 query=query,
-                headers=dict(request.headers),
+                headers=headers,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 
