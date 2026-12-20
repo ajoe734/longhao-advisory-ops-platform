@@ -226,3 +226,9 @@ tests/modules/analytics/ux5-cost-pagination.test.mjs 只在合成 Facts 與 GET 
 | 合法對照 | 單組與跨組 40/40、40/41，單組 39 加 999 元診斷，20 例均可讀。 |
 
 M 的兩次初測 `0f184361c1c547ac69f399b1338912c0b6cdaf38` 與 `ac03b44f0c2e5187bc56ef57727701065e21ab6a` 各退出 1，16 過、28 敗。除漏擋外，先後各有 4 例測試預期誤差，已改按摘要單價檢查 41 戶、扣除授權外線上 0.01 元。定稿 `c0db2d7067169aef88c72620d44e0acca0874b65` 仍用退修版產品碼，退出 1，20 過、24 敗，均缺少重新核對。修正 `cbaeb8a4fae8344c5cb337b62de1321ca3d7eef5` 同命令退出 0，44 過、0 敗。各次 0 略過、0 取消。
+
+### 本輪回歸與交接
+
+A–D、G 在 `cbaeb8a4fae8344c5cb337b62de1321ca3d7eef5` 啟動，之後只補本文。沿用上文命令，設 PYTHONDONTWRITEBYTECODE=1，G 兩份 tsc 各加 `--incremental false --composite false`。A 234 過（含 M、L、重訪去重、上下差一分、身分／查詢／快照切換），B 645 過（含 DEV-12 incomplete summary 缺組、unavailable 與快照），C 105 過，D 33 過（既有 Starlette 棄用警告 1）。不重計 M，共 Node 984、Python 33 過，0 敗、0 略過、0 取消。A–D、兩份 G 及 `git diff --check origin/dev...HEAD` 均退出 0。
+
+本輪僅改 AnalyticsWorkbench.tsx、ux5-cost-pagination.test.mjs 與本文。無 API、授權、DB、migration、政策、正式設定或畫面設計變更。未啟動服務、瀏覽器或外部串接。含本文完整候選 SHA 見本卡 handoff 與 PR #316。待 Codex 同版獨審、必要 CI、合併，Windows 與營運驗收留 UX5-KPI。
