@@ -19,38 +19,67 @@ type IntakeCommand = {
   category: CaseCategory;
 };
 
-// The queue temporarily unmounts intake during page loads. Keep only unresolved
-// commands, in memory, scoped to the same authenticated workspace API.
-const unresolved = new WeakMap<ServiceWorkspaceApi, IntakeCommand>();
+type Pending = { phase: "sending" | "unknown"; command: IntakeCommand };
+type Session = {
+  id: number;
+  pending?: Pending;
+  listeners: Set<(created: boolean) => void>;
+};
+
+// Queue loads can unmount the form without ending the authenticated API session.
+const sessions = new WeakMap<ServiceWorkspaceApi, Session>();
+let nextSession = 0;
 
 export function CaseIntake({ api }: { api: ServiceWorkspaceApi }) {
-  // Remount uncontrolled inputs and invalidate outstanding continuations together.
-  const [session, setSession] = useState({ api, revision: 0 });
-  if (session.api !== api) setSession({ api, revision: session.revision + 1 });
-  return <IntakeForm key={session.revision} api={api} />;
+  let session = sessions.get(api);
+  if (!session) {
+    session = { id: ++nextSession, listeners: new Set() };
+    sessions.set(api, session);
+  }
+  return <IntakeForm key={session.id} api={api} session={session} />;
 }
 
-function IntakeForm({ api }: { api: ServiceWorkspaceApi }) {
-  const [original, setOriginal] = useState(() => unresolved.get(api));
+function IntakeForm({ api, session }: { api: ServiceWorkspaceApi; session: Session }) {
+  const [pending, setPending] = useState(session.pending);
+  const [revision, setRevision] = useState(0);
+  const original = pending?.command;
   const [category, setCategory] = useState<CaseCategory>(original?.category ?? "billing");
   const [origin, setOrigin] = useState<ServiceOrigin | "">(original?.origin ?? "");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const locked = busy || !!original;
+  const locked = !!pending;
+  const busy = pending?.phase === "sending";
   const active = useRef(false);
-  const sending = useRef(false);
   useLayoutEffect(() => {
     active.current = true;
-    return () => { active.current = false; };
-  }, []);
+    function receive(created: boolean) {
+      if (!active.current) return;
+      setPending(session.pending);
+      setError("");
+      if (created) {
+        // A previous mount completed. Never offer its submitted values as a new case.
+        setRevision(value => value + 1);
+        setCategory("billing");
+        setOrigin("");
+      }
+    }
+    session.listeners.add(receive);
+    receive(false);
+    return () => {
+      active.current = false;
+      session.listeners.delete(receive);
+    };
+  }, [session]);
+  function update(next: Pending | undefined, created = false) {
+    session.pending = next;
+    session.listeners.forEach(receive => receive(created));
+  }
   const advisory = !!origin;
   const contractRequired = origin === "contract_service" || origin === "annual_review";
   return <details className="panel">
     <summary>受理新案件</summary>
-    <form className="ux-service-form" onSubmit={async (event) => {
+    <form key={revision} className="ux-service-form" onSubmit={async (event) => {
       event.preventDefault();
-      if (!active.current || sending.current || unresolved.get(api) !== original) return;
-      sending.current = true;
+      if (!active.current || busy || session.pending !== pending) return;
       const values = new FormData(event.currentTarget);
       const value = (key: string) => String(values.get(key) ?? "").trim();
       const command = original ?? {
@@ -65,32 +94,30 @@ function IntakeForm({ api }: { api: ServiceWorkspaceApi }) {
           } : {}),
         }),
       };
-      unresolved.set(api, command);
-      setBusy(true);
-      setError("");
+      update({ phase: "sending", command });
+      let id: string;
       try {
         const opened = await api.cases.createCase(command.body, command.key);
-        if (!active.current) return;
-        const id = opened.value?.id;
+        id = opened.value?.id;
         if (typeof id !== "string" || !id.trim()) throw new Error("Missing case ID");
-        navigate(`/support/${encodeURIComponent(id)}`);
-        unresolved.delete(api);
-        // Stay locked until navigation unmounts this form.
       } catch (failure) {
-        if (!active.current) return;
-        const status = failure instanceof M13ApiError ? failure.problem.status : undefined;
+        const status = failure instanceof M13ApiError ? failure.problem?.status : undefined;
         // A rejected recovery cannot resolve a previously lost response.
         const refused = status && [400, 401, 403, 404, 409, 412, 422, 428, 429].includes(status);
         if (!original && refused) {
-          unresolved.delete(api);
-          setError(status === 429 ? "已達速率限制（429），請稍後再送出。" : `受理遭拒（${status}），請核對資料與權限後再送出。`);
+          update(undefined);
+          if (active.current) setError(status === 429 ? "已達速率限制（429），請稍後再送出。" : `受理遭拒（${status}），請核對資料與權限後再送出。`);
         } else {
-          setOriginal(command);
-          if (refused) setError(`重送遭拒（${status}），原受理結果仍未確認。請洽主管核對原案，勿另建同案。`);
+          update({ phase: "unknown", command });
+          if (active.current && refused) setError(`重送遭拒（${status}），原受理結果仍未確認。請洽主管核對原案，勿另建同案。`);
         }
-        sending.current = false;
-        setBusy(false);
+        return;
       }
+      // Keep the submitting form locked through navigation. Other mounts reset.
+      const shouldNavigate = active.current;
+      active.current = false;
+      update(undefined, true);
+      if (shouldNavigate) navigate(`/support/${encodeURIComponent(id)}`);
     }}>
       <label>來源<select disabled={locked} value={origin} onChange={(event) => setOrigin(event.target.value as ServiceOrigin | "")}>
         <option value="">行政客服</option>
