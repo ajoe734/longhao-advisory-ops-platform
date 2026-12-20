@@ -41,6 +41,11 @@ def test_offline_constraints():
     execute(pg, cases(rls=False), standalone=True)
 
 
+def test_hosted_script_parses():
+    # Parse the role-switching cases even on workers without a normal backend.
+    parse_sql(cases(rls=True))
+
+
 def test_hosted_forced_rls():
     if os.environ.get("GITHUB_ACTIONS") != "true":
         pytest.skip("runtime RLS requires a normal PostgreSQL backend on an authorized runner")
@@ -143,6 +148,7 @@ OTHER_PLAN = UUID(int=901)
 OTHER_SAMPLE = UUID(int=902)
 FOREIGN_ASSET = UUID(int=903)
 FOREIGN_ACTOR = UUID(int=904)
+NON_INTERNAL_ASSET = UUID(int=905)
 
 
 def seed(plan, population, samples, lock):
@@ -160,13 +166,15 @@ def seed(plan, population, samples, lock):
     for asset, checksum in [
         (population["manifest_asset_id"], population["manifest_sha256"]),
         (FOREIGN_ASSET, population["manifest_sha256"]),
+        (NON_INTERNAL_ASSET, population["manifest_sha256"]),
         (approval_asset, approval_hash), (seal_asset, lock["pack_sha256"]),
         *((s["snapshot_asset_id"], s["source_sha256"]) for s in samples),
     ]:
         yield insert("core.object_asset", dict(
             tenant_id=OTHER_TENANT if asset == FOREIGN_ASSET else tenant, id=asset,
             storage_key=f"synthetic/{asset}", object_version="1", sha256=checksum, byte_length=1,
-            media_type="application/json", classification="internal", key_ref="synthetic", retention_policy_id=retention,
+            media_type="application/json", classification="personal" if asset == NON_INTERNAL_ASSET else "internal",
+            key_ref="synthetic", retention_policy_id=retention,
         ))
     for pid in [plan["id"], OTHER_PLAN]:
         yield insert("internal_audit.plan", dict(
@@ -217,6 +225,7 @@ def cases(*, rls):
     statements = [ASSERTIONS, *seed(plan, population, samples, lock), begin, advance(2)]
     for label, change, code in [
         ("foreign manifest asset", dict(manifest_asset_id=FOREIGN_ASSET), "23503"),
+        ("non-internal manifest", dict(manifest_asset_id=NON_INTERNAL_ASSET), "23514"),
         ("other plan approval", dict(approval_record_id=UUID(int=907)), "23503"),
         ("stale selection version", dict(selection_version=2), "23514"),
         ("wrong as-of", dict(as_of="2000-01-01T00:00:00Z"), "23514"),
@@ -245,11 +254,14 @@ def cases(*, rls):
         reject("missing first original at commit", pop + first + second, message="incomplete initial selection"),
         pop,
         reject("duplicate basis", pop, "23505"),
+        reject("replacement basis", insert("internal_audit.population", population, selection_version=4), "23505"),
         reject("other plan selection", insert("internal_audit.selection", winners[0], plan_id=OTHER_PLAN), "23503"),
         reject("wrong basis version", insert("internal_audit.selection", winners[0], selection_version=4), "23503"),
         reject("wrong policy size", insert("internal_audit.selection", winners[0], sample_size=3), "23503"),
-        reject("rank outside sample", insert("internal_audit.selection", winners[0], selection_rank=3)),
-        reject("zero event version", insert("internal_audit.selection", winners[0], event_version=0)),
+        reject("rank outside sample", insert("internal_audit.selection", winners[0], selection_rank=3),
+               message="violates check constraint"),
+        reject("zero event version", insert("internal_audit.selection", winners[0], event_version=0),
+               message="violates check constraint"),
         first,
         reject("duplicate rank", insert("internal_audit.selection", winners[1], selection_rank=1), "23505"),
         reject("duplicate source", insert("internal_audit.selection", winners[0], selection_rank=2,
@@ -290,9 +302,17 @@ def cases(*, rls):
         ("altered pack digest", dict(pack_sha256="f" * 64), "23514"),
     ]:
         statements.append(reject(label, insert("internal_audit.sample_lock", lock, **change), code))
-    statements += [locked, reject("duplicate lock", locked, "23505"), "COMMIT;", begin, advance(5, "reported")]
+    statements += [
+        locked, reject("duplicate lock", locked, "23505"),
+        reject("relock same selection", insert("internal_audit.sample_lock", lock, lock_version=6), "23505"),
+        "COMMIT;", begin,
+        reject("unselected original after seal", insert("internal_audit.sample", samples[0], id=UUID(int=909),
+                                                       source_event_id=ORIGINALS[1]["id"]), message="unbound original"),
+        advance(5, "reported"),
+        verify("plan advanced", f"SELECT version = 6 FROM internal_audit.plan WHERE tenant_id={tenant} AND id={pid}"),
+    ]
     statements.extend(readback(plan))
-    for name, row in zip(TABLES, (pop, first, capture, locked), strict=True):
+    for name, row in zip(TABLES, (population, winners[0], captures[0], lock), strict=True):
         table = f"internal_audit.{name}"
         statements += [
             verify(f"{name} forced RLS flags",
@@ -300,17 +320,18 @@ def cases(*, rls):
             reject(f"{name} update", f"UPDATE {table} SET selection_version=42", message="append-only evidence"),
             reject(f"{name} delete", f"DELETE FROM {table}", message="append-only evidence"),
             reject(f"{name} truncate", f"TRUNCATE {table} CASCADE", message="append-only evidence"),
+            f"SET LOCAL app.tenant_id = {literal(str(OTHER_TENANT))};",
+            reject(f"{name} references another tenant", insert(table, row, tenant_id=OTHER_TENANT), "23503"),
         ]
         if rls:
             statements += [
                 verify(f"{name} active RLS", f"row_security_active('{table}')"),
-                f"SET LOCAL app.tenant_id = {literal(OTHER_TENANT)};",
                 verify(f"{name} cross-tenant read", f"NOT EXISTS (SELECT FROM {table})"),
-                reject(f"{name} cross-tenant write", row, "42501", "row-level security"),
+                reject(f"{name} cross-tenant write", insert(table, row), "42501", "row-level security"),
                 "SET LOCAL app.tenant_id = '';",
                 verify(f"{name} no tenant", f"NOT EXISTS (SELECT FROM {table})"),
-                f"SET LOCAL app.tenant_id = {tenant};",
             ]
+        statements.append(f"SET LOCAL app.tenant_id = {tenant};")
     return "\n".join([*statements, "COMMIT; RESET ROLE;"])
 
 

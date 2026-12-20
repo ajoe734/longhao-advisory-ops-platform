@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 from importlib.util import find_spec
@@ -60,7 +61,7 @@ def execute(bindir: Path, cases: str, *, standalone: bool) -> None:
         else:
             # Hosted runner only. An owner-only directory and Unix socket, no TCP.
             run("pg_ctl", "-D", data, "-l", Path(tmp) / "server.log", "-w", "start",
-                "-o", f"-h '' -k {tmp}")
+                "-o", f"-h '' -k {shlex.quote(tmp)}")
             try:
                 notices = run("psql", "-X", "-q", "-v", "ON_ERROR_STOP=on", "-h", tmp, "-U", "postgres",
                               "-d", "postgres", script="\n".join(parts))
