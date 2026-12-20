@@ -77,7 +77,7 @@ def test_isolated_environment(monkeypatch):
     assert "LONGHAO_TEST_DATABASE_URL" not in env and "NODE_OPTIONS" not in env
 
 
-@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2"])
+@pytest.mark.parametrize("screen", [receipt.SCREEN, "S16.2", "S07.1"])
 def test_missing_node_is_blocked(tmp_path, monkeypatch, screen):
     monkeypatch.setattr(run.shutil, "which", lambda _: None)
     rows = receipt.ledger(receipt.sources())
@@ -164,18 +164,21 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     repo.mkdir()
     output.mkdir()
     observed = []
-    active = list(receipt.PROBES.values())
+    active = receipt.probes(context["selected"])
     names = {p.command for p in active if p.world}
     assert {"people", "delivery", "refund"} <= names and "analytics" not in names
-    assert active[-1].command == "delivery"
+    batches = []
 
     @contextmanager
     def fixture(root, env, commands):
-        assert {p.name for p in root.iterdir()} == {f"{name}-binding.json" for name in names}
-        for name in names:
+        batch = {p.name.removesuffix("-binding.json") for p in root.glob("*-binding.json")}
+        batches.append(batch)
+        assert not (root / "listener.port").exists()
+        (root / "listener.port").touch()
+        for name in batch:
             assert receipt.decode((root / f"{name}-binding.json").read_bytes()) == context
         yield "offline"
-        for name in names:
+        for name in batch:
             (root / f"{name}-world.json").write_text(name)
         commands["fixture"] = 0
 
@@ -189,9 +192,11 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "prepare", lambda *args: None)
     monkeypatch.setattr(run, "fixture", fixture)
     monkeypatch.setattr(subprocess, "run", dispatch)
-    failures = {"matching", "service", "people", "delivery", "refund"}
+    failures = {"matching", "service", "people", "delivery", "refund", "research"}
     commands = {}
     run.capture(repo, output, context, commands)
+    assert batches == [names - {"research"}, {"research"}]
+    assert observed[-2:] == ["delivery", "research"]
     assert observed == [p.command for p in active]
     assert len(set(observed)) == len(active)
     assert commands == {**dict.fromkeys(observed, 0), "fixture": 0, **dict.fromkeys(failures, 1)}
@@ -200,9 +205,10 @@ def test_registered_worlds_share_the_capture_contract(tmp_path, monkeypatch):
 
 
 def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
-    """Replay every probe's HTTP checks in one workbench. UI/PNG samples only test the format."""
+    """Replay HTTP checks in capture order. UI/PNG samples only test the format."""
     from fastapi.testclient import TestClient
     from test_receipt import sample, validate, write_json
+    from test_research import unsafe
 
     head = receipt.git("rev-parse", "HEAD").decode().strip()
     monkeypatch.setattr(sys, "argv", ["run.py", str(tmp_path), "--all", "--product-sha", head,
@@ -210,43 +216,45 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     _, context, rows, selected = receipt.arguments()
     active = receipt.probes(selected)
     assert selected == list(rows) and active == list(receipt.PROBES.values())
-    directory = tmp_path / "product"
-    directory.mkdir()
-    for probe in active:
-        if probe.world:
-            write_json(directory / f"{probe.command}-binding.json", context)
+    worlds, traces = {}, {}
     monkeypatch.chdir(receipt.ROOT)
     monkeypatch.syspath_prepend(str(receipt.ROOT / "apps/api/src"))
     monkeypatch.syspath_prepend(str(receipt.ROOT))
     with patch.dict(os.environ, run.environment(), clear=True), \
             patch.object(socket.socket, "bind", side_effect=AssertionError("unexpected listener")):
-        app, worlds = run.build_worlds(directory)
-        with TestClient(app) as client:
-            actors = {row["key"]: row for row in client.get("/internal/platform/dev-identities").json()["items"]}
-            cases = client.get("/api/v1/work-items", headers={
-                "Authorization": actors["service-agent"]["authorization"],
-            }).json()["items"]
-            assert sum(row["status"] == "completed" and row["title"].startswith("合成瀏覽器驗收案件 ")
-                       for row in cases) == 12
-            traces = {}
-            for probe in active:
-                if probe.command == "browser":
-                    continue  # Workbench HTTP assertion above, sample() writes its format examples.
-                name = probe.command
-                module = import_module(f"test_{name}")
-                world = worlds.get(name)
-                checks = []
-                for width in receipt.WIDTHS:
-                    if name == "audit":
-                        result = module.exercise(client, world, f"合成抽樣 combined {width}")
-                        check = module.format_check(width, *result)
-                    elif name == "matching":
-                        check = module.exercise(client, world, width)
-                    else:
-                        check = module.exercise(client, actors, world, width)
-                    checks.append(check)
-                traces[name] = dict(binding=context, entry=probe.entry, platform="linux", os_version="offline",
-                                    headed=False, checks=checks, result="PASS")
+        for batch in run.fixture_groups(selected):
+            directory = tmp_path / batch[0].fixture
+            directory.mkdir()
+            for probe in batch:
+                if probe.world:
+                    write_json(directory / f"{probe.command}-binding.json", context)
+            app, fixtures = run.build_worlds(directory)
+            worlds.update(fixtures)
+            with TestClient(app) as client:
+                actors = {row["key"]: row for row in client.get("/internal/platform/dev-identities").json()["items"]}
+                for probe in batch:
+                    name = probe.command
+                    if name == "browser":
+                        cases = client.get("/api/v1/work-items", headers={
+                            "Authorization": actors["service-agent"]["authorization"],
+                        }).json()["items"]
+                        assert sum(row["status"] == "completed" and row["title"].startswith("合成瀏覽器驗收案件 ")
+                                   for row in cases) == 12
+                        continue
+                    module = import_module(f"test_{name}")
+                    world = fixtures.get(name)
+                    checks = []
+                    for width in receipt.WIDTHS:
+                        if name == "audit":
+                            result = module.exercise(client, world, f"合成抽樣 combined {width}")
+                            check = module.format_check(width, *result)
+                        elif name == "matching":
+                            check = module.exercise(client, world, width)
+                        else:
+                            check = module.exercise(client, actors, world, width)
+                        checks.append(check)
+                    traces[name] = dict(binding=context, entry=probe.entry, platform="linux", os_version="offline",
+                                        headed=False, checks=checks, result="PASS")
 
     _, _, codes = sample(tmp_path)
     for path in tmp_path.glob("*.json"):
@@ -263,13 +271,18 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
     checked = validate(tmp_path, context, rows, selected, report)
     assert checked["result"] == "BLOCKED" and checked["exit_code"] == 2
     # A real assertion failure must outrank the unmapped rows even with --all.
-    for name in ("service", "people", "refund", "delivery"):
+    for name in ("service", "people", "refund", "delivery", "research"):
         failed = json.loads(json.dumps(traces[name]))
         failed["result"] = "FAIL"
-        failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
+        if name == "research":
+            unsafe(failed["checks"][1])
+        else:
+            failed["checks"][1].update(result="FAIL", stage="reload", failure="interaction")
         write_json(tmp_path / f"{name}.json", failed)
         failure = receipt.report(tmp_path, context, rows, selected, {**codes, name: 1})
-        assert failure["totals"]["FAIL"] == 1 and failure["totals"]["PASS"] == len(active) - 1
+        assert failure["totals"] == dict(FAIL=1, PASS=len(active) - 1, BLOCKED=len(rows) - len(active), NOT_RUN=0)
+        failed_row, = (row for row in failure["cases"] if row["result"] == "FAIL")
+        assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
         write_json(tmp_path / f"{name}.json", traces[name])
     for command in codes:

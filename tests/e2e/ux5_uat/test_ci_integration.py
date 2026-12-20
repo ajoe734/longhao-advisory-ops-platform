@@ -17,8 +17,8 @@ from test_runner import browser_pair
 CI = yaml.load((receipt.ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
 SUITE = "tests/e2e/ux5_uat"
 JOB = CI["jobs"].get("ux5-uat", {})
-BROWSER_STEPS = {p.command: screen for screen, p in receipt.PROBES.items() if screen != receipt.SCREEN}
 STEPS = {step["id"]: step for step in JOB.get("steps", []) if "id" in step}
+BROWSER_STEPS = {p.command: screen for screen, p in receipt.PROBES.items() if p.command in STEPS}
 
 
 def test_one_candidate_job_without_path_routing():
@@ -35,6 +35,9 @@ def test_one_candidate_job_without_path_routing():
         assert commands.count(entry) == 1
     assert all("continue-on-error" not in s for s in JOB["steps"])
     assert "if" not in STEPS["pair"]
+    # S00.1 uses the pair. S07.1 runs through the authorized CLI only. The job
+    # exercises its offline verifier, with no dedicated Chrome step or upload.
+    assert receipt.PROBES.keys() - {receipt.SCREEN, "S07.1"} <= set(BROWSER_STEPS.values())
     for script in ("run.py", "receipt.py"):
         assert commands.count(f"{SUITE}/{script}") == len(BROWSER_STEPS)
     for name, screen in BROWSER_STEPS.items():

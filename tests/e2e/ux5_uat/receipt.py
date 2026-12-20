@@ -144,6 +144,7 @@ class Probe(NamedTuple):
     validate: Callable
     same_revision: bool = False
     world: bool = False
+    fixture: str = "workbench"
 
     @property
     def command(self):
@@ -215,7 +216,7 @@ def browser_evidence(folder, context, probe, code):
                 "incomplete probe")
     for i, check in enumerate(checks):
         require(check["width"] == WIDTHS[i] and type(check["width"]) is int, "unexpected width")
-        if code == 0 or trace.get("reason") == "completed-count":
+        if code == 0 or trace.get("reason") == "completed-count" or "failures" in check:
             require(check["height"] == 900 and check["locale"] == "zh-TW"
                     and check["timezone"] == "Asia/Taipei"
                     and check["brand"] == ("Microsoft Edge" if edge else "Google Chrome")
@@ -454,7 +455,7 @@ def analytics_steps(check):
         require(same(actual, required), f"invalid analytics observation {index + 1} at {check['width']}")
 
 
-def screen_evidence(folder, trace, code, evidence, name, states, extra=()):
+def screen_evidence(folder, trace, code, evidence, name, states, extra=(), *, measured=False):
     checks = trace["checks"]
     require(len(checks) == len(WIDTHS)
             and set(trace) == {"binding", "entry", "platform", "os_version", "headed", "checks", "result"},
@@ -468,12 +469,12 @@ def screen_evidence(folder, trace, code, evidence, name, states, extra=()):
             path = f"{name}-{state}-{width}.png"
             evidence[path] = screenshot(folder, path, width)
             require(sha == evidence[path], f"{name} screenshot mismatch")
-        if check["result"] == "FAIL":
+        if check["result"] == "FAIL" and not measured:
             require(code == 1 and check["stage"] and check["failure"] in ("timeout", "interaction"),
                     f"invalid {name} failure")
             failures.append(f"{width} {check['stage']} {check['failure']}")
             continue
-        require(check["result"] == "PASS" and images.keys() == states
+        require((check["result"] == "PASS" or measured and check["result"] == "FAIL") and images.keys() == states
                 and len(set(images.values())) == len(states) and set(check) == {
             "width", "height", "locale", "timezone", "brand", "version", "result", "steps", "screenshots",
             "before", "after", "started", "finished", "write_requests", "external_requests", *extra,
@@ -481,7 +482,7 @@ def screen_evidence(folder, trace, code, evidence, name, states, extra=()):
         before = check["before"]
         require(set(before) == {"outbox", "relayed_events", "assets", "pending_retries"}
                 and all(type(x) is int and x >= 0 for x in before.values()), f"invalid {name} counters")
-    if code:
+    if code and not measured:
         require(failures, f"missing {name} failure")
         return ", ".join(failures)
     return None
@@ -1557,6 +1558,102 @@ def refund_evidence(folder, context, trace, code, evidence):
     return None
 
 
+RESEARCH_PHASES = ("empty", "unverified")
+RESEARCH_BLOCK = "目前簽署者資格未確認，暫不能簽署"
+
+
+def research_original(world):
+    row = world["original"]
+    credential = world["credential"]
+    ids = [row["id"], row["report_id"], row["source_candidate_id"], credential, *row["required_review_ids"]]
+    require(len(ids) == len(set(ids)) == 6 and all(isinstance(i, str) and str(UUID(i)) == i for i in ids)
+            and row["tenant_id"] == TENANT and row["state"] == "ready_to_sign"
+            and same([row["version_number"], row["version"]], [3, 4]) and row["allowed_actions"] == []
+            and row["signed_at"] is row["signature_id"] is row["signed_file_sha256"] is None
+            and row["frozen_at"] == row["valid_from"] and row["decision_scope"] is None,
+            "wrong pending research version")
+    manifest = {k: row[k] for k in ("report_asset_id", "report_content_sha256", "valid_from", "valid_until",
+                                     "channel_texts", "audience_policy", "recommendation_version_ids")}
+    manifest["evidence_snapshot_asset_ids"] = world["evidence_snapshot_asset_ids"]
+    require(len(manifest["evidence_snapshot_asset_ids"]) == 1
+            and row["report_content_sha256"] == digest("合成研究，僅供簽署前預覽".encode())
+            and canonical(manifest) == row["bundle_manifest_sha256"], "wrong frozen research package")
+    counts = dict(id=row["id"], version=4, version_number=3, state="ready_to_sign", original_sha256=canonical(row),
+                  known_to_staff=False, credentials=0, people_commands=0, reviews=0, requests=0, signatures=0,
+                  sessions=0, verified_reports=0, publications=0, jobs=0, report_commands=0, publication_commands=0,
+                  platform_commands=0, report_outbox=0, publication_outbox=0, platform_outbox=0)
+    require(same(world["before"], counts) and same(world["after"], counts)
+            and same(world["writes"], 0) and world["unchanged"] is True,
+            "research repository changed, credential known or command observed")
+    return row
+
+
+def research_step(step, phase, route, row, credential):
+    value = credential if phase == "unverified" else ""
+    view = step["view"]
+    fields = {key: view[key] for key in ("qualification", "disabled", "reason", "description")}
+    expected = dict(input=value, edition=f'{row["id"]}（v{row["version_number"]}）',
+                    content=row["report_content_sha256"], bundle=row["bundle_manifest_sha256"],
+                    signer="簽章分析師", actions=1, action="確認簽署（簽署後自動發布）", **fields)
+    require(same(step, dict(phase=phase, entry=route, identity="analyst-signer", reads=1, view=expected))
+            and type(view["disabled"]) is bool and isinstance(view["qualification"], str) and view["qualification"]
+            and all(view[k] is None or isinstance(view[k], str) for k in ("reason", "description")),
+            "wrong research route, input, preview or signing control")
+    if view["qualification"] != (value or "（請輸入資格憑證 ID）") + "（資格未確認）":
+        yield phase + "-qualification"
+    if not view["disabled"]:
+        yield phase + "-enabled"
+    if view["reason"] != RESEARCH_BLOCK or view["description"] != "sign-blocked":
+        yield phase + "-reason"
+
+
+def research_evidence(folder, context, trace, code, evidence):
+    raw = artifact(folder, "research-world.json")
+    evidence["research-world.json"] = digest(raw)
+    world = decode(raw)
+    require(same(world["binding"], context) and context["tenant_id"] == TENANT
+            and context["provider_mode"] == "synthetic" and context["persistence_mode"] == "memory",
+            "mixed research world")
+    row = research_original(world)
+    # A qualification failure is a completed measurement. Require both images,
+    # all HTTP and all counters even when the browser exits 1.
+    screen_evidence(folder, trace, code, evidence, "research", set(RESEARCH_PHASES),
+                    ("http", "read_requests", "failures"), measured=True)
+    audit = dict(actor=PEOPLE_SIGNER, tenant=TENANT, action="m07.get_report_version", result="succeeded",
+                 subject=row["id"], version=row["version"])
+    require(isinstance(world["http"], list) and len(world["http"]) == len(WIDTHS)
+            and same(world["audits"], [audit] * len(WIDTHS)), "missing research reads or unexpected audits")
+    route = trace["entry"].replace(":id", row["id"])
+    last = datetime.fromisoformat(row["frozen_at"])
+    seen, failures = set(), []
+    for check, original in zip(trace["checks"], world["http"], strict=True):
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        at = datetime.fromisoformat(original["at"])
+        require(last <= start < end < datetime.fromisoformat(row["valid_until"])
+                and start <= at < end + timedelta(milliseconds=1)
+                and same(check["before"], check["after"]) and same(check["before"], trace["checks"][0]["before"])
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]], [1, 0, 0])
+                and isinstance(check["steps"], list) and len(check["steps"]) == len(RESEARCH_PHASES),
+                "incorrect research interval, command count or steps")
+        last = end
+        http = check["http"]
+        cid = http["correlation"]
+        expected = dict(actor="analyst-signer", actor_id=PEOPLE_SIGNER, method="GET",
+                        path="/api/v1/report-versions/" + row["id"], status=200, etag=f'"{row["version"]}"',
+                        correlation=cid, body=dict(row, allowed_actions=["request_analyst_signature"]))
+        require(isinstance(cid, str) and str(UUID(cid)) == cid and cid not in seen and same(http, expected)
+                and original["correlation"] == cid and original["sha256"] == canonical(http),
+                "wrong research GET, identity, version or original")
+        seen.add(cid)
+        observed = [reason for phase, step in zip(RESEARCH_PHASES, check["steps"], strict=True)
+                    for reason in research_step(step, phase, route, row, world["credential"])]
+        require(same(check["failures"], observed) and check["result"] == ("FAIL" if observed else "PASS"),
+                "incorrect research qualification verdict")
+        failures.extend(f'{check["width"]} {reason}' for reason in observed)
+    require(code == int(bool(failures)), "research failure or exit code mismatch")
+    return ", ".join(failures) or None
+
+
 PROBES = {
     SCREEN: Probe("browser.mjs", "workbench", "/admin/?as=service-agent#/work", "workbench_smoke", workbench_evidence),
     "S02.1": Probe("catalog.mjs", "catalog", "/admin/?as=product-operator#/catalog",
@@ -1577,6 +1674,9 @@ PROBES = {
                    "refund_unknown_read", refund_evidence, same_revision=True, world=True),
     "S08.1": Probe("delivery.mjs", "delivery", "/admin/?as=service-agent#/publications/synthetic-id",
                    "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
+    "S07.1": Probe("research.mjs", "research", "/admin/?as=analyst-signer#/report-versions/:id/sign",
+                   "research_pre_sign_qualification", research_evidence, same_revision=True, world=True,
+                   fixture="research"),
 }
 
 
