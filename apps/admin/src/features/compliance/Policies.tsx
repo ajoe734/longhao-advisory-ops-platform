@@ -68,6 +68,7 @@ function DocumentLine({ commands, board, line, actorId }: {
     </details>)}
     {canPropose(board) &&
       <ActionForm commands={commands} label="建立制度版本並送審" complete="已送交法遵主管。"
+        operation="propose_compliance_policy"
         subject={subject} describe={describe} path="/policies/versions"
         reapply={{ fields: ["summary", "applicability", "impact", "filing_note"], allowed: next =>
           canPropose(next) && sameVersion(next) }}
@@ -82,9 +83,10 @@ function DocumentLine({ commands, board, line, actorId }: {
           const body = { ...selector, change_summary: value(data, "summary"), applicability: value(data, "applicability"),
             system_impact: value(data, "impact"), filing_note: value(data, "filing_note"), document_asset_id: document.asset_id,
             training_asset_id: training.asset_id, filing_receipt_asset_id: filing?.asset_id ?? null };
-          return { body, matches: next => {
-            const row = versions(next)?.[line.versions.length];
+          return { body, verifyResult: (next, actor) => {
+            const row = versions(next)?.at(-1);
             return !!row && row.document === line.document && row.service_scope === line.service_scope
+              && row.state === "submitted" && (!actor || actor === actorId)
               && row.revision === line.versions.length + 1 && row.created_by === actorId
               && row.change_summary === body.change_summary && row.applicability === body.applicability
               && row.system_impact === body.system_impact && row.filing_note === body.filing_note
@@ -102,16 +104,19 @@ function DocumentLine({ commands, board, line, actorId }: {
       </ActionForm>}
     {latest && canDecide(board) &&
       <ActionForm commands={commands} label="提交制度覆核" complete="已保存合成覆核。"
+        operation="decide_compliance_policy"
         subject={subject} describe={describe} path="/policies/decisions"
         reapply={{ fields: ["reason"], allowed: next => canDecide(next) && sameVersion(next) }}
         prepare={async data => {
           const evidence = await api.evidence(`${documents[line.document]}覆核`, value(data, "evidence"));
           const body = { ...selector, ...target(latest), decision: value(data, "decision"),
             reason: value(data, "reason"), evidence_asset_id: evidence.asset_id };
-          return { body, matches: next => {
-            const row = versions(next)?.[latest.revision - 1];
+          return { body, verifyResult: (next, actor) => {
+            const row = versions(next)?.at(-1);
             const record = row?.decision;
             return !!row && row.document === line.document && row.service_scope === line.service_scope
+              && row.state === (body.decision === "approve" ? "approved" : "returned")
+              && row.created_by === latest.created_by && (!actor || actor === actorId)
               && row.revision === latest.revision && row.revision_sha256 === latest.revision_sha256
               && !!record && record.actor_id === actorId && record.decision === body.decision
               && record.reason === body.reason && sameEvidence(record.evidence, evidence);
