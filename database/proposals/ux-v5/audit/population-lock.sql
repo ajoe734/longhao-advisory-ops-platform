@@ -112,4 +112,112 @@ BEGIN
   END LOOP;
 END $$;
 
+-- The handler first performs the UX4 plan CAS. Compare the resulting version
+-- at insertion only: later workpapers and reports advance the mutable plan.
+CREATE FUNCTION internal_audit.guard_population() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE
+  approved jsonb := NEW.scope_json::jsonb;
+BEGIN
+  PERFORM 1 FROM internal_audit.plan p
+    JOIN internal_audit.record r ON (r.tenant_id, r.plan_id) = (p.tenant_id, p.id)
+    JOIN core.object_asset a ON (a.tenant_id, a.id) = (p.tenant_id, NEW.manifest_asset_id)
+    WHERE (p.tenant_id, p.id) = (NEW.tenant_id, NEW.plan_id)
+      AND p.status = 'fieldwork' AND p.version = NEW.selection_version
+      AND p.scope_sha256 = NEW.scope_sha256
+      AND approved->>'period_start' = to_char(p.period_start, 'YYYY-MM-DD')
+      AND approved->>'period_end' = to_char(p.period_end, 'YYYY-MM-DD')
+      AND jsonb_array_length(approved->'scopes') BETWEEN 1 AND 30
+      AND r.id = NEW.approval_record_id AND r.kind = 'approval'
+      AND r.recorded_at = NEW.as_of AND r.actor_id = p.reviewer_id
+      AND a.classification = 'internal' AND a.sha256 = NEW.manifest_sha256
+    FOR UPDATE OF p;
+  IF NOT FOUND OR EXISTS (
+    SELECT FROM internal_audit.sample WHERE (tenant_id, plan_id) = (NEW.tenant_id, NEW.plan_id)
+  ) THEN
+    RAISE EXCEPTION 'invalid approval, manifest or pre-existing sample' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER verified_population AFTER INSERT ON internal_audit.population
+FOR EACH ROW EXECUTE FUNCTION internal_audit.guard_population();
+
+-- Ranks are unique and bounded by the immutable size FK. Requiring all ranks
+-- and the first original at commit also precludes late changes to the list.
+CREATE FUNCTION internal_audit.require_initial_selection() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (SELECT count(*) FROM internal_audit.selection
+      WHERE (tenant_id, plan_id, selection_version) = (NEW.tenant_id, NEW.plan_id, NEW.selection_version))
+      <> NEW.sample_size OR NOT EXISTS (
+    SELECT FROM internal_audit.sample_capture
+    WHERE (tenant_id, plan_id, selection_version) = (NEW.tenant_id, NEW.plan_id, NEW.selection_version)
+      AND capture_position = 1
+  ) THEN
+    RAISE EXCEPTION 'incomplete initial selection' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE CONSTRAINT TRIGGER initial_selection AFTER INSERT ON internal_audit.population
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION internal_audit.require_initial_selection();
+
+-- No change to standalone UX4 originals. Once a basis exists, every sample
+-- must be bound in its own transaction and in collection order.
+CREATE FUNCTION internal_audit.require_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (SELECT FROM internal_audit.population
+             WHERE (tenant_id, plan_id) = (NEW.tenant_id, NEW.plan_id))
+     AND NOT EXISTS (SELECT FROM internal_audit.sample_capture
+                     WHERE (tenant_id, plan_id, sample_id) = (NEW.tenant_id, NEW.plan_id, NEW.id)) THEN
+    RAISE EXCEPTION 'unbound original' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE CONSTRAINT TRIGGER bound_original AFTER INSERT ON internal_audit.sample
+DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION internal_audit.require_capture();
+
+CREATE FUNCTION internal_audit.guard_capture() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM 1 FROM internal_audit.plan p
+    JOIN internal_audit.sample s ON (s.tenant_id, s.plan_id) = (p.tenant_id, p.id)
+    JOIN core.object_asset a ON (a.tenant_id, a.id) = (s.tenant_id, s.snapshot_asset_id)
+    WHERE (p.tenant_id, p.id) = (NEW.tenant_id, NEW.plan_id) AND p.status = 'fieldwork'
+      AND p.lead_id = s.collector_id AND s.id = NEW.sample_id
+      AND a.classification = 'internal' AND a.sha256 = NEW.source_sha256
+    FOR UPDATE OF p;
+  IF NOT FOUND OR NEW.capture_position <> (
+    SELECT count(*) FROM internal_audit.sample_capture
+    WHERE (tenant_id, plan_id, selection_version) = (NEW.tenant_id, NEW.plan_id, NEW.selection_version)
+  ) THEN
+    RAISE EXCEPTION 'invalid original or capture order' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER verified_capture AFTER INSERT ON internal_audit.sample_capture
+FOR EACH ROW EXECUTE FUNCTION internal_audit.guard_capture();
+
+CREATE FUNCTION internal_audit.guard_sample_lock() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM 1 FROM internal_audit.plan p
+    JOIN internal_audit.population b ON (b.tenant_id, b.plan_id) = (p.tenant_id, p.id)
+    JOIN internal_audit.record r ON (r.tenant_id, r.plan_id) = (p.tenant_id, p.id)
+    JOIN core.object_asset a ON (a.tenant_id, a.id) = (r.tenant_id, r.document_asset_id)
+    WHERE (p.tenant_id, p.id) = (NEW.tenant_id, NEW.plan_id)
+      AND p.version = NEW.lock_version AND p.status = 'evidence_ready'
+      AND p.scope_sha256 = b.scope_sha256 AND b.selection_version = NEW.selection_version
+      AND r.id = NEW.seal_record_id AND r.kind = 'seal'
+      AND p.lead_id = NEW.locked_by AND r.actor_id = NEW.locked_by AND r.recorded_at = NEW.locked_at
+      AND r.document_sha256 = NEW.pack_sha256 AND a.sha256 = NEW.pack_sha256 AND a.classification = 'internal'
+    FOR UPDATE OF p;
+  IF NOT FOUND OR NEW.sample_size <> (
+    SELECT count(*) FROM internal_audit.sample_capture
+    WHERE (tenant_id, plan_id, selection_version) = (NEW.tenant_id, NEW.plan_id, NEW.selection_version)
+  ) OR NEW.sample_size <> (
+    SELECT count(*) FROM internal_audit.sample WHERE (tenant_id, plan_id) = (NEW.tenant_id, NEW.plan_id)
+  ) THEN
+    RAISE EXCEPTION 'invalid seal or incomplete sample set' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER verified_sample_lock AFTER INSERT ON internal_audit.sample_lock
+FOR EACH ROW EXECUTE FUNCTION internal_audit.guard_sample_lock();
+
 COMMIT;
