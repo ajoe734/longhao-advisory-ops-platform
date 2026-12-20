@@ -239,6 +239,7 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
   let observedTotal = 0n;
   const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
   const observed = [...records.values()].filter(record => record.state === "observed");
+  if (metric.state === "complete" && metric.observations != null && observed.length > metric.observations) return true;
   for (const record of observed) {
     const count = customerCount(record.denominator);
     if (count !== null) observedCount += count;
@@ -272,6 +273,7 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
       const part = byChain.get(group.key);
       if (group.observations != null && (part?.rows ?? 0) !== group.observations) return true;
       if (part) continue;
+      if (customerCount(group.denominator) !== null) return true;
       const amount = costCents(group.numerator);
       if (amount !== null && amount > 0n) return true;
     }
