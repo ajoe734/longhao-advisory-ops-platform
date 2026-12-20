@@ -186,3 +186,11 @@ node --test --test-name-pattern='parent excess|zero online' tests/modules/analyt
 - apps/api/src/modules/analytics/service.py 的 summarize 先計 len(rows) 與分母，records 才過濾角色。AnalyticsWorkbench.tsx 的 usePeriod → useCostEvidence → costConflict 取得同摘要下依 ID 去重的 Map。只在這條唯讀路徑修正兩項，沿用既有衝突及重讀機制。
 - 完整父層 39 筆 40 戶 16.40 元（38 × 0.41 加 0.82），實讀 40 筆各一戶合計 16.39 或 16.40，12 例漏擋。超筆使 fullParent 為假。需在判斷相等前獨立檢查 complete 父層明示筆數上限，只計 observed。
 - segmented 父層 40 筆，兩組 observations 均 null。親帶 100 元 40 戶，線上 0 元 1 戶，實讀 40 筆全為親帶各 2.50 元，6 例漏擋。fullParent 成立但 byChain 沒有線上，需在缺席 complete 組核對有效正戶數。保留戶數未知、真零元戶、授權 40/41。
+
+定稿在 L 的 pattern 末尾加 `|parent 39 plus|count only|known 39`，其餘命令不變。中途 `95fa9690a29e2fe235b6c6c048777e7c7182c7ce` 退出 1，30 過、20 敗。另兩敗是把既有 count only 測資的戶數改成 null，該列顯示「不可計算」，與原案例要驗的遮蔽字樣不符。已還原原案例，另以 zero online unknown 驗證缺值。定稿修前 `79b9fe846cdb5e5788ffef94d09e84621100fede` 退出 1，32 過、18 敗。修正 `110d4c84d572845a42f3a92a3a291f1917fe0f36` 重跑相同命令退出 0，50 過、0 敗。以上均 0 略過。
+
+| 觸發與驗收 | 修正與結果 |
+| --- | --- |
+| 40/39 超筆，金額相等或少一分 | costConflict 在去重並排除診斷後檢查 complete 父層的非空 observations。12 例全拒算，39 筆加一筆 999 元診斷仍可讀。 |
+| 缺席組 0 元但明示 1 戶 | 僅在 fullParent 已成立且 complete 組缺席時，沿用 customerCount 判斷有效正戶數。6 例全拒算。真零元戶的 39+1、授權 40/41、缺戶數與明示組筆數對照均通過。未拿授權 total、末頁或財務推定完整。 |
+| 雙入口雙角色及收合後財務晚到 | 第二頁觸發後隱藏單價、來源與下鑽，保留已認列收入 5,800，總成本為破折號、貢獻不可計算。查看缺口仍拒算，重新核對後第二次摘要 GET 與兩頁恢復正確單價及貢獻。客服主管無財務 GET。 |
