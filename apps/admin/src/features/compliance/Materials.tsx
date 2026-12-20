@@ -242,15 +242,23 @@ function CreateMaterial({ api, restrict, saved }: {
   </>;
 }
 
+// The list can display new status codes and older responses that omit null fields.
+type Summary = Queue["items"][number];
+type QueueView = {
+  items: Array<Pick<Summary, "id" | "title" | "latest_revision"> & {
+    state: string; effective_revision?: Summary["effective_revision"];
+  }>;
+  next_cursor?: Queue["next_cursor"];
+};
+const knownState = (state: string): state is Summary["state"] => Object.hasOwn(states, state);
 const objectRow = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
 const nonBlank = (value: unknown): value is string => typeof value === "string" && !!value.trim();
 const revision = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 
-function validQueue(value: unknown): value is Queue {
+function validQueue(value: unknown): value is QueueView {
   if (!objectRow(value) || !Array.isArray(value.items)) return false;
-  // Older projections omit null cursors and effective revisions. A supplied
-  // cursor must also survive encodeURIComponent when the next page is opened.
+  // Lone surrogates would throw in encodeURIComponent on the next page.
   const cursor = value.next_cursor;
   if (cursor != null && (!nonBlank(cursor) || /[\uD800-\uDFFF]/u.test(cursor))) return false;
   return value.items.every((row: unknown) => objectRow(row)
@@ -260,7 +268,8 @@ function validQueue(value: unknown): value is Queue {
 }
 
 export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
-  const [queue, setQueue] = useState<Queue>();
+  const [queue, setQueue] = useState<QueueView>();
+  const nextCursor = queue?.next_cursor;
   const [selected, setSelected] = useState<string>();
   const [cursor, setCursor] = useState<string | null>(null);
   const [tick, setTick] = useState(0);
@@ -313,10 +322,15 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
         saved={next => { if (select(next.id)) setReloadId(n => n + 1); refresh(); }} />}
       {error ? <p role="alert">{error}</p> : !queue ? <p role="status">載入素材中…</p> :
         queue.items.length === 0 ? <p>尚無素材。</p> : <ul>
-          {queue.items.map((row) => <li key={row.id}><button type="button" aria-pressed={selected === row.id} onClick={() => select(row.id)}>{row.title} · v{row.latest_revision} · {materialState(row.state)}{row.effective_revision && ` · 可用 v${row.effective_revision}`}</button></li>)}
+          {queue.items.map((row) => <li key={row.id}>
+            <button type="button" aria-pressed={selected === row.id} onClick={() => select(row.id)}>
+              {row.title} · v{row.latest_revision} · {knownState(row.state) ? materialState(row.state) : "未知狀態"}
+              {row.effective_revision && ` · 可用 v${row.effective_revision}`}
+            </button>
+          </li>)}
         </ul>}
       {cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(null); }}>回第一頁</button>}
-      {queue?.next_cursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(queue.next_cursor); }}>下一頁</button>}
+      {nextCursor && <button type="button" onClick={() => { setQueue(undefined); setError(""); setCursor(nextCursor); }}>下一頁</button>}
     </section>
     {selected && <Selected key={`${selected}:${reloadId}`} api={api} id={selected}
       canCreate={canCreate} refresh={refresh} restrict={restrict} />}

@@ -120,7 +120,9 @@ test("broken second page hides every row, retries the same cursor and supports r
   await expectFailure(ui);
   assert.ok(ui.button("回第一頁"));
   ui.click("重新載入");
-  await ui.until(() => ui.find("li button")?.textContent.startsWith("後頁素材 · v2"));
+  await ui.until(() => ui.find("li button"));
+  assert.equal(ui.find("li button").textContent, "後頁素材 · v2 · 未知狀態");
+  assert.equal(ui.find("li button").disabled, false);
   assert.ok(ui.button("新增素材"));
   assert.equal(ui.button("下一頁"), undefined);
   assert.equal(ui.find('[role="alert"]'), null);
