@@ -422,6 +422,132 @@ async def observe_http(app, scope, receive, send, actor, observations, *, servic
     await app(scope, receive, observe)
 
 
+class ResearchWorld:
+    """A fresh App with one unsigned preview. Never run the workbench publication seed."""
+
+    def __init__(self, directory):
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from modules.report_signature.ports import FakeQualificationRegistry, FakeSignatureProvider
+        from uuid import uuid4
+
+        runtime = PlatformRuntime.bootstrap()
+        self.app = create_app(runtime)
+        self.state = self.app.state
+        world = existing_world(runtime)
+        self.signer = PERSONAS_BY_KEY["analyst-signer"]
+        self.provider = world.service("M07", "signature_provider")
+        self.registry = world.service("M07", "qualifications")
+        self.store = runtime.store
+        self.reports = world.modules["M07"].repository
+        self.publications = world.modules["M08"].repository
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT and self.reports.is_fake and self.publications.is_fake
+                        and type(self.provider) is FakeSignatureProvider and type(self.registry) is FakeQualificationRegistry,
+                        "isolated synthetic research fixture required")
+        self.identifier = self.seed_preview(world, str(PERSONAS_BY_KEY["analyst"].id))
+        self.credential = str(uuid4())
+        self.path = "/api/v1/report-versions/" + self.identifier
+        self.http = []
+        self.writes = 0
+        self.before = self.reports.snapshot()
+        self.publication_before = self.publications.snapshot()
+        self.counts = self.facts(self.before, self.publication_before)
+        (directory / "research-subject.json").write_text(json.dumps(dict(
+            id=self.identifier, credential=self.credential, version=self.counts["version"],
+            version_number=self.counts["version_number"])), encoding="utf-8")
+
+    def seed_preview(self, world, author):
+        """Supply stored shared lineage for authorize_report, without invoking a business command."""
+        from datetime import timedelta
+        from modules.agora_review.domain import ReviewCase
+        from modules.pantheon_intake.domain import ResearchCandidate
+        from modules.report_signature.domain import AdvisoryReport, ReportVersion, canonical_hash, new_id, utc_now, wire_time
+
+        tenant, now = world.tenant_id, utc_now()
+        candidate, case, report, identifier, recommendation = (new_id() for _ in range(5))
+        source = dict(system="pantheon", kind="research_candidate", external_id=candidate, version="1")
+        asset = world.register_asset("S07.1 synthetic report", content="合成研究，僅供簽署前預覽")
+        evidence = world.register_asset("S07.1 synthetic source")
+        origin = ResearchCandidate(
+            id=candidate, tenant_id=tenant, producer="pantheon", external_candidate_id=candidate, external_version=1,
+            external_event_id=new_id(), origin="analyst_requested", ticket_ref=dict(source, kind="ticket"),
+            artifact_ref=source, content_sha256=asset.sha256, snapshot_asset_id=evidence.asset_id,
+            source_occurred_at=now, source_available_at=now, received_at=now, license_scope_ref="research_only",
+            data_scope="research_only", raw_evidence_refs=(), review_case_id=case)
+        review = ReviewCase(case, tenant, candidate, source, asset.sha256, current_report_version_id=identifier)
+        world.modules["M05"].repository.atomic(lambda s: s.candidates.update({(tenant, candidate): origin}))
+        world.modules["M06"].repository.atomic(lambda s: s.cases.update({(tenant, case): review}))
+        world.service("M07", "review_cases").add(tenant, case)
+        document = AdvisoryReport(report, tenant, case, "合成研究", [], "initial", "S07-TEST", author,
+                                  current_version_id=identifier)
+        text = "合成研究摘要，僅供測試"
+        channel = dict(channel="legendflow", locale="zh-TW", body=text, body_sha256=receipt.digest(text.encode()),
+                       template_version="preview-1", recommendation_version_ids=[recommendation])
+        policy = dict(policy_id=new_id(), policy_version="preview-1", service_codes=["PREVIEW"],
+                      required_entitlement_state="active", restriction_policy_version="preview-1")
+        policy["audience_policy_sha256"] = canonical_hash(policy)
+        until = now + timedelta(days=1)
+        bundle = dict(report_asset_id=asset.asset_id, report_content_sha256=asset.sha256, channel_texts=[channel],
+                      audience_policy=policy, recommendation_version_ids=[recommendation],
+                      evidence_snapshot_asset_ids=[evidence.asset_id])
+        manifest = dict(bundle, valid_from=wire_time(now), valid_until=wire_time(until))
+        manifest_id, checksum = world.service("M07", "service").assets.write(tenant, manifest)
+        version = ReportVersion(
+            id=identifier, tenant_id=tenant, report_id=report, version_number=3, version=4,
+            source_candidate_id=candidate, source_artifact_ref=source, created_by=author,
+            status="ready_to_sign", frozen_at=now, valid_from=now, valid_until=until,
+            bundle_manifest_asset_id=manifest_id, bundle_manifest=manifest, bundle_manifest_sha256=checksum,
+            required_review_ids=[new_id(), new_id()], **bundle)
+
+        def load(state):
+            state.reports[tenant, report] = document
+            state.versions[tenant, identifier] = version
+
+        self.reports.atomic(load)
+        return identifier
+
+    def facts(self, reports, publications):
+        row = reports.versions[receipt.TENANT, self.identifier]
+        return dict(id=row.id, version=row.version, version_number=row.version_number, state=row.status,
+                    original_sha256=receipt.canonical(row.to_api([])), credentials=len(self.registry._credentials),
+                    reviews=len(reports.reviews), requests=len(reports.signature_requests),
+                    signatures=len(reports.signatures), sessions=len(self.provider._sessions),
+                    verified_reports=len(publications.verified_reports), publications=len(publications.publications),
+                    jobs=len(publications.jobs), report_commands=len(reports.idempotency),
+                    publication_commands=len(publications.idempotency), platform_commands=len(self.store._receipts),
+                    report_outbox=len(reports.outbox), publication_outbox=len(publications.outbox),
+                    platform_outbox=len(self.store.outbox()))
+
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+        from starlette.responses import Response
+
+        if scope["type"] == "http":
+            if scope["method"] != "GET":
+                self.writes += 1
+                return await Response(status_code=405)(scope, receive, send)
+            if scope["path"].startswith("/api/"):
+                if scope["path"] != self.path or scope["query_string"]:
+                    self.http.append(dict(unexpected=True))
+                    return await Response(status_code=404)(scope, receive, send)
+                actor = (self.signer.key, str(self.signer.id)) if (
+                    Headers(scope=scope).get("authorization") == self.signer.authorization) else (None, None)
+                return await observe_http(self.app, scope, receive, send, actor, self.http)
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        reports, publications = self.reports.snapshot(), self.publications.snapshot()
+        original = self.before.versions[receipt.TENANT, self.identifier]
+        return dict(binding=binding, credential=self.credential, original=original.to_api([]),
+                    before=self.counts, after=self.facts(reports, publications), writes=self.writes, http=self.http,
+                    unchanged=replace(reports, audit_events=[]) == self.before and publications == self.publication_before,
+                    audits=[dict(actor=a.actor_id, tenant=a.tenant_id, action=a.action, result=a.result,
+                                 subject=a.aggregate_id, version=a.aggregate_version) for a in reports.audit_events])
+
+
 class RefundWorld:
     """Create one timed-out M14 refund. Observe the original, never execute from the UI."""
 
