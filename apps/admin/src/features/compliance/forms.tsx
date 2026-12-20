@@ -27,19 +27,31 @@ type Result<T> = { saved: T; message: string } | { denied: ComplianceError };
 
 // One mounted reader per aggregate. The slot survives tab, row and version
 // changes. A completion can notify only the current reader of this same slot.
-type Slot<T> = { attempt?: Attempt<T>; notify?: (result?: Result<T>) => void };
+type Slot<T> = { highestVersion: number; attempt?: Attempt<T>; notify?: (result?: Result<T>) => void };
 // App memoizes authorizedFetch for one signed-in identity. Credential strings
 // never become command keys or browser storage entries.
 const sessions = new WeakMap<typeof fetch, Map<string, Slot<unknown>>>();
 export function forgetAttempts(api: ComplianceApi) {
-  sessions.get(api.fetcher)?.forEach(slot => { delete slot.attempt; });
+  sessions.get(api.fetcher)?.forEach(slot => {
+    delete slot.attempt;
+    slot.highestVersion = 0;
+  });
 }
 
 function slotFor<T>(api: ComplianceApi, resource: string): Slot<T> {
   let slots = sessions.get(api.fetcher);
   if (!slots) sessions.set(api.fetcher, slots = new Map());
-  if (!slots.has(resource)) slots.set(resource, {});
+  if (!slots.has(resource)) slots.set(resource, { highestVersion: 0 });
   return slots.get(resource) as Slot<T>;
+}
+
+// Only validated current views advance the public version. CREATE shares the
+// resolved material's slot with its detail reader, even across remounts.
+function observeVersion(api: ComplianceApi, path: string, view: RecordView, acceptedVersion = 0) {
+  const resource = path === "/materials" && "id" in view ? `/materials/${view.id}` : path;
+  const target = slotFor(api, resource);
+  if (view.version < Math.max(acceptedVersion, target.highestVersion)) throw new Error();
+  target.highestVersion = view.version;
 }
 
 export type Commands<T> = {
@@ -118,8 +130,9 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
       }
       const next = await api.get<T>(path, abort.signal);
       if (stale()) return;
-      if (!validRecord(next, path, original?.owner) || (acceptedVersion && next.version < acceptedVersion)
+      if (!validRecord(next, path, original?.owner)
           || (create && "id" in next && next.created_by !== original?.request?.principal?.actor)) throw new Error();
+      observeVersion(api, path, next, acceptedVersion);
       setRestricted(false);
       if (acceptedVersion !== undefined) {
         delete slot.attempt;
@@ -230,6 +243,7 @@ export function ActionForm<T extends RecordView>({ commands, prepare, complete, 
       if (slot.attempt !== original) return;
       if (!validRecord(saved, commands.resource, original.owner) || saved.version !== (original.version ?? 0) + 1
           || !prepared.verifyResult(saved, original.request.principal?.actor)) throw new Error();
+      observeVersion(api, commands.resource, saved);
       delete slot.attempt;
       slot.notify?.({ saved, message: complete });
     } catch (failure) {
