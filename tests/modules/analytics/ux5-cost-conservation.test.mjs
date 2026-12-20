@@ -369,3 +369,24 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     }
   }
 }
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  test(route + " omitted chain in service snapshot preserves reconciliation drill", async t => {
+    const snapshot = structuredClone(finance.otherVersion);
+    snapshot.economics.chains = snapshot.economics.chains.filter(row => row.id !== "guided_member");
+    const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
+    const group = metric.groups.find(row => row.key === "guided_member");
+    Object.assign(group, { numerator: "4995", value: "2497.5", observations: 2 });
+    metric.observations = 2;
+    snapshot.records = finance.records;
+    const v = await mount(t, statement(), route, [], snapshot);
+    await until(() => v.find(".analytics-economics table") && v.button("查看對帳自動匹配率來源"));
+    assert.doesNotMatch(v.find(".analytics table").textContent, /2,497\.5 元/);
+    assert.equal(v.cells("已認列收入")[0], "5,800");
+    assert.deepEqual(v.cells("服務貢獻"), Array(3).fill("不可計算"));
+    v.button("查看對帳自動匹配率來源").click();
+    await until(() => v.find(".analytics-drill tbody"));
+    assert.match(v.find(".analytics-drill").textContent, /automatic_reconciliation_rate-source-1/);
+    assert.ok(v.button("重新核對成本"));
+  });
+}

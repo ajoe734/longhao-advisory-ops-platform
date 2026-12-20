@@ -434,7 +434,7 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
   const conflict = summary && (disputed === summary ||
-    (chainTotals && (checked === "complete" || checked === "incompleteTotals") && economicsResult.kind === "ready" &&
+    (chainTotals && economicsResult.kind === "ready" &&
       costConflict(summary, economicsResult.value, chainTotals, drill.result.kind === "ready" ? drill.result.value : undefined)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
