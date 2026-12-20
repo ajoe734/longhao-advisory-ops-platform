@@ -119,7 +119,6 @@ class M04Controller:
             return self.service.refer_third_party_payment(context, body, idempotency_key=key, correlation_id=correlation_id)
         if operation_id == "get_aml_case":
             return self.service.get_aml_case(context, path["aml_case_id"], correlation_id=correlation_id)
-        # Proposed S17.3 operations stay out of ROUTES pending contract integration.
         if operation_id == "get_aml_filing":
             return self.service.get_aml_filing(context, path["aml_case_id"], correlation_id=correlation_id)
         if operation_id == "command_aml_filing":
@@ -174,6 +173,8 @@ ROUTES: tuple[tuple[str, str, str], ...] = (
     ("POST", "/aml/payment-referrals", "refer_third_party_payment"),
     ("GET", "/aml/cases", "list_aml_cases"),
     ("GET", "/aml/cases/{aml_case_id}", "get_aml_case"),
+    ("GET", "/aml/cases/{aml_case_id}/filing", "get_aml_filing"),
+    ("POST", "/aml/cases/{aml_case_id}/filing", "command_aml_filing"),
     ("POST", "/aml/cases/{aml_case_id}/actions", "add_aml_case_action"),
     ("POST", "/aml/cases/{aml_case_id}/decision", "decide_aml_case"),
     ("GET", "/applications/{application_id}/business-clearance", "get_business_clearance"),
@@ -207,9 +208,14 @@ def create_fastapi_router(service: AmlCftService, context_resolver: Callable[[An
                     request_body = await request.json()
                 except Exception:  # FastAPI/Starlette raises different decode errors by version.
                     request_body = {}
+            headers = dict(request.headers)
+            # The shared middleware owns the ID returned to the caller.
+            correlation_id = getattr(request.state, "correlation_id", None)
+            if correlation_id:
+                headers["x-correlation-id"] = correlation_id
             result = controller.handle(
                 operation_id, context, body=request_body, path=dict(request.path_params),
-                query=dict(request.query_params), headers=dict(request.headers),
+                query=dict(request.query_params), headers=headers,
             )
             return JSONResponse(result.body, status_code=result.status, headers=result.headers)
 

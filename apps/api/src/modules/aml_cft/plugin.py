@@ -8,7 +8,7 @@ serving through synthetic adapters.
 
 The module's synthetic filing adapter is injected only when synthetic providers
 are enabled in ``development`` or ``test``, and remains unconfigured otherwise.
-Proposed S17.3 HTTP routes stay unpublished pending shared contract integration.
+S17.3 uses the same module router as other M04 operations.
 
 With synthetic providers the module also joins the development
 ``SyntheticWorld``: its consumer receives the events it subscribes to, its fake
