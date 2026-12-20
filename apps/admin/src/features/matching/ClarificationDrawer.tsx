@@ -68,12 +68,21 @@ export function historyLabel(view: MatchingView, run: MatchingView["history"][nu
   if (run.evaluation_version !== view.evaluation_version) {
     return run.state === "eligible" ? previous ?? "待查看依據" : labels[run.state];
   }
-  // The API masks the stale current decision, but retains its original state in history.
   if (view.stale && view.reason === "evaluation_stale") {
-    if (run.state === "eligible" && !view.candidates.some(row => supportsEligibility(view, row))) return "依據不足";
-    return labels[run.state];
+    return originalRunLabel(view);
   }
   return resultLabel(view);
+}
+
+// The stale latest run retains its state in history, but not its original reason.
+function originalRunLabel(view: MatchingView) {
+  const matches = view.history.filter(run => run.evaluation_version === view.evaluation_version);
+  const [run] = matches;
+  if (matches.length !== 1 || run.evaluated_at !== view.evaluated_at || run.rule_version !== view.rule_version) {
+    return "依據不足";
+  }
+  if (run.state === "eligible" && !view.candidates.some(row => supportsEligibility(view, row))) return "依據不足";
+  return labels[run.state] ?? "依據不足";
 }
 
 interface DrawerProps {
@@ -155,7 +164,8 @@ export function ClarificationDrawer({ view, subject, historical, needsReview, pe
           <div><dt>資料有效期限</dt><dd>尚未取得</dd></div>
         </dl>
         <h3>觸發規則與疑點</h3>
-        <p>{resultLabel(view, undefined, true)}</p>
+        <p>{historical && view.stale && view.reason === "evaluation_stale"
+          ? originalRunLabel(view) : resultLabel(view, undefined, true)}</p>
         {view.candidates.length > 0 && <table className="data">
           <caption>逐項評估依據</caption>
           <thead><tr><th scope="col">模型與來源版本</th><th scope="col">市場／風險級別與資料時點</th><th scope="col">狀態與原因</th></tr></thead>
