@@ -72,40 +72,65 @@ function costCents(value: Amount) {
   return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, "0").slice(0, 2));
 }
 
-function validAllocation(row: Economics["allocations"][number]) {
-  let remaining = costCents(row.source_cost);
-  if (remaining === null || !traceable(row.source) || !row.shares.length) return false;
-  const seen = new Set<string>();
+function verifiedAllocation(row: Economics["allocations"][number]) {
+  const total = costCents(row.source_cost);
+  if (total === null || !Object.hasOwn(costLabels, row.category) || !traceable(row.source) || !row.shares.length) return null;
+  let remaining = total;
+  const shares = new Map<string, bigint>();
   for (const share of row.shares) {
     const cents = costCents(share.amount);
-    if (cents === null || !Object.hasOwn(chainLabels, share.chain) || seen.has(share.chain) ||
-        !Number.isSafeInteger(share.weight) || share.weight <= 0) return false;
-    seen.add(share.chain);
+    if (cents === null || !Object.hasOwn(chainLabels, share.chain) || shares.has(share.chain) ||
+        !Number.isSafeInteger(share.weight) || share.weight <= 0) return null;
+    shares.set(share.chain, cents);
     remaining -= cents;
   }
-  return remaining === 0n;
+  return remaining === 0n ? { total, shares } : null;
 }
 
 function ledgerCurrencyMatches(data: Economics) {
   return data.currency === "TWD" && data.entries.every(row => row.currency === data.currency);
 }
 
-function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck {
+function checkCosts(authorized: boolean, result: Load<Economics>): CostCheck | { mismatch: string } {
   if (!authorized) return "unchecked";
   if (result.kind === "loading") return "pending";
   if (result.kind === "error") return result.forbidden ? "restricted" : "failed";
   // A revenue gap also nulls cost totals. Allocations still identify the cost categories.
   const data = result.value;
   if (!ledgerCurrencyMatches(data) || data.allocations.some(row => row.currency !== data.currency)) return "currencyGap";
-  if (!data.allocations.every(validAllocation)) return "allocationGap";
-  for (const category of Object.keys(costLabels)) {
-    const rows = data.allocations.filter(row => row.category === category);
-    if (!rows.length) return "missing";
-    // A chain may legitimately have no share of a category (e.g. zero online labor).
+  // Only compare reported amounts. An absent share contributes nothing to a
+  // verified category, but an absent display value must stay unavailable.
+  const differs = (value: Amount, expected: bigint) => isAmount(value) && costCents(value) !== expected;
+  const chainTotals = new Map<string, bigint>();
+  const categories = new Map<string, { total: bigint; shares: Map<string, bigint> }>();
+  for (const row of data.allocations) {
+    const allocation = verifiedAllocation(row);
+    if (!allocation) return "allocationGap";
+    const category = categories.get(row.category) ?? { total: 0n, shares: new Map<string, bigint>() };
+    category.total += allocation.total;
+    for (const [id, cents] of allocation.shares) {
+      category.shares.set(id, (category.shares.get(id) ?? 0n) + cents);
+      chainTotals.set(id, (chainTotals.get(id) ?? 0n) + cents);
+    }
+    categories.set(row.category, category);
+  }
+  let grandTotal = 0n;
+  for (const [category, label] of Object.entries(costLabels)) {
+    const verified = categories.get(category);
+    if (!verified) return "missing";
+    const { total: categoryTotal, shares } = verified;
+    grandTotal += categoryTotal;
+    if (differs(data.cost_totals[category], categoryTotal)) return { mismatch: `全體 · ${label}` };
     for (const chain of data.chains) {
-      const cost = chain.costs[category];
-      if (isAmount(cost) && costCents(cost) !== 0n &&
-          !rows.some(row => row.shares.some(s => s.chain === chain.id && (costCents(s.amount) ?? 0n) > 0n))) return "allocationGap";
+      if (differs(chain.costs[category], shares.get(chain.id) ?? 0n)) {
+        return { mismatch: `${chainLabels[chain.id]} · ${label}` };
+      }
+    }
+  }
+  if (differs(data.total_cost, grandTotal)) return { mismatch: "全體 · 總服務成本" };
+  for (const chain of data.chains) {
+    if (differs(chain.total_cost, chainTotals.get(chain.id) ?? 0n)) {
+      return { mismatch: `${chainLabels[chain.id]} · 總服務成本` };
     }
   }
   // An invalid aggregate blocks the cost summary but does not invalidate independent chain amounts.
@@ -284,7 +309,7 @@ function DrillRecords({ result, onRetry, selected, onSelect }: {
   </section>;
 }
 
-function summarizeEconomics(data: Economics, costs: CostCheck) {
+function summarizeEconomics(data: Economics, costs: CostCheck, mismatch?: string) {
   const state = costs === "complete" || costs === "incompleteTotals" ? data.state : costs;
   // Zero revenue still requires a ledger entry for that chain. Never infer or recompute amounts.
   function hasRecognition(id: string) {
@@ -303,7 +328,7 @@ function summarizeEconomics(data: Economics, costs: CostCheck) {
       chain.flows.recognized, hasRecognition(chain.id), chain.contribution) })),
   ];
   const incomplete = contributions.some(item => item.value === null);
-  const status = state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
+  const status = mismatch ? `不可計算（分攤金額不一致：${mismatch}）` : state === "complete" && incomplete ? "部分貢獻不可計算" : labels[state];
   const gap = costs === "incompleteTotals" ? labels.missing : state !== "complete" || incomplete ? status : null;
   return { state, contributions, status, gap };
 }
@@ -344,7 +369,7 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
         <h4>{costLabels[allocation.category]} {amount(allocation.source_cost)} {allocation.currency.trim() || "幣別待確認"}</h4>
         {!allocation.source.id.trim() && <p>缺少分攤來源識別碼。</p>}
         {!allocation.source.version.trim() && <p>缺少分攤來源版本。</p>}
-        {traceable(allocation.source) && !validAllocation(allocation) && <p>分攤金額、分鏈或權重無法核對。</p>}
+        {traceable(allocation.source) && !verifiedAllocation(allocation) && <p>分攤金額、分鏈或權重無法核對。</p>}
         <SourceRef source={allocation.source} />
         <ul>{allocation.shares.map((share, index) => <li key={index}>{chainLabels[share.chain]}：{amount(share.amount)}，權重 {share.weight}</li>)}</ul>
       </section>)}
@@ -385,7 +410,8 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if ((summary && !selection) || result.kind === "error" ||
         (drill.result.kind === "error" && drill.result.forbidden)) saved[side] = undefined;
   }, [summary, selection, result, drill.result, saved, side]);
-  const checked = checkCosts(!!summary?.can_view_economics, economicsResult);
+  const check = checkCosts(!!summary?.can_view_economics, economicsResult);
+  const checked = typeof check === "string" ? check : "allocationGap";
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
   const conflict = summary && (disputed === summary ||
@@ -398,7 +424,7 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   const costs = conflict ? "conflict" : checked;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
-    economics: economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs) : undefined,
+    economics: economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs, typeof check === "string" ? undefined : check.mismatch) : undefined,
     result, column: summary && { data: summary, costs, onSelect: setSelection },
     selection: showDrill, setSelection, drill, conflict, costs, economicsResult,
     retryEconomics: () => setEconRetry(n => n + 1),
