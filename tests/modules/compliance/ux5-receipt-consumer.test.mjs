@@ -396,3 +396,32 @@ test("failed or stale current reads never grant historical actions, only a fresh
   assert.equal(ui.uploads.length, 3);
   assert.equal(ui.posts.length, 1);
 });
+
+for (const [scenario, remove] of [
+  [create, result => { delete result.versions[0].revision_sha256; }],
+  [submit, result => { result.versions[0].submitted_at = "invalid"; }],
+  [decide, result => { delete result.versions[0].decisions[0].at; }],
+  [use, result => { delete result.uses[0].approval_evidence; }],
+  [propose, result => { delete result.lines[0].versions[0].created_at; }],
+  [policyDecide, result => { result.lines.push(result.lines[0]); }],
+]) {
+  test(scenario.label + " incomplete or ambiguous historical result stays unknown", async t => {
+    const ui = await mount(t, scenario);
+    const proof = structuredClone(accepted(scenario, ui.posts[0]));
+    remove(proof.result);
+    await stillUnknown(ui, () => Response.json(proof));
+  });
+}
+
+test("no verified identity projection leaves the key isolated and never trusts the selected row", async t => {
+  const ui = await mount(t, { ...create, headers: {} });
+  ui.model.current = { ...create.saved(), id: materialId };
+  await ui.click(/^合成素材/);
+  await until(() => ui.text().includes(fields.title));
+  await ui.click("查詢原筆");
+  await until(() => ui.text().includes(ui.posts[0].key) && !ui.text().includes("尚未查詢"));
+  assert.equal(ui.queries.length, 0);
+  assert.equal(ui.posts.length, 1);
+  assert.equal(ui.uploads.length, 1);
+  assert.doesNotMatch(ui.text(), /原命令已確認/);
+});
