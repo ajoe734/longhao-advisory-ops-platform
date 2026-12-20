@@ -30,6 +30,7 @@ async function receive() {
   return JSON.parse(line.value);
 }
 const records = await receive();
+const create = records.find(row => row.proof.operation === "create_compliance_material");
 
 function session(marker) {
   const state = { marker, calls: [], omit: [] };
@@ -41,6 +42,7 @@ function session(marker) {
     child.stdin.write(JSON.stringify({ marker: state.marker, method, url, headers, body }) + "\n");
     const reply = await receive();
     state.calls.push({ method, url, status: reply.status, body: body && JSON.parse(body) });
+    if (url === lookup) state.receipt = JSON.parse(reply.body);
     const response = new Response(reply.body, reply);
     for (const name of state.omit) response.headers.delete(name);
     return response;
@@ -86,4 +88,73 @@ test("native GET binds the reader for all seven commands, lookup and authorized 
       { method: "GET", url: base + path, status: 200, body: undefined },
     ]);
   }
+});
+
+test("missing identity cannot start lookup, partial or disappearing identity denies access", async () => {
+  const names = ["X-Actor-Id", "X-Tenant-Id"];
+  const missing = session(create.marker);
+  missing.omit = names;
+  await missing.api.get("/materials");
+  assert.equal(missing.api.principal, undefined);
+  assert.deepEqual(await recover(missing.api, create), { kind: "unknown" });
+  assert.deepEqual(missing.calls.map(call => call.method), ["GET"]);
+
+  for (const name of names) {
+    const partial = session(create.marker);
+    partial.omit = [name];
+    await assert.rejects(partial.api.get("/materials"), { status: 403 });
+    assert.equal(partial.api.principal, undefined);
+  }
+  const bound = session(create.marker);
+  await bound.api.get("/materials");
+  const accepted = await recover(bound.api, create);
+  assert.equal(accepted.kind, "accepted");
+  bound.omit = names;
+  await assert.rejects(bound.api.get(accepted.path), { status: 403 });
+  assert.deepEqual(bound.calls.map(call => call.method), ["GET", "POST", "GET"]);
+});
+
+test("a different authorized reader cannot inherit the original attempt", async () => {
+  const first = session(create.marker);
+  await first.api.get("/materials");
+  const original = attempt(first.api, create);
+  const other = session("compliance-reviewer");
+  await other.api.get("/policies");
+  assert.notEqual(other.api.principal.actor, original.principal.actor);
+  assert.deepEqual(await recover(other.api, create, original), { kind: "unknown" });
+  assert.equal(other.calls.length, 1);
+
+  // Even if a fetcher survives a switch, a new reader on the same GET is rejected.
+  first.marker = other.marker;
+  await assert.rejects(first.api.get("/materials"), { status: 403 });
+  assert.equal(first.api.principal, original.principal);
+  assert.deepEqual(first.calls.map(call => call.status), [200, 200]);
+});
+
+test("mismatched original evidence stays unknown and never retries a business POST", async () => {
+  const state = session(create.marker);
+  await state.api.get("/materials");
+  const original = attempt(state.api, create);
+  const body = JSON.stringify({ ...create.proof.payload, title: "不同的合成草稿" });
+  assert.deepEqual(await recover(state.api, create, { ...original, body }), { kind: "unknown" });
+  assert.deepEqual(state.receipt, { kind: "unknown" });
+  assert.deepEqual(state.calls.slice(1), [{
+    method: "POST", url: lookup, status: 200, body: { ...create.proof, payload: JSON.parse(body) },
+  }]);
+});
+
+// Change employment only after the read-only scenarios in this shared runtime.
+test("live People transfer blocks both lookup and reread with the same credential", async () => {
+  const state = session(create.marker);
+  await state.api.get("/materials");
+  const original = attempt(state.api, create);
+  const accepted = await recover(state.api, create, original);
+  assert.equal(accepted.kind, "accepted");
+  child.stdin.write(JSON.stringify({ fixture: "revoke" }) + "\n");
+  assert.deepEqual(await receive(), { revoked: true });
+  await assert.rejects(state.api.get(accepted.path), { status: 403 });
+  await assert.rejects(recover(state.api, create, original), { status: 403 });
+  assert.deepEqual(state.calls.map(call => [call.url, call.status]), [
+    [base + "/materials", 200], [lookup, 200], [base + accepted.path, 403], [lookup, 403],
+  ]);
 });
