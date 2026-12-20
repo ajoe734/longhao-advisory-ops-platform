@@ -2,7 +2,7 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md) 的 UC-18-A／B／C 和 S18.1–S18.3。入口為 `#/compliance`，沿用正式素材與制度表單和 `StatePanel`。母卡、母卡候選及外部驗收均未異動。
 
-**本輪法遵 DOM 123／123 通過，零略過。** 其中收據專項 92 例。前端核對原鍵、命令及受理證據後，另讀目前授權物件。物件版本不能倒退，且須保有原受理版次與執行證據。正式 HTTP 與可信身分投影仍待母卡接通。
+**本輪法遵 DOM 150／150 通過，零略過。** 其中收據專項 119 例。前端核對原鍵、命令及受理證據後，另讀目前授權物件。版本、歸屬、核決與生效狀態都符合才能解除未知。正式 HTTP 與可信身分投影仍待母卡接通。
 
 ## 基準與責任
 
@@ -11,6 +11,39 @@
 - 首輪接回 `90644c8607cff3a3149f3f21bb44103be5f5e9fc`，原工作樹與遠端一致，無追蹤檔修改。Supervisor 已納入兩個舊套件。首輪實作與測試 head `b3db6bf204ca4a3ef3bb15f543ce06a9475bc0a1`。各輪補本文後的完整候選 SHA 見 PR head 及本卡 handoff。
 - Owner 為 Codex，提交訊息含 `LLM-Agent: codex`。共用 Git 設定的作者與提交者顯示為 Claude2。保留實際歷史，由 Codex2 依最終候選作者、提交訊息與原生准入核對獨審資格。
 - 改動在 [api.ts](../../../apps/admin/src/features/compliance/api.ts)、[forms.tsx](../../../apps/admin/src/features/compliance/forms.tsx)、[Materials.tsx](../../../apps/admin/src/features/compliance/Materials.tsx)、[Policies.tsx](../../../apps/admin/src/features/compliance/Policies.tsx)、[收據專項](ux5-receipt-consumer.test.mjs)、[命令恢復](ux5-command-recovery.test.mjs)、[撤回影響](ux5-withdrawal-impact.test.mjs)與本文。無後端、權限、共享畫面、樣式、鎖檔、migration 或設定變更。
+
+## PR #293 第三輪退修與驗證
+
+Codex2 於 2026-12-20 04:38:54 UTC 退回 [PR #293](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/293) 的 `701540347eeca5e1a7acfbcd7f4fbb4d6b3ad721`。該版已通過前兩輪回歸。這次檢查的 GET 保有原版次與核決，另有狀態矛盾或新增素材缺租戶。Owner 在舊版建置副本用 `head -217 ux5-receipt-consumer.test.mjs` 的 helper 和首例，接獨審兩組 `node --input-type=module` 探測，各 1 過、3 敗，退出 1。修正版各 4 過，退出 0。六個觸發已收進下表的永久 DOM 案例。
+
+本輪沿用 merge base `2f599ef3cc37bb8b40ea926f97188ac4e1de694f`。修改限於 `api.ts`、`forms.tsx`、`ux5-receipt-consumer.test.mjs` 與本文。實作及測試 head 為 `6d46c9b25322565b7be604a05c10d7abb346dc08`，其後僅補本文。最終交審 SHA 見本卡 handoff 與 PR head。
+
+| 觸發與正式依據 | 舊版重現 | 修正位置與新版行為 | 驗證邊界 |
+|---|---|---|---|
+| 1. `_policy_decide`、`_propose` 的同一公開版，核准變待審，或未核決變退回 | 原鍵消失，顯示確認，`DocumentLine.canDecide` 或 `canPropose` 再次開放 | `api.ts::consistentPolicyStates` 比對目標文件各版核決、獨立覆核人、時間與生效狀態。`retainsPolicy` 要求同版目標狀態與版數不變。後續退回或提案保留先前核准，新核准才取代原版 | `current lifecycle`、`later lifecycle` 及原有 `current policy target`。授權與服務開關只讀 GET |
+| 1. `_submit`、`_decide` 的素材送審變草稿、核准變待審、撤回又變核准且恢復指標 | 三例皆誤確認，`MaterialDetail` 重新開放原動作。另可在同一公開版追加完整核決，或只改 `effective_revision` | `consistentMaterialStates` 依送審、核決序列與生效時間驗證狀態，`retainsMaterial` 核對同版狀態、指標、版數及使用筆數。依 `_revise` 允許另立草稿。後續可合法退回、核准、取代、撤回，撤回替代版不會恢復舊核准 | 兩類物件合計 16 個 GET 矛盾案例皆保留原鍵、無可送表單，重新查詢同一命令可恢復。另 6 個後續狀態正例皆過。原有 8 個表單時序涵蓋退回、追加新版及跨版本保留 |
+| 1. 歷史快照本身矛盾，草稿帶送審時間、送審已有退回、制度提案已生效 | 前兩例仍發 GET，第三例清掉原鍵 | `materialRevision`、`policyVersions` 在歷史與目前兩端共用狀態檢查。`completeDecision` 核對本人以外的核決人、原因、UTC 時間與附件。3 例皆在 GET 前維持未知 | 僅驗既有欄位。後端負責驗證當下角色及鎖內收據 |
+| 2. `ComplianceMaterial` 必填 `tenant_id`。CREATE 尚無 `original.owner`，查原後同一 ID、建立者與可信標頭，GET 本文卻缺租戶 | 舊版清鍵並確認。未觀察到跨租戶資料外洩 | `forms.tsx::validRecord` 要求素材具備租戶及建立者。`retainsMaterial` 另比對已由 `completeMaterialHistory` 綁定原身分的租戶、ID 與建立者。缺租戶不確認，合法重查恢復。明確跨租戶沿用 `ComplianceApi.get` 拒絕及 `restrict` 清理，重新載入不顯示舊鍵或內文 | `material ownership` 兩例。身分來自合成 GET 投影。所有新案例各有一次原業務 POST，查原未重送、未重傳附件 |
+
+### 第三輪重跑方式與結果
+
+沿用下一節的暫存匯出、型別、建置及 DOM 命令，將 `git archive` 的舊版改為 `701540347eeca5e1a7acfbcd7f4fbb4d6b3ad721`，將 `pattern` 改為下列值。Node 22.23.5、TypeScript 7.0.2、Vite 8.3.8。DOM 掛載實際 App，只替換 HTTP 與 jsdom 缺少的瀏覽器能力。
+
+```bash
+pattern='historical lifecycle|current lifecycle|later lifecycle|material ownership'
+node --test --test-reporter=spec --test-name-pattern="$pattern" tests/modules/compliance/ux5-receipt-consumer.test.mjs
+```
+
+| 版本及檢查 | 實際結果 |
+|---|---|
+| `d1aa7c54f7411240edcd298ad2bf1852f202d659` 首批 22 例用舊版建置 | 6 過、16 敗，退出 1。16 例都在保留原鍵斷言失敗 |
+| `3d4746b4265c0a3a51650f68188bcd2509630c03` 型別、建置、篩選 `current lifecycle\|later lifecycle\|separate current GET\|current GET missing accepted\|highest authorized version` | 41／41，退出 0。此時獨跑 `material ownership` 仍 1 過、1 敗，缺租戶未修，退出 1 |
+| `934788adb52edc834174c7745f270d5890f7c521` 型別、建置、篩選 `material ownership\|denial clears\|changing identity\|cross-tenant\|verified identity\|highest authorized version\|separate current GET` | 24／24，當時完整 DOM 252／252。文末 DEV-4 互通命令 11／11，真實記憶體收據及當前投影通過 adapter 驗證。均退出 0 |
+| `934788ad` 與 `origin/dev` 的 `31a95834be9a5292f06addfdc91258c7db8b7ce0` 以 `git merge-tree --write-tree HEAD origin/dev` 取得 `3f8fb571b703c50d88126b0d2046cbe0ba73db8e` | 暫存匯出 `apps/admin`、`tests/modules/compliance`，沿用下節型別及建置命令，執行 `node --test --test-concurrency=2 --test-reporter=spec tests/modules/compliance/ux5-*.test.mjs`。145 過、零略過，退出 0。只驗共用登入流程相容性，未合併分支 |
+| `6d46c9b2` 補歷史矛盾、自行核准與替代版撤回，以上相同 27 例對兩版跑 | 舊 `index-CqxmJyYY.js` 7 過、20 敗，退出 1。新 `index-D06uw_6l.js` 27 過、0 敗，退出 0。兩版零略過 |
+| `6d46c9b2` 完整 DOM 命令 | 收據 119、命令恢復 15、撤回影響 8、制度適用 8、foundation 107，共 257 過，0 敗、0 略過，退出 0。Vite 提示主 JS 大於 500 kB |
+| `934788ad` 啟動文末 Python 3.12.3 的 pytest 命令，之後只補 DOM 與本文 | 法遵 39 過、0 敗、0 略過，退出 0。既有 OpenTelemetry 與 Starlette httpx 棄用警告各一。沿用合成身分、記憶體庫及行程內測試，未改 migration 或啟動服務 |
+| 同版獨審與 CI | 舊候選 [run 50581592521](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50581592521/job/156075734678) 的 `ux5-uat` 在 S08.1 Chrome 發布與會員回執步驟失敗。新候選交 Codex2 獨審，CI 與合併由 GitHub bus 收錄。正式 HTTP、可信身分投影、共享契約、持久化與整頁驗收仍由 UX5-COMPLIANCE 接回，詳見本文「HTTP 模擬範圍與母卡接回」 |
 
 ## PR #293 第二輪退修與驗證
 
