@@ -138,7 +138,7 @@ test("unknown codes and incomplete evidence cannot substantiate an eligible resu
   const candidates = [{risk_level: "future"}, {risk_level: "constructor"}, {risk_level: ""}, {market: " "},
     {risk_as_of: "invalid"}, {description_version: ""}, {reason: ""}, {offer: null}]
     .map((fields, i) => ({ ...eligible, ...fields, portfolio_ref: "missing-" + i }));
-  const ui = await mount(t, () => Response.json({ ...current, candidates }));
+  const ui = await mount(t, () => Response.json({ ...current, candidates, history: [{ evaluation_version: 4, state: "eligible", evaluated_at: view.evaluated_at, rule_version: view.rule_version }] }));
   const drawer = await ui.open();
   for (const root of [ui.panel(), drawer]) {
     assert.doesNotMatch(root.textContent, /符合資格|符合該次評估規則|已核定/);
