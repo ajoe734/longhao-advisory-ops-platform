@@ -2,19 +2,55 @@
 
 接回 [UX5-COMPLIANCE 工作包](../../../project/ux-v5-workpackets/UX5-COMPLIANCE.md) 的 UC-18-A／B／C 和 S18.1–S18.3。入口為 `#/compliance`，沿用正式素材與制度表單和 `StatePanel`。母卡、母卡候選及外部驗收均未異動。
 
-**法遵 DOM 76／76 通過，零略過。** 其中收據專項 45 例。前端只在原鍵、原命令及歷史受理證據皆相符，且另行取得目前授權資料後解除未知。正式 HTTP 與可信身分投影仍待母卡接通。
+**退修後法遵 DOM 85／85 通過，零略過。** 其中收據專項 54 例。前端只在原鍵、原命令及歷史受理證據皆相符，且另行取得未倒退的目前授權資料後解除未知。正式 HTTP 與可信身分投影仍待母卡接通。
 
 ## 基準與責任
 
 - 分支 `codex/ux5-compliance-dev-5` 由正常同步的 `origin/dev` 建立，merge base `2f599ef3cc37bb8b40ea926f97188ac4e1de694f`。再取回 `origin/dev` 到 `bc4839f69c130f21815aeb50555676d946c53f7b` 時核對兩側無本卡重疊變更，未重寫發布歷史。
 - [DEV-4 #214](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/214) 的 `21af4727eeada451f1601af061d8663889d89f18` 與 base 比對 `longhao_platform/store.py`、`modules/compliance/service.py`、[測試](test_ux5_command_receipts.py)、[紀錄](ux5-command-receipts.md)及[收據契約提案](../../../database/proposals/ux-v5/compliance/command-receipt-contract.md) 五檔均無差異。
-- 接回 `90644c8607cff3a3149f3f21bb44103be5f5e9fc`，原工作樹與遠端一致，無追蹤檔修改。Supervisor 已納入兩個舊套件。實作與測試 head `b3db6bf204ca4a3ef3bb15f543ce06a9475bc0a1`，以下命令除個別指定外使用此版。補本文後的完整候選 SHA 見 PR head 及本卡 handoff。
+- 首輪接回 `90644c8607cff3a3149f3f21bb44103be5f5e9fc`，原工作樹與遠端一致，無追蹤檔修改。Supervisor 已納入兩個舊套件。首輪實作與測試 head `b3db6bf204ca4a3ef3bb15f543ce06a9475bc0a1`。各輪補本文後的完整候選 SHA 見 PR head 及本卡 handoff。
 - Owner 為 Codex，提交訊息含 `LLM-Agent: codex`。共用 Git 設定的作者與提交者顯示為 Claude2。保留實際歷史，由 Codex2 依最終候選作者、提交訊息與原生准入核對獨審資格。
 - 改動在 [api.ts](../../../apps/admin/src/features/compliance/api.ts)、[forms.tsx](../../../apps/admin/src/features/compliance/forms.tsx)、[Materials.tsx](../../../apps/admin/src/features/compliance/Materials.tsx)、[Policies.tsx](../../../apps/admin/src/features/compliance/Policies.tsx)、[收據專項](ux5-receipt-consumer.test.mjs)、[命令恢復](ux5-command-recovery.test.mjs)、[撤回影響](ux5-withdrawal-impact.test.mjs)與本文。無後端、權限、共享畫面、樣式、鎖檔、migration 或設定變更。
 
+## PR #293 退修與驗證
+
+Codex2 獨審 [PR #293](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/293) 首輪候選 `df805a72d808b1e665b1d8dc71875a748b330344`，於本卡 2026-12-20 03:55:40 UTC 的 reopen 記錄兩項退修。原 76 例都過，另加的兩個 DOM 探測均失敗。本輪只改 `forms.tsx`、`api.ts`、`ux5-receipt-consumer.test.mjs` 與本文。沒有變更畫面設計、共享契約或資料庫。
+
+| 退修情境及依據 | 首輪候選重現 | 本輪修正與正式 App 實測 | 限制 |
+|---|---|---|---|
+| 1. SUBMIT 已讀撤回 v4，查原受理 v2 後 GET 退至核准 v3。原 `useCommands.load` 只比較 `acceptedVersion` | 原鍵消失且重新開放「記錄 v1 合成使用」。制度切回由 v6 退至 v5 也顯示舊的啟用狀態。CREATE 明細已讀 v2 後，查原仍能退至 v1 | `forms.tsx` 的 `Slot.highestVersion` 按身分綁定的 fetcher 與實際資源路徑隔離。通過資格及物件核對的 GET 或直接命令結果才進入 `observeVersion`。查原 GET 同時須達到歷史公開版及已讀最高版。三個倒退案例均保留原鍵，不提供舊操作。重查撤回 v4、制度 v7、CREATE v2 後可確認。各案業務 POST 一次，附件分別 0、3、1 次 | 僅存工作階段記憶體中的版號，無法判斷從未讀到的較新版本。當下授權及版本競爭仍由後端裁決 |
+| 1. 不同物件及撤權後的讀取 | 另一素材 v9 不應擋住 CREATE v1。素材及制度先讀至 v6，收據 401 或查後 GET 403 均須清除前次狀態 | CREATE 查原依收據目標 ID 與明細共用版號。另一 ID 的 v9 不影響它。`forgetAttempts` 於撤權清掉原鍵和最高版，重新授權可讀原本較低版。四種拒絕均不洩漏舊結果。普通 404 保留待查 | 同一身分與資源跨重載、換頁有效。整頁重開、跨分頁仍交母卡 |
+| 2. `completeHistory` 採信 JS 自動校正的日期。對照 `service.py::_recorded_at` 與提案 §2 | SUBMIT 的 `updated_at` 與 `submitted_at` 同為 `2026-02-30T10:00:00Z`，或制度核准與生效時間同為四月三十一日，舊版都清掉原鍵 | `api.ts` 的 `recorded` 先限定 UTC 整秒或非零六位微秒，再以整秒往返核對日曆。兩案均保持未知，不發 GET。非閏年二月二十九日、24 時、零年、三位小數及全零小數均拒絕。整秒及閏日 `.000001Z`、`.123456Z` 受理。直接呼叫 Python 函式核對 SUBMIT 的九個輸入亦為六拒三收 | 匹配服務實際輸出的 UTC 字串。收據與目前狀態的跨快照核對仍由 DEV-4 服務負責 |
+
+### 重現命令與退出碼
+
+從本工作樹根目錄執行。Node 22.23.5、Vite 8.3.8、Python 3.12.3。沿用正式 App、jsdom 及下述合成 HTTP。首輪產品搭配 `0feff04d96a0af6ccccc870e5969a87218e20a20` 的七例，3 過、4 敗，退出 1。版本修正 `6fa098653a7c13de503ac404f015f0ba730cdf16` 的三例及時間修正 `cf242e3bc4af5459a1fc8208b1d332ed5254a82f` 的四例分別全過，退出 0。兩次皆重新執行下方型別檢查與建置。
+
+加強隔離測試後，實作及測試 head 為 `ca39fe7eadf5fc0d581e126e4d3083bdc3bb0cb9`。下列第一個建置只從 Git 讀取兩個舊產品檔，產物與直接建置退修候選相同（`index-BALckHNC.js`）。其餘產品檔未變。兩次測試執行同一份 13 例。舊版 8 過、5 敗，退出 1。修正版（`index-COG5217E.js`）13 過、0 敗，退出 0，兩次均零略過。
+
+```bash
+(cd apps/admin && node --input-type=module -e '
+import {build} from "vite";
+import {execFileSync} from "node:child_process";
+await build({configLoader:"native", plugins:[{name:"previous-candidate", enforce:"pre", load(id){
+  if (/\/src\/features\/compliance\/(api\.ts|forms\.tsx)$/.test(id))
+    return execFileSync("git", ["show","df805a72:apps/admin/"+id.slice(process.cwd().length+1)], {encoding:"utf8"});
+}}]});')
+node --test --test-reporter=spec --test-name-pattern="highest authorized version|receipt UTC timestamps|denial clears" tests/modules/compliance/ux5-receipt-consumer.test.mjs
+(cd apps/admin && node_modules/.bin/tsc --project tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null && node_modules/.bin/vite build --configLoader native)
+node --test --test-reporter=spec --test-name-pattern="highest authorized version|receipt UTC timestamps|denial clears" tests/modules/compliance/ux5-receipt-consumer.test.mjs
+```
+
+| 本輪檢查 | 執行版本及結果 |
+|---|---|
+| 上列 TypeScript 與 Vite | `ca39fe7e` 退出 0。Vite 仍提示主 JS 超過 500 kB |
+| `node --test --test-concurrency=2 --test-reporter=spec tests/modules/compliance/ux5-*.test.mjs` | `ca39fe7e` 85 過，0 敗，0 略過，退出 0。收據 54、命令恢復 15、撤回影響 8、制度適用 8 |
+| `node --test --test-reporter=spec apps/admin/tests/foundation.test.mjs` 及文末 DEV-4 互通 probe | `cf242e3b` 分別 107／107、11／11，退出 0。之後只補收據測試與本文 |
+| 獨審與 CI | 交接後由 Codex2 和 GitHub bus 核對新候選。首輪證據及下列本機結果均不替代同版獨審、CI、合併與母卡營運驗收 |
+
 ## 查原條件和驗收對照
 
-下表的 DOM 指 [ux5-receipt-consumer.test.mjs](ux5-receipt-consumer.test.mjs)。舊誤判由 owner 自行重現，無本卡前輪獨審退修。
+下表的 DOM 指 [ux5-receipt-consumer.test.mjs](ux5-receipt-consumer.test.mjs)。首輪由 owner 自行重現的問題保留如下。新增退修與相鄰版本證據見上節。
 
 | 驗收／觸發 | 程式與正式依據 | 舊版 → 實測 | 缺口 |
 |---|---|---|---|
@@ -26,7 +62,7 @@
 | 歷史受理與目前動作分離 | adapter 僅交出重讀路徑與公開版。`useCommands` 等原目標的授權 GET 成功且版本不倒退才解除待查。後續動作與 service gates 只取自 GET。命令 412 的 `Conflict` 仍須主動比較才允許套回文字 | DOM 暫扣 GET，確認沒有可送表單或歷史權限。舊版、缺 allowed_actions、傳輸失敗都未開放。新 GET 才依目前權限顯示提案。原 412 比較、撤權、附件清空回歸皆通過 | 尚無整頁恢復 |
 | 同一候選獨審與 CI | 原生 candidate lifecycle | 由 Codex2 獨審，GitHub bus 核對相同候選的 CI 和合併。依本卡及 PR 查實際狀態 | 本機檢查不計入獨審、CI 或母卡驗收 |
 
-## 本次接回與重現
+## 首輪接回與重現
 
 | 觸發情境 | 依據與修正邊界 | 舊版與修正後結果 |
 |---|---|---|
@@ -42,7 +78,7 @@
 3. **持久化待辦。** 只有同一身分工作階段的記憶體 attempt。沿用 DEV-4 的 `InMemoryAtomicStore._receipts`。未改 `0001_domains.sql` 的 `core.idempotency_record`，未驗 PG、RLS、跨程序、保存期限或密鑰治理。
 4. **整頁及外部驗收待辦。** 母卡接回整頁／跨分頁恢復與清理、真實身分、1280／1440 瀏覽器、UC-18 全流程、E2E-06／07、通路撤下與申報原件、公司核定及合併後同版驗收。無真客戶、真通路或正式制度變更。
 
-## 可重跑檢查
+## 首輪可重跑檢查與共用互通 probe
 
 Node 22.23.5、Python 3.12.3，從工作樹根目錄執行。沿用預置依賴。表內測試均已結束，未跳過案例。
 
