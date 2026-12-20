@@ -179,13 +179,7 @@ test("switching identity drops finance evidence and its open gap", async t => {
 
 test("a contradictory statement masks the cost KPI, a ledger-only gap preserves its independent evidence", async t => {
   const data = statement();
-  const metric = {
-    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", source: "服務成本清冊",
-    formula: "成本 ÷ 有效戶", denominator_label: "有效戶", source_version: "cost-v1", state: "segmented",
-    can_drill: false, numerator: null, denominator: null, value: null, observations: 1, pending: 0, gaps: [],
-    groups: [{ key: chains[0], numerator: "50", denominator: "2", value: "25",
-      state: "complete", observations: 1, pending: 0, gaps: [] }],
-  };
+  const metric = costMetric();
   data.cost_totals.ai = "11";
   const v = await mount(t, data, "/finance/revenue", [metric]);
   rejected(v);
@@ -207,3 +201,79 @@ test("a contradictory statement masks the cost KPI, a ledger-only gap preserves 
   assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
   assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
 });
+
+function costMetric(numerator = "50", value = "25") {
+  return {
+    id: "service_cost_per_customer", title: "每戶服務成本", unit: "TWD", source: "服務成本清冊",
+    formula: "成本 ÷ 有效戶", denominator_label: "有效戶", source_version: "cost-v1", state: "segmented",
+    can_drill: false, numerator: null, denominator: null, value: null, observations: 1, pending: 0, gaps: [],
+    groups: [{ key: chains[0], numerator, denominator: "2", value,
+      state: "complete", observations: 1, pending: 0, gaps: [] }],
+  };
+}
+
+function missingRevenue(data) {
+  data.state = "unavailable";
+  data.gaps = ["缺少收入認列證據"];
+  data.entries = [];
+  data.consolidated.recognized = data.contribution = null;
+  for (const row of data.chains) row.flows.recognized = row.contribution = null;
+}
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  test(route + " rejects duplicate chain", async t => {
+    const data = statement();
+    data.chains[1] = structuredClone(data.chains[0]);
+    const v = await mount(t, data, route);
+    rejected(v);
+    v.button("查資料缺口").click();
+    const panel = '.analytics section[aria-label="資料缺口"]';
+    await until(() => v.find(panel));
+    assert.match(v.find(panel).textContent, /線上訂閱.*重複/);
+  });
+
+  test(route + " accepts reordered chains", async t => {
+    const data = statement();
+    data.chains.reverse();
+    const v = await mount(t, data, route);
+    assert.deepEqual(v.cells("服務貢獻"), ["-50", "0", "0", "-50"]);
+  });
+
+  for (const replay of [true, false]) {
+    test(route + (replay ? " rejects duplicate source" : " accepts distinct sources"), async t => {
+      const data = statement();
+      const extra = structuredClone(data.allocations[0]);
+      if (!replay) extra.source.id = "another";
+      data.allocations.push(extra);
+      data.cost_totals.shared_research = data.chains[0].costs.shared_research = "20";
+      data.total_cost = data.chains[0].total_cost = "60";
+      data.contribution = data.chains[0].contribution = "-60";
+      const v = await mount(t, data, route);
+      if (replay) {
+        rejected(v);
+        assert.match(v.find(".analytics-economics p").textContent, /共用研究.*來源重複/);
+      } else {
+        assert.deepEqual(v.cells("服務貢獻"), ["-60", "-60", "0", "0"]);
+      }
+    });
+  }
+
+  for (const scenario of ["unavailable", "missing chain total", "income only"]) {
+    test(route + " checks group numerator with " + scenario, async t => {
+      const data = scenario === "unavailable" ? statement("999", "4995") : statement();
+      if (scenario === "missing chain total") data.chains[0].total_cost = data.chains[0].contribution = null;
+      else missingRevenue(data);
+      const valid = scenario === "income only";
+      const v = await mount(t, data, route, [valid ? costMetric() : costMetric("4995", "2497.5")]);
+      const metrics = v.find(".analytics table").textContent;
+      if (valid) assert.match(metrics, /25 元/);
+      else {
+        assert.doesNotMatch(metrics, /2,497\.5 元/);
+        assert.match(metrics, /每戶服務成本.*不可計算/);
+      }
+      assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
+      assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
+      assert.deepEqual(v.cells("已認列收入"), Array(4).fill(scenario === "missing chain total" ? "0" : "—"));
+    });
+  }
+}
