@@ -119,14 +119,14 @@ class _Transaction:
 
     def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None:
         # Scope was checked against this transaction's snapshot. Reserve the key
-        # before locking the aggregate. A concurrent winner forces a fresh snapshot.
+        # before locking the aggregate. Both the core actor/operation key and
+        # the pricing tenant key can collide. Targeting only the latter lets
+        # a concurrent insert fail on the former instead of retrying at 40001.
         inserted = self.db.execute("""
             INSERT INTO core.idempotency_record
                 (tenant_id, actor_id, operation, idempotency_key, request_sha256, expires_at)
             VALUES (%s,%s,%s,%s,%s,'infinity')
-            ON CONFLICT (tenant_id, idempotency_key)
-                WHERE operation IN ('create_quote','revise_quote','decide_quote','receive_quote_receipt')
-            DO NOTHING
+            ON CONFLICT DO NOTHING
         """, (self.tenant, self.actor, cmd.name, cmd.idempotency_key, fingerprint))
         if inserted.rowcount == 1:
             row = self.db.execute("""

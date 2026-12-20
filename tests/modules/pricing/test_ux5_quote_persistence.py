@@ -330,6 +330,8 @@ def race(pg, actor, pairs):
         try:
             return commands(pg, sources).execute(cmd, actor)
         except PlatformError as exc:
+            if exc.status >= 500:
+                pytest.fail(f"{exc.code} (SQLSTATE {getattr(exc.__context__, 'sqlstate', None)})")
             return exc.code
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -348,6 +350,23 @@ def test_same_key_different_quote_conflicts(pg):
     results = race(pg, SALES, [(CREATE_PG, authority()), (other, authority())])
     assert results.count("IDEMPOTENCY_PAYLOAD_CONFLICT") == 1
     assert counts(pg) == (1, 1, 0, 1, 1, 1)
+
+
+def test_same_key_across_operations_conflicts(pg, service, sources):
+    # Only the pricing index covers this collision. Both commands are valid alone.
+    original = draft(service, sources)
+    revise = replace(REVISE, expected_version=1, idempotency_key=CREATE_PG.idempotency_key)
+    create = replace(CREATE_PG, aggregate_id=uuid4())
+    results = race(pg, SALES, [(revise, sources), (create, authority())])
+    assert results.count("IDEMPOTENCY_PAYLOAD_CONFLICT") == 1
+    loser = results.index("IDEMPOTENCY_PAYLOAD_CONFLICT")
+    winner = (revise, create)[1 - loser]
+    assert service.execute(winner, SALES) == replace(results[1 - loser], replayed=True)
+    if loser == 0:
+        assert service.get(SALES, QUOTE) == original
+    else:
+        denied(404, service.get, SALES, create.aggregate_id)
+    assert counts(pg) == (2 if loser == 0 else 1, 2, 0, 2, 2, 2)
 
 
 def test_two_decisions_one_expected_version(pg, service, sources):
