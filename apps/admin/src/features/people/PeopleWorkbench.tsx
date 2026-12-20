@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useDraft } from "../../shell/drafts";
 import { attachSyntheticEvidence, type DevIdentity } from "../../shell/runtime";
 import { StatePanel } from "../../shell/states";
@@ -210,58 +210,80 @@ function editableFields(data: FormData): [string, string][] {
   return [...data].filter((item): item is [string, string] => editable.has(item[0]) && typeof item[1] === "string");
 }
 
-function edited(form: HTMLFormElement) {
-  return [...form.elements].some(field => {
-    if (field instanceof HTMLSelectElement) return !!field.name && field.selectedIndex > 0;
-    if (!(field instanceof HTMLInputElement)) return false;
-    if (field.type === "checkbox") return field.checked;
-    return field.value !== (field.name === "course_code" ? "analyst_report" : "");
-  });
+function readEdits(form: HTMLFormElement) {
+  let dirty = false;
+  const fields: [string, string][] = [];
+  for (const field of form.elements) {
+    if (field instanceof HTMLSelectElement) {
+      if (!field.name || field.selectedIndex <= 0) continue;
+    } else if (field instanceof HTMLInputElement) {
+      // The controlled evidence input mirrors its current value into defaultValue.
+      const initial = field.name === "evidence_id" ? "" : field.defaultValue;
+      if (field.type === "checkbox" ? !field.checked : field.value === initial) continue;
+    } else continue;
+    dirty = true;
+    if (editable.has(field.name)) fields.push([field.name, field.value]);
+  }
+  return { dirty, fields };
+}
+
+function draftKey(view: StaffView, purpose: string) {
+  return { staff: view.staff.staff_id, revision: view.staff.revision, policy: view.policy.version, purpose };
+}
+
+function sameView(draft: StaffDraft, view: StaffView) {
+  return draft.staff === view.staff.staff_id && draft.revision === view.staff.revision && draft.policy === view.policy.version;
 }
 
 // One shell draft for the login. A single leave decision covers all open and
 // collapsed forms for this person, but a type switch only replaces the proposal.
 function useStaffDrafts(session: PeopleSession) {
   const [saved, save] = useDraft(`people:${session.id}`);
-  const [entries] = useState<StaffDraft[]>(() => saved ? JSON.parse(saved) : []);
-  const [forms] = useState(() => new Map<HTMLFormElement, string>());
+  const entries = useMemo<StaffDraft[]>(() => saved ? JSON.parse(saved) : [], [saved]);
+  const [forms] = useState(() => new Map<HTMLFormElement, ReturnType<typeof draftKey>>());
 
-  function persist() {
-    save(entries.length ? JSON.stringify(entries) : "");
+  function persist(next: StaffDraft[]) {
+    save(next.length ? JSON.stringify(next) : "");
   }
   function remove(matches: (entry: StaffDraft) => boolean) {
-    const count = entries.length;
-    for (let i = count - 1; i >= 0; --i) if (matches(entries[i]!)) entries.splice(i, 1);
-    if (entries.length !== count) persist();
+    const next = entries.filter(row => !matches(row));
+    if (next.length !== entries.length) persist(next);
   }
-  function put(view: StaffView, purpose: string, fields: [string, string][]) {
-    const staff = view.staff.staff_id;
-    const index = entries.findIndex(row => row.staff === staff && row.purpose === purpose);
-    if (index >= 0) entries.splice(index, 1);
-    if (fields.length) entries.unshift({ staff, revision: view.staff.revision, policy: view.policy.version, purpose, fields });
-    persist();
+  function put(...changes: StaffDraft[]) {
+    const other = entries.filter(row => !changes.some(edit => edit.staff === row.staff && edit.purpose === row.purpose));
+    persist([...changes.filter(row => row.fields.length), ...other]);
   }
   function leave(destination: string, purpose?: string) {
-    const dirty = [...forms].some(([form, key]) => (!purpose || key === purpose) && !form.inert && edited(form));
-    return !dirty || window.confirm(`尚有未送出的內容。確定要保留草稿並切換至「${destination}」嗎？\n證據、憑證、關聯 ID 和授權範圍須重新填選。取消會留在原表單。`);
+    const changes: StaffDraft[] = [];
+    for (const [form, key] of forms) {
+      if ((purpose && key.purpose !== purpose) || form.hasAttribute("inert")) continue;
+      const { dirty, fields } = readEdits(form);
+      if (dirty) changes.push({ ...key, fields });
+    }
+    if (!changes.length) return true;
+    if (!window.confirm(`尚有未送出的內容。確定要保留草稿並切換至「${destination}」嗎？\n證據、憑證、關聯 ID 和授權範圍須重新填選。取消會留在原表單。`)) return false;
+    // Capture live inputs again, including edits still on screen after a rejected POST.
+    put(...changes);
+    return true;
   }
   return { entries, forms, put, remove, leave };
 }
 
 type StaffDrafts = ReturnType<typeof useStaffDrafts>;
 
-function StaffForm({ drafts, view, purpose, locked, submit, children }: {
-  drafts: StaffDrafts; view: StaffView; purpose: string; locked: boolean;
+function StaffForm({ drafts, view, purpose, locked, submit, onEdit, children }: {
+  drafts: StaffDrafts; view: StaffView; purpose: string; locked: boolean; onEdit?: () => void;
   submit: (event: FormEvent<HTMLFormElement>) => void; children: ReactNode;
 }) {
   const form = useRef<HTMLFormElement>(null);
   const { forms } = drafts;
-  const [initial] = useState(() => drafts.entries.find(row => row.staff === view.staff.staff_id &&
-    row.revision === view.staff.revision && row.policy === view.policy.version && row.purpose === purpose));
+  const [reset, setReset] = useState(0);
+  const entry = drafts.entries.find(row => sameView(row, view) && row.purpose === purpose);
+  const [initial] = useState(entry);
   useLayoutEffect(() => {
     const node = form.current!;
-    forms.set(node, purpose);
-    if (initial) {
+    forms.set(node, draftKey(view, purpose));
+    if (initial && !reset) {
       for (const field of node.elements) {
         if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement)) continue;
         const values = initial.fields.filter(([name]) => field.name === name).map(([, value]) => value);
@@ -271,15 +293,24 @@ function StaffForm({ drafts, view, purpose, locked, submit, children }: {
       node.closest("details")?.setAttribute("open", "");
     }
     return () => { forms.delete(node); };
-  }, [forms, initial, purpose]);
-  return <form className="people-form" ref={form} inert={locked} onSubmit={submit} onChange={event => {
+  }, [forms, view, initial, purpose, reset]);
+  return <form key={reset} className="people-form" ref={form} inert={locked} onSubmit={submit} onChange={event => {
     if (locked || !event.target.name) return;
-    const node = event.currentTarget;
-    drafts.put(view, purpose, edited(node) ? editableFields(new FormData(node)) : []);
+    onEdit?.();
+    drafts.put({ ...draftKey(view, purpose), fields: readEdits(event.currentTarget).fields });
   }}>
-    {initial && <span role="status">已恢復未送出的草稿，請重新核對。</span>}
+    {initial && !reset && entry && <span role="status">已恢復未送出的草稿，請重新核對。</span>}
     {children}
+    {entry && !locked && <button type="button" onClick={() => {
+      drafts.remove(row => row === entry);
+      setReset(value => value + 1);
+      onEdit?.();
+    }}>捨棄本表單草稿</button>}
   </form>;
+}
+
+function allowedChanges(view: StaffView) {
+  return view.allowed_changes.filter(item => !scoped(item) || accessRules(view.policy, item).length);
 }
 
 function staffSummary(staff: Staff) {
@@ -296,24 +327,21 @@ function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
   const attempt = command.attempts.get(id);
   const [selected, setSelected] = useState<ChangeKind | null>(null);
   const [invalidScope, setInvalidScope] = useState("");
+  const allowed = result.kind === "ready" ? allowedChanges(result.value) : [];
+  const saved = result.kind === "ready" && drafts.entries.find(row => sameView(row, result.value) &&
+    allowed.some(item => item === row.purpose));
+  const kind = selected && allowed.includes(selected) ? selected : (saved && allowed.find(item => item === saved.purpose)) || allowed[0];
   useLayoutEffect(() => {
     if (result.kind !== "ready") return;
     const view = result.value;
-    const valid = new Set<string>(allowedChanges(view));
+    if (kind) setSelected(kind);
+    const valid = new Set<string>(allowed);
     for (const change of view.history) if (canDecide(view, change, identity)) valid.add(reviewKey(change));
-    drafts.remove(row => row.staff === id && (row.revision !== view.staff.revision ||
-      row.policy !== view.policy.version || !valid.has(row.purpose)));
+    drafts.remove(row => row.staff === id && (!sameView(row, view) || !valid.has(row.purpose)));
   }, [result, id, identity]);
   if (result.kind === "loading") return <p role="status">正在載入人員資格與職權歷史…</p>;
   if (result.kind === "error") return <QueryFailure command={command} error={result.error} />;
   const view = result.value;
-  function allowedChanges(view: StaffView) {
-    return view.allowed_changes.filter(item => !scoped(item) || accessRules(view.policy, item).length);
-  }
-  const allowed = allowedChanges(view);
-  const saved = drafts.entries.find(row => row.staff === id && row.revision === view.staff.revision &&
-    row.policy === view.policy.version && allowed.includes(row.purpose as ChangeKind));
-  const kind = selected && allowed.includes(selected) ? selected : (saved?.purpose as ChangeKind | undefined) ?? allowed[0];
 
   function propose(event: FormEvent<HTMLFormElement>, proposal: ChangeKind) {
     event.preventDefault();
@@ -359,7 +387,7 @@ function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
       reapply={!allowed.includes(intent.body.kind) ||
         (scoped(intent.body.kind) && intent.body.policy_version !== view.policy.version) ? undefined : () => {
         setSelected(intent.body.kind);
-        if (original.draft) drafts.put(view, intent.body.kind, editableFields(original.draft.fields));
+        if (original.draft) drafts.put({ ...draftKey(view, intent.body.kind), fields: editableFields(original.draft.fields) });
         command.release(original);
       }} />;
     if (intent.type !== "decision") return null;
@@ -367,7 +395,7 @@ function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
     return <CommandStatus command={command} attempt={original} current={row?.revision}
       after={row ? CHANGE_STATES[row.state] : "無可見紀錄"}
       reapply={!row || !canDecide(view, row, identity) || row.evidence_id !== intent.change.evidence_id ? undefined : () => {
-        if (original.draft) drafts.put(view, reviewKey(row), editableFields(original.draft.fields));
+        if (original.draft) drafts.put({ ...draftKey(view, reviewKey(row)), fields: editableFields(original.draft.fields) });
         command.release(original);
       }} />;
   }
@@ -383,7 +411,7 @@ function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
     {kind && attempt?.state !== "changed" && <details key={view.staff.revision}>
       <summary>提出人員異動或申報</summary>
       <StaffForm key={kind} drafts={drafts} view={view} purpose={kind} locked={!!attempt}
-        submit={(event) => propose(event, kind)}>
+        onEdit={() => setInvalidScope("")} submit={(event) => propose(event, kind)}>
         <label>異動類型 <select value={kind} onChange={event => {
           const next = event.target.value as ChangeKind;
           if (!attempt && next !== kind && allowed.includes(next) && drafts.leave(CHANGE_LABELS[next], kind)) {

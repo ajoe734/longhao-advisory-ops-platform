@@ -183,3 +183,190 @@ test("a kind change never carries shared fields to the next proposal and can be 
   assert.equal(proposal().elements.reason.value, "訓練");
   assert.equal(prompts.length, 5);
 });
+
+test("declining a review switch keeps the same row, discard resets only one form", async t => {
+  const { model, prompts, decision, proposal, picker, visit } = await mount(t);
+  const row = decision(id(10));
+  fill(row, { reason: "核決理由" });
+  model.confirm = false;
+  choose(picker(), B.staff_id);
+  assert.equal(picker().value, A.staff_id);
+  assert.ok(decision(id(10)) === row);
+  assert.equal(row.elements.reason.value, "核決理由");
+  model.confirm = true;
+  fill(proposal(), { reason: "將捨棄的提案", evidence_id: id(33) });
+  await visit(B);
+  await visit(A);
+  const discard = form => [...form.querySelectorAll("button")].find(button => button.textContent === "捨棄本表單草稿").click();
+  fill(proposal(), { evidence_id: id(34) });
+  discard(proposal());
+  await until(() => proposal().elements.reason.value === "");
+  assert.equal(proposal().elements.evidence_id.value, "");
+  assert.equal(decision(id(10)).elements.reason.value, "核決理由");
+  discard(decision(id(10)));
+  await until(() => decision(id(10)).elements.reason.value === "");
+  await visit(B);
+  await visit(A);
+  assert.equal(decision(id(10)).elements.reason.value, "");
+  assert.equal(proposal().elements.reason.value, "");
+  assert.equal(prompts.length, 2);
+});
+
+test("A → delayed B → A ignores the late response even if fetch ignores abort", async t => {
+  const { model, picker, proposal, visit, reads, loaded, prompts } = await mount(t);
+  const late = Promise.withResolvers();
+  model[staffPath(B)] = () => late.promise;
+  fill(proposal(), { reason: "仍在甲" });
+  choose(picker(), B.staff_id);
+  await until(() => reads.includes(staffPath(B)) && !proposal());
+  await visit(A);
+  late.resolve(Response.json(detail(B, 20)));
+  await delay(30);
+  assert.ok(loaded(A));
+  assert.equal(proposal().elements.reason.value, "仍在甲");
+  assert.equal(prompts.length, 1);
+  assert.equal(reads.length, 4);
+});
+
+test("credential, evidence and delegated access require a new selection even under the same policy", async t => {
+  const { model, proposal, visit } = await mount(t);
+  choose(proposal().querySelector("select"), "qualification");
+  fill(proposal(), { reason: "資格核對", credential_id: id(35), evidence_id: id(36), valid_until: effective });
+  await visit(B);
+  const view = model[staffPath(A)];
+  const rule = { role: "analyst_signer", purpose: "analyst_report", classification: "research_confidential",
+    resource: "report_version", max_seconds: 3600, delegable: true };
+  view.allowed_changes.push("delegate");
+  view.policy = { ...policy, access_rules: [rule] };
+  await visit(A);
+  assert.equal(proposal().elements.reason.value, "資格核對");
+  assert.equal(proposal().elements.valid_until.value, effective);
+  assert.equal(proposal().elements.credential_id.value, "");
+  assert.equal(proposal().elements.evidence_id.value, "");
+  choose(proposal().querySelector("select"), "delegate");
+  const access = proposal().elements.access_rule;
+  choose(access, access.options[1].value);
+  await until(() => proposal().elements.resource_id);
+  fill(proposal(), { delegator_id: id(37), resource_id: id(38), reason: "另案代理", evidence_id: id(39) });
+  await visit(B);
+  await visit(A);
+  assert.equal(proposal().elements.reason.value, "另案代理");
+  assert.equal(proposal().elements.access_rule.value, "");
+  assert.equal(proposal().elements.delegator_id.value, "");
+  assert.equal(proposal().elements.resource_id, undefined);
+  assert.equal(proposal().elements.evidence_id.value, "");
+  assert.equal(proposal().checkValidity(), false);
+  await visit(B);
+  view.policy = { ...policy, access_rules: [{ ...rule, delegable: false }] };
+  await visit(A);
+  assert.equal(proposal().querySelector("option[value=delegate]"), null);
+  assert.equal(proposal().elements.reason.value, "資格核對");
+});
+
+test("removing actions clears inaccessible drafts even if the same version is granted later", async t => {
+  const { model, decision, proposal, visit } = await mount(t);
+  fill(proposal(), { reason: "調職舊稿" });
+  fill(decision(id(10)), { reason: "舊審查" });
+  await visit(B);
+  const view = model[staffPath(A)];
+  view.allowed_changes = ["training"];
+  view.can_review = false;
+  await visit(A);
+  assert.equal(proposal().elements.reason.value, "");
+  assert.equal(decision(id(10)), null);
+  await visit(B);
+  model[staffPath(A)] = detail(A, 10);
+  await visit(A);
+  assert.equal(proposal().elements.reason.value, "");
+  assert.equal(decision(id(10)).elements.reason.value, "");
+});
+
+test("a fresh staff revision and a new policy cannot replay drafts", async t => {
+  const { model, decision, proposal, visit } = await mount(t);
+  const view = model[staffPath(A)];
+  for (const change of ["revision", "policy"]) {
+    fill(proposal(), { reason: "舊版提案" });
+    fill(decision(id(10)), { reason: "舊版核決" });
+    await visit(B);
+    if (change === "revision") view.staff = { ...A, revision: A.revision + 1 };
+    else view.policy = { ...policy, version: "synthetic-2" };
+    await visit(A);
+    assert.equal(proposal().elements.reason.value, "");
+    assert.equal(decision(id(10)).elements.reason.value, "");
+  }
+});
+
+test("review drafts recheck change revision, evidence, maker and requested state", async t => {
+  const { model, decision, visit } = await mount(t);
+  const view = model[staffPath(A)];
+  fill(decision(id(10)), { reason: "第一筆" });
+  fill(decision(id(11)), { reason: "第二筆" });
+  await visit(B);
+  view.history[0].revision++;
+  view.history[1].evidence_id = id(40);
+  await visit(A);
+  assert.equal(decision(id(10)).elements.reason.value, "");
+  assert.equal(decision(id(11)).elements.reason.value, "");
+  fill(decision(id(10)), { reason: "再核對" });
+  fill(decision(id(11)), { reason: "另一筆" });
+  await visit(B);
+  view.history[0].maker_id = operator.actor_id;
+  view.history[1].state = "returned";
+  await visit(A);
+  assert.equal(decision(id(10)), null);
+  assert.equal(decision(id(11)), null);
+});
+
+for (const denial of ["403", "tenant"]) {
+  test(denial + " on return hides the directory and clears the login's drafts", async t => {
+    const { model, window, find, loaded, decision, proposal, visit, picker } = await mount(t);
+    fill(proposal(), { reason: "甲限定" });
+    fill(decision(id(10)), { reason: "甲的核決" });
+    await visit(B);
+    fill(proposal(), { reason: "乙限定" });
+    if (denial === "403") model[staffPath(A)] = 403;
+    else model.tenant = id(99);
+    choose(picker(), A.staff_id);
+    await until(() => find('.people-stack [data-state="denied"]') && !picker());
+    assert.equal(find(".people-form"), null);
+    model[staffPath(A)] = detail(A, 10);
+    model.tenant = id(6);
+    window.location.hash = "#/admin/access?retry";
+    await until(() => loaded(A));
+    assert.equal(proposal().elements.reason.value, "");
+    assert.equal(decision(id(10)).elements.reason.value, "");
+    await visit(B);
+    assert.equal(proposal().elements.reason.value, "");
+  });
+}
+
+test("new login and switching back do not recover the previous actor's inputs", async t => {
+  const { window, find, proposal, decision, loaded, reads } = await mount(t);
+  for (const actor of [other, operator]) {
+    fill(proposal(), { reason: "本次登入限定" });
+    fill(decision(id(11)), { reason: "本次核決" });
+    const count = reads.length;
+    choose(find(".identity select"), actor.key);
+    await until(() => reads.length > count && loaded(A));
+    assert.equal(proposal().elements.reason.value, "");
+    assert.equal(decision(id(11)).elements.reason.value, "");
+    assert.equal(window.sessionStorage.length, 0);
+    assert.ok(!JSON.stringify(window.localStorage).includes("本次"));
+  }
+});
+
+test("same login route remount obeys the shared keep and discard prompt", async t => {
+  const { window, model, prompts, proposal, decision, reads, loaded } = await mount(t);
+  fill(proposal(), { reason: "換頁保留" });
+  fill(decision(id(11)), { reason: "換頁核決" });
+  for (const keep of [true, false]) {
+    model.confirm = keep;
+    const count = reads.length;
+    window.location.hash = "#/admin/access?keep=" + keep;
+    await until(() => reads.length > count && loaded(A));
+    assert.equal(proposal().elements.reason.value, keep ? "換頁保留" : "");
+    assert.equal(decision(id(11)).elements.reason.value, keep ? "換頁核決" : "");
+  }
+  assert.equal(prompts.length, 2);
+  assert.equal(window.sessionStorage.length, 0);
+});
