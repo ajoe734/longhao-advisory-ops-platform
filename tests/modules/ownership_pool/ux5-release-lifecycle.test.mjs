@@ -552,6 +552,11 @@ test("P5 UI-23 ignores a late success after leaving and returning to the same cu
   assert.equal(posts.length, 1);
   assert.match(main.textContent, /sales-a/);
   assert.doesNotMatch(main.textContent, /sales-b|處理中|已釋出|成功/);
+  assert.ok(release().disabled);
+  await act(async () => button("重新整理").click());
+  assert.deepEqual(reads, [...before, historyPath(first)]);
+  assert.ok(release().disabled);
+  assert.equal(posts.length, 1);
 });
 
 test("P6 UI-23 ignores a former session's 412 on the same customer", async t => {
@@ -572,21 +577,78 @@ test("P6 UI-23 ignores a former session's 412 on the same customer", async t => 
   assert.equal(posts.length, 1);
 });
 
-test("UI-23 discards the old 412 after A → B → A without losing the in-flight lock", async t => {
+for (const [id, outcome] of [["P7", "412"], ["P8", "lost response"]]) {
+  test(`${id} UI-23 keeps v3 locked after A → B → A and a late ${outcome}`, async t => {
+    const result = Promise.withResolvers();
+    let current = first;
+    const { reads, posts } = await transfers(t, row => page([row === first ? current : row]),
+      attempt => attempt === 1 ? result.promise : new Promise(() => {}));
+    await choose(first);
+    act(() => release().click());
+    await choose(second);
+    assert.ok(!release().disabled);
+    await choose(first);
+    assert.ok(release().disabled);
+    act(() => release().click());
+    outside.focus();
+    await act(async () => {
+      if (outcome === "412") result.resolve(Response.json({
+        ...problem, status: 412, code: "stale_version", current_version: 4, correlation_id: "former-selection",
+      }, { status: 412 }));
+      else result.reject(new TypeError("lost"));
+    });
+    assert.equal(document.activeElement, outside);
+    assert.match(main.textContent, /sales-a/);
+    assert.doesNotMatch(main.textContent, /sales-b|private detail|lost|stale_version|former-selection|處理中|成功|已釋出/);
+    if (outcome === "412") assert.doesNotMatch(main.textContent, /尚未確認/);
+    const initialReads = [poolPath, historyPath(first), historyPath(second), historyPath(first)];
+    assert.deepEqual(reads, initialReads);
+    assert.equal(posts.length, 1);
+    const disabled = release().disabled;
+    await act(async () => release().click());
+    assert.deepEqual({ disabled, versions: posts.map(post => post.headers.get("If-Match")) },
+      { disabled: true, versions: ['"3"'] });
+
+    const reload = () => button(outcome === "412" ? "重載與檢視差異" : "重新整理");
+    assert.equal(reload().type, "button");
+    await act(async () => reload().click());
+    assert.ok(release().disabled);
+    current = { ...first, version: 4, allowed_actions: [] };
+    await act(async () => reload().click());
+    assert.ok(release().disabled);
+    await act(async () => release().click());
+    current = { ...first, version: 4 };
+    await choose(first);
+    assert.deepEqual(reads, [...initialReads, historyPath(first), historyPath(first), historyPath(first)]);
+    assert.equal(posts.length, 1);
+    assert.ok(!release().disabled);
+    await act(async () => release().click());
+    assert.deepEqual(posts.map(post => post.headers.get("If-Match")), ['"3"', '"4"']);
+    assert.notEqual(posts[0].headers.get("Idempotency-Key"), posts[1].headers.get("Idempotency-Key"));
+  });
+}
+
+test("P9 UI-23 preserves the conflict version when A's response arrives on B before returning to A", async t => {
   const result = Promise.withResolvers();
-  const { reads, posts } = await transfers(t, row => page([row]), result.promise);
+  let current = first;
+  const { reads, posts } = await transfers(t, row => page([row === first ? current : row]), result.promise);
   await choose(first);
   act(() => release().click());
   await choose(second);
+  await act(async () => result.resolve(Response.json({
+    ...problem, status: 412, code: "stale_version", current_version: 5, correlation_id: "former-selection",
+  }, { status: 412 })));
+  assert.match(main.textContent, /sales-b/);
+  assert.equal(main.querySelector('[role="alert"]'), null);
+  assert.ok(!release().disabled);
+  current = { ...first, version: 4 };
   await choose(first);
   assert.ok(release().disabled);
-  act(() => release().click());
-  await act(async () => result.resolve(Response.json({
-    ...problem, status: 412, code: "stale_version", current_version: 4, correlation_id: "former-selection",
-  }, { status: 412 })));
-  assert.match(main.textContent, /sales-a/);
-  assert.doesNotMatch(main.textContent, /private detail|stale_version|former-selection|處理中|尚未確認/);
-  assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(second), historyPath(first)]);
+  assert.doesNotMatch(main.textContent, /private detail|stale_version|former-selection/);
+  current = { ...first, version: 5 };
+  await act(async () => button("重載與檢視差異").click());
+  assert.ok(!release().disabled);
+  assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(second), historyPath(first), historyPath(first)]);
   assert.equal(posts.length, 1);
 });
 
