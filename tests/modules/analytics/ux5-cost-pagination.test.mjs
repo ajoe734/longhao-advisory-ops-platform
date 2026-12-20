@@ -137,7 +137,7 @@ async function mount(t, route, data, finance) {
   await until(() => open() && (finance || ready()));
   await click("查看每戶服務成本來源");
   assert.equal(rows().length, 20);
-  return { reads, change, click, button, rows, ready, conflict, amount, open, find };
+  return { window, reads, change, click, button, rows, ready, conflict, amount, open, find };
 }
 
 for (const route of ["/crm/funnel", "/finance/revenue"]) {
@@ -154,3 +154,154 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     assert.ok(!v.rows());
   });
 }
+
+const costMetric = data => data.overview.metrics.find(m => m.id === "service_cost_per_customer");
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const late of [false, true]) {
+    for (const scenario of ["exact", "subset", "diagnostic", "+0.01", "-0.01", "parent only", "unknown coverage"]) {
+      test(`${route} ${scenario}, late finance ${late}`, async t => {
+        const data = structuredClone(fixtures[scenario === "subset" ? 50 : 40]);
+        const metric = costMetric(data);
+        assert.equal(metric.observations, scenario === "subset" ? 50 : 40);
+        assert.equal(data.pages[1].total, 40);
+        assert.equal(data.pages[1].next_offset, null);
+        const row = data.pages[1].records.at(-1);
+        if (scenario === "diagnostic") Object.assign(row, { state: "diagnostic", numerator: "999" });
+        if (scenario === "+0.01") row.numerator = "2.51";
+        if (["-0.01", "parent only", "unknown coverage"].includes(scenario)) row.numerator = "2.49";
+        if (["parent only", "unknown coverage"].includes(scenario)) metric.groups[0].observations = null;
+        if (scenario === "unknown coverage") metric.observations = null;
+        const gate = Promise.withResolvers();
+        const v = await mount(t, route, data, late && gate.promise);
+        await v.click("下一頁");
+        if (late) {
+          assert.equal(v.rows().length, 20);
+          assert.match(v.rows()[19].textContent, /customer-39/);
+          v.button("收合來源紀錄").click();
+          await until(() => !v.rows());
+          gate.resolve();
+          await until(() => v.ready() || v.conflict());
+        }
+        if (["-0.01", "+0.01", "parent only"].includes(scenario)) {
+          assert.ok(v.conflict());
+          assert.equal(v.amount("總服務成本"), "—");
+          assert.equal(v.amount("已認列收入"), "5,800");
+          assert.ok(!v.open());
+          Object.assign(data, structuredClone(fixtures[40]));
+          v.conflict().click();
+          await until(() => v.ready() && v.open());
+          for (const path of ["/metrics", "/service-economics"]) {
+            assert.equal(v.reads.filter(r => r.mode === "mock_reconciliation" && r.pathname.endsWith(path)).length, 2);
+          }
+          await v.click("查看每戶服務成本來源");
+          await v.click("下一頁");
+        } else {
+          assert.ok(v.ready() && !v.conflict());
+          if (late) await v.click("查看每戶服務成本來源");
+          else await v.click("上一頁");
+          assert.match(v.rows()[0].textContent, /customer-00/);
+          await v.click("下一頁");
+        }
+        assert.equal(v.rows().length, 20);
+        assert.match(v.rows()[19].textContent, /customer-39/);
+        assert.equal(v.amount("服務貢獻"), "5,700");
+      });
+    }
+  }
+
+  for (const change of ["same", "amount", "source", "state"]) {
+    test(route + " overlapping pages, same ID " + change, async t => {
+      const data = structuredClone(fixtures[40]);
+      const replay = structuredClone(data.pages[0].records[0]);
+      if (change === "amount") replay.numerator = "2.49";
+      if (change === "source") replay.sources[0].version += "-changed";
+      if (change === "state") replay.state = "diagnostic";
+      data.pages[1].records[0] = replay;
+      const v = await mount(t, route, data);
+      await v.click("下一頁");
+      if (change === "same") {
+        assert.ok(v.ready() && !v.conflict());
+        await v.click("上一頁");
+        assert.ok(v.ready() && v.rows());
+      } else {
+        assert.ok(v.conflict() && !v.rows());
+        v.button("查資料缺口").click();
+        await until(() => v.find('.analytics section[aria-label="資料缺口"]'));
+        assert.ok(v.conflict() && !v.open());
+      }
+    });
+  }
+
+  for (const reset of ["apply", "identity", "snapshot", "version"]) {
+    test(route + " new evidence after " + reset, async t => {
+      const data = structuredClone(fixtures.over);
+      const v = await mount(t, route, data);
+      Object.assign(data, structuredClone(fixtures[40]));
+      if (reset === "snapshot") {
+        for (const response of [data.overview, data.economics, ...data.pages]) {
+          response.period.as_of = cutoff.replace("123456", "123457");
+        }
+      }
+      if (reset === "version") {
+        costMetric(data).source_version += "-new";
+        for (const page of data.pages) page.source_version = costMetric(data).source_version;
+      }
+      if (reset === "identity") {
+        v.change(".identity select", "delivery-operator");
+        await until(() => v.reads.some(r => r.actor === "delivery-operator") && !v.rows());
+        assert.ok(!v.open() && !v.find(".analytics-economics"));
+        assert.ok(v.reads.filter(r => r.actor === "delivery-operator").every(r => r.pathname.endsWith("/metrics")));
+        v.change(".identity select", "finance-operator");
+        await until(() => v.find(".analytics select")?.value === "module_data" && v.reads.at(-1).actor === "finance-operator");
+        v.change(".analytics select", "mock_reconciliation");
+        await delay(0);
+      }
+      v.button("套用").click();
+      await until(() => !v.rows() && v.ready() && v.open());
+      await v.click("查看每戶服務成本來源");
+      await v.click("下一頁");
+      assert.ok(v.ready() && !v.conflict());
+      assert.equal(v.rows().length, 20);
+    });
+  }
+}
+
+test("comparison isolates identical snapshots across analysis and baseline", async t => {
+  const data = structuredClone(fixtures.over);
+  const v = await mount(t, "/crm/funnel", data);
+  const setter = Object.getOwnPropertyDescriptor(v.window.HTMLInputElement.prototype, "value").set;
+  for (const [index, value] of [[2, "2026-12-01"], [3, "2027-01-01"]]) {
+    const input = v.window.document.querySelectorAll('.analytics input[type="date"]')[index];
+    setter.call(input, value);
+    input.dispatchEvent(new v.window.Event("input", { bubbles: true }));
+    await delay(0);
+  }
+  v.button("套用").click();
+  const periods = () => [...v.window.document.querySelectorAll(".analytics-periods > div")];
+  const sources = () => [...v.find(".analytics-comparison tbody").rows]
+    .find(row => row.cells[0].textContent.startsWith("每戶服務成本")).querySelectorAll("button");
+  await until(() => v.window.document.querySelectorAll(".analytics-economics table").length === 2);
+  sources()[0].click();
+  await until(() => periods()[0].querySelector(".analytics-drill tbody"));
+  data.pages = structuredClone(fixtures[40].pages);
+  sources()[1].click();
+  await until(() => periods()[1].querySelector(".analytics-drill tbody"));
+  assert.ok(!v.conflict());
+  v.button("下一頁").click();
+  await until(v.conflict);
+  assert.ok(!periods()[0].querySelector(".analytics-drill"));
+  assert.equal(periods()[1].querySelector(".analytics-drill tbody").rows.length, 20);
+  assert.ok(!periods()[1].textContent.includes("重新核對成本"));
+});
+
+test("rejected source version cannot enter evidence, retry keeps the valid first page", async t => {
+  const data = structuredClone(fixtures.over);
+  const v = await mount(t, "/finance/revenue", data);
+  data.pages[1].source_version += "-stale";
+  v.button("下一頁").click();
+  await until(() => v.find(".analytics-drill [role=alert]")?.textContent.includes("來源版本"));
+  assert.ok(!v.conflict() && v.ready());
+  data.pages[1] = fixtures[40].pages[1];
+  await v.click("重試");
+  assert.ok(v.conflict(), "60 + 50 exceeds 100 after retry");
+});
