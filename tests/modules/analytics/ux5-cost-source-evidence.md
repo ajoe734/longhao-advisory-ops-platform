@@ -52,3 +52,30 @@ Python 3.12.3 在上述程式 head 執行第四條命令，涵蓋 cost_source_ev
 cost_completeness、source_cutoff、ledger_source_cutoff、snapshot_consistency 與
 qa/test_ux_v4_analytics.py。退出 0，97 passed、0 failed、0 skipped，217.86 秒。
 唯一警告為 Starlette TestClient 使用 httpx 的棄用提示。git diff --check 通過。
+
+## PR #289 的 ux5-uat 失敗與隔離試跑
+
+在 `c097b027238a84fa3094d3ca7f8a75092937d219`，GitHub Actions
+[run 50555660042 / job 155994383922](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50555660042/job/155994383922)
+失敗。以上述 Python 環境執行
+`python3 tests/modules/analytics/test_ux5_snapshot_consistency.py </dev/null`
+退出 1。pytest 不會執行該檔的 __main__，所以先前 97 passed 未涵蓋這個入口。
+
+`workbench_fixtures` 將 blankVersion、blankId 注入 Replay.economy 的人工成本。
+第一個情境在第 162 行就向 AnalyticsService.records 要求已從摘要消失的
+guided_member，觸發 404 ANALYTICS_GROUP_NOT_FOUND。既有
+test_ux5_cost_completeness.py 已要求失效分層拒絕下鑽。維持正式服務與此斷言。
+
+在同一 SHA 用 Node v22.23.5 的 `node --input-type=module` 從 stdin 載入
+ux5-snapshot-consistency.test.mjs，將 import.meta.url 固定為原檔 URI，
+將 validator 的 Python 檔案參數換成 `-c` 和記憶體中的同檔內容，僅試改以下兩處：
+
+1. 從 Replay 的變體表移除 blankVersion、blankId，保留 multiCurrency 等其他情境。
+2. 在 return fixtures 前各自 deepcopy finance-operator 的 original 回應，挑出
+   economics.allocations 中 category 為 labor 的項目，兩份分別把 source.version
+   改成單一空格與 source.id 改成空字串。保留完整 overview、records 與 OpenAPI 驗證。
+
+試跑退出 0，75 passed、0 failed、0 skipped。包含空白來源時隱藏成本與貢獻、
+保留收入、下鑽原分層及刷新後恢復。此為記憶體診斷，未修改授權外檔案。
+待 Supervisor 擴充 write_scopes 後落實，重跑原始 Python 入口、node --test、
+pytest 及新 SHA 的 CI。未交審，未合併。
