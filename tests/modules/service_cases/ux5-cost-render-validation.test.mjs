@@ -121,3 +121,38 @@ for (const field of ["fulfillment_id", "rate.valid_until"]) {
     assert.deepEqual([...panel.querySelectorAll("option")].map(o => o.value), ["", recovered.revision]);
   });
 }
+
+test("reject malformed summary, work, rate and allocation fields before updating history", async t => {
+  const unknown = { ...actual, status: "unknown", total: null, gaps: ["incomplete_allocation"] };
+  const broken = [];
+  function corrupt(base, target, fields) {
+    for (const [key, value] of Object.entries(fields)) {
+      const response = structuredClone(base);
+      target(response)[key] = value;
+      broken.push(response);
+    }
+  }
+  corrupt(unknown, response => response, {
+    finance_version: {}, currency: ["TWD"], gaps: [["incomplete_allocation"]], items: [null], revision: [actual.revision],
+  });
+  corrupt(actual, response => response.items[0], {
+    version: "1", contract_service_id: [], entitlement_id: {}, performed_by: "", occurred_at: false,
+    recorded_at: undefined, minutes_spent: 1.5, allocations: [null], rate: [], labor: null,
+  });
+  corrupt(unknown, response => response.items[0].rate, {
+    source_id: {}, version: 0, valid_from: "invalid", per_minute: null,
+  });
+  corrupt(unknown, response => response.items[0].allocations[0], {
+    activity_id: {}, source_id: [], version: -1, policy_version: {}, share_labor: "false",
+    weight: -1, denominator: "3", basis_sha256: ["c".repeat(64)], amount: {}, share: 0,
+  });
+  const { panel, read } = await mount(t, [...broken, unknown]);
+  for (const index of broken.keys()) {
+    await read(index ? "重新載入" : "查看成本明細");
+    assert.match(panel.textContent, /無法核對原案成本證據/, `fixture ${index}`);
+    assert.equal(panel.querySelector("select"), null);
+  }
+  await read("重新載入");
+  assert.match(panel.textContent, /成本總額未知.*分攤資料不完整/);
+  assert.equal(panel.querySelector("select").options.length, 2);
+});

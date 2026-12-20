@@ -22,29 +22,51 @@ type ReadState =
 // amounts locally without estimating, rounding or recomputing any of the server's figures.
 function hasCostEvidence(costs: ServiceCosts, serviceCase: ServiceWorkspaceCase) {
   const actual = costs.status === "actual";
+  const record = (value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+  const positive = (value: number) => Number.isSafeInteger(value) && value > 0;
+  const timestamp = (value: string) => text(value)
+    && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|\+00:00)$/.test(value)
+    && Number.isFinite(Date.parse(value));
   const money = (value: string | null) => value === null
     ? !actual
-    : typeof value === "string" && /^\d{1,14}(?:\.\d{1,6})?$/.test(value);
-  const digest = (value: string) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+    : text(value) && /^\d{1,14}(?:\.\d{1,6})?$/.test(value);
+  const digest = (value: string) => text(value) && /^[0-9a-f]{64}$/.test(value);
+
   if (!Array.isArray(costs.gaps) || !Array.isArray(costs.items)
       || costs.method !== "weighted_largest_remainder_v1"
-      || (costs.revision !== null && !digest(costs.revision))) return false;
+      || (costs.revision === null ? actual : !digest(costs.revision))
+      || (costs.finance_version === null ? actual : !positive(costs.finance_version))
+      || (costs.currency === null ? actual : !text(costs.currency) || !/^[A-Z]{3}$/.test(costs.currency))) return false;
   if (actual) {
-    if (!money(costs.total) || costs.gaps.length || !costs.items.length || !costs.revision
-        || !Number.isSafeInteger(costs.finance_version) || costs.finance_version <= 0
-        || !/^[A-Z]{3}$/.test(costs.currency)) return false;
+    if (!money(costs.total) || costs.gaps.length || !costs.items.length) return false;
   } else if (costs.status !== "unknown" || costs.total !== null || !costs.gaps.length
-      || costs.gaps.some(gap => !Object.hasOwn(gaps, gap))) return false;
+      || costs.gaps.some(gap => !text(gap) || !Object.hasOwn(gaps, gap))) return false;
 
   // One case can cover several service lines unless the original case pins one.
-  return costs.items.every(item =>
-    serviceCase.customer_id && serviceCase.linked_contract_id && item.contract_id === serviceCase.linked_contract_id &&
-    item.contract_service_id && (!serviceCase.contract_service_id || item.contract_service_id === serviceCase.contract_service_id) &&
-    money(item.labor) &&
-    (item.rate === null ? !actual : item.rate.source_id && money(item.rate.per_minute)) &&
-    Array.isArray(item.allocations) && item.allocations.every(row =>
-      row.source_id && digest(row.basis_sha256) && money(row.amount) && money(row.share) &&
-      (!actual || (row.policy_version?.trim() && row.denominator > 0))));
+  return costs.items.every(item => {
+    if (!record(item) || !text(item.fulfillment_id) || !positive(item.version)
+        || !text(serviceCase.customer_id) || !text(item.contract_id) || item.contract_id !== serviceCase.linked_contract_id
+        || !text(item.contract_service_id) || (serviceCase.contract_service_id && item.contract_service_id !== serviceCase.contract_service_id)
+        || !text(item.entitlement_id) || !text(item.performed_by)
+        || !positive(item.minutes_spent) || item.minutes_spent > 1440
+        || !timestamp(item.occurred_at) || !timestamp(item.recorded_at) || !money(item.labor)) return false;
+
+    const { rate } = item;
+    if (rate === null) {
+      if (actual) return false;
+    } else if (!record(rate) || !text(rate.source_id) || !positive(rate.version)
+        || !timestamp(rate.valid_from) || !timestamp(rate.valid_until)
+        || rate.per_minute === null || !money(rate.per_minute)) return false;
+
+    return Array.isArray(item.allocations) && item.allocations.every(row =>
+      record(row) && text(row.activity_id) && text(row.source_id) && positive(row.version)
+      && typeof row.policy_version === "string" && (!actual || text(row.policy_version))
+      && typeof row.share_labor === "boolean" && digest(row.basis_sha256)
+      && Number.isSafeInteger(row.weight) && row.weight >= 0
+      && Number.isSafeInteger(row.denominator) && row.denominator >= row.weight
+      && (!actual || row.denominator > 0) && money(row.amount) && money(row.share));
+  });
 }
 
 function failure(error: unknown): ReadState {
