@@ -1,3 +1,4 @@
+import { improvementSession } from "./AnalyticsImprovementSession";
 import { AnalyticsImprovementHandoff, type ImprovementPort } from "./AnalyticsImprovementHandoff";
 import { useCostEvidence } from "./AnalyticsCostEvidence";
 import { instantMicros, validDay } from "./AnalyticsTime";
@@ -358,7 +359,7 @@ function useAnalytics<T>(fetcher: typeof fetch, path: string | null, retry: numb
       let forbidden = false;
       try {
         const response = await fetcher(requestPath, { signal: request.signal, cache: "no-store", headers: { Accept: "application/json" } });
-        forbidden = response.status === 403;
+        forbidden = response.status === 401 || response.status === 403;
         if (forbidden) throw new Error("目前身分無權查看此資料。");
         const body = await response.json();
         if (!response.ok) throw new Error(typeof body.detail === "string" ? body.detail : "無法載入經營分析。");
@@ -619,6 +620,16 @@ function Results({ fetcher, query, reload, saved, improvementPort }: { improveme
   const [filter, setFilter] = useState(saved.filter);
   const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;
+  const session = improvementSession(fetcher);
+  useLayoutEffect(() => {
+    if ([analysis.result, analysis.drill.result].some(result => result.kind === "error" && result.forbidden)) {
+      session.revoke();
+    } else if (current) {
+      for (const metric of current.data.metrics) {
+        if (!metric.can_drill || metric.state === "restricted") session.revoke(metric.id);
+      }
+    }
+  }, [session, analysis.result, analysis.drill.result, current]);
   // Only the first overview chooses the server cutoff. Every other GET is pinned
   // to it, even when the response uses an equivalent timezone offset.
   const anchor = analysis.result.kind === "ready" ? analysis.result.value : undefined;
@@ -667,7 +678,7 @@ function Results({ fetcher, query, reload, saved, improvementPort }: { improveme
     <div className={previous ? "analytics-periods" : undefined}>
       <SourceNavigation.Provider value={{ side: "analysis", view: saved, restore }}>
         <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload}>
-          <AnalyticsImprovementHandoff view={analysis} port={improvementPort} />
+          <AnalyticsImprovementHandoff session={session} view={analysis} port={improvementPort} />
         </PeriodDetails>
       </SourceNavigation.Provider>
       {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved, restore }}>

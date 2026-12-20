@@ -1,4 +1,5 @@
-import { useRef, useState } from "react";
+import type { ImprovementSession } from "./AnalyticsImprovementSession";
+import { useRef, useState, useSyncExternalStore } from "react";
 import { isAmount } from "./AnalyticsComparison";
 import { validDay } from "./AnalyticsTime";
 import type { PeriodResult, RecordPage } from "./AnalyticsWorkbench";
@@ -94,12 +95,22 @@ const messages = {
   confirmed: "已確認改善工作",
 };
 
-function Proposal({ source, port, close }: { source: Source; port?: ImprovementPort; close: () => void }) {
-  const [draft, setDraft] = useState(empty);
-  const [state, setState] = useState<keyof typeof messages>("draft");
-  const [work, setWork] = useState("");
+type Connection = { port?: ImprovementPort; session: ImprovementSession };
+
+function Proposal({ source, port, session, close }: Connection & { source: Source; close: () => void }) {
+  // bind constructs the complete snapshot in a fixed order, including evidence and versions.
+  const [attempt] = useState(() => session.open(JSON.stringify(source)));
+  const submitted = useSyncExternalStore(attempt.subscribe, attempt.read);
+  const [draft, setDraft] = useState<Draft>(() => {
+    if (!submitted) return empty;
+    const { owner_id, problem, measure, target, observe_from, observe_until } = submitted.request;
+    return { owner_id, problem, measure, target, observe_from, observe_until };
+  });
+  const [local, setState] = useState<keyof typeof messages>("draft");
+  const changed = submitted && submitted.request.expected_version !== port?.expected_version;
+  const state = changed ? "conflict" : submitted?.state ?? local;
   const busy = useRef(false);
-  const original = useRef<Request | undefined>(undefined);
+  const prepared = useRef<Request | undefined>(undefined);
   const { selection } = source;
   const module = source.unit === "ratio" ? "M10" : "M13";
   const error = validate(draft, source);
@@ -111,31 +122,24 @@ function Proposal({ source, port, close }: { source: Source; port?: ImprovementP
     busy.current = true;
     try {
       if (!send) {
+        attempt.reset();
         setState("checking");
         const version = port.expected_version;
         const preview = await port.preview({ ...selection });
         if (!matches(source, preview) || !/^[a-f0-9]{64}$/.test(preview.fingerprint) ||
             !Number.isSafeInteger(version) || version < 0) return setState("conflict");
-        original.current = { ...draft, module, selection: { ...selection }, fingerprint: preview.fingerprint,
+        prepared.current = { ...draft, module, selection: { ...selection }, fingerprint: preview.fingerprint,
           expected_version: version, idempotency_key: crypto.randomUUID() };
         return setState("ready");
       }
-      const request = original.current;
+      const request = replay ? submitted?.request : prepared.current;
       if (!request || request.expected_version !== port.expected_version) return setState("conflict");
-      setState("pending");
-      const result = await port.submit({ ...request, selection: { ...request.selection } });
-      if (result.state === "confirmed" && result.work_id?.trim()) {
-        setWork(result.work_id);
-        setState("confirmed");
-      } else setState(result.state === "not_connected" && !replay ? "not_connected" : "unknown");
+      await attempt.submit(port, request);
     } catch (failure) {
       const status = (failure as { status?: number } | null)?.status;
       if (status === 401 || status === 403) setState("denied");
       else if (status === 409 || status === 412) setState("conflict");
-      else if (send && (status === 400 || status === 422)) {
-        original.current = undefined;
-        setState("rejected");
-      } else setState(send ? "unknown" : "failed");
+      else setState("failed");
     } finally {
       busy.current = false;
     }
@@ -156,34 +160,34 @@ function Proposal({ source, port, close }: { source: Source; port?: ImprovementP
       {field("observe_from", "觀察起日（台北）", "date")}{field("observe_until", "觀察迄日（不含）", "date")}
     </div>
     <p id="improvement-validation" aria-live="polite">{error}</p>
-    <p role="status">{messages[port ? state : "not_connected"]} {work} {!port && messages.draft}</p>
+    <p role="status">{messages[port ? state : "not_connected"]} {!changed && submitted?.work} {!port && messages.draft}</p>
     <div className="analytics-controls">
       {port && (editable || send) && <button type="button" disabled={!!error} onClick={act}>
         {replay ? "以原提案查回並續辦" : send ? "送出改善提案" : "核對改善來源"}
       </button>}
       {state === "ready" && <button type="button" onClick={() => setState("draft")}>返回編輯</button>}
-      {!replay && state !== "pending" && <button type="button" onClick={close}>關閉提案</button>}
+      {!replay && state !== "pending" && <button type="button" onClick={() => { if (state === "confirmed") attempt.release(); close(); }}>關閉提案</button>}
     </div>
   </form>;
 }
 
-export function AnalyticsImprovementHandoff({ view, port }: { view: PeriodResult; port?: ImprovementPort }) {
+export function AnalyticsImprovementHandoff({ view, port, session }: Connection & { view: PeriodResult }) {
   const sources = bind(view);
   if (!sources) return null;
-  return <SourcePicker key={JSON.stringify(sources.map(s => s.selection))} sources={sources} port={port} />;
+  return <SourcePicker key={JSON.stringify(sources)} sources={sources} port={port} session={session} />;
 }
 
-function SourcePicker({ sources, port }: { sources: Source[]; port?: ImprovementPort }) {
+function SourcePicker({ sources, port, session }: Connection & { sources: Source[] }) {
   const record = useRef<HTMLSelectElement>(null);
-  const [opened, setOpened] = useState<{ index: number; port?: ImprovementPort }>();
-  const active = opened && opened.port === port && sources[opened.index];
-  if (active) return <Proposal source={active} port={port} close={() => setOpened(undefined)} />;
+  const [opened, setOpened] = useState<Connection & { index: number }>();
+  const active = opened && opened.port === port && opened.session === session && sources[opened.index];
+  if (active) return <Proposal session={session} source={active} port={port} close={() => setOpened(undefined)} />;
   return <div className="analytics-controls">
     <label>改善依據<select ref={record} name="record">
       {sources.map(({ selection }, index) => <option key={selection.record_id} value={index}>{selection.record_id}</option>)}
     </select></label>
     <button type="button" onClick={() => {
-      if (record.current) setOpened({ index: record.current.selectedIndex, port });
+      if (record.current) setOpened({ index: record.current.selectedIndex, port, session });
     }}>提出改善</button>
   </div>;
 }
