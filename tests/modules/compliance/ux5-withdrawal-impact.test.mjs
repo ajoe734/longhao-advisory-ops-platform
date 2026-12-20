@@ -190,7 +190,7 @@ test("a failed or incomplete read cannot appear as zero uses of the target", asy
   assert.equal(posts.length + uploads.length, 0);
 });
 
-test("unknown withdrawal stays locked until the original decision and internal state agree", async t => {
+test("matching internal withdrawal and decision still cannot resolve the original key", async t => {
   const { model, form, click, submit, posts, uploads, button, text, find } = await mount(t);
   await until(form);
   const initial = model.m1;
@@ -203,7 +203,7 @@ test("unknown withdrawal stays locked until the original decision and internal s
   assert.match(form().textContent, /home-banner/);
   submit();
   model.m1 = 503;
-  await click("查詢原筆");
+  await click("重新載入");
   await until(() => find('[role="alert"]')?.textContent.includes("ref-503") && button("查詢原筆"));
   assert.equal(form(), undefined);
   assert.ok(text().includes(key));
@@ -211,14 +211,15 @@ test("unknown withdrawal stays locked until the original decision and internal s
   // Even an appended decision is inconsistent if the same approval is still effective.
   model.m1 = { ...withdrawn(initial), effective_revision: 2,
     versions: [old, { ...approved, decisions: [approval, withdrawal] }, draft] };
-  await click("查詢原筆");
+  await click("重新載入");
   await until(() => text().includes(withdrawal.evidence.asset_id));
   assert.ok(text().includes(key));
   assert.doesNotMatch(text(), /已查到相符|內部核准已撤回/);
   model.m1 = withdrawn(initial);
-  await click("查詢原筆");
-  await until(() => text().includes("已查到相符"));
-  assert.equal(find('[data-state="unknown"]'), null);
+  await click("重新載入");
+  await until(() => text().includes("內部核准已撤回"));
+  assert.ok(find('[data-state="unknown"]')?.textContent.includes(key));
+  assert.doesNotMatch(text(), /原命令已確認|已查到相符/);
   assert.equal(form(), undefined);
   assert.match(text(), /內部核准已撤回/);
   assert.match(text(), /外部通路撤下狀態未知/);
@@ -295,25 +296,29 @@ test("412 cannot restore a withdrawal across lost action rights, and 403 clears 
   assert.equal(posts.length, 1);
 });
 
-test("a late withdrawal lookup cannot publish the prior identity's evidence to a new reader", async t => {
+test("a late withdrawal reload cannot publish the prior identity's evidence to a new reader", async t => {
   const { window, model, submit, form, text, find, posts, click, button } = await mount(t);
   await until(form);
-  const lookup = Promise.withResolvers();
+  const late = Promise.withResolvers();
+  let requested = false;
   const original = model.m1;
   model.decide = () => { throw new TypeError("lost response"); };
   submit();
   await until(() => button("查詢原筆"));
-  model.m1 = () => lookup.promise;
-  await click("查詢原筆");
-  await until(() => find('[data-state="loading"]'));
+  model.m1 = () => {
+    requested = true;
+    return late.promise;
+  };
+  await click("重新載入");
+  await until(() => requested && find('[data-state="loading"]'));
   const select = find(".identity select");
   select.value = "audit";
   select.dispatchEvent(new window.Event("change", { bubbles: true }));
   await until(() => text().includes("尚無素材"));
-  lookup.resolve(Response.json(withdrawn(original)));
+  late.resolve(Response.json(withdrawn(original)));
   await delay(30);
   assert.ok(!text().includes(posts[0].key));
-  assert.doesNotMatch(text(), /home-banner|approval-2|撤回影響|withdrawal-proof|查詢原筆|已查到相符/);
+  assert.doesNotMatch(text(), /home-banner|approval-2|撤回影響|withdrawal-proof|查詢原筆|原命令已確認|已查到相符/);
   assert.equal(form(), undefined);
   assert.equal(posts.length, 1);
 });
