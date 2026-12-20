@@ -29,3 +29,28 @@ Node 22.23.5 以 Vite write:false 載入正式 main.tsx，合成 HTTP 與 JSDOM 
 | `git diff --check origin/dev...HEAD` | 0 | 無空白錯誤 |
 
 無 API、事件、資料表、migration、權限或外部專案修改，無回填需求。Profile 期限、專業結論、契約影響仍顯示尚未取得。未啟動伺服器、瀏覽器或外部整合。FOUNDATION 收據、完整 UC-03、桌面視覺與鍵盤證據、正式政策核定仍由母卡驗收。
+
+## PR #307 首輪獨審退修
+
+Codex 退回的候選為 `2e5b2fa7eb08276fc15aa739a236be0160679838`。本輪 fetch 的 origin/dev 為 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，新增差異僅在 tests/e2e/ux5_uat，PR 共同基底仍為 `836b57f3bcd03ebf3f521e8d222b61e2e1f938ec`。沿用已發布分支與原 PR。下列版本依序為
+
+- A `a51b3a7165de4aa5d63d778832dfcd313d9df2ac` 僅增加正式 App 反例，產品同退回候選。
+- B `d0c21304bfd8f1199abd7da72d2b2105ff230a62` 修正同評次按鈕。
+- C `c6fb99c8b5cf9c17384afe84db042bd11546b3d7` 補模型引用檢查與缺值文字斷言。交審版只再更新本紀錄，完整 SHA 以 handoff 與 PR head 為準。
+
+| 觸發與驗收 | 正式呼叫與修正 | 修前 → 修後 |
+|---|---|---|
+| 目前來源過期，唯一合資格列市場空白或風險 future | service.py 的 _view 用最新 decision 與 live 比較。現況回 needs_review／evaluation_stale，history 保留原狀態。MatchingScreen 歷次按鈕改用 ClarificationDrawer 的 historyLabel，以同評次候選驗證原資格。其他評次仍用各自的摘要 | 案例 5、7 在 A 按鈕誤標符合資格，B、C 均為依據不足。案例 9 證據完整時保留原資格與唯讀警示 |
+| 選取舊評次時目前來源過期 | 歷史 GET 保留原 eligible_listings，historyLabel 走原 resultLabel，不再因 stale 略過。抽屜與比較列均使用該次 candidates | 案例 6、8 在 A 按鈕誤標，B、C 通過。案例 10 完整舊評次仍為符合資格。5–10 均核對抽屜只可關閉，現況一次 GET，選歷史再一次 GET |
+| 模型引用空字串、純空白、引用與名稱皆空，或混有完整列 | PortfolioMatchingCandidate.portfolio_ref 是未設最短長度的字串。supportsEligibility 要求去空白後有值。抽屜缺值顯示尚未取得。resultLabel 的 some 只採有依據的列 | 案例 11–14 在 A 缺引用列仍合資格。C 主頁與抽屜該列均為依據不足，單筆時兩處總覽與按鈕同步降級，混合時保留完整列及整體資格 |
+| 逐列事實、歷史隔離、未知值、切客、焦點和背景隔離 | 沿用前節 App 掛載及 DEV-3 測試，未改開關、查詢、命令、權限或樣式 | 案例 1–4 及既有模組回歸均通過 |
+
+| 命令（Node 22.23.5） | 版本、退出碼與結果 |
+|---|---|
+| `node --test tests/modules/matching/ux5-clarification-risk-evidence.test.mjs` | A 退出 1，6 過 8 敗 0 略。C 退出 0，14 過 0 敗 0 略 |
+| `node --test --test-name-pattern='stale sources' tests/modules/matching/ux5-clarification-risk-evidence.test.mjs` | B 退出 0，6 過 0 敗 0 略 |
+| `node --test tests/modules/matching/*.test.mjs` | C 退出 0，55 過 0 敗 0 略 |
+| `apps/admin/node_modules/.bin/tsc -p apps/admin/tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null`，另以 tsconfig.node.json 執行 | C 兩次皆退出 0 |
+| `git diff --check origin/dev...HEAD` | C 退出 0 |
+
+本輪只改前端顯示，以合成 HTTP 回應模擬正式服務的現況與歷史欄位。未重跑 Python、獨審者的 TestClient 探測或實機瀏覽器。無 API、資料庫或 migration 變更。新候選的原生資格核對、Codex 獨審和同版 CI 待管理器收錄。母卡外部驗收範圍不變。
