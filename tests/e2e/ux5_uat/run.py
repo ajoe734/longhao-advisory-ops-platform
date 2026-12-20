@@ -1109,6 +1109,99 @@ class ReadOnlyWorld:
                             for a in after.audit_events[count:]])
 
 
+class RevenueWorld(ReadOnlyWorld):
+    """Isolate UI-30 so every API request, including the embedded analytics, is observed."""
+
+    def __init__(self, directory):
+        from datetime import UTC, datetime, timedelta
+        from fastapi.testclient import TestClient
+        from longhao_platform import synthetic_seed as seed
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.store import InMemoryAtomicStore
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from modules.commissions.repository import InMemoryRepository as CommissionRepository
+        from modules.finance_control.domain import wire_time
+        from modules.finance_control.repository import InMemoryRepository as FinanceRepository
+        from qa.test_ux_v4_finance import TwoTenantAuthenticator
+
+        binding = receipt.decode((directory / "revenue-binding.json").read_bytes())
+        runtime = PlatformRuntime.bootstrap(authenticator=TwoTenantAuthenticator())
+        self.app = create_app(runtime)
+        self.store = runtime.store
+        world = existing_world(runtime)
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and isinstance(self.store, InMemoryAtomicStore) and world.tenant_id == receipt.TENANT,
+                        "isolated synthetic revenue app required")
+        self.repository = world.service("M14", "service").repository
+        self.commissions = world.modules["M12"].repository
+        receipt.require(isinstance(self.repository, FinanceRepository)
+                        and isinstance(self.commissions, CommissionRepository), "memory ledgers required")
+        self.actors = [PERSONAS_BY_KEY[k] for k in ("finance-operator", "sales")]
+        self.http, self.writes = [], 0
+        with TestClient(self.app) as client:
+            demo = seed.Seeder(client, world)
+            seed.onboard_customer(demo, seed.seed_configuration(demo), "member-a", "合成客戶甲", "+886900000101")
+            start, end = seed._month(demo.now)
+            previous, _ = seed._month(demo.now.replace(day=1) - timedelta(days=1))
+            cutoff = seed.iso(datetime.now(UTC))
+            # A distinct, unposted control makes a stale selection observable in either list order.
+            demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
+                period_start=previous, period_end=start, dry_run=True, cutoff_at=cutoff,
+                recognition_policy_version="synthetic-" + receipt.canonical(binding)))
+            pending = demo.call("finance-operator", "POST", "/finance/revenue-runs", dict(
+                period_start=start, period_end=end, dry_run=False, cutoff_at=cutoff,
+                recognition_policy_version="service_period_straight_line_v1"))
+            identifier = pending.body["id"]
+            demo.call("finance-checker", "POST", f"/finance/revenue-runs/{identifier}/approval", dict(
+                decision="approve", calculation_manifest_sha256=pending.body["calculation_manifest_sha256"],
+                reason_code="schedule_reconciled", review_evidence_id=demo.asset("synthetic review").asset_id),
+                etag=pending.etag)
+            world.tick()
+            self.denials = FinanceWorld.check_access(client, runtime, "/api/v1/finance/revenue-runs",
+                                                     [("other-finance", "/" + identifier)])
+        self.before = self.repository.snapshot()
+        self.prior = self.commissions.snapshot()
+        self.counts = self.facts(self.before, self.prior)
+        posted = self.before.revenue_runs[receipt.TENANT, identifier]
+        recognition, = self.before.revenue_recognitions.values()
+        journal = self.before.journals[receipt.TENANT, posted.journal_ids[0]]
+        receipt.require(not world.failures and posted.included_schedule_ids == [recognition.schedule_id]
+                        and journal.status == "posted" and journal.source_type == "revenue"
+                        and journal.source_id == posted.id == recognition.run_id
+                        and posted.approved_by == journal.approved_by == recognition.confirmed_by == receipt.FINANCE_CHECKER
+                        and posted.prepared_by == journal.prepared_by == receipt.FINANCE_OPERATOR
+                        and posted.currency == journal.currency == recognition.currency == "TWD"
+                        and posted.recognition_policy_version == recognition.policy_version
+                        and posted.recognized_untaxed_total == recognition.untaxed_amount, "unlinked revenue posting")
+        self.originals = dict(
+            rows=[row.to_api([]) for _, row in sorted(self.before.revenue_runs.items())],
+            cutoff=wire_time(posted.cutoff_at), schedule=recognition.schedule_id,
+            recognition=recognition.id, journal=journal.id,
+            lines=[[line.account_code, str(line.debit), str(line.credit)] for line in journal.lines])
+
+    def facts(self, state, commissions):
+        return dict(runs=len(state.revenue_runs), recognitions=len(state.revenue_recognitions),
+                    journals=len(state.journals), payments=len(state.payments), refunds=len(state.refunds),
+                    commands=len(state.idempotency), outbox=len(state.outbox),
+                    payables=len(commissions.entries), adjustments=len(commissions.adjustments),
+                    payout_batches=len(commissions.payout_batches), payout_lines=len(commissions.payout_lines),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()),
+                    platform_audits=len(self.store.audits()))
+
+    def evidence(self, binding):
+        after, commissions = self.repository.snapshot(), self.commissions.snapshot()
+        offset = len(self.before.audit_events)
+        return dict(binding=binding, http=self.http, writes=self.writes, denials=self.denials, **self.originals,
+                    before=self.counts, after=self.facts(after, commissions),
+                    unchanged=replace(after, audit_events=after.audit_events[:offset]) == self.before
+                    and commissions == self.prior,
+                    audits=[dict(id=a.id, at=a.occurred_at.isoformat(), actor=a.actor_id, tenant=a.tenant_id,
+                                 action=a.action, subject=a.aggregate_id, result=a.outcome)
+                            for a in after.audit_events[offset:]])
+
+
 class AmlWorld(ReadOnlyWorld):
     """Use the native M04 composition and start observation only after drafting."""
 
@@ -1303,7 +1396,7 @@ def build_worlds(directory):
     names = {probe.command for probe in receipt.PROBES.values()
              if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
     for name, factory in (("research", ResearchWorld), ("aml", AmlWorld), ("profile", ProfileWorld),
-                          ("compliance", ComplianceWorld)):
+                          ("compliance", ComplianceWorld), ("revenue", RevenueWorld)):
         if name in names:
             receipt.require(names == {name}, f"{name} requires an isolated fixture")
             isolated = factory(directory)

@@ -18,7 +18,8 @@ def test_real_selection():
 
 @pytest.mark.parametrize("screen,owner,command,unmapped", [
     ("S21.2", "UX5-OPS", "recovery", ["UC-21-C", "UC-21-F", "UC-21-G", "S21.3", "E2E-07"]),
-    ("S15.1", "UX5-LEDGER", "reconciliation", ["UC-15-A", "S15.2", "S15.3", "E2E-03"]),
+    ("S15.1", "UX5-LEDGER", "reconciliation", ["UC-15-A", "S15.3", "E2E-03"]),
+    ("S15.2", "UX5-LEDGER", "revenue", ["UC-15-B", "UC-15-F", "S15.3", "E2E-03"]),
     ("S16.2", "UX5-REFUND", "refund", ["UC-16-C", "S16.1", "S16.3", "E2E-05", "E2E-07"]),
     ("S00.2", "UX5-PROFILE", "profile", ["UC-01-A", "S01.1", "S01.2"]),
     ("S18.3", "UX5-COMPLIANCE", "compliance", ["UC-18-C", "S18.1", "S18.2"]),

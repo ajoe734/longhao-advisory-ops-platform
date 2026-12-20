@@ -36,9 +36,14 @@ def test_one_candidate_job_without_path_routing():
         assert commands.count(entry) == 1
     assert all("continue-on-error" not in s for s in JOB["steps"])
     assert "if" not in STEPS["pair"]
-    # S00.1 and S21.2 use the hosted pair entry. S00.2, S07.1, S15.1, S17.3 and S18.3 use the authorized browser CLI.
-    # CI runs their offline tests with the rest of the suite.
-    assert receipt.PROBES.keys() - set(BROWSER_STEPS.values()) == {receipt.SCREEN, "S00.2", "S07.1", "S15.1", "S17.3", "S18.3", "S21.2"}
+    # The hosted pair is separate from individual Chrome steps. These six have
+    # offline CI coverage and require the authorized CLI for browser evidence.
+    pair = {receipt.SCREEN, "S21.2"}
+    authorized = {"S00.2", "S07.1", "S15.1", "S15.2", "S17.3", "S18.3"}
+    assert receipt.PROBES.keys() - set(BROWSER_STEPS.values()) == pair | authorized
+    assert f"pytest -q {SUITE} " in STEPS["offline"]["run"]
+    for screen in authorized:
+        assert (receipt.HERE / f"test_{receipt.PROBES[screen].command}.py").is_file()
     for script in ("run.py", "receipt.py"):
         assert commands.count(f"{SUITE}/{script}") == len(BROWSER_STEPS)
     for name, screen in BROWSER_STEPS.items():
