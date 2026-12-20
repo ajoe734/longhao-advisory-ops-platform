@@ -308,6 +308,14 @@ def test_all_selected_share_member_fixture(tmp_path, monkeypatch):
         assert failed_row["test_id"] == f"{name}.mjs::{name}" and failed_row["evidence"]
         assert validate(tmp_path, context, rows, selected, failure)["exit_code"] == 1
         write_json(path, traces[name])
+    # Even a self-consistent S21.2 trace must refer to S16.2's original payment.
+    recovery_path = tmp_path / "effects-recovery-world.json"
+    recovery = json.loads(recovery_path.read_bytes())
+    recovery["impact"]["source"]["invoice"]["invoice_number"] = "other"
+    write_json(recovery_path, recovery)
+    with pytest.raises(ValueError, match="different refund and recovery originals"):
+        receipt.report(tmp_path, context, rows, selected, codes)
+    write_json(recovery_path, originals["recovery"])
     for command in codes:
         incomplete = dict(codes)
         del incomplete[command]

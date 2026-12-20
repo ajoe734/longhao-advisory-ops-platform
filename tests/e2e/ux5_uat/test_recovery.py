@@ -271,6 +271,7 @@ def test_reject_changed_authority(tmp_path, observations, field, value):
     ("detail", "http.method", "POST"), ("detail", "http.etag", '"6"'),
     ("detail", "http.body.version", True), ("detail", "http.body.related_id", receipt.TENANT),
     ("detail", "http.body.timeline", [{"action": "query_original"}]), ("detail", "keys", []),
+    ("detail", "view.last_receipt", receipt.TENANT),
     ("detail", "view.actions", ["重送"]), ("detail", "http.body.last_receipt.ref", receipt.TENANT),
     ("detail", "http.body.lookup_key_sha256", "0" * 64), ("detail", "http.body.wait_seconds", -1),
     ("return", "view.focus", "recovery-queue"), ("return", "keys", []), ("refresh", "keys", ["Enter"]),

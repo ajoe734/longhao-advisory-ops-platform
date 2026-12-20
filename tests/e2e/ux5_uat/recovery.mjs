@@ -51,7 +51,10 @@ async function effects(admin, tenant) {
 }
 
 const base = "/api/v1/operations/recovery";
-const requestPath = url => new URL(url).pathname + new URL(url).search;
+function requestPath(url) {
+  const { pathname, search } = new URL(url);
+  return pathname + search;
+}
 
 async function screenshot(page, check, phase, target) {
   if (target) {
@@ -79,9 +82,10 @@ export function readRecovery(root, { phase, original }) {
   const visible = all("th, td, h2, h3, dt, dd, button, [role=alert], [role=status]").every(node =>
     node.checkVisibility ? node.checkVisibility({ visibilityProperty: true, opacityProperty: true }) :
       !node.closest("[hidden]"));
-  const stale = denied && (all("dl, table, .recovery-detail, .recovery-actions, code, a").length > 0 ||
+  const screen = root.closest(".screen");
+  const stale = denied && (screen.querySelector("dl, table, .recovery-detail, .recovery-actions, code, a") !== null ||
     [original.id, original.related_id, original.correlation_id, original.last_receipt.ref, original.provider,
-      original.lookup_key_sha256, original.domain_state].some(value => root.outerHTML.includes(value)));
+      original.lookup_key_sha256, original.domain_state].some(value => screen.outerHTML.includes(value)));
   return {
     title: text(root.querySelector("h2")), queue: text(root.querySelector("#recovery-queue")),
     filters: [...all(".recovery-filters select"), ...all(".recovery-filters input")].map(node => node.value),
@@ -93,6 +97,7 @@ export function readRecovery(root, { phase, original }) {
     messages: all("[role=alert], [role=status]").map(text),
     detail: all(".recovery-detail h3, .recovery-detail > p").map(text),
     facts: facts.filter((_, i) => i !== 6 && i !== 7),
+    last_receipt: facts[7]?.startsWith("原模組處理紀錄 · success · ") ? facts[7].split(" · ").at(-1) : null,
     links: all("a").map(node => node.getAttribute("href")),
     actions: all(".recovery-detail :is(button, [role=button], select, input)").map(text),
     focus: ["detail", "return", "reopen", "reselect"].includes(phase) ? active.id : null,
@@ -140,6 +145,7 @@ export function assertRecovery(step, original) {
     assert.equal(view.focus, "recovery-detail");
     assert.equal(view.facts[0], row.id);
     assert.equal(view.facts[5], row.correlation_id);
+    assert.equal(view.last_receipt, row.last_receipt.ref);
     assert.deepEqual(view.actions, ["返回佇列", "查詢原始結果"]);
   }
 }

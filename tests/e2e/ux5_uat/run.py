@@ -748,8 +748,11 @@ class RecoveryWorld(FinanceWorld):
             receipt.require(adapter.is_fake and getattr(self.world.service(module, "service"), port) is adapter,
                             "expected shared synthetic provider")
             for method in methods:
-                counter = Mock(wraps=getattr(adapter, method))
-                setattr(adapter, method, counter)
+                # S15.1 may already be observing refund queries. Preserve its counter.
+                counter = getattr(adapter, method)
+                if not isinstance(counter, Mock):
+                    counter = Mock(wraps=counter)
+                    setattr(adapter, method, counter)
                 self.calls[f"{module}_{method}"] = counter
         super().begin()
         self.snapshots, self.initial = self.effects()

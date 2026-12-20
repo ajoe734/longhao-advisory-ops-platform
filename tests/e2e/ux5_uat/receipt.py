@@ -1785,9 +1785,11 @@ def recovery_steps(row):
     unknown = kind + "&state=unknown"
     filtered = unknown + "&q=" + row["correlation_id"]
     detail = RECOVERY_BASE + "/" + row["id"] + "?kind=refund"
-    return dict(queue=RECOVERY_BASE, kind=kind, empty=kind + "&state=failed", unknown=unknown,
-                filter=filtered, detail=detail, **{"return": None}, refresh=filtered, reopen=detail,
-                reload=RECOVERY_BASE, reselect=detail, denied=RECOVERY_BASE, denied_detail=detail)
+    return {
+        "queue": RECOVERY_BASE, "kind": kind, "empty": kind + "&state=failed", "unknown": unknown,
+        "filter": filtered, "detail": detail, "return": None, "refresh": filtered, "reopen": detail,
+        "reload": RECOVERY_BASE, "reselect": detail, "denied": RECOVERY_BASE, "denied_detail": detail,
+    }
 
 
 def recovery_view(phase, row):
@@ -1808,6 +1810,7 @@ def recovery_view(phase, row):
         detail=["異常詳情與安全恢復", "退款 · 結果未知 · 原業務狀態 " + row["domain_state"]] if detail else [],
         facts=[row["id"], row["related_id"] + "（開啟業務模組）", row["provider"], "未取得",
                row["lookup_key_sha256"], row["correlation_id"], "尚未查原筆", "待業務人員接手"] if detail else [],
+        last_receipt=row["last_receipt"]["ref"] if detail else None,
         links=["#/finance/refunds/" + row["id"]] if detail else [],
         actions=["返回佇列", "查詢原始結果"] if detail else [],
         focus="recovery-detail" if detail else identifier if phase == "return" else None,
@@ -1845,6 +1848,9 @@ def recovery_evidence(folder, context, trace, code, evidence):
     world = finance_world(folder, context, evidence, PROBES["S21.2"].evidence_stem)
     seen, denied = set(), []
     row = recovery_original(world, seen)
+    if "S16.2" in context["selected"]:
+        refund = decode(artifact(folder, "refund-world.json"))
+        require(same(world["impact"], refund["impact"]), "different refund and recovery originals")
     failure = screen_evidence(folder, trace, code, evidence, "work-recovery", RECOVERY_IMAGES, ("read_requests",))
     if failure:
         return failure
