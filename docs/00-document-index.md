@@ -6,6 +6,8 @@
 
 - **[2026-12-15 UX v5 開發評估與可執行工作包](../project/reviews/2026-12-15-ux5/README.md)**：從PR123原稿核對現有程式與PR，24項任務／117個工作項、89流程／199例外／60畫面完整驗收；含Supervisor原生接回參數與7條E2E計畫。
 
+- **[2026-12-20 最新進度、方向驗證與修正交接](../project/reviews/2026-12-20-ux5/README.md)**：固定dev `8a085dbd`，更新24任務／18缺口；逐項原卡W修正、正常/例外/退回/恢復及同版E2E，保留14模組完整範圍。
+
 ## 如何交給HerdR
 
 讀[根AGENTS](../AGENTS.md)、[平行開發計畫](../agents/PARALLEL_DEVELOPMENT.md)、[HerdR手冊](../agents/HERDR_RUNBOOK.md)，再將[協調者提示詞](../agents/COORDINATOR_PROMPT.md)交給協調agent。十四工作流清單在[module-manifest](../project/module-manifest.json)，每個模組有獨立規格、任務包與Issue。

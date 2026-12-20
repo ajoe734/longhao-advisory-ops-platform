@@ -3353,5 +3353,14 @@
     "registry_role": "versioned_definitions_not_live_task_board",
     "runtime_import_status": "NOT_IMPORTED",
     "shared_scope_rule": "write_scopes is allowed scope, not exclusive ownership; packet owned/shared slices require steward coordination"
+  },
+  "latest_progress_review": {
+    "version": "2026-12-20.1",
+    "review_ref": "project/reviews/2026-12-20-ux5/README.md",
+    "correction_plan_ref": "project/reviews/2026-12-20-ux5/correction-plan.json",
+    "handoff_ref": "project/reviews/2026-12-20-ux5/supervisor-handoff.md",
+    "code_baseline_sha": "8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036",
+    "runtime_state": "NOT_OBSERVED",
+    "role": "versioned_assessment_and_planning_references_not_live_task_board"
   }
 }
