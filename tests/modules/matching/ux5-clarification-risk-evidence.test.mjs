@@ -1,0 +1,166 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+// Exercise the real App, identity selection, UI-08 route and command handling.
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const require = createRequire(new URL("package.json", admin));
+const { JSDOM } = require("jsdom");
+const { build } = require("vite");
+const [bundle] = await build({
+  root: fileURLToPath(admin), logLevel: "error",
+  define: { "process.env.NODE_ENV": JSON.stringify("production") },
+  build: { write: false, sourcemap: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "Admin" } },
+});
+const script = bundle.output.find(item => item.type === "chunk").code;
+const customer = "00000000-0000-0000-0000-00000000000a";
+const other = "00000000-0000-0000-0000-00000000000b";
+const path = id => `/api/v1/customers/${id}/portfolio-matching`;
+const candidate = {
+  portfolio_ref: "synthetic-a", listing_version: 17, name: "合成模型甲", market: "TW", risk_level: "high",
+  risk_as_of: "2026-11-29T04:32:00Z", description_version: "desc-9", description: "合成說明",
+  state: "needs_review", reason: "risk_snapshot_unavailable", offer: null,
+};
+const view = {
+  version: 11, evaluation_version: 4, evaluated_at: "2026-12-12T02:20:00Z",
+  state: "needs_review", reason: "clarification_required", stale: false, clarification_requested: false,
+  rule_version: "rule-8", profile_version: "profile-6", assessment_ref: "00000000-0000-0000-0000-00000000001a",
+  cohort: null, declined: false, handoff_id: null, history: [],
+  candidates: [candidate, { ...candidate, portfolio_ref: "synthetic-b", listing_version: 23, name: "合成模型乙",
+    risk_as_of: "2026-12-10T03:18:00Z", state: "excluded", reason: "market_restricted" }],
+};
+
+async function until(check) {
+  for (let i = 0; i < 200; i++) {
+    if (check()) return;
+    await delay(10);
+  }
+  assert.fail(String(check));
+}
+
+const button = (root, label) => [...root.querySelectorAll("button")].find(node =>
+  typeof label === "string" ? node.textContent === label : label.test(node.textContent));
+
+async function mount(t, respond = () => Response.json(view)) {
+  const { window } = new JSDOM('<div id="root"></div>', {
+    url: "https://example.invalid/admin/?as=reviewer#/suitability/assessments/synthetic-id",
+    runScripts: "outside-only", pretendToBeVisual: true,
+  });
+  t.after(() => window.close());
+  const { document } = window;
+  // JSDOM has no dialog top layer. Supply only the missing open/close primitives.
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () {
+    this.open = false;
+    this.dispatchEvent(new window.Event("close"));
+  };
+  const actor = { key: "reviewer", roles: ["suitability_reviewer"], label: "合成人員", actor_type: "human",
+    actor_id: "reviewer", group: "合成", authorization: "synthetic-reviewer" };
+  const requests = [];
+  window.fetch = async (url, init) => {
+    if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M03", status: "loaded" }] });
+    if (url === "/internal/platform/dev-identities") return Response.json({ items: [
+      actor, { ...actor, key: "second", actor_id: "second", authorization: "synthetic-second" },
+      { ...actor, key: "sales", actor_id: "sales", roles: ["sales"] },
+    ] });
+    const request = { url, method: init.method ?? "GET", headers: init.headers, body: init.body, signal: init.signal };
+    requests.push(request);
+    return respond(request);
+  };
+  window.eval(script);
+  const panel = () => document.querySelector('[aria-labelledby="matching-title"]');
+  await until(panel);
+  const lookup = (id = customer) => {
+    const input = panel().querySelector("input");
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set.call(input, id);
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+    button(panel(), "查詢").click();
+  };
+  const dialog = () => document.querySelector("dialog[open]");
+  const open = async () => {
+    const trigger = button(panel(), /^檢視(需釐清事項|評估依據)$/);
+    assert.ok(trigger, "UI-08 must expose the clarification drawer on the authorized matching result");
+    trigger.focus();
+    trigger.click();
+    await until(dialog);
+    return dialog();
+  };
+  lookup();
+  await until(() => button(panel(), "重新整理"));
+  return { window, document, requests, panel, lookup, dialog, open };
+}
+async function dismiss(ui) {
+  button(ui.dialog(), "關閉").click();
+  await until(() => !ui.document.querySelector("dialog"));
+}
+
+const eligible = { ...candidate, market: "US", risk_level: "moderate", portfolio_ref: "synthetic-c",
+  name: "合成模型丙", listing_version: 31, description_version: "desc-10", risk_as_of: "2026-12-11T16:03:00Z",
+  state: "eligible", reason: "meets_versioned_rules", offer: { offer_version: "fixed-15", service_name: "合成方案",
+    term_months: 12, amount: "100.00", currency: "TWD", billing_interval: "year" } };
+const current = { ...view, state: "eligible", reason: "eligible_listings",
+  candidates: [eligible, candidate, { ...view.candidates[1], market: "JP", risk_level: "very_high" }] };
+const rows = root => [...root.querySelectorAll("tbody tr")].map(row => row.textContent);
+
+test("UI-08 pairs each eligible, review and excluded reason with its own market, risk, time and versions", async t => {
+  const ui = await mount(t, () => Response.json(current));
+  const drawer = await ui.open();
+  const evidence = rows(drawer);
+  assert.equal(evidence.length, 3);
+  assert.match(evidence[0], /synthetic-c.*上架版 31.*說明版 desc-10.*方案版 fixed-15.*US／中.*2026\/12\/12.*00:03:00.*臺北時間.*符合資格.*符合該次評估規則/);
+  assert.match(evidence[1], /synthetic-a.*上架版 17.*說明版 desc-9.*TW／高.*12:32:00.*需釐清.*風險資料不足或已到期/);
+  assert.match(evidence[2], /synthetic-b.*上架版 23.*JP／很高.*11:18:00.*已排除.*市場受限制/);
+  assert.deepEqual(rows(ui.panel()).map((text, i) => text.includes(["US／中", "TW／高", "JP／很高"][i])), [true, true, true]);
+  await dismiss(ui);
+  assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", path(customer)]]);
+});
+
+test("history uses only the selected snapshot even for the same portfolio", async t => {
+  const run = { evaluation_version: 1, rule_version: "old-rule", evaluated_at: "2026-10-01T01:00:00Z", state: "no_match" };
+  const old = { ...view, ...run, profile_version: "old-profile", reason: "no_eligible_listing",
+    candidates: [{ ...candidate, market: "HK", risk_level: "low", risk_as_of: "2026-09-30T05:43:00Z",
+      listing_version: 2, description_version: "old-desc", state: "excluded", reason: "risk_outside_profile" }] };
+  const ui = await mount(t, ({ url }) => Response.json({ ...(url === path(customer) ? current : old), history: [run] }));
+  assert.match((await ui.open()).textContent, /TW／高/);
+  await dismiss(ui);
+  button(ui.panel(), /^第 1 次/).click();
+  await until(() => ui.panel().textContent.includes("歷史評估"));
+  const drawer = await ui.open();
+  assert.match(drawer.textContent, /歷史評估.*old-profile.*old-rule.*synthetic-a.*上架版 2 .*old-desc.*HK／低.*2026\/9\/30.*13:43:00.*已排除.*超出有效風險範圍/);
+  assert.doesNotMatch(drawer.textContent, /目前匹配資料版本|profile-6|rule-8|TW／高|desc-9|fixed-15|2026\/11/);
+  await dismiss(ui);
+  assert.deepEqual(ui.requests.map(r => r.url), [path(customer), path(customer) + "?evaluation_version=1"]);
+});
+
+test("unknown codes and incomplete evidence cannot substantiate an eligible result", async t => {
+  const candidates = [{risk_level: "future"}, {risk_level: "constructor"}, {risk_level: ""}, {market: " "},
+    {risk_as_of: "invalid"}, {description_version: ""}, {reason: ""}, {offer: null}]
+    .map((fields, i) => ({ ...eligible, ...fields, portfolio_ref: "missing-" + i }));
+  const ui = await mount(t, () => Response.json({ ...current, candidates }));
+  const drawer = await ui.open();
+  for (const root of [ui.panel(), drawer]) {
+    assert.doesNotMatch(root.textContent, /符合資格|符合該次評估規則|已核定/);
+    const evidence = rows(root);
+    assert.equal(evidence.length, candidates.length);
+    assert.match(evidence[0], /未知（future）/);
+    assert.match(evidence[1], /未知（constructor）/);
+    for (const text of evidence) assert.match(text, /依據不足/);
+  }
+  assert.match(rows(drawer)[4], /尚未取得/);
+});
+
+test("switching customers replaces risk facts without another fetch on open or close", async t => {
+  const ui = await mount(t, ({ url }) => Response.json(url === path(customer) ? current :
+    { ...view, candidates: [{ ...candidate, market: "KR", risk_level: "low", risk_as_of: "2026-12-01T01:05:00Z" }] }));
+  assert.match((await ui.open()).textContent, /TW／高/);
+  await dismiss(ui);
+  ui.lookup(other);
+  await until(() => ui.panel().textContent.includes("KR／低"));
+  const drawer = await ui.open();
+  assert.match(drawer.textContent, new RegExp(other + ".*synthetic-a.*KR／低.*09:05:00"));
+  assert.doesNotMatch(drawer.textContent, /TW／高|US／中|JP／很高|12:32:00|fixed-15/);
+  await dismiss(ui);
+  assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [["GET", path(customer)], ["GET", path(other)]]);
+});
