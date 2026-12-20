@@ -241,6 +241,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   let pageCount = 0n;
   let pageTotal = 0n;
   const byChain = new Map<string, bigint>();
+  const countsByChain = new Map<string, bigint>();
   for (const record of page.records) {
     if (record.state !== "observed") continue;
     const count = customerCount(record.denominator);
@@ -253,10 +254,16 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     if (record.group) {
       // Group and unique statement amounts remain evidence even with an incomplete ledger.
       const total = (byChain.get(record.group) ?? 0n) + numerator;
+      // Zero-cost rows still consume the same group's customer count.
+      const counted = count === null ? null : (countsByChain.get(record.group) ?? 0n) + count;
+      if (counted !== null) countsByChain.set(record.group, counted);
       for (const group of complete) {
         if (group.key !== record.group) continue;
         const customers = customerCount(group.denominator);
-        if (group.observations === 1 && customers !== null && count !== null && customers !== count) return true;
+        if (customers !== null && counted !== null) {
+          if (counted > customers) return true;
+          if (group.observations === 1 && customers !== count) return true;
+        }
         if (!isAmount(group.numerator)) continue;
         const limit = costCents(group.numerator);
         if (limit === null || numerator !== limit || total > limit) return true;
