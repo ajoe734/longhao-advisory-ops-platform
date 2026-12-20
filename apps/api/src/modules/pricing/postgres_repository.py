@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from hashlib import sha256
 import re
@@ -41,7 +41,8 @@ class PostgresQuoteRepository:
 
     @contextmanager
     def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool) -> Iterator[_Transaction]:
-        with psycopg.connect(self._dsn, connect_timeout=5) as db:
+        # Close even when COMMIT raises, before write() retries or reports failure.
+        with closing(psycopg.connect(self._dsn, connect_timeout=5)) as db, db.transaction():
             if write:
                 db.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
             else:

@@ -45,7 +45,12 @@ class SyntheticChain:
     """Only the missing platform lock/tip port is synthetic. No audit read grant."""
     tip = None
 
+    def __init__(self):
+        # Keep the actual connections alive so garbage collection cannot hide a leak.
+        self.connections = []
+
     def lock_prior_hash(self, db, tenant_id):
+        self.connections.append(db)
         assert db.execute("SELECT core.current_tenant_id(),current_user").fetchone() == (tenant_id, "longhao_m02")
         assert not db.execute("SELECT has_table_privilege('core.audit_event','SELECT')").fetchone()[0]
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 2))", (str(tenant_id),))
@@ -450,6 +455,7 @@ def test_fault_rolls_back_every_step_and_commit(pg, service, sources, approved, 
     with pytest.raises(PlatformError) as error:
         service.execute(cmd, actor)
     assert error.value.status == 503 and error.value.__context__.diag.message_primary == "pricing fault"
+    assert all(db.closed for db in pg.chain.connections)
     assert counts(pg) == (1, 2, 1, 2, 2, 2)
     restarted = commands(pg, sources)
     assert restarted.get(SALES, QUOTE) == approved
@@ -472,12 +478,14 @@ def test_serialization_retry_rechecks_permission_and_is_bounded(pg, service, sou
     scope = sources.scope
 
     def track(*args):
+        assert all(db.closed for db in pg.chain.connections)
         attempts.append(args)
         return scope(*args)
 
     sources.scope = track
     denied(503, service.execute, CREATE_PG, SALES)
-    assert len(attempts) == 3
+    assert len(attempts) == len(pg.chain.connections) == 3
+    assert all(db.closed for db in pg.chain.connections)
 
     def revoke(*args):
         binding = scope(*args)
@@ -486,4 +494,5 @@ def test_serialization_retry_rechecks_permission_and_is_bounded(pg, service, sou
 
     sources.scope = revoke
     denied(404, service.execute, CREATE_PG, SALES)
+    assert len(pg.chain.connections) == 4 and pg.chain.connections[-1].closed
     assert counts(pg) == (0, 0, 0, 0, 0, 0)
