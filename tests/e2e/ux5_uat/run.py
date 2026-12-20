@@ -664,18 +664,16 @@ class FinanceWorld:
                     audits=[self.audit(event) for event in after.audit_events[offset:]])
 
 
-class RefundWorld(FinanceWorld):
+class UnknownRefund(FinanceWorld):
     """Create one timed-out M14 refund. Observe the original, never execute from the UI."""
 
-    prefix = "/api/v1/finance/refunds"
-
-    def __init__(self, app, summary, directory):
+    def __init__(self, app, summary):
         from fastapi.testclient import TestClient
         from longhao_platform.synthetic_seed import Seeder
         from qa.test_ux_v4_finance import approve_and_send, refund_body
 
         super().__init__(app)
-        runtime, world = self.state.runtime, self.world
+        world = self.world
         receipt.require(not self.provider.submit_calls, "unexpected prior refund")
         entry, = (row for row in summary["customers"] if row["member"] == "member-a")
         self.payment_id = entry["payment_id"]
@@ -691,12 +689,6 @@ class RefundWorld(FinanceWorld):
                             and row.provider_idempotency_key == self.key and self.provider.submit_calls == [self.key]
                             and original.etag == f'"{row.version}"' and self.impact["refund"] == row.to_api([])
                             and self.impact["source"] == payment, "wrong original refund or submission")
-            self.denials = self.check_access(client, runtime, "/api/v1" + path, (
-                ("sales", "/impact"), ("other-finance", ""), ("other-finance", "/impact"),
-            ))
-        subject = dict(id=row.id, original_payment_id=row.original_payment_id, version=row.version)
-        (directory / "refund-subject.json").write_text(json.dumps(subject), encoding="utf-8")
-        self.startup = f"{self.prefix}/{self.identifier}/impact"
         self.originals = dict(impact=self.impact)
 
     def facts(self, state):
@@ -706,6 +698,99 @@ class RefundWorld(FinanceWorld):
                     key_sha256=receipt.digest(row.provider_idempotency_key.encode()),
                     submit_calls=calls.count(self.key), total_submit_calls=len(calls), commands=len(state.idempotency),
                     refunds=len(state.refunds), journals=len(state.journals), outbox=len(state.outbox))
+
+
+class RefundWorld(UnknownRefund):
+    prefix = "/api/v1/finance/refunds"
+
+    def __init__(self, app, summary, directory):
+        from fastapi.testclient import TestClient
+
+        super().__init__(app, summary)
+        with TestClient(app) as client:
+            self.denials = self.check_access(client, self.state.runtime, self.prefix + "/" + self.identifier, (
+                ("sales", "/impact"), ("other-finance", ""), ("other-finance", "/impact"),
+            ))
+        subject = dict(id=self.identifier, original_payment_id=self.payment_id, version=self.impact["refund"]["version"])
+        (directory / "refund-subject.json").write_text(json.dumps(subject), encoding="utf-8")
+        self.startup = f"{self.prefix}/{self.identifier}/impact"
+
+
+class RecoveryWorld(FinanceWorld):
+    """Observe the registered recovery router and its actual M07/M09/M14 sources."""
+
+    prefix = startup = "/api/v1/operations/recovery"
+
+    def __init__(self, app, refund):
+        super().__init__(app)
+        runtime = self.state.runtime
+        receipt.require(runtime._recovery_workbench.sources.world is self.world is refund.world,
+                        "recovery must use the seeded workbench")
+        self.store = runtime.store
+        self.refund = refund
+        self.identifier = refund.identifier
+        self.denials = []  # Both refusals are measured during the interaction.
+        self.originals = dict(refund.originals, denied_reads=self.denied_reads)
+
+    def begin(self):
+        from unittest.mock import Mock
+        from modules.report_signature.domain import wire_time
+
+        # Last read-only probe on the shared workbench. Count even a provider
+        # invocation that creates no domain row (including an attempted retry).
+        self.calls = {}
+        for module, port, methods in (
+            ("M07", "signature_provider", ("create_session", "lookup")),
+            ("M09", "channel_send", ("send", "lookup")),
+            ("M14", "refund_provider", ("query",)),
+        ):
+            adapter = self.world.service(module, port)
+            receipt.require(adapter.is_fake and getattr(self.world.service(module, "service"), port) is adapter,
+                            "expected shared synthetic provider")
+            for method in methods:
+                # S15.1 may already be observing refund queries. Preserve its counter.
+                counter = getattr(adapter, method)
+                if not isinstance(counter, Mock):
+                    counter = Mock(wraps=counter)
+                    setattr(adapter, method, counter)
+                self.calls[f"{module}_{method}"] = counter
+        super().begin()
+        self.snapshots, self.initial = self.effects()
+        state = self.before
+        self.originals.update(
+            provider=state.payments[receipt.TENANT, self.refund.payment_id].provider,
+            attempts=[dict(id=a.id, correlation=a.correlation_id, outcome=a.outcome, at=wire_time(a.occurred_at))
+                      for a in state.audit_events if a.tenant_id == receipt.TENANT
+                      and a.aggregate_id == self.identifier and a.action == "m14.execute_refund"],
+        )
+
+    def facts(self, state):
+        return self.refund.facts(state)
+
+    def effects(self):
+        from modules.recovery.service import RECOVERY_AGGREGATE, RECOVERY_COMMAND
+
+        store = self.store
+        signing, delivery = (self.world.modules[m].repository.snapshot() for m in ("M07", "M09"))
+        effects = dict(
+            calls={key: counter.call_count for key, counter in self.calls.items()},
+            signature_requests=len(signing.signature_requests), signatures=len(signing.signatures),
+            deliveries=len(delivery.deliveries), delivery_attempts=len(delivery.attempts),
+            platform_commands=len(store._receipts), platform_outbox=len(store.outbox()),
+            platform_audits=len(store.audits()),
+            recovery_commands=sum(key[2] == RECOVERY_COMMAND for key in store._receipts),
+            recovery_events=sum(e.event_type == "operations.recovery_recorded" for e in store.outbox()),
+            recovery_cases=sum(key[1] == RECOVERY_AGGREGATE for key in store._aggregates),
+        )
+        return (signing, delivery), effects
+
+    def evidence(self, binding):
+        result = super().evidence(binding)
+        if self.before is not None:
+            states, final = self.effects()
+            result.update(effects_before=self.initial, effects_after=final,
+                          unchanged=result["unchanged"] and states == self.snapshots)
+        return result
 
 
 class ReconciliationWorld(FinanceWorld):
@@ -834,7 +919,7 @@ class DeliveryWorld:
 
         if scope["type"] == "http":
             if scope["path"].startswith(("/api/v1/publications", "/api/v1/deliveries")):
-                # S08.1 runs last. Earlier --all probes may legitimately write.
+                # Earlier --all probes may legitimately write. Subsequent probes only read.
                 if self.before is None:
                     self.before, self.counts = self.snapshot()
                 if scope["method"] == "GET":
@@ -1012,7 +1097,7 @@ def build_worlds(directory):
             repository = catalog.CatalogRepository()
             setup.enter_context(patch.object(catalog, "CatalogRepository", lambda: repository))
         finance = names & {"refund", "reconciliation"}
-        if finance or names & {"matching", "member", "service", "delivery"}:
+        if finance or names & {"matching", "member", "service", "delivery", "recovery"}:
             app, summary = seeded_workbench(matching="matching" in names, member="member" in names,
                                            delivery="delivery" in names, finance=bool(finance))
         else:
@@ -1030,6 +1115,9 @@ def build_worlds(directory):
         worlds["service"] = ServiceWorld(app, summary)
     if "refund" in names:
         worlds["refund"] = RefundWorld(app, summary, directory)
+    if "recovery" in names:
+        refund = worlds.get("refund") or UnknownRefund(app, summary)
+        worlds["recovery"] = RecoveryWorld(app, refund)
     if "reconciliation" in names:
         worlds["reconciliation"] = ReconciliationWorld(app, summary, worlds.get("refund"))
     if "matching" in names:
@@ -1040,7 +1128,7 @@ def build_worlds(directory):
     if "people" in names:
         worlds["people"] = PeopleWorld(app)
     # Wrap only after all setup commands have finished in the shared workbench.
-    for name in ("service", "people", "refund", "reconciliation", "delivery"):
+    for name in ("service", "people", "refund", "reconciliation", "delivery", "recovery"):
         if name in worlds:
             worlds[name].app = app
             app = worlds[name]
@@ -1146,7 +1234,7 @@ def fixture_groups(selected):
 
 
 def capture_fixture(repo, folder, context, commands, env, active):
-    worlds = [probe.command for probe in active if probe.world]
+    worlds = {probe.command: probe.evidence_stem for probe in active if probe.world}
     for name in worlds:
         (repo / f"{name}-binding.json").write_text(json.dumps(context), encoding="utf-8")
     try:
@@ -1164,7 +1252,7 @@ def capture_fixture(repo, folder, context, commands, env, active):
             (repo / f"{name}-binding.json").unlink()
             path = repo / f"{name}-world.json"
             if path.is_file():
-                shutil.copyfile(path, folder / path.name)
+                shutil.copyfile(path, folder / f"{worlds[name]}-world.json")
 
 
 def collect(folder, context, rows, selected):

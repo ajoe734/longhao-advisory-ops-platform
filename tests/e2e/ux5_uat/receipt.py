@@ -145,6 +145,11 @@ class Probe(NamedTuple):
     same_revision: bool = False
     world: bool = False
     fixture: str = "workbench"
+    json_prefix: str = ""
+
+    @property
+    def evidence_stem(self):
+        return self.json_prefix + self.command
 
     @property
     def command(self):
@@ -199,7 +204,7 @@ def screenshot(folder, image, width):
 
 
 def browser_evidence(folder, context, probe, code):
-    name = f"{probe.command}.json"
+    name = f"{probe.evidence_stem}.json"
     raw = artifact(folder, name)
     trace = decode(raw)
     evidence = {name: digest(raw)}
@@ -1738,6 +1743,159 @@ def reconciliation_evidence(folder, context, trace, code, evidence):
     return ", ".join(failures) or None
 
 
+RECOVERY_BASE = "/api/v1/operations/recovery"
+RECOVERY_IMAGES = {"queue", "empty", "detail", "return", "refresh", "denied"}
+RECOVERY_DETAIL = {"detail", "reopen", "reselect"}
+RECOVERY_DENIED = {"denied", "denied_detail"}
+
+
+def recovery_original(world, seen):
+    """Rebuild the projection from M14 and the untouched investigation, not the browser."""
+    refund = refund_originals(world)["refund"]
+    before = world["effects_before"]
+    positive = ("signature_requests", "signatures", "deliveries", "delivery_attempts")
+    counts = {k: before[k] for k in (*positive, "platform_commands", "platform_audits", "platform_outbox")}
+    expected = dict(counts, recovery_commands=0, recovery_cases=0, recovery_events=0,
+                    calls=dict(M07_create_session=0, M07_lookup=0, M09_send=0, M09_lookup=0, M14_query=0))
+    require(all(type(v) is int and v >= int(k in positive) for k, v in counts.items())
+            and same(before, expected) and same(world["effects_after"], expected)
+            and world["audits"] == world["denials"] == [] and world["http"],
+            "recovery command, provider call or missing observations")
+    require(world["provider"] == "synthetic_payment_provider" and len(world["attempts"]) == 2,
+            "missing original payment or refund attempts")
+    seen.update((refund["id"], refund["original_payment_id"]))
+    first, last = world["attempts"]
+    for attempt in (first, last):
+        finance_reference(seen, attempt["id"])
+        finance_reference(seen, attempt["correlation"])
+        require(attempt["outcome"] == "success", "invalid execution audit")
+    require(datetime.fromisoformat(refund["created_at"]) <= datetime.fromisoformat(first["at"])
+            <= datetime.fromisoformat(refund["updated_at"]) <= datetime.fromisoformat(last["at"]),
+            "wrong recovery chronology")
+    return dict(kind="refund", id=refund["id"], related_id=refund["original_payment_id"],
+                domain_state=refund["state"], state="unknown", version=1, provider=world["provider"],
+                provider_ref=None, lookup_key_sha256=world["before"]["key_sha256"],
+                correlation_id=first["correlation"], started_at=first["at"],
+                last_receipt=dict(kind="attempt", ref=last["id"], state=last["outcome"], at=last["at"]),
+                last_lookup=None, responsible_role=None, allowed_actions=["query_original"])
+
+
+def recovery_steps(row):
+    kind = RECOVERY_BASE + "?kind=refund"
+    unknown = kind + "&state=unknown"
+    filtered = unknown + "&q=" + row["correlation_id"]
+    detail = RECOVERY_BASE + "/" + row["id"] + "?kind=refund"
+    return {
+        "queue": RECOVERY_BASE, "kind": kind, "empty": kind + "&state=failed", "unknown": unknown,
+        "filter": filtered, "detail": detail, "return": None, "refresh": filtered, "reopen": detail,
+        "reload": RECOVERY_BASE, "reselect": detail, "denied": RECOVERY_BASE, "denied_detail": detail,
+    }
+
+
+def recovery_view(phase, row):
+    denied = phase in RECOVERY_DENIED
+    detail = phase in RECOVERY_DETAIL
+    empty = phase == "empty"
+    filtered = phase in ("filter", "detail", "return", "refresh", "reopen")
+    kind = "refund" if filtered or phase in ("kind", "empty", "unknown") else ""
+    state = "failed" if empty else "unknown" if filtered or phase == "unknown" else ""
+    identifier = "recovery-refund-" + row["id"]
+    return dict(
+        title="系統異常與安全恢復中心", queue="異常佇列",
+        filters=[kind, state, row["correlation_id"] if filtered else ""],
+        counts=[] if denied else ["等待回執0", f"結果未知{int(not empty)}", "已失敗0", "已成功0"],
+        rows=[] if denied or empty else [[identifier, str(detail).lower(), "退款 " + row["id"],
+                                         row["provider"], "結果未知"]],
+        messages=["此身分沒有原業務的恢復權限。"] if denied else ["目前沒有符合條件的案件。"] if empty else [],
+        detail=["異常詳情與安全恢復", "退款 · 結果未知 · 原業務狀態 " + row["domain_state"]] if detail else [],
+        facts=[row["id"], row["related_id"] + "（開啟業務模組）", row["provider"], "未取得",
+               row["lookup_key_sha256"], row["correlation_id"], "尚未查原筆", "待業務人員接手"] if detail else [],
+        last_receipt=row["last_receipt"]["ref"] if detail else None,
+        links=["#/finance/refunds/" + row["id"]] if detail else [],
+        actions=["返回佇列", "查詢原始結果"] if detail else [],
+        focus="recovery-detail" if detail else identifier if phase == "return" else None,
+        stale=False,
+    )
+
+
+def recovery_response(phase, row, http, at, denied):
+    if phase in RECOVERY_DENIED:
+        cid = http["correlation"]
+        operation = "get_provider_recovery_case" if phase == "denied_detail" else "list_provider_recovery_cases"
+        denied.append(dict(operation=operation, actor=SALES_ACTOR, correlation=cid, code="RECOVERY_ACCESS_DENIED"))
+        return dict(type="https://example.invalid/problems/recovery_access_denied", title="RECOVERY_ACCESS_DENIED",
+                    code="RECOVERY_ACCESS_DENIED", detail="請使用有該業務範圍的工作身分。", status=403,
+                    correlation_id=cid, retryable=False)
+    empty = phase == "empty"
+    detail = phase in RECOVERY_DETAIL
+    items = []
+    if not empty:
+        body = http["body"]
+        if not detail:
+            require(isinstance(body["items"], list) and len(body["items"]) == 1, "missing recovery sample")
+            body = body["items"][0]
+        wait = body["wait_seconds"]
+        elapsed = (at - datetime.fromisoformat(row["started_at"])).total_seconds()
+        require(type(wait) is int and 0 <= wait <= elapsed < wait + 2, "invalid recovery wait")
+        if detail:
+            return dict(row, wait_seconds=wait, timeline=[])
+        items.append(dict(row, wait_seconds=wait))
+    return dict(items=items, counts=dict(waiting=0, unknown=len(items), failed=0, succeeded=0, closed=0),
+                next_after=None)
+
+
+def recovery_evidence(folder, context, trace, code, evidence):
+    world = finance_world(folder, context, evidence, PROBES["S21.2"].evidence_stem)
+    seen, denied = set(), []
+    row = recovery_original(world, seen)
+    if "S16.2" in context["selected"]:
+        refund = decode(artifact(folder, "refund-world.json"))
+        require(same(world["impact"], refund["impact"]), "different refund and recovery originals")
+    failure = screen_evidence(folder, trace, code, evidence, "work-recovery", RECOVERY_IMAGES, ("read_requests",))
+    if failure:
+        return failure
+    paths = recovery_steps(row)
+    originals = iter(world["http"])
+    previous = datetime.fromisoformat(row["last_receipt"]["at"])
+    keys = {"filter": ["Enter"], "detail": ["Tab", "Enter"], "return": ["Tab", "Enter"],
+            "refresh": ["Shift+Tab", "Enter"], "reopen": ["Tab", "Enter"], "reselect": ["Tab", "Enter"]}
+    for check in trace["checks"]:
+        start, end = (datetime.fromisoformat(check[k]) for k in ("started", "finished"))
+        require(previous <= start < end and same(check["before"], check["after"])
+                and same(check["before"], trace["checks"][0]["before"])
+                and check["before"]["assets"] > 0 and check["before"]["relayed_events"] > 0
+                and same([check["read_requests"], check["write_requests"], check["external_requests"]],
+                         [len(paths) - 1, 0, 0])
+                and isinstance(check["steps"], list) and len(check["steps"]) == len(paths),
+                "invalid recovery interval, requests or steps")
+        previous = start
+        for step, (phase, path) in zip(check["steps"], paths.items(), strict=True):
+            refusal = phase in RECOVERY_DENIED
+            expected = dict(phase=phase, entry=trace["entry"], actor_type="human",
+                            roles=["sales" if refusal else "finance_operator"], view=recovery_view(phase, row))
+            if phase in ("queue", "reload"):
+                expected["navigation"] = "navigate" if phase == "queue" else "reload"
+            if phase in keys:
+                expected["keys"] = keys[phase]
+            if path:
+                sample = next(originals, None)
+                http = step["http"]
+                cid = finance_reference(seen, http["correlation"])
+                require(sample and sample["correlation"] == cid and sample["sha256"] == canonical(http),
+                        "missing or altered recovery GET")
+                at = datetime.fromisoformat(sample["at"])
+                require(previous <= at < end + timedelta(milliseconds=1), "stale recovery GET")
+                previous = at
+                expected["http"] = dict(actor="sales" if refusal else "finance-operator",
+                                        actor_id=SALES_ACTOR if refusal else FINANCE_OPERATOR,
+                                        method="GET", path=path, status=403 if refusal else 200, correlation=cid,
+                                        etag=f'"{row["version"]}"' if phase in RECOVERY_DETAIL else None,
+                                        body=recovery_response(phase, row, http, at, denied))
+            require(same(step, expected), f"wrong recovery {phase} request, original, version, focus or display")
+        previous = end
+    require(not list(originals) and same(world["denied_reads"], denied), "unexpected recovery reads or refusals")
+
+
 RESEARCH_PHASES = ("empty", "unverified")
 RESEARCH_BLOCK = "目前簽署者資格未確認，暫不能簽署"
 
@@ -1856,6 +2014,8 @@ PROBES = {
                    "reconciliation_source_read", reconciliation_evidence, same_revision=True, world=True),
     "S08.1": Probe("delivery.mjs", "delivery", "/admin/?as=service-agent#/publications/synthetic-id",
                    "publication_member_receipt_read", delivery_evidence, same_revision=True, world=True),
+    "S21.2": Probe("recovery.mjs", "recovery", "/admin/?as=finance-operator#/operations/jobs",
+                   "recovery_unknown_read", recovery_evidence, same_revision=True, world=True, json_prefix="effects-"),
     "S07.1": Probe("research.mjs", "research", "/admin/?as=analyst-signer#/report-versions/:id/sign",
                    "research_pre_sign_qualification", research_evidence, same_revision=True, world=True,
                    fixture="research"),
