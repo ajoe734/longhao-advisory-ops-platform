@@ -53,3 +53,4 @@ git diff --check 8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036
 - 分檔實跑為 command-recovery 15、policy-applicability 8、principal-projection 6、receipt-consumer 119、unsent-draft-navigation 13、withdrawal-impact 8。包含「提交覆核決定 HTTP 412 requires comparison and explicit reapply before a fresh decision」、「提交覆核決定 checks the original key, payload and version before a separate current GET」及「412 cannot restore a withdrawal across lost action rights, and 403 clears all evidence」。
 - API、event、schema、資料庫、migration、權限設定與共用 UI 均無變更。回退可還原兩個前端檔案並重建，沒有持久化草稿或資料遷移。僅涵蓋已選素材及重新載入按鈕，不保證瀏覽器重整、關頁或跨工作區保存。未開發新命令或外部介接。
 - Antigravity 須獨審同一候選，必要 CI 和 merge 由 candidate lifecycle 記錄。母卡 FOUNDATION、Windows 畫面、真實服務和正式驗收保留，VM 未啟動伺服器、瀏覽器或容器。無 production 設定異動，既有身分投影與正式環境接線仍依母卡驗收。
+- Python 回歸於 758a1deb 啟動，後續僅新增兩個 Node 案例與本文，Python 與產品程式無變動。pytest 退出 0，52 過、0 敗、0 略過，359.58 秒。FastAPI OpenTelemetry 與 Starlette TestClient 各一則棄用警告。使用行程內 TestClient 及合成資料，未驗外部 provider。
