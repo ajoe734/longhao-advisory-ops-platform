@@ -1,10 +1,47 @@
 .analytics .analytics-table { overflow-x: auto; }
 .analytics table { width: 100%; border-collapse: collapse; }
-.analytics caption { font-weight: 650; text-align: start; }
-.analytics th, .analytics td { padding: .6rem .7rem; border-bottom: 1px solid currentColor; text-align: start; vertical-align: top; }
-.analytics small { display: block; margin-block: .25rem; font-weight: normal; }
-.analytics td ul { padding-inline-start: 1.25rem; }
-.analytics code { overflow-wrap: anywhere; }
-.analytics .analytics-controls { display: flex; flex-wrap: wrap; align-items: end; gap: .75rem; }
-.analytics-drill, .analytics-economics { margin-block-start: 1.5rem; }
-.analytics details { margin-block-start: .75rem; }
+.analytics caption { font-weight: 600; text-align: start; padding-block: var(--space-2); }
+.analytics th, .analytics td {
+  padding: var(--space-2) var(--space-3);
+  border-bottom: 1px solid var(--border);
+  text-align: start;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+.analytics small {
+  display: block;
+  margin-block: var(--space-1);
+  font-size: 12px;
+  line-height: 18px;
+  font-weight: 400;
+  color: var(--text-secondary);
+}
+.analytics td ul { padding-inline-start: var(--space-4); }
+.analytics code, .analytics p, .analytics li { overflow-wrap: anywhere; }
+.analytics .analytics-controls { display: flex; flex-wrap: wrap; align-items: end; gap: var(--space-3); margin-block: var(--space-2); }
+.analytics-controls label { display: grid; gap: var(--space-1); }
+.analytics :is(button, input, select) {
+  font: inherit;
+  color: var(--text-primary);
+  background: var(--surface);
+  min-height: var(--control-height);
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+}
+.analytics button { cursor: pointer; }
+.analytics button:hover:enabled { background: var(--primary-bg); }
+.analytics button:disabled { color: var(--text-secondary); background: var(--neutral-bg); cursor: default; }
+.analytics [role="alert"] { color: var(--danger); }
+.analytics-drill, .analytics-economics { margin-block-start: var(--space-6); }
+.analytics details { margin-block-start: var(--space-3); }
+.analytics-comparison table { table-layout: fixed; min-width: 48rem; }
+.analytics-comparison th:first-child { width: 22%; }
+.analytics-comparison th:last-child { width: 20%; }
+.analytics-comparison thead { background: var(--neutral-bg); }
+.analytics-comparison td { font-variant-numeric: tabular-nums; }
+.analytics-periods { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-4); margin-top: var(--space-6); }
+.analytics-periods th, .analytics-periods td { overflow-wrap: normal; }
+@media (max-width: 1280px) {
+  .analytics-periods { grid-template-columns: minmax(0, 1fr); }
+}

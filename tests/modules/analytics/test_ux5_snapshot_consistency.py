@@ -7,6 +7,7 @@ proves them against the real AnalyticsService/MockFacts path (python -m pytest -
 tests/modules/analytics), independently of the jsdom-mocked UI probes in
 ux5-snapshot-consistency.test.mjs.
 """
+from copy import deepcopy
 from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
@@ -149,8 +150,6 @@ def workbench_fixtures():
     for name, change in {
         "original": lambda c: c,
         "revised": lambda c: replace(c, amount=Decimal("190"), evidence=replace(c.evidence, version="labor-v7")),
-        "blankVersion": lambda c: replace(c, evidence=replace(c.evidence, version=" ")),
-        "blankId": lambda c: replace(c, evidence=replace(c.evidence, id="")),
         "multiCurrency": lambda c: replace(c, currency="USD"),
         "otherVersion": lambda c: replace(c, evidence=replace(c.evidence, version="labor-v7")),
     }.items():
@@ -161,6 +160,15 @@ def workbench_fixtures():
             "economics": service.economics(principal, *args),
             "records": service.records(principal, "service_cost_per_customer", *args, "guided_member", 0, 20),
         }
+
+    # Simulate malformed responses for the UI. Invalid service inputs would
+    # remove guided_member before the drill records could be captured.
+    finance = fixtures["finance-operator"]
+    for name, field, value in (("blankVersion", "version", " "), ("blankId", "id", "")):
+        response = deepcopy(finance["original"])
+        labor = next(row for row in response["economics"]["allocations"] if row["category"] == "labor")
+        labor["source"][field] = value
+        finance[name] = response
     return fixtures
 
 

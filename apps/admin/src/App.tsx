@@ -24,8 +24,10 @@ function useHashPath(): string {
 }
 
 function useDevIdentity() {
-  const [resolved, setResolved] = useState(false);
-  const [identities, setIdentities] = useState<DevIdentity[] | null>(null);
+  // undefined while resolving, null when identities are unavailable.
+  const [identities, setIdentities] = useState<DevIdentity[] | null>();
+  const [attempt, setAttempt] = useState(0);
+  const retryIdentity = () => { setIdentities(undefined); setAttempt(n => n + 1); };
   // ?as=<identity key> selects an identity directly (shareable demo links); otherwise the stored one.
   const [selectedKey, setSelectedKey] = useState<string | null>(() => {
     const requested = new URLSearchParams(window.location.search).get("as");
@@ -35,15 +37,21 @@ function useDevIdentity() {
   useEffect(() => {
     const controller = new AbortController();
     fetchDevIdentities(controller.signal).then(rows => {
-      if (!controller.signal.aborted) setIdentities(rows);
-    }).catch(() => setIdentities(null)).finally(() => {
-      if (!controller.signal.aborted) setResolved(true);
+      if (controller.signal.aborted) return;
+      const usable = rows?.length && rows.every(row =>
+        typeof row?.key === "string" && row.key.trim() &&
+        typeof row.authorization === "string" && row.authorization.trim() &&
+        Array.isArray(row.roles)
+      );
+      setIdentities(usable ? rows : null);
+    }).catch(() => {
+      if (!controller.signal.aborted) setIdentities(null);
     });
     return () => controller.abort();
-  }, []);
+  }, [attempt]);
   const selected = identities?.find((row) => row.key === selectedKey) ?? identities?.find((row) => row.key === "platform-admin") ?? null;
   const choose = (key: string) => { storeIdentityKey(key); setSelectedKey(key); };
-  return [identities, selected, choose, resolved] as const;
+  return [identities, selected, choose, retryIdentity] as const;
 }
 
 function isWorkspaceMounted(path: string): boolean {
@@ -56,7 +64,7 @@ export function App() {
   const [path = "/work", search] = location.split("?", 2);
   const [loadState, setLoadState] = useState<LoadState>({kind: "loading"});
   const [retry, setRetry] = useState(0);
-  const [identities, identity, chooseIdentity, resolved] = useDevIdentity();
+  const [identities, identity, chooseIdentity, retryIdentity] = useDevIdentity();
   const [candidateSession] = useState(createCandidateRegistry);
   const drafts = useMemo(() => new Map<string, string>(), [identity]);
   const fetcher = useMemo(() => authorizedFetch(identity), [identity]);
@@ -104,6 +112,7 @@ export function App() {
               <label className="identity">
                 <span>目前身分（開發環境）</span>
                 <select value={identity?.key ?? ""} onChange={(event) => chooseIdentity(event.target.value)}>
+                  {!identity && <option value="" disabled>請選擇工作身分</option>}
                   {[...new Set(identities.map((row) => row.group))].map((group) => (
                     <optgroup key={group} label={group}>
                       {identities.filter((row) => row.group === group).map((row) => (
@@ -172,41 +181,52 @@ export function App() {
               <p>請從工作區選擇畫面，或使用仍可用的既有深連結。</p>
             </section>
           )}
-          {isWorkHome && (resolved && !identity
-            ? <StatePanel kind="failed" title="無法確認工作身分" reference="IDENTITY_UNAVAILABLE" retry={() => window.location.reload()} />
-            : <CandidateSession.Provider value={candidateSession(identity)}>
-                <Workbench key={identity?.key} fetcher={fetcher} identity={identity} />
-              </CandidateSession.Provider>)}
-          {selected && loadState.kind === "loading" && (
-            <StatePanel kind="loading" title="模組狀態" />
-          )}
-          {selected && loadState.kind === "error" && (
-            <StatePanel kind="failed" title="無法載入模組狀態" reference={loadState.reference}
-              retry={() => { setLoadState({kind: "loading"}); setRetry(n => n + 1); }} />
-          )}
-          {selected && loadState.kind === "loaded" && !moduleReady && (
-            <section className="panel">
-              <h3>模組狀態</h3>
-              {moduleStatus ? (
-                <>
-                  <p><strong>{moduleStatus.module_id} {moduleStatus.title}</strong></p>
-                  <span className={`badge ${moduleStatus.status}`}>{moduleStatus.status === "broken" ? "載入失敗" : "尚未整合"}</span>
-                  {moduleStatus.error_code && <p>參考代碼：{moduleStatus.error_code}</p>}
-                </>
-              ) : (
-                <p>模組明細在此環境不公開；請由授權的營運狀態端點查詢。</p>
-              )}
-            </section>
-          )}
-          {selected && ScreenView && loadState.kind === "loaded" && moduleReady && (
-            <>
-              {identity && hasWorkListContext(identity.key) && <ReturnToWorkListButton />}
-              <div className="screen" key={`${identity?.key ?? "anonymous"}:${location}`}>
-                <CandidateSession.Provider value={candidateSession(identity)}>
-                  <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
-                </CandidateSession.Provider>
+          {(isWorkHome || selected) && (
+            !identity ? (
+              <div className="screen">
+                {identities === undefined
+                  ? <StatePanel kind="loading" title="正在確認工作身分" />
+                  : <StatePanel kind="failed" title="無法確認工作身分" reference="IDENTITY_UNAVAILABLE" retry={retryIdentity} />}
               </div>
-            </>
+            ) : isWorkHome ? (
+              <CandidateSession.Provider value={candidateSession(identity)}>
+                <Workbench key={identity.key} fetcher={fetcher} identity={identity} />
+              </CandidateSession.Provider>
+            ) : (
+              <>
+                {selected && loadState.kind === "loading" && (
+                  <StatePanel kind="loading" title="模組狀態" />
+                )}
+                {selected && loadState.kind === "error" && (
+                  <StatePanel kind="failed" title="無法載入模組狀態" reference={loadState.reference}
+                    retry={() => { setLoadState({kind: "loading"}); setRetry(n => n + 1); }} />
+                )}
+                {selected && loadState.kind === "loaded" && !moduleReady && (
+                  <section className="panel">
+                    <h3>模組狀態</h3>
+                    {moduleStatus ? (
+                      <>
+                        <p><strong>{moduleStatus.module_id} {moduleStatus.title}</strong></p>
+                        <span className={`badge ${moduleStatus.status}`}>{moduleStatus.status === "broken" ? "載入失敗" : "尚未整合"}</span>
+                        {moduleStatus.error_code && <p>參考代碼：{moduleStatus.error_code}</p>}
+                      </>
+                    ) : (
+                      <p>模組明細在此環境不公開；請由授權的營運狀態端點查詢。</p>
+                    )}
+                  </section>
+                )}
+                {selected && ScreenView && loadState.kind === "loaded" && moduleReady && (
+                  <>
+                    {hasWorkListContext(identity.key) && <ReturnToWorkListButton />}
+                    <div className="screen" key={`${identity.key}:${location}`}>
+                      <CandidateSession.Provider value={candidateSession(identity)}>
+                        <Drafts.Provider value={drafts}><ScreenView path={path} search={search} template={selected.path} fetcher={fetcher} identity={identity} /></Drafts.Provider>
+                      </CandidateSession.Provider>
+                    </div>
+                  </>
+                )}
+              </>
+            )
           )}
           <section className="panel notice">
             <h3>安全執行模式</h3>
