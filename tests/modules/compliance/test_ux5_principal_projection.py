@@ -33,8 +33,9 @@ def _assert_reader(response, actor):
     assert response.headers.get("ETag") == (f'"{body["version"]}"' if "version" in body else None)
 
 
-def _unprojected(response, status):
-    assert response.status_code == status
+def _unprojected(response, status=None):
+    if status is not None:
+        assert response.status_code == status
     assert "X-Actor-Id" not in response.headers
     assert "X-Tenant-Id" not in response.headers
     assert response.headers["Cache-Control"] == "no-store"
@@ -104,7 +105,8 @@ def test_service_gate_writes_and_lookup_do_not_project_a_reader(platform, create
     _unprojected(write(client, "/materials", draft(client)), 201)
     before = _snapshot(runtime.store)
     for marker, status in ((MARKETING, 200), (AUDITOR, 403)):
-        response = client.post(LOOKUP, json=created_proof, headers={"Authorization": PERSONAS_BY_KEY[marker].authorization})
+        headers = {"Authorization": PERSONAS_BY_KEY[marker].authorization}
+        response = client.post(LOOKUP, json=created_proof, headers=headers)
         _unprojected(response, status)
     assert _snapshot(runtime.store) == before
 
@@ -145,15 +147,17 @@ def _transport():
             method, url = request["method"], request["url"]
             assert (method == "GET" and url.startswith(PREFIX + "/")) or (method, url) == ("POST", LOOKUP)
             headers = request["headers"]
-            headers["Authorization"] = PERSONAS_BY_KEY[request["marker"]].authorization
+            if request["marker"] is not None:
+                headers["Authorization"] = PERSONAS_BY_KEY[request["marker"]].authorization
             before = _snapshot(runtime.store)
             with patch.object(CommandBus, "execute", autospec=True, side_effect=CommandBus.execute) as execute:
                 response = client.request(method, url, headers=headers, content=request.get("body"))
                 execute.assert_not_called()
             assert _snapshot(runtime.store) == before
-            assert response.headers["Cache-Control"] == "no-store"
             if method == "POST" or not response.is_success:
-                _unprojected(response, response.status_code)
+                _unprojected(response)
+            else:
+                assert response.headers["Cache-Control"] == "no-store"
             print(json.dumps({"status": response.status_code, "headers": dict(response.headers), "body": response.text}))
 
 

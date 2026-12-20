@@ -53,11 +53,11 @@ function session(marker) {
 function attempt(api, { proof }) {
   const { operation, idempotency_key: key, expected_version, aggregate_id, payload } = proof;
   const policy = operation.endsWith("_policy");
-  const create = operation === "create_compliance_material";
+  const isCreate = operation === "create_compliance_material";
   return {
     principal: api.principal, operation, key, body: JSON.stringify(payload),
-    version: create ? undefined : expected_version + Number(policy),
-    materialId: create || policy ? undefined : aggregate_id,
+    version: isCreate ? undefined : expected_version + Number(policy),
+    materialId: isCreate || policy ? undefined : aggregate_id,
   };
 }
 
@@ -131,16 +131,31 @@ test("a different authorized reader cannot inherit the original attempt", async 
   assert.deepEqual(first.calls.map(call => call.status), [200, 200]);
 });
 
-test("mismatched original evidence stays unknown and never retries a business POST", async () => {
+test("anonymous and unauthorized GETs cannot bind a reader or send the original proof", async () => {
+  for (const [marker, status] of [[null, 401], ["sales", 403]]) {
+    const { api, calls } = session(marker);
+    await assert.rejects(api.get("/materials"), { status });
+    assert.equal(api.principal, undefined);
+    assert.deepEqual(await recover(api, create), { kind: "unknown" });
+    assert.deepEqual(calls, [{ method: "GET", url: base + "/materials", status, body: undefined }]);
+  }
+});
+
+test("incomplete or mismatched evidence stays unknown without retrying the business POST", async () => {
   const state = session(create.marker);
   await state.api.get("/materials");
   const original = attempt(state.api, create);
-  const body = JSON.stringify({ ...create.proof.payload, title: "不同的合成草稿" });
-  assert.deepEqual(await recover(state.api, create, { ...original, body }), { kind: "unknown" });
-  assert.deepEqual(state.receipt, { kind: "unknown" });
-  assert.deepEqual(state.calls.slice(1), [{
-    method: "POST", url: lookup, status: 200, body: { ...create.proof, payload: JSON.parse(body) },
-  }]);
+  const incomplete = { ...create.proof.payload };
+  delete incomplete.content_asset_id;
+  for (const payload of [incomplete, { ...create.proof.payload, title: "不同的合成草稿" }]) {
+    const count = state.calls.length;
+    const result = await recover(state.api, create, { ...original, body: JSON.stringify(payload) });
+    assert.deepEqual(result, { kind: "unknown" });
+    assert.deepEqual(state.receipt, { kind: "unknown" });
+    assert.deepEqual(state.calls.slice(count), [{
+      method: "POST", url: lookup, status: 200, body: { ...create.proof, payload },
+    }]);
+  }
 });
 
 // Change employment only after the read-only scenarios in this shared runtime.
