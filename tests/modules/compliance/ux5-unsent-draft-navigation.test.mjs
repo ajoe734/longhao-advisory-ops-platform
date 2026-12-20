@@ -55,6 +55,7 @@ async function mount(t, action = revise) {
     }
     if (init.method === "POST") {
       posts.push(JSON.parse(init.body));
+      if (model.created) return Response.json(model.created, { status: 201 });
       return new Response(null, { status: 503 });
     }
     const actor = identities.find(row => row.authorization === init.headers.get("Authorization"));
@@ -248,4 +249,43 @@ test("重新載入可取消，確認後保留空字串，改回原值清除暫�
   assert.equal(ui.field("title").value, "素材A");
   assert.equal(ui.prompts.length, 2);
   assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [6, 0, 0]);
+});
+
+test("新增成功後取消自動切換，留在原補正版且不重送", async t => {
+  const ui = await mount(t);
+  ui.edit("content", "留在 A");
+  const creator = "20000000-0000-4000-8000-000000000000";
+  const first = { ...revision, title: "新增 C", state: "draft", created_by: creator, content_evidence: evidence(1) };
+  ui.created = { ...ui.rows.A, id: "C", created_by: creator, version: 1, versions: [first] };
+  const button = label => [...ui.window.document.querySelectorAll("button")].find(b => b.textContent === label);
+  button("新增素材").click();
+  await until(() => button("建立素材草稿"));
+  const form = button("建立素材草稿").form;
+  for (const name of ["title", "purpose", "audience", "channel", "service_scope", "source_ref", "content"]) {
+    form.elements.namedItem(name).value = first[name];
+  }
+  ui.leave = false;
+  form.requestSubmit();
+  await until(() => ui.prompts.length === 1 && ui.reads.length >= 3 && button("新增素材"));
+  assert.equal(ui.button("A").getAttribute("aria-pressed"), "true");
+  assert.equal(ui.field("content").value, "留在 A");
+  assert.deepEqual(ui.reads.map(([, route]) => route), ["", "/A", ""]);
+  assert.deepEqual([ui.posts.length, ui.uploads.length], [1, 1]);
+});
+
+test("使用紀錄保留位置並清空證據，返回時不觸發上傳", async t => {
+  const ui = await mount(t);
+  const row = ui.rows.B;
+  row.effective_revision = 1;
+  row.versions[0].state = "approved";
+  row.allowed_actions = ["record_compliance_material_use"];
+  await ui.open("B");
+  ui.edit("placement", "活動 B");
+  ui.edit("evidence", "現場證據");
+  await ui.open("A");
+  await ui.open("B");
+  assert.equal(ui.field("placement").value, "活動 B");
+  assert.equal(ui.field("evidence").value, "");
+  assert.equal(ui.prompts.length, 1);
+  assert.deepEqual([ui.reads.length, ui.posts.length, ui.uploads.length], [5, 0, 0]);
 });
