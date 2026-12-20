@@ -53,7 +53,7 @@ function fill(form, values) {
 }
 
 const second = { ...work, title: "合成迴避", report_version_id: id(10), assignee_id: operator.actor_id,
-  allowed_actions: ["recuse"], eligible_assignees: [] };
+  allowed_actions: ["recuse", "assign"], signing_block: "PEOPLE_INSTRUMENT_CONFLICT" };
 const path = "/work-items";
 const list = (...items) => ({ items, policy });
 const failure = status => new Response(null, { status });
@@ -239,3 +239,44 @@ for (const status of [412, 503]) {
     assert.equal(posts.length, 2);
   });
 }
+
+test("restored recusal requires fresh evidence and excludes an earlier assignment selection", async t => {
+  const { form, refresh, model, button, posts, window } = await mount(t);
+  fill(form(second), fields);
+  choose(form(second).elements.assignee_id, person.staff_id);
+  await refresh();
+  await until(() => form(second));
+  assert.equal(form(second).elements.assignee_id.value, "");
+  button("迴避此件").click();
+  assert.equal(posts.length, 1);
+  const body = { action: "recuse", reason: fields.reason, evidence_id: id(50) };
+  model.post = () => {
+    const receipt = { ...second, revision: 2, assignee_id: null, allowed_actions: ["assign"],
+      history: [{ ...body, actor_id: operator.actor_id, revision: 2, at,
+        previous_assignee_id: operator.actor_id, assignee_id: null }] };
+    model[path] = list(work, receipt);
+    return Response.json(receipt);
+  };
+  fill(form(second), { evidence_id: body.evidence_id });
+  button("迴避此件").click();
+  await until(() => window.document.body.textContent.includes("迴避已記錄。") && form(second));
+  assert.equal(form(second).elements.reason.value, "");
+  assert.equal(posts.length, 2);
+  assert.deepEqual(posts[1], { route: path + "/" + second.report_version_id + "/actions", version: '"1"', body });
+  assert.equal(window.sessionStorage.length, 0);
+});
+
+test("discarding the shell draft on navigation clears both reasons without a command", async t => {
+  const { form, window, posts } = await mount(t);
+  const previous = form();
+  fill(previous, fields);
+  fill(form(second), { reason: "迴避" });
+  let prompts = 0;
+  window.confirm = () => { ++prompts; return false; };
+  window.location.hash = "#/admin/access?return";
+  await until(() => form() && !previous.isConnected);
+  assert.equal(prompts, 1);
+  assert.equal(form().elements.reason.value, "");
+  assert.equal(form(second).elements.reason.value, "");
+  assert.equal(posts.length, 0);
+});

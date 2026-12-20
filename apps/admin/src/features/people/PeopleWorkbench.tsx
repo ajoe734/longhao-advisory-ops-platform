@@ -325,7 +325,7 @@ function StaffForm({ drafts, view, purpose, locked, submit, onEdit, children }: 
     {initial && entry && <span role="status">已恢復未送出的草稿，請重新核對。</span>}
     {children}
     {entry && !locked && <button type="button" onClick={() => {
-      drafts.remove(row => row === entry);
+      drafts.remove(row => sameView(row, view) && row.purpose === purpose);
       setForm({ initial: undefined, reset: reset + 1 });
       onEdit?.();
     }}>捨棄本表單草稿</button>}
@@ -554,7 +554,7 @@ function WorkRow({ work, command, fetcher, drafts, draftId }: {
     {attempt?.state !== "changed" && work.allowed_actions.length > 0 && <details open={!!initial.reason}>
       <summary>記錄迴避或改派</summary>
       <form className="people-form" inert={!!attempt} onSubmit={submit}>
-        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id" defaultValue={initial.assignee}>
+        {work.allowed_actions.includes("assign") && <label>可改派的人員 <select name="assignee_id" required={!work.allowed_actions.includes("recuse")} defaultValue={initial.assignee}>
           <option value="">選擇承辦人</option>{work.eligible_assignees.map((person) =>
             <option key={person.staff_id} value={person.staff_id}>{person.name}</option>)}
         </select></label>}
