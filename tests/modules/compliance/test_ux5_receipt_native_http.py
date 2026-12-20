@@ -1,7 +1,7 @@
 """UC-18 command recovery through the normal M14 router and shared middleware."""
 from dataclasses import replace
 from unittest.mock import patch
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import pytest
 from fastapi.testclient import TestClient
@@ -11,6 +11,7 @@ from longhao_platform.bus import CommandBus
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from modules.compliance.http import _MATERIAL_NAMESPACE
 from modules.compliance.service import CREATE, DECIDE, MATERIAL, POLICY, POLICY_DECIDE, PROPOSE, REVISE, SUBMIT, USE
 from qa.test_ux_v4_compliance import AUDITOR, MARKETING, PREFIX, REVIEWER, SUPERVISOR, asset, draft, target, write
 from tests.modules.compliance.test_ux5_command_receipts import _snapshot, committed_commands
@@ -76,16 +77,22 @@ def lookup(client, proof, marker=MARKETING, *, status=200):
 def test_lost_create_response_on_standard_app():
     runtime = PlatformRuntime.bootstrap(PlatformConfig(environment="test"))
     with TestClient(create_app(runtime)) as client:
+        actor = PERSONAS_BY_KEY[MARKETING].principal()
         key = str(uuid4())
+        material_id = uuid5(_MATERIAL_NAMESPACE, f"{actor.tenant_id}:{actor.actor_id}:{key}")
         payload = {**draft(client), "title": "  合成活動  "}
         created = write(client, "/materials", payload, key=key)
         assert created.status_code == 201
-        proof = dict(operation=CREATE, aggregate_id=created.json()["id"], expected_version=0,
+        # No response fields are available to the caller recovering a lost POST.
+        proof = dict(operation=CREATE, aggregate_id=str(material_id), expected_version=0,
                      idempotency_key=key, payload=payload)
         found = lookup(client, proof)
         assert found["kind"] == "accepted"
         assert found["result"] == {**created.json(), "allowed_actions": []}
         assert found["command"]["fingerprint_basis"] == "canonical_command_json"
+        routes = [(r.path, r.methods) for router in runtime.routers for r in router.routes
+                  if getattr(r, "operation_id", None) == "lookup_compliance_command_receipt"]
+        assert routes == [("/compliance/command-receipts:lookup", {"POST"})]
 
 
 def test_all_seven_commands_return_the_original_commits(platform, committed_commands):
