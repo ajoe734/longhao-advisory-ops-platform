@@ -1,5 +1,6 @@
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
-import { useEffect, useState, type FormEvent } from "react";
+import { restoreDrill, SourceNavigation, useEntry, type Side, type View } from "./AnalyticsViewContext";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AnalyticsComparison, MetricRows, amount, Gaps, isAmount, labels, trusted } from "./AnalyticsComparison";
 import { AnalyticsDataGaps, PeriodHeading } from "./AnalyticsDataGaps";
 import "./analytics.css";
@@ -216,9 +217,24 @@ function Status<T>({ result, onRetry }: { result: Load<T>; onRetry: () => void }
   return null;
 }
 
-function SourceRef({ source }: { source: Source }) {
+function SourceRef({ source, record }: { source: Source; record?: string }) {
+  const navigation = useContext(SourceNavigation);
+  const ref = useRef<HTMLAnchorElement>(null);
+  const target = JSON.stringify([navigation?.side, record, sourceKey(source), source.link]);
+  useLayoutEffect(() => {
+    if (!navigation || navigation.view.focus !== target || !ref.current) return;
+    navigation.view.focus = undefined;
+    if (document.activeElement !== document.body) return;
+    const details = ref.current.closest("details");
+    if (details) details.open = true;
+    ref.current.focus();
+  }, [navigation, target]);
   return <>{source.module} {source.resource}{" "}
-    {source.link ? <a href={"#" + source.link}>{source.id}</a> : <code>{source.id}</code>}
+    {source.link ? <a ref={ref} href={"#" + source.link} onClick={event => {
+      if (navigation && event.currentTarget === document.activeElement && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        navigation.view.focus = target;
+      }
+    }}>{source.id}</a> : <code>{source.id}</code>}
     {" · "}{time.format(new Date(source.at))}{" · "}{source.version}</>;
 }
 
@@ -262,7 +278,7 @@ function DrillRecords({ result, onRetry, selected, onSelect }: {
           <tbody>{result.value.records.map((record) => <tr key={record.id}>
             <td>{time.format(new Date(record.at))}</td><td>{labels[record.state] ?? record.state}</td>
             <td>{amount(record.numerator)} / {amount(record.denominator)}</td>
-            <td><ul>{record.sources.map((source) => <li key={sourceKey(source)}><SourceRef source={source} /></li>)}</ul></td>
+            <td><ul>{record.sources.map((source) => <li key={sourceKey(source)}><SourceRef source={source} record={record.id} /></li>)}</ul></td>
           </tr>)}</tbody>
         </table></div>}
       <div className="analytics-controls">
@@ -344,9 +360,13 @@ function ServiceEconomics({ view }: { view: PeriodResult }) {
   </section>;
 }
 
-function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, anchor?: Metrics) {
+function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, saved: View, side: Side, anchor?: Metrics) {
   const [econRetry, setEconRetry] = useState(0);
-  const [selection, setSelection] = useState<Selection | null>(null);
+  const [intent, setIntent] = useState(saved[side]);
+  function setSelection(next: Selection | null) {
+    saved[side] = next ? { id: next.metric.id, group: next.group, offset: next.offset } : undefined;
+    setIntent(saved[side]);
+  }
   const as_of = anchor?.period.as_of;
   const path = enabled ? apiPath("metrics", filters, as_of ? { as_of } : {}) : null;
   const result = useAnalytics<Metrics>(fetcher, path, 0, value => {
@@ -367,7 +387,12 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, an
     snapshotMismatch({ ...filters, metric_version: summary?.metric_version, as_of: summary?.period.as_of }, value)
     ?? ([...value.entries, ...value.allocations].some(row => !notAfterSnapshot(row.source.at, value.period.as_of))
       ? "財務紀錄或分攤來源晚於目前快照，請重新查詢。" : null), summary);
+  const selection = useMemo(() => restoreDrill(summary, intent, saved.filter), [summary, intent, saved.filter]);
   const drill = useDrill(fetcher, filters, summary, selection);
+  useLayoutEffect(() => {
+    if ((summary && !selection) || result.kind === "error" ||
+        (drill.result.kind === "error" && drill.result.forbidden)) saved[side] = undefined;
+  }, [summary, selection, result, drill.result, saved, side]);
   const checked = checkCosts(!!summary?.can_view_economics, economicsResult);
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
@@ -403,15 +428,29 @@ function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: ()
   </div>;
 }
 
-function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Query; reload: () => void }) {
-  const [filter, setFilter] = useState(allCohorts);
-  const analysis = usePeriod(fetcher, query.analysis, true);
+function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: typeof fetch; query: Query; reload: () => void }) {
+  const [filter, setFilter] = useState(saved.filter);
+  const analysis = usePeriod(fetcher, query.analysis, true, saved, "analysis");
   const current = analysis.column;
   // Only the first overview chooses the server cutoff. Every other GET is pinned
   // to it, even when the response uses an equivalent timezone offset.
-  const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, current?.data);
+  const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, saved, "baseline", current?.data);
   const previous = baseline.column;
   const view = cohortView(filter, ...(current ? [current.data] : []), ...(previous ? [previous.data] : []));
+  useLayoutEffect(() => {
+    if (analysis.result.kind === "error") {
+      saved.filter = allCohorts;
+      saved.baseline = undefined;
+      saved.focus = undefined;
+    }
+    if (!current || (query.baseline && baseline.result.kind === "loading")) return;
+    if ((filter.source && !view.options.source.has(filter.source)) ||
+        (filter.offer && !view.options.offer.has(filter.offer)) ||
+        (filter.rule && !view.options.rule.has(filter.rule))) {
+      saved.filter = allCohorts;
+      setFilter(allCohorts);
+    }
+  }, [analysis.result, baseline.result, current, filter, query, saved, view]);
   const gaps = <AnalyticsDataGaps key="gaps" analysis={analysis} baseline={baseline} query={query} view={view} />;
   if (!current) return <>
     {gaps}
@@ -427,6 +466,7 @@ function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Que
     </>}
     {previous && <PeriodHeading data={previous.data} label="基準期間" />}
     <AnalyticsCohortFilter view={view} filter={filter} onChange={next => {
+      saved.filter = next;
       setFilter(next);
       analysis.setSelection(null);
       baseline.setSelection(null);
@@ -435,8 +475,12 @@ function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Que
     {previous ? <AnalyticsComparison analysis={current} baseline={previous} view={view} />
       : <MetricRows {...current} view={view} />}
     <div className={previous ? "analytics-periods" : undefined}>
-      <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
-      {previous && <PeriodDetails view={baseline} label="基準期間" reload={reload} />}
+      <SourceNavigation.Provider value={{ side: "analysis", view: saved }}>
+        <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
+      </SourceNavigation.Provider>
+      {previous && <SourceNavigation.Provider value={{ side: "baseline", view: saved }}>
+        <PeriodDetails view={baseline} label="基準期間" reload={reload} />
+      </SourceNavigation.Provider>}
     </div>
   </>;
 }
@@ -453,10 +497,11 @@ function validRange({ period_start, period_end }: Filters) {
 }
 
 export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
-  const [draft, setDraft] = useState(initialFilters);
-  const [baseStart, setBaseStart] = useState("");
-  const [baseEnd, setBaseEnd] = useState("");
-  const [query, setQuery] = useState<Query | null>({ analysis: draft });
+  const saved = useEntry(fetcher, () => ({ analysis: initialFilters() }));
+  const [draft, setDraft] = useState(saved.query.analysis);
+  const [baseStart, setBaseStart] = useState(saved.query.baseline?.period_start ?? "");
+  const [baseEnd, setBaseEnd] = useState(saved.query.baseline?.period_end ?? "");
+  const [query, setQuery] = useState<Query | null>(saved.query);
   const [generation, setGeneration] = useState(0);
   const [error, setError] = useState("");
   const comparing = !!(baseStart || baseEnd);
@@ -468,7 +513,10 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
       setError((validRange(draft) ? "基準" : "分析") + "期間請填完整日期，迄日須晚於起日，最長 366 天。");
       return;
     }
-    setQuery({ analysis: draft, baseline });
+    saved.query = { analysis: draft, baseline };
+    saved.filter = allCohorts;
+    saved.analysis = saved.baseline = saved.focus = undefined;
+    setQuery(saved.query);
     reload();
   }
   return <section className="panel analytics" aria-label="經營分析與單位服務經濟">
@@ -495,6 +543,6 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
     <p id="analytics-range" role={error ? "alert" : undefined}>
       {error || "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。"}
     </p>
-    {query && <Results key={generation} query={query} fetcher={fetcher} reload={reload} />}
+    {query && <Results saved={saved} key={generation} query={query} fetcher={fetcher} reload={reload} />}
   </section>;
 }
