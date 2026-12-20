@@ -11,6 +11,7 @@ import yaml
 import receipt
 import run
 from test_receipt import sample, write_json
+from test_recovery import artifacts as recovery_artifacts, observations as recovery_observations
 from test_runner import browser_pair
 
 
@@ -35,9 +36,9 @@ def test_one_candidate_job_without_path_routing():
         assert commands.count(entry) == 1
     assert all("continue-on-error" not in s for s in JOB["steps"])
     assert "if" not in STEPS["pair"]
-    # S00.1 uses the pair. S07.1 and S15.1 use the authorized browser CLI.
+    # S00.1 and S21.2 use the hosted pair entry. S07.1 and S15.1 use the authorized browser CLI.
     # CI runs their offline tests with the rest of the suite.
-    assert receipt.PROBES.keys() - set(BROWSER_STEPS.values()) == {receipt.SCREEN, "S07.1", "S15.1"}
+    assert receipt.PROBES.keys() - set(BROWSER_STEPS.values()) == {receipt.SCREEN, "S07.1", "S15.1", "S21.2"}
     for script in ("run.py", "receipt.py"):
         assert commands.count(f"{SUITE}/{script}") == len(BROWSER_STEPS)
     for name, screen in BROWSER_STEPS.items():
@@ -136,8 +137,8 @@ def test_checkout_and_pair_across_tool_product_and_mixed_commits(tmp_path):
     assert shell("revision", root, tmp_path, UX5_SHA=base).returncode != 0
 
 
-@pytest.mark.parametrize("fault", ["none", "positive", "interaction", "startup"])
-def test_real_pair_requires_the_deliberate_failure(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize("fault", ["none", "positive", "interaction", "startup", "recovery", "mixed accepted"])
+def test_real_pair_requires_the_deliberate_failure(tmp_path, monkeypatch, fault, recovery_observations):
     # Keep browser_pair, run.collect, receipt.report and the receipt CLI. Substitute
     # only the capture boundary and run.py process hop so no server can be launched.
     def capture(repo, folder, context, commands):
@@ -145,6 +146,14 @@ def test_real_pair_requires_the_deliberate_failure(tmp_path, monkeypatch, fault)
         if negative and fault == "startup":
             commands["browser"] = 2
             raise ValueError("missing Chrome")
+        if context["selected"] == ["S21.2"]:
+            assert not negative and context["run_id"] == "offline-recovery"
+            _, _, trace, world, _ = recovery_observations
+            recovery_artifacts(folder, dict(trace, binding=context), dict(world, binding=context))
+            commands.update(dict.fromkeys((*receipt.SETUP, "recovery"), 0))
+            if fault == "recovery":
+                (folder / "work-recovery-return-1280.png").unlink()
+            return
         _, _, codes = sample(folder, negative=negative)
         commands.update(codes)
         for path in folder.glob("*.json"):
@@ -162,11 +171,14 @@ def test_real_pair_requires_the_deliberate_failure(tmp_path, monkeypatch, fault)
             with monkeypatch.context() as patch:
                 patch.setattr(sys, "argv", list(map(str, command[1:])))
                 return subprocess.CompletedProcess(command, run.main())
+        if fault == "mixed accepted" and "S21.2" in command and "offline-positive" in command:
+            return subprocess.CompletedProcess(command, 0, stderr="")
         return original(command, **kwargs)
 
     monkeypatch.setattr(run, "capture", capture)
     monkeypatch.setattr(subprocess, "run", invoke)
     head = receipt.git("rev-parse", "HEAD").decode().strip()
+    monkeypatch.setenv("UX5_SHA", head)
     pair = tmp_path / "ux5/pair"
     pins = ["--product-sha", head, "--tool-sha", head]
     monkeypatch.setattr(sys, "argv", ["test_runner.py", str(pair), *pins, "--run-id", "offline"])
@@ -174,7 +186,8 @@ def test_real_pair_requires_the_deliberate_failure(tmp_path, monkeypatch, fault)
         browser_pair()
     else:
         reason = {"positive": "positive runner exited 1", "interaction": "negative failed for the wrong reason",
-                  "startup": "negative runner exited 2"}[fault]
+                  "startup": "negative runner exited 2", "recovery": "recovery runner exited 2",
+                  "mixed accepted": "recovery verifier did not reject"}[fault]
         with pytest.raises(ValueError, match=reason):
             browser_pair()
 
@@ -185,6 +198,15 @@ def test_real_pair_requires_the_deliberate_failure(tmp_path, monkeypatch, fault)
     assert check.returncode == 2 and b"acceptance: NOT_RUN" in check.stdout
     available = set(pair.glob("*/*"))
     assert pair / "positive/work-1600.png" in available
+    if fault == "none":
+        recovery = pair / "recovery"
+        report = receipt.decode((recovery / "receipt.json").read_bytes())
+        assert report["selected"] == ["S21.2"] and report["binding"]["run_id"] == "offline-recovery"
+        assert report["coverage"] == "PARTIAL" and report["acceptance"] == "NOT_RUN"
+        row, = [r for r in report["cases"] if r["case_id"] == "S21.2"]
+        assert row["result"] == "PASS" and len(row["evidence"]) == 20
+        assert {recovery / path for path in row["evidence"]} <= uploads(tmp_path)
+        (recovery / "network.json").touch()
     if fault == "interaction":
         assert pair / "negative/work-1280.png" in available
     (pair / "positive/raw-headers.log").touch()

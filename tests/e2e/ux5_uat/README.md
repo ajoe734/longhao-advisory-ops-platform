@@ -2,7 +2,7 @@
 
 `UX5-UAT-DEV` 接回 [UX5-UAT-PREP W01、W02、W04、W05](../../../project/ux-v5-workpackets/UX5-UAT-PREP.md)，`UX5-UAT-DEV-2` 接回同一工作包 **W03**。母卡 [UX5-UAT](../../../project/ux-v5-workpackets/UX5-UAT.md) 保留完整驗收。`UX5-UAT-DEV-3` 接回 UX5-UAT W01、W03 與 [UX5-AUDIT W01、W05](../../../project/ux-v5-workpackets/UX5-AUDIT.md) 的 UC-20-A 步驟 3–4。`UX5-UAT-DEV-4` 接回 UX5-UAT W01、W03、PREP W01–W03 及 [UX5-KPI W01、W04](../../../project/ux-v5-workpackets/UX5-KPI.md) 的成本缺口、分層下鑽及授權檢查。
 
-`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S02.1 目錄來源、S03.1 適合度匹配、S07.1 簽署前資格、S08.1 發布與逐會員回執、S09.1 會員專屬工作區、S14.2 同案查閱、S15.1 收款對帳來源、S16.2 退款未知查原筆、S19.1 人員資格與權限、S20.1 母體與鎖樣、S21.4 經營分析等局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
+`UX5-UAT-DEV-5` 接回 UX5-UAT W01、W03 與 [UX5-MATCH W02、W05](../../../project/ux-v5-workpackets/UX5-MATCH.md) 的 UC-03-A 匹配依據、重載和角色隔離。`receipt.PROBES` 登錄 S00.1 客服清單篩選、S02.1 目錄來源、S03.1 適合度匹配、S07.1 簽署前資格、S08.1 發布與逐會員回執、S09.1 會員專屬工作區、S14.2 同案查閱、S15.1 收款對帳來源、S16.2 退款未知查原筆、S19.1 人員資格與權限、S20.1 母體與鎖樣、S21.2 恢復佇列原筆、S21.4 經營分析等局部探測。此版本一律標示 `coverage=PARTIAL`、`acceptance=NOT_RUN`，不會簽出整體 PASS。
 
 ## 離線檢查
 
@@ -43,7 +43,7 @@ $Product = $Tool
 python tests/e2e/ux5_uat/test_runner.py artifacts/ux5-edge --product-sha $Product --tool-sha $Tool --run-id edge-01 --channel msedge
 ```
 
-- `test_runner.py` 作為程式執行才會跑兩次 `run.py`。各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--negative` 只允許單選 S00.1。`--all` 依同一份登錄表將每個探測各執行一次。S07.1 使用獨立的未簽資料，其餘共用原工作台。整輪使用同一份選案、SHA 與收據。受阻數依登錄表和實際結果計算。即使已登錄探測全數成功，仍有未對應的案例時就會退出 2。有任一探測斷言失敗時退出 1。
+- 桌面執行 `test_runner.py` 會呼叫兩次 `run.py`。候選 CI 設定 `UX5_SHA` 時，雙例通過後另執行下述 S21.2 單案。S00.1 正負例各自建立獨立合成世界，分別寫入 `positive/`、`negative/`，run ID 各加 `-positive`、`-negative`。不得跨輪拼接。直接執行 `run.py` 預設選 S00.1，可加 `--negative` 只跑故意失敗的斷言。`--negative` 只允許單選 S00.1。`--all` 依同一份登錄表將每個探測各執行一次。S07.1 使用獨立的未簽資料，其餘共用原工作台。整輪使用同一份選案、SHA 與收據。受阻數依登錄表和實際結果計算。即使已登錄探測全數成功，仍有未對應的案例時就會退出 2。有任一探測斷言失敗時退出 1。
 - `run.fixture` 除 S07.1 外載入產品版 UX4 `build_fixture("smoke")` 與 `apps/admin/tests/serve-workbench.py`。服務只監聽本輪的 127.0.0.1 動態埠。核對 test、synthetic、14 個模組、`/internal/platform/dev-identities`、`/internal/platform/world` 與 `synthetic_identities.SYNTHETIC_TENANT_ID`。合成 tenant 固定，每輪以 run ID 和程序隔離。無自訂產品 URL。
 - 以 `/admin/?as=service-agent#/work` 進入 `App.tsx` 的 Workbench。在 1280、1440、1600 × 900、zh-TW、Asia/Taipei 選「近期完成」並搜尋合成案件。比對畫面與客服身分 `GET /api/v1/work-items` 讀到的 12 個 support 原件。平台管理員只讀事件轉送數與 outbox 筆數，核對前後一致及頁面寫請求為零。未驗任何業務命令、真 provider 呼叫或持久化。
 - 正例必須退出 0 且三個寬度一致。負例在首個寬度取得同樣 12 筆後故意期待 13，必須退出 1、留下 FAIL 與 `completed-count`。雙例程式核對兩次收據、校驗器及 runner 退出碼，其他失敗原因均不能通過。缺瀏覽器或依賴會中止，沒有 DOM 替代。
@@ -289,6 +289,37 @@ python3 "$U/receipt.py" artifacts/ux5-audit --case S20.1 --channel chrome \
   --product-sha "$TOOL" --tool-sha "$TOOL" --run-id audit-01 --receipt-sha256 "$RECEIPT_SHA256"
 ```
 
+### S21.2 恢復佇列與未知退款原筆
+
+`UX5-UAT-DEV-15` 接回 [UX5-UAT W01、W02、W03](../../../project/ux-v5-workpackets/UX5-UAT.md) 和 [UX5-OPS W01、W02](../../../project/ux-v5-workpackets/UX5-OPS.md) 的查閱部分。依 [UC-21-C](../../../docs/ux-v5/text/UC_21.txt)、[S21.2](../../../docs/ux-v5/text/S21_2.txt) 和 [States](../../../docs/ux-v5/text/States.txt)，驗證未知時保留原操作與等待狀態。只選 S21.2，UC-21-C 的完整流程、例外與 E2E-07 均未取得整案通過。
+
+以下命令限可啟動合成工作台的授權環境。先在受驗 checkout 執行第一條 Python 命令，保存該輪印出的 `receipt SHA256` 作為 `RECEIPT_SHA256`，再以相同選案重驗。下載 CI 原件後只需用當輪目錄、版本、run ID 及摘要執行第二條命令。
+
+```bash
+U=tests/e2e/ux5_uat
+SHA=$(git rev-parse HEAD)
+args=(artifacts/ux5-recovery --case S21.2 --channel chrome --product-sha "$SHA" --tool-sha "$SHA" --run-id recovery-01)
+python3 "$U/run.py" "${args[@]}"
+python3 "$U/receipt.py" "${args[@]}" --receipt-sha256 "$RECEIPT_SHA256"
+```
+
+[run.build_worlds](run.py) 只在準備階段由 `UnknownRefund` 使用 [approve_and_send](../../../qa/test_ux_v4_finance.py) 建立一次合成退款。M14 兩筆執行稽核包含逾時後按原鍵查證，fake provider 只收到一次提交。S16.2 與 S21.2 共選時使用同一份退款與付款資料。[正式 router](../../../apps/api/src/modules/recovery/http.py) 與 [RecoverySources](../../../apps/api/src/modules/recovery/sources.py) 讀取同一工作台，沒有替換 handler、授權或回應。
+
+| 每寬操作 | [recovery.mjs](recovery.mjs) 與 [recovery_evidence](receipt.py) 核對內容 |
+|---|---|
+| 財務作業員進入 `/admin/?as=finance-operator#/operations/jobs` | UI-34 → [RecoveryWorkbench](../../../apps/admin/src/features/recovery/RecoveryWorkbench.tsx)。從正式清單定位唯一未知退款。依序選退款、已失敗（空清單）、結果未知，以原執行的 Correlation ID 按 Enter 搜尋 |
+| 從「重新載入」按 Tab、Enter，進入原列詳情 | 核對清單、詳情的原退款與付款 ID、查詢鍵指紋、原請求與最後處理紀錄。退款原件為 `reconciliation_required` v6。恢復紀錄為 `unknown` v1，詳情強 ETag 為 `"1"`，尚無查詢、交接與歷史。兩種版本分開核對 |
+| 從詳情標題按 Tab、Enter 返回 | 焦點回到同一列，保留篩選且詳情收合。Shift+Tab、Enter 重載佇列並重開原列。整頁重載後核對新清單，再從清單重選同一原筆 |
+| 詳情開啟時切換至 `sales` | 佇列 403，顯示「此身分沒有原業務的恢復權限。」無殘留列、原件、隱藏識別或詳情。另以同一身分直接 GET 原筆詳情，兩次均核對完整中性 problem 與追蹤碼 |
+| 前後核對 | 每寬 12 筆業務 GET，其中 10 筆 200、2 筆 403。瀏覽器只放行同源 GET。核對 ASGI 觀察、原件、命令收據、事件、稽核及 M07／M09／M14 記憶體快照。查閱期間簽署、出款、交付與 provider 查詢增量均須為零。不得按「查詢原始結果」或交接，也不送 `/actions` |
+
+[候選 CI](../../../.github/workflows/ci.yml) 沿用 `ux5-uat` 的字型檢查、`UX5_SHA` 與 `pair` 入口。S00.1 正負例成功後，[browser_pair](test_runner.py) 執行獨立單選 `ci-<run_id>-<run_attempt>-recovery`。正常重驗須退出 0，故意改用 `-positive` 的 run ID 必須由正式校驗器因混輪退出 2。任一步不符就使 CI 失敗。從同輪 `ux5-uat-<run_id>-<run_attempt>` 取回 `revisions.txt`、`pair.exit`、`pair.log` 以及 `pair/recovery/` 下列原件。
+
+- `receipt.json`、`effects-recovery.json`（瀏覽器 GET 與畫面觀察）、`effects-recovery-world.json`（原件、ASGI 摘要與計數）。檔名沿用現有上傳清單，不保存授權標頭或明文冪等鍵。
+- `work-recovery-{queue,empty,detail,return,refresh,denied}-<width>.png`。1280、1440、1600 × 900 各六張，載入繁中字型、將目標置於畫面內、遮住身分選單。失敗時保留階段及可取得的 `failure` 截圖。收據驗尺寸與摘要，中文可讀性與焦點外觀仍需目視核對。
+
+**驗收邊界**　供應商治理、資安與個資的獨立 router 未由這條產品路徑證明接線。S21.2 其餘視圖、權限或版本變動後的修復、復原演練、持久化、真供應商、Windows Edge、完整 89 流程／199 例外／60 畫面／7 條 E2E 及外部驗收留母卡。合併後以實際 merge SHA 接回 UX5-UAT，重新驗證整合版。
+
 ### S21.4 經營分析與來源下鑽
 
 限上述授權環境。以同一完整 SHA 執行工具及產品。使用新目錄，保留該輪印出的 receipt SHA256 再獨立重驗。
@@ -330,6 +361,33 @@ python3 "$U/receipt.py" artifacts/ux5-pair/positive --product-sha "$PRODUCT" --t
 | 2 | 有 BLOCKED、缺依賴、無效證據或參數錯誤。無可信版本、選案或可用輸出目錄時直接拒絕，不寫收據 |
 
 `receipt.json` 保存來源與 fixture 雜湊、命令退出碼、逐列 SHA、run/tenant、test ID、入口、實跑與略過數、結果、原因與證據 SHA256。未接線列保留空 test ID 與入口。每個 test 跨寬度只算一次。`browser.json` 是去識別的操作與斷言紀錄，`work-<width>.png` 和 `effects-<width>.json` 是對應的截圖與副作用核對。保留整個輸出目錄和獨立的收據雜湊。校驗器重建每列並比對，不信任傳入總數。雜湊無法證明操作者或業務正確性，須獨審畫面。不得上傳含 headers 或憑證的原始網路紀錄。
+
+## UX5-UAT-DEV-15 驗證紀錄
+
+首次交付，無前輪退修。隔離分支 `codex/ux5-uat-dev-15` 的基準為 [DEV-14 合併](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/306) `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。下表首版程式為 `3adf50b63a99d622c6cf7e6548486f9ea26d6c0f`，只補文件後的首輪 PR head 為 `76e7e2901f7cb6ccdcc57ac53ef24b38d789de40`。候選完整 SHA、同版 CI、Antigravity 獨審及合併 SHA 分別見本卡 handoff、PR 與 GitHub bus。
+
+| 驗收與觸發方式 | 實作與實跑結果 | 界線 |
+|---|---|---|
+| 登錄與錯版選案 | 基準以單案指令、run ID `pre-recovery`，runner 與重驗均退出 2，0 執行，收據 SHA256 `1e7e65b025cb124d4c08d1296e622168079ef9f0fb5da1184f7e1d6e2478f823`。[test_receipt.py](test_receipt.py) 新增 `-k recovery` 時，錯版未拒絕，1 敗、退出 1。加入 `PROBES` 後 1 過、退出 0 | 不連帶選入 UC-21-C/F/G、S21.3 或 E2E-07 |
+| 原件、拒讀與零重送 | [test_read_boundary](test_recovery.py) 禁止 socket bind，以 TestClient 實際 GET 36 次，30 筆 200、6 筆 403。退款提交 1 → 1，恢復命令、案件、事件各 0 → 0，簽署與通路呼叫無增量。共選回歸另核同一筆退款與付款資料，置換來源即拒絕 | 合成付款、簽署與交付，記憶體 repository。未修改產品、API、權限、事件、migration 或正式設定 |
+| 篩選、鍵盤與圖證 | [test_mounted_recovery_app](test_recovery.py) 在記憶體建置 App，只在 fetch 邊界回放上述原件，驗實際欄位、按鈕、原列返回焦點、重新掛載及切換身分清除。只查閱，未啟動業務命令 | jsdom 不驗瀏覽器 Tab 順序、真正整頁重載或繁中截圖。VM 實機執行 0 次，候選 Chrome 由授權 CI 另驗 |
+| 缺證、混輪與失敗傳遞 | [test_recovery.py](test_recovery.py) 竄改版本、ETag、追蹤碼、拒讀內容、HTTP、副作用、原圖、步驟及執行數，再計算外層摘要，正式校驗器拒絕。CLI 驗局部成功、互動失敗及缺證退出 0、1、2。PATH 僅提供 Git、以絕對路徑執行 Python，run ID `offline-no-node` 的兩個 CLI 均退出 2，收據 SHA256 `6a116dba78fb0d0e662dc893bf49cd287225b635dc62ec5b25191c5d8c43eca0` | 離線 PNG 與瀏覽器資料為格式測資，沒有實機驗收效力 |
+| 同候選回歸與接回 | [test_runner.py](test_runner.py) 的全選回放有 13 個局部樣本通過、342 個 BLOCKED，總退出 2。互動失敗優先，退出 1。[test_ci_integration.py](test_ci_integration.py) 驗 CI 入口、混輪拒絕、缺圖非零與原件上傳清單 | 皆保留 `coverage=PARTIAL`、`acceptance=NOT_RUN`。獨審核對作者、版本、Chrome 原件及必要 CI，合併後接回 UX5-UAT。原卡及其候選未變動 |
+
+離線環境使用 Python 3.12.3、pytest 9.2.0、Node 22.23.5，`export PYTHONPATH=.:apps/api/src:tests/e2e/ux5_uat LONGHAO_DECISION_SQLITE_PATH=:memory: PYTHONDONTWRITEBYTECODE=1`、`U=tests/e2e/ux5_uat`、`out=$(mktemp -d)`。
+
+| 程式版命令 | 結果 |
+|---|---|
+| `python3 -m pytest -q -rs --tb=short "$U" --junitxml="$out/ux5.xml"` 與 `grep -q ' skipped="0"' "$out/ux5.xml"` | 928 過、0 敗、0 錯誤、0 略過，退出 0。含 S21.2 的 81 項。有 Starlette TestClient 的 httpx 棄用提示 |
+| `for mod in "$U"/*.mjs; do node --check "$mod" || exit 1; done`、`node --test --test-reporter=tap "$U/audit-reload-races.test.mjs"` | 14 支語法通過，13 項重載回歸通過，0 敗、0 略過、0 待辦，皆退出 0 |
+| `python3 scripts/validate_contracts.py`、`python3 scripts/validate_sql.py`、`python3 scripts/check_public_repository.py` | 240 個操作、407 個 schema、64 份事件契約，7 份 SQL 語法，1,790 個檔案的指定公開檢查，皆退出 0。未執行資料庫或 RLS |
+
+### 首輪 CI 的拒讀詳情逾時
+
+[PR #309](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/309) 首輪 `76e7e2901f7cb6ccdcc57ac53ef24b38d789de40` 本機重跑 928 過、0 略過，退出 0。[Chrome 工作](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50602845719/job/156141466201) 的 S00.1 正負例符合預期，S21.2 三寬均在 `denied_detail` 逾時。[原件 17355934858](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50602845719/artifacts/17355934858) ZIP 摘要核對相符。以原版及 `ci-50602845719-1-recovery` 重驗 `85a251a2df8ed021a89ff9e3af8487ae086ad3a1b853df0e914c0dfc2dde745d`，結果 FAIL、退出 1。
+
+- `effects-recovery-world.json` 已記錄 36 筆 GET、6 筆拒讀及 0 寫入。`effects-recovery.json` 每寬完成至切換身分的拒讀佇列，缺最後一筆詳情回應。原 `page.evaluate` 等到 fetch 回傳標頭後即結束，頁面未消耗本文。以 Node 22.23.5 對原回呼傳入 403 JSON Response，`assert.ok(response.bodyUsed)` 失敗，退出 1。
+- 修正僅及探測器的直接拒讀 GET。[readDeniedDetail](recovery.mjs) 在頁面內讀完並回傳 JSON，保留對實際請求、身分、狀態、ETag、追蹤碼與 ASGI 摘要的核對。相同 Node 重現改用新回呼，本文已讀且拒絕碼正確，退出 0。[test_denied_detail_reads_body_in_page](test_recovery.py) 使用同輪 TestClient 原件回歸。未放寬超時、必查欄位或零重送斷言。修後實機結論須以新 head 的 run 與原件為準。
 
 ## UX5-UAT-DEV-14 驗證紀錄
 
@@ -673,9 +731,9 @@ PYTHONPATH=.:apps/api/src python3 -m pytest -q \
 
 [ci.yml](../../../.github/workflows/ci.yml) 的 `ux5-uat` 對同 repo PR 使用 `pull_request.head.sha`，對既有 main push 和手動執行使用事件 SHA。每個事件只排一次，不依修改路徑分流。外部 fork 在 checkout 前拒絕執行合成服務。原契約與資料庫工作保留既有 checkout 語義。合併後另驗時，須核對該次實際 checkout 與指定 merge SHA。
 
-1. `revision` 寫出預期值與實際 HEAD，不符即停止。Linux runner 安裝並確認繁體中文字型後，`pair` 用同一完整 SHA 呼叫上方雙例程式，run ID 為 `ci-<run_id>-<run_attempt>`。工具內的 `receipt.binding` 另核對來源檔與產品 fixture。雙例退出 0 只表示正例通過且負例確實因 `completed-count` 失敗。
+1. `revision` 寫出預期值與實際 HEAD，不符即停止。Linux runner 安裝並確認繁體中文字型後，`pair` 用同一完整 SHA 呼叫上方雙例程式，run ID 為 `ci-<run_id>-<run_attempt>`。工具內的 `receipt.binding` 另核對來源檔與產品 fixture。S00.1 正例通過且負例確實因 `completed-count` 失敗後，DEV-15 另要求 S21.2 單案及其混輪拒絕檢查通過。
 2. Python 依賴安裝完成後，即使雙例失敗仍執行 `offline` 與 `dom`。兩步分別檢查 pytest JUnit 與 Node TAP 的略過數，非零退出碼會保留。原逐模組 pytest 前先安裝 admin 依賴並確認 jsdom，防止 M01 互動案例被略過。DOM 僅驗元件行為，Chrome 雙例獨立執行。
-3. 在 Actions 下載 `ux5-uat-<run_id>-<run_attempt>`，保留 14 天。`always()` 收集 `revisions.txt`、已執行步驟的 `*.exit`、雙例標準輸出 `pair.log` 與 `pair/{positive,negative}/` 下已有的收據、操作紀錄、截圖和副作用檔。逐例退出碼見收據的 `exit_code`，子命令見 `commands`。用該輪 Actions 紀錄印出的雜湊和 ID 依上節重驗。正例受阻會停止雙例，啟動前失敗可能沒有收據或截圖。保留實際產物，不補造空白證據或上傳原始網路紀錄。
+3. 在 Actions 下載 `ux5-uat-<run_id>-<run_attempt>`，保留 14 天。`always()` 收集 `revisions.txt`、已執行步驟的 `*.exit`、探測標準輸出 `pair.log` 與 `pair/{positive,negative,recovery}/` 下已有的收據、操作紀錄、截圖和副作用檔。逐例退出碼見收據的 `exit_code`，子命令見 `commands`。用該輪 Actions 紀錄印出的雜湊和 ID 依上節重驗。正例受阻會停止雙例，啟動前失敗可能沒有收據或截圖。保留實際產物，不補造空白證據或上傳原始網路紀錄。
 
 在已安裝相依套件的乾淨 Linux checkout，以下為 `dom` 的建置與測試命令。涵蓋 admin 的 Node 測試、工作清單與恢復焦點、研究換檔和各模組 UX5 測試。須保留整份 checkout，analytics 會呼叫 Python 的 OpenAPI 校驗。
 
