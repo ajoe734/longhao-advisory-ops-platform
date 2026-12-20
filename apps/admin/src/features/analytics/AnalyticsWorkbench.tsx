@@ -213,12 +213,10 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
   if ((metric.state === "complete" && unitCostIssue(metric) === "conflict") || complete.some(group => unitCostIssue(group) === "conflict")) return true;
   // Only the allocated numerator is in cents. A per-customer quotient can be finer.
   // Groups and distinct records are separate subsets of the same complete parent.
-  let subsetLimit = allocated;
-  if (metric.state === "complete" && isAmount(metric.numerator)) {
-    const parent = costCents(metric.numerator);
-    if (parent === null || (allocated !== undefined && parent > allocated)) return true;
-    subsetLimit = parent;
-  }
+  const parentAmount = metric.state === "complete" && isAmount(metric.numerator)
+    ? costCents(metric.numerator) : undefined;
+  if (parentAmount === null || (allocated !== undefined && parentAmount !== undefined && parentAmount > allocated)) return true;
+  const subsetLimit = parentAmount ?? allocated;
   const parentCount = metric.state === "complete" ? customerCount(metric.denominator) : null;
   let groupCount = 0n;
   let subtotal = 0n;
@@ -264,6 +262,7 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
   const fullParent = observed.length === metric.observations &&
     observed.every(row => row.id.trim() && row.group && Object.hasOwn(chainLabels, row.group)) &&
     new Set(observed.map(row => row.id)).size === observed.length;
+  if (fullParent && parentAmount !== undefined && observedTotal !== parentAmount) return true;
   for (const [key, part] of byChain) {
     const group = metric.groups.find(row => row.key === key);
     const expected = group?.observations;
