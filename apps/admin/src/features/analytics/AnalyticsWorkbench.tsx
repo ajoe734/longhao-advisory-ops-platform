@@ -157,7 +157,7 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
 // only available evidence. A revenue gap can legitimately suppress finance totals.
 function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], page?: RecordPage) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
-  if (!metric || metric.state === "restricted" || metric.state === "unavailable") return false;
+  if (!metric || metric.state === "restricted") return false;
   // All five categories have been verified, even if reported totals disagree.
   const allocated = chainTotals && [...chainTotals.values()].reduce((sum, amount) => sum + amount, 0n);
   // Complete segmentation identifies each chain even if revenue gaps suppress
@@ -165,36 +165,38 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete"));
   const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
-  // usePeriod rejects duplicate keys. Even a subset of distinct chains
-  // cannot consume more than the entire verified allocation.
-  let observed = 0n;
-  return metric.groups.some(group => {
-    if (group.state !== "complete") return false;
-    // A returned chain can lack its displayed total even with complete allocations.
-    const matches = data.chains.filter(row => row.id === group.key);
+  function conflictsWithChain(key: string, numerator: bigint | null, single: boolean) {
+    const matches = data.chains.filter(row => row.id === key);
     const chain = matches.length === 1 ? matches[0] : undefined;
-    const numerator = costCents(group.numerator);
-    if (allocated !== undefined && numerator !== null) {
-      if (Object.hasOwn(chainLabels, group.key)) observed += numerator;
-      if (numerator > allocated || observed > allocated) return true;
-    }
-    const checkAllocation = data.state === "complete" || allChainsObserved || matches.length > 0 || group.observations === 1;
-    if (chainTotals && Object.hasOwn(chainLabels, group.key)) {
+    if (chainTotals && Object.hasOwn(chainLabels, key)) {
       // Independent samples may cover less than this chain, never more.
-      const limit = chainTotals.get(group.key) ?? 0n;
-      if (numerator === null || numerator > limit || (checkAllocation && numerator !== limit)) return true;
+      const limit = chainTotals.get(key) ?? 0n;
+      const exact = single || data.state === "complete" || allChainsObserved || matches.length > 0;
+      if (exact ? numerator !== limit : numerator !== null && numerator > limit) return true;
     }
-    // A unique finance row remains evidence when duplicate rows prevent summation.
-    if (comparable && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
-    // Duplicate rows prevent summation, but the observed record and its
-    // source versions can still contradict the summary and finance snapshot.
-    if (page?.metric !== metric.id) return false;
-    return page.records.some(record => {
-      if (record.group !== group.key || record.state !== "observed") return false;
-      if (numerator === null || costCents(record.numerator) !== numerator) return true;
-      return record.sources.some(ref => data.allocations.some(({ source }) =>
-        traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
-    });
+    return comparable && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost);
+  }
+
+  const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
+  for (const group of complete) {
+    const numerator = costCents(group.numerator);
+    // Unknown group keys have only the global bound. Known chains are disjoint
+    // (usePeriod rejects duplicate keys), so their individual limits imply it.
+    if (allocated !== undefined && numerator !== null && numerator > allocated) return true;
+    if (conflictsWithChain(group.key, numerator, group.observations === 1)) return true;
+  }
+
+  // Both the group and whole-metric drills can return observed chain records
+  // even when a denominator or the summary group is missing.
+  if (page?.metric !== metric.id) return false;
+  return page.records.some(record => {
+    if (record.state !== "observed") return false;
+    const numerator = costCents(record.numerator);
+    const group = complete.find(row => row.key === record.group);
+    if (group && (numerator === null || numerator !== costCents(group.numerator))) return true;
+    if (record.group && conflictsWithChain(record.group, numerator, true)) return true;
+    return record.sources.some(ref => data.allocations.some(({ source }) =>
+      traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version));
   });
 }
 
