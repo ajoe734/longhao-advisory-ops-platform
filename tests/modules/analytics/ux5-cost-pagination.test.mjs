@@ -62,14 +62,34 @@ doc = yaml.safe_load(open("api/openapi.yaml"))
 def checked(name, value):
     Draft202012Validator({"components":doc["components"], "$ref":"#/components/schemas/Analytics"+name}).validate(value)
     return value
-def samples(actor, hidden_role, parent=False):
+class SplitCosts(Costs):
+    def economy(self, tenant, period):
+        d = super().economy(tenant, period)
+        return replace(d, costs=tuple(replace(c, weights=(("guided_member",1999),("online_model",1)))
+            if c.category == "shared_research" else c for c in d.costs))
+
+    def metric(self, tenant, identifier, period, principal):
+        d = super().metric(tenant, identifier, period, principal)
+        if identifier != "service_cost_per_customer":
+            return d
+        rows = [replace(r, numerator=Decimal("2.50")) for r in d.samples]
+        rows[-2] = replace(rows[-2], numerator=Decimal("4.99" if self.size == 40 else "2.49"),
+                           denominator=Decimal(2 if self.size == 40 else 1))
+        rows[-1] = replace(rows[-1], group="online_model", numerator=Decimal("0.01"))
+        return replace(d, samples=tuple(rows))
+
+def samples(actor, hidden_role, parent=False, split=False):
     p = PERSONAS_BY_KEY[actor].principal()
-    facts = Costs(str(p.tenant_id))
+    facts = (SplitCosts if split else Costs)(str(p.tenant_id))
     service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("${cutoff}"))
     out = {}
-    for size in (40, 50):
+    for size in (40, 41 if split else 50):
         facts.size, facts.hidden_role = size, hidden_role
         overview = checked("Overview", service.view(p, *args))
+        if split:
+            m = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
+            m["groups"][0]["observations"] = None
+            checked("Overview", overview)
         if parent:
             # view normally segments this metric. Exercise the complete parent allowed by OpenAPI.
             m = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
@@ -81,7 +101,7 @@ def samples(actor, hidden_role, parent=False):
         out[str(size)] = dict(overview=overview,
             economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
             pages=[checked("RecordResult", page) for page in pages])
-        if size == 40:
+        if size == 40 and not split:
             over = json.loads(json.dumps(pages))
             for page in over:
                 for row in page["records"]:
@@ -102,8 +122,10 @@ def samples(actor, hidden_role, parent=False):
 out = samples("finance-operator", "service_supervisor")
 out["supervisor"] = samples("service-supervisor", "finance_operator")
 out["parent"] = samples("service-supervisor", "finance_operator", parent=True)
+out["finance-operator"] = samples("finance-operator", "service_supervisor", split=True)
+out["service-supervisor"] = samples("service-supervisor", "finance_operator", split=True)
 print(json.dumps(out))
-`], { env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" }));
+`], { maxBuffer: 4 * 1024 * 1024, env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" }));
 
 async function mount(t, route, data, finance, identity = "finance-operator") {
   const { window } = new JSDOM('<div id="root"></div>', {
@@ -381,5 +403,68 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       assert.match(v.find(".analytics table").textContent, key === "50" ? /2 元/ : /2\.5 元/);
       noFinance();
     });
+  }
+}
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const actor of ["service-supervisor", "finance-operator"]) {
+    const finance = actor === "finance-operator";
+    for (const late of finance ? [false, true] : [false]) {
+      for (const scenario of ["39+1", "40/41", "absent", "known count", "amount only", "count only"]) {
+        if (finance && scenario === "count only") continue; // isolate count evidence from ledger comparisons
+        test(`${route} segmented coverage ${actor} ${scenario}, late ${late}`, async t => {
+          const split = fixtures[actor];
+          const data = structuredClone(split[scenario === "40/41" ? 41 : 40]);
+          const metric = costMetric(data);
+          assert.equal(metric.state, "segmented");
+          assert.equal(metric.observations, scenario === "40/41" ? 41 : 40);
+          assert.deepEqual(metric.groups.map(g => [g.key, g.state, g.observations]),
+            [["guided_member", "complete", null], ["online_model", "complete", 1]]);
+          const reject = !["39+1", "40/41"].includes(scenario);
+          if (reject) data.pages = structuredClone(split[41].pages);
+          if (scenario === "known count") metric.groups[0].observations = 39;
+          if (scenario === "amount only") metric.groups[1].observations = null;
+          if (scenario === "count only") Object.assign(metric.groups[1], { numerator: "0", value: "0" });
+          const records = data.pages.flatMap(page => page.records);
+          assert.equal(new Set(records.map(r => r.id)).size, 40);
+          assert.ok(records.every(r => r.state === "observed" && r.id.trim()));
+          assert.equal(records.filter(r => r.group === "guided_member").length, scenario === "39+1" ? 39 : 40);
+          assert.equal(data.pages[1].total, 40);
+          assert.equal(data.pages[1].next_offset, null);
+          const gate = Promise.withResolvers();
+          const v = await mount(t, route, data, late && gate.promise, actor);
+          await v.click("下一頁");
+          if (late) {
+            assert.equal(v.rows().length, 20);
+            v.button("收合來源紀錄").click();
+            await until(() => !v.rows());
+            gate.resolve();
+            await until(() => v.ready() || v.conflict());
+          }
+          if (reject) {
+            assert.ok(v.conflict(), "visible rows " + v.rows()?.length + ", cost " + v.amount("總服務成本"));
+            assert.ok(!v.rows() && !v.open());
+            if (finance) {
+              assert.equal(v.amount("已認列收入"), "5,800");
+              assert.equal(v.amount("總服務成本"), "—");
+              assert.equal(v.amount("服務貢獻"), "不可計算");
+            }
+            v.button("查資料缺口").click();
+            await until(() => v.find('.analytics section[aria-label="資料缺口"]'));
+            assert.ok(v.conflict() && !v.open());
+            Object.assign(data, structuredClone(split[40]));
+            v.conflict().click();
+            await until(() => v.open() && (!finance || v.ready()));
+          }
+          if (reject || late) {
+            await v.click("查看每戶服務成本來源");
+            await v.click("下一頁");
+          }
+          assert.ok(!v.conflict() && v.rows().length === 20);
+          if (finance) assert.equal(v.amount("服務貢獻"), "5,700");
+          else assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
+        });
+      }
+    }
   }
 }
