@@ -65,6 +65,35 @@ function timeline(t, onRelease, onReload = assert.fail) {
   });
 }
 
+const historyPath = row => `/api/v1/customers/${row.customer_id}/ownership-history`;
+const poolPath = "/api/v1/ownership/company-pool?limit=50";
+const page = items => Response.json({ items, next_cursor: null, as_of: first.updated_at });
+const choose = row => act(async () => button(row.customer_id).click());
+
+async function transfers(t, history, result) {
+  const app = rootFor(t);
+  const reads = [], posts = [];
+  const fetcher = async (url, init) => {
+    if (init.method === "POST") {
+      posts.push({ url, headers: new Headers(init.headers), body: JSON.parse(init.body) });
+      return result;
+    }
+    reads.push(url);
+    if (url === poolPath) return page([first, second].map(row => ({
+      id: "pool-" + row.id, customer_id: row.customer_id, entry_reason: "manual_release", claimed_by: null,
+    })));
+    const customer = [first, second].find(row => historyPath(row) === url);
+    assert.ok(customer, url);
+    return history(customer);
+  };
+  await act(async () => {
+    app.render(createElement(OwnershipTransfersScreen, {
+      path: "/ownership/transfers", template: "/ownership/transfers", fetcher,
+    }));
+  });
+  return { reads, posts, remove: () => act(() => app.render(null)) };
+}
+
 test("two clicks before React commits submit only one pending release", async t => {
   const pending = Promise.withResolvers();
   const send = t.mock.fn(() => pending.promise);
@@ -110,4 +139,55 @@ test("failed history read exposes a read-only retry and preserves the correlatio
   act(() => button("重試").click());
   assert.equal(reload.mock.callCount(), 1);
   assert.equal(send.mock.callCount(), 0);
+});
+
+test("UI-23 retries only the failed history GET and reassesses access on the response", async t => {
+  const retry = Promise.withResolvers();
+  let attempts = 0;
+  const { reads, posts } = await transfers(t, () => ++attempts === 1
+    ? Response.json(problem, { status: 503 }) : retry.promise);
+  await choose(first);
+  assert.match(main.textContent, /history_unavailable.*synthetic-read/);
+  await act(async () => button("重試").click());
+  assert.match(main.textContent, /時間軸載入中/);
+  assert.equal(release(), undefined);
+  outside.focus();
+  await act(async () => retry.resolve(page([{ ...first, allowed_actions: [] }])));
+  assert.equal(document.activeElement, outside);
+  assert.ok(release().disabled);
+  act(() => release().click());
+  assert.deepEqual(reads, [poolPath, historyPath(first), historyPath(first)]);
+  assert.equal(posts.length, 0);
+});
+
+test("UI-23 ignores an old history retry after customer change, denial and unmount", async t => {
+  const retry = Promise.withResolvers(), late = Promise.withResolvers();
+  let attempts = 0;
+  const { reads, posts, remove } = await transfers(t, row => {
+    if (row === second) return page([second]);
+    switch (++attempts) {
+      case 1: return Response.json(problem, { status: 503 });
+      case 2: return retry.promise;
+      case 3: return Response.json({ ...problem, status: 403 }, { status: 403 });
+      default: return late.promise;
+    }
+  });
+  await choose(first);
+  await act(async () => button("重試").click());
+  await choose(second);
+  outside.focus();
+  await act(async () => retry.resolve(page([first])));
+  assert.equal(document.activeElement, outside);
+  assert.match(main.textContent, /sales-b/);
+  assert.doesNotMatch(main.textContent, /sales-a|history_unavailable/);
+  await choose(first);
+  assert.match(main.textContent, /沒有權限.*synthetic-read/);
+  assert.doesNotMatch(main.textContent, /sales-a|sales-b|重試|釋出/);
+  await choose(first);
+  remove();
+  await act(async () => late.resolve(page([first])));
+  assert.equal(main.childElementCount, 0);
+  assert.equal(document.activeElement, outside);
+  assert.deepEqual(reads, [poolPath, ...[first, first, second, first, first].map(historyPath)]);
+  assert.equal(posts.length, 0);
 });
