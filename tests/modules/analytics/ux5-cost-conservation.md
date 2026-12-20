@@ -110,3 +110,22 @@ node --test --test-name-pattern='gap with' tests/modules/analytics/ux5-cost-cons
 
 1. finance.otherVersion 省略親帶認列及鏈列，三組完整時將親帶 313.33 加減一分，或再省略線上並由線上挪一分給親帶。module_facts.py、mock_facts.py 的 Sample 與 service.py 的 summarize、economics 共用按鏈分攤。AnalyticsWorkbench.tsx 的 usePeriod → costConflict 在 unavailable 缺列且 observations 為 2 或 null 時只限全體上界。應按已驗清冊比完整三組，保留單獨多筆觀測和缺列。
 2. 重複非親帶鏈或來源，親帶摘要與明細同步換 revised，labor-v7 版本相同。checkCosts 提前返回令 costConflict 略過唯一的親帶 313.33，AnalyticsComparison.tsx Source 仍可開啟 323.33 / 2。只比同幣別唯一列，保留重複原因與重讀。
+
+Node v22.23.5。舊版 App 與 3a76e49a 相同，在測試提交 `8b36f6caf70a1bcb7d79f1452ec256e3b9429d80` 跑第一行。第二、三行分別在兩次修正後跑。
+
+```sh
+node --test --test-reporter=spec --test-name-pattern='revenue gap omitted guided|matching revised' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-reporter=spec --test-name-pattern='revenue gap omitted guided' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-reporter=spec --test-name-pattern='duplicate .* gap with' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+| 情境 | 修前，合計 4 過、20 敗、0 略過，退出 1 | 修後與回歸 |
+| --- | --- | --- |
+| 兩入口收入缺口，完整三組 | 4995 對照 4 過。總額 800.02 或 800.00 共 8 敗，800.01 跨鏈相抵 4 敗，顯示 156.67 或 156.66 元 | `07bcb812aef4065ffcac237efabc6a18c52684a7` 16 過，退出 0。costConflict 逐鏈比已驗五類整數分，隱藏錯值並提示成本來源不一致。更正重讀可見 156.665 元，認列 2,400 或 1,800，未補列或總成本 |
+| 兩入口重複非親帶鏈或重複來源，摘要與明細皆 323.33 | 財務先到仍可下鑽 4 敗，晚到保留已納入 323.33 / 2 共 4 敗 | `55c6f82f9828d10e82b32ca79f4fdb8921574e60` 的 costConflict 獨立核對同幣別唯一鏈列，保留版本比對。重複情境 44 過，退出 0。衝突關閉成本明細，保留重複原因與認列 5,800。合法 313.33 / 2 可查，重讀新版可查 323.33 / 2 |
+
+首次額外親帶重複對照放了四列。55c6f82f 的專測 114 過，但 OpenAPI after hook 報 not ok，AnalyticsEconomics.chains 最多三列，雖 node -e 退出 0 仍判契約失敗。測試定稿 `12c96b993e3e4aab1bffe9789c4c355d07997301` 改用替換首列，保留兩個不同金額的親帶列，驗證不任選其一。
+
+55c6f82f 及 12c96b99 的 C 均為 294 過、0 敗、0 略過，退出 0，含原 10/999、零與缺值、獨立多筆 153.33、非成本下鑽、來源版本與恢復。定稿依前段 node --input-type=module -e 方式攔截 A 的 Response.json，after 逐行送 test_ux5_snapshot_consistency.py，114 過、0 敗、0 略過，599 份回應均無 OpenAPI 錯誤，無 not ok，退出 0。上列雙 tsc --noEmit、Vite 8.3.8 write:false、git diff --check origin/dev...HEAD 均退出 0。
+
+本輪僅修改 AnalyticsWorkbench.tsx 與本驗收文件、同名 .test.mjs。交審提交只補本段證據，完整 SHA 由本文最後提交與 PR #308 handoff 核對。dev 前進到 499bd658389fab981535ce327860f20e2c9b5293，僅 matching 變動，保留原共同基準。無 API、授權、樣式、migration 或正式設定變更。VM 未啟動服務、瀏覽器、PG，未接外部供應商。待 Codex 同 SHA 獨審、必要 CI 與合併，正式成本政策、來源及外驗仍由 UX5-KPI 接回。
