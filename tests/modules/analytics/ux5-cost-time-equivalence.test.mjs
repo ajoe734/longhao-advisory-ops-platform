@@ -450,8 +450,11 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     for (const response of [data.overview, data.economics, ...data.pages]) {
       response.period.as_of = nextCutoff;
     }
+    const metricsBefore = v.reads.filter(r => r.pathname.endsWith("/metrics")).length;
     v.button("套用").click();
-    await until(() => !v.rows() && v.ready() && v.open());
+    await until(() => v.reads.filter(r => r.pathname.endsWith("/metrics")).length > metricsBefore &&
+      v.reads.some(r => r.pathname.endsWith("/service-economics") && r.as_of === nextCutoff) &&
+      !v.rows() && v.ready() && v.open());
     await v.click("查看每戶服務成本來源", () => v.rows()?.length === 20);
     await v.click("下一頁", () => (v.rows()?.length === 20 && v.rows()[19].textContent.includes("customer-38")) || v.conflict());
     assert.ok(!v.conflict(), `${route} Taipei boundary equivalent Z timestamps raised false conflict`);
