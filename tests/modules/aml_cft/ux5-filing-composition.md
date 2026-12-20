@@ -2,11 +2,35 @@
 
 接回原卡 `UX5-AML`（[UX5-AML 工作包](../../../project/ux-v5-workpackets/UX5-AML.md) 的 W04、UC-17-C-N01／E01／E02 及 [S17.3](../../../docs/ux-v5/text/S17_3.txt)），延續 [DEV-3 生命週期與服務命令](ux5-filing-lifecycle.md) 與 [DEV-4 HTTP 驗證](ux5-filing-http.md)。原卡 `UX5-AML` 保留原交付與外部驗收；本卡只做可獨立驗證的開發，不代行外部操作，不更動 `UX5-AML` 或任何 `PRICING` 任務分工。
 
-## 基準、範圍與寫入核對
+## Codex2 接續與本輪驗證（2026-12-20）
+
+- Owner `Codex2`，獨審 `Codex`，交付分支 `codex2/ux5-aml-dev-6`，目標 `dev`。接手時 Supervisor 僅有本卡 worker `codex-20261220T062711Z-6868f7f1` 涉及 M04。原工作樹已無掛載，無法查證移除前的未提交內容。新工作樹僅有既存未追蹤的 `apps/admin/node_modules` 連結，未納入提交。
+- `git fetch origin` 後兩個任務分支均無遠端 head 或既有 PR，任務無鎖定候選。指定核對基準至本輪 dev 的 M04 程式、測試均無差異。原分支 `antigravity2/ux5-aml-dev-6` 保留於 `d0dd2f7352d7383ec7ee69fa1835c37ddb53f873`。依 `git rev-parse 76b0d69b^` 更正下方舊 base 的誤植。
+- 在指定分支快轉至 dev base `1b7513e52259a4d1c76aeea39d944f785a1fa576` 後，以 `git merge --no-ff antigravity2/ux5-aml-dev-6` 保留原三筆提交。驗證 HEAD `a146333877055b2fd788e9a5453cd1f1bb086878`。與原分支相比，模組程式與測試無差異。其後僅更新本紀錄，完整送審 SHA 以 PR head 與 handoff 核對。
+- 下列探針在 dev base 回傳兩個 `None`（exit 0），確認注入缺口仍在。合併後兩處均回傳 `SyntheticFilingProvider`（exit 0）。原卡接回位置與各驗收項的測試名稱見下方對照表。
+
+```bash
+VENV_PY="$AI_STATUS_ROOT/.venv/bin/python"
+PYTHONPATH=.:apps/api/src "$VENV_PY" -c 'from longhao_platform.app import PlatformRuntime; from longhao_platform.contracts import PlatformConfig; from longhao_platform.synthetic_world import existing_world; w=existing_world(PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=True))); print(w.service("M04","service").filing_provider); print(w.service("M04","filing_provider"))'
+```
+
+本輪於上述驗證 HEAD 重跑下方相同命令，使用共用虛擬環境。C、F 均包含在 A，未重複加總。每組 pytest 皆有 OpenTelemetry 與 Starlette TestClient 的相依套件棄用警告各一。
+
+| 檢查 | 通過 | 失敗 | 略過 | 退出碼 |
+| --- | ---: | ---: | ---: | ---: |
+| C 原生組裝、租戶隔離、恢復與拒絕 | 19 | 0 | 0 | 0 |
+| F 申報生命週期與 HTTP | 33 | 0 | 0 | 0 |
+| A AML 全模組 Python | 114 | 0 | 0 | 0 |
+| Q UX4 AML 與平台 runtime | 15 | 0 | 0 | 0 |
+| V 契約、文件、SQL 語法、公開倉庫 | 4 | 0 | 0 | 0 |
+
+V 涵蓋 240 個操作、407 個 schema、64 份事件契約及 7 個 SQL 檔的語法。無 migration 或 UI 變更。獨審與 CI 須另核對送審 SHA，外部及部署缺項見文末。
+
+## 原交付基準、範圍與寫入核對
 
 - 指定隔離分支：`antigravity2/ux5-aml-dev-6`，Owner：`Antigravity2`，Reviewer：`Codex`。
-- 核對基準：`2315035d1fb08a8d95e3335b7362685ed96d67fc`。執行 `git fetch origin` 後無遠端同名分支、PR 或等效 `aml_cft` 新交付，以 `git merge --ff-only origin/dev` 同步至完整 base `215caafcb94f0ddf4f4a8d95e3335b7362685ed96d67fc`（僅新增 `recovery` 模組 #232，與 M04 無寫入衝突）。
-- 程式與測試固定於 `76b0d69bae6f4963bf7d95448956df468098f8f0`，其後僅補寫本驗收紀錄；最終完整 candidate SHA 記於本卡 `handoff` 及 PR 本文，與遠端分支及 PR head 一致。可用 `git diff --exit-code 76b0d69bae6f4963bf7d95448956df468098f8f0 HEAD -- apps/api/src/modules/aml_cft tests/modules/aml_cft/test_ux5_filing_composition.py` 驗證程式碼零變動。
+- 核對基準：`2315035d1fb08a8d95e3335b7362685ed96d67fc`。執行 `git fetch origin` 後無遠端同名分支、PR 或等效 `aml_cft` 新交付，以 `git merge --ff-only origin/dev` 同步至完整 base `215caafcb94f0ddf4f4a89be9a989dfe4527f2e2`（僅新增 `recovery` 模組 #232，與 M04 無寫入衝突）。
+- 程式與測試固定於 `76b0d69bae6f4963bf7d95448956df468098f8f0`，其後僅補寫本驗收紀錄；原分支尚未發布。可用 `git diff --exit-code 76b0d69bae6f4963bf7d95448956df468098f8f0 HEAD -- apps/api/src/modules/aml_cft tests/modules/aml_cft/test_ux5_filing_composition.py` 驗證程式碼零變動。
 - 僅寫入 4 個授權檔案（未改共享 `ROUTES`、`service.py`、`filing.py`、`ports.py`、`domain.py`、`repository.py`、OpenAPI／事件／SQL 生成器、RBAC、身分設定或任何真實 provider）：
   1. [synthetic_filing.py](../../../apps/api/src/modules/aml_cft/synthetic_filing.py)：新增模組所屬 `SyntheticFilingProvider` 與 `synthetic_filing_for(config)`，實作 DEV-3 `FilingProviderPort`（`submit` / `lookup` / `is_fake=True` / `name`），只允許 `environment in {"development", "test"}`。
   2. [plugin.py](../../../apps/api/src/modules/aml_cft/plugin.py)：於既有 `register(runtime)` 注入 `filing_provider = synthetic_filing_for(runtime.config)` 至 `AmlCftService(..., filing_provider=filing_provider)` 與 `world.bind(..., filing_provider=filing_provider)`，不新增替代入口或狀態機；先完成環境檢查再建立 `world_for(runtime)`。
@@ -21,7 +45,7 @@ Python 3.12.3（repo `.venv`）、pytest 9.2.0、FastAPI 0.165.0，於工作樹�
 ```bash
 VENV_PY="${VENV_PY:-.venv/bin/python}"
 
-# P: 基準 215caafcb94f0ddf4f4a8d95e3335b7362685ed96d67fc 原生模組註冊缺口探針
+# P: 基準 215caafcb94f0ddf4f4a89be9a989dfe4527f2e2 原生模組註冊缺口探針
 PYTHONPATH=.:apps/api/src $VENV_PY -c '...'  # PlatformRuntime.bootstrap(PlatformConfig(environment="test", synthetic_providers=True))
 
 # C: 新增原生模組組裝與合成通路測試
