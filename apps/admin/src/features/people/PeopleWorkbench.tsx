@@ -269,7 +269,8 @@ function useStaffDrafts(session: PeopleSession) {
       if (dirty) changes.push({ ...key, fields });
     }
     if (!changes.length) return true;
-    if (!window.confirm(`尚有未送出的內容。確定要保留草稿並切換至「${destination}」嗎？\n證據、憑證、關聯 ID 和授權範圍須重新填選。取消會留在原表單。`)) return false;
+    const action = changes.some(change => change.fields.length) ? "保留草稿並切換" : "切換";
+    if (!window.confirm(`尚有未送出的內容。確定要${action}至「${destination}」嗎？\n證據、憑證、關聯 ID 和授權範圍須重新填選。取消會留在原表單。`)) return false;
     // Capture live inputs again, including edits still on screen after a rejected POST.
     put(...changes);
     return true;
@@ -285,13 +286,13 @@ function StaffForm({ drafts, view, purpose, locked, submit, onEdit, children }: 
 }) {
   const form = useRef<HTMLFormElement>(null);
   const { forms } = drafts;
-  const [reset, setReset] = useState(0);
   const entry = drafts.entries.find(row => sameView(row, view) && row.purpose === purpose);
-  const [initial] = useState(entry);
+  const [{ initial, reset }, setForm] = useState({ initial: entry, reset: 0 });
   useLayoutEffect(() => {
     const node = form.current!;
     forms.set(node, draftKey(view, purpose));
-    if (initial && !reset) {
+    if (reset) node.querySelector<HTMLElement>("select, input")?.focus();
+    if (initial) {
       for (const field of node.elements) {
         if (!(field instanceof HTMLInputElement || field instanceof HTMLSelectElement)) continue;
         const values = initial.fields.filter(([name]) => field.name === name).map(([, value]) => value);
@@ -307,11 +308,11 @@ function StaffForm({ drafts, view, purpose, locked, submit, onEdit, children }: 
     onEdit?.();
     drafts.put({ ...draftKey(view, purpose), fields: readEdits(event.currentTarget).fields });
   }}>
-    {initial && !reset && entry && <span role="status">已恢復未送出的草稿，請重新核對。</span>}
+    {initial && entry && <span role="status">已恢復未送出的草稿，請重新核對。</span>}
     {children}
     {entry && !locked && <button type="button" onClick={() => {
       drafts.remove(row => row === entry);
-      setReset(value => value + 1);
+      setForm({ initial: undefined, reset: reset + 1 });
       onEdit?.();
     }}>捨棄本表單草稿</button>}
   </form>;
@@ -334,6 +335,7 @@ function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
   const { result } = command;
   const attempt = command.attempts.get(id);
   const [selected, setSelected] = useState<ChangeKind | null>(null);
+  const refocusKind = useRef(false);
   const [invalidScope, setInvalidScope] = useState("");
   const allowed = result.kind === "ready" ? allowedChanges(result.value) : [];
   const saved = result.kind === "ready" ? drafts.entries.find(row => sameView(row, result.value) &&
@@ -420,9 +422,15 @@ function StaffDetail({ id, session, identity, drafts, onRefresh, onDenied }: {
       <summary>提出人員異動或申報</summary>
       <StaffForm key={kind} drafts={drafts} view={view} purpose={kind} locked={!!attempt}
         onEdit={() => setInvalidScope("")} submit={(event) => propose(event, kind)}>
-        <label>異動類型 <select value={kind} onChange={event => {
+        <label>異動類型 <select value={kind} ref={node => {
+          if (node && refocusKind.current) {
+            refocusKind.current = false;
+            node.focus();
+          }
+        }} onChange={event => {
           const next = event.target.value as ChangeKind;
           if (!attempt && next !== kind && allowed.includes(next) && drafts.leave(CHANGE_LABELS[next], kind)) {
+            refocusKind.current = document.activeElement === event.target;
             setInvalidScope("");
             setSelected(next);
           }

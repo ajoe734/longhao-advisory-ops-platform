@@ -158,10 +158,13 @@ test("review reasons stay with their own change, apart from the proposal and B",
 });
 
 test("a kind change never carries shared fields to the next proposal and can be cancelled", async t => {
-  const { model, proposal, prompts, visit } = await mount(t);
+  const { model, proposal, prompts, visit, window } = await mount(t);
   const kind = () => proposal().querySelector("select");
   fill(proposal(), { reason: "調職", effective_at: effective, evidence_id: id(32) });
+  kind().focus();
+  assert.ok(window.document.activeElement === kind());
   choose(kind(), "training");
+  assert.ok(window.document.activeElement === kind(), "the keyboard remains on the type selector");
   assert.equal(proposal().elements.reason.value, "");
   assert.equal(proposal().elements.effective_at.value, "");
   assert.equal(proposal().elements.evidence_id.value, "");
@@ -448,4 +451,56 @@ test("a rejected command leaves its editable inputs available for a confirmed sw
   await visit(A);
   assert.equal(proposal().elements.reason.value, "待修正");
   assert.equal(proposal().elements.evidence_id.value, "");
+});
+
+test("evidence alone warns before removal, unchanged defaults and cleared inputs do not prompt", async t => {
+  const { model, proposal, prompts, picker, visit } = await mount(t);
+  choose(proposal().querySelector("select"), "training");
+  assert.equal(proposal().elements.course_code.value, "analyst_report");
+  fill(proposal(), { reason: "暫填" });
+  fill(proposal(), { reason: "" });
+  await visit(B);
+  assert.equal(prompts.length, 0);
+  fill(proposal(), { evidence_id: id(45) });
+  model.confirm = false;
+  choose(picker(), A.staff_id);
+  assert.equal(picker().value, B.staff_id);
+  assert.equal(proposal().elements.evidence_id.value, id(45));
+  assert.match(prompts[0], /證據/);
+  assert.doesNotMatch(prompts[0], /保留草稿/);
+  model.confirm = true;
+  await visit(A);
+  await visit(B);
+  assert.equal(proposal().elements.evidence_id.value, "");
+  assert.equal(prompts.length, 2);
+});
+
+test("412 comparison remains separate until explicit reapply, then a reason is an unsent draft again", async t => {
+  const { model, window, decision, visit, posts } = await mount(t);
+  const button = label => [...window.document.querySelectorAll("button")].find(item => item.textContent === label);
+  model.expectedPosts = 1;
+  model.post = () => {
+    const view = model[staffPath(A)];
+    view.staff = { ...A, revision: 4 };
+    view.history[0].revision = 2;
+    return new Response(null, { status: 412 });
+  };
+  fill(decision(id(10)), { reason: "核對新版" });
+  decision(id(10)).querySelector("[value=approve]").click();
+  await until(() => button("比較差異"));
+  await visit(B);
+  await visit(A);
+  assert.equal(decision(id(10)), null);
+  assert.equal(button("重新套入仍有效內容"), undefined);
+  button("比較差異").click();
+  await until(() => button("重新套入仍有效內容"));
+  button("重新套入仍有效內容").click();
+  await until(() => decision(id(10)));
+  assert.equal(decision(id(10)).elements.reason.value, "核對新版");
+  await visit(B);
+  await visit(A);
+  assert.equal(decision(id(10)).elements.reason.value, "核對新版");
+  assert.equal(posts[0].version, '"1"');
+  assert.deepEqual(JSON.parse(posts[0].body), { decision: "approve", reason: "核對新版" });
+  assert.equal(window.sessionStorage.length, 0);
 });
