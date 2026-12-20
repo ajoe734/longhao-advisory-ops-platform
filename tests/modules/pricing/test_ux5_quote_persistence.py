@@ -374,6 +374,134 @@ def test_same_key_across_operations_conflicts(pg, service, sources):
     assert counts(pg) == (2 if loser == 0 else 1, 2, 0, 2, 2, 2)
 
 
+@pytest.fixture
+def connections(pg, monkeypatch):
+    # Retain even connections that never get as far as the audit chain.
+    opened = []
+    connect = psycopg.connect
+
+    def track(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        opened.append(db)
+        return db
+
+    monkeypatch.setattr(psycopg, "connect", track)
+    yield opened
+    assert all(db.closed for db in opened)
+
+
+def suppress_reservation(pg):
+    # Fault injection only. Exercise INSERT 0 + invisible receipt independently
+    # of whether the server normally raises 40001 during conflict detection.
+    pg.db.execute("""
+        CREATE FUNCTION public.skip_reservation() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RETURN NULL; END $$;
+        CREATE TRIGGER skip_reservation BEFORE INSERT ON core.idempotency_record
+        FOR EACH ROW WHEN (current_setting('pricing.skip_reservation', true) = 'on')
+        EXECUTE FUNCTION public.skip_reservation();
+    """)
+
+
+@pytest.mark.parametrize("case", ["replay", "payload", "operation", "revoked"])
+@pytest.mark.parametrize("inject", [False, True], ids=["concurrent", "zero_rows"])
+def test_same_key_committed_after_load(pg, service, sources, connections, monkeypatch, case, inject):
+    contender = CREATE_PG
+    if case == "payload":
+        contender = replace(CREATE_PG, payload={**CREATE_PG.payload, "terms_ref": "terms-2"})
+    elif case == "operation":
+        other = uuid4()
+        draft(service, sources, other)
+        contender = replace(REVISE, aggregate_id=other, expected_version=1, idempotency_key=CREATE_PG.idempotency_key)
+
+    pg.db.execute("""
+        INSERT INTO core.idempotency_record
+            (tenant_id,actor_id,operation,idempotency_key,request_sha256,expires_at)
+        SELECT %s,%s,'create_quote','filler-' || i,repeat('0',64),'infinity'
+        FROM generate_series(1,4096) AS i
+    """, (TENANT, SALES.actor_id))
+    pg.db.execute("ANALYZE core.idempotency_record")
+    if inject:
+        suppress_reservation(pg)
+
+    # Explain the actual completion UPDATE with A's parameters, role and RLS.
+    execute = psycopg.Connection.execute
+    plan = []
+
+    def observe(db, query, params=None, **kwargs):
+        if isinstance(query, str) and query.lstrip().startswith("UPDATE core.idempotency_record"):
+            plan.extend(execute(db, "EXPLAIN (COSTS OFF) " + query, params).fetchall())
+        return execute(db, query, params, **kwargs)
+
+    monkeypatch.setattr(psycopg.Connection, "execute", observe)
+    scope = sources.scope
+    attempts = []
+    winner = None
+
+    def interleave(*args):
+        nonlocal winner
+        assert all(db.closed for db in connections[:-1])
+        attempts.append(args)
+        binding = scope(*args)
+        if len(attempts) == 1:
+            # B has loaded its snapshot. Run A to commit on a separate connection
+            # before returning control to B, with no timing or thread assumptions.
+            waiting = connections[-1]
+            if inject:
+                waiting.execute("SET LOCAL pricing.skip_reservation = 'on'")
+            winner = commands(pg, authority()).execute(CREATE_PG, SALES)
+            assert not waiting.closed and connections[-1].closed
+            assert any("Index Scan" in line for line, in plan), plan
+            if case == "revoked":
+                sources.denied.add(contender.name)
+        return binding
+
+    sources.scope = interleave
+    if case == "replay":
+        replay = service.execute(contender, SALES)
+        assert replay == replace(winner, replayed=True)
+    else:
+        with pytest.raises(PlatformError) as error:
+            service.execute(contender, SALES)
+        expected = (404, "QUOTE_NOT_FOUND") if case == "revoked" else (409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+        assert (error.value.status, error.value.code) == expected
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert not winner.replayed and len(winner.event_ids) == 1
+    written = 2 if case == "operation" else 1
+    assert counts(pg) == (written, written, 0, 4096 + written, written, written)
+
+
+def test_missing_reservation_retry_is_bounded(pg, service, sources, connections):
+    suppress_reservation(pg)
+    scope = sources.scope
+
+    def skip(*args):
+        assert all(db.closed for db in connections[:-1])
+        connections[-1].execute("SET LOCAL pricing.skip_reservation = 'on'")
+        return scope(*args)
+
+    sources.scope = skip
+    with pytest.raises(PlatformError) as error:
+        service.execute(CREATE_PG, SALES)
+    assert (error.value.status, error.value.code) == (503, "QUOTE_PERSISTENCE_UNAVAILABLE")
+    assert len(connections) == 3
+    assert counts(pg) == (0, 0, 0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("damage", ["incomplete", "wrong_aggregate"])
+def test_visible_invalid_receipt_fails_without_retry(pg, service, connections, damage):
+    service.execute(CREATE_PG, SALES)
+    if damage == "incomplete":
+        pg.db.execute("UPDATE core.idempotency_record SET completed_at=NULL WHERE tenant_id=%s", (TENANT,))
+    else:
+        pg.db.execute("""
+            UPDATE core.idempotency_record SET redacted_response=jsonb_set(redacted_response,
+                '{aggregate_id}',to_jsonb(%s::uuid)) WHERE tenant_id=%s
+        """, (uuid4(), TENANT))
+    denied(503, service.execute, CREATE_PG, SALES)
+    assert len(connections) == 2
+    assert counts(pg) == (1, 1, 0, 1, 1, 1)
+
+
 def test_two_decisions_one_expected_version(pg, service, sources):
     original = draft(service, sources)
     other = authority()
