@@ -333,6 +333,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       ["4995", "2497.5", false], ["313.34", "156.67", false],
       ["313.32", "156.66", false], ["313.34", "156.67", true],
       ["551.67", "275.835", false, "absent"], ["551.67", "275.835", false, "unavailable"],
+      ["313.34", "156.67", false, "absent"], ["323.33", "161.665", false, "unavailable"],
     ]) {
       test(route + " revenue gap omitted guided " + numerator + ", standard " + standard + ", offset " + offset + ", observations " + count, async t => {
         const snapshot = structuredClone(finance.otherVersion);
@@ -368,7 +369,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         const v = await mount(t, statement(), route, [], snapshot);
         await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === revenue);
         assert.match(v.find(".analytics table").textContent, /成本來源不一致/);
-        assert.doesNotMatch(v.find(".analytics table").textContent, /(?:2,497\.5|156\.67|156\.66|124\.17|275\.835|124\.175) 元/);
+        assert.doesNotMatch(v.find(".analytics table").textContent, /(?:2,497\.5|156\.67|156\.66|124\.17|161\.665|275\.835|124\.175) 元/);
         if (offset) Object.assign(online, { numerator: "248.35", value: "124.175" });
         Object.assign(group, { numerator: "313.33", value: "156.665" });
         v.button("重新核對成本").click();
@@ -482,4 +483,84 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     assert.match(v.find(".analytics-drill").textContent, /automatic_reconciliation_rate-source-1/);
     assert.ok(v.button("重新核對成本"));
   });
+}
+
+// Unfiltered page from the same service, cutoff and labor version as otherVersion.
+const allCosts = JSON.parse(execFileSync("python3", ["-c", `
+import json
+from dataclasses import replace
+from datetime import datetime
+from modules.analytics.mock_facts import MockFacts
+from modules.analytics.service import AnalyticsService
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from qa.test_ux_v4_analytics import QUERY
+
+class Replay(MockFacts):
+    def economy(self, tenant, period):
+        data = super().economy(tenant, period)
+        return replace(data, costs=tuple(
+            replace(c, evidence=replace(c.evidence, version="labor-v7")) if c.category == "labor" else c
+            for c in data.costs))
+
+principal = PERSONAS_BY_KEY["finance-operator"].principal()
+facts = Replay(str(principal.tenant_id))
+service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("2026-12-12T10:20:00.123456Z"))
+print(json.dumps(service.records(principal, "service_cost_per_customer", QUERY["period_start"],
+    QUERY["period_end"], QUERY["mode"], None, None, 0, 20)))
+`], { env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" }));
+assert.equal(allCosts.records.length, 3);
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const shape of ["group unavailable", "group absent", "metric unavailable"]) {
+    for (const late of [false, true]) {
+      for (const source of ["revised", "original", "otherVersion"]) {
+        test(route + " incomplete summary " + shape + ", " + source + ", late finance " + late, async t => {
+          const snapshot = structuredClone(finance.otherVersion);
+          const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
+          const grouped = shape === "group unavailable";
+          if (grouped) {
+            Object.assign(metric.groups.find(row => row.key === "guided_member"), {
+              state: "unavailable", numerator: null, value: null, denominator: "0", gaps: ["該期間沒有可用分母。"],
+            });
+            snapshot.records = finance[source].records;
+          } else {
+            metric.groups = metric.groups.filter(row => row.key !== "guided_member");
+            metric.observations = 2;
+            if (shape === "metric unavailable") Object.assign(metric, {
+              state: "unavailable", groups: [], observations: 0, gaps: ["該期間沒有可用分母。"],
+            });
+            snapshot.records = structuredClone(allCosts);
+            snapshot.records.records = allCosts.records.map(row =>
+              row.group === "guided_member" ? finance[source].records.records[0] : row);
+          }
+          const gate = Promise.withResolvers();
+          if (late) snapshot.waitForFinance = gate.promise;
+          const v = await mount(t, statement(), route, [], snapshot);
+          const open = () => grouped ? [...v.window.document.querySelectorAll(".analytics li")]
+            .find(li => li.textContent.includes("guided_member"))?.querySelector("button") : v.button("查看每戶服務成本來源");
+          const drill = () => v.find(".analytics-drill tbody");
+          const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800";
+          await until(() => open() && (late || ready()));
+          open().click();
+          if (late) await until(drill);
+          gate.resolve();
+          await until(() => ready() && (drill() || v.button("重新核對成本")));
+          if (source !== "otherVersion") {
+            assert.ok(v.button("重新核對成本"), drill()?.textContent);
+            assert.ok(!drill());
+            assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
+            assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
+            snapshot.records = grouped ? finance.otherVersion.records : allCosts;
+            v.button("重新核對成本").click();
+            await until(() => ready() && open());
+            open().click();
+            await until(drill);
+          }
+          assert.match(drill().textContent, /313\.33 \/ 2.*labor-v7/);
+          assert.equal(v.cells("總服務成本")[0], "800.01");
+          assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+        });
+      }
+    }
+  }
 }
