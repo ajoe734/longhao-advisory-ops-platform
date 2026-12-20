@@ -139,8 +139,8 @@ def summarize(rows: list[Sample], gaps: tuple[str, ...]) -> dict:
 
 
 def _valid_sample_evidence(sample: Sample, period: Period) -> bool:
-    return bool(sample.evidence) and all(
-        ref.at.tzinfo is not None and ref.at <= period.as_of for ref in sample.evidence
+    return isinstance(sample.evidence, (tuple, list)) and bool(sample.evidence) and all(
+        _source_key(ref) is not None and _valid_revision(ref, period) for ref in sample.evidence
     )
 
 
