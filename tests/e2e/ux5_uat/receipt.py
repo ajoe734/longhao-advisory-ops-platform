@@ -2044,7 +2044,8 @@ def aml_read(world, kind, http, original, audit, seen):
     path = "/api/v1/aml/cases/" + identifier + ("/filing" if filing else "")
     if denied:
         body = dict(type="https://problems.example.invalid/m04/forbidden", title="Forbidden", status=403,
-                    detail="staff role is not allowed for this operation", instance="urn:longhao:correlation:" + cid,
+                    detail="staff role is not allowed for this operation" if filing else "actor cannot read this AML case",
+                    instance="urn:longhao:correlation:" + cid,
                     code="forbidden", correlation_id=cid, retryable=False, field_errors=[], current_version=None)
     elif filing:
         body = world["history"]
