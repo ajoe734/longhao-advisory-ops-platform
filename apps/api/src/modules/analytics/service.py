@@ -301,6 +301,10 @@ class AnalyticsService:
         rows, conflict = unique(scoped, lambda row: row.id)
         # Check every in-period version before suppressing an incomplete cohort.
         issues = []
+        if not isinstance(data.version, str) or not data.version.strip():
+            # Records require a string. Keep the version absent without inventing one.
+            data = replace(data, version="")
+            issues.append("資料集缺少來源版本，待核對。")
         if conflict:
             issues.append("同一來源識別碼有不同樣本，待核對。")
         if any(not _valid_sample_evidence(row, period) for row in scoped):
