@@ -216,3 +216,128 @@ def test_persistent_chain(pg):
     settled = _command(pg.service(), case, body, 3, "submit-01")
     assert settled.status == 200 and settled.data["version"] == 5
     assert _command(pg.service(), case, body, 3, "submit-01").data == settled.data
+
+
+def _counts(pg, case):
+    return pg.db.execute("""
+        SELECT version,
+          (SELECT count(*) FROM aml.filing_intent),
+          (SELECT count(*) FROM aml.filing_receipt),
+          (SELECT count(*) FROM core.idempotency_record WHERE operation IN ('command_aml_filing','record_aml_filing_receipt')),
+          (SELECT count(*) FROM core.audit_event WHERE outcome='success' AND action LIKE '%%filing%%'
+             AND action<>'m04.get_aml_filing' AND classification='restricted_aml'),
+          (SELECT count(*) FROM core.outbox WHERE producer='M04' AND aggregate_id=c.id AND aggregate_version>1)
+        FROM aml.case_file c WHERE id=%s
+    """, (case,)).fetchone()
+
+
+def _child(dsn, folder, case, mode, body, key, barrier):
+    service = _service(dsn, folder, crash=mode == "crash")
+    if barrier:
+        barrier.wait(timeout=45)
+    if mode == "draft":
+        try:
+            _command(service, case, body, 1, key)
+        except StaleVersionError:
+            os._exit(41)
+        return
+    result = _command(service, case, body, 3, key)
+    assert result.idempotency_replayed and result.data["state"] == "accepted"
+    row, = service.get_aml_filing(OFFICER, case).data["revisions"]
+    assert row["document"]["content"] == CONTENT and row["decision"]["reason"] == REASON
+    assert row["intent"]["submission_id"] == result.data["receipt"]["submission_id"]
+    assert row["receipt"] == result.data["receipt"]
+
+
+def _processes(pg, case, mode, bodies):
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(len(bodies)) if len(bodies) > 1 else None
+    children = [ctx.Process(target=_child, args=(pg.dsn, pg.folder, case, mode, body, key, barrier))
+                for body, key in bodies]
+    try:
+        for child in children:
+            child.start()
+        for child in children:
+            child.join(75)
+        return sorted(child.exitcode for child in children)
+    finally:
+        for child in children:
+            if child.is_alive():
+                child.kill()
+                child.join()
+
+
+def test_restart_after_remote_acceptance_and_replay_after_ttl(pg):
+    case = _open(pg)
+    body = _approve(pg, case)
+    submit = [(body, "submit-01")]
+    assert _processes(pg, case, "crash", submit) == [72]
+    assert _counts(pg, case) == (4, 1, 0, 3, 3, 3)
+    pending, = pg.service().get_aml_filing(OFFICER, case).data["revisions"]
+    assert pending["state"] == "pending" and not pending["receipt"]
+    for actor, error in [(replace(OFFICER, tenant_id=OTHER), NotFoundError),
+                         (replace(OFFICER, roles=frozenset({"sales"})), ForbiddenError)]:
+        with pytest.raises(error):
+            _command(pg.service(), case, body, 3, "submit-01", actor)
+        with pytest.raises(error):
+            pg.service().get_aml_filing(actor, case)
+    with pytest.raises(ConflictError):
+        _command(pg.service(), case, body, 4, "submit-01")
+    assert (pg.folder / "calls").read_text().splitlines() == ["submit"]
+    # Admin simulates ordinary receipt retention in this disposable cluster only.
+    pg.db.execute("DELETE FROM core.idempotency_record WHERE response_status=202 AND operation='command_aml_filing'")
+    assert _processes(pg, case, "recover", submit) == [0]
+    assert _processes(pg, case, "read", submit) == [0]
+    assert _counts(pg, case) == (5, 1, 1, 3, 4, 4)
+    receipt = _command(pg.service(), case, body, 3, "submit-01")
+    assert receipt.data["submission_id"] == pending["intent"]["submission_id"]
+    correction = dict(DRAFT, action="correct", content="合成補正", correction_of=1)
+    _command(pg.service(), case, correction, 5, "correct-01")
+    old, new = pg.service().get_aml_filing(OFFICER, case).data["revisions"]
+    assert new["document"]["original_receipt_id"] == old["receipt"]["receipt_id"]
+    assert _command(pg.service(), case, body, 3, "submit-01").data == receipt.data
+    assert (pg.folder / "calls").read_text().splitlines() == ["submit", "lookup"]
+    assert pg.db.execute("SELECT count(*) FROM core.audit_event WHERE outcome='denied'").fetchone() == (5,)
+    for table, columns in (("core.outbox", "payload,idempotency_key"), ("core.audit_event", "redacted_changes"),
+                           ("core.idempotency_record", "redacted_response,idempotency_key"), ("core.job_lease", "checkpoint")):
+        shared = str(pg.db.execute(f"SELECT {columns} FROM {table}").fetchall())
+        assert all(value not in shared for value in ("受限合成", REASON, old["receipt"]["receipt_id"],
+                                                     old["intent"]["submission_id"], "submit-01"))
+
+
+@pytest.mark.parametrize("version", [4, 5])
+def test_fault_at_commit_rolls_back_business_audit_idempotency_and_outbox(pg, version):
+    case = _open(pg)
+    body = _approve(pg, case)
+    # The real driver reaches COMMIT after the final outbox insert. No mocked transaction.
+    pg.db.execute(f"""
+        CREATE FUNCTION public.fixture_fault() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'synthetic deferred failure'; END $$;
+        CREATE CONSTRAINT TRIGGER fixture_commit_fault AFTER INSERT ON core.outbox
+          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.aggregate_version={version})
+          EXECUTE FUNCTION public.fixture_fault()
+    """)
+    with pytest.raises(DependencyUnavailableError):
+        _command(pg.service(), case, body, 3, "submit-01")
+    calls = pg.folder / "calls"
+    if version == 4:
+        assert _counts(pg, case) == (3, 0, 0, 2, 2, 2) and not calls.exists()
+    else:
+        assert _counts(pg, case) == (4, 1, 0, 3, 3, 3) and calls.read_text() == "submit\n"
+    pg.db.execute("DROP TRIGGER fixture_commit_fault ON core.outbox")
+    result = _command(pg.service(), case, body, 3, "submit-01")
+    assert result.status == 200 and _counts(pg, case) == (5, 1, 1, 4, 4, 4)
+    assert calls.read_text().splitlines() == (["submit"] if version == 4 else ["submit", "lookup"])
+
+
+def test_two_processes_compete_on_same_case_version(pg):
+    case = _open(pg)
+    commands = [(DRAFT, "writer-a"), (dict(DRAFT, content="合成第二份"), "writer-b")]
+    assert _processes(pg, case, "draft", commands) == [0, 41]
+    assert _counts(pg, case) == (2, 0, 0, 1, 1, 1)
+    winner, = pg.service().get_aml_filing(OFFICER, case).data["revisions"]
+    body, key = next(pair for pair in commands if pair[0]["content"] == winner["document"]["content"])
+    assert _command(pg.service(), case, body, 1, key).idempotency_replayed
+    with pytest.raises(ConflictError):
+        _command(pg.service(), case, dict(body, content="changed"), 1, key)
+    assert _counts(pg, case) == (2, 0, 0, 1, 1, 1)
