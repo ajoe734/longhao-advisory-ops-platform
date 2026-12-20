@@ -1231,7 +1231,7 @@ def fixture_groups(selected):
 
 
 def capture_fixture(repo, folder, context, commands, env, active):
-    worlds = [probe.command for probe in active if probe.world]
+    worlds = {probe.command: probe.evidence_stem for probe in active if probe.world}
     for name in worlds:
         (repo / f"{name}-binding.json").write_text(json.dumps(context), encoding="utf-8")
     try:
@@ -1249,7 +1249,7 @@ def capture_fixture(repo, folder, context, commands, env, active):
             (repo / f"{name}-binding.json").unlink()
             path = repo / f"{name}-world.json"
             if path.is_file():
-                shutil.copyfile(path, folder / path.name)
+                shutil.copyfile(path, folder / f"{worlds[name]}-world.json")
 
 
 def collect(folder, context, rows, selected):
