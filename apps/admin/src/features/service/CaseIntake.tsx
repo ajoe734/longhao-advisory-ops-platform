@@ -80,11 +80,13 @@ function IntakeForm({ api }: { api: ServiceWorkspaceApi }) {
         if (!active.current) return;
         const status = failure instanceof M13ApiError ? failure.problem.status : undefined;
         // A rejected recovery cannot resolve a previously lost response.
-        if (!original && status && [400, 401, 403, 404, 409, 412, 422, 428].includes(status)) {
+        const refused = status && [400, 401, 403, 404, 409, 412, 422, 428, 429].includes(status);
+        if (!original && refused) {
           unresolved.delete(api);
-          setError(`受理遭拒（${status}），請核對資料與權限後再送出。`);
+          setError(status === 429 ? "已達速率限制（429），請稍後再送出。" : `受理遭拒（${status}），請核對資料與權限後再送出。`);
         } else {
           setOriginal(command);
+          if (refused) setError(`重送遭拒（${status}），原受理結果仍未確認。請洽主管核對原案，勿另建同案。`);
         }
         sending.current = false;
         setBusy(false);
@@ -110,7 +112,7 @@ function IntakeForm({ api }: { api: ServiceWorkspaceApi }) {
       <label>案件主旨<input name="subject" disabled={locked} defaultValue={original?.body.subject ?? undefined} maxLength={200} required /></label>
       <label>問題摘要<textarea name="description" disabled={locked} defaultValue={original?.body.description ?? undefined} maxLength={12000} required /></label>
       <button type="submit" disabled={busy}>{busy ? "受理中…" : original ? "重送原請求" : "建立案件"}</button>
-      {original && !busy && <p role="alert">受理結果尚未確認。請重送原請求以確認結果，勿另建同案。</p>}
+      {original && !busy && !error && <p role="alert">受理結果尚未確認。請重送原請求以確認結果，勿另建同案。</p>}
       {error && <p role="alert">{error}</p>}
     </form>
   </details>;

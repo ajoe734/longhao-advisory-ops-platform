@@ -127,6 +127,7 @@ for (const status of [408, 503, "missing id"]) {
     assert.ok(ui.field("subject").disabled);
     ui.field("subject").value = "修改";
     await ui.submit();
+    assert.match(ui.host.querySelector('[role="alert"]').textContent, /重送遭拒/);
     await ui.submit();
     assert.equal(http.posts.length, 3);
     assert.deepEqual(http.posts.slice(1), [http.posts[0], http.posts[0]]);
@@ -216,4 +217,18 @@ test("queue remount restores consent evidence only for the original API without 
   await ui.render();
   assert.equal(ui.field("subject").value, "");
   assert.equal(ui.field("subject").disabled, false);
+});
+
+test("initial rate limit is an explicit refusal, with no automatic retry", async t => {
+  const http = provider(() => problem(429), () => success());
+  const ui = await mount(t, http);
+  await ui.submit();
+  assert.equal(http.posts.length, 1);
+  assert.equal(ui.field("subject").disabled, false);
+  assert.equal(ui.field("subject").value, " 合成案件 ");
+  assert.match(ui.host.querySelector('[role="alert"]').textContent, /429.*稍後/);
+  ui.field("subject").value = "更正主旨";
+  await ui.submit();
+  assert.notEqual(http.posts[1].key, http.posts[0].key);
+  assert.equal(JSON.parse(http.posts[1].body).subject, "更正主旨");
 });
