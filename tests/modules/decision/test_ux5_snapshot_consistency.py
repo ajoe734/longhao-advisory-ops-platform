@@ -88,7 +88,7 @@ def test_callback_failure_releases_transaction_and_discards_changes(reader):
     _assert_recovered(reader)
 
 
-def test_load_failure_releases_transaction_before_next_write(reader):
+def _assert_load_denied(reader):
     db = reader._connection
     denied = []
 
@@ -105,6 +105,25 @@ def test_load_failure_releases_transaction_before_next_write(reader):
     finally:
         db.set_authorizer(None)
     assert denied == [True]
+
+
+def test_load_failure_releases_transaction_before_next_write(reader):
+    _assert_load_denied(reader)
+    _assert_recovered(reader)
+
+
+def test_load_failure_preserves_pending_rows_until_caller_rollback(reader):
+    db = reader._connection
+    db.execute("BEGIN IMMEDIATE")
+    pending = DecisionStore()
+    _add_pair(pending)
+    reader._write(pending)
+
+    assert reader.snapshot() == pending
+    _assert_load_denied(reader)
+    assert db.in_transaction
+    assert reader.snapshot() == pending
+    db.rollback()
     _assert_recovered(reader)
 
 
@@ -132,3 +151,14 @@ def test_nested_reads_leave_commit_to_atomic(reader):
     reader.atomic(write)
     assert not reader._connection.in_transaction
     assert reader.read(_counts) == (1, 1)
+
+
+def test_same_connection_write_cannot_take_over_read_transaction(reader):
+    def try_write(store):
+        with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+            reader.atomic(_add_pair)
+        assert reader._connection.in_transaction
+        assert reader.snapshot() == store
+
+    reader.read(try_write)
+    _assert_recovered(reader)
