@@ -210,15 +210,23 @@ async function scenario(t, start, who = "owner") {
   return { ...app, id, type, enter, click, query, switchTo, detail, alert, posts, transport };
 }
 
-test("shared App has no privacy route, shows blocked instead of an empty or successful case", async t => {
+test("shared App rejects an unknown identity before disclosing a privacy case", async t => {
   const ui = await scenario(t, "shared");
+  let observed;
+  ui.transport.after = (_request, response) => {
+    observed = response.clone();
+    return response;
+  };
   ui.type("invalid");
   await ui.click("查詢個資原案");
   await ui.alert("請輸入原案的完整 UUID");
   assert.equal(ui.requests.length, 0);
   await ui.query();
-  await ui.alert("路由尚未接線");
-  assert.equal(ui.requests[0].url, prefix + ui.id);
+  assert.equal(observed.status, 401);
+  assert.equal((await observed.json()).code, "AUTHENTICATION_REQUIRED");
+  await ui.alert("登入已失效，請重新登入。");
+  assert.equal(ui.find("#privacy-id").value, "");
+  assert.deepEqual(ui.requests.map(r => [r.method, r.url, r.actor]), [["GET", prefix + ui.id, "owner"]]);
   assert.equal(ui.posts.length, 0);
   assert.ok(!ui.button("受理原案") && !ui.find("#privacy-detail"));
 });
