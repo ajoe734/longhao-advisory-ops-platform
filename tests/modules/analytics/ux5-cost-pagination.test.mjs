@@ -508,7 +508,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           if (reject || unknown) data.pages = structuredClone(split[41].pages);
           if (scenario === "known count") metric.groups[0].observations = 39;
           if (scenario === "amount only") metric.groups[1].observations = null;
-          if (scenario === "count only") Object.assign(metric.groups[1], { numerator: "0", value: "0", denominator: null });
+          if (scenario === "count only") Object.assign(metric.groups[1], { numerator: "0", value: "0" });
           const records = data.pages.flatMap(page => page.records);
           assert.equal(new Set(records.map(r => r.id)).size, 40);
           assert.ok(records.every(r => r.state === "observed" && r.id.trim()));
