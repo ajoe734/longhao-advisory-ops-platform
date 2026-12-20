@@ -64,8 +64,10 @@ export function resultLabel(view: MatchingView, row?: Candidate, includeReason =
   return includeReason ? `${label} · ${reasonText(reason)}` : label;
 }
 
-export function historyLabel(view: MatchingView, run: MatchingView["history"][number]) {
-  if (run.evaluation_version !== view.evaluation_version) return labels[run.state];
+export function historyLabel(view: MatchingView, run: MatchingView["history"][number], previous?: string) {
+  if (run.evaluation_version !== view.evaluation_version) {
+    return run.state === "eligible" ? previous ?? "待查看依據" : labels[run.state];
+  }
   // The API masks the stale current decision, but retains its original state in history.
   if (view.stale && view.reason === "evaluation_stale") {
     if (run.state === "eligible" && !view.candidates.some(row => supportsEligibility(view, row))) return "依據不足";

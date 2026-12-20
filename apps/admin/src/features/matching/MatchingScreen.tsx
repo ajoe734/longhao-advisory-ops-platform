@@ -80,8 +80,21 @@ type Page = { endpoint: string; run: number | null; attempt?: Attempt } & (
   | { kind: "loading" | "sending" | "check" }
   | { kind: "denied"; reference: string }
   | { kind: "failed"; reference: string; previous?: { at: string; content: string } }
-  | { kind: "ready"; scope: string; view: MatchingView; at: string; error?: string }
+  | { kind: "ready"; scope: string; view: MatchingView; runLabels: ReadonlyMap<string, string>; at: string; error?: string }
 );
+
+function runKey(run: MatchingRun) {
+  return JSON.stringify([run.evaluation_version, run.evaluated_at, run.rule_version, run.state]);
+}
+
+// Keep only labels for unchanged summaries in this authorized customer's history.
+function historyLabels(view: MatchingView, scope: string, previous: Page | null) {
+  const prior = previous?.kind === "ready" && previous.scope === scope ? previous.runLabels : undefined;
+  return new Map(view.history.map(run => {
+    const key = runKey(run);
+    return [key, historyLabel(view, run, prior?.get(key))];
+  }));
+}
 
 // Only App knows which identity it used to construct authorizedFetch.
 // A fresh roster can disqualify that identity, never select a replacement.
@@ -216,7 +229,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
           return;
         }
         setPage({ endpoint, run, scope, attempt: run === null ? observeCurrent(scope, data.version) : undefined,
-          kind: "ready", view: data, at: new Date().toISOString() });
+          kind: "ready", view: data, runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
       }
     } catch {
       if (!signal.aborted) setPage({ ...target, kind: "failed", reference: "MATCHING_READ", previous });
@@ -303,7 +316,8 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         replaceAttempt(scope, request);
         // A receipt may be older than the currently displayed evaluation.
         if (replay) await load(endpoint);
-        else setPage({ ...target, scope, kind: "ready", view: data, at: new Date().toISOString() });
+        else setPage({ ...target, scope, kind: "ready", view: data,
+          runLabels: historyLabels(data, scope, page), at: new Date().toISOString() });
         return;
       }
     } catch {
@@ -393,7 +407,7 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
         <ul>{view.history.map((run) => <li key={run.evaluation_version}>
           <button disabled={requestedRun === run.evaluation_version}
             onClick={() => void load(page.endpoint, run.evaluation_version)}>
-            第 {run.evaluation_version} 次 · {historyLabel(view, run)} · {timestamp(run.evaluated_at)}
+            第 {run.evaluation_version} 次 · {page.runLabels.get(runKey(run))} · {timestamp(run.evaluated_at)}
           </button>
         </li>)}</ul>
       </div>}
