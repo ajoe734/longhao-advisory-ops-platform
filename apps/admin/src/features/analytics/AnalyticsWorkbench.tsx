@@ -161,7 +161,7 @@ function unitCostIssue(row: Summary) {
   if (cents === null || !isAmount(row.value) || !row.denominator || !/^\d+(?:\.0{1,6})?$/.test(row.denominator)) {
     return "missing";
   }
-  const count = BigInt(row.denominator.split(".")[0]!);
+  const count = BigInt(row.denominator.replace(/\.0+$/, ""));
   if (!count) return "missing";
   const micros = cents * 10_000n;
   const quotient = micros / count;
@@ -169,6 +169,13 @@ function unitCostIssue(row: Summary) {
   const roundUp = twiceRemainder > count || (twiceRemainder === count && quotient % 2n === 1n);
   const [whole, fraction = ""] = row.value.split(".");
   return BigInt(whole + fraction.padEnd(6, "0")) === quotient + (roundUp ? 1n : 0n) ? null : "conflict";
+}
+
+function costDisplay<T extends Summary>(row: T, hasGroups: boolean) {
+  const issue = unitCostIssue(row);
+  if (!issue) return row;
+  const gap = issue === "missing" ? "每戶服務成本缺少有效的分子、戶數或金額。" : "每戶服務成本與分子、戶數不符。";
+  return { ...row, value: null, state: hasGroups ? "segmented" : "unavailable", gaps: [...row.gaps, gap] };
 }
 
 // Both adapters emit one observed unit-cost sample per service chain. Compare
@@ -183,7 +190,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete"));
   const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
-  function conflictsWithChain(key: string, numerator: bigint | null, single: boolean, observedTotal = 0n) {
+  function conflictsWithChain(key: string, numerator: bigint, single: boolean, observedTotal = 0n) {
     const matches = data.chains.filter(row => row.id === key);
     const chain = matches.length === 1 ? matches[0] : undefined;
     if (chainTotals && Object.hasOwn(chainLabels, key)) {
@@ -191,7 +198,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       const limit = chainTotals.get(key) ?? 0n;
       if (observedTotal > limit) return true;
       const exact = single || data.state === "complete" || allChainsObserved || matches.length > 0;
-      if (exact ? numerator !== limit : numerator !== null && numerator > limit) return true;
+      if (exact ? numerator !== limit : numerator > limit) return true;
     }
     if (!comparable || !isAmount(chain?.total_cost)) return false;
     const limit = costCents(chain.total_cost);
@@ -199,7 +206,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   }
 
   const complete = metric.state === "unavailable" ? [] : metric.groups.filter(group => group.state === "complete");
-  if (unitCostIssue(metric) === "conflict" || complete.some(group => unitCostIssue(group) === "conflict")) return true;
+  if ((metric.state === "complete" && unitCostIssue(metric) === "conflict") || complete.some(group => unitCostIssue(group) === "conflict")) return true;
   // Only the allocated numerator is in cents. A per-customer quotient can be finer.
   // Groups and pages are separate subsets of the same complete parent.
   let subsetLimit = allocated;
@@ -210,13 +217,11 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   }
   let subtotal = 0n;
   for (const group of complete) {
+    if (!isAmount(group.numerator)) continue;
     const numerator = costCents(group.numerator);
-    if (numerator === null) {
-      if (isAmount(group.numerator)) return true;
-    } else {
-      subtotal += numerator;
-      if (subsetLimit !== undefined && subtotal > subsetLimit) return true;
-    }
+    if (numerator === null) return true;
+    subtotal += numerator;
+    if (subsetLimit !== undefined && subtotal > subsetLimit) return true;
     if (conflictsWithChain(group.key, numerator, group.observations === 1)) return true;
   }
 
@@ -237,7 +242,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       // Group and unique statement amounts remain evidence even with an incomplete ledger.
       const total = (byChain.get(record.group) ?? 0n) + numerator;
       for (const group of complete) {
-        if (group.key !== record.group) continue;
+        if (group.key !== record.group || !isAmount(group.numerator)) continue;
         const limit = costCents(group.numerator);
         if (limit === null || numerator !== limit || total > limit) return true;
       }
@@ -518,11 +523,19 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   const economics = economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, statementCosts, mismatch) : undefined;
   // Conflict disables the drill. Keep the statement's field-level reason visible alongside it.
   const allocationGap = conflict && statementCosts !== costs ? economics?.gap : null;
-  const display = summary && allocationGap ? {
+  // Keep the original evidence for drill and ledger checks. Suppress only
+  // unsupported KPI values, leaving independently verified siblings visible.
+  const display = summary && {
     ...summary,
-    metrics: summary.metrics.map(metric => metric.id === "service_cost_per_customer"
-      ? { ...metric, gaps: [...metric.gaps, allocationGap] } : metric),
-  } : summary;
+    metrics: summary.metrics.map(metric => {
+      if (metric.id !== "service_cost_per_customer" || metric.state === "restricted" || metric.state === "unavailable") return metric;
+      const parent = costDisplay(metric, metric.groups.length > 0);
+      return {
+        ...parent, groups: metric.groups.map(group => costDisplay(group, false)),
+        gaps: allocationGap ? [...parent.gaps, allocationGap] : parent.gaps,
+      };
+    }),
+  };
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
     economics, result, column: display && { data: display, costs, onSelect: setSelection },

@@ -735,6 +735,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     ["2497.5", "2", false], ["2497.5", "2", false, true], ["0", "2", false], ["156.66", "2", false],
     ["104.443333", "3", true], ["104.443334", "3", false],
     ["2.447891", "128", true], ["4.895781", "64", true],
+    ["9.791562", "32", true], ["9.791563", "32", false],
   ]) {
     test(route + " unit cost group " + value + ", late " + late, async t => {
       const snapshot = structuredClone(finance.otherVersion);
