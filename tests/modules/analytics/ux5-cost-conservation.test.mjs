@@ -334,6 +334,9 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
       ["313.32", "156.66", false], ["313.34", "156.67", true],
       ["551.67", "275.835", false, "absent"], ["551.67", "275.835", false, "unavailable"],
       ["313.34", "156.67", false, "absent"], ["323.33", "161.665", false, "unavailable"],
+      ...["absent", "unavailable"].flatMap(shape => [
+        ["313.332", "156.666", false, shape], ["4995.001", "2497.5005", false, shape], ["-100", "-50", false, shape],
+      ]),
     ]) {
       test(route + " revenue gap omitted guided " + numerator + ", standard " + standard + ", offset " + offset + ", observations " + count, async t => {
         const snapshot = structuredClone(finance.otherVersion);
@@ -369,7 +372,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         const v = await mount(t, statement(), route, [], snapshot);
         await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === revenue);
         assert.match(v.find(".analytics table").textContent, /成本來源不一致/);
-        assert.doesNotMatch(v.find(".analytics table").textContent, /(?:2,497\.5|156\.67|156\.66|124\.17|161\.665|275\.835|124\.175) 元/);
+        assert.doesNotMatch(v.find(".analytics table").textContent, /(?:2,497\.5|156\.67|156\.66|156\.666|2,497\.5005|-50|124\.17|161\.665|275\.835|124\.175) 元/);
         if (offset) Object.assign(online, { numerator: "248.35", value: "124.175" });
         Object.assign(group, { numerator: "313.33", value: "156.665" });
         v.button("重新核對成本").click();
@@ -561,6 +564,69 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           assert.equal(v.cells("服務貢獻")[0], "4,999.99");
         });
       }
+    }
+  }
+}
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  test(route + " complete parent bound", async t => {
+    const snapshot = structuredClone(finance.otherVersion);
+    const metric = snapshot.overview.metrics.find(row => row.id === "service_cost_per_customer");
+    Object.assign(metric, { state: "complete", groups: [], numerator: "4995", denominator: "5", value: "999" });
+    const v = await mount(t, statement(), route, [], snapshot);
+    await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800");
+    assert.ok(v.button("重新核對成本"), v.find(".analytics table").textContent);
+    assert.doesNotMatch(v.find(".analytics table").textContent, /999 元/);
+    assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
+    assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
+    Object.assign(metric, { numerator: "800.01", value: "160.002" });
+    v.button("重新核對成本").click();
+    await until(() => v.find(".analytics-economics table") && v.find(".analytics table")?.textContent.includes("160.002 元"));
+    assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+  });
+
+  for (const late of [false, true]) {
+    for (const [group, amount] of [[null, "4995"], ["other", "4995"], [null, "323.33"], ["other", "323.33"],
+      [null, "-100"], ["other", "313.331"], ["guided_member", "duplicate"], ["guided_member", "partial duplicate"],
+      ["guided_member", "diagnostic"]]) {
+      test(route + " page bound " + group + " " + amount + ", late finance " + late, async t => {
+        const snapshot = structuredClone(finance.otherVersion);
+        const page = snapshot.records = structuredClone(allCosts);
+        const guided = page.records.find(row => row.group === "guided_member");
+        if (group === "guided_member") {
+          if (amount === "partial duplicate") page.records = [guided];
+          page.records.push({ ...guided, id: "extra", state: amount === "diagnostic" ? "diagnostic" : "observed" });
+          page.total++;
+        } else {
+          Object.assign(guided, { group, numerator: amount });
+        }
+        const gate = Promise.withResolvers();
+        if (late) snapshot.waitForFinance = gate.promise;
+        const v = await mount(t, statement(), route, [], snapshot);
+        const open = () => v.button("查看每戶服務成本來源");
+        const drill = () => v.find(".analytics-drill tbody");
+        const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800";
+        await until(() => open() && (late || ready()));
+        open().click();
+        if (late) await until(drill);
+        gate.resolve();
+        await until(() => ready() && (drill() || v.button("重新核對成本")));
+        if (amount !== "diagnostic") {
+          assert.ok(v.button("重新核對成本"), drill()?.textContent);
+          assert.ok(!drill());
+          assert.deepEqual(v.cells("總服務成本"), Array(4).fill("—"));
+          assert.deepEqual(v.cells("服務貢獻"), Array(4).fill("不可計算"));
+          snapshot.records = allCosts;
+          v.button("重新核對成本").click();
+          await until(() => ready() && open());
+          open().click();
+          await until(drill);
+        }
+        assert.equal(drill().rows.length, amount === "diagnostic" ? 4 : 3);
+        assert.match(drill().textContent, /313\.33 \/ 2.*labor-v7/);
+        assert.equal(v.cells("總服務成本")[0], "800.01");
+        assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+      });
     }
   }
 }
