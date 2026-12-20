@@ -107,6 +107,34 @@ def test_offline_never_grants_credit(tmp_path, observations):
         validate(tmp_path, context, rows, [SCREEN], report)
 
 
+@pytest.mark.parametrize("fault,reason", [
+    ("empty", "incomplete probe"), ("skipped", "invalid profile check"),
+    ("revision", "mixed browser run"), ("run", "mixed browser run"),
+    ("missing", "missing or failed command"), ("reused", "invalid profile check"),
+])
+def test_reject_trace(tmp_path, observations, fault, reason):
+    context, rows, original, world = observations
+    trace, commands = deepcopy(original), COMMANDS.copy()
+    artifacts(tmp_path, trace, world)
+    if fault == "empty":
+        trace["checks"] = []
+    elif fault == "skipped":
+        trace["checks"][1]["result"] = "SKIP"
+    elif fault == "revision":
+        trace["binding"]["tool_sha"] = "b" * 40
+    elif fault == "run":
+        trace["binding"]["run_id"] = "other"
+    elif fault == "missing":
+        commands.pop("profile")
+    else:
+        images = trace["checks"][1]["screenshots"]
+        images["denied"] = images["latest"]
+        (tmp_path / "profile-denied-1440.png").write_bytes((tmp_path / "profile-latest-1440.png").read_bytes())
+    write_json(tmp_path / "profile.json", trace)
+    with pytest.raises(ValueError, match=reason):
+        receipt.report(tmp_path, context, rows, [SCREEN], commands)
+
+
 @pytest.mark.parametrize("phase", receipt.PROFILE_PHASES)
 def test_missing_step(observations, phase):
     context, _, trace, world = observations
@@ -132,6 +160,8 @@ def test_missing_image(tmp_path, observations, state):
     ("world.history.latest.attachments.0.sha256", "0" * 64), ("world.unchanged", False),
     ("world.after.commands", 4), ("world.after.outbox", 5), ("world.writes", 1),
     ("world.audits.0.action", "m01.update_customer"), ("world.audits", []),
+    ("world.http.1.audit_ids", []), ("world.http.7.audit_ids", ["unexpected"]),
+    ("world.http.4.at", "2000-01-01T00:00:00Z"),
     ("world.http.1.sha256", "0" * 64), ("world.http", []),
     ("check.http.1.body.event_id", "old"), ("check.http.2.etag", '"1"'),
     ("check.http.5.body.attachments", []), ("check.http.6.actor", "cms-operator"),

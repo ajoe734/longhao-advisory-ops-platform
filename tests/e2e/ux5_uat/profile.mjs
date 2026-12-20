@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 
 const [origin, output] = process.argv.slice(2);
-const officer = "cms-operator";
+
 const digest = bytes => createHash("sha256").update(bytes).digest("hex");
 
 export function readProfile({ latest, phase }) {
@@ -53,11 +53,13 @@ async function ready(binding) {
       ["ready", "test", "synthetic", 14]);
     const { tenant_id, items } = await read("/internal/platform/dev-identities");
     assert.equal(tenant_id, binding.tenant_id);
-    const actor = items.find(row => row.key === officer);
+    const actor = items.find(row => row.key === "cms-operator");
     const admin = items.find(row => row.key === "platform-admin");
     assert.deepEqual([actor.actor_type, actor.roles], ["human", ["cms_operator"]]);
     assert.ok(admin.roles.includes("platform_admin"));
-    return { actor, admin, finance: items.find(row => row.key === "finance-operator") };
+    const finance = items.find(row => row.key === "finance-operator");
+    assert.deepEqual([finance.actor_type, finance.roles], ["human", ["finance_operator"]]);
+    return { actor, admin, finance };
   }
   throw Error("synthetic fixture unavailable");
 }
@@ -110,8 +112,10 @@ async function observe(page, trace, check, actors, subject) {
       const path = join(output, "profile-" + phase + "-" + check.width + ".png");
       check.screenshots[phase] = digest(await page.screenshot({ path, mask: [page.locator(".identity")] }));
     }
-    assert.deepEqual(observation, phase === "denied" ? { ...subject.steps.at(-1), view: { ...subject.steps.at(-1).view,
-      alert: subject.steps.at(-1).view.alert + http.body.correlation_id } } : subject.steps[check.steps.length - 1]);
+    const expected = subject.steps[check.steps.length - 1];
+    if (phase === "denied") assert.deepEqual(observation, { ...expected,
+      view: { ...expected.view, alert: expected.view.alert + http.body.correlation_id } });
+    else assert.deepEqual(observation, expected);
   }
 
   const current = customer(latest.customer_id);
