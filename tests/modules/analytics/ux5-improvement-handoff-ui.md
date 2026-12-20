@@ -36,3 +36,10 @@ git diff --check origin/dev...HEAD
 
 - Python analytics 與 QA 173 通過、0 失敗、0 略過，exit 0。FastAPI telemetry 及 Starlette TestClient 兩項棄用警告。
 - 正式元件專測 12 通過、0 失敗、0 略過，exit 0。已計入全套。型別檢查 exit 0。
+- Node 全套首輪預設 heap，1089 通過、1 失敗、0 略過，exit 1。ux5-cost-conservation.test.mjs 達 V8 heap 上限而 SIGABRT。僅調整執行記憶體，以 `NODE_OPTIONS=--max-old-space-size=4096 node --test --test-concurrency=2 tests/modules/analytics/ux5-*.test.mjs` 在 `b0f063d8ce890ff2de4a82de39c306792c425a06` 重跑，1155 通過、0 失敗、0 略過、0 取消，252.40 秒，exit 0。git diff --check 通過。
+
+## 送審及未驗
+
+origin/dev 至本分支只有 Codex2 寫入上述兩個 TSX、本測試與本文。Antigravity 未參與實作。既有 #148 是舊卡分支，未沿用或修改。最終 SHA 依本卡 handoff、遠端分支及 PR head 三方核對。原生資格、獨立審查、同版必要 CI 與合併由候選流程記錄。
+
+待母卡補中央接線、權責及目標版本來源、真實承接與原件查回、1440×900 實機與第 5 步成熟後淨貢獻及品質實證。VM 未啟動瀏覽器、服務、PG 或外部系統。
