@@ -972,3 +972,95 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     }
   }
 }
+
+// Split only the input samples. The service computes group counts before
+// filtering detail roles, so an authorized page can be shorter than its group.
+const splitCosts = JSON.parse(execFileSync("python3", ["-c", `
+import json
+from dataclasses import replace
+from datetime import datetime
+from decimal import Decimal
+from modules.analytics.mock_facts import MockFacts
+from modules.analytics.service import AnalyticsService
+from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+from qa.test_ux_v4_analytics import QUERY
+
+class Split(MockFacts):
+    def metric(self, tenant, identifier, period, principal):
+        data = super().metric(tenant, identifier, period, principal)
+        if identifier != "service_cost_per_customer":
+            return data
+        r = next(row for row in data.samples if row.group == "guided_member")
+        e = r.evidence
+        a = replace(r, id="guided-a", numerator=Decimal("165"), denominator=Decimal(1),
+                    evidence=(e[0], e[2], e[3]))
+        b = replace(r, id="guided-b", numerator=Decimal("148.33"), denominator=Decimal(1),
+                    evidence=(e[1], *e[4:]))
+        if scenario == "subset":
+            b = replace(b, detail_roles=frozenset({"service_supervisor"}))
+        return replace(data, samples=(*(row for row in data.samples if row != r), a, b),
+                       gaps=("同期有效服務戶待核對。",) if scenario == "gap" else ())
+
+p = PERSONAS_BY_KEY["finance-operator"].principal()
+facts = Split(str(p.tenant_id))
+service = AnalyticsService(facts, facts, clock=lambda: datetime.fromisoformat("2026-12-12T10:20:00.123456Z"))
+args = (QUERY["period_start"], QUERY["period_end"], QUERY["mode"], None)
+results = {}
+for scenario in ("full", "subset", "gap"):
+    results[scenario] = dict(overview=service.view(p, *args), economics=service.economics(p, *args),
+        **{key: service.records(p, "service_cost_per_customer", *args, group, 0, 20)
+           for key, group in (("group", "guided_member"), ("whole", None))})
+print(json.dumps(results))
+`], { env: { ...process.env, PYTHONPATH: ".:apps/api/src" }, encoding: "utf8" }));
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const scope of ["group", "whole"]) {
+    for (const late of [false, true]) {
+      for (const scenario of ["full", "subset", "gap", "over", "under", "single over", "single under"]) {
+        test(`${route} split costs ${scenario}, ${scope}, late finance ${late}`, async t => {
+          const single = scenario.startsWith("single");
+          const data = splitCosts[scenario] ?? splitCosts.full;
+          const snapshot = single ? structuredClone(finance.otherVersion)
+            : { overview: data.overview, economics: data.economics, records: structuredClone(data[scope]) };
+          if (single && scope === "whole") snapshot.records = structuredClone(allCosts);
+          const guided = snapshot.records.records.filter(row => row.group === "guided_member");
+          assert.equal(guided.length, single || scenario === "subset" ? 1 : 2);
+          const first = guided[0];
+          const original = first.numerator;
+          if (scenario.endsWith("over")) first.numerator = single ? "313.34" : "165.01";
+          if (scenario.endsWith("under")) first.numerator = single ? "313.32" : "164.99";
+          const gate = Promise.withResolvers();
+          if (late) snapshot.waitForFinance = gate.promise;
+          const v = await mount(t, statement(), route, [], snapshot);
+          const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800";
+          const drill = () => v.find(".analytics-drill tbody");
+          const open = () => scope === "whole" ? v.button("查看每戶服務成本來源")
+            : [...v.window.document.querySelectorAll(".analytics-table li")]
+              .find(li => li.textContent.startsWith("guided_member"))?.querySelector("button");
+          await until(() => open() && (late || ready()));
+          open().click();
+          if (late) await until(drill);
+          gate.resolve();
+          await until(() => ready() && (drill() || v.button("重新核對成本")));
+          if (first.numerator !== original) {
+            assertDisputed(v);
+            assert.match(v.find(".analytics").textContent, /成本來源不一致/);
+            first.numerator = original;
+            v.button("重新核對成本").click();
+            await until(() => ready() && open());
+            open().click();
+            await until(() => drill() || v.button("重新核對成本"));
+          }
+          assert.ok(!v.button("重新核對成本"), "valid detail was rejected");
+          assert.equal(drill().rows.length, snapshot.records.records.length);
+          assert.match(drill().textContent, single ? /313\.33 \/ 2/ : /165 \/ 1/);
+          if (scenario === "subset") assert.doesNotMatch(drill().textContent, /148\.33 \/ 1/);
+          else if (!single) assert.match(drill().textContent, /148\.33 \/ 1/);
+          assert.match(v.find(".analytics-table").textContent, scenario === "gap" ? /同期有效服務戶待核對/ : /156\.665 元/);
+          assert.equal(v.cells("總服務成本")[0], "800.01");
+          assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+        });
+      }
+    }
+  }
+}
