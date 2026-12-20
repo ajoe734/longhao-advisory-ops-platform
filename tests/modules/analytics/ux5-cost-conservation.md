@@ -80,3 +80,20 @@ dev `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，相鄰候選 `5cdc1fe5f69e32119
 第一次 C 退出 1，225 過、1 敗、0 略過。ux5-snapshot-consistency 的 allocation basis: unbacked chain 將人工 170 全移到標準鏈。拒算正確，但衝突狀態蓋掉指標列的分攤說明。`fb93493b6b3e3dda015edddfe742aecbdb17b2a6` 將 economics.gap 加入顯示用成本指標的 gaps，保留衝突狀態與總表欄位，並補專測斷言。Results 的比較期間請求使用原始 analysis.result 快照，避免顯示用副本觸發重複請求。
 
 最終實作及測試 `8e0a7b36e00a8947eefe97328e6bcbd9dcbc9fa1`。C 重跑 226 過、0 敗、0 略過，退出 0，涵蓋上述 46 例、unbacked chain、收入缺口獨立觀測、比較期間與前輪回歸。兩個 tsc、Vite 8.3.8 write:false、git diff --check origin/dev...HEAD 均退出 0。最後候選只補本段，SHA 以本文件最後提交和 PR #308 handoff 為準。未改 API、資料庫、migration、樣式或權限。未跑瀏覽器、PG 或外部驗收，未啟動服務。新 SHA 的 Codex 獨審、CI 及合併待候選流程，UX5-KPI 正式政策與外驗由原卡接回。
+
+## PR #308 本輪退修（Codex 獨審）
+
+dev 與 merge-base 為 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`，前兩候選依序為 `69bd0ac58db52b6e312926badc70a9a790971220`、`9df24e1b676a7dce77e6ea3ac365b15f352ed41a`。本輪先在後者加雙入口案例並保留修前 App，測試提交 `6dbb9bf42619970f3f25f9a53b0862f7e04c66f5`。Node v22.23.5，沿用 A 的正式 App、mount、finance 與合成 GET。下列三條命令依序對應修前、第一項修後、第二項修後，均無略過。
+
+```sh
+node --test --test-reporter=spec --test-name-pattern='revenue gap omitted|duplicate .* gap with' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-name-pattern='revenue gap omitted' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-name-pattern='gap with' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+修前合計 8 過、28 敗，退出 1。兩項均覆蓋 /crm/funnel 和 /finance/revenue。
+
+| 觸發與定位 | 修前行為 | 修後版本與結果 |
+| --- | --- | --- |
+| 收入缺口、省略財務鏈、observations 為 2 或 null。service.py 的 summarize、economics 與 module_facts.py 的 _unit_cost 使用同清冊非負分攤。AnalyticsWorkbench.tsx 的 costConflict 原本略過無列的非單筆群組 | 來源 50 搭配報表 50 或 4995 的 8 例、來源 800.01 且親帶分攤 313.33 的 4 例都顯示每戶 2,497.5 元 | `c7029e3208e6fb0fc74b4ac26ff3f201bdfd80a5` 只用 checkCosts 驗完五類的 chainTotals，以整數分限制分子上限。12 過、0 敗，退出 0。更正分子後可見 156.665 元、收入 2,400，總成本三欄維持缺值，不補鏈列 |
+| 重複鏈或來源讓 checkCosts 提早返回，usePeriod 連帶略過成本下鑽核對。財務先到與晚到均測 | revised 金額 323.33 與 original 舊版來源均可見，16 敗。otherVersion 合法明細 8 過 | `c1c84d2e570641bd00b06659a0c613a6428ee91a` 依授權與就緒快照進入 costConflict，無驗畢合計仍核對觀測金額及同單版本。沿用 AnalyticsComparison.tsx 的 Source 衝突控制與 usePeriod 遮蔽。含 800.02 對照共 36 過、0 敗，退出 0。保留重複原因、收入 5,800 與合法 313.33 / 2，錯配後可重新核對並下鑽 323.33 / 2 |
