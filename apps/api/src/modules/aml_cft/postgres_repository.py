@@ -22,7 +22,7 @@ from psycopg.types.json import Jsonb
 from . import filing
 from .domain import (
     AmlCaseAction, AmlCaseFile, AmlCaseReadGrant, AmlDeclaration, AmlScreening,
-    BusinessClearance, ConflictError, DependencyUnavailableError, FilingDecision,
+    AuditEvent, BusinessClearance, ConflictError, DependencyUnavailableError, FilingDecision,
     FilingDocument, FilingIntent, FilingReceipt, FilingRevision, IdempotencyReceipt,
     InboxReceipt, Job, OutboxEvent, SYSTEM_ACTOR_ID, StaleVersionError,
     ValidationError, canonical_hash, new_id, require_uuid, utc_now, wire_time,
@@ -58,6 +58,7 @@ class PostgresRepository:
             raise RuntimeError("M04 PostgreSQL and restricted archive configuration required")
         self._dsn = dsn
         self._archive = archive
+        self.uses_test_archive = getattr(archive, "is_fake", True)
         try:
             with self._connection() as db:
                 self._check_schema(db)
@@ -226,6 +227,12 @@ class _Unit:
         for old, grant in _changed(before.read_grants, state.read_grants):
             _require(not old)
             self.insert("aml.case_read_grant", **asdict(grant))
+            state.audit_events.append(AuditEvent(
+                id=new_id(), tenant_id=self.tenant, actor_id=grant.granted_by, action="m04.grant_case_read",
+                purpose="case_access", aggregate_type="aml_case", aggregate_id=grant.case_id,
+                aggregate_version=None, correlation_id=new_id(), result="succeeded",
+                reason_code=grant.reason_code, recorded_at=grant.created_at,
+            ))
         for key, history in state.filings.items():
             previous = before.filings.get(key, [])
             if history != previous:
@@ -496,6 +503,11 @@ class _Unit:
 
     def load_cases(self, state):
         case_id = self.scope.case_id
+        if self.scope.auditor_id and not next(self.rows("""
+            SELECT 1 FROM aml.case_read_grant WHERE tenant_id=%s AND case_id=%s AND auditor_actor_id=%s
+              AND expires_at > clock_timestamp()
+        """, case_id, self.scope.auditor_id), None):
+            return  # service denies the grant before case lookup or decryption
         for row in self.rows("""
             SELECT c.*, coalesce(k.application_id,p.application_id) AS application_id
             FROM aml.case_file c

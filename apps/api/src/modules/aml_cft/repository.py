@@ -57,6 +57,7 @@ class Scope:
     area: str = "domain"
     case_id: str | None = None
     command: tuple[str, str, str] | None = None  # actor, operation, key
+    auditor_id: str | None = None
     inbox_header: tuple[str, str, int] | None = None  # schema, aggregate type and version
 
 

@@ -87,10 +87,13 @@ class OutboxPublisher:
         self.max_attempts = max_attempts
 
     def run_once(self, worker_id: str, limit: int = 50, *, tenant_id: str | None = None) -> WorkerResult:
+        worker_id = f"{worker_id}:{new_id()}"
         leased = self._lease(worker_id, limit, tenant_id=tenant_id)
         processed = retried = dead = 0
         for tenant_id, event_id in leased:
             event = self.repository.read(lambda state: state.outbox[(tenant_id, event_id)], scope=Scope(tenant_id, "outbox"))
+            if event.lease_owner != worker_id or not event.lease_until or event.lease_until <= utc_now():
+                raise ConflictError("outbox lease was lost", code="worker_lease_lost")
             try:
                 result = self.publisher.publish(event.envelope())
                 if result != "accepted":
@@ -118,6 +121,7 @@ class OutboxPublisher:
             candidates = sorted(
                 (
                     (key, event) for key, event in state.outbox.items()
+                    if tenant_id is None or key[0] == tenant_id
                     if (
                         event.status in {"pending", "retry"}
                         and (event.next_attempt_at is None or event.next_attempt_at <= now)
@@ -228,19 +232,24 @@ class ScreeningDispatchWorker:
         self.telemetry = telemetry or M04Telemetry()
 
     def run_once(self, worker_id: str, limit: int = 20, *, tenant_id: str | None = None) -> DispatchResult:
+        worker_id = f"{worker_id}:{new_id()}"
         jobs = self._lease(worker_id, limit, tenant_id=tenant_id)
         dispatched = manual_required = 0
         for tenant_id, job_id in jobs:
             job = self.repository.read(lambda state: state.jobs[(tenant_id, job_id)], scope=Scope(tenant_id, "dispatch"))
             screening_id = job.payload["screening_id"]
+            if job.lease_owner != worker_id or not job.lease_until or job.lease_until <= utc_now():
+                raise ConflictError("dispatch job lease was lost", code="worker_lease_lost")
             try:
                 acceptance = self.provider.start(tenant_id, job.payload["request_sha256"], job.payload["scope"])
-                self._apply_acceptance(tenant_id, screening_id, job_id, worker_id, acceptance)
-                dispatched += 1
             except DependencyUnavailableError:
                 self._mark_manual_required(tenant_id, screening_id, job_id, worker_id)
                 self.telemetry.dependency_failure("screening_provider")
                 manual_required += 1
+            else:
+                # A storage fault after a provider response is not a provider timeout.
+                self._apply_acceptance(tenant_id, screening_id, job_id, worker_id, acceptance)
+                dispatched += 1
         return DispatchResult(dispatched, manual_required)
 
     def _lease(self, worker_id: str, limit: int, *, tenant_id: str | None = None) -> list[tuple[str, str]]:
@@ -249,7 +258,7 @@ class ScreeningDispatchWorker:
         def lease(state: StoreState) -> list[tuple[str, str]]:
             selected = [
                 (tenant, job.id) for (tenant, _), job in state.jobs.items()
-                if job.kind == "dispatch_aml_screening"
+                if (tenant_id is None or tenant == tenant_id) and job.kind == "dispatch_aml_screening"
                 and (
                     (
                         job.status in {"pending", "retry"}

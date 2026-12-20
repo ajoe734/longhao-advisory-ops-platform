@@ -127,6 +127,11 @@ class AmlCftService:
             for adapter in (repository, screening_provider, evidence, application_access, original_payments, filing_provider)
         ):
             raise RuntimeError("fake M04 adapters are forbidden in production")
+        if environment == "production":
+            from .postgres_repository import PostgresRepository
+
+            if not isinstance(repository, PostgresRepository) or repository.uses_test_archive:
+                raise RuntimeError("production M04 requires persistent restricted storage")
         if filing_provider is not None and (environment == "production" or not filing_provider.is_fake):
             raise RuntimeError("M04 filing channel pending policy and provider approval")
         self.repository = repository
@@ -857,7 +862,10 @@ class AmlCftService:
             return ServiceResponse(self._case_detail(state, case, context), etag=self._etag(case.version))
 
         try:
-            return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases", aml_case_id))
+            if not self._staff(context, _AML_ROLES) and not self._is_scoped_auditor(context):
+                raise ForbiddenError("actor cannot read this AML case")
+            auditor = None if self._staff(context, _AML_ROLES) else context.actor_id
+            return self.repository.atomic(query, scope=Scope(context.tenant_id, "cases", aml_case_id, auditor_id=auditor))
         except DomainError as exc:
             self._audit_failure(context, "get_aml_case", correlation_id, exc.code, aml_case_id)
             raise
@@ -916,7 +924,6 @@ class AmlCftService:
         def save(state: StoreState) -> AmlCaseReadGrant:
             self._stored_case(state, context.tenant_id, case_id)
             state.read_grants[(context.tenant_id, grant.id)] = grant
-            self._audit(state, context, "grant_case_read", "aml_case", case_id, None, new_id(), "succeeded")
             return grant
 
         return self.repository.atomic(save, scope=Scope(context.tenant_id, "cases", case_id))

@@ -12,6 +12,7 @@ from modules.aml_cft.domain import (
     AuditEvent,
     BusinessClearance,
     ConflictError,
+    ForbiddenError,
     InboxReceipt,
     OutboxEvent,
     SYSTEM_ACTOR_ID,
@@ -72,12 +73,17 @@ class AmlEventConsumer:
     risk-relevant customer facts change on an already-approved application.
     """
 
-    def __init__(self, repository: Repository) -> None:
+    def __init__(self, repository: Repository, *, tenant_id: str | None = None) -> None:
+        if not repository.is_fake and not tenant_id:
+            raise RuntimeError("M04 subscription tenant required")
+        self.tenant_id = require_uuid(tenant_id, "tenant_id") if tenant_id else None
         self.repository = repository
 
     def consume(self, envelope: dict[str, Any]) -> ConsumeResult:
         self._validate_envelope(envelope)
         tenant_id = envelope["tenant_id"]
+        if self.tenant_id and self.tenant_id != tenant_id:
+            raise ForbiddenError("event outside subscription tenant")
         event_id = envelope["event_id"]
         key = (tenant_id, "M04", envelope["producer"], event_id)
 
