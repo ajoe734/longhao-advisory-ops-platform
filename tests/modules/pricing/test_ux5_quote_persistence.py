@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
 from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 from tempfile import TemporaryDirectory
@@ -92,10 +94,7 @@ def _seed(db, tenant, label):
 
 
 @pytest.fixture(scope="module")
-def cluster():
-    # Run only on an authorized hosted runner, never against a configured DSN.
-    if os.environ.get("GITHUB_ACTIONS") != "true":
-        pytest.skip("requires hosted disposable PostgreSQL 16+ with two connections")
+def postgres():
     paths = [Path("/usr/lib/postgresql/16/bin")]
     bundled = find_spec("pgserver")
     if bundled and bundled.origin:
@@ -104,14 +103,45 @@ def cluster():
     binaries = next((p for p in paths if (p / "initdb").exists() and
                      int(subprocess.check_output([p / "postgres", "--version"], text=True)
                          .split()[2].split(".")[0]) >= 16), None)
-    if not binaries:
-        pytest.fail("hosted pricing checks require PostgreSQL 16+ binaries")
+    if not binaries or os.geteuid() == 0:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("hosted pricing checks require PostgreSQL 16+ and an unprivileged runner")
+        pytest.skip("PostgreSQL 16+ and an unprivileged runner required")
+    return binaries
+
+
+@contextmanager
+def disposable(binaries):
     with TemporaryDirectory(prefix="quotes-") as root:
         data = Path(root) / "pgdata"
         env = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
+        env["LC_ALL"] = "C"
         subprocess.run([binaries / "initdb", "-D", data, "-U", "postgres", "-A", "trust", "-E", "UTF8",
                         "--no-locale"], check=True, env=env)
-        ctl = [binaries / "pg_ctl", "-D", data, "-w"]
+        yield data, env
+
+
+def test_standalone_proposal_applies_without_a_server(postgres):
+    # A separate database directory: this privileged check cannot prove RLS.
+    with disposable(postgres) as (data, env):
+        for path in [*MIGRATIONS, PROPOSAL, DB / "seeds/001_synthetic.sql"]:
+            script = "\n".join(line for line in path.read_text().splitlines() if line.strip()) + "\n\n"
+            result = subprocess.run(
+                [postgres / "postgres", "--single", "-j", "-D", data, "-c", "shared_memory_type=mmap",
+                 "-c", "dynamic_shared_memory_type=mmap", "postgres"],
+                input=script, text=True, capture_output=True, env=env, check=True,
+            )
+            assert not re.search(r"\b(ERROR|FATAL|PANIC):", result.stderr), (path, result.stderr)
+
+
+@pytest.fixture(scope="module")
+def cluster(postgres):
+    # Run only on an authorized hosted runner, never against a configured DSN.
+    if os.environ.get("GITHUB_ACTIONS") != "true":
+        pytest.skip("requires hosted disposable PostgreSQL 16+ with two connections")
+    with disposable(postgres) as (data, env):
+        root = str(data.parent)
+        ctl = [postgres / "pg_ctl", "-D", data, "-w"]
         subprocess.run([*ctl, "-l", data / "log", "-o", f"-h '' -k {shlex.quote(root)}", "start"],
                        check=True, env=env)
         try:
@@ -222,9 +252,19 @@ def test_same_original_duplicate_and_contradiction(pg, service, sources, approve
     assert counts(pg) == (1, 4, 2, 5, 4, 4)
 
 
-def test_rls_tenant_keys_and_immutable_history(pg, service, sources):
-    service.execute(CREATE_PG, SALES)
-    second = commands(pg, authority(OTHER))
+def test_noncanonical_reference_cannot_commit_an_unreadable_quote(pg, service, sources):
+    sources.binding = replace(sources.binding, opportunity_id=OPPORTUNITY.upper())
+    cmd = replace(CREATE_PG, payload={**CREATE_PG.payload, "opportunity_id": OPPORTUNITY.upper()})
+    denied(422, service.execute, cmd, SALES)
+    assert counts(pg) == (0, 0, 0, 0, 0, 0)
+    sources.binding = replace(sources.binding, opportunity_id=OPPORTUNITY)
+    assert service.execute(CREATE_PG, SALES).version == 1
+
+
+def test_rls_tenant_keys_and_evidence(pg, service, sources):
+    first = service.execute(CREATE_PG, SALES)
+    other = authority(OTHER)
+    second = commands(pg, other)
     sales_b = replace(SALES, tenant_id=OTHER)
     denied(404, second.get, sales_b, QUOTE, version=1)
     denied(404, second.preview, replace(OPS, tenant_id=OTHER), QUOTE)
@@ -232,7 +272,13 @@ def test_rls_tenant_keys_and_immutable_history(pg, service, sources):
     result = second.execute(CREATE_PG, sales_b)
     assert not result.replayed and second.get(sales_b, QUOTE).snapshot.tenant_id == str(OTHER)
     assert result.response["digest"] != service.get(SALES, QUOTE).snapshot.digest
-    assert counts(pg) == counts(pg, OTHER) == (1, 1, 0, 1, 1, 1)
+    for handler, auth, created, tenant in ((service, sources, first, TENANT), (second, other, result, OTHER)):
+        auth.reviews["review"] = VerifiedReview(
+            quote_digest=created.response["digest"], evidence_id="review", actor_id=str(CHECKER.actor_id),
+            authority_ref="synthetic-band", action="approve", decided_at=START,
+        )
+        assert not handler.execute(REVIEW, replace(CHECKER, tenant_id=tenant)).replayed
+    assert counts(pg) == counts(pg, OTHER) == (1, 2, 1, 2, 2, 2)
     with psycopg.connect(pg.dsn, autocommit=True) as db:
         assert db.execute("SELECT count(*) FROM contract.quote").fetchone() == (0,)
         db.execute("SELECT set_config('app.tenant_id',%s,false)", (str(OTHER),))

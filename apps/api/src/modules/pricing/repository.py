@@ -115,10 +115,8 @@ class SQLiteQuoteRepository:
                 );
             """)
 
-    @contextmanager
-    def read(self, principal: Principal, quote_id: UUID) -> Iterator[QuoteReader]:
-        with self._transaction(principal, quote_id, write=False) as tx:
-            yield tx
+    def read(self, principal: Principal, quote_id: UUID) -> AbstractContextManager[QuoteReader]:
+        return self._transaction(principal, quote_id, write=False)
 
     def write(self, principal: Principal, quote_id: UUID,
               apply: Callable[[QuoteTransaction], CommandResult]) -> CommandResult:

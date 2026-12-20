@@ -177,11 +177,19 @@ class _Transaction:
     def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
         snapshot = quote.snapshot
         if cmd.expected_version == 0:
+            # The digest preserves the original strings. Reject UUID spellings
+            # that would round-trip differently through the typed foreign keys.
+            references = (snapshot.customer_id, snapshot.opportunity_id, snapshot.preceding_contract_id)
+            try:
+                ids = tuple(UUID(ref) for ref in references)
+            except ValueError:
+                raise PlatformError(422, "INVALID_QUOTE_REFERENCES") from None
+            if tuple(map(str, ids)) != references:
+                raise PlatformError(422, "INVALID_QUOTE_REFERENCES")
             changed = self.db.execute("""
                 INSERT INTO contract.quote (tenant_id,id,customer_id,opportunity_id,preceding_contract_id)
                 VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING version
-            """, (self.tenant, self.quote_id, snapshot.customer_id, snapshot.opportunity_id,
-                  snapshot.preceding_contract_id))
+            """, (self.tenant, self.quote_id, *ids))
         else:
             changed = self.db.execute("""
                 UPDATE contract.quote SET updated_at=clock_timestamp()
