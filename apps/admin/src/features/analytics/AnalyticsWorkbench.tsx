@@ -42,7 +42,7 @@ function snapshotMismatch(
   if (actual.period.timezone !== "Asia/Taipei" || actual.mode !== expected.mode || actual.period.start !== expected.period_start || actual.period.end !== expected.period_end) {
     return "回傳資料與目前篩選不一致，請重新查詢。";
   }
-  if (expected.metric_version !== undefined && actual.metric_version !== expected.metric_version) {
+  if (!actual.metric_version?.trim() || (expected.metric_version !== undefined && actual.metric_version !== expected.metric_version)) {
     return "回傳資料的指標口徑版本已變更，請重新查詢。";
   }
   const snapshot = instantMicros(actual.period.as_of);
@@ -59,7 +59,7 @@ function sourceKey(source: Source) {
 }
 
 function traceable(source: Source) {
-  return Boolean(source.id.trim() && source.version.trim());
+  return Boolean(source.module.trim() && source.resource.trim() && source.id.trim() && source.version.trim());
 }
 
 // Check conservation in exact cents, without deriving weights, costs or contributions.
@@ -134,7 +134,7 @@ function costConflict(summary: Metrics, data: Economics, page?: RecordPage) {
 // and keep the fraction out of Date so a one-microsecond difference survives.
 function instantMicros(at: string): bigint | null {
   const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(at);
-  if (!parts) return null;
+  if (!parts || !validDay(at.slice(0, 10)) || Number(at.slice(11, 13)) > 23) return null;
   const millis = Date.parse(parts[1]! + parts[3]!);
   if (!Number.isFinite(millis)) return null;
   return BigInt(millis) * 1000n + BigInt((parts[2] ?? "").padEnd(6, "0"));
@@ -334,14 +334,21 @@ function ServiceEconomics({ result, costs, onRetry }: { result: Load<Economics>;
   </section>;
 }
 
-export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
-  const [draft, setDraft] = useState(initialFilters);
-  const [filters, setFilters] = useState(draft);
-  const [retry, setRetry] = useState(0);
+function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, anchor?: Metrics) {
   const [econRetry, setEconRetry] = useState(0);
   const [selection, setSelection] = useState<Selection | null>(null);
-  const result = useAnalytics<Metrics>(fetcher, apiPath("metrics", filters), retry, (value) =>
-    snapshotMismatch({ period_start: filters.period_start, period_end: filters.period_end, mode: filters.mode }, value));
+  const as_of = anchor?.period.as_of;
+  const path = enabled ? apiPath("metrics", filters, as_of ? { as_of } : {}) : null;
+  const result = useAnalytics<Metrics>(fetcher, path, 0, value => {
+    const mismatch = snapshotMismatch({ ...filters, as_of }, value);
+    if (mismatch) return mismatch;
+    const ids = new Set(value.metrics.map(metric => metric.id));
+    if (ids.size !== value.metrics.length || value.metrics.some(metric => !metric.id.trim() ||
+        new Set(metric.groups.map(group => group.key)).size !== metric.groups.length)) {
+      return "指標或分層識別不明確，請重新查詢。";
+    }
+    return null;
+  }, anchor);
   // Each parsed summary is a new request scope, even if its URL, version and as_of repeat.
   const summary = result.kind === "ready" ? result.value : undefined;
   const economicsPath = summary?.can_view_economics
@@ -361,40 +368,118 @@ export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
     setDisputed(conflict ? summary : undefined);
   }, [conflict, summary]);
   const costs = conflict ? "conflict" : checked;
-  function reload() {
-    setSelection(null);
-    setRetry(retry + 1);
-  }
+  return {
+    result, column: summary && { data: summary, costs, onSelect: setSelection },
+    selection, setSelection, drill, conflict, costs, economicsResult,
+    retryEconomics: () => setEconRetry(n => n + 1),
+  };
+}
+
+type PeriodResult = ReturnType<typeof usePeriod>;
+type Query = { analysis: Filters; baseline?: Filters };
+
+function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: () => void; label?: string }) {
+  const { column, selection, conflict, setSelection, drill, economicsResult, costs, retryEconomics } = view;
+  if (!column || (!selection && !column.data.can_view_economics && !conflict)) return null;
+  return <div>
+    {label && <h3>{label}來源與勾稽</h3>}
+    {conflict && <div role="alert">成本來源不一致，請重讀摘要與財務資料。
+      <button type="button" onClick={reload}>重新核對成本</button></div>}
+    {selection && !(conflict && selection.metric.id === "service_cost_per_customer") &&
+      <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}
+    {column.data.can_view_economics && <ServiceEconomics costs={costs} result={economicsResult} onRetry={retryEconomics} />}
+  </div>;
+}
+
+function PeriodHeading({ data, label }: { data: Metrics; label?: string }) {
+  const { start, end, timezone, as_of } = data.period;
+  return <p>{label && <strong>{label} </strong>}{start} 至 {end}（不含） · {timezone}
+    {" · "}快照 {label ? as_of : time.format(new Date(as_of))} · 指標口徑 {data.metric_version}</p>;
+}
+
+function Results({ fetcher, query, reload }: { fetcher: typeof fetch; query: Query; reload: () => void }) {
+  const analysis = usePeriod(fetcher, query.analysis, true);
+  const current = analysis.column;
+  // Only the first overview chooses the server cutoff. Every other GET is pinned
+  // to it, even when the response uses an equivalent timezone offset.
+  const baseline = usePeriod(fetcher, query.baseline ?? query.analysis, !!query.baseline && !!current, current?.data);
+  const previous = baseline.column;
+  if (!current) return <>
+    {query.baseline && analysis.result.kind === "error" && <p>不可比 · 分析期間無法取得資料。</p>}
+    <Status result={analysis.result} onRetry={reload} />
+  </>;
+  return <>
+    {query.analysis.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
+    <PeriodHeading data={current.data} label={query.baseline && "分析期間"} />
+    {query.baseline && !previous && <>
+      <p>{baseline.result.kind === "error" ? "不可比 · 基準期間無法取得資料。" : "正在核對基準期間。"}</p>
+      <Status result={baseline.result} onRetry={reload} />
+    </>}
+    {previous ? <>
+      <PeriodHeading data={previous.data} label="基準期間" />
+      <AnalyticsComparison analysis={current} baseline={previous} />
+    </> : <MetricRows {...current} />}
+    <div className={previous ? "analytics-periods" : undefined}>
+      <PeriodDetails view={analysis} label={query.baseline && "分析期間"} reload={reload} />
+      {previous && <PeriodDetails view={baseline} label="基準期間" reload={reload} />}
+    </div>
+  </>;
+}
+
+function validDay(day: string) {
+  const instant = Date.parse(day);
+  return /^\d{4}-\d{2}-\d{2}$/.test(day) && !day.startsWith("0000") && Number.isFinite(instant) &&
+    new Date(instant).toISOString().slice(0, 10) === day;
+}
+
+function validRange({ period_start, period_end }: Filters) {
+  return validDay(period_start) && validDay(period_end) && period_start < period_end &&
+    Date.parse(period_end) - Date.parse(period_start) <= 366 * 86_400_000;
+}
+
+export function AnalyticsWorkbench({ fetcher }: { fetcher: typeof fetch }) {
+  const [draft, setDraft] = useState(initialFilters);
+  const [baseStart, setBaseStart] = useState("");
+  const [baseEnd, setBaseEnd] = useState("");
+  const [query, setQuery] = useState<Query | null>({ analysis: draft });
+  const [generation, setGeneration] = useState(0);
+  const [error, setError] = useState("");
+  const comparing = !!(baseStart || baseEnd);
+  const reload = () => setGeneration(n => n + 1);
   function submit(event: FormEvent) {
     event.preventDefault();
-    setFilters(draft);
+    const baseline = comparing ? { mode: draft.mode, period_start: baseStart, period_end: baseEnd } : undefined;
+    if (!validRange(draft) || (baseline && !validRange(baseline))) {
+      setError((validRange(draft) ? "基準" : "分析") + "期間請填完整日期，迄日須晚於起日，最長 366 天。");
+      return;
+    }
+    setQuery({ analysis: draft, baseline });
     reload();
   }
   return <section className="panel analytics" aria-label="經營分析與單位服務經濟">
     <h2>經營分析與單位服務經濟</h2>
-    <form className="lookup analytics-controls" onSubmit={submit}>
+    <form className="analytics-controls" onSubmit={submit} onChange={() => { setQuery(null); setError(""); }} noValidate>
       <label>資料模式<select value={draft.mode} onChange={(event) => setDraft(event.target.value === "mock_reconciliation"
         ? { mode: "mock_reconciliation", period_start: "2026-12-01", period_end: "2027-01-01" }
         : initialFilters())}>
         <option value="module_data">已接通的模組資料</option><option value="mock_reconciliation">合成對帳情境</option>
       </select></label>
-      <label>起始日<input type="date" required value={draft.period_start}
+      <label>分析起始日<input type="date" required value={draft.period_start} aria-describedby="analytics-range"
         onChange={(event) => setDraft({ ...draft, period_start: event.target.value })} /></label>
-      <label>結束日（不含）<input type="date" required value={draft.period_end}
+      <label>分析結束日（不含）<input type="date" required value={draft.period_end} aria-describedby="analytics-range"
         onChange={(event) => setDraft({ ...draft, period_end: event.target.value })} /></label>
-      <button type="submit">套用</button>
+      <label>基準起日<input type="date" value={baseStart} required={comparing} aria-describedby="analytics-range"
+        onChange={event => setBaseStart(event.target.value)} /></label>
+      <label>基準迄日（不含）<input type="date" value={baseEnd} required={comparing} aria-describedby="analytics-range"
+        onChange={event => setBaseEnd(event.target.value)} /></label>
+      <button type="submit">{comparing ? "比較同口徑群組" : "套用"}</button>
+      {comparing && <button type="button" onClick={() => {
+        setQuery(null); setError(""); setBaseStart(""); setBaseEnd("");
+      }}>清除基準</button>}
     </form>
-    <Status result={result} onRetry={reload} />
-    {result.kind === "ready" && <>
-      {filters.mode === "mock_reconciliation" && <p role="note">合成對帳情境 · 固定測試資料 · 公司制度待核定</p>}
-      <p>{result.value.period.start} 至 {result.value.period.end}（不含） · {result.value.period.timezone}
-        {" · "}快照 {time.format(new Date(result.value.period.as_of))} · 指標口徑 {result.value.metric_version}</p>
-      <MetricRows data={result.value} costs={costs} onSelect={setSelection} />
-      {conflict && <div role="alert">成本來源不一致，請重讀摘要與財務資料。
-        <button type="button" onClick={reload}>重新核對成本</button></div>}
-      {selection && !(conflict && selection.metric.id === "service_cost_per_customer") &&
-        <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}
-      {result.value.can_view_economics && <ServiceEconomics costs={costs} result={economicsResult} onRetry={() => setEconRetry(econRetry + 1)} />}
-    </>}
+    <p id="analytics-range" role={error ? "alert" : undefined}>
+      {error || "依台北時間查詢，每期最長 366 天。基準期間留空可查單期。"}
+    </p>
+    {query && <Results key={generation} query={query} fetcher={fetcher} reload={reload} />}
   </section>;
 }
