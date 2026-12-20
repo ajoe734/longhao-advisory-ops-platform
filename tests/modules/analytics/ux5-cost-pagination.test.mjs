@@ -73,7 +73,7 @@ def samples(actor, hidden_role):
         pages = [service.records(p, "service_cost_per_customer", *args, None, offset, 20) for offset in (0,20)]
         out[str(size)] = dict(overview=overview,
             economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
-                              pages=[checked("RecordResult", page) for page in pages])
+            pages=[checked("RecordResult", page) for page in pages])
         if size == 40:
             over = json.loads(json.dumps(pages))
             for page in over:
@@ -84,7 +84,7 @@ def samples(actor, hidden_role):
             short = json.loads(json.dumps(pages))
             short[1]["records"][-1]["numerator"] = "2.49"
             out["short"] = dict(out["40"], pages=[checked("RecordResult", page) for page in short])
-        return out
+    return out
 out = samples("finance-operator", "service_supervisor")
 out["supervisor"] = samples("service-supervisor", "finance_operator")
 print(json.dumps(out))
