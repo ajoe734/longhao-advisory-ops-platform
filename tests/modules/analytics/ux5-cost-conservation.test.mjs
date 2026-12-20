@@ -729,3 +729,106 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     }
   }
 }
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const [value, denominator, valid, late = false] of [
+    ["2497.5", "2", false], ["2497.5", "2", false, true], ["0", "2", false], ["156.66", "2", false],
+    ["104.443333", "3", true], ["104.443334", "3", false],
+    ["2.447891", "128", true], ["4.895781", "64", true],
+  ]) {
+    test(route + " unit cost group " + value + ", late " + late, async t => {
+      const snapshot = structuredClone(finance.otherVersion);
+      const metric = snapshot.overview.metrics.find(m => m.id === "service_cost_per_customer");
+      const guided = metric.groups.find(g => g.key === "guided_member");
+      Object.assign(guided, { value, denominator });
+      const gate = Promise.withResolvers();
+      if (late) snapshot.waitForFinance = gate.promise;
+      const v = await mount(t, statement(), route, [], snapshot);
+      const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800";
+      const group = () => [...v.window.document.querySelectorAll(".analytics-table li")]
+        .find(li => li.textContent.startsWith("guided_member"));
+      if (late) {
+        await until(() => group()?.querySelector("button"));
+        group().querySelector("button").click();
+        await until(() => v.find(".analytics-drill tbody"));
+      }
+      gate.resolve();
+      await until(ready);
+      if (!valid) {
+        assertDisputed(v);
+        assert.match(group().textContent, /成本來源不一致/);
+        Object.assign(guided, { value: "156.665", denominator: "2" });
+        v.button("重新核對成本").click();
+        await until(() => ready() && group()?.querySelector("button"));
+        group().querySelector("button").click();
+        await until(() => v.find(".analytics-drill tbody"));
+        assert.match(v.find(".analytics-drill tbody").textContent, /313\.33 \/ 2/);
+      }
+      assert.equal(group().querySelector("strong").textContent, guided.value + " 元");
+      assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+    });
+  }
+
+  test(route + " unit cost parent wrong quotient", async t => {
+    const snapshot = structuredClone(finance.otherVersion);
+    const metric = snapshot.overview.metrics.find(m => m.id === "service_cost_per_customer");
+    Object.assign(metric, { state: "complete", groups: [], numerator: "800.01", denominator: "5", value: "999" });
+    const v = await mount(t, statement(), route, [], snapshot);
+    await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800");
+    assertDisputed(v);
+    assert.doesNotMatch(v.find(".analytics-table").textContent, /999 元/);
+  });
+
+  for (const field of ["numerator", "denominator", "value", "both"]) {
+    test(route + " unit cost missing " + field, async t => {
+      const snapshot = structuredClone(finance.otherVersion);
+      const metric = snapshot.overview.metrics.find(m => m.id === "service_cost_per_customer");
+      const guided = metric.groups.find(g => g.key === "guided_member");
+      if (field === "both") {
+        guided.numerator = guided.value = null;
+        const chain = snapshot.economics.chains.find(c => c.id === guided.key);
+        chain.total_cost = chain.contribution = null;
+      } else guided[field] = null;
+      const v = await mount(t, statement(), route, [], snapshot);
+      await until(() => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800");
+      const row = [...v.window.document.querySelectorAll(".analytics-table li")]
+        .find(li => li.textContent.startsWith("guided_member"));
+      assert.equal(row.querySelector("strong").textContent, "不可計算");
+      row.querySelector("button").click();
+      await until(() => v.find(".analytics-drill tbody") || v.button("重新核對成本"));
+      assert.ok(v.find(".analytics-drill tbody"));
+      assert.deepEqual(v.cells("總服務成本"), ["800.01", "248.35", "238.33", field === "both" ? "—" : "313.33"]);
+      assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+    });
+  }
+
+  for (const shape of ["parent", "omitted", "zero", "missing with zero"]) {
+    test(route + " unit cost evidence " + shape, async t => {
+      const data = statement();
+      const metric = costMetric(null, "2497.5");
+      if (shape === "parent") {
+        const { key, ...summary } = metric.groups[0];
+        Object.assign(metric, summary, { groups: [] });
+      } else if (shape === "omitted") {
+        metric.observations = metric.groups[0].observations = 2;
+        missingRevenue(data);
+        data.chains.shift();
+        data.cost_totals = costs(null);
+        data.total_cost = null;
+        for (const chain of data.chains) Object.assign(chain, { costs: costs(null), total_cost: null });
+      } else {
+        Object.assign(metric.groups[0], { key: chains[1], value: null });
+        if (shape === "zero") Object.assign(metric.groups[0], { numerator: "0", value: "0" });
+      }
+      const v = await mount(t, data, route, [metric]);
+      const table = v.find(".analytics-table").textContent;
+      assert.doesNotMatch(table, /2,497\.5 元/);
+      assert.match(table, shape === "zero" ? /0 元/ : /不可計算/);
+      assert.ok(!v.button("重新核對成本"));
+      if (shape !== "omitted") {
+        assert.deepEqual(v.cells("總服務成本"), ["50", "50", "0", "0"]);
+        assert.equal(v.cells("服務貢獻")[0], "-50");
+      }
+    });
+  }
+}
