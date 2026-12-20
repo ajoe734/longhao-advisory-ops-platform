@@ -835,3 +835,71 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     });
   }
 }
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const scenario of ["summary", "record", "whole", "parent groups", "parent page",
+    "equal", "thirds", "both views", "partial page", "diagnostic", "missing"]) {
+    for (const late of scenario === "parent groups" ? [false] : [false, true]) {
+      test(route + " customer counts " + scenario + ", late finance " + late, async t => {
+        const snapshot = structuredClone(finance.otherVersion);
+        const metric = snapshot.overview.metrics.find(m => m.id === "service_cost_per_customer");
+        const guided = metric.groups.find(g => g.key === "guided_member");
+        const parent = ["parent groups", "parent page", "both views", "partial page", "diagnostic"].includes(scenario);
+        const whole = parent || scenario === "whole";
+        if (whole) snapshot.records = structuredClone(allCosts);
+        const page = snapshot.records;
+        const record = page.records.find(r => r.group === guided.key);
+        if (parent) {
+          Object.assign(metric, { state: "complete", numerator: "800.01", denominator: "5", value: "160.002" });
+          if (scenario.startsWith("parent")) Object.assign(metric, { denominator: "1", value: "800.01" });
+          if (scenario === "parent page" || scenario === "partial page") metric.groups = [];
+        }
+        if (scenario === "partial page") page.records.pop();
+        if (scenario === "diagnostic") {
+          page.records.push({ ...record, id: "extra", state: "diagnostic", denominator: "9" });
+          page.total++;
+        }
+        if (scenario === "summary") Object.assign(guided, { denominator: "1", value: "313.33" });
+        if (scenario === "equal") guided.denominator = "2.000000";
+        if (scenario === "missing") guided.denominator = null;
+        if (scenario === "thirds") Object.assign(guided, { denominator: "3", value: "104.443333" });
+        if (["record", "whole", "thirds"].includes(scenario)) record.denominator = "3";
+
+        const gate = Promise.withResolvers();
+        if (late) snapshot.waitForFinance = gate.promise;
+        const v = await mount(t, statement(), route, [], snapshot);
+        const ready = () => v.find(".analytics-economics table") && v.cells("已認列收入")[0] === "5,800";
+        const drill = () => v.find(".analytics-drill tbody");
+        const open = () => whole ? v.button("查看每戶服務成本來源")
+          : [...v.window.document.querySelectorAll(".analytics-table li")]
+            .find(li => li.textContent.startsWith("guided_member"))?.querySelector("button");
+        if (scenario !== "parent groups") {
+          await until(() => open() && (late || ready()));
+          open().click();
+          if (late) await until(drill);
+        }
+        gate.resolve();
+        await until(() => ready() && (scenario === "parent groups" || drill() || v.button("重新核對成本")));
+        if (["summary", "record", "whole", "parent groups", "parent page"].includes(scenario)) {
+          assertDisputed(v);
+          assert.match(v.find(".analytics").textContent, /成本來源不一致/);
+          assert.doesNotMatch(v.find(".analytics-table").textContent, /(?:313\.33|156\.665|800\.01) 元/);
+          Object.assign(guided, { denominator: "2", value: "156.665" });
+          record.denominator = "2";
+          if (parent) Object.assign(metric, { denominator: "5", value: "160.002" });
+          v.button("重新核對成本").click();
+          await until(() => ready() && open());
+          open().click();
+          await until(drill);
+        }
+        assert.equal(drill().rows.length, page.records.length);
+        assert.match(drill().textContent, scenario === "thirds" ? /313\.33 \/ 3/ : /313\.33 \/ 2/);
+        const table = v.find(".analytics-table").textContent;
+        if (scenario === "missing") assert.doesNotMatch(table, /156\.665 元/);
+        else assert.match(table, parent ? /160\.002 元/ : scenario === "thirds" ? /104\.443333 元/ : /156\.665 元/);
+        assert.equal(v.cells("總服務成本")[0], "800.01");
+        assert.equal(v.cells("服務貢獻")[0], "4,999.99");
+      });
+    }
+  }
+}
