@@ -174,3 +174,25 @@ node --test --test-concurrency=2 tests/modules/analytics/ux5-*.test.mjs tests/mo
 - build 退出 0，Vite 有大於 500 kB 的 chunk 提示。Node 合併回歸 206/206，退出 0，無跳過，含身分 10、snapshot 75 及會員頁 121。
 - 分析及 QA 共 97 passed，退出 0，含成本缺證、完整性、兩組財務截止、snapshot 與 HTTP 隔離。發布及客服組 83 passed，退出 0（7a755679 啟動）。43b2f981 再選兩個 mounted App 測試 2 passed、145 deselected，退出 0。Python 各組無跳過，均有既有 Starlette 棄用提示。
 - git diff --check 通過。PR #289 最終 SHA 與 hosted 第 17、21 步由同版 GitHub run 記錄。VM 未執行瀏覽器。送審須待 UX5-DELIVERY-DEV-6 原生交接完成或槽位釋出。獨審、CI、合併、原卡政策與營運驗收均不可由上述本機結果代替。
+
+### 第 21 步既有交付頁無身分恢復
+
+PR #289 `787780a5097768ba4a8aa84ab0979f2fb622d5c1` 的 run 50567974574
+通過 contracts、database 及 ux5-uat job 156033049366 第 17 步。第 21 步
+1292/1293，唯一失敗 #799，legendflow_delivery/ux5-document-reload-recovery.test.mjs:205。
+tab.load 在身分端點回 404 後等待 .screen 內的失敗狀態。舊版提示在容器外，
+正式 main.tsx 打包後下列第一條同樣退出 1。修正版
+`e7f3a26a9cebd6bcc55d1b907bfcc05d121e5f05` 將等待與錯誤 StatePanel 放在
+.screen 內，未掛載業務元件。新專測也限定容器，既有交付測試與探針不變。
+原命令轉為 1/1 通過，含未授權時隱藏命令、原身分回來後保留待查命令且沒有重送。
+
+```bash
+node --test --test-name-pattern='missing original' tests/modules/legendflow_delivery/ux5-document-reload-recovery.test.mjs
+npm run build --prefix apps/admin
+node --test --test-concurrency=2 tests/modules/analytics/ux5-*.test.mjs tests/modules/legendflow_delivery/ux5-*.test.mjs tests/modules/member_portfolio/ux5-*.test.mjs
+python3 -m pytest -q -p no:cacheprovider --tb=short -rs tests/modules/analytics/ qa/test_ux_v4_analytics.py tests/e2e/ux5_uat/test_delivery.py::test_mounted_delivery_app tests/e2e/ux5_uat/test_service.py::test_mounted_service_app
+```
+
+沿用文首 export。修復後四條皆退出 0，build 成功，Node 233/233，
+Python 99/99，零跳過，提示同上。git diff --check 通過。後續僅本文件變更，
+新 head 仍須同版重驗 hosted CI 及獨審。
