@@ -396,6 +396,21 @@ const laterApproval = { ...record, actor_id: id(17), evidence: asset(17) };
 const laterWithdrawal = { ...record, actor_id: id(18), decision: "withdraw", evidence: asset(18) };
 
 for (const [scenario, name, corrupt] of [
+  [create, "draft with submission time", view => { view.versions[0].submitted_at = at; }],
+  [submit, "submission with a return decision", view => { view.versions[0].decisions.push(laterReturn); }],
+  [propose, "proposal with an effective time", view => { view.lines[0].versions[0].effective_at = at; }],
+]) {
+  test("historical lifecycle rejects " + name + " before any GET", async t => {
+    const ui = await mount(t, scenario);
+    const proof = structuredClone(accepted(scenario, ui.posts[0]));
+    corrupt(proof.result);
+    ui.model.current = scenario.saved();
+    await stillUnknown(ui, () => Response.json(proof));
+    assert.equal(ui.uploads.length, scenario.uploads);
+  });
+}
+
+for (const [scenario, name, corrupt] of [
   [policyDecide, "approved policy back to submitted", view => { view.lines[0].versions[0].state = "submitted"; }],
   [propose, "policy return without a decision", view => { view.lines[0].versions[0].state = "returned"; }],
   [submit, "submission back to draft", view => { view.versions[0].state = "draft"; }],
@@ -426,6 +441,11 @@ for (const [scenario, name, corrupt] of [
     Object.assign(view.versions[0], { state: "approved", effective_at: at });
     view.effective_revision = 1;
   }],
+  [submit, "later self-approval", view => {
+    view.version++;
+    Object.assign(view.versions[0], { state: "approved", effective_at: at, decisions: [record] });
+    view.effective_revision = 1;
+  }],
   [decide, "later withdrawal still marked active", view => {
     view.version++;
     view.versions[0].decisions.push(laterWithdrawal);
@@ -443,7 +463,7 @@ for (const [scenario, name, corrupt] of [
 }
 
 for (const [scenario, name, advance] of [
-  [submit, "approval opens use only on the authorized GET", view => {
+  [submit, "approval with use granted by the authorized GET", view => {
     Object.assign(view.versions[0], { state: "approved", effective_at: at, decisions: [laterApproval] });
     view.effective_revision = 1;
     view.allowed_actions = [use.operation];
@@ -458,6 +478,13 @@ for (const [scenario, name, advance] of [
     view.versions[0].state = "superseded";
     Object.assign(view.versions[1], { state: "approved", submitted_at: at, effective_at: at, decisions: [laterApproval] });
     view.effective_revision = 2;
+  }],
+  [decide, "withdrawal of a replacement without reactivating the old approval", view => {
+    Object.assign(view, laterMaterial(view));
+    view.versions[0].state = "superseded";
+    Object.assign(view.versions[1], { state: "withdrawn", submitted_at: at, effective_at: at,
+      decisions: [laterApproval, laterWithdrawal] });
+    view.effective_revision = null;
   }],
   [propose, "independent approval of a proposal", view => {
     Object.assign(view.lines[0].versions[0], { state: "approved", decision: laterApproval, effective_at: at });
