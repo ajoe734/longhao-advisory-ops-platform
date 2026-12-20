@@ -1,4 +1,5 @@
 import { useCostEvidence } from "./AnalyticsCostEvidence";
+import { instantMicros, validDay } from "./AnalyticsTime";
 import { AnalyticsCohortFilter, allCohorts, cohortView } from "./AnalyticsCohortFilter";
 import { restoreDrill, SourceNavigation, useEntry, useSourceReturn, type Side, type View } from "./AnalyticsViewContext";
 import { useContext, useEffect, useLayoutEffect, useMemo, useState, type FormEvent } from "react";
@@ -304,16 +305,6 @@ function costConflict(summary: Metrics, data: Economics | undefined, chainTotals
     if (conflictsWithChain(key, part.amount, full ? "full" : "subset")) return true;
   }
   return false;
-}
-
-// domain.wire emits up to six fractional digits. Parse the offset on whole seconds
-// and keep the fraction out of Date so a one-microsecond difference survives.
-function instantMicros(at: string): bigint | null {
-  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(at);
-  if (!parts || !validDay(at.slice(0, 10)) || Number(at.slice(11, 13)) > 23) return null;
-  const millis = Date.parse(parts[1]! + parts[3]!);
-  if (!Number.isFinite(millis)) return null;
-  return BigInt(millis) * 1000n + BigInt((parts[2] ?? "").padEnd(6, "0"));
 }
 
 function notAfterSnapshot(at: string, asOf: string): boolean {
@@ -678,12 +669,6 @@ function Results({ fetcher, query, reload, saved }: { saved: View; fetcher: type
       </SourceNavigation.Provider>}
     </div>
   </>;
-}
-
-function validDay(day: string) {
-  const instant = Date.parse(day);
-  return /^\d{4}-\d{2}-\d{2}$/.test(day) && !day.startsWith("0000") && Number.isFinite(instant) &&
-    new Date(instant).toISOString().slice(0, 10) === day;
 }
 
 function validRange({ period_start, period_end }: Filters) {
