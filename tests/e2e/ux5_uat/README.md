@@ -902,3 +902,23 @@ assert s.get("tests") == "147" and all(s.get(k) == "0" for k in ("errors", "fail
 ```
 
 修正版各命令退出 0。單案 1 過，已包含於四檔合跑的 147 過（制度 34、runner 26、收據 48、CI 接線 39），JUnit 0 敗、0 錯誤、0 略過。Starlette TestClient 有一則 httpx 棄用提示。包含正式 App 離線角色切換、錯版與缺圖等拒絕案例。未啟服務或瀏覽器，維持 PARTIAL／NOT_RUN。三寬授權實測、Antigravity 同候選獨審、必要 CI、合併及 UX5-UAT W01／W03 全部驗收仍待證。
+
+#### PR #332｜Antigravity 退修 F1、F2
+
+基準 `61b863bc9db24d84da4e044c35e699dfe911f7fd`，退修候選 `c475bc084975ea1f8b9a571f2320ccd4892fc8bb`。在 [test_viewport_observe_and_route](test_compliance.py) 用 TestClient 合成回應重播四筆查閱。替身提供頁面、請求、畫面樣本及副作用計數，實際執行 [viewport、observe、context.route 回呼](compliance.mjs)。首次未提交時收據拒絕 modified compliance.mjs，兩個 setup error 不列為重現。提交測試與匯出 viewport 後，原邏輯未改。
+
+| 觸發情境 | 重現與修正 |
+|---|---|
+| F1 首筆 materials GET | `9cf6efd1b958cb4846585ed64720a013fad6f1e4` 兩案皆敗，退出 1。無圖示請求時停在 compliance-reviewer-materials，check.http 為 undefined。`6ad21c8ffa439201c72525583ffc7ab6258a939f` 在每寬初始化獨立陣列後，逐筆對照兩筆 200、兩筆 403 與畫面步驟通過。 |
+| F2 同源 GET /favicon.ico | 上述 F1 修正版一過一敗，退出 1。圖示遭 abort，探測在 effects 失敗。`197dcf3e49efd2c3d9719074817420289c286be0` 允許無查詢參數的同源圖示，不計入四筆業務讀取。另驗拒絕帶參數圖示、POST、跨源、額外 API、帶參數政策查詢及內部 world 讀取。 |
+
+沿用上節版本、U 與環境變數。前兩版跑下列第一行（各取消選取 40 案），修正版跑後三行。
+
+```bash
+python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U/test_compliance.py" -k 'viewport and (None or GET-/favicon.ico-True)'
+node --check "$U/compliance.mjs"
+git diff --check origin/dev...HEAD
+python3 -m pytest -q -rs --tb=short -p no:cacheprovider "$U"/{test_compliance,test_runner,test_receipt,test_ci_integration}.py --junitxml=/tmp/ux5dev18.xml
+```
+
+修正版三項檢查均退出 0。JUnit 共 155 過（制度 42、runner 26、收據 48、CI 接線 39），0 敗、0 錯誤、0 略過，Starlette TestClient 提示 httpx 棄用一次。其後僅補本文，完整交審 SHA 由本卡 handoff 與 PR #332 head 對照。本輪未改契約、migration 或公司設定。VM 無開埠或瀏覽器實跑，替身不證明瀏覽器會送出圖示請求或畫面正確。上表三寬截圖、同版獨審、必要 CI、合併與母卡驗收待證，維持 PARTIAL／NOT_RUN。
