@@ -119,6 +119,10 @@ def samples(actor, hidden_role, parent=False, split=None, households=False):
             if split is ZeroOnlineCosts:
                 m["groups"][1]["observations"] = None
             checked("Overview", overview)
+        if households:
+            segmented = json.loads(json.dumps(overview))
+            next(m for m in segmented["metrics"] if m["id"] == "service_cost_per_customer")["groups"][0]["observations"] = None
+            out["segmented" + str(size)] = checked("Overview", segmented)
         if parent:
             # view normally segments this metric. Exercise the complete parent allowed by OpenAPI.
             m = next(m for m in overview["metrics"] if m["id"] == "service_cost_per_customer")
@@ -130,6 +134,15 @@ def samples(actor, hidden_role, parent=False, split=None, households=False):
         out[str(size)] = dict(overview=overview,
             economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
             pages=[checked("RecordResult", page) for page in pages])
+        if size == 40 and (households or split is SplitCosts):
+            # Merge two guided rows in the summary only. Amount and households stay constant.
+            fewer = json.loads(json.dumps(out["segmented40"] if households else overview))
+            metric = next(m for m in fewer["metrics"] if m["id"] == "service_cost_per_customer")
+            metric["observations"] = 39
+            out["segmented39"] = checked("Overview", fewer)
+            cheaper = json.loads(json.dumps(pages))
+            cheaper[1]["records"][-1 if households else -2]["numerator"] = "0.40" if households else "4.98"
+            out["centLess"] = [checked("RecordResult", page) for page in cheaper]
         if split is ZeroOnlineCosts:
             if size == 40:
                 unknown = json.loads(json.dumps(overview))
@@ -669,6 +682,79 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
         assert.ok(!v.conflict() && v.open() && v.rows().length === 20);
         if (actor === "service-supervisor") assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
       });
+    }
+  }
+}
+
+for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const actor of ["service-supervisor", "finance-operator"]) {
+    const finance = actor === "finance-operator";
+    for (const split of [false, true]) {
+      const cases = split ? fixtures[actor] : fixtures.households[actor];
+      const valid = { ...cases[40], overview: split ? cases[40].overview : cases.segmented40 };
+      for (const scenario of ["equal", "cent less", "40/40", "40/41", "diagnostic"]) {
+        if (split && scenario === "diagnostic") continue;
+        const reject = scenario === "equal" || scenario === "cent less";
+        for (const late of finance && reject ? [false, true] : [false]) {
+          test(`${route} segmented limit ${actor} split ${split} ${scenario}, late ${late}`, async t => {
+            const size = scenario === "40/41" ? 41 : scenario === "40/40" ? 40 : 39;
+            const data = { ...cases[40] };
+            data.overview = size === 39 ? cases.segmented39 : split ? cases[size].overview : cases["segmented" + size];
+            if (scenario === "diagnostic") data.pages = cases.diagnostic.pages;
+            if (scenario === "cent less") data.pages = cases.centLess;
+            const metric = costMetric(data);
+            assert.equal(metric.state, "segmented");
+            assert.equal(metric.observations, size);
+            assert.deepEqual(metric.groups.map(g => [g.key, g.state, g.observations]),
+              split ? [["guided_member", "complete", null], ["online_model", "complete", 1]]
+                : [["guided_member", "complete", null]]);
+            const rows = data.pages.flatMap(p => p.records);
+            assert.deepEqual(data.pages.map(p => p.records.length), [20, 20]);
+            assert.equal(new Set(rows.map(r => r.id)).size, 40);
+            const observed = rows.filter(r => r.state === "observed");
+            assert.equal(observed.length, scenario === "diagnostic" ? 39 : 40);
+            assert.ok(observed.every(r => r.id.trim() && metric.groups.some(g => g.key === r.group)));
+            assert.equal(observed.reduce((sum, r) => sum + Math.round(+r.numerator * 100), 0),
+              (split ? 10000 : 1640) - Number(scenario === "cent less"));
+            const gate = Promise.withResolvers();
+            const v = await mount(t, route, data, late && gate.promise, actor);
+            await v.click("下一頁");
+            assert.deepEqual(v.reads.filter(r => r.offset).map(r => r.offset), ["0", "20"]);
+            if (late) {
+              v.button("收合來源紀錄").click();
+              await until(() => !v.rows());
+              gate.resolve();
+              await until(() => v.ready() || v.conflict());
+            }
+            const table = () => v.find(".analytics-table").textContent;
+            if (reject) {
+              assert.ok(v.conflict(), "visible rows " + v.rows()?.length + ", cost " + v.amount("總服務成本"));
+              assert.ok(!v.rows() && !v.open());
+              assert.match(table(), /成本來源不一致，待核對/);
+              assert.doesNotMatch(table(), /2\.49975 元|0\.41 元|0\.01 元/);
+              if (finance) {
+                assert.equal(v.amount("已認列收入"), "5,800");
+                assert.equal(v.amount("總服務成本"), "—");
+                assert.equal(v.amount("服務貢獻"), "不可計算");
+              }
+              v.button("查資料缺口").click();
+              await until(() => v.find('.analytics section[aria-label="資料缺口"]'));
+              assert.ok(v.conflict() && !v.open());
+              Object.assign(data, valid);
+              v.conflict().click();
+              await until(() => v.open() && (!finance || v.ready()));
+              await v.click("查看每戶服務成本來源");
+              await v.click("下一頁");
+            }
+            assert.ok(!v.conflict() && v.rows().length === 20);
+            assert.ok(table().includes(split ? "2.49975 元" : "0.41 元"));
+            assert.equal(v.reads.filter(r => r.mode === "mock_reconciliation" && r.pathname.endsWith("/metrics")).length,
+              reject ? 2 : 1);
+            if (finance) assert.equal(v.amount("服務貢獻"), split ? "5,700" : "5,783.6");
+            else assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
+          });
+        }
+      }
     }
   }
 }
