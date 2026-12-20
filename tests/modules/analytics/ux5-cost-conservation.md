@@ -301,3 +301,34 @@ node --test --test-name-pattern='group count limit' tests/modules/analytics/ux5-
 在上述修正提交依本文第 155–174 行命令執行。UX5 全套 638 過，另跑成本專測 458 過，兩者皆退出 0、0 敗、0 取消、0 略過。專測 2,835 份合成回應經 test_ux5_snapshot_consistency.py 驗證符合 OpenAPI。雙入口 10/999、正常分攤、真零、缺值、單一觀測及父層獨立上限均通過。兩份 tsconfig 的 tsc、Vite 8.3.8 write:false（230 模組）與 git diff --check 均退出 0。
 
 交審前 origin/dev `f799236bb96951b6e6c0c30e7d64d753aa8140dc` 相對共同基準未動本卡三個路徑。修正後僅補本文，候選 SHA 依本文開頭命令與 handoff 核對。無 API、migration、樣式、權限或正式設定變動。VM 未跑瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 及合併。正式來源、政策及營運驗收仍由 UX5-KPI 接回兩入口。
+
+## PR #308 Codex 退修｜親帶分攤拆成多筆後誤拒
+
+共同 dev 基準 `8f285fc20206c17a30b2dbddb85ffe47ddc134f4`。相鄰候選 `b48b948bc78bf244ee8dc457d36d8215017e77e4` → `caae8b02665b3913a3bb6033d1f5acca80efc1b6`。在後者只加反例的提交為 `f90f10f29b45ebbe2ae0d9d2498605d3ce5ab5f8`，修正為 `ccf92661a7cbcfbf5cf4c8b27320381fa063e67b`，之後僅補本文。完整交審 SHA 依本文開頭命令、PR head 與 handoff 核對。
+
+依據 api/openapi.yaml 的 AnalyticsGroup、AnalyticsMetric、AnalyticsRecord 及 apps/api/src/modules/analytics/service.py 的 summarize、view、records。每組 observations 先計算，明細才按角色與頁碼篩選。原 AnalyticsWorkbench.tsx 的 usePeriod → costConflict 把每列當整組和整鏈。現按鏈加總當頁 observed 分、有效戶數與筆數。可見筆數符合組觀測數時核對合計，少於時只核上限，超過時拒算。摘要 unavailable 仍讀組筆數。若無組筆數，沿用單列金額等值，多列只核上限。來源版本仍逐列核對，診斷列不計入。
+
+Node v22.23.5。splitCosts 只在 MockFacts.metric 拆合成親帶樣本，沿用正式 AnalyticsService、finance-operator、QUERY、相同截止時間與原清冊。負例只改明細分子。mount 在 jsdom 掛正式 App，以合成 GET 測 /crm/funnel、/finance/revenue，交叉分層或整體來源、財務先到或開明細後到。
+
+```sh
+node --test --test-name-pattern='split costs' tests/modules/analytics/ux5-cost-conservation.test.mjs
+node --test --test-name-pattern='split costs|group count limit|incomplete summary' tests/modules/analytics/ux5-cost-conservation.test.mjs
+```
+
+修前第一行 16 過、40 敗，退出 1。修後第二行 152 過、0 敗，退出 0，含同一批 56 例。兩輪均無取消或略過。
+
+| 觸發與修前 | 修後與重讀 |
+| --- | --- |
+| full 8 敗。165 / 1 與 148.33 / 1 一開即誤拒 | 兩列均可讀，親帶 313.33 / 2，每戶 156.665 元，總成本 800.01、貢獻 4,999.99 |
+| subset 8 敗。第二筆限 service_supervisor | 僅列 165 / 1，保留完整組商數與財務 |
+| gap 8 敗。成本摘要 unavailable | 保留「同期有效服務戶待核對」、兩筆來源與獨立財務 |
+| over、under 各 8 敗。165.01 或 164.99 加 148.33 已拒算，改回 165 重讀再開仍誤拒 | 差一分皆顯示成本來源不一致，隱藏明細、總成本為破折號、貢獻不可計算，保留已認列收入 5,800。回復後點重新核對成本並再開，恢復 full |
+| single over、single under 各 8 過 | 313.34 或 313.32 仍拒算，改回 313.33 重讀再開恢復單筆與財務 |
+
+修正提交執行本文第 155–157 行，UX5 全套 694 過、兩份 tsc、Vite 8.3.8 write:false（230 模組）及 git diff --check 均退出 0。涵蓋雙入口 10/999、真零、缺值、超戶、零成本重複戶數、版本不符與非成本明細。第 158–174 行額外收集回應的專測與全套同跑時因 VM 記憶體壓力中止專測（143），單跑預設堆積上限於第 513 例後 OOM，中止傾印（137）。以以下命令單獨重跑成功，514 過、3,211 份回應通過 OpenAPI，退出 0。成功兩套均 0 敗、0 取消、0 略過。
+
+```sh
+sed -n '158,174p' tests/modules/analytics/ux5-cost-conservation.md | NODE_OPTIONS=--max-old-space-size=4096 bash
+```
+
+origin/dev `d9154e4e47fe3d465e3457a5e70848abe08d760b` 相對共同基準未改本卡三個路徑。無 API、migration、樣式、權限或正式設定變動。VM 未執行瀏覽器、PG 或外部整合。待 Codex 同 SHA 獨審、必要 CI 與合併。UX5-KPI 仍由 UI-21、UI-30 接回正式來源、政策與營運驗收。
