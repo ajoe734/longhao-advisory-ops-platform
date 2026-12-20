@@ -146,3 +146,32 @@ node --test --test-reporter=spec --test-name-pattern='duplicate' tests/modules/a
 ```
 
 第一項 281b84e1a368350339d50759154fff9b4135d4a3，第二行 32 過、0 敗、0 略過，退出 0。costConflict 以整數分累計不同已知鏈的完整分子，保留單組上限。重讀 313.33 / 2 恢復 156.665 元及認列 2,400，缺總成本仍為破折號。
+
+第二項與定稿 b1a3dd004485e9663cb0fe87008c0c3dbca2d8c4，第三行 84 過、0 敗、0 略過，退出 0。checkCosts 保留重複原因，來源重送、未驗平、缺類均不傳分鏈合計。costConflict 只取唯一財務列的顯示額，另比已驗清冊。財務先到及開明細後到均阻擋錯值，保留認列 5,800、合法 313.33 / 2，重讀一致新版可見 323.33 / 2。兩項均沿用既有缺口及重新核對成本操作。
+
+定稿執行下列命令，均退出 0。全套 338 過、0 敗、0 略過，包含修前 20 個失敗案例、原 10/999、明確零、缺值、153.33 獨立觀測、來源版本、身分切換及非成本下鑽。另跑專測 158 過、0 敗、0 略過，905 份回應均通過 OpenAPI，無 not ok。雙 tsc 與 Vite 8.3.8 記憶體建置通過。
+
+```sh
+node --test --test-concurrency=2 tests/modules/analytics/ux5-*.test.mjs
+(cd apps/admin && node_modules/.bin/tsc -p tsconfig.app.json --noEmit --tsBuildInfoFile /dev/null && node_modules/.bin/tsc -p tsconfig.node.json --noEmit --tsBuildInfoFile /dev/null && node --input-type=module -e 'import {build,version} from "vite"; console.log(version); await build({build:{write:false}})')
+git diff --check origin/dev...HEAD
+node --input-type=module -e '
+import {after} from "node:test";
+import {execFileSync} from "node:child_process";
+import assert from "node:assert/strict";
+const rows=[],json=Response.json;
+Response.json=function(body,...args){
+ if(body?.period) rows.push(JSON.stringify([body.metrics?"Overview":body.records?"RecordResult":"Economics",body]));
+ return json.call(this,body,...args);
+};
+after(()=>{
+ const lines=execFileSync("python3",["tests/modules/analytics/test_ux5_snapshot_consistency.py"],{env:{...process.env,PYTHONPATH:".:apps/api/src"},input:rows.join("\n")+"\n",encoding:"utf8",maxBuffer:16777216}).trim().split("\n").slice(1);
+ assert.equal(lines.length,rows.length);
+ assert.ok(rows.length);
+ lines.forEach((line,i)=>assert.deepEqual(JSON.parse(line),[],String(i)+" "+line));
+ console.log("OpenAPI",lines.length);
+});
+await import("./tests/modules/analytics/ux5-cost-conservation.test.mjs");'
+```
+
+本輪限 AnalyticsWorkbench.tsx 與同名專測、驗收文件。origin/dev 499bd658389fab981535ce327860f20e2c9b5293 未動本輪 analytics 路徑，保留共同基準。最後提交只補證據，完整候選 SHA 依本文開頭 git log 指令與 PR #308 handoff 核對。無 API、授權、樣式、migration 或正式設定變動。VM 未啟動服務、瀏覽器、PG 或外部整合。待同 SHA 的 Codex 獨審、必要 CI 及合併。UX5-KPI 仍負責正式來源、政策與營運外驗。
