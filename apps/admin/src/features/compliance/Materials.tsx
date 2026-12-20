@@ -242,6 +242,23 @@ function CreateMaterial({ api, restrict, saved }: {
   </>;
 }
 
+const objectRow = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const nonBlank = (value: unknown): value is string => typeof value === "string" && !!value.trim();
+const revision = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+
+function validQueue(value: unknown): value is Queue {
+  if (!objectRow(value) || !Array.isArray(value.items)) return false;
+  // Older projections omit null cursors and effective revisions. A supplied
+  // cursor must also survive encodeURIComponent when the next page is opened.
+  const cursor = value.next_cursor;
+  if (cursor != null && (!nonBlank(cursor) || /[\uD800-\uDFFF]/u.test(cursor))) return false;
+  return value.items.every((row: unknown) => objectRow(row)
+    && nonBlank(row.id) && /^[a-zA-Z0-9_-]+$/.test(row.id) && nonBlank(row.title)
+    && revision(row.latest_revision) && (row.effective_revision == null || revision(row.effective_revision))
+    && nonBlank(row.state) && !Object.hasOwn(Object.prototype, row.state));
+}
+
 export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: boolean }) {
   const [queue, setQueue] = useState<Queue>();
   const [selected, setSelected] = useState<string>();
@@ -257,15 +274,20 @@ export function Materials({ api, canCreate }: { api: ComplianceApi; canCreate: b
     if (restricted) return;
     const abort = new AbortController();
     const suffix = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
-    api.get<Queue>(`/materials${suffix}`, abort.signal).then(next => {
-      if (!abort.signal.aborted) { setQueue(next); setError(""); }
+    api.get<unknown>(`/materials${suffix}`, abort.signal).then(next => {
+      if (abort.signal.aborted) return;
+      if (!validQueue(next)) throw new Error();
+      setQueue(next);
+      setError("");
     }).catch((failure: unknown) => {
       if (abort.signal.aborted) return;
       if (denied(failure)) {
         if (failure.status !== 404) forgetAttempts(api);
         restrict();
+      } else {
+        setQueue(undefined);
+        setError("無法取得素材清單，請重新載入。");
       }
-      else setError("無法取得素材清單，請重新載入。");
     });
     return () => abort.abort();
   }, [api, cursor, tick, restricted]);
