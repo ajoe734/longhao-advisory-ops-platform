@@ -339,31 +339,80 @@ def _lookup_record(service, record):
     return found
 
 
-@pytest.mark.parametrize("operation,version", [
-    (DECIDE, 6), (SUBMIT, 2), (SUBMIT, 5), (DECIDE, 3), (DECIDE, 8), (USE, 7), (POLICY_DECIDE, 1),
-])
-def test_target_revision_content_matches_command_digest(platform, committed_commands, monkeypatch, operation, version):
+def test_target_revision_content_matches_command_digest(platform, committed_commands, monkeypatch):
     _, runtime = platform
     service = _lookup_service(runtime)
-    record = next(r for r in committed_commands if r[1] == operation and r[3] == version)
-    accepted = _lookup_record(service, record)
-    assert accepted["kind"] == "accepted"
     unexpected = []
-    for source, _, row in _receipt_snapshots(runtime.store, record):
-        field, replacement = "content", "不同的合成內容"
-        if operation == POLICY_DECIDE:
-            field = "document_evidence"
-            replacement = {**row[field], "sha256": "0" * 64}
-        for defect in ("missing", "replaced"):
+    targets = {(r[1], r[3]): r for r in committed_commands if r[1] in (SUBMIT, DECIDE, USE, POLICY_DECIDE)}
+    assert set(targets) == {
+        (SUBMIT, 2), (SUBMIT, 5), (DECIDE, 3), (DECIDE, 6), (DECIDE, 8), (USE, 7), (POLICY_DECIDE, 1),
+    }
+    for (operation, version), record in targets.items():
+        accepted = _lookup_record(service, record)
+        assert accepted["kind"] == "accepted"
+        for source, _, row in _receipt_snapshots(runtime.store, record):
+            field, replacement = "content", "不同的合成內容"
+            if operation == POLICY_DECIDE:
+                field = "document_evidence"
+                replacement = {**row[field], "sha256": "0" * 64}
+            for defect in ("missing", "replaced"):
+                with monkeypatch.context() as patch:
+                    if defect == "missing":
+                        patch.delitem(row, field)
+                    else:
+                        patch.setitem(row, field, replacement)
+                    result = _lookup_record(service, record)
+                    if result != {"kind": "unknown"}:
+                        unexpected.append((operation, version, source, field, defect, result["kind"]))
+                assert _lookup_record(service, record) == accepted
+    assert not unexpected, str(unexpected)
+
+
+def test_target_revision_requires_frozen_fields_even_when_snapshots_agree(platform, committed_commands, monkeypatch):
+    _, runtime = platform
+    service = _lookup_service(runtime)
+    unexpected = []
+    missing = object()
+    for record in committed_commands:
+        _, op, _, version, _, _, _ = record
+        if op not in (SUBMIT, DECIDE, USE, POLICY_DECIDE):
+            continue
+        accepted = _lookup_record(service, record)
+        assert accepted["kind"] == "accepted"
+        rows = [row for _, _, row in _receipt_snapshots(runtime.store, record)]
+
+        def check(field, value=missing, *, sides=rows):
             with monkeypatch.context() as patch:
-                if defect == "missing":
-                    patch.delitem(row, field)
-                else:
-                    patch.setitem(row, field, replacement)
-                result = _lookup_record(service, record)
-                if result != {"kind": "unknown"}:
-                    unexpected.append((source, field, defect, result["kind"]))
+                for row in sides:
+                    if value is missing:
+                        patch.delitem(row, field)
+                    else:
+                        patch.setitem(row, field, copy.deepcopy(value))
+                if _lookup_record(service, record) != {"kind": "unknown"}:
+                    defect = "missing" if value is missing else "replaced"
+                    unexpected.append((op, version, field, defect, len(sides)))
             assert _lookup_record(service, record) == accepted
+
+        check("created_at")
+        check("created_at", "2000-01-01T00:00:00Z", sides=rows[:1])
+        if op == POLICY_DECIDE:
+            for field in ("change_summary", "applicability", "system_impact", "filing_note"):
+                check(field, "不同的制度提案")
+            for field in ("document_evidence", "training_evidence", "filing_receipt"):
+                check(field)
+                check(field, {**rows[0][field], "sha256": "0" * 64})
+            check("filing_receipt", None)
+        else:
+            check("title", "另一份素材")
+            check("channel", "print")
+            check("content", "兩份快照同時替換")
+            check("content_evidence")
+            evidence = rows[0]["content_evidence"]
+            for field, value in (("sha256", "0" * 64), ("asset_id", "invalid"), ("label", "")):
+                check("content_evidence", {**evidence, field: value})
+            # The material digest binds the bytes but excludes asset identity and label.
+            check("content_evidence", {**evidence, "asset_id": str(uuid4())}, sides=rows[:1])
+            check("content_evidence", {**evidence, "label": "另一個標籤"}, sides=rows[1:])
     assert not unexpected, str(unexpected)
 
 
@@ -471,10 +520,12 @@ def test_multiple_uses_keep_their_own_policy_references_after_replacement(platfo
 
     def revise_policy(document, decision):
         version = decisions[-1][-1]["version"]
-        proposal = {**template, "document": document, "change_summary": f"合成修訂 {version}"}
+        proposal = {**template, "document": document, "change_summary": f"合成修訂 {version}",
+                    "filing_receipt_asset_id": None}
         _, board = _commit_http(client, runtime, "/policies/versions", proposal, REVIEWER, version=version)
         selector = {"service_scope": template["service_scope"], "document": document}
         line = next(line for line in board["lines"] if all(line[k] == v for k, v in selector.items()))
+        assert line["versions"][-1]["filing_receipt"] is None
         body = {
             **selector, **target(line["versions"][-1]), "decision": decision, "reason": "合成制度覆核",
             "evidence_asset_id": asset(client, f"合成制度核決 {version}", SUPERVISOR)["asset_id"],
@@ -507,6 +558,12 @@ def test_multiple_uses_keep_their_own_policy_references_after_replacement(platfo
     assert [next(ref["revision"] for ref in refs if ref["document"] == "contract") for refs in references] == [1, 1, 3]
     for record in decisions + uses:
         assert _lookup_record(service, record)["result"] == {**record[-1], "allowed_actions": []}
+    with monkeypatch.context() as patch:
+        for _, _, policy_row in _receipt_snapshots(runtime.store, decisions[-1]):
+            assert policy_row["filing_receipt"] is None
+            patch.delitem(policy_row, "filing_receipt")
+        assert _lookup_record(service, decisions[-1]) == {"kind": "unknown"}
+    assert _lookup_record(service, decisions[-1])["kind"] == "accepted"
 
     _, _, _, version, key, body, saved = uses[0]
     before = _snapshot(runtime.store)
