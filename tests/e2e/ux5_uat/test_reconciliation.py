@@ -252,6 +252,16 @@ def test_required_observations(tmp_path, observations, phase, missing):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
 
 
+def change(target, field, value):
+    *parents, key = field.split(".")
+    for name in parents:
+        target = target[int(name) if name.isdigit() else name]
+    if value is None:
+        del target[key]
+    else:
+        target[int(key) if key.isdigit() else key] = value
+
+
 @pytest.mark.parametrize("field,value", [
     ("binding.run_id", "other"), ("binding.tool_sha", "0" * 40), ("binding.selected", []),
     ("before.items", 0), ("after.commands", 0), ("after.payments", 2), ("after.imports", 2),
@@ -270,114 +280,81 @@ def test_required_observations(tmp_path, observations, phase, missing):
 def test_reject_mixed_or_changed_world(tmp_path, observations, field, value):
     context, rows, trace, original, _ = observations
     world = deepcopy(original)
-    target = world
-    *parents, key = field.split(".")
-    for name in parents:
-        target = target[int(name) if name.isdigit() else name]
-    if value is None:
-        del target[key]
-    else:
-        target[key] = value
+    change(world, field, value)
     artifacts(tmp_path, trace, world)
     with pytest.raises((ValueError, KeyError)):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
 
 
-@pytest.mark.parametrize("fault", [
-    "empty", "no checks", "skip", "no http", "role", "actor", "route", "keys", "reload", "replay", "method",
-    "resolution", "version", "etag", "different item", "extra row", "source", "batch", "digest", "fee", "net",
-    "action", "denied", "leak", "alert", "extra read", "write", "external", "provider", "reused picture",
-    "false pass", "wrong as_of", "empty list", "world count", "skipped assertion", "denial data", "stale audit",
+@pytest.mark.parametrize("field,value", [
+    ("steps", []), ("source.skipped", 1), ("linked.http", []), ("source.roles", ["finance_checker"]),
+    ("reload.http.1.actor_id", receipt.SALES_ACTOR), ("reload.entry", ENTRY), ("source.keys", []),
+    ("reload.navigation", "navigate"), ("reload.http.1.method", "POST"), ("reload.http.1.etag", 'W/"1"'),
+    ("reload.http.1.body.item.id", receipt.TENANT), ("list.http.0.body.items", []),
+    ("list.http.0.body.as_of", "2000-01-01T00:00:00Z"), ("list.http.0.body.items.0.version", 2),
+    ("reload.http.1.body.statement_line.provider_transaction_ref", "other"),
+    ("reload.http.1.body.statement_line.fee.amount", "0"), ("source.view.fields.0.1", "other"),
+    ("source.view.fields.3.1", "1200 TWD ／ 24 TWD ／ 1200 TWD"), ("source.view.sha256", []),
+    ("source.view.fields", None), ("source.view.hidden", 1), ("list.view.rows.0.1", "1200 TWD"),
+    ("list.view.rows.0.2", "1176 TWD"), ("denied.http.1.status", 200),
+    ("denied.view.alerts", []), ("denied.view.deniedText", "ptx-unknown01"),
+    ("read_requests", 9), ("write_requests", 1), ("external_requests", 1), ("after.assets", 0),
+    ("no checks", None), ("replay", None), ("resolution", None), ("version", None), ("extra row", None),
+    ("action", None), ("provider", None), ("reused picture", None), ("world count", None),
+    ("denial data", None), ("duplicate audit", None), ("extra audit", None),
 ])
-def test_reject_even_rehashed_exchange(tmp_path, observations, fault):
+def test_reject_even_rehashed_exchange(tmp_path, observations, field, value):
     context, rows, trace, world, _ = deepcopy(observations)
     check = trace["checks"][0]
-    initial, selected, linked, reload, denied = check["steps"]
-    http = reload["http"][1]
-    source = http["body"]
-    view = selected["view"]
-    if fault == "empty":
-        check["steps"] = []
-    elif fault == "no checks":
+    steps = {step["phase"]: step for step in check["steps"]}
+    http = steps["reload"]["http"][1]
+    if field == "no checks":
         trace["checks"] = []
-    elif fault == "skip":
-        selected["skipped"] = 1
-    elif fault == "no http":
-        linked["http"] = []
-    elif fault == "role":
-        selected["roles"] = ["finance_checker"]
-    elif fault == "actor":
-        http["actor_id"] = receipt.SALES_ACTOR
-    elif fault == "route":
-        reload["entry"] = ENTRY
-    elif fault == "keys":
-        selected["keys"] = []
-    elif fault == "reload":
-        reload["navigation"] = "navigate"
-    elif fault == "replay":
-        http["correlation"] = selected["http"][0]["correlation"]
-    elif fault == "method":
-        http["method"] = "POST"
-    elif fault == "resolution":
+    elif field == "replay":
+        http["correlation"] = steps["source"]["http"][0]["correlation"]
+    elif field == "resolution":
         http["path"] = http["path"].replace("/source", "/resolution")
-    elif fault == "version":
-        source["item"]["version"] = 2
+    elif field == "version":
+        http["body"]["item"]["version"] = 2
         http["etag"] = '"2"'
-    elif fault == "etag":
-        http["etag"] = 'W/"1"'
-    elif fault == "different item":
-        source["item"]["id"] = receipt.TENANT
-    elif fault == "extra row":
-        initial["http"][0]["body"]["items"].append(source["item"])
-    elif fault == "source":
-        source["statement_line"]["provider_transaction_ref"] = "other"
-    elif fault == "batch":
-        view["fields"][0][1] = "other"
-    elif fault == "digest":
-        view["sha256"] = []
-    elif fault == "fee":
-        source["statement_line"]["fee"]["amount"] = "0"
-    elif fault == "net":
-        view["fields"][3][1] = "1200 TWD ／ 24 TWD ／ 1200 TWD"
-    elif fault == "action":
-        view["buttons"].append(["儲存差異覆核", False])
-    elif fault == "denied":
-        denied["http"][1]["status"] = 200
-    elif fault == "leak":
-        denied["view"]["deniedText"] += world["batch"]["asset"]
-    elif fault == "alert":
-        denied["view"]["alerts"].pop()
-    elif fault == "extra read":
-        check["read_requests"] += 1
-    elif fault == "write":
-        check["write_requests"] = 1
-    elif fault == "external":
-        check["external_requests"] = 1
-    elif fault == "provider":
+    elif field == "extra row":
+        steps["list"]["http"][0]["body"]["items"].append(http["body"]["item"])
+    elif field == "action":
+        steps["source"]["view"]["buttons"].append(["儲存差異覆核", False])
+    elif field == "provider":
         world["before"]["submit_calls"] = world["after"]["submit_calls"] = 1
-    elif fault == "reused picture":
+    elif field == "reused picture":
         check["screenshots"]["linked"] = check["screenshots"]["list"]
-    elif fault == "false pass":
-        initial["view"]["rows"][0][2] = "1176 TWD"
-    elif fault == "wrong as_of":
-        initial["http"][0]["body"]["as_of"] = source["item"]["created_at"]
-    elif fault == "empty list":
-        initial["http"][0]["body"]["items"] = []
-    elif fault == "world count":
+    elif field == "world count":
         world["http"].append(world["http"][0])
-    elif fault == "skipped assertion":
-        del view["fields"]
-    elif fault == "denial data":
-        denied["http"][1]["body"]["item"] = source["item"]
-    elif fault == "stale audit":
+    elif field == "denial data":
+        steps["denied"]["http"][1]["body"]["item"] = http["body"]["item"]
+    elif field == "duplicate audit":
+        world["audits"][3] = world["audits"][1]
+    elif field == "extra audit":
         world["audits"].append(world["audits"][1])
+    else:
+        change(steps if field.partition(".")[0] in steps else check, field, value)
     for original, exchange in zip(world["http"], (r for step in check["steps"] for r in step["http"])):
         original.update(sha256=receipt.canonical(exchange), correlation=exchange["correlation"])
     artifacts(tmp_path, trace, world)
-    if fault == "reused picture":
+    if field == "reused picture":
         (tmp_path / "reconciliation-linked-1280.png").write_bytes(image(1280, 0))
     with pytest.raises((ValueError, KeyError)):
         receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)
+
+
+def test_concurrent_reads_can_finish_in_either_order(tmp_path, observations):
+    context, rows, trace, world, _ = deepcopy(observations)
+    # Leave timestamps chronological but swap the linked responses, both
+    # requested on mount. The M14 read-audit order can differ independently.
+    first, second = world["http"][2:4]
+    first["at"], second["at"] = second["at"], first["at"]
+    world["http"][2:4] = [second, first]
+    world["audits"][4:6] = reversed(world["audits"][4:6])
+    world["denied_reads"].reverse()
+    artifacts(tmp_path, trace, world)
+    assert receipt.report(tmp_path, context, rows, [SCREEN], COMMANDS)["exit_code"] == 0
 
 
 @pytest.mark.parametrize("outcome,code", [
