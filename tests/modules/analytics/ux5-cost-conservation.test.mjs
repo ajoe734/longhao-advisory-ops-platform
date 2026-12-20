@@ -393,10 +393,14 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
     ["aggregate", "全體 · 總服務成本", data => { data.total_cost = "800.02"; }],
     ["duplicate chain", "鏈別重複", data => { data.chains[1] = structuredClone(data.chains[0]); }],
     ["duplicate source", "分攤來源重複", data => { data.allocations.push(structuredClone(data.allocations[0])); }],
+    ["duplicate guided", "鏈別重複", data => {
+      const guided = data.chains.find(row => row.id === "guided_member");
+      data.chains.unshift({ ...guided, total_cost: "323.33" });
+    }],
   ]) {
     for (const late of [false, true]) {
       const cases = ["revised", "original", "otherVersion"];
-      if (kind !== "aggregate") cases.push("matching revised");
+      if (kind === "duplicate chain" || kind === "duplicate source") cases.push("matching revised");
       for (const source of cases) {
         test(route + " " + kind + " gap with " + source + " records, late finance " + late, async t => {
           const snapshot = structuredClone(finance.otherVersion);

@@ -163,15 +163,19 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   // finance rows. A partial, multi-sample observation can be independent.
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete"));
+  const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
   return metric.groups.some(group => {
     if (group.state !== "complete") return false;
     // A returned chain can lack its displayed total even with complete allocations.
-    const chain = data.chains.find(row => row.id === group.key);
+    const matches = data.chains.filter(row => row.id === group.key);
+    const chain = matches.length === 1 ? matches[0] : undefined;
     const numerator = costCents(group.numerator);
     if (allocated !== undefined && numerator !== null && numerator > allocated) return true;
-    if (chainTotals && (data.state === "complete" || allChainsObserved || chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
+    const checkAllocation = data.state === "complete" || allChainsObserved || chain || group.observations === 1;
+    if (chainTotals && checkAllocation && Object.hasOwn(chainLabels, group.key) &&
         numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
-    if (chainTotals && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
+    // A unique finance row remains evidence when duplicate rows prevent summation.
+    if (comparable && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
     // Duplicate rows prevent summation, but the observed record and its
     // source versions can still contradict the summary and finance snapshot.
     if (page?.metric !== metric.id) return false;
