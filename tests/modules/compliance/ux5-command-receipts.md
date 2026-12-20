@@ -34,7 +34,7 @@
 | 查無或缺證保持未知且不觸發命令執行 | `service.py::lookup_command_receipt`；`store.py::receipt` | 舊版若重送 `execute()` 會寫入收據／稽核／outbox → 修正版對未提交鍵、409/412 失敗鍵、缺欄／無效格式鍵維持 `unknown` 且 spy 確認 `store.execute` 零呼叫 | 同上 `test_failed_commands_remain_unknown_and_never_execute` 通過（exit 0） | 記憶體單元 spy 驗證未呼叫 `store.execute`；HTTP route 層級尚未新增查原端點 |
 | 查核前後業務狀態與原收據及稽核與outbox增量均為零 | `store.py::receipt`（只取 `_lock` 讀取並深拷貝）；`service.py::lookup_command_receipt`（拒絕不寫 `record_denial`） | 舊版依賴 POST 重送有寫入風險 → 修正版以 `_snapshot` 比對 `_aggregates`、`_receipts`、`_audits`、`_outbox`、`_inbox` 全體快照在正負向、撤權與並行讀取前後均零增量 | `test_ux5_command_receipts.py` 全 8 例含 `_assert_zero_delta` 及 `test_concurrent_receipt_reads_and_write_atomicity` 通過（exit 0） | 未含 PostgreSQL RLS / DB 連線或跨程序記憶體測試 |
 | 回傳資料無可變參照且歷史結果不得授予目前操作權限 | `store.py::_lookup_receipt_locked`（`copy.deepcopy`）；`service.py::lookup_command_receipt`（`allowed_actions = []`） | 舊版無隔離輸出 → 修正版竄改回傳巢狀欄位與 `store.receipt()` 回傳均不影響底層資料與後續 canonical replay；歷史核准與撤回前收據的 `allowed_actions` 皆為 `[]` | `test_deep_copy_immutability_and_allowed_actions_isolation`、`test_store_receipt_uses_existing_ledger_and_fails_closed_on_corruption` 通過（exit 0） | 畫面 `apps/admin` 接線待依提案實作，本卡未改前端 |
-| 同候選完成回歸與獨立審查及完整 CI | 本分支候選提交與 PR | 原版重跑結果見下表，兩輪退修與回歸見文末。最終 SHA、完整命令結果見 PR 與 handoff。 | 由 Codex2 獨審，GitHub bus 記錄同版 CI 和合併證據。 | 交審時不得推定核准、合併或母卡驗收。 |
+| 同候選完成回歸與獨立審查及完整 CI | 本分支候選提交與 PR | 原版重跑結果見下表，歷次退修與回歸見文末。最終 SHA、完整命令結果見 PR 與 handoff。 | 由 Codex2 獨審，GitHub bus 記錄同版 CI 和合併證據。 | 交審時不得推定核准、合併或母卡驗收。 |
 
 ## 原分支接手重跑與候選檢查命令
 
@@ -119,3 +119,37 @@ Codex2 於 2026-12-19 23:36 UTC 退回 [PR #214](https://github.com/ajoe734/long
 | 同候選獨審及完整 CI | 文件提交後以 handoff 的完整 SHA 對照 PR head、Codex2 獨審和 GitHub bus 的同代 CI、合併紀錄 | 先前候選或開發中提交的 CI 不計入本次驗收。 |
 
 本卡只驗證記憶體內可相互核對的命令與執行證據。原附件內容、HTTP 原始 bytes、PG 持久收據、新查原路由、整頁恢復、瀏覽器與完整 UC-18 外部驗收均未在此卡驗證。母卡接回位置沿用[契約提案 §4](../../../database/proposals/ux-v5/compliance/command-receipt-contract.md)。
+
+## Codex2 第三次退修的指定版次內容查核（§0.7）
+
+Codex2 於 2026-12-20 00:34 UTC 退回 [PR #214](https://github.com/ajoe734/longhao-advisory-ops-platform/pull/214) 的 `a0c99f48b4c9a399816711e52e182417a6b9777d`（共同基準 `5bc6052808ab6ee6e9b8cd279c5efcc885616d31`，generation `998e998f00524fe3985889424934cddb`）。前兩輪的新增版次、送審、核決與使用紀錄回歸已過。本輪保留這些紀錄與原命令，僅改動命令指向的版次內容。
+
+### 重現與修正邊界
+
+[專項](test_ux5_command_receipts.py) 的 `committed_commands` 用正式 HTTP 路由、`CommandBus.execute`、記憶體交易與原 handler 建立資料，登入及附件採合成來源。取 `DECIDE`、`expected_version=6` 的核准，在 `_receipt_snapshots` 取得的歷史 `versions[2]` 只刪 `content`，保留原鍵、原本文、核准和 `revision_sha256`。`_lookup_record` 原回 `accepted` 並帶出缺少內文的核准。修正後只回 `{"kind":"unknown"}`。每次查核均比較聚合、收據、稽核、outbox、inbox 五份完整快照，還原後再用原鍵查核。
+
+[法遵服務](../../../apps/api/src/modules/compliance/service.py) 的 `lookup_command_receipt.matches_object` 原先比對存下的摘要字串後即檢查執行紀錄。現在與 `_matches_appended_revision` 共用 `_matches_frozen_revision`，由同鎖取得的兩份深複本核對指定版次的凍結欄位及附件，再依 `_revise` 或 `_propose` 重算摘要。只使用該版資料，保留目前身分與物件授權先行、核決獨立性及原有執行紀錄查核。未變更平台 store、寫入 handler、指紋、重播或附件供應者。正式欄位依據為 [OpenAPI](../../../api/openapi.yaml) 的 `ComplianceEvidence`、`ComplianceMaterialVersion`、`CompliancePolicyVersion`。
+
+以下皆使用前述專項命令加 `--disable-warnings` 及表內參數。三個紅燈提交的產品碼與退修候選相同。修正版 `aefdc537a1d968c3081b50c7f0386aa38248acc2` 執行 `-k 'target_revision or multiple_uses or appended_revision or all_seven' --durations=3`，7 通過、0 失敗、0 跳過、13 未選，退出 0。
+
+| 觸發情境 | 重現版本、命令與結果 | 修正與驗證 |
+| --- | --- | --- |
+| Codex2 的 28 處單側缺失或替換 | `b672aa84681caaf0267f67e0a0a13a6418aa4cd8` 先跑 `-k 'target_revision_content and decide_compliance_material and 6'`，1 失敗。再跑 `-k 'target_revision_content or all_seven' --durations=3`，7 失敗、1 通過，均退出 1。 | `SUBMIT` 2、5，`DECIDE` 3、6、8，`USE` 7 各側移除或替換內文，`POLICY_DECIDE` 1 各側移除文件或替換其雜湊，原均誤受理，現均未知。後續將七組併用一次正式寫入，仍逐筆核對。 |
+| 兩側同錯、單側附件身分或標籤改變 | `a5a91a3b14f799148ddbce0c7e2cf384a7e8ed27` 加入兩側與回執案例，再於 `7c251c7da1e953113724c17e50f8b3aacf1446e2` 加入另一版的整份內文和附件。在後者的 `git archive` 副本與前者各跑 `-k 'target_revision or multiple_uses' --durations=3`，皆 3 失敗，退出 1。 | 核對建立時間、素材欄位、UTF-8 內文與附件雜湊、附件 UUID 與標籤。兩邊都換成另一版內文及其相符附件時，重算摘要仍與命令不同。制度逐項換掉提案文字、文件、訓練附件或回執亦回未知。 |
+| 明確無送件回執與移除欄位 | 上列 `multiple_uses` 舊版在兩份快照都移除原為 `null` 的 `filing_receipt` 後誤受理。 | 明確 `null` 可核決並查回，缺欄回未知。制度退回、核准取代、素材改版與三次使用仍可依原鍵查，維持當時制度引用和原 POST 重播。 |
+
+### 交審回歸與同步
+
+下表沿用「原交付驗收條目對照」。在 `aefdc537a1d968c3081b50c7f0386aa38248acc2` 使用共用 Python 3.12.3、pytest 9.2.0 與 Node 22.23.5，結果如下。
+
+| 驗收範圍 | 命令與結果 | 邊界 |
+| --- | --- | --- |
+| 原鍵、本人及租戶、錯操作／物件／版次／異文、撤權、缺證、唯讀與權限隔離 | 上方合規與平台交易回歸命令加 `--disable-warnings --durations=5`，52 通過（含收據專項 20），0 失敗、0 跳過，退出 0，兩項既有棄用警告。 | 包含並行、深複本、禁止未命中重送、歷史 `allowed_actions` 清空與前兩輪退修回歸。 |
+| 單側及兩側缺欄的額外記憶體檢查 | `PYTHONPATH=.:apps/api/src .venv/bin/python` 以 `runpy.run_path` 載入專項，取 `platform.__wrapped__`、`committed_commands.__wrapped__` 與 `_lookup_service`。對上述七筆逐一移除歷史列的每個凍結欄位及各附件子欄位，分別作用於當前、歷史、雙側。素材 6 × 45，制度 66，合計 336 次皆未知、還原皆受理、零增量，退出 0。 | 欄位取 `list(rows[1].items())`，排除 `state`、`submitted_at`、`effective_at`、`decision`、`decisions`。用 `MonkeyPatch.context()` 與 `_lookup_record` 逐筆查核。首次探測因直接迭代變動中的字典中止，修正探測後重跑，未列入 pytest 件數。 |
+| 既有法遵畫面 | `npm run build --prefix apps/admin`、`node --test --test-concurrency=2 --test-reporter=tap tests/modules/compliance/*.test.mjs`，建置與 31 項測試通過，0 跳過，退出 0。 | 主 JS 超過 500 kB 警告。JSDOM 與合成 HTTP，VM 未啟動伺服器、瀏覽器或容器。 |
+| 契約與範圍 | 以共用 Python 執行 `scripts/validate_contracts.py`、`scripts/validate_docs.py`、`scripts/check_public_repository.py`，及上方 Git 差異與逐筆檢查，均退出 0。 | 240 操作、407 schema、64 事件、447 正例、475 反例。無共用契約、RBAC、資料庫或 migration 變更。 |
+| 同候選回歸、獨審與完整 CI | 最終提交再跑上述專項與合集、建置與畫面、相容性與 Git 檢查。實際結果及完整 SHA 見同代 handoff，Codex2 依該 SHA 獨審，GitHub bus 記錄同版 CI 與合併。 | 開發中提交和舊候選的檢查均不沿用為新候選核准。 |
+
+[開發中 run 50560684581](https://github.com/ajoe734/longhao-advisory-ops-platform/actions/runs/50560684581/job/156010314127) 的 `ux5-uat` checkout 為 `aefdc537`，S20.1 在 1600 寬度重讀時出現 `reload interaction 200`，S08.1 在 1280 寬度出現 `publication interaction`（artifact `17339625101`）。兩者根因尚未確定。工作流程從 PR head 取探測程式，原基準缺少 [#288 的手動 GET 請求與本文核對](../../../tests/e2e/ux5_uat/audit-reload-races.md)。交審前以 `git merge origin/dev` 接回 `c44a74a8701ef60a3271608b1cba25d7db6c3bfe`，分支合併提交 `d26fe966f8a2ff9b42ac9d5c4d9260b41e8b093b`。合併前後五檔 `git diff --exit-code` 退出 0。未自行改寫探測或 CI。
+
+此卡仍只驗記憶體 canonical command。素材附件 UUID、標籤及建立時間未納入素材摘要，僅憑指定版次命令無法辨識兩側同步換成相同合法值的情況。未回查供應者，未驗 HTTP 原始 bytes、PG 收據或外部檔案。新增查詢路由、整頁恢復、瀏覽器與 UC-18 外部驗收保留於母卡，接回位置見[提案 §4](../../../database/proposals/ux-v5/compliance/command-receipt-contract.md)。
