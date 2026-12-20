@@ -3,7 +3,7 @@ import { isAmount } from "./AnalyticsComparison";
 import { validDay } from "./AnalyticsTime";
 import type { PeriodResult, RecordPage } from "./AnalyticsWorkbench";
 
-type Selection = { metric: string; group: string; record_id: string; start: string; end: string; as_of: string };
+export type Selection = { metric: string; group: string; record_id: string; start: string; end: string; as_of: string };
 type Evidence = Omit<RecordPage["records"][number]["sources"][number], "link">;
 type Source = {
   selection: Selection; metric_version: string; source_version: string; rule_versions: string[];
