@@ -131,6 +131,10 @@ def samples(actor, hidden_role, parent=False, split=None, households=False):
             economics=checked("Economics", service.economics(p, *args)) if overview["can_view_economics"] else None,
             pages=[checked("RecordResult", page) for page in pages])
         if split is ZeroOnlineCosts:
+            if size == 40:
+                unknown = json.loads(json.dumps(overview))
+                next(m for m in unknown["metrics"] if m["id"] == "service_cost_per_customer")["groups"][1]["denominator"] = None
+                out["unknown"] = checked("Overview", unknown)
             continue
         if split:
             # Both variants keep the same authorized rows as the original pages.
@@ -155,6 +159,10 @@ def samples(actor, hidden_role, parent=False, split=None, households=False):
                 merged = replace(d.samples[-2], numerator=Decimal("0.82"), denominator=Decimal(2))
                 parent_metric.update(summarize([*d.samples[:-2], merged], d.gaps))
                 out["excess"] = dict(out["40"], overview=checked("Overview", fewer))
+                diagnostic = json.loads(json.dumps(pages))
+                diagnostic[1]["records"][-2].update(numerator="0.82", denominator="2")
+                diagnostic[1]["records"][-1].update(state="diagnostic", numerator="999")
+                out["diagnostic"] = dict(out["excess"], pages=[checked("RecordResult", page) for page in diagnostic])
                 cheaper = json.loads(json.dumps(pages))
                 cheaper[1]["records"][-1]["numerator"] = "0.40"
                 out["excess cent"] = dict(out["excess"], pages=[checked("RecordResult", page) for page in cheaper])
@@ -495,12 +503,12 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           const reject = !scenario.endsWith("39+1") && !subset && !unknown;
           if (zero) {
             assert.deepEqual(metric.groups.map(g => [+g.numerator, +g.denominator]), [[100, 40], [0, 1]]);
-            if (unknown) metric.groups[1].denominator = null;
+            if (unknown) data.overview = structuredClone(split.unknown);
           }
           if (reject || unknown) data.pages = structuredClone(split[41].pages);
           if (scenario === "known count") metric.groups[0].observations = 39;
           if (scenario === "amount only") metric.groups[1].observations = null;
-          if (scenario === "count only") Object.assign(metric.groups[1], { numerator: "0", value: "0" });
+          if (scenario === "count only") Object.assign(metric.groups[1], { numerator: "0", value: "0", denominator: null });
           const records = data.pages.flatMap(page => page.records);
           assert.equal(new Set(records.map(r => r.id)).size, 40);
           assert.ok(records.every(r => r.state === "observed" && r.id.trim()));
@@ -632,6 +640,16 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
 }
 
 for (const route of ["/crm/funnel", "/finance/revenue"]) {
+  for (const actor of ["service-supervisor", "finance-operator"]) {
+    test(route + " parent 39 plus diagnostic " + actor, async t => {
+      const data = fixtures.households[actor].diagnostic;
+      assert.equal(costMetric(data).observations, 39);
+      const v = await mount(t, route, data, undefined, actor);
+      await v.click("下一頁");
+      assert.ok(!v.conflict() && v.rows().length === 20);
+      assert.match(v.find(".analytics-table").textContent, /0\.41 元/);
+    });
+  }
   test(route + " exact coverage supervisor extra online cent", async t => {
     const data = { ...fixtures.supervisor[40], pages: fixtures.extraOnline };
     const v = await mount(t, route, data, undefined, "service-supervisor");
@@ -643,9 +661,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
   for (const actor of ["service-supervisor", "finance-operator"]) {
     for (const size of [40, 41]) {
       test(`${route} exact coverage ${actor} known 39+1 of ${size}`, async t => {
-        const zero = scenario.startsWith("zero online");
-          const split = zero ? fixtures.zero[actor] : fixtures[actor];
-          const subset = scenario.endsWith("40/41");
+        const split = fixtures[actor];
         const data = { ...split[40], overview: split["known" + size] };
         assert.equal(costMetric(data).groups[0].observations, size - 1);
         const v = await mount(t, route, data, undefined, actor);

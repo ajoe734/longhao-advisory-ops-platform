@@ -171,3 +171,18 @@ node --test --test-name-pattern='exact coverage' tests/modules/analytics/ux5-cos
 | 原驗收與 DEV-12 | A 含跨頁上下差一分、持續遮蔽、重訪、診斷、身分、查詢及快照切換。修正提交啟動 B 645、C 105、D 33 過，E、G 及 git diff --check 通過。D 一則既有 Starlette 棄用警告。後續只變動 A 和本文。去重後 Node 900、Python 33 過。 |
 
 本輪僅改 AnalyticsWorkbench.tsx、ux5-cost-pagination.test.mjs 與本文。沿用既有畫面、API、角色、政策與正式設定，無 DB 或 migration 變更。未啟動服務、瀏覽器或外部整合。含本文完整候選 SHA 由 handoff 及 PR #316 記錄。待 Codex 同版獨審、必要 CI、合併，Windows 與營運驗收由 UX5-KPI 接回。
+
+## PR #316 · 完整父層超筆及缺席零元組的正戶數
+
+Codex 獨審退回 `d4feb81b75aa041a4ff2ac97a61482bb5d986e49`。沿用原基準與 DEV-12，共同基準仍為 `41d531f62959ae2294787298037381fa9c215176`。fetch 時 origin/dev 為 `8a085dbdf43fb7c0a6933cc6457f5d04aaa1d036`，其新增差異未涉及 analytics，PR 可合併，保留已發布歷史。
+
+```bash
+# L，根目錄 Node v22.23.5、Python 3.12.3
+export PYTHONDONTWRITEBYTECODE=1
+node --test --test-name-pattern='parent excess|zero online' tests/modules/analytics/ux5-cost-pagination.test.mjs
+```
+
+- L 在測試提交 `4f469cd003f76dea2a754ab98a78339ddd81a218`（產品仍為退修版）退出 1，18 過、18 敗、0 略過。正式 App 雙入口、兩角色、財務先到或晚到前收合。合成 GET 沿 K 的 AnalyticsService 與 OpenAPI 驗證。offset 0、20 各 20 筆，失敗均為未出現重新核對按鈕，未收合仍見 20 筆，財務仍見成本。
+- apps/api/src/modules/analytics/service.py 的 summarize 先計 len(rows) 與分母，records 才過濾角色。AnalyticsWorkbench.tsx 的 usePeriod → useCostEvidence → costConflict 取得同摘要下依 ID 去重的 Map。只在這條唯讀路徑修正兩項，沿用既有衝突及重讀機制。
+- 完整父層 39 筆 40 戶 16.40 元（38 × 0.41 加 0.82），實讀 40 筆各一戶合計 16.39 或 16.40，12 例漏擋。超筆使 fullParent 為假。需在判斷相等前獨立檢查 complete 父層明示筆數上限，只計 observed。
+- segmented 父層 40 筆，兩組 observations 均 null。親帶 100 元 40 戶，線上 0 元 1 戶，實讀 40 筆全為親帶各 2.50 元，6 例漏擋。fullParent 成立但 byChain 沒有線上，需在缺席 complete 組核對有效正戶數。保留戶數未知、真零元戶、授權 40/41。
