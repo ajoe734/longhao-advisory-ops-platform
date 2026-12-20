@@ -51,4 +51,19 @@ C1 除既有十項清單外，新測試將 middleware 的 world.tick() 觸發的
 | 原生隔離斷言原只在 pending 時執行 | test_native_recovery_and_correction 的 assert_isolated 在失聯及保存回執、建立補正後各執行一次。sales／異租戶 GET 與同鍵 POST 分別拒絕為 403／404，案件版本為空，無提交 ID、核決雜湊、回執 ID 或補正文。原承辦重播仍取得原回執，提交總數維持一次。 | 測試覆蓋補強，未發現舊版產品洩漏。沿用上方環境，A 命令於提交前同份測試碼 3 過、0 敗、0 略過，exit 0。合成身分及 provider。 |
 | 模組操作清單仍少兩項 | 於 `1b69ac8fc0b5995d6bf0c6b444111fcc9cfe0a44` 重跑 D 與 C2 命令。 | D 4 過、0 敗、0 略過，exit 0。C2 116 過、1 敗、0 略過，exit 1。唯一失敗仍為 [test_contract_worker_http.py:37](test_contract_worker_http.py#L37)。 |
 
-最小重現為 `"$p" -m pytest -q "$d/test_contract_worker_http.py::test_all_m04_openapi_operations_have_http_routes"`。此測試直接匯入 M04 ROUTES，比對固定集合。請 Supervisor 核對衝突並在本卡 write_scopes 加入該檔，再由 Codex2 保留集合等值斷言，明列模組已掛載、中央尚未登錄的兩個申報操作。未交審，無同版 CI 結論。
+最小重現為 `"$p" -m pytest -q "$d/test_contract_worker_http.py::test_all_m04_openapi_operations_have_http_routes"`。此測試直接匯入 M04 ROUTES，比對固定集合。當時待 Supervisor 將該檔加入 write_scopes，再由 Codex2 保留集合等值斷言，明列模組已掛載、中央尚未登錄的兩個申報操作。當時未交審，無同版 CI 結論。
+
+## 擴權後重現與修正（2026-12-20）
+
+Codex2 接手原分支與遠端同版 `c38f7a80262c0039869184958c387a116773b45f`。Supervisor 唯一 UX5-AML worker 為 `codex-20261220T100244Z-9c85f546`，本卡已准入操作集合測試。保留既有未追蹤的 apps/admin/node_modules。查無 PR、候選或分支 CI，正常合併 origin/dev `2bb295a138696cceedfc9bafd0a9d7270c44284f`。
+
+沿用上方環境，E 執行 `"$p" -m pytest -q -rs --tb=short "$d/test_contract_worker_http.py::test_all_m04_openapi_operations_have_http_routes"`。合併後 `825a64b73cebf80cafc12bd902f33c36760d0e7e` 的 E 僅多出 M04 http.py:176–177 已掛載的兩項操作。於 [集合測試](test_contract_worker_http.py#L37) 補入 `get_aml_filing` 與 `command_aml_filing`，保留完整集合相等檢查。原生測試未覆寫 ROUTES，正式路由不變。
+
+| 版本與命令 | 通過 | 失敗 | 略過 | exit |
+| --- | ---: | ---: | ---: | ---: |
+| 合併後修正前 E | 0 | 1 | 0 | 1 |
+| 修正後 E | 1 | 0 | 0 | 0 |
+| 修正後 C2 完整 AML（含 E） | 117 | 0 | 0 | 0 |
+| 修正後 D UX4 | 4 | 0 | 0 | 0 |
+
+修正後實跑版 `65043bd4ce3a31516a0472d29d2302af66c5ffb7`，其後僅更新本紀錄。C2 覆蓋上表原生入口、追蹤與禁止快取、獨立核決、查原與補正、隔離及環境防護。C2 與 D 各有上述兩項棄用警告。候選完整 SHA 以 PR head 及 handoff 為準。Antigravity 獨審及同版 CI 待回報。中央契約登錄、PG/RLS、重啟恢復、瀏覽器與真實申報仍依「未驗項」分列，未變動母卡。
