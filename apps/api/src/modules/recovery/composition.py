@@ -58,21 +58,35 @@ class RecoveryServices:
     vendors: VendorGovernance
 
 
+@dataclass(frozen=True, slots=True)
+class _Access:
+    authority: IncidentAccess | PrivacyAccess | VendorAccess
+
+    def allowed(self, actor: Principal, uid: UUID, action: str) -> bool:
+        try:
+            return self.authority.allowed(actor, uid, action) is True
+        except Exception:
+            # Let the core record its normal denial, without exposing provider details.
+            return False
+
+
 def configure_governance(runtime: PlatformRuntime, ports: GovernancePorts) -> None:
     """Bind local projections after bootstrap, before the first create_app(runtime)."""
     with _COMPOSITION_LOCK:
         if not runtime.config.synthetic_providers or runtime.config.environment == "production":
             raise PlatformError(500, "GOVERNANCE_SYNTHETIC_ONLY")
+        if not isinstance(ports, GovernancePorts):
+            raise PlatformError(500, "GOVERNANCE_PORTS_INVALID")
         if hasattr(runtime, "_recovery_services") or hasattr(runtime, "_governance_ports"):
             raise PlatformError(500, "GOVERNANCE_ALREADY_CONFIGURED")
         runtime._governance_ports = ports
 
 
-def _access(authority, *sources):
+def _access(authority: IncidentAccess | PrivacyAccess | VendorAccess, **readers: object) -> _Access | _Unavailable:
     # A missing receipt reader must block even commands that don't read it yet.
-    if any(port is _CLOSED or port is None for port in (authority, *sources)):
+    if any(port is _CLOSED or not callable(getattr(port, method, None)) for method, port in readers.items()):
         return _CLOSED
-    return authority
+    return _Access(authority)
 
 
 def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld) -> RecoveryServices:
@@ -86,16 +100,17 @@ def compose_recovery(runtime: PlatformRuntime, world: SyntheticWorld) -> Recover
                 workbench=RecoveryWorkbench(runtime, RecoverySources(world)),
                 incidents=SecurityIncidents(
                     bus, ports.incident_evidence, ports.incident_receipts,
-                    access=_access(ports.incident_access, ports.incident_evidence, ports.incident_receipts),
+                    access=_access(ports.incident_access, impact=ports.incident_evidence,
+                                   evidence=ports.incident_evidence, lookup=ports.incident_receipts),
                 ),
                 privacy=PrivacyRequests(
-                    bus, _access(ports.privacy_access, ports.privacy_originals, ports.privacy_receipts),
+                    bus, _access(ports.privacy_access, read=ports.privacy_originals, lookup=ports.privacy_receipts),
                     ports.privacy_originals, ports.privacy_receipts,
                 ),
                 vendors=VendorGovernance(
                     bus, ports.vendor_scopes, ports.vendor_assessments, ports.vendor_receipts,
-                    access=_access(ports.vendor_access, ports.vendor_scopes,
-                                   ports.vendor_assessments, ports.vendor_receipts),
+                    access=_access(ports.vendor_access, scope=ports.vendor_scopes,
+                                   assessment=ports.vendor_assessments, lookup=ports.vendor_receipts),
                 ),
             )
             # S21.2 RecoveryWorld checks the identity of the seeded provider workbench.
