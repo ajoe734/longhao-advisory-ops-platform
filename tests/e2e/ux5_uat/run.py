@@ -1080,7 +1080,33 @@ class ServiceWorld:
                             for a in after.audit_events[offset:]])
 
 
-class AmlWorld:
+class ReadOnlyWorld:
+    async def __call__(self, scope, receive, send):
+        from starlette.datastructures import Headers
+        from starlette.responses import Response
+
+        if scope["type"] == "http":
+            if scope["method"] != "GET":
+                self.writes += 1
+                return await Response(status_code=405)(scope, receive, send)
+            if scope["path"].startswith("/api/"):
+                auth = Headers(scope=scope).get("authorization")
+                actor = next(((p.key, str(p.id)) for p in self.actors if auth == p.authorization), (None, None))
+                return await observe_http(self.app, scope, receive, send, actor, self.http)
+        await self.app(scope, receive, send)
+
+    def evidence(self, binding):
+        after = self.repository.snapshot()
+        count = len(self.before.audit_events)
+        return dict(binding=binding, id=self.identifier, history=self.history, http=self.http, writes=self.writes,
+                    before=self.counts, after=self.facts(after),
+                    unchanged=replace(after, audit_events=after.audit_events[:count]) == self.before,
+                    audits=[dict(correlation=a.correlation_id, actor=a.actor_id, action=a.action, tenant=a.tenant_id,
+                                 subject=a.aggregate_id, version=a.aggregate_version, result=a.result)
+                            for a in after.audit_events[count:]])
+
+
+class AmlWorld(ReadOnlyWorld):
     """Use the native M04 composition and start observation only after drafting."""
 
     def __init__(self, directory):
@@ -1133,29 +1159,68 @@ class AmlWorld:
                     platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()),
                     submissions=len(self.provider.submissions), lookups=len(self.provider.lookups))
 
-    async def __call__(self, scope, receive, send):
-        from starlette.datastructures import Headers
-        from starlette.responses import Response
 
-        if scope["type"] == "http":
-            if scope["method"] != "GET":
-                self.writes += 1
-                return await Response(status_code=405)(scope, receive, send)
-            if scope["path"].startswith("/api/"):
-                auth = Headers(scope=scope).get("authorization")
-                actor = next(((p.key, str(p.id)) for p in self.actors if auth == p.authorization), (None, None))
-                return await observe_http(self.app, scope, receive, send, actor, self.http)
-        await self.app(scope, receive, send)
 
-    def evidence(self, binding):
-        after = self.repository.snapshot()
-        count = len(self.before.audit_events)
-        return dict(binding=binding, id=self.identifier, history=self.history, http=self.http, writes=self.writes,
-                    before=self.counts, after=self.facts(after),
-                    unchanged=replace(after, audit_events=after.audit_events[:count]) == self.before,
-                    audits=[dict(correlation=a.correlation_id, actor=a.actor_id, action=a.action, tenant=a.tenant_id,
-                                 subject=a.aggregate_id, version=a.aggregate_version, result=a.result)
-                            for a in after.audit_events[count:]])
+class ProfileWorld(ReadOnlyWorld):
+    """Use the M01 plugin, including the native principal resolver and HTTP router."""
+
+    def __init__(self, directory):
+        from datetime import UTC, datetime, timedelta
+        from uuid import uuid4
+
+        from longhao_platform.app import PlatformRuntime
+        from longhao_platform.http import create_app
+        from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
+        from longhao_platform.synthetic_world import existing_world
+        from modules.customer_identity_application.domain import ActorContext
+        from modules.customer_identity_application.ports import VerifiedIdentity
+
+        runtime = PlatformRuntime.bootstrap()
+        self.app = create_app(runtime)
+        world = existing_world(runtime)
+        self.store = runtime.store
+        self.repository = world.modules["M01"].repository
+        receipt.require(runtime.config.environment == "test" and runtime.config.synthetic_providers
+                        and world.tenant_id == receipt.TENANT and self.repository.is_fake, "synthetic M01 required")
+        self.actors = [PERSONAS_BY_KEY[key] for key in ("cms-operator", "finance-operator")]
+        adapter = ActorContext(world.tenant_id, str(uuid4()), frozenset({"legendflow_adapter"}), principal_type="service")
+        service = world.service("M01", "service")
+        now = datetime.now(UTC)
+
+        def receive(identifier, proof, version, **fields):
+            result = service.receive_legendflow_registration(adapter, dict(
+                event_id=str(uuid4()), registration_id=identifier, event_version=version,
+                verified_identity_proof_ref=proof, occurred_at=datetime.now(UTC).isoformat(),
+                submission_state="submitted" if fields else "unsubmitted", **fields), idempotency_key=str(uuid4()))
+            receipt.require(result.status == 202, "M01 registration failed")
+            return result.data
+
+        def customer(label):
+            proof = world.register_asset(label).asset_id
+            world.service("M01", "identity_provider").register(proof, VerifiedIdentity(
+                "legendflow", proof, "https://legendflow.example.invalid", "longhao-ops",
+                now, now + timedelta(hours=1), "aal2", label, None, None))
+            return proof, receive(str(uuid4()), proof, 1)
+
+        _, other = customer("合成核對乙")
+        proof, first = customer("合成核對甲")
+        self.identifier = first["id"]
+        answers = world.register_asset("profile answers", customer_id=first["customer_id"])
+        pdf = world.register_asset("profile attachment", customer_id=first["customer_id"])
+        latest = receive(self.identifier, proof, 2, answers_version="Q-2", answer_snapshot_asset_id=answers.asset_id,
+                         answer_sha256=answers.sha256, attachments=[dict(asset_id=pdf.asset_id, attachment_version=3,
+                         media_type="application/pdf", readable=True, sha256=pdf.sha256)])
+        self.history = dict(first=first, latest=latest, other=other["customer_id"])
+        self.before = self.repository.snapshot()
+        self.counts = self.facts(self.before)
+        self.http = []
+        self.writes = 0
+        (directory / "profile-subject.json").write_text(json.dumps(self.history), encoding="utf-8")
+
+    def facts(self, state):
+        return dict(customers=len(state.customers), registrations=len(state.registrations),
+                    commands=len(state.idempotency), outbox=len(state.outbox),
+                    platform_commands=len(self.store._receipts), platform_outbox=len(self.store.outbox()))
 
 
 def build_worlds(directory):
@@ -1164,7 +1229,7 @@ def build_worlds(directory):
 
     names = {probe.command for probe in receipt.PROBES.values()
              if probe.world and (directory / f"{probe.command}-binding.json").is_file()}
-    for name, factory in (("research", ResearchWorld), ("aml", AmlWorld)):
+    for name, factory in (("research", ResearchWorld), ("aml", AmlWorld), ("profile", ProfileWorld)):
         if name in names:
             receipt.require(names == {name}, f"{name} requires an isolated fixture")
             isolated = factory(directory)
