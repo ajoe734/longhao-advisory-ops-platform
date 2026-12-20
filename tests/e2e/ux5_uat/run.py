@@ -1123,7 +1123,9 @@ class AmlWorld:
                             revisions=[filing.detail(row) for row in self.before.filings[key]])
         self.http = []
         self.writes = 0
-        (directory / "aml-subject.json").write_text(json.dumps(dict(id=self.identifier)), encoding="utf-8")
+        subject = dict(id=self.identifier, history=self.history, images=receipt.AML_IMAGES,
+                       steps=list(receipt.aml_steps(self.identifier, self.history["revisions"])))
+        (directory / "aml-subject.json").write_text(json.dumps(subject), encoding="utf-8")
 
     def facts(self, state):
         return dict(outbox=len(state.outbox), commands=len(state.idempotency), receipts=len(state.filing_receipts),
