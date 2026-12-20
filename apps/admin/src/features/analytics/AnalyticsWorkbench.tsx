@@ -240,8 +240,8 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   let pageCount = 0n;
   let pageTotal = 0n;
   const byChain = new Map<string, { amount: bigint; customers: bigint; rows: number; missingCount: boolean }>();
-  for (const record of page.records) {
-    if (record.state !== "observed") continue;
+  const observed = page.records.filter(record => record.state === "observed");
+  for (const record of observed) {
     const count = customerCount(record.denominator);
     if (count !== null) pageCount += count;
     if (parentCount !== null && pageCount > parentCount) return true;
@@ -260,12 +260,15 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
     if (record.sources.some(ref => data.allocations.some(({ source }) =>
       traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
   }
+  // Parent and group counts precede role filtering. The authorized page total
+  // cannot prove coverage, but distinct, attributable observations can.
+  const fullParent = observed.length === metric.observations &&
+    observed.every(row => row.id.trim() && row.group && Object.hasOwn(chainLabels, row.group)) &&
+    new Set(observed.map(row => row.id)).size === observed.length;
   for (const [key, part] of byChain) {
-    // Only a matching pre-filter group count proves coverage. A single
-    // visible row can be a role-filtered subset even on the last page.
     const group = metric.groups.find(row => row.key === key);
     const expected = group?.observations;
-    const full = part.rows === expected;
+    const full = part.rows === expected || fullParent;
     if (expected != null && part.rows > expected) return true;
     if (group && complete.includes(group)) {
       const customers = customerCount(group.denominator);
