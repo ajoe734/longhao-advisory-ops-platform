@@ -50,3 +50,18 @@ rm "$wire"
 ## 接回限制
 
 正式 screens/operations.tsx 和 screens/finance.tsx 仍只傳 fetcher。待取得相符身分、目標及授權版本後才可在 AnalyticsWorkbench.improvementPort 注入同一個穩定實例，切換授權範圍須換實例。未新增版本端點。HTTP 等待上限採 30 秒，專測模擬逾時例外，未等待實際網路。未更動畫面、資料庫或 migration。回退可移除 transport、Selection 匯出及測試。中央 OpenAPI／RBAC 登錄、M10／M13 真實授權與承接、持久化去重及稽核／outbox 原子性、成熟後成效與指定環境驗收仍留母卡。本機未跑 PG、瀏覽器或外部整合。
+
+## 實跑結果
+
+| 檢查／版本 | 通過 | 失敗 | 略過 | exit |
+| --- | ---: | ---: | ---: | ---: |
+| 專測重現 4a9392f0 | 0 | 1 | 0 | 1 |
+| 同案例 d0ed1948 | 1 | 0 | 0 | 0 |
+| transport 專測 11776897 | 30 | 0 | 0 | 0 |
+| 本文擷取及模型比對 11776897，e29b25d2 另重跑上方指令 | 1 | 0 | 0 | 0 |
+| 既有 UI 單跑 e29b25d2 首次 | 17 | 1 | 0 | 1 |
+| 既有 UI 單跑 e29b25d2 不改碼重跑 | 18 | 0 | 0 | 0 |
+| Node 全部分析測試 11776897，含上列 UI 與 transport | 1191 | 0 | 0 | 0 |
+| Python 分析及 QA d0ed1948 啟動，含 DEV-20 HTTP，Python 檔案全程未改 | 202 | 0 | 0 | 0 |
+
+Node 取消 0。單跑命令為 `node --test tests/modules/analytics/ux5-improvement-handoff-ui.test.mjs`。首跑第 8 項在第 200 行預期來源不一致，click 固定等待 10 ms 後仍顯示正在核對。重跑及整組均通過，保留此時序風險。新增測試等待狀態出現。Python 3.12.3 有一則 Starlette TestClient 使用 httpx 的棄用警告。admin typecheck 在 d0ed1948 退出 0，後續未改產品程式。git diff --check 在 e29b25d2 退出 0。各子集及重跑不重複計入整組。
