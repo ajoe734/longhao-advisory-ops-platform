@@ -441,9 +441,14 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             gate.resolve();
             await until(() => v.ready() || v.conflict());
           }
+          const groupValues = () => {
+            const row = [...v.find(".analytics-table tbody").rows].find(r => r.cells[0].textContent.includes(metric.title));
+            return [...row.cells[1].querySelectorAll("li > strong")].map(el => el.textContent);
+          };
           if (reject) {
             assert.ok(v.conflict(), "visible rows " + v.rows()?.length + ", cost " + v.amount("總服務成本"));
             assert.ok(!v.rows() && !v.open());
+            assert.deepEqual(groupValues(), Array(2).fill("成本來源不一致，待核對"));
             if (finance) {
               assert.equal(v.amount("已認列收入"), "5,800");
               assert.equal(v.amount("總服務成本"), "—");
@@ -461,6 +466,9 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
             await v.click("下一頁");
           }
           assert.ok(!v.conflict() && v.rows().length === 20);
+          assert.deepEqual(groupValues(), ["2.49975 元", "0.01 元"]);
+          assert.equal(v.reads.filter(r => r.mode === "mock_reconciliation" && r.pathname.endsWith("/metrics")).length,
+            reject ? 2 : 1);
           if (finance) assert.equal(v.amount("服務貢獻"), "5,700");
           else assert.ok(!v.reads.some(r => r.pathname.endsWith("/service-economics")));
         });
