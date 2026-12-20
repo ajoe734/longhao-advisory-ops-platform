@@ -154,22 +154,24 @@ function checkCosts(authorized: boolean, result: Load<Economics>): CostEvidence 
 
 // Both adapters emit one observed unit-cost sample per service chain. Compare
 // only available evidence. A revenue gap can legitimately suppress finance totals.
-function costConflict(summary: Metrics, data: Economics, chainTotals: ReadonlyMap<string, bigint>, page?: RecordPage) {
+function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], page?: RecordPage) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
   if (!metric || metric.state === "restricted" || metric.state === "unavailable") return false;
   // All five categories have been verified, even if reported totals disagree.
-  const allocated = [...chainTotals.values()].reduce((sum, amount) => sum + amount, 0n);
+  const allocated = chainTotals && [...chainTotals.values()].reduce((sum, amount) => sum + amount, 0n);
   return metric.groups.some(group => {
     if (group.state !== "complete") return false;
     // A returned chain can lack its displayed total even with complete allocations.
     const chain = data.chains.find(row => row.id === group.key);
     const numerator = costCents(group.numerator);
-    if (numerator !== null && numerator > allocated) return true;
+    if (allocated !== undefined && numerator !== null && numerator > allocated) return true;
     // Complete allocations cover omitted rows regardless of sample count.
     // A revenue gap can leave independent multi-sample groups without a finance row.
-    if ((data.state === "complete" || chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
+    if (chainTotals && (data.state === "complete" || chain || group.observations === 1) && Object.hasOwn(chainLabels, group.key) &&
         numerator !== (chainTotals.get(group.key) ?? 0n)) return true;
-    if (isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
+    if (chainTotals && isAmount(chain?.total_cost) && numerator !== costCents(chain.total_cost)) return true;
+    // Duplicate rows prevent summation, but the observed record and its
+    // source versions can still contradict the summary and finance snapshot.
     if (page?.metric !== metric.id) return false;
     return page.records.some(record => {
       if (record.group !== group.key || record.state !== "observed") return false;
@@ -437,7 +439,7 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
   const conflict = summary && (disputed === summary ||
-    (chainTotals && economicsResult.kind === "ready" &&
+    (summary.can_view_economics && economicsResult.kind === "ready" &&
       costConflict(summary, economicsResult.value, chainTotals, drill.result.kind === "ready" ? drill.result.value : undefined)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
