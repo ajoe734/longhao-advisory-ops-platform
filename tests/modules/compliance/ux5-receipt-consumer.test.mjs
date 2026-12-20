@@ -45,6 +45,7 @@ async function mount(t, scenario = submit) {
   const { window } = new JSDOM(html, { url: "https://example.invalid/admin/?as=operator#/compliance",
     runScripts: "outside-only", pretendToBeVisual: true });
   t.after(() => window.close());
+  if (scenario.create) window.crypto.randomUUID = () => id(99);
   window.TextEncoder = TextEncoder;
   Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
   const user = { key: "operator", actor_id: actor, actor_type: "human", group: "合成", label: "合成人員",
@@ -52,7 +53,7 @@ async function mount(t, scenario = submit) {
   const other = { ...user, key: "other", actor_id: id(5), authorization: "synthetic-other" };
   const posts = [], uploads = [], reads = [], queries = [];
   const model = { current: scenario.view, lookup: () => Response.json({ kind: "unknown" }),
-    headers: { "X-Actor-Id": actor, "X-Tenant-Id": tenant } };
+    headers: scenario.headers ?? { "X-Actor-Id": actor, "X-Tenant-Id": tenant } };
   window.fetch = async (url, init = {}) => {
     if (url === "/health/ready") return Response.json({ modules: [{ module_id: "M14", status: "loaded" }] });
     if (url === "/internal/platform/dev-identities") return Response.json({ tenant_id: tenant, items: [user, other] });
@@ -63,6 +64,7 @@ async function mount(t, scenario = submit) {
     }
     if (url === lookup) {
       queries.push({ method: init.method, body: JSON.parse(init.body), cache: init.cache,
+        claims: init.headers.has("X-Actor-Id") || init.headers.has("X-Tenant-Id"),
         key: init.headers.get("Idempotency-Key"), version: init.headers.get("If-Match") });
       return model.lookup();
     }
@@ -111,3 +113,119 @@ test("SUBMIT identical newer aggregate cannot confirm the original key", async t
   assert.equal(queries.length, 0);
   assert.equal(posts.length, 1);
 });
+
+// Fixed CREATE vector from uuid.uuid5(http._MATERIAL_NAMESPACE, tenant:actor:uc18:<id(99)>).
+const created = "a7a4fefe-9751-5701-a38a-1e44a1abc9d8";
+const fields = { title: "送出原稿", source_ref: "event-2", content: "合成版本二" };
+const savedDraft = { ...draft, ...fields, content_evidence: asset(11) };
+const decision = { decision: "approve", reason: "原始理由", evidence: "合成覆核附件" };
+const record = { decision: "approve", reason: decision.reason, evidence: asset(11), actor_id: actor, at };
+const submitted = { ...draft, state: "submitted", created_by: maker, submitted_at: at };
+const approved = { ...submitted, state: "approved", decisions: [record], effective_at: at };
+const scope = "model_signal_subscription";
+const selector = { service_scope: scope, document: "contract" };
+const version = { ...selector, change_summary: "原制度", applicability: "適用範圍", system_impact: "影響",
+  filing_note: "送件", revision: 1, revision_sha256: "b".repeat(64), created_at: at, created_by: maker, effective_at: null,
+  state: "submitted", document_evidence: asset(6), training_evidence: asset(7), filing_receipt: null, decision: null };
+function board(v, row, actions = []) {
+  return { version: v, allowed_actions: actions,
+    lines: [{ ...selector, company_status: "TBD", responsible_role: "compliance_reviewer", baseline_source: "基準",
+      gap: "待核", versions: row ? [row] : [] }],
+    service_gates: { items: [{ service_scope: scope, company_status: "TBD",
+      customer_display_allowed: false, service_activation_allowed: false }] } };
+}
+const create = { operation: "create_compliance_material", role: "marketing", route: "/materials", create: true,
+  label: "建立素材草稿", fields: { ...fields, purpose: draft.purpose, audience: draft.audience, channel: draft.channel },
+  uploads: 1, saved: () => ({ ...material(savedDraft, 1), id: created }) };
+const revise = { operation: "revise_compliance_material", role: "marketing", route: path + "/versions",
+  label: "建立補正版", fields, uploads: 1, view: material(draft, 1, "revise_compliance_material"),
+  saved: () => ({ ...material(draft, 2), versions: [{ ...draft, state: "superseded" },
+    { ...savedDraft, revision: 2, revision_sha256: "d".repeat(64) }] }) };
+const decide = { operation: "decide_compliance_material", role: "compliance_reviewer", route: path + "/decisions",
+  label: "提交覆核決定", fields: decision, uploads: 1, view: material(submitted, 2, "decide_compliance_material"),
+  saved: () => material(approved, 3) };
+const priorApproval = { ...approved, decisions: [{ ...record, actor_id: id(16), evidence: asset(8) }] };
+const withdraw = { ...decide, role: "compliance_supervisor", label: "撤回核准版",
+  fields: { reason: decision.reason, evidence: decision.evidence },
+  view: material(priorApproval, 3, "withdraw_compliance_material"),
+  saved: () => material({ ...priorApproval, state: "withdrawn",
+    decisions: [...priorApproval.decisions, { ...record, decision: "withdraw" }] }, 4) };
+const use = { operation: "record_compliance_material_use", role: "marketing", route: path + "/uses",
+  label: "記錄 v1 合成使用", uploads: 1, view: material(priorApproval, 3, "record_compliance_material_use"),
+  fields: { placement: "活動-01", cost: "675", opportunities: "7", conversions: "3", evidence: "使用紀錄" },
+  saved: () => ({ ...material(priorApproval, 4), uses: [{ id: "d60b1bcf-6f19-5f5c-b187-fcca617b1afc",
+    revision: 1, revision_sha256: draft.revision_sha256, source_ref: draft.source_ref, purpose: draft.purpose,
+    audience: draft.audience, channel: draft.channel, used_at: at, mode: "synthetic", actor_id: actor,
+    evidence: asset(11), approval_evidence: asset(8), policy_versions: [], placement_ref: "活動-01",
+    cost_twd_cents: 675, opportunities: 7, conversions: 3 }] }) };
+const propose = { operation: "propose_compliance_policy", role: "compliance_reviewer", policy: true,
+  route: "/policies/versions", label: "建立制度版本並送審", uploads: 3, view: board(1, null, ["propose_compliance_policy"]),
+  fields: { summary: version.change_summary, applicability: version.applicability, impact: version.system_impact,
+    filing_note: version.filing_note, document: "合成文件", training: "訓練", filing: "回執" },
+  saved: () => board(2, { ...version, created_by: actor, document_evidence: asset(11),
+    training_evidence: asset(12), filing_receipt: asset(13) }) };
+const policyDecide = { operation: "decide_compliance_policy", role: "compliance_supervisor", policy: true,
+  route: "/policies/decisions", label: "提交制度覆核", uploads: 1, view: board(2, version, ["decide_compliance_policy"]),
+  fields: decision, saved: () => board(3, { ...version, state: "approved", effective_at: at, decision: record }) };
+
+// Build the proposed HTTP response from the captured business POST only.
+// No information from the lookup request participates in this fixture.
+function accepted(scenario, post) {
+  const { operation, policy, create } = scenario;
+  const aggregate_id = create ? created : policy ? tenant : materialId;
+  const expected_version = create ? 0 : JSON.parse(post.version) - Number(!!policy);
+  const command = { name: "m14." + operation, aggregate_type: policy ? "compliance_policy" : "compliance_material",
+    aggregate_id, expected_version, payload: post.body };
+  const json = JSON.stringify(command, [...Object.keys(command), ...Object.keys(post.body)].sort());
+  const { payload, ...metadata } = command;
+  return { kind: "accepted", command: { ...metadata, operation, idempotency_key: post.key, actor_id: actor,
+    tenant_id: tenant, fingerprint_basis: "canonical_command_json",
+    command_fingerprint: createHash("sha256").update(json).digest("hex") },
+    receipt: { aggregate_id, aggregate_version: expected_version + 1, replayed: true, event_ids: [id(90)] },
+    result: scenario.saved() };
+}
+
+for (const scenario of [create, revise, submit, decide, withdraw, use, propose, policyDecide]) {
+  test(scenario.label + " checks the original key, payload and version before a separate current GET", async t => {
+    const { model, posts, uploads, reads, queries, button, find, text, click, window } = await mount(t, scenario);
+    const post = posts[0];
+    assert.equal(post.url, base + scenario.route);
+    assert.equal(post.version, scenario.create ? null : JSON.stringify(String(scenario.view.version)));
+    assert.match(post.key, /^uc18:/);
+    const proof = accepted(scenario, post);
+    const form = button(scenario.label).form;
+    const edit = form.querySelector("textarea,input");
+    if (edit) edit.value = "事後修改";
+    form.dispatchEvent(new window.Event("submit", { bubbles: true, cancelable: true }));
+    const before = reads.length;
+    const response = Promise.withResolvers();
+    model.lookup = () => response.promise;
+    await click("查詢原筆");
+    await until(() => queries.length === 1);
+    assert.equal(reads.length, before);
+    assert.deepEqual(queries[0], { method: "POST", cache: "no-store", key: null, version: null, claims: false,
+      body: { operation: scenario.operation, idempotency_key: post.key, aggregate_id: proof.command.aggregate_id,
+        expected_version: scenario.create ? 0 : scenario.view.version - Number(!!scenario.policy), payload: post.body } });
+    assert.equal(window.sessionStorage.length, 0);
+    assert.deepEqual(Object.keys(window.localStorage), ["longhao.admin.identity"]);
+    assert.doesNotMatch(text(), /synthetic-operator|原命令已確認/);
+    const current = Promise.withResolvers();
+    model.current = () => current.promise;
+    response.resolve(Response.json(proof));
+    await until(() => reads.length > before || button("查詢原筆"));
+    assert.equal(reads[before], base + (scenario.policy ? "/policies" : "/materials/" + proof.command.aggregate_id));
+    assert.ok(!find(".compliance-form fieldset:enabled"));
+    assert.doesNotMatch(text(), /原始理由|合成版本二|原制度|原命令已確認/);
+    const latest = scenario.policy
+      ? board(7, { ...version, change_summary: "目前制度" })
+      : { ...proof.result, version: 8, versions: proof.result.versions.map(row => ({ ...row, title: "目前素材" })) };
+    model.current = latest;
+    current.resolve(Response.json(latest, { headers: model.headers }));
+    await until(() => text().includes("原命令已確認提交") && text().includes(scenario.policy ? "目前制度" : "目前素材"));
+    assert.ok(!find('[data-state="unknown"]'));
+    assert.ok(!button(scenario.label));
+    assert.equal(posts.length, 1);
+    assert.equal(uploads.length, scenario.uploads);
+    assert.equal(queries.length, 1);
+  });
+}
