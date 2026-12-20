@@ -1,7 +1,6 @@
 """UC-18 HTTP composition on the existing M14 contract namespace."""
 from __future__ import annotations
 
-import json
 import re
 from functools import lru_cache
 from uuid import UUID, uuid5
@@ -16,12 +15,22 @@ from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import Command, PlatformError, Request as PlatformRequest
 
 from .service import (
-    CREATE, DECIDE, GATE_READER, MATERIAL, MATERIAL_COMMANDS, POLICY, POLICY_COMMANDS,
+    COMMAND_ACTORS, CREATE, DECIDE, GATE_READER, MATERIAL, MATERIAL_COMMANDS, POLICY, POLICY_COMMANDS,
     POLICY_DECIDE, PROPOSE, READERS, REVISE, SUBMIT, USE, ComplianceService,
 )
 
 _MATERIAL_NAMESPACE = UUID("3243ebd8-dc8b-4f27-a792-0326e2dafcb3")
 _ETAG = re.compile(r'^"([1-9][0-9]{0,17})"$')
+_COMMAND_SCHEMAS = {
+    CREATE: "ComplianceMaterialDraft",
+    REVISE: "ComplianceMaterialDraft",
+    SUBMIT: "ComplianceMaterialTarget",
+    DECIDE: "ComplianceMaterialDecision",
+    USE: "ComplianceMaterialUseRequest",
+    PROPOSE: "CompliancePolicyProposal",
+    POLICY_DECIDE: "CompliancePolicyDecision",
+}
+_LOOKUP_FIELDS = {"operation", "aggregate_id", "expected_version", "idempotency_key", "payload"}
 
 
 class SyntheticEvidencePort:
@@ -53,12 +62,16 @@ def _validator(schema_name: str) -> Draft202012Validator:
     )
 
 
-async def _body(request: Request, schema_name: str) -> dict:
+async def _json(request: Request) -> object:
     try:
-        value = await request.json()
-    except (ValueError, UnicodeError) as exc:
+        return await request.json()
+    except (ValueError, RecursionError) as exc:
         raise PlatformError(400, "COMPLIANCE_INVALID_JSON") from exc
-    error = next(_validator(schema_name).iter_errors(value), None)
+
+
+def _command_payload(name: str, value: object) -> dict:
+    # The receipt fingerprint covers the command after validation and trimming.
+    error = next(_validator(_COMMAND_SCHEMAS[name]).iter_errors(value), None)
     if error is not None:
         field = ".".join(map(str, error.absolute_path)) or "$"
         raise PlatformError(422, "COMPLIANCE_INVALID_REQUEST", f"欄位 {field} 未符合契約。")
@@ -98,7 +111,7 @@ def register(runtime) -> None:
             raise PlatformError(403, "COMPLIANCE_PRINCIPAL_TYPE_DENIED")
         return actor
 
-    async def mutate(request, name, schema, *, material_id=None, status=200):
+    async def mutate(request, name, *, material_id=None, status=200):
         is_policy = name in POLICY_COMMANDS
         actor = principal(request, (POLICY_COMMANDS if is_policy else MATERIAL_COMMANDS)[name])
         if not runtime.config.synthetic_providers:
@@ -115,7 +128,7 @@ def register(runtime) -> None:
             if runtime.store.aggregate(actor.tenant_id, MATERIAL, aggregate_id) is None:
                 raise PlatformError(404, "COMPLIANCE_MATERIAL_NOT_FOUND")
             expected = _expected(request)
-        body = await _body(request, schema)
+        body = _command_payload(name, await _json(request))
         cmd = Command(f"m14.{name}", POLICY if is_policy else MATERIAL, aggregate_id, expected, key,
                       body, UUID(request.state.correlation_id))
         try:
@@ -126,13 +139,35 @@ def register(runtime) -> None:
             raise
         return _response(dict(result.response), status, result.replayed)
 
+    @router.post("/command-receipts:lookup", operation_id="lookup_compliance_command_receipt")
+    async def lookup_receipt(request: Request):
+        actor = principal(request, COMMAND_ACTORS)
+        proof = await _json(request)
+        if not isinstance(proof, dict) or proof.keys() != _LOOKUP_FIELDS:
+            return {"kind": "unknown"}
+        operation = proof["operation"]
+        name = operation.removeprefix("m14.") if isinstance(operation, str) else None
+        if name not in _COMMAND_SCHEMAS:
+            return {"kind": "unknown"}
+        try:
+            payload = _command_payload(name, proof["payload"])
+        except PlatformError as exc:
+            if exc.status != 422:
+                raise
+            return {"kind": "unknown"}
+        return service.lookup_command_receipt(
+            actor, operation=operation, aggregate_id=proof["aggregate_id"],
+            expected_version=proof["expected_version"], idempotency_key=proof["idempotency_key"],
+            payload=payload,
+        )
+
     @router.get("/materials", operation_id="list_compliance_materials")
     def list_materials(request: Request, cursor: UUID | None = None, limit: int = Query(50, ge=1, le=200)):
         return service.queue(principal(request), cursor, limit)
 
     @router.post("/materials", status_code=201, operation_id=CREATE)
     async def create_material(request: Request):
-        return await mutate(request, CREATE, "ComplianceMaterialDraft", status=201)
+        return await mutate(request, CREATE, status=201)
 
     @router.get("/materials/{material_id}", operation_id="get_compliance_material")
     def get_material(request: Request, material_id: UUID):
@@ -140,19 +175,19 @@ def register(runtime) -> None:
 
     @router.post("/materials/{material_id}/versions", status_code=201, operation_id=REVISE)
     async def revise_material(request: Request, material_id: UUID):
-        return await mutate(request, REVISE, "ComplianceMaterialDraft", material_id=material_id, status=201)
+        return await mutate(request, REVISE, material_id=material_id, status=201)
 
     @router.post("/materials/{material_id}/submissions", operation_id=SUBMIT)
     async def submit_material(request: Request, material_id: UUID):
-        return await mutate(request, SUBMIT, "ComplianceMaterialTarget", material_id=material_id)
+        return await mutate(request, SUBMIT, material_id=material_id)
 
     @router.post("/materials/{material_id}/decisions", operation_id=DECIDE)
     async def decide_material(request: Request, material_id: UUID):
-        return await mutate(request, DECIDE, "ComplianceMaterialDecision", material_id=material_id)
+        return await mutate(request, DECIDE, material_id=material_id)
 
     @router.post("/materials/{material_id}/uses", status_code=201, operation_id=USE)
     async def record_use(request: Request, material_id: UUID):
-        return await mutate(request, USE, "ComplianceMaterialUseRequest", material_id=material_id, status=201)
+        return await mutate(request, USE, material_id=material_id, status=201)
 
     @router.get("/policies", operation_id="get_compliance_policies")
     def get_policies(request: Request):
@@ -160,11 +195,11 @@ def register(runtime) -> None:
 
     @router.post("/policies/versions", status_code=201, operation_id=PROPOSE)
     async def propose_policy(request: Request):
-        return await mutate(request, PROPOSE, "CompliancePolicyProposal", status=201)
+        return await mutate(request, PROPOSE, status=201)
 
     @router.post("/policies/decisions", operation_id=POLICY_DECIDE)
     async def decide_policy(request: Request):
-        return await mutate(request, POLICY_DECIDE, "CompliancePolicyDecision")
+        return await mutate(request, POLICY_DECIDE)
 
     @router.get("/service-gates", operation_id="get_compliance_service_gates")
     def get_service_gates(request: Request):
