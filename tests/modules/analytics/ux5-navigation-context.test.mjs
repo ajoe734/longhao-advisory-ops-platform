@@ -9,7 +9,7 @@ const admin = new URL("../../../apps/admin/", import.meta.url);
 const require = createRequire(new URL("package.json", admin));
 const { JSDOM } = require("jsdom");
 const [bundle] = await require("vite").build({
-  root: fileURLToPath(admin), logLevel: "error",
+  configLoader: "native", root: fileURLToPath(admin), logLevel: "error",
   define: { "process.env.NODE_ENV": JSON.stringify("production") },
   build: { write: false, sourcemap: false, lib: { entry: "src/main.tsx", formats: ["iife"], name: "Admin" } },
 });
@@ -63,6 +63,9 @@ async function mount(t, respond = (_, data) => data, actor = "finance-operator",
   });
   const api = transport(respond);
   window.fetch = api.fetch;
+  window.scrollTo = () => {}; // Coordinates are exercised in ux5-navigation-scroll.
+  const prompts = [];
+  window.confirm = message => { prompts.push(message); return true; };
   t.after(() => {
     window.close();
     assert.ok(api.reads.every(r => r.method === "GET"));
@@ -86,7 +89,7 @@ async function mount(t, respond = (_, data) => data, actor = "finance-operator",
     button("比較同口徑群組").click();
   };
   await until(() => find(".analytics table"));
-  return { find, text, button, setDates, compare, window, reads: api.reads };
+  return { find, text, button, setDates, compare, window, prompts, reads: api.reads };
 }
 
 const key = "S03／會員@v1／2／2026-12／既有／續訂";
@@ -158,6 +161,12 @@ async function leave(v) {
 }
 
 const range = v => [...v.window.document.querySelectorAll(".analytics input[type=date]")].map(input => input.value);
+export { mount, until, dates, range, respond };
+
+// Share the real App fixture with the draft suite without registering these tests twice.
+if (process.argv[1] === fileURLToPath(import.meta.url)) registerNavigationTests();
+
+function registerNavigationTests() {
 for (const route of ["/crm/funnel", "/finance/revenue"]) {
   test(route + " restores both periods and drills after following settlement evidence", async t => {
     let asOf = cutoff;
@@ -181,7 +190,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
   });
 }
 
-test("mock mode and applied dates stay local to the entry, ignoring an unsubmitted edit", async t => {
+test("mock mode and unsent edits stay local to the entry", async t => {
   const v = await mount(t, respond);
   const mode = v.find(".analytics select");
   mode.value = "mock_reconciliation";
@@ -194,11 +203,14 @@ test("mock mode and applied dates stay local to the entry, ignoring an unsubmitt
   await until(() => v.find(".analytics table"));
   assert.equal(v.find(".analytics select").value, "module_data");
   assert.equal(range(v)[2], "");
+  const otherMode = v.find(".analytics-controls select");
   v.window.history.back();
-  await until(() => v.find(".analytics-comparison"));
-  assert.deepEqual(range(v), dates);
+  await until(() => v.find(".analytics-controls select") && !otherMode.isConnected);
+  assert.deepEqual(range(v), ["2026-12-09", ...dates.slice(1)]);
+  assert.equal(v.prompts.length, 1);
+  assert.equal(v.find(".analytics-comparison"), null);
   assert.equal(v.find(".analytics select").value, "mock_reconciliation");
-  assert.equal(v.reads.filter(r => r.path === "metrics").at(-1).params.mode, "mock_reconciliation");
+  assert.ok(!v.reads.some(r => r.params.period_start === "2026-12-09"));
 });
 
 for (const scenario of ["forbidden", "restricted", "wrong snapshot", "focus moved", "missing source"]) {
@@ -272,3 +284,4 @@ test("identity switch aborts restored drill and A → B → A never revives the 
     } else assert.equal(v.find(".analytics select[name=rule]").value, "");
   }
 });
+}
