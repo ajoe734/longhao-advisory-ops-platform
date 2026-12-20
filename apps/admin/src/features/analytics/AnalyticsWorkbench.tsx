@@ -441,10 +441,17 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
     if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;
   }, [conflict, summary, saved, side]);
   const costs = conflict ? "conflict" : checked;
+  const economics = economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs, mismatch) : undefined;
+  // Conflict disables the drill. Keep the statement's field-level reason visible alongside it.
+  const allocationGap = conflict && checked === "allocationGap" ? economics?.gap : null;
+  const display = summary && allocationGap ? {
+    ...summary,
+    metrics: summary.metrics.map(metric => metric.id === "service_cost_per_customer"
+      ? { ...metric, gaps: [...metric.gaps, allocationGap] } : metric),
+  } : summary;
   const showDrill = selection && !(conflict && selection.metric.id === "service_cost_per_customer") ? selection : null;
   return {
-    economics: economicsResult.kind === "ready" ? summarizeEconomics(economicsResult.value, costs, mismatch) : undefined,
-    result, column: summary && { data: summary, costs, onSelect: setSelection },
+    economics, result, column: display && { data: display, costs, onSelect: setSelection },
     selection: showDrill, setSelection, drill, conflict, costs, economicsResult,
     retryEconomics: () => setEconRetry(n => n + 1),
   };

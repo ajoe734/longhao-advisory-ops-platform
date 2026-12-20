@@ -358,6 +358,7 @@ for (const route of ["/crm/funnel", "/finance/revenue"]) {
           return;
         }
         assert.equal(drill()?.textContent, undefined);
+        assert.match(v.find(".analytics table").textContent, /不可計算.*分攤.*全體 · 總服務成本/);
         assert.ok(!guided());
         Object.assign(snapshot, finance.revised);
         v.button("重新核對成本").click();
