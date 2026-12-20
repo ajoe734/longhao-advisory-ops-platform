@@ -51,6 +51,8 @@ export interface MatchingView {
 }
 
 interface Metrics {
+  cohort: string;
+  as_of: string;
   evaluated_members: number;
   matched_members: number;
   recommended_portfolios: number;
@@ -463,28 +465,57 @@ export function MatchingScreen({ fetcher, identity = null }: Pick<ScreenProps, "
   </section>;
 }
 
+function validMetrics(data: unknown, cohort: string): data is Metrics {
+  if (!isRecord(data) || Object.keys(data).length !== 8 || data.cohort !== cohort
+    || [...cohort].length > 100 || typeof data.as_of !== "string"
+    || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(data.as_of)) return false;
+  // Date.parse may normalize invalid calendar days. Compare through whole seconds.
+  const time = Date.parse(data.as_of);
+  if (!Number.isFinite(time) || new Date(time).toISOString().slice(0, 19) !== data.as_of.slice(0, 19)) return false;
+  return [data.evaluated_members, data.matched_members, data.recommended_portfolios, data.subscribed_portfolios]
+    .every(value => value === 0 || positiveInteger(value))
+    && [data.match_rate, data.acceptance_rate].every(value =>
+      value === null || (typeof value === "number" && value >= 0 && value <= 1));
+}
+
 function MatchingMetrics({ fetcher, cohort, onDenied }: {
   fetcher: typeof fetch; cohort: string; onDenied: (reference: string) => void;
 }) {
-  const [metrics, setMetrics] = useState<Metrics | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [result, setResult] = useState<Metrics | { error: string } | null>(null);
+  const [retry, setRetry] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
-    fetcher(`/api/v1/portfolio-matching/metrics?cohort=${encodeURIComponent(cohort)}`, { signal: controller.signal })
-      .then(response => {
-        if (!controller.signal.aborted && (response.status === 401 || response.status === 403)) {
+    const { signal } = controller;
+    async function loadMetrics() {
+      let code = "MATCHING_METRICS";
+      try {
+        const response = await fetcher(`/api/v1/portfolio-matching/metrics?cohort=${encodeURIComponent(cohort)}`,
+          { signal, cache: "no-store" });
+        if (signal.aborted) return;
+        if (response.status === 401 || response.status === 403) {
           onDenied(reference(response));
-          return null;
+          return;
         }
-        if (!response.ok) throw new Error("METRICS_UNAVAILABLE");
-        return response.json();
-      })
-      .then(data => { if (!controller.signal.aborted) setMetrics(data); })
-      .catch(() => { if (!controller.signal.aborted) setFailed(true); });
+        if (response.status !== 200) {
+          setResult({ error: reference(response) });
+          return;
+        }
+        code = response.headers.get("X-Correlation-Id") ?? code;
+        const data: unknown = await response.json();
+        if (!signal.aborted) setResult(validMetrics(data, cohort) ? data : { error: code });
+      } catch {
+        if (!signal.aborted) setResult({ error: code });
+      }
+    }
+    setResult(null);
+    void loadMetrics();
     return () => controller.abort();
-  }, [cohort, fetcher, onDenied]);
-  if (failed) return <p role="alert">暫時無法取得匹配統計。</p>;
-  return metrics && <div>
+  }, [cohort, fetcher, onDenied, retry]);
+  if (!result) return <p role="status">載入匹配統計中…</p>;
+  if ("error" in result) return <StatePanel kind="failed" title="暫時無法取得匹配統計"
+    reference={result.error} retry={() => setRetry(value => value + 1)} />;
+  const metrics = result;
+  return <div>
     <h4>匹配與訂閱 · {cohort}</h4>
     <p>合資格匹配率 {percentage(metrics.match_rate)}（{metrics.matched_members}／{metrics.evaluated_members}）</p>
     <p>推薦接受率 {percentage(metrics.acceptance_rate)}（{metrics.subscribed_portfolios}／{metrics.recommended_portfolios}）</p>
