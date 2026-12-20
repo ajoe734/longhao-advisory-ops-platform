@@ -95,9 +95,9 @@ async function mount(t) {
       assert.equal(requests.length, 1);
       const request = requests.shift();
       assert.equal(request.id, id);
-      return async (fail = false) => act(async () => request.resolve(fail
+      return async (fail = false, overrides = {}) => act(async () => request.resolve(fail
         ? Response.json({ status: 403, code: "denied", detail: "合成拒絕", correlation_id: "trace-1" }, { status: 403 })
-        : Response.json(response(id, original), { headers: { ETag: '"3"' } })));
+        : Response.json({ ...response(id, original), ...overrides }, { headers: { ETag: '"3"' } })));
     },
   };
 }
@@ -160,5 +160,15 @@ for (const change of ["case", "relogin", "remount"]) {
     await (await page.lookup(B))();
     await late(change === "relogin");
     expectB(page.host);
+  });
+}
+
+for (const field of ["id", "case_id", "tenant_id"]) {
+  test("reject receipt with mismatched " + field, async t => {
+    const { host, lookup } = await mount(t);
+    const finish = await lookup(A);
+    await finish(false, { [field]: uuid(99) });
+    assert.match(host.textContent, /回執與目前案件或回覆不符/);
+    assert.doesNotMatch(host.textContent, /送達時間|正在查詢/);
   });
 }
