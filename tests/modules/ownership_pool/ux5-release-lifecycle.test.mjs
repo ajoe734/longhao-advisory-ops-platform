@@ -191,3 +191,125 @@ test("UI-23 ignores an old history retry after customer change, denial and unmou
   assert.deepEqual(reads, [poolPath, ...[first, first, second, first, first].map(historyPath)]);
   assert.equal(posts.length, 0);
 });
+
+test("synchronous reentry and a newer version stay locked through loading until the callback settles", async t => {
+  const pending = Promise.withResolvers();
+  const calls = [];
+  const render = timeline(t, async (...args) => {
+    calls.push(args);
+    if (calls.length === 1) {
+      // HTMLElement.click() itself suppresses recursive click() calls.
+      release().dispatchEvent(new window.MouseEvent("click", { bubbles: true }));
+      await pending.promise;
+    }
+  });
+  render(ready());
+  act(() => release().click());
+  assert.equal(calls.length, 1);
+  render({ kind: "loading" });
+  assert.equal(release(), undefined);
+  render(ready({ ...first, version: 4 }));
+  assert.match(main.querySelector('[role="status"]').textContent, /處理中.*版本 3/);
+  assert.ok(release().disabled);
+  act(() => release().click());
+  outside.focus();
+  await act(async () => pending.resolve());
+  assert.equal(document.activeElement, outside);
+  assert.deepEqual(calls, [[first.id, '"3"']]);
+  assert.ok(!release().disabled);
+  await act(async () => release().click());
+  assert.deepEqual(calls, [[first.id, '"3"'], [first.id, '"4"']]);
+});
+
+test("a rejected callback offers a read-only check without disclosing details or replaying the request", async t => {
+  const pending = Promise.withResolvers();
+  const send = t.mock.fn(() => pending.promise), reload = t.mock.fn();
+  const render = timeline(t, send, reload);
+  render(ready());
+  act(() => release().click());
+  outside.focus();
+  await act(async () => pending.reject(new Error("private detail")));
+  assert.equal(document.activeElement, outside);
+  assert.match(main.querySelector('[role="alert"]').textContent, /尚未確認/);
+  assert.doesNotMatch(main.textContent, /處理中|成功|已釋出|private detail/);
+  assert.ok(release().disabled);
+  act(() => button("重新整理").click());
+  assert.equal(reload.mock.callCount(), 1);
+  render({ kind: "loading" });
+  render(ready({ ...first, version: 4 }));
+  assert.equal(send.mock.callCount(), 1);
+  assert.equal(main.querySelector('[role="alert"]'), null);
+  assert.ok(!release().disabled);
+  send.mock.mockImplementation(async () => {});
+  await act(async () => release().click());
+  assert.deepEqual(send.mock.calls[1].arguments, [first.id, '"4"']);
+});
+
+for (const outcome of ["resolve", "reject"]) {
+  test(`${outcome} cannot restore a revoked action or enable a historical row`, async t => {
+    const pending = Promise.withResolvers();
+    const send = t.mock.fn(() => pending.promise);
+    const render = timeline(t, send);
+    render(ready());
+    act(() => release().click());
+    render(ready({ ...first, allowed_actions: [] }));
+    await act(async () => pending[outcome]());
+    assert.ok(release().disabled);
+    act(() => release().click());
+    assert.doesNotMatch(main.textContent, /處理中|已釋出|成功|尚未確認/);
+    for (const state of ["released", "superseded", "departure"]) {
+      render(ready({ ...first, state, valid_until: first.updated_at }));
+      assert.equal(release(), undefined);
+    }
+    render(failedState(new M11ApiError({ ...problem, status: 404 })));
+    assert.doesNotMatch(main.textContent, /sales-a|重試|釋出/);
+    assert.equal(send.mock.callCount(), 1);
+    render(ready({ ...first, version: 5 }));
+    assert.ok(!release().disabled);
+  });
+}
+
+test("switching customers keeps requests independent, including returning to an in-flight assignment", async t => {
+  const a = Promise.withResolvers(), b = Promise.withResolvers();
+  const send = t.mock.fn(id => id === first.id ? a.promise : b.promise);
+  const render = timeline(t, send);
+  render(ready());
+  act(() => release().click());
+  render(ready(second));
+  assert.ok(!release().disabled);
+  act(() => release().click());
+  render(ready({ ...first, version: 4 }));
+  assert.ok(release().disabled);
+  act(() => release().click());
+  render(ready(second));
+  outside.focus();
+  await act(async () => a.reject(new Error("former customer")));
+  assert.equal(document.activeElement, outside);
+  assert.ok(release().disabled);
+  assert.match(main.textContent, /sales-b.*處理中.*版本 7/);
+  assert.doesNotMatch(main.textContent, /sales-a|former customer|尚未確認/);
+  await act(async () => b.resolve());
+  assert.ok(!release().disabled);
+  assert.deepEqual(send.mock.calls.map(call => call.arguments), [[first.id, '"3"'], [second.id, '"7"']]);
+});
+
+test("late settlement after unmount cannot clear a new lock or move focus", async t => {
+  const old = Promise.withResolvers(), current = Promise.withResolvers();
+  const send = t.mock.fn(() => current.promise);
+  send.mock.mockImplementationOnce(() => old.promise);
+  const render = timeline(t, send);
+  render(ready());
+  act(() => release().click());
+  render(null);
+  render(ready());
+  act(() => release().click());
+  outside.focus();
+  await act(async () => old.reject(new Error("former request")));
+  assert.equal(document.activeElement, outside);
+  assert.equal(main.querySelector('[role="alert"]'), null);
+  assert.ok(release().disabled);
+  render(null);
+  await act(async () => current.resolve());
+  assert.equal(main.childElementCount, 0);
+  assert.equal(send.mock.callCount(), 2);
+});
