@@ -1,0 +1,124 @@
+// Run after the admin build. Mount the real App, AccessScreen and PeopleWorkbench.
+// Only fetch is replaced so we can lose or delay a response after a commit.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+
+const admin = new URL("../../../apps/admin/", import.meta.url);
+const { JSDOM } = createRequire(new URL("package.json", admin))("jsdom");
+const html = readFileSync(new URL("dist/index.html", admin), "utf8");
+const script = readFileSync(new URL("dist/" + html.match(/src="\/admin\/([^"]+)"/)[1], admin), "utf8");
+const id = n => "00000000-0000-4000-8000-" + String(n).padStart(12, "0");
+const operator = { key: "operator", actor_id: id(1), actor_type: "human", group: "合成", label: "合成承辦",
+  roles: ["hr_operator", "hr_supervisor", "research_supervisor"], authorization: "synthetic-operator" };
+const other = { ...operator, key: "other", actor_id: id(2), label: "合成接手", authorization: "synthetic-other" };
+const policy = { status: "TBD", mode: "synthetic", version: "ux4-people-synthetic-v1", pending_company_decisions: [] };
+const person = { staff_id: id(3), name: "合成人員", employment: "active", roles: ["analyst_signer"],
+  revision: 3, qualification_required: true, review_due_at: null };
+const staffPath = "/staff/" + person.staff_id;
+const at = "2026-12-15T00:00:00Z";
+const initial = { id: id(4), staff_id: person.staff_id, kind: "transfer", details: { roles: ["analyst"] },
+  reason: "合成原案", evidence_id: id(5), state: "requested", revision: 1, policy_version: policy.version,
+  effective_at: at, proposed_at: at, maker_id: id(6), checker_id: null, decided_at: null, decision_reason: null };
+const work = { tenant_id: id(7), report_version_id: id(8), title: "合成研究", instruments: ["TWSE:2330"],
+  revision: 1, assignee_id: null, state: "ready_to_sign", signing_block: "PEOPLE_ROLE_OUT_OF_SCOPE",
+  expires_at: "2027-01-01T00:00:00Z", allowed_actions: ["assign"], eligible_assignees: [person], history: [] };
+const fields = { reason: "合成原理由", evidence_id: id(9) };
+async function until(predicate) {
+  for (let i = 0; i < 200; ++i) {
+    if (predicate()) return;
+    await delay(10);
+  }
+  assert.fail(String(predicate));
+}
+
+function choose(select, value) {
+  assert.ok([...select.options].some(option => option.value === value));
+  select.value = value;
+  select.dispatchEvent(new select.ownerDocument.defaultView.Event("change", { bubbles: true }));
+}
+
+function fill(form, values) {
+  form.closest("details").open = true;
+  const { HTMLInputElement, Event } = form.ownerDocument.defaultView;
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+  for (const [name, value] of Object.entries(values)) {
+    const field = form.elements.namedItem(name);
+    setter.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+    assert.equal(field.value, value);
+  }
+}
+
+const second = { ...work, title: "合成迴避", report_version_id: id(10), assignee_id: operator.actor_id,
+  allowed_actions: ["recuse"], eligible_assignees: [] };
+const path = "/work-items";
+const list = (...items) => ({ items, policy });
+const failure = status => new Response(null, { status });
+
+async function mount(t) {
+  const { window } = new JSDOM(html, {
+    url: "https://example.invalid/admin/?as=operator#/admin/access", runScripts: "outside-only", pretendToBeVisual: true,
+  });
+  t.after(() => window.close());
+  const posts = [], reads = [];
+  const view = { staff: person, history: [initial], allowed_changes: ["transfer"], can_review: true, policy };
+  const model = { [path]: list(work, second), [staffPath]: view, "/staff": { items: [person], policy } };
+  window.confirm = () => true;
+  window.fetch = async (url, init = {}) => {
+    if (url === "/health/ready") return Response.json({ modules: [] });
+    if (url === "/internal/platform/dev-identities") return Response.json({ tenant_id: work.tenant_id, items: [operator, other] });
+    const route = url.replace("/api/v1/people", "");
+    if (init.method === "POST") {
+      posts.push({ route, body: JSON.parse(init.body), version: init.headers.get("If-Match") });
+      if (route !== "/changes/" + initial.id + "/decision") return model.post();
+      const receipt = { ...initial, revision: 2, state: "returned", checker_id: operator.actor_id,
+        decision_reason: "請補件", decided_at: at };
+      view.history = [receipt];
+      view.staff = { ...person, revision: 4 };
+      return Response.json(receipt);
+    }
+    reads.push(route);
+    const item = model[route];
+    return typeof item === "function" ? item() : Response.json(item);
+  };
+  window.eval(script);
+  const find = selector => window.document.querySelector(selector);
+  const button = label => [...window.document.querySelectorAll("button")].find(b => b.textContent === label);
+  const form = (item = work) => [...window.document.querySelectorAll(".people-work")]
+    .find(row => row.querySelector("h4").textContent === item.title)?.querySelector("form");
+  await until(() => form() && form(second) && button("退回"));
+  const refresh = async () => {
+    const before = reads.length;
+    fill(button("退回").form, { reason: "請補件" });
+    button("退回").click();
+    await until(() => reads.slice(before).includes(path));
+    assert.deepEqual(posts, [{ route: "/changes/" + initial.id + "/decision", version: '"1"',
+      body: { decision: "return", reason: "請補件" } }]);
+  };
+  return { window, model, posts, reads, find, button, form, refresh };
+}
+
+test("successful staff decision remounts research and restores only each report's reason", async t => {
+  const { window, form, refresh, model, posts } = await mount(t);
+  const old = form();
+  fill(old, fields);
+  choose(old.elements.assignee_id, person.staff_id);
+  fill(form(second), { reason: "迴避理由", evidence_id: id(11) });
+  const replacement = { ...person, staff_id: id(20) };
+  model[path] = list(second, { ...work, eligible_assignees: [replacement] });
+  await refresh();
+  await until(() => form() && !old.isConnected);
+  assert.equal(form().elements.reason.value, fields.reason);
+  assert.equal(form(second).elements.reason.value, "迴避理由");
+  for (const item of [work, second]) {
+    assert.ok(form(item).closest("details").open);
+    assert.equal(form(item).elements.evidence_id.value, "");
+  }
+  assert.deepEqual([...form().elements.assignee_id.options].map(o => o.value), ["", replacement.staff_id]);
+  assert.equal(form().elements.assignee_id.value, "");
+  assert.equal(window.sessionStorage.length, 0);
+  assert.equal(posts.length, 1);
+});
