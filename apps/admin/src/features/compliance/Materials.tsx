@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import {
-  audiences, channels, ComplianceApi, denied, documents, purposes, services, states, target,
+  audiences, channels, ComplianceApi, denied, documents, purposes, retainsMaterialRevision, services, states, target,
   type Material, type Queue, type Use, type Variant,
 } from "./api";
 import { StatePanel } from "../../shell/states";
@@ -18,13 +18,6 @@ function describe(material: Material) {
 
 function sameRevision(row: Pick<Variant, "revision" | "revision_sha256"> | undefined, original: Variant) {
   return row?.revision === original.revision && row.revision_sha256 === original.revision_sha256;
-}
-
-// The revision hash binds content bytes, but not the attachment ID, label or creator metadata.
-function sameFrozenRevision(row: Variant | undefined, original: Variant) {
-  return !!row && sameRevision(row, original)
-    && row.created_by === original.created_by && row.created_at === original.created_at
-    && sameEvidence(row.content_evidence, original.content_evidence);
 }
 
 function withdrawalScope(material: Material, row: Variant) {
@@ -127,7 +120,7 @@ function MaterialDetail({ commands, material, canCreate }: {
         return { body, verifyResult: (next, actor) => {
           const saved = next.versions[row.revision - 1];
           const record = saved?.decisions.at(-1);
-          return !!saved && sameFrozenRevision(saved, row)
+          return !!saved && retainsMaterialRevision(saved, row)
             && (withdraw ? saved.state === "withdrawn" && next.effective_revision === null
               : body.decision === "approve" ? saved.state === "approved" && next.effective_revision === row.revision
                 : saved.state === "returned")
@@ -167,7 +160,7 @@ function MaterialDetail({ commands, material, canCreate }: {
       subject={`素材 ${material.id} 送審`} describe={describe} path={base + "/submissions"} complete="已送交法遵。"
       prepare={async () => ({ body: target(latest), verifyResult: (next, actor) => {
         const saved = next.versions[latest.revision - 1];
-        return !!saved && saved === next.versions.at(-1) && sameFrozenRevision(saved, latest)
+        return !!saved && saved === next.versions.at(-1) && retainsMaterialRevision(saved, latest)
           && (!actor || (saved.created_by === actor && next.created_by === actor))
           && saved.state === "submitted" && !latest.submitted_at && !!saved.submitted_at;
       } })} />}
@@ -187,7 +180,7 @@ function MaterialDetail({ commands, material, canCreate }: {
             opportunities: Number(value(data, "opportunities")), conversions: Number(value(data, "conversions")) };
           return { body, verifyResult: (next, actor) => {
             const use = next.uses.at(-1);
-            return next.uses.length === material.uses.length + 1 && sameFrozenRevision(active(next), effective)
+            return next.uses.length === material.uses.length + 1 && retainsMaterialRevision(active(next), effective)
               && !!use?.actor_id && (!actor || use.actor_id === actor) && use.mode === "synthetic"
               && sameRevision(use, effective) && use.purpose === body.purpose
               && use.audience === body.audience && use.channel === body.channel && use.source_ref === effective.source_ref

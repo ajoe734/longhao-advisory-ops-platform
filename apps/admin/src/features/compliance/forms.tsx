@@ -131,7 +131,7 @@ export function useCommands<T extends RecordView>(api: ComplianceApi, resource: 
       if (stale()) return;
       if (!validRecord(next, path, original?.owner)
           || (create && "id" in next && next.created_by !== original?.request?.principal?.actor)
-          || (accepted?.verifyCurrent && !await accepted.verifyCurrent(next))) throw new Error();
+          || (accepted && !await accepted.verifyCurrent(next))) throw new Error();
       if (stale()) return;
       observeVersion(api, path, next, accepted?.version);
       setRestricted(false);

@@ -106,7 +106,7 @@ type Receipt = {
 };
 export type AcceptedReceipt = {
   kind: "accepted"; path: string; version: number;
-  verifyCurrent?: (current: Material | PolicyBoard) => Promise<boolean>;
+  verifyCurrent: (current: Material | PolicyBoard) => Promise<boolean>;
 };
 type LookupResult = { kind: "unknown" } | AcceptedReceipt;
 const unknown = { kind: "unknown" } as const;
@@ -186,19 +186,41 @@ async function retainsPolicy(current: Material | PolicyBoard, saved: PolicyVersi
   const row = policyVersions(current, saved.service_scope, saved.document)?.[saved.revision - 1];
   if (!row || row.revision_sha256 !== saved.revision_sha256 || row.created_by !== saved.created_by
       || row.created_at !== saved.created_at || !await frozenPolicy(row)) return false;
-  return !saved.decision || (!!row.decision && row.effective_at === saved.effective_at
-    && await canonicalHash(row.decision) === await canonicalHash(saved.decision));
+  return !saved.decision || (row.effective_at === saved.effective_at
+    && canonicalJson(row.decision) === canonicalJson(saved.decision));
 }
 
-async function completeMaterialHistory(view: Material | PolicyBoard, query: Lookup, principal: Principal) {
-  const { operation, payload } = query;
-  if (!("id" in view) || view.id !== query.aggregate_id || view.tenant_id !== principal.tenant
-      || !recorded(view.created_at) || !recorded(view.updated_at) || !Array.isArray(view.versions)) return false;
-  const index = typeof payload.revision === "number" ? payload.revision : view.versions.length;
-  const row = view.versions[index - 1];
-  if (!row || row.revision !== index || !completeRevision(row) || row.created_by !== view.created_by
+// Material hashes bind the bytes but omit the attachment ID, label and creator.
+// New decisions may be appended without replacing evidence already seen.
+export function retainsMaterialRevision(row: Variant | undefined, original: Variant) {
+  return !!row && row.revision === original.revision && row.revision_sha256 === original.revision_sha256
+    && row.created_by === original.created_by && row.created_at === original.created_at
+    && canonicalJson(row.content_evidence) === canonicalJson(original.content_evidence)
+    && (!original.submitted_at || row.submitted_at === original.submitted_at)
+    && (!original.effective_at || row.effective_at === original.effective_at)
+    && Array.isArray(row.decisions) && original.decisions.every((decision, index) =>
+      canonicalJson(row.decisions[index]) === canonicalJson(decision));
+}
+
+function materialRevision(view: Material, revision?: number) {
+  if (Array.isArray(view.versions) && view.versions.every((row, index) => row?.revision === index + 1))
+    return view.versions[(revision ?? view.versions.length) - 1];
+}
+
+async function retainsMaterial(current: Material | PolicyBoard, saved: Variant, use?: { index: number; record: Use }) {
+  if (!("id" in current)) return false;
+  const row = materialRevision(current, saved.revision);
+  if (!row || !retainsMaterialRevision(row, saved) || !await frozenMaterial(row)) return false;
+  return !use || (canonicalJson(current.uses[use.index]) === canonicalJson(use.record)
+    && current.uses.filter(entry => entry.id === use.record.id).length === 1);
+}
+
+async function completeMaterialHistory(view: Material, row: Variant, query: Lookup, principal: Principal) {
+  if (view.id !== query.aggregate_id || view.tenant_id !== principal.tenant
+      || !recorded(view.created_at) || !recorded(view.updated_at)
+      || !completeRevision(row) || row.created_by !== view.created_by
       || !Array.isArray(row.decisions) || !await frozenMaterial(row)) return false;
-  switch (operation) {
+  switch (query.operation) {
     case "create_compliance_material":
     case "revise_compliance_material":
       return row.created_at === view.updated_at;
@@ -246,11 +268,15 @@ async function sha256(value: string) {
 
 // store.py::command_fingerprint and service.py::_digest sort every object,
 // including nested evidence. The contracts use ASCII keys and bounded integers.
-function canonicalHash(value: object) {
-  return sha256(JSON.stringify(value, (_, field: unknown) =>
+function canonicalJson(value: unknown) {
+  return JSON.stringify(value, (_, field: unknown) =>
     field && typeof field === "object" && !Array.isArray(field)
       ? Object.fromEntries(Object.entries(field).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
-      : field));
+      : field);
+}
+
+function canonicalHash(value: object) {
+  return sha256(canonicalJson(value));
 }
 
 // The current shell passes a session-bound fetcher but no tenant or material
@@ -323,8 +349,15 @@ export class ComplianceApi {
       return { kind: "accepted", path: "/policies", version: result.version,
         verifyCurrent: current => retainsPolicy(current, saved) };
     }
-    if (!await completeMaterialHistory(result, request, principal) || !verifyResult(result, principal.actor)) return unknown;
-    return { kind: "accepted", path: "/materials/" + id, version: result.version };
+    if (!("id" in result)) return unknown;
+    const revision = request.payload.revision;
+    const saved = materialRevision(result, typeof revision === "number" ? revision : undefined);
+    if (!saved || !await completeMaterialHistory(result, saved, request, principal)
+        || !verifyResult(result, principal.actor)) return unknown;
+    const use = operation === "record_compliance_material_use"
+      ? { index: result.uses.length - 1, record: result.uses.at(-1)! } : undefined;
+    return { kind: "accepted", path: "/materials/" + id, version: result.version,
+      verifyCurrent: current => retainsMaterial(current, saved, use) };
   }
 
   post<T>(path: string, body: string, key: string, version?: number) {
