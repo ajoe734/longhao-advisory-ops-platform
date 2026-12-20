@@ -17,7 +17,7 @@ from longhao_platform.app import PlatformRuntime, SyntheticAuthenticator
 from longhao_platform.contracts import PlatformConfig
 from longhao_platform.http import create_app
 from longhao_platform.synthetic_identities import PERSONAS_BY_KEY
-from longhao_platform.synthetic_seed import Seeder, publish_research
+from longhao_platform.synthetic_seed import SERVICE_CODE, Seeder, iso, publish_research
 from longhao_platform.synthetic_world import existing_world
 from longhao_platform.types import utc_now
 from modules.decision.synthetic import SyntheticMemberPortfolioLookup
@@ -302,7 +302,41 @@ def test_inbox_case_controls_member_scope_authorization_and_return_reopen(platfo
 
 def test_model_reuses_formal_research_and_member_creates_separate_supplement(platform):
     client, world = platform
-    report = publish_research(Seeder(client, world))
+
+    class SupportEvidenceSeeder(Seeder):
+        def asset(self, label: str, **kwargs):
+            if label.startswith("report evidence "):
+                kwargs["content"] = json.dumps({
+                    "kind": "shared_research_support_scope",
+                    "schema_version": "1.0",
+                    "instrument": {"market": "TWSE", "instrument_code": "2330"},
+                    "direction": "long",
+                    "supported_decision_types": ["entry", "increase"],
+                    "as_of": iso(self.now - timedelta(minutes=30)),
+                    "valid_from": iso(self.now - timedelta(minutes=30)),
+                    "valid_until": iso(self.now + timedelta(days=25)),
+                    "assumptions": [{
+                        "id": "asm-2330-01",
+                        "statement": "2330 產能與毛利率假設仍處有效範圍（合成支持證據）",
+                        "status": "active",
+                        "valid_from": iso(self.now - timedelta(minutes=30)),
+                        "valid_until": iso(self.now + timedelta(days=20)),
+                    }],
+                    "risks": [{
+                        "code": "MARKET_VOLATILITY",
+                        "summary": "匯率與半導體庫存波動風險已揭露（合成支持證據）",
+                        "status": "disclosed",
+                    }],
+                    "audience_basis": {
+                        "customer_scope": "shared",
+                        "reusable_for_portfolio_kinds": ["model", "member"],
+                        "service_codes": [SERVICE_CODE],
+                        "policy_version": "audience-2026.11",
+                    },
+                }, ensure_ascii=False, sort_keys=True)
+            return super().asset(label, **kwargs)
+
+    report = publish_research(SupportEvidenceSeeder(client, world))
     assert report["stage"] == "published"
     model = action(client, sample_case(client, "model"), "take", actor="research-supervisor")
     personal = action(client, sample_case(client, "member"), "take")

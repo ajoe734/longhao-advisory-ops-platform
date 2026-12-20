@@ -7,8 +7,10 @@ import { createRequire } from "node:module";
 import { release } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 
 const [origin, output] = process.argv.slice(2);
+const timeout = 15000;
 const api = "/api/v1/audit/plans";
 const lead = "internal-auditor";
 const reviewer = "audit-reviewer";
@@ -50,6 +52,57 @@ async function screenshot(page, check, state) {
   check.screenshots[state] = createHash("sha256").update(png).digest("hex");
 }
 
+// A response event only means headers arrived. An earlier GET may reach that
+// point during the click, or be aborted while its body is still in flight.
+export async function observe(page, url, method, trigger, { check = {}, autoRead } = {}) {
+  const received = Promise.withResolvers();
+  const automatic = Promise.withResolvers();
+  const failure = Promise.withResolvers();
+  let request, response;
+  function start(req) {
+    if (!request && req.url() === url && req.method() === method) request = req;
+    // savedPlan starts a read of its own. See its start before arming reload,
+    // without waiting for its body or consuming it as the manual read.
+    if (response && req.url() === autoRead && req.method() === "GET") automatic.resolve();
+  }
+  function receive(res) {
+    if (!request || res.request() !== request) return;
+    response = res;
+    check.http = res.status();
+    received.resolve();
+  }
+  function failed(req) {
+    if (req === request) failure.reject(new Error("Audit request failed"));
+  }
+  const closed = () => failure.reject(new Error("Audit page unavailable"));
+  const listeners = { request: start, response: receive, requestfailed: failed, close: closed, crash: closed };
+  for (const [event, handler] of Object.entries(listeners)) page.on(event, handler);
+  const timer = setTimeout(() => failure.reject(new DOMException("Audit exchange timed out", "TimeoutError")), timeout);
+  try {
+    const read = received.promise.then(async () => {
+      const body = await response.json();
+      if (autoRead && response.ok()) await automatic.promise;
+      return { response, body };
+    });
+    const action = Promise.resolve().then(trigger);
+    const [result] = await Promise.race([Promise.all([read, action]), failure.promise]);
+    return result;
+  } finally {
+    clearTimeout(timer);
+    for (const [event, handler] of Object.entries(listeners)) page.off(event, handler);
+  }
+}
+
+export function verifyReload(locked, read) {
+  assert.deepEqual(read.body, locked.body);
+  assert.equal(read.body.version, 6);
+  assert.equal(read.body.state, "evidence_ready");
+  assert.ok(!read.body.allowed_actions.includes("sample_audit_evidence"));
+  assert.ok(!read.body.allowed_actions.includes("seal_audit_evidence_pack"));
+  read.step.pack_sha256 = read.body.evidence_pack.sha256;
+  assert.deepEqual(read.body.evidence_pack.sample_ids, read.body.samples.map(s => s.id));
+}
+
 async function audit(page, trace, check, actors) {
   const { width, steps } = check;
   const scope = JSON.parse(readFileSync("audit-scope.json", "utf8"));
@@ -74,19 +127,14 @@ async function audit(page, trace, check, actors) {
   }
 
   // Observe the actual request/response pair without retaining any headers or credentials.
-  async function exchange(action, path, trigger, status, expectedVersion) {
+  async function exchange(action, path, trigger, status, expectedVersion, autoRead) {
     const method = expectedVersion === undefined ? "GET" : "POST";
     check.stage = action;
     delete check.http;
-    const [response] = await Promise.all([
-      page.waitForResponse(r => r.url() === origin + path && r.request().method() === method),
-      trigger(),
-    ]);
+    const { response, body } = await observe(page, origin + path, method, trigger, { check, autoRead });
     const req = response.request();
     const headers = await req.allHeaders();
-    check.http = response.status();
     assert.equal(headers.authorization, actors[actor].authorization);
-    const body = await response.json();
     if (response.status() !== status && typeof body.code === "string" && /^[A-Z_]{1,80}$/.test(body.code)) {
       check.code = body.code;
     }
@@ -210,13 +258,12 @@ async function audit(page, trace, check, actors) {
   check.stage = "lock";
   const seal = form(page, sealButton);
   await seal.getByLabel("證據完整性說明").fill("合成鎖樣");
-  const locked = await exchange("lock", base + "/evidence-pack", () => button(seal, sealButton).click(), 200, 5);
+  const locked = await exchange("lock", base + "/evidence-pack",
+    () => button(seal, sealButton).click(), 200, 5, origin + base);
   await version(6);
   const read = await exchange("reload", base, refresh, 200);
-  assert.deepEqual(read.body, locked.body);
-  assert.equal(read.body.state, "evidence_ready");
-  read.step.pack_sha256 = read.body.evidence_pack.sha256;
-  assert.deepEqual(read.body.evidence_pack.sample_ids, read.body.samples.map(s => s.id));
+  verifyReload(locked, read);
+  await version(6);
   await workspace.getByText(read.step.pack_sha256, { exact: true }).waitFor();
   assert.equal(await button(workspace, sampleButton).count() + await button(workspace, sealButton).count(), 0);
   check.stage = "original";
@@ -260,17 +307,23 @@ async function main() {
       const context = await browser.newContext({ viewport: { width, height: 900 }, locale: "zh-TW",
         timezoneId: "Asia/Taipei", serviceWorkers: "block", acceptDownloads: false });
       let unhealthy = false;
+      let sealSent = false;
       await context.routeWebSocket("**/*", socket => socket.close());
       await context.route("**/*", route => {
         const request = route.request();
         const url = new URL(request.url());
-        if (url.origin === origin && !url.username && !url.password && (request.method() === "GET" ||
-          (request.method() === "POST" && url.pathname.startsWith(api)))) return route.continue();
+        if (url.origin === origin && !url.username && !url.password) {
+          if (request.method() === "GET") return route.continue();
+          if (!sealSent && request.method() === "POST" && url.pathname.startsWith(api)) {
+            sealSent = url.pathname.endsWith("/evidence-pack");
+            return route.continue();
+          }
+        }
         unhealthy = true;
         return route.abort();
       });
       const page = await context.newPage();
-      page.setDefaultTimeout(15000);
+      page.setDefaultTimeout(timeout);
       page.on("pageerror", () => { unhealthy = true; });
       page.on("crash", () => { unhealthy = true; });
       const check = { width, steps: [], screenshots: {} };
@@ -297,7 +350,7 @@ async function main() {
   }
 }
 
-main().catch(() => {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main().catch(() => {
   console.error("S20.1 setup or capture failed. Check the synthetic fixture, Playwright and browser channel.");
   process.exitCode = 2;
 });
