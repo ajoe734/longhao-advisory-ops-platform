@@ -34,14 +34,14 @@ def unique(rows: tuple[T, ...], identity: Callable[[T], object]) -> tuple[list[T
     return list(found.values()), conflict
 
 
-def _ledger_source(ref: Evidence) -> tuple[str, str, str] | None:
+def _source_key(ref: Evidence) -> tuple[str, str, str] | None:
     if not isinstance(ref, Evidence):
         return None
     key = (ref.module, ref.resource, ref.id)
     return key if all(isinstance(field, str) and field.strip() for field in key) else None
 
 
-def _valid_ledger_revision(ref: Evidence, period: Period) -> bool:
+def _valid_revision(ref: Evidence, period: Period) -> bool:
     return (isinstance(ref.version, str) and bool(ref.version.strip())
             and isinstance(ref.at, datetime) and ref.at.utcoffset() is not None and ref.at <= period.as_of)
 
@@ -61,14 +61,14 @@ def _period_ledger(
         if by_id.setdefault(key, row) != row:
             conflicting_ids.add(key)
         # A settlement can support both the net payment and its fee.
-        documents[row.kind, _ledger_source(row.evidence)].append(row)
+        documents[row.kind, _source_key(row.evidence)].append(row)
 
     ledger = []
     blocked = defaultdict(set)
     conflict = missing = False
     for (_, source), versions in documents.items():
         first = versions[0]
-        unproven = source is None or any(not _valid_ledger_revision(row.evidence, period) for row in versions)
+        unproven = source is None or any(not _valid_revision(row.evidence, period) for row in versions)
         # An import can assign a new row ID to the same source document.
         changed = source is not None and any(replace(row, id=first.id) != first for row in versions[1:])
         disputed = changed or any((row.kind, row.id) in conflicting_ids for row in versions)
@@ -82,19 +82,24 @@ def _period_ledger(
     return ledger, blocked, conflict, missing
 
 
-def period_costs(inputs, period):
-    # Import row IDs can change on replay. A document revision with different
-    # economics must be reconciled before any of its allocations can be used.
-    scoped = tuple(row for row in inputs if period.contains(row.at))
-    rows, conflict = unique(scoped, lambda row: row.id)
+def period_costs(inputs: tuple[CostInput, ...], period: Period) -> tuple[list[CostInput], str | None]:
+    """Validate every in-period import before allowing any allocation."""
+    by_id = {}
     documents = {}
-    for row in rows:
-        ref = row.evidence
-        key = (ref.module, ref.resource, ref.id)
+    conflict = False
+    for row in inputs:
+        if not period.contains(row.at):
+            continue
+        key = _source_key(row.evidence)
+        if key is None or not _valid_revision(row.evidence, period):
+            return [], "成本紀錄缺少截止前有效來源證據，無法分攤。"
+        # A new import ID may replay a document, but cannot change its contents.
         original = documents.setdefault(key, row)
-        if original != replace(row, id=original.id) or ref.at > period.as_of:
+        if by_id.setdefault(row.id, row) != row or original != replace(row, id=original.id):
             conflict = True
-    return list(documents.values()), conflict
+    if conflict:
+        return [], "同一來源識別碼出現不同金額或歸屬，待對帳。"
+    return list(documents.values()), None
 
 
 def allocate(cost: CostInput) -> dict[str, Decimal]:
@@ -195,12 +200,12 @@ class AnalyticsService:
         facts, period, envelope = self._context(principal, ECON_ROLES, start, end, mode, as_of)
         inputs = facts.economy(str(principal.tenant_id), period)
         ledger, blocked, ledger_conflict, evidence_gap = _period_ledger(inputs.ledger, period)
-        costs, cost_conflict = period_costs(inputs.costs, period)
+        costs, cost_gap = period_costs(inputs.costs, period)
         gaps = list(inputs.gaps)
         if ledger_conflict:
             gaps.append("同一來源識別碼出現不同財務紀錄，待對帳。")
-        if cost_conflict:
-            gaps.append("同一來源識別碼出現不同金額或歸屬，待對帳。")
+        if cost_gap:
+            gaps.append(cost_gap)
         if evidence_gap:
             gaps.append(LEDGER_EVIDENCE_GAP)
         currency_set = {row.currency for row in ledger} | {row.currency for row in costs}
@@ -212,14 +217,13 @@ class AnalyticsService:
         if any(row.chain not in CHAINS for row in ledger):
             gaps.append("部分財務紀錄缺少服務鏈歸屬。")
         allocations = []
-        if not cost_conflict:
-            for cost in costs:
-                try:
-                    if cost.category not in CATEGORIES:
-                        raise ValueError("invalid category")
-                    allocations.append((cost, allocate(cost)))
-                except ValueError:
-                    gaps.append("成本金額或分攤動因不完整。")
+        for cost in costs:
+            try:
+                if cost.category not in CATEGORIES:
+                    raise ValueError("invalid category")
+                allocations.append((cost, allocate(cost)))
+            except ValueError:
+                gaps.append("成本金額或分攤動因不完整。")
         all_categories = {cost.category for cost, _ in allocations}
         if not set(CATEGORIES) <= all_categories:
             gaps.append("五類必要成本尚未完整歸集。")
