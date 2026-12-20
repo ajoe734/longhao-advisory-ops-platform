@@ -1,0 +1,253 @@
+"""UC-13 transaction adapter for the proposed contract.quote tables (PostgreSQL 16+)."""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import asdict
+from hashlib import sha256
+import re
+from typing import Protocol
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg.errors import DeadlockDetected, SerializationFailure
+
+from longhao_platform.types import Command, CommandResult, PlatformError, Principal
+
+from .quotes import Quote
+from .repository import QuoteReader, QuoteTransaction, _json, _restore
+
+
+class AuditChain(Protocol):
+    def lock_prior_hash(self, db: psycopg.Connection, tenant_id: UUID) -> str | None:
+        """Platform must lock the tenant chain through commit on this transaction.
+
+        Return None only for a verified empty chain. Raise on unavailability or a
+        stale transaction snapshot. M02 cannot SELECT core.audit_event.
+        """
+        ...
+
+
+def _unavailable() -> PlatformError:
+    return PlatformError(503, "QUOTE_PERSISTENCE_UNAVAILABLE", retryable=True)
+
+
+class PostgresQuoteRepository:
+    def __init__(self, dsn: str, *, audit_chain: AuditChain):
+        if not dsn.strip() or not callable(getattr(audit_chain, "lock_prior_hash", None)):
+            raise ValueError("M02 connection and transactional audit chain required")
+        self._dsn = dsn
+        self._audit_chain = audit_chain
+
+    @contextmanager
+    def _transaction(self, principal: Principal, quote_id: UUID, *, write: bool) -> Iterator[_Transaction]:
+        with psycopg.connect(self._dsn, connect_timeout=5) as db:
+            if write:
+                db.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+            else:
+                db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            db.execute("SET LOCAL search_path = pg_catalog")
+            db.execute("SET LOCAL lock_timeout = '10s'")
+            allowed = db.execute("""
+                SELECT NOT rolsuper AND NOT rolbypassrls AND pg_has_role(session_user,'longhao_m02','MEMBER')
+                FROM pg_roles WHERE rolname = session_user
+            """).fetchone()
+            if not allowed or not allowed[0]:
+                raise _unavailable()
+            db.execute("SET LOCAL ROLE longhao_m02")
+            db.execute("SELECT set_config('app.tenant_id', %s, true)", (str(principal.tenant_id),))
+            if not db.execute("""
+                SELECT NOT has_table_privilege('core.audit_event', 'SELECT')
+                    AND bool_and(row_security_active(oid) AND relforcerowsecurity)
+                FROM pg_class WHERE oid IN (
+                    'contract.quote'::regclass, 'contract.quote_history'::regclass,
+                    'contract.quote_evidence_binding'::regclass, 'core.idempotency_record'::regclass,
+                    'core.audit_event'::regclass, 'core.outbox'::regclass)
+            """).fetchone()[0]:
+                raise _unavailable()
+            yield _Transaction(db, principal, quote_id, self._audit_chain)
+
+    @contextmanager
+    def read(self, principal: Principal, quote_id: UUID) -> Iterator[QuoteReader]:
+        try:
+            with self._transaction(principal, quote_id, write=False) as tx:
+                yield tx
+        except psycopg.Error:
+            raise _unavailable() from None
+
+    def write(self, principal: Principal, quote_id: UUID,
+              apply: Callable[[QuoteTransaction], CommandResult]) -> CommandResult:
+        for _ in range(3):
+            try:
+                with self._transaction(principal, quote_id, write=True) as tx:
+                    result = apply(tx)
+                return result
+            except (SerializationFailure, DeadlockDetected):
+                # PostgreSQL has aborted the transaction. Re-run live scope and
+                # evidence checks with the original key, even for a commit abort.
+                continue
+            except psycopg.Error:
+                # Unknown commit outcome: the caller can retry only the original key.
+                raise _unavailable() from None
+        raise _unavailable()
+
+
+class _Transaction:
+    def __init__(self, db: psycopg.Connection, principal: Principal, quote_id: UUID, audit_chain: AuditChain):
+        self.db = db
+        self.tenant = principal.tenant_id
+        self.actor = principal.actor_id
+        self.quote_id = quote_id
+        self.audit_chain = audit_chain
+
+    def load(self, version: int | None = None) -> tuple[Quote, UUID] | None:
+        row = self.db.execute("""
+            SELECT h.state::text, h.maker_id, h.digest, q.customer_id, q.opportunity_id, q.preceding_contract_id
+            FROM contract.quote q JOIN contract.quote_history h
+              ON (h.tenant_id,h.quote_id) = (q.tenant_id,q.id)
+            WHERE q.tenant_id=%s AND q.id=%s AND h.aggregate_version=coalesce(%s, q.version)
+        """, (self.tenant, self.quote_id, version)).fetchone()
+        if not row:
+            return None
+        quote = _restore(row[0])
+        snapshot = quote.snapshot
+        if (snapshot.digest, snapshot.customer_id, snapshot.opportunity_id, snapshot.preceding_contract_id) != (
+            row[2], str(row[3]), str(row[4]), str(row[5])
+        ):
+            raise _unavailable()
+        return quote, row[1]
+
+    def replay(self, cmd: Command, fingerprint: str) -> CommandResult | None:
+        # Scope was checked against this transaction's snapshot. Reserve the key
+        # before locking the aggregate. A concurrent winner forces a fresh snapshot.
+        inserted = self.db.execute("""
+            INSERT INTO core.idempotency_record
+                (tenant_id, actor_id, operation, idempotency_key, request_sha256, expires_at)
+            VALUES (%s,%s,%s,%s,%s,'infinity')
+            ON CONFLICT (tenant_id, idempotency_key)
+                WHERE operation IN ('create_quote','revise_quote','decide_quote','receive_quote_receipt')
+            DO NOTHING
+        """, (self.tenant, self.actor, cmd.name, cmd.idempotency_key, fingerprint))
+        if inserted.rowcount == 1:
+            row = self.db.execute("""
+                SELECT version FROM contract.quote WHERE tenant_id=%s AND id=%s FOR UPDATE
+            """, (self.tenant, self.quote_id)).fetchone()
+            if (row[0] if row else 0) != cmd.expected_version:
+                raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+            return None
+        previous = self.db.execute("""
+            SELECT request_sha256, redacted_response, completed_at FROM core.idempotency_record
+            WHERE tenant_id=%s AND idempotency_key=%s
+              AND operation IN ('create_quote','revise_quote','decide_quote','receive_quote_receipt')
+        """, (self.tenant, cmd.idempotency_key)).fetchone()
+        if not previous:
+            raise _unavailable()
+        if previous[0] != fingerprint:
+            raise PlatformError(409, "IDEMPOTENCY_PAYLOAD_CONFLICT")
+        result = previous[1]
+        if not previous[2] or not result or result["aggregate_id"] != str(self.quote_id):
+            raise _unavailable()
+        return CommandResult(self.quote_id, result["version"], result["response"],
+                             tuple(UUID(value) for value in result["event_ids"]), True)
+
+    def save(self, cmd: Command, fingerprint: str, quote: Quote, maker: UUID, status: str) -> CommandResult:
+        response = {"number": quote.snapshot.number, "digest": quote.snapshot.digest, "status": status}
+        event_ids = ()
+        if quote.version != cmd.expected_version:
+            self._advance(cmd, quote, maker)
+            self._audit(cmd, quote)
+            event_id = uuid4()
+            self._outbox(cmd, quote, event_id, response)
+            event_ids = (event_id,)
+        receipt = _json({
+            "aggregate_id": str(self.quote_id), "version": quote.version,
+            "response": response, "event_ids": [str(value) for value in event_ids],
+        })
+        completed = self.db.execute("""
+            UPDATE core.idempotency_record
+               SET response_status=%s, redacted_response=%s::jsonb, completed_at=clock_timestamp()
+             WHERE tenant_id=%s AND actor_id=%s AND operation=%s AND idempotency_key=%s
+               AND request_sha256=%s AND completed_at IS NULL
+        """, (201 if cmd.name == "create_quote" else 200, receipt, self.tenant, self.actor,
+              cmd.name, cmd.idempotency_key, fingerprint))
+        if completed.rowcount != 1:
+            raise _unavailable()
+        return CommandResult(self.quote_id, quote.version, response, event_ids)
+
+    def _advance(self, cmd: Command, quote: Quote, maker: UUID) -> None:
+        snapshot = quote.snapshot
+        if cmd.expected_version == 0:
+            changed = self.db.execute("""
+                INSERT INTO contract.quote (tenant_id,id,customer_id,opportunity_id,preceding_contract_id)
+                VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING version
+            """, (self.tenant, self.quote_id, snapshot.customer_id, snapshot.opportunity_id,
+                  snapshot.preceding_contract_id))
+        else:
+            changed = self.db.execute("""
+                UPDATE contract.quote SET updated_at=clock_timestamp()
+                WHERE tenant_id=%s AND id=%s AND version=%s RETURNING version
+            """, (self.tenant, self.quote_id, cmd.expected_version))
+        if changed.fetchone() != (quote.version,):
+            raise PlatformError(412, "STALE_AGGREGATE_VERSION")
+
+        evidence = cmd.payload.get("evidence_id")
+        digest = snapshot.digest
+        if evidence:
+            key = (self.tenant, cmd.name, evidence)
+            binding = self.db.execute("""
+                INSERT INTO contract.quote_evidence_binding (tenant_id,operation,evidence_id,digest)
+                VALUES (%s,%s,%s,%s) ON CONFLICT (tenant_id,operation,evidence_id) DO NOTHING
+            """, (*key, digest))
+            # Bindings are append-only. The unique insert arbitrates concurrent
+            # first use, while contradictions on one snapshot must both survive.
+            if binding.rowcount == 0 and self.db.execute("""
+                SELECT digest FROM contract.quote_evidence_binding
+                WHERE tenant_id=%s AND operation=%s AND evidence_id=%s
+            """, key).fetchone() != (digest,):
+                raise PlatformError(409, "QUOTE_EVIDENCE_REUSED")
+
+        history = self.db.execute("""
+            INSERT INTO contract.quote_history
+                (tenant_id,quote_id,aggregate_version,number,maker_id,digest,operation,evidence_id,state,occurred_at)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)
+        """, (self.tenant, self.quote_id, quote.version, snapshot.number, maker, digest, cmd.name,
+              evidence, _json(asdict(quote)), quote.updated_at))
+        if history.rowcount != 1:
+            raise _unavailable()
+
+    def _audit(self, cmd: Command, quote: Quote) -> None:
+        prior = self.audit_chain.lock_prior_hash(self.db, self.tenant)
+        if prior is not None and not re.fullmatch("[0-9a-f]{64}", prior):
+            raise _unavailable()
+        audit_id = uuid4()
+        changes = {"quote": "changed"}
+        material = _json({
+            "tenant_id": str(self.tenant), "event_id": str(audit_id), "actor_id": str(self.actor),
+            "action": cmd.name, "resource_type": cmd.aggregate_type, "resource_id": str(self.quote_id),
+            "correlation_id": str(cmd.correlation_id), "outcome": "success", "classification": "personal",
+            "redacted_changes": changes, "occurred_at": quote.updated_at, "prior_hash": prior,
+        })
+        audit = self.db.execute("""
+            INSERT INTO core.audit_event
+                (tenant_id,id,actor_id,action,resource_type,resource_id,correlation_id,outcome,
+                 classification,redacted_changes,occurred_at,prior_hash,event_hash)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'success','personal',%s::jsonb,%s,%s,%s)
+        """, (self.tenant, audit_id, self.actor, cmd.name, cmd.aggregate_type, self.quote_id, cmd.correlation_id,
+              _json(changes), quote.updated_at, prior, sha256(material.encode()).hexdigest()))
+        if audit.rowcount != 1:
+            raise _unavailable()
+
+    def _outbox(self, cmd: Command, quote: Quote, event_id: UUID, response: dict) -> None:
+        payload = _json(response)
+        event = self.db.execute("""
+            INSERT INTO core.outbox
+                (tenant_id,event_id,event_type,schema_version,producer,aggregate_type,aggregate_id,
+                 aggregate_version,sequence_no,idempotency_key,classification,payload_sha256,payload,
+                 correlation_id,causation_id,occurred_at,emitted_at)
+            VALUES (%s,%s,'pricing.quote_changed','1.0.0','M02',%s,%s,%s,%s,%s,'personal',
+                    %s,%s::jsonb,%s,%s,%s,clock_timestamp())
+        """, (self.tenant, event_id, cmd.aggregate_type, self.quote_id, quote.version, quote.version,
+              f"pricing:{event_id}", sha256(payload.encode()).hexdigest(), payload,
+              cmd.correlation_id, cmd.causation_id, quote.updated_at))
+        if event.rowcount != 1:
+            raise _unavailable()
