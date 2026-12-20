@@ -187,6 +187,9 @@ for (const [scenario, fields, expected] of [
       }
       const drawer = await ui.open();
       assert.match(drawer.textContent, historical ? /歷史評估 · 唯讀/ : /結果已過期 · 唯讀/);
+      assert.equal(drawer.querySelector("dl + h3 + p").textContent, historical
+        ? expected === "符合資格" ? "符合資格 · 已有符合資格的既有模型組合" : expected
+        : "需釐清 · 來源已更新，請重新評估");
       assert.equal(drawer.querySelectorAll("button").length, 1);
       for (const root of [ui.panel(), drawer]) assert.ok(rows(root)[0].includes(expected));
       await dismiss(ui);
@@ -302,3 +305,33 @@ test("changed history metadata invalidates a prior positive label and keeps non-
   assert.deepEqual([4, 3, 2, 1].map(version => runLabel(ui, version)),
     ["待查看依據", "需釐清", "無匹配", "符合資格"]);
 });
+
+const noMatch = { ...run4, state: "no_match" };
+for (const [scenario, run, fields, summaries, expected] of [
+  ["complete evidence", run4, {}, [run4], "符合資格"],
+  ["empty portfolio reference", run4, { portfolio_ref: "" }, [run4], "依據不足"],
+  ["excluded model", noMatch, { state: "excluded", reason: "risk_outside_profile", offer: null }, [noMatch], "無匹配"],
+  ["missing summary", run4, {}, [firstRun], "依據不足"],
+  ["mismatched summary", run4, {}, [{ ...run4, rule_version: "other" }], "依據不足"],
+]) {
+  test(`explicit latest history keeps its original verdict after sources change with ${scenario}`, async t => {
+    const original = { ...snapshot(run, fields), history: [run],
+      reason: run === noMatch ? "no_eligible_listing" : "eligible_listings" };
+    const ui = await mount(t, ({ url }) => Response.json(url === path(customer) ? original : {
+      ...original, stale: true, state: "needs_review", reason: "evaluation_stale", history: summaries,
+    }));
+    button(ui.panel(), /^第 4 次/).click();
+    await until(() => ui.panel().textContent.includes("歷史評估"));
+    if (summaries[0] !== firstRun) assert.equal(runLabel(ui, 4), expected);
+    const drawer = await ui.open();
+    assert.match(drawer.textContent, /歷史評估 · 唯讀.*當時結果不可供新申辦/);
+    assert.equal(drawer.querySelectorAll("button").length, 1);
+    assert.equal(drawer.querySelector("dl + h3 + p").textContent, expected);
+    assert.doesNotMatch(drawer.textContent, /來源已更新/);
+    if (run === noMatch) assert.match(rows(drawer)[0], /已排除 · 超出有效風險範圍/);
+    await dismiss(ui);
+    assert.deepEqual(ui.requests.map(r => [r.method, r.url]), [
+      ["GET", path(customer)], ["GET", path(customer) + "?evaluation_version=4"],
+    ]);
+  });
+}
