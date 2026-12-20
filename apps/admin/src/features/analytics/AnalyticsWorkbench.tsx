@@ -183,7 +183,7 @@ function costDisplay<T extends Summary>(row: T, hasGroups: boolean) {
 }
 
 // A revenue gap can legitimately suppress finance totals. Compare available evidence only.
-function costConflict(summary: Metrics, data: Economics, chainTotals: CostEvidence["chainTotals"], records: ReadonlyMap<string, RecordPage["records"][number]>) {
+function costConflict(summary: Metrics, data: Economics | undefined, chainTotals: CostEvidence["chainTotals"], records: ReadonlyMap<string, RecordPage["records"][number]>) {
   const metric = summary.metrics.find(m => m.id === "service_cost_per_customer");
   if (!metric || metric.state === "restricted") return false;
   // All five categories have been verified, even if reported totals disagree.
@@ -192,8 +192,9 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
   // finance rows. A partial, multi-sample observation can be independent.
   const allChainsObserved = Object.keys(chainLabels).every(id =>
     metric.groups.some(group => group.key === id && group.state === "complete" && isAmount(group.numerator)));
-  const comparable = metric.unit === data.currency && ledgerCurrencyMatches(data);
+  const comparable = data && metric.unit === data.currency && ledgerCurrencyMatches(data);
   function conflictsWithChain(key: string, numerator: bigint, coverage: "full" | "subset" | "summary") {
+    if (!data) return false;
     const matches = data.chains.filter(row => row.id === key);
     const chain = matches.length === 1 ? matches[0] : undefined;
     if (chainTotals && Object.hasOwn(chainLabels, key)) {
@@ -255,7 +256,7 @@ function costConflict(summary: Metrics, data: Economics, chainTotals: CostEviden
       else part.customers += count;
       byChain.set(record.group, part);
     }
-    if (record.sources.some(ref => data.allocations.some(({ source }) =>
+    if (data && record.sources.some(ref => data.allocations.some(({ source }) =>
       traceable(source) && sourceKey(source) === sourceKey(ref) && source.version !== ref.version))) return true;
   }
   // Parent and group counts precede role filtering. The authorized page total
@@ -539,9 +540,11 @@ function usePeriod(fetcher: typeof fetch, filters: Filters, enabled: boolean, sa
   const { checked, mismatch, chainTotals } = checkCosts(!!summary?.can_view_economics, economicsResult);
   // Keep a discovered conflict until the entire summary is reread, even after closing the drill.
   const [disputed, setDisputed] = useState<Metrics>();
+  // Preserve pending finance reads. A drill-only role can reconcile the
+  // overview and observed rows without ever requesting the ledger.
+  const ledger = summary?.can_view_economics && economicsResult.kind === "ready" ? economicsResult.value : undefined;
   const conflict = summary && (disputed === summary || evidence.conflict ||
-    (summary.can_view_economics && economicsResult.kind === "ready" &&
-      costConflict(summary, economicsResult.value, chainTotals, evidence.records)));
+    (checked !== "pending" && costConflict(summary, ledger, chainTotals, evidence.records)));
   useEffect(() => {
     setDisputed(conflict ? summary : undefined);
     if (conflict && saved[side]?.id === "service_cost_per_customer") saved[side] = undefined;
@@ -580,7 +583,7 @@ function PeriodDetails({ view, reload, label }: { view: PeriodResult; reload: ()
   if (!column || (!selection && !column.data.can_view_economics && !conflict)) return null;
   return <div>
     {label && <h3>{label}來源與勾稽</h3>}
-    {conflict && <div role="alert">成本來源不一致，請重讀摘要與財務資料。
+    {conflict && <div role="alert">{column.data.can_view_economics ? "成本來源不一致，請重讀摘要與財務資料。" : "成本來源不一致，請重讀摘要並核對來源。"}
       <button type="button" onClick={reload}>重新核對成本</button></div>}
     {selection &&
       <DrillRecords {...drill} selected={selection} onSelect={setSelection} />}
